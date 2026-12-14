@@ -4,7 +4,14 @@
 
 **Goal:** Make End/Compact folder evidence unforgeable with a daemon-issued HMAC attestation bound to namespace, session, and canonical root.
 
-**Architecture:** Reuse the existing stable 0600 daemon token as the HMAC key; compute a domain-separated SHA-256 HMAC with the already-present `sha2` crate; write it from the single existing session-file persistence function; verify it fail-closed in `session_evidenced_in_root` and in the End identity gate.
+**Architecture:** Derive a purpose-bound 32-byte HMAC-SHA256 subkey
+(`b"ns.session_attestation.key.v1"`) from the existing daemon-only 0600
+`operator.token` (`daemon.token` is never the attestation key; owner ruling
+2026-12-14, amending the earlier daemon-token ruling); compute a
+domain-separated SHA-256 HMAC with the already-present `sha2` crate; write it
+from the single existing session-file persistence function; verify it
+read-only and fail-closed in `session_evidenced_in_root` and in the End
+identity gate. No new secret file, route, handler, header, or HTTP surface.
 
 **Tech Stack:** Rust, `sha2 = "0.11"` (already in `Cargo.toml`), `hex`, std fs.
 
@@ -35,8 +42,11 @@
 - Test: `<feature-worktree>/src/task/mod.rs` (`mod tests`).
 
 **Interfaces:**
-- Consumes: `crate::daemon::token_path()`, `sha2::Sha256`, `hex`, resolved namespace, canonical root string, session id.
-- Produces: `fn session_attestation(namespace: &str, session: &str, canonical_root: &str) -> Option<String>` (None when the daemon token cannot be read); `fn verify_session_attestation(namespace: &str, session: &str, canonical_root: &str, presented: &str) -> bool` (constant-time-style compare via full recompute; false on any error).
+- Consumes: `crate::daemon::operator_token_path()`,
+  `crate::daemon::load_or_create_operator_token()` (write path),
+  `crate::daemon::read_operator_token()` (verify path), `sha2::Sha256`, `hex`,
+  resolved namespace, canonical root string, session id.
+- Produces: `fn session_attestation(namespace: &str, session: &str, canonical_root: &str) -> Option<String>` (None when the subkey cannot be derived or persisted); `fn verify_session_attestation(namespace: &str, session: &str, canonical_root: &str, presented: &str) -> bool` (constant-time-style compare via full recompute; false on any error, never creates a token).
 
 - [x] **Step 1: Write failing tests** (landed in `3094b252`, hardened by `87e2a103`)
 
@@ -53,9 +63,16 @@ fn verify_session_attestation_rejects_other_session_namespace_or_root() { /* thr
 
 - [x] **Step 2: Run them; confirm RED** before implementation.
 
-- [x] **Step 3: Implement the helper** (HMAC-SHA256 keyed by the daemon token; RFC 4231 vectors pinned in `87e2a103`)
+- [x] **Step 3: Implement the helper** (HMAC-SHA256 keyed by the operator-derived subkey; RFC 4231 vectors pinned in `87e2a103`)
 
-HMAC-SHA256 by hand with `Sha256`: block size 64, key = trimmed bytes of `crate::daemon::token_path()` file (SHA-256 first if longer than 64), `ipad = 0x36`, `opad = 0x5c`. Message = `b"ns.session_attestation.v1\0" || namespace || "\0" || session || "\0" || canonical_root`. Return `hex::encode`. `verify_*` recomputes and compares equal-length strings in full (no early exit on first differing byte). Make token-read failures return `None`/`false`, never panic.
+HMAC-SHA256 by hand with `Sha256`: block size 64, key = the 32-byte subkey
+`HMAC-SHA256(trimmed operator.token bytes, b"ns.session_attestation.key.v1")`
+(SHA-256 first if longer than 64), `ipad = 0x36`, `opad = 0x5c`. Message =
+`b"ns.session_attestation.v2\0" || namespace || "\0" || session || "\0" ||
+canonical_root || "\0" || issued_at`. Return `hex::encode`. The write path may
+load/create `operator.token`; the verify path only reads it. `verify_*`
+recomputes and compares equal-length strings in full (no early exit on first
+differing byte). Make token-read failures return `None`/`false`, never panic.
 
 - [x] **Step 4: Wire the write**
 
@@ -109,3 +126,15 @@ Panel remediation (review `6322385582`): the attestation is now expiry-bound
 claim against the store, closing the standing P1/P2 rather than only narrowing
 them. `neurostrata-knqk` recorded the earlier owner decision request; the spec
 documents the implemented mechanism.
+
+Argon amendment (owner ruling 2026-12-14, PR #766): the key source is now a
+domain-separated subkey of `operator.token`
+(`b"ns.session_attestation.key.v1"`), not `daemon.token`. The write path
+(`load_or_create_operator_token`) may provision the secret; the verify path
+(`read_operator_token`) is read-only and fail-closed; no daemon-token fallback
+exists. New discriminating tests:
+`daemon_token_forged_session_file_cannot_authorize_end_or_compact`,
+`in_process_session_persist_creates_operator_token_when_absent`, and
+`verify_fails_closed_without_creating_operator_token`; attested-session helpers
+provision both credentials. The v2 message domain, TTL, future-skew bound, and
+held-claim liveness are unchanged.

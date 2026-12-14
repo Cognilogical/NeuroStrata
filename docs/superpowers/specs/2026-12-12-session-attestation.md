@@ -15,13 +15,37 @@ claim as well does not help — the victim session has claims by definition.
 
 Owner ruling 2026-12-12: make the evidence daemon-issued and unforgeable.
 
+Owner ruling 2026-12-14 (amends the 2026-12-12 key-source ruling; Argon design,
+PR #766): keep "no new secret file and no new dependency", and derive the
+attestation key from the existing daemon-only `operator.token` as a
+domain-separated HMAC-SHA256 subkey (`b"ns.session_attestation.key.v1"`) instead
+of using `daemon.token` directly. Ordinary plugins and harness clients hold
+only `daemon.token`; the attestation must not be forgeable by that bearer plus
+folder write access. No new route, handler, header, HTTP surface, secret file,
+config path, or dependency is added.
+
 ## Chosen mechanism: domain-separated, expiry-bound HMAC-SHA256
 
-- Key: the existing stable daemon install secret at `crate::daemon::token_path()`
-  (`src/daemon.rs:46`, mode 0600, in the daemon-controlled config dir, outside
-  every project worktree). No new secret file, no new dependency: `sha2 = "0.11"`
-  is already in `Cargo.toml:112`. Implement HMAC-SHA256 with `Sha256`
-  (ipad/opad, standard construction) in a small testable helper.
+- Key: a purpose-derived 32-byte subkey of the existing daemon-only operator
+  secret at `crate::daemon::operator_token_path()`
+  (`~/.config/neurostrata/operator.token`, mode 0600, in the daemon-controlled
+  config dir, outside every project worktree):
+  `SESSION_ATTESTATION_KEY_DOMAIN = b"ns.session_attestation.key.v1"` and
+  `subkey = HMAC-SHA256(operator_secret, SESSION_ATTESTATION_KEY_DOMAIN)`.
+  The operator bearer is never used directly as an HMAC key. No new secret
+  file, no new dependency: `sha2 = "0.11"` is already in `Cargo.toml:112`.
+  Implement HMAC-SHA256 with `Sha256` (ipad/opad, standard construction) in a
+  small testable helper.
+- Key source by path (Argon, #766): the WRITE path
+  (`persist_session_file_classified`) may call
+  `load_or_create_operator_token()` so an in-process CLI write before the
+  daemon ever started still mints an attestation. The VERIFY path
+  (`verify_session_attestation_at`) only calls `read_operator_token()`: a
+  missing, empty, or unreadable operator token fails closed and never creates a
+  replacement. There is no fallback to `daemon.token`; v2 files keyed with it
+  fail verification until the next claim or Start re-writes them. Rotating
+  `operator.token` invalidates prior attestations by design; the next claim or
+  Start refreshes them.
 - Message: `b"ns.session_attestation.v2\0" || folded_namespace || "\0" ||
   session_id || "\0" || canonical_root || "\0" || issued_at`, where
   `folded_namespace` is the resolved namespace, `canonical_root` is the
@@ -97,6 +121,19 @@ at that point; do not add it in this PR.
 6. `compact_requires_attestation`: same planted-file refusal for Compact.
 7. `persist_session_file_writes_verifiable_attestation` in `src/task/mod.rs`
    tests: after persist, `session_evidenced_in_root` accepts the file.
+8. `daemon_token_forged_session_file_cannot_authorize_end_or_compact` (Argon,
+   #766): with distinct `daemon.token` and `operator.token`, a victim session
+   file whose attestation is computed from `daemon.token` verifies false, reads
+   as `NamedButUnattested`, and anonymous End and Compact refuse while the
+   victim claim stays `in_progress`.
+9. `in_process_session_persist_creates_operator_token_when_absent`: persisting a
+   session file with no `operator.token` creates it at mode 0600 and the
+   written attestation verifies.
+10. `verify_fails_closed_without_creating_operator_token`: missing, empty, and
+    unreadable `operator.token` verify nothing and none is replaced.
+
+Attested-session test helpers provision BOTH `daemon.token` and
+`operator.token` under the shared credential-file test lock.
 
 No `#[ignore]`, no skipped tests, no weakened assertions, no stubs.
 

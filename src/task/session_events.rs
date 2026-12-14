@@ -2682,13 +2682,14 @@ mod tests {
     /// #723 P1: a plugin presents its opaque harness session id with the
     /// daemon bearer (anonymous), so an end the reporting folder evidences
     /// is bound to that session's identity, not the caller's principal.
-    fn ensure_test_daemon_token() {
-        // Shared helper (P2-4): avoids diverged copies and real-token clobber.
-        super::super::tests::ensure_test_daemon_token();
+    fn ensure_test_credential_tokens() {
+        // Shared helper (P2-4): one funnel for daemon.token + operator.token,
+        // so no attested-session test runs with only half the credentials.
+        super::super::tests::ensure_test_credential_tokens();
     }
 
     fn write_attested_session_file_at(root: &str, namespace: &str, session: &str, issued_at: i64) {
-        ensure_test_daemon_token();
+        ensure_test_credential_tokens();
         let ns_dir = Path::new(root).join(".NeuroStrata");
         std::fs::create_dir_all(&ns_dir).unwrap();
         let canonical_root = super::super::session_attestation_canonical_root(Path::new(root));
@@ -3029,6 +3030,89 @@ mod tests {
         )
         .unwrap();
         assert!(!super::session_evidenced_in_root(root, NS, "ses-real"));
+    }
+
+    /// #766 P1 regression: `daemon.token` is the ordinary bearer every plugin
+    /// holds, so it plus folder write access must not forge daemon-issued
+    /// session evidence. The attestation is keyed by the operator-derived
+    /// subkey only; a daemon.token-keyed v2 MAC is rejected with no fallback.
+    #[tokio::test]
+    async fn daemon_token_forged_session_file_cannot_authorize_end_or_compact() {
+        let f = fixture().await;
+        let now = chrono::Utc::now().timestamp();
+        seed(&f.store, "t-victim", ("ses-victim", None), &f.root(), now).await;
+        ensure_test_credential_tokens();
+        let daemon_token = crate::daemon::read_token_file("daemon.token").unwrap();
+        let operator_token = crate::daemon::read_operator_token().unwrap();
+        assert_ne!(
+            daemon_token, operator_token,
+            "the two credentials must be distinct"
+        );
+        let canonical_root = super::super::session_attestation_canonical_root(Path::new(&f.root()));
+        // Forge exactly as an attacker holding daemon.token would: same domain
+        // separation and message, but the key comes from daemon.token.
+        let forged_key = super::super::hmac_sha256(
+            daemon_token.as_bytes(),
+            super::super::SESSION_ATTESTATION_KEY_DOMAIN,
+        );
+        let msg = super::super::session_attestation_message(NS, "ses-victim", &canonical_root, now);
+        let forged = format!(
+            "{now}.{}",
+            hex::encode(super::super::hmac_sha256(&forged_key, &msg))
+        );
+        let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": NS,
+                "session_id": "ses-victim",
+                "session_attestation": forged,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert!(
+            !super::super::verify_session_attestation(NS, "ses-victim", &canonical_root, &forged),
+            "a daemon.token-keyed MAC must not verify"
+        );
+        assert_eq!(
+            super::session_file_evidence(Path::new(&f.root()), NS, "ses-victim"),
+            super::SessionFileEvidence::NamedButUnattested,
+        );
+
+        let end = handle_session_event_at(
+            SessionEvent::from_json(&event("end", "ses-victim", &f.root())),
+            f.store.clone(),
+            "anonymous",
+            now,
+        )
+        .await;
+        assert_eq!(
+            end["skipped"],
+            json!("session not evidenced in reporting folder"),
+            "{end}"
+        );
+
+        let mut compact_body = event("compact", "ses-victim", &f.root());
+        compact_body["reason"] = json!("compacted");
+        let compact = handle_session_event_at(
+            SessionEvent::from_json(&compact_body),
+            f.store.clone(),
+            "anonymous",
+            now,
+        )
+        .await;
+        assert_eq!(
+            compact["skipped"],
+            json!("session not evidenced in reporting folder"),
+            "{compact}"
+        );
+
+        let c = claim_of(&f.store, "t-victim").await;
+        assert!(c.ended.is_none(), "victim claim must stay live: {c:?}");
+        assert_eq!(c.holder.session_id, "ses-victim");
     }
 
     /// #746 A2: admin/owner paths with attestation and held-claim fallback.

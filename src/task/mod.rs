@@ -2669,15 +2669,43 @@ fn session_entry_task_ids(entry: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn session_attestation_key() -> Option<Vec<u8>> {
-    let path = crate::daemon::token_path();
-    let bytes = std::fs::read(&path).ok()?;
-    let trimmed = String::from_utf8_lossy(&bytes).trim().as_bytes().to_vec();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
+/// Domain separation for the session-attestation subkey (#766): a bearer
+/// credential is never used directly as an HMAC key across protocols. A
+/// purpose-bound 32-byte subkey keeps attestation MACs disjoint from every
+/// other use of the same operator secret.
+const SESSION_ATTESTATION_KEY_DOMAIN: &[u8] = b"ns.session_attestation.key.v1";
+
+/// Derive the attestation subkey from an operator secret; `None` when the
+/// secret is empty (a missing file reads as empty).
+fn session_attestation_subkey(operator_secret: &str) -> Option<[u8; 32]> {
+    let secret = operator_secret.trim();
+    if secret.is_empty() {
+        return None;
     }
+    Some(hmac_sha256(
+        secret.as_bytes(),
+        SESSION_ATTESTATION_KEY_DOMAIN,
+    ))
+}
+
+/// The key a session-file WRITE signs with. Creating `operator.token` here is
+/// deliberate: an in-process CLI write (`task claim`) before the daemon ever
+/// started must still produce an attestation. The read-back keeps the mint
+/// honest: if the secret could not be persisted, no MAC is produced that the
+/// read-only verifier could never reproduce.
+fn session_attestation_key_write() -> Option<[u8; 32]> {
+    let created = crate::daemon::load_or_create_operator_token();
+    let on_disk = crate::daemon::read_operator_token()?;
+    if on_disk != created.trim() {
+        return None;
+    }
+    session_attestation_subkey(&on_disk)
+}
+
+/// The key a VERIFY uses. Read-only and fail-closed: a missing, empty, or
+/// unreadable `operator.token` yields `None` and never creates a replacement.
+fn session_attestation_key_verify() -> Option<[u8; 32]> {
+    session_attestation_subkey(&crate::daemon::read_operator_token()?)
 }
 
 /// How long a daemon-minted attestation stays usable. It bounds replay of
@@ -2751,17 +2779,33 @@ pub(super) fn session_attestation_canonical_root(root: &std::path::Path) -> Stri
         .to_string()
 }
 
+/// The attestation value for a key and message: `issued_at.tag`, the shape the
+/// verifier parses. Shared by the write path and the verify path so they cannot
+/// drift; only the key source differs between them.
+fn session_attestation_tag(
+    key: &[u8; 32],
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    issued_at: i64,
+) -> String {
+    let msg = session_attestation_message(namespace, session, canonical_root, issued_at);
+    format!("{issued_at}.{}", hex::encode(hmac_sha256(key, &msg)))
+}
+
 pub(super) fn session_attestation_at(
     namespace: &str,
     session: &str,
     canonical_root: &str,
     issued_at: i64,
 ) -> Option<String> {
-    let key = session_attestation_key()?;
-    let msg = session_attestation_message(namespace, session, canonical_root, issued_at);
-    Some(format!(
-        "{issued_at}.{}",
-        hex::encode(hmac_sha256(&key, &msg))
+    let key = session_attestation_key_write()?;
+    Some(session_attestation_tag(
+        &key,
+        namespace,
+        session,
+        canonical_root,
+        issued_at,
     ))
 }
 
@@ -2803,10 +2847,10 @@ pub(super) fn verify_session_attestation_at(
     if now.saturating_sub(issued_at) > SESSION_ATTESTATION_TTL_SECS {
         return false;
     }
-    let Some(expected) = session_attestation_at(namespace, session, canonical_root, issued_at)
-    else {
+    let Some(key) = session_attestation_key_verify() else {
         return false;
     };
+    let expected = session_attestation_tag(&key, namespace, session, canonical_root, issued_at);
     constant_time_eq(expected.as_bytes(), presented.trim().as_bytes())
 }
 
@@ -25719,26 +25763,14 @@ exit 0
         );
     }
 
-    fn test_daemon_token_lock() -> &'static std::sync::Mutex<()> {
-        static TOKEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        &TOKEN_LOCK
-    }
-
-    pub(super) fn ensure_test_daemon_token() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        let _g = test_daemon_token_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        ONCE.call_once(|| {
-            let path = crate::daemon::token_path();
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-        });
-        let path = crate::daemon::token_path();
-        // Never clobber a real/non-empty token file (P2-4). Only create a test token
-        // when missing/empty. The token-absent test saves/restores under the shared lock.
-        let existing = std::fs::read(&path).ok();
+    fn ensure_test_token(path: &std::path::Path, value: &[u8]) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        // Never clobber a real/non-empty token file (P2-4). Only create a test
+        // token when missing/empty. Tests that make a token unavailable
+        // save/restore under the same shared lock.
+        let existing = std::fs::read(path).ok();
         let needs_write = existing
             .as_ref()
             .map(|b| String::from_utf8_lossy(b).trim().is_empty())
@@ -25753,26 +25785,45 @@ exit 0
                     .write(true)
                     .truncate(true)
                     .mode(0o600)
-                    .open(&path)
+                    .open(path)
                     .unwrap();
-                f.write_all(b"test-daemon-token-746a").unwrap();
+                f.write_all(value).unwrap();
             }
             #[cfg(not(unix))]
             {
-                let _ = std::fs::write(&path, "test-daemon-token-746a");
+                let _ = std::fs::write(path, value);
             }
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
-        let bytes = std::fs::read(&path).unwrap();
-        assert!(
-            !String::from_utf8_lossy(&bytes).trim().is_empty(),
-            "test daemon token must be readable at {}",
-            path.display()
+    }
+
+    /// Provision both credential files every attested-session test needs:
+    /// `daemon.token` (the ordinary bearer) and `operator.token` (the
+    /// daemon-only secret the attestation subkey derives from, #766). One
+    /// shared helper so no test clobbers a real token or leaves only half the
+    /// credentials in place.
+    pub(super) fn ensure_test_credential_tokens() {
+        let _g = crate::daemon::credential_file_test_lock();
+        ensure_test_token(&crate::daemon::token_path(), b"test-daemon-token-746a");
+        ensure_test_token(
+            &crate::daemon::operator_token_path(),
+            b"test-operator-token-746a",
         );
+        for path in [
+            crate::daemon::token_path(),
+            crate::daemon::operator_token_path(),
+        ] {
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(
+                !String::from_utf8_lossy(&bytes).trim().is_empty(),
+                "test credential must be readable at {}",
+                path.display()
+            );
+        }
     }
 
     #[test]
@@ -25826,7 +25877,7 @@ exit 0
 
     #[test]
     fn session_attestation_is_stable_and_hex_encoded() {
-        ensure_test_daemon_token();
+        ensure_test_credential_tokens();
         let root = "/tmp/ns-attest-root";
         // A fixed issue time: the value is a deterministic MAC over it.
         let a = super::session_attestation_at("NeuroStrata", "ses-a", root, 1_800_000_000).unwrap();
@@ -25846,7 +25897,7 @@ exit 0
     /// does not extend them (#746 P1/P2).
     #[test]
     fn session_attestation_expires_after_its_ttl() {
-        ensure_test_daemon_token();
+        ensure_test_credential_tokens();
         let root = "/tmp/ns-attest-root";
         let now = 1_800_000_000;
         let at = |issued: i64| super::session_attestation_at("NeuroStrata", "ses-a", root, issued);
@@ -25869,7 +25920,7 @@ exit 0
 
     #[test]
     fn verify_session_attestation_accepts_only_exact_match() {
-        ensure_test_daemon_token();
+        ensure_test_credential_tokens();
         let root = "/tmp/ns-attest-root";
         let a = super::session_attestation("NeuroStrata", "ses-a", root).unwrap();
         assert!(super::verify_session_attestation(
@@ -25888,9 +25939,120 @@ exit 0
         ));
     }
 
+    /// #766: verification is read-only and fail-closed. A missing, empty, or
+    /// unreadable operator token verifies nothing and is never replaced by a
+    /// freshly created secret (which could never match an existing MAC).
+    /// Runs in an isolated token dir so the deliberate damage cannot race
+    /// parallel tests that share the process-wide credential dir.
+    #[test]
+    fn verify_fails_closed_without_creating_operator_token() {
+        crate::daemon::with_isolated_token_dir(|dir| {
+            let operator_path = dir.join("operator.token");
+            let root = "/tmp/ns-attest-root";
+            let now = chrono::Utc::now().timestamp();
+            let presented = format!("{now}.{}", "0".repeat(64));
+            let verify =
+                || super::verify_session_attestation("NeuroStrata", "ses-a", root, &presented);
+
+            // Missing: no token is created by verification.
+            assert!(!verify(), "missing operator token must fail closed");
+            assert!(
+                !operator_path.exists(),
+                "verify must not create operator.token"
+            );
+
+            // Empty: still fails closed, and the empty file is not replaced.
+            std::fs::write(&operator_path, b"").unwrap();
+            assert!(!verify(), "empty operator token must fail closed");
+            assert_eq!(
+                std::fs::read(&operator_path).unwrap(),
+                b"",
+                "verify must not replace an empty token"
+            );
+
+            // Unreadable (a directory at the path): fails closed and stays as is.
+            std::fs::remove_file(&operator_path).unwrap();
+            std::fs::create_dir(&operator_path).unwrap();
+            assert!(!verify(), "unreadable operator token must fail closed");
+            assert!(
+                operator_path.is_dir(),
+                "verify must not replace an unreadable token"
+            );
+        });
+    }
+
+    /// #766: an in-process write (CLI `task claim` before the daemon ran) must
+    /// provision operator.token itself, at 0600, and sign a value the
+    /// read-only verify path accepts. The isolated token dir is the clean
+    /// temp dir; no other test can see the created credential.
+    #[test]
+    fn in_process_session_persist_creates_operator_token_when_absent() {
+        crate::daemon::with_isolated_token_dir(|token_dir| {
+            let operator_path = token_dir.join("operator.token");
+            assert!(
+                !operator_path.exists(),
+                "the isolated token dir starts empty"
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let payload = MemoryPayload {
+                content: "the work".to_string(),
+                user_id: "kenton".to_string(),
+                memory_type: "task".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({
+                    "task": {
+                        "status": "in_progress",
+                        "session_id": "ses-created",
+                        "updated_at": 1_700_000_000_000i64
+                    }
+                }),
+            };
+            super::persist_session_file_dropping_stale(
+                dir.path(),
+                "MyProj",
+                &[],
+                Some(("t-1", &payload)),
+                &[],
+                None,
+                &std::collections::HashSet::new(),
+                &[],
+            );
+
+            let created =
+                std::fs::read(&operator_path).expect("persist must create operator.token");
+            assert!(!String::from_utf8_lossy(&created).trim().is_empty());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&operator_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "operator.token must be created at 0600");
+            }
+
+            let session_path = dir.path().join(".NeuroStrata").join("active_session.json");
+            let file: Value =
+                serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+            let att = file
+                .get("session_attestation")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("persist must attest a live session: {file}"));
+            let canonical = super::session_attestation_canonical_root(dir.path());
+            assert!(
+                super::verify_session_attestation("MyProj", "ses-created", &canonical, att),
+                "the written attestation must verify with the created operator token"
+            );
+        });
+    }
+
     #[test]
     fn persist_session_file_does_not_attest_planted_foreign_session_id() {
-        ensure_test_daemon_token();
+        ensure_test_credential_tokens();
         let root = git_checkout();
         let ns_dir = root.path().join(".NeuroStrata");
         std::fs::create_dir_all(&ns_dir).unwrap();
@@ -25995,7 +26157,7 @@ exit 0
 
     #[test]
     fn persist_attests_all_verified_live_holders_two_sessions() {
-        ensure_test_daemon_token();
+        ensure_test_credential_tokens();
         let root = git_checkout();
         let ns_dir = root.path().join(".NeuroStrata");
         std::fs::create_dir_all(&ns_dir).unwrap();
@@ -26089,7 +26251,7 @@ exit 0
     #[test]
     fn persist_no_active_task_keeps_verified_live_attestations() {
         // A-N2: no authoritative active task must not strip attestations it cannot judge.
-        ensure_test_daemon_token();
+        ensure_test_credential_tokens();
         let root = git_checkout();
         let ns_dir = root.path().join(".NeuroStrata");
         std::fs::create_dir_all(&ns_dir).unwrap();
@@ -26145,7 +26307,7 @@ exit 0
         // that landed during the scan. It is not proven stale, so its
         // attestation is kept too; authorization re-checks the claim against
         // the store, so a really-dead session gains nothing from the bytes.
-        ensure_test_daemon_token();
+        ensure_test_credential_tokens();
         let root = git_checkout();
         let ns_dir = root.path().join(".NeuroStrata");
         std::fs::create_dir_all(&ns_dir).unwrap();
@@ -26203,7 +26365,7 @@ exit 0
     /// decides whether the claim still exists (#746 P2).
     #[test]
     fn persist_keeps_err_classified_entry_and_attestation() {
-        ensure_test_daemon_token();
+        ensure_test_credential_tokens();
         let root = git_checkout();
         let ns_dir = root.path().join(".NeuroStrata");
         std::fs::create_dir_all(&ns_dir).unwrap();
@@ -26255,7 +26417,7 @@ exit 0
     #[test]
     fn persist_strips_stale_session_attestation_on_claimed_path_shape() {
         // #746 P1: claimed path must not leave a proven-stale session evidenced.
-        ensure_test_daemon_token();
+        ensure_test_credential_tokens();
         let root = git_checkout();
         let ns_dir = root.path().join(".NeuroStrata");
         std::fs::create_dir_all(&ns_dir).unwrap();
@@ -26333,7 +26495,7 @@ exit 0
         // #746 P1: when the active task names no holder, nothing attributes the
         // file's session ids, so rank alone must not keep an attestation. Only
         // a session the scan verified live does.
-        ensure_test_daemon_token();
+        ensure_test_credential_tokens();
         let root = git_checkout();
         let ns_dir = root.path().join(".NeuroStrata");
         std::fs::create_dir_all(&ns_dir).unwrap();
@@ -26424,7 +26586,7 @@ exit 0
     fn persist_active_session_file_with_home_strips_stale_unverified_attestation() {
         // #746 P1: wrapper path passes no verified-live set; stale/unverified
         // attestations must not survive as evidence.
-        ensure_test_daemon_token();
+        ensure_test_credential_tokens();
         let root = git_checkout();
         let ns_dir = root.path().join(".NeuroStrata");
         std::fs::create_dir_all(&ns_dir).unwrap();
@@ -26466,31 +26628,22 @@ exit 0
     }
 
     #[test]
-    fn persist_keeps_existing_attestation_when_token_unavailable_for_live_session() {
-        // #746 P2: token-unavailable mint failure must not strip a live holder's attestation.
-        let _g = test_daemon_token_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // Read and preserve the ORIGINAL token before installing the test token:
-        // the restore must put back a pre-existing real token byte-for-byte, or
-        // remove the file when it was absent -- never leave the test token behind.
-        let token_path = crate::daemon::token_path();
-        if let Some(parent) = token_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let original_token: Option<Vec<u8>> = std::fs::read(&token_path).ok();
-        // Write token directly (do not call ensure_test_daemon_token which also takes the lock).
-        std::fs::write(&token_path, "test-daemon-token-746a").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
+    fn persist_keeps_existing_attestation_when_operator_token_unavailable_for_live_session() {
+        // #746 P2 / #766: a mint failure must not strip a live holder's attestation.
+        // The failure is induced in an isolated token dir so parallel tests in
+        // this binary keep a readable shared credential.
+        ensure_test_credential_tokens();
+        let shared_operator = crate::daemon::read_operator_token();
         let root = git_checkout();
         let ns_dir = root.path().join(".NeuroStrata");
         std::fs::create_dir_all(&ns_dir).unwrap();
         let canonical = super::session_attestation_canonical_root(root.path());
-        let att = super::session_attestation("NeuroStrata", "ses-live", &canonical).unwrap();
+        let att = {
+            // Mint under the shared lock: a daemon test rewriting the token
+            // file must not race this read.
+            let _g = crate::daemon::credential_file_test_lock();
+            super::session_attestation("NeuroStrata", "ses-live", &canonical).unwrap()
+        };
         std::fs::write(
             ns_dir.join("active_session.json"),
             serde_json::to_string_pretty(&json!({
@@ -26498,58 +26651,14 @@ exit 0
                 "session_id": "ses-live",
                 "task_id": "neurostrata-live",
                 "status": "in_progress",
-                "session_attestation": att,
+                "session_attestation": att.clone(),
                 "sessions": {
-                    "ses-live": {"task_id":"neurostrata-live","status":"in_progress","updated_at":1,"task_updated_at":100,"attestation":super::session_attestation("NeuroStrata","ses-live",&canonical).unwrap()}
+                    "ses-live": {"task_id":"neurostrata-live","status":"in_progress","updated_at":1,"task_updated_at":100,"attestation":att.clone()}
                 }
             }))
             .unwrap(),
         )
         .unwrap();
-
-        // Make mint unavailable without removing the file (removal poisons other tests
-        // while they hold no lock; the shared mutex is held here).
-        std::fs::write(&token_path, b"").unwrap();
-
-        struct RestoreToken {
-            path: std::path::PathBuf,
-            original: Option<Vec<u8>>,
-            restored: bool,
-        }
-        impl RestoreToken {
-            fn restore(&mut self) {
-                if self.restored {
-                    return;
-                }
-                match &self.original {
-                    Some(bytes) => {
-                        let _ = std::fs::write(&self.path, bytes);
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            let _ = std::fs::set_permissions(
-                                &self.path,
-                                std::fs::Permissions::from_mode(0o600),
-                            );
-                        }
-                    }
-                    None => {
-                        let _ = std::fs::remove_file(&self.path);
-                    }
-                }
-                self.restored = true;
-            }
-        }
-        impl Drop for RestoreToken {
-            fn drop(&mut self) {
-                self.restore();
-            }
-        }
-        let mut restore = RestoreToken {
-            path: token_path.clone(),
-            original: original_token.clone(),
-            restored: false,
-        };
 
         let active = MemoryPayload {
             content: "live".into(),
@@ -26562,45 +26671,39 @@ exit 0
         };
         let mut live = std::collections::HashSet::new();
         live.insert("ses-live".to_string());
-        super::persist_session_file_dropping_stale(
-            root.path(),
-            "NeuroStrata",
-            &[],
-            Some(("neurostrata-live", &active)),
-            &[],
-            None,
-            &live,
-            &session_home_dirs(),
+        crate::daemon::with_isolated_token_dir(|dir| {
+            // A directory at the token path fails both the create and the read.
+            std::fs::create_dir(dir.join("operator.token")).unwrap();
+            super::persist_session_file_dropping_stale(
+                root.path(),
+                "NeuroStrata",
+                &[],
+                Some(("neurostrata-live", &active)),
+                &[],
+                None,
+                &live,
+                &session_home_dirs(),
+            );
+        });
+        assert_eq!(
+            crate::daemon::read_operator_token(),
+            shared_operator,
+            "the shared operator token must be untouched"
         );
-        // Restore immediately (before assertions) so other tests are not poisoned even if we panic.
-        restore.restore();
-        // Explicit restore semantics: a pre-existing token is byte-for-byte back,
-        // and an originally absent token file is gone again (never the test token).
-        match &original_token {
-            Some(bytes) => assert_eq!(
-                &std::fs::read(&token_path).unwrap(),
-                bytes,
-                "pre-existing daemon token must be restored byte-for-byte"
-            ),
-            None => assert!(
-                !token_path.exists(),
-                "token file absent before the test must be removed again, not left as the test token"
-            ),
-        }
 
         let stored = stored_session(root.path());
         let top = stored.get("session_attestation").and_then(|v| v.as_str());
         assert_eq!(
             top,
             Some(att.as_str()),
-            "live top-level attestation must survive token-absent mint failure: {stored}"
+            "live top-level attestation must survive operator-token mint failure: {stored}"
         );
         let entry = &stored["sessions"]["ses-live"];
         let entry_att = entry.get("attestation").and_then(|v| v.as_str());
         assert_eq!(
             entry_att,
             Some(att.as_str()),
-            "live per-session attestation must survive token-absent mint failure: {entry}"
+            "live per-session attestation must survive operator-token mint failure: {entry}"
         );
     }
 
@@ -26608,7 +26711,7 @@ exit 0
     fn persist_strips_attestation_of_unverified_anti_demoted_newer_session() {
         // A-N4/P1: anti-demotion preserves a newer top-level session ENTRY, but
         // an unverified session must not keep attestation.
-        ensure_test_daemon_token();
+        ensure_test_credential_tokens();
         let root = git_checkout();
         let ns_dir = root.path().join(".NeuroStrata");
         std::fs::create_dir_all(&ns_dir).unwrap();
@@ -26682,7 +26785,7 @@ exit 0
 
     #[test]
     fn verify_session_attestation_rejects_other_session_namespace_or_root() {
-        ensure_test_daemon_token();
+        ensure_test_credential_tokens();
         let root = "/tmp/ns-attest-root";
         let a = super::session_attestation("NeuroStrata", "ses-a", root).unwrap();
         assert!(!super::verify_session_attestation(
@@ -26704,7 +26807,7 @@ exit 0
 
     #[test]
     fn persist_session_file_writes_verifiable_attestation() {
-        ensure_test_daemon_token();
+        ensure_test_credential_tokens();
         let dir = tempfile::tempdir().unwrap();
         let payload = MemoryPayload {
             content: "the work".to_string(),

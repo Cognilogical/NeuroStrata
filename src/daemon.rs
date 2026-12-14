@@ -28,6 +28,9 @@ fn token_config_dir() -> PathBuf {
     }
     #[cfg(test)]
     {
+        if let Some(dir) = TEST_TOKEN_DIR_OVERRIDE.with(|dir| dir.borrow().clone()) {
+            return dir;
+        }
         TEST_TOKEN_DIR
             .get_or_init(|| {
                 std::env::temp_dir().join(format!("neurostrata-test-token-{}", std::process::id()))
@@ -47,8 +50,50 @@ pub(crate) fn token_path() -> PathBuf {
     token_config_dir().join("daemon.token")
 }
 
+/// The operator token file's full path (DR-5): the second credential the
+/// destructive routes require, and the secret the session-attestation subkey
+/// is derived from (#766). One source of truth for the daemon and the tests
+/// that read or replace it.
+pub(crate) fn operator_token_path() -> PathBuf {
+    token_config_dir().join("operator.token")
+}
+
 #[cfg(test)]
 static TEST_TOKEN_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+// A per-thread token directory for tests that must make a credential
+// deliberately unusable (a directory at the token path, an empty file).
+// Mutating the process-wide test token dir for that would race every other
+// test in the binary that mints or verifies an attestation; the override
+// confines the damage to the calling thread and is cleared on return.
+#[cfg(test)]
+thread_local! {
+    static TEST_TOKEN_DIR_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with this thread's token directory pointed at a fresh temp dir.
+/// Nothing outside the thread sees it, and the directory is removed (and the
+/// override cleared) on return, including on panic. Sync tests only: the
+/// override lives on the thread that sets it.
+#[cfg(test)]
+pub(crate) fn with_isolated_token_dir<T>(f: impl FnOnce(&Path) -> T) -> T {
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_TOKEN_DIR_OVERRIDE.with(|dir| *dir.borrow_mut() = None);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "neurostrata-test-token-isolated-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create isolated token dir");
+    TEST_TOKEN_DIR_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(dir.clone()));
+    let _restore = Restore(dir.clone());
+    f(&dir)
+}
 
 /// A fresh token: two v4 UUIDs' raw bytes, hex-encoded (64 chars) --
 /// ~244 bits of CSPRNG entropy (122 per UUID after the version and
@@ -153,8 +198,17 @@ pub(crate) fn load_or_create_daemon_token() -> String {
 /// the operator token is a second file, not a second factor. Same-UID
 /// local processes remain trusted by design (loopback architecture).
 pub(crate) fn load_or_create_operator_token() -> String {
-    load_or_create_token_file(&token_config_dir().join("operator.token"))
+    load_or_create_token_file(&operator_token_path())
 }
+
+/// Read the operator token without creating it. The session-attestation
+/// verify path must use this: creating a fresh secret during verification
+/// could never reproduce an existing MAC and would silently retry forever,
+/// whereas a missing/empty/unreadable file must simply fail closed (#766).
+pub(crate) fn read_operator_token() -> Option<String> {
+    read_token_file("operator.token")
+}
+
 /// Read a token file's contents for a client: the trimmed value, or None
 /// when no usable token is there. Creation is the daemon's job; clients
 /// only read.
