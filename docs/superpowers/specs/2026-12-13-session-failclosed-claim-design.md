@@ -111,7 +111,11 @@ fallback.
   refuses a future-dated end); this is the accepted cost of clearing the lease
   truthfully instead of reporting `ended` over a live claim.
 - The retry re-stamps what could look like a previous-cycle end as
-  current-cycle. It rests on call-site predicates the code comment names: the
-  claim is held by this session and is live and unended. The guard's
-  previous-cycle protection targets an incoming end that may belong to an
-  older cycle, not a session ending its own current lease.
+  current-cycle, and the event carries no cycle id to tell them apart. A
+  verbatim replay of the handoff note is already dropped by the repeat/replay
+  check before the retry. For a delayed distinct-note end the residual is
+  genuinely indistinguishable from clock skew; the retry chooses to clear the
+  live lease over stranding it, and this is accepted. The retry's own
+  `Suppressed` arm is reachable only with an unreadable anchor (fail closed)
+  or if the guard's same-cycle equality changes; a no-anchor suppression
+  keeps a warn diagnostic and reports `handoff`, never `ended`.

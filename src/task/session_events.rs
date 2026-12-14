@@ -969,15 +969,18 @@ async fn note_session_tasks(
             if outcome == claim::EndOutcome::Suppressed {
                 // The event stamp predates the claim's cycle (a backward
                 // clock or a future-dated claim), so the guard refuses it.
-                // This claim is live and unended (held_claim and liveness
-                // above) and the event is its session's own end, so the end
-                // is deliberately re-stamped at the cycle anchor: the
-                // guard's "a previous-cycle incoming end never supersedes"
-                // protects an end that may belong to an older cycle, not
-                // this session's end of its own current lease. Until the
-                // clock catches up the recorded end is future-dated, which
-                // suspends the holder's revive window (revive_due); that is
-                // an accepted, documented consequence.
+                // Re-stamping at the cycle anchor is deliberate: the lease
+                // must clear, and until the clock catches up the recorded end
+                // is future-dated, which suspends the holder's revive window
+                // (revive_due) -- an accepted, documented consequence.
+                //
+                // The event carries no cycle id, so an end from an older
+                // cycle is recognisable only by its stamp or as a verbatim
+                // replay of the handoff note, and the repeat/replay check
+                // above already drops the replay. What remains is
+                // indistinguishable between clock skew and a delayed
+                // distinct-note end; this clears the live lease rather than
+                // strand it.
                 if let Some(anchor) = held.claimed_at.clone() {
                     match claim::end_claim(&mut held, EndReason::SessionEnded, &anchor, None, None)
                     {
@@ -988,20 +991,30 @@ async fn note_session_tasks(
                             anchor = %anchor,
                             "handoff end stamp predates the claim cycle; end dated at the anchor"
                         ),
+                        // The retry stamp is the anchor itself, so a readable
+                        // anchor is accepted by same-cycle equality. This arm
+                        // means the anchor is unreadable (the guard fails
+                        // closed) or the guard's equality semantics changed;
+                        // either way no end was recorded.
                         claim::EndOutcome::Suppressed => tracing::warn!(
                             session,
                             task = %task.id,
                             stamp = %at,
                             anchor = %anchor,
-                            "handoff end stamp predates the claim cycle; anchor retry also suppressed, no end recorded"
+                            "handoff end retry suppressed: anchor unreadable or guard changed; no end recorded"
                         ),
                     }
+                } else {
+                    // Unreachable today: with no stored end and a parseable
+                    // event stamp, suppression implies a readable
+                    // claimed_at. Kept as a diagnostic if that changes.
+                    tracing::warn!(
+                        session,
+                        task = %task.id,
+                        stamp = %at,
+                        "handoff end suppressed with no readable anchor; no end recorded"
+                    );
                 }
-                // No else branch: with no stored end and a parseable event
-                // stamp, end_claim suppresses only when claimed_at parses
-                // and is later than the stamp, so an anchor exists. If it
-                // ever did not, no end would be recorded and the report
-                // below says "handoff" rather than claiming a release.
             }
             claim::write_claim(task_obj_mut(&mut noted.payload), &held, None);
         }
@@ -1508,15 +1521,20 @@ mod tests {
         seen_at: &str,
     ) {
         let (vector, mut payload) = store.get(NS, id).await.unwrap().expect("task row");
-        let mut task = payload.metadata["task"]
-            .as_object()
+        // Edit the task inside the existing metadata object: rebuilding it
+        // would silently drop sibling keys a fixture carries.
+        let mut metadata = payload.metadata.as_object().cloned().unwrap_or_default();
+        let mut task = metadata
+            .get("task")
+            .and_then(Value::as_object)
             .cloned()
             .expect("task object");
         let mut c = claim::read_claim(&Value::Object(task.clone())).expect("claim");
         c.claimed_at = Some(claimed_at.to_string());
         c.seen_at = Some(seen_at.to_string());
         claim::write_claim(&mut task, &c, Some("agent"));
-        payload.metadata = json!({ "task": Value::Object(task) });
+        metadata.insert("task".into(), Value::Object(task));
+        payload.metadata = Value::Object(metadata);
         store.upsert(NS, id, vector, payload).await.unwrap();
     }
 
