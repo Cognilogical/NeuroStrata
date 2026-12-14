@@ -105,15 +105,32 @@ struct CalibrationLoad {
 /// calibration is refused (fail closed). `temperature` and `feature_schema` may
 /// be absent (defaults: 1.0 and `laya_pair_v1`) but a present field of the wrong
 /// type or out of range is an error, never silently replaced.
+/// File-reading wrapper kept for the loader unit tests; production `load()` uses
+/// `load_calibration_from_bytes` so the parsed bytes are exactly the hashed bytes.
+#[cfg(test)]
 fn load_calibration(bundle_root: &Path) -> Result<Option<CalibrationLoad>> {
     let path = bundle_root.join("calibration.json");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(anyhow!("Cannot read calibration.json: {e}")),
-    };
+    match std::fs::read(&path) {
+        Ok(bytes) => load_calibration_from_bytes(Some(&bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow!("Cannot read calibration.json: {e}")),
+    }
+}
+
+/// Parse calibration from the exact bytes whose hash was verified. The parser
+/// never re-opens the path: a file swapped or deleted after the integrity check
+/// cannot be parsed unverified, nor silently downgrade the bundle to
+/// uncalibrated (`None` is only the absence observed before the hash check).
+fn load_calibration_from_bytes(bytes: Option<&[u8]>) -> Result<Option<CalibrationLoad>> {
+    match bytes {
+        Some(bytes) => parse_calibration(bytes).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn parse_calibration(bytes: &[u8]) -> Result<CalibrationLoad> {
     let v: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| anyhow!("Bad calibration.json JSON: {e}"))?;
+        serde_json::from_slice(bytes).map_err(|e| anyhow!("Bad calibration.json JSON: {e}"))?;
     let (weights_v, bias_v, temp_v, schema_v) = if let Some(lin) = v.get("linear") {
         (
             lin.get("weights"),
@@ -188,7 +205,7 @@ fn load_calibration(bundle_root: &Path) -> Result<Option<CalibrationLoad>> {
             "calibration.json feature_schema must be {LAYA_PAIR_FEATURE_SCHEMA_V1}"
         ));
     }
-    Ok(Some(CalibrationLoad {
+    Ok(CalibrationLoad {
         cal: LinearCalibration {
             weights,
             bias,
@@ -196,7 +213,7 @@ fn load_calibration(bundle_root: &Path) -> Result<Option<CalibrationLoad>> {
             feature_schema,
         },
         temperature_explicit,
-    }))
+    })
 }
 
 /// The tokenizer a bundle supplies for pair-feature computation, when present.
@@ -383,7 +400,7 @@ impl LayaOnnxProvider {
         let stub_manifest = is_stub_manifest(&manifest);
         let stub_bytes = is_stub_onnx_bytes(&model_bytes);
         let is_stub_model = stub_manifest || stub_bytes;
-        let calibration_load = load_calibration(&canonical)?;
+        let calibration_load = load_calibration_from_bytes(calibration_bytes.as_deref())?;
         let (calibration, calibration_temperature_explicit) = match calibration_load {
             Some(load) => (Some(load.cal), load.temperature_explicit),
             None => (None, false),
@@ -2053,6 +2070,58 @@ mod tests {
         assert_eq!(cal.cal.temperature, 2.0);
         assert_eq!(cal.cal.bias, 0.5);
         assert!(cal.temperature_explicit);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_calibration_from_bytes_parses_the_verified_buffer_not_disk() {
+        // F-P2-2: the hash is checked over one buffer; the parser must consume
+        // that same buffer. A different calibration on disk proves no re-read.
+        let dir = std::env::temp_dir().join(format!("ns-laya-cal-bind-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("calibration.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "weights": [9.0, 9.0, 9.0, 9.0, 9.0, 9.0],
+                "bias": 9.0
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let verified = serde_json::to_vec(&serde_json::json!({
+            "weights": [1.0, 0.5, 0.25, 0.25, 0.1, 0.1],
+            "bias": -0.2
+        }))
+        .unwrap();
+        let cal = load_calibration_from_bytes(Some(&verified))
+            .expect("verified bytes parse")
+            .expect("calibration present");
+        assert_eq!(cal.cal.weights, [1.0f32, 0.5, 0.25, 0.25, 0.1, 0.1]);
+        assert_eq!(cal.cal.bias, -0.2f32);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_calibration_from_bytes_absence_is_not_repaired_from_disk() {
+        // F-P2-2 silent-downgrade half: when the file was absent at the verified
+        // read, a file appearing later must not be loaded unverified.
+        let dir = std::env::temp_dir().join(format!("ns-laya-cal-absent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("calibration.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "weights": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+                "bias": 0.0
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            load_calibration_from_bytes(None)
+                .expect("absence is not an error")
+                .is_none(),
+            "a calibration that was not hash-verified must never be loaded"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
