@@ -702,7 +702,7 @@ async fn _with_watch_inner(
                     },
                     {
                         "name": "neurostrata_task_create",
-                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered.",
+                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -719,6 +719,10 @@ async fn _with_watch_inner(
                                 "session_id": { "type": "string", "description": "Optional caller session id: memories this session's context already holds are left out. Without it, everything is sent." },
                                 "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets the full reply." },
                                 "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered." },
+                                "request_id": { "type": "string", "description": "Optional caller-chosen request id for this reply. Pair with pending:true to hold delivery keys until settled; resend/give back after a lost reply with forget_request. Omit for default once-per-context delivery." },
+                                "pending": { "type": "boolean", "description": "When true, record delivery keys as pending for request_id so a lost reply can be given back with forget_request or finalized with settled. Requires non-blank request_id." },
+                                "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
+                                "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] },
                                 "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way." },
                             },
                             "required": ["namespace", "title"]
@@ -726,7 +730,7 @@ async fn _with_watch_inner(
                     },
                     {
                         "name": "neurostrata_task_claim",
-                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason and holder_session_id (the holding session, as the refusal names it) takes a live claim at once: use it only when the owner says the holding session is gone. A subagent of the holding session counts as the holder. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does.",
+                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason and holder_session_id (the holding session, as the refusal names it) takes a live claim at once: use it only when the owner says the holding session is gone. A subagent of the holding session counts as the holder. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -743,6 +747,10 @@ async fn _with_watch_inner(
                                 "project_root": { "type": "string", "description": "Optional caller project root path used to capture worktree and branch scope." },
                                 "event_id": { "type": "string", "description": "Optional idempotency event ID for the claim receipt." },
                                 "stateless": { "type": "boolean", "description": "Leave nothing out of auto_retrieved_context and record nothing as delivered." },
+                                "request_id": { "type": "string", "description": "Optional caller-chosen request id for this reply. Pair with pending:true to hold delivery keys until settled; resend/give back after a lost reply with forget_request. Omit for default once-per-context delivery." },
+                                "pending": { "type": "boolean", "description": "When true, record delivery keys as pending for request_id so a lost reply can be given back with forget_request or finalized with settled. Requires non-blank request_id." },
+                                "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
+                                "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] },
                                 "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way. A repeat claim by the session that already holds the task returns no context." },
                             },
                             "required": ["id", "namespace", "assignee", "session_id"]
@@ -781,7 +789,11 @@ async fn _with_watch_inner(
                                 "include_history": { "type": "boolean", "description": "Return every note in the task's history instead of the latest five." },
                                 "session_id": { "type": "string", "description": "Optional caller session id: related rulings this session's context already holds are left out. Without it, everything is sent." },
                                 "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets the full reply." },
-                                "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered." }
+                                "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered." },
+                                "request_id": { "type": "string", "description": "Optional caller-chosen request id for this reply. Pair with pending:true to hold delivery keys until settled; resend/give back after a lost reply with forget_request. Omit for default once-per-context delivery." },
+                                "pending": { "type": "boolean", "description": "When true, record delivery keys as pending for request_id so a lost reply can be given back with forget_request or finalized with settled. Requires non-blank request_id." },
+                                "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
+                                "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] }
                             },
                             "required": ["id", "namespace"]
                         }
@@ -7462,7 +7474,7 @@ async fn get_snapshot_reading_with_delivery(
     }
     // Before the first store read, so a clear or compact during any of them
     // ends this epoch. A scope folds case, so the raw name finds it.
-    let reply_scope = delivered.open_reply(&arguments, namespace);
+    let reply_lease = delivered.open_reply(&arguments, namespace)?;
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
     let session_id =
@@ -7796,79 +7808,6 @@ async fn get_snapshot_reading_with_delivery(
             ),
         })
         .collect();
-    let delivery_plan = crate::context::delivered::plan_once(
-        &delivered,
-        reply_scope.as_ref().map(|(scope, _)| scope),
-        &delivery_items,
-        5,
-    );
-
-    // Exclude both shown and already-delivered omitted rows from the strap so
-    // a once-per-context row never reappears in the strap (spec §3.2 step 3).
-    let mut strap_exclude_ids: Vec<String> = delivery_plan
-        .show
-        .iter()
-        .map(|item| item.id.clone())
-        .collect();
-    strap_exclude_ids.extend(delivery_plan.omitted.iter().map(|item| item.id.clone()));
-
-    // Build strap candidates off the pre-truncation list.
-    let selected = select_domain_strap(&all_memories, &strap_exclude_ids, mode, &requested_slugs);
-
-    let strap_entries: Vec<Value> = selected
-        .iter()
-        .map(|r| {
-            let slug = crate::domain::domain_keys(&r.payload.metadata)
-                .into_iter()
-                .next()
-                .unwrap_or_default();
-            let prefix = if crate::attempt::is_failed_attempt(&r.payload.metadata) {
-                crate::attempt::FAILED_ATTEMPT_PREFIX
-            } else {
-                ""
-            };
-            let budget = 120usize.saturating_sub(prefix.chars().count());
-            let snippet = format!(
-                "{}{}",
-                prefix,
-                r.payload.content.chars().take(budget).collect::<String>()
-            );
-            let valid_from = r
-                .payload
-                .metadata
-                .get("valid_from")
-                .cloned()
-                .unwrap_or(Value::Null);
-            let access_count = r
-                .payload
-                .metadata
-                .get("access_count")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            serde_json::json!({
-                "id": r.id,
-                "memory_type": r.payload.memory_type,
-                "domain": slug,
-                "valid_from": valid_from,
-                "access_count": access_count,
-                "snippet": snippet,
-            })
-        })
-        .collect();
-
-    let domain_strap = if strap_entries.is_empty() {
-        format!("Domain strap [mode: {}] (0): []", mode)
-    } else {
-        match serde_json::to_string_pretty(&strap_entries) {
-            Ok(body) => format!(
-                "Domain strap [mode: {}] ({}):\n{}",
-                mode,
-                strap_entries.len(),
-                body
-            ),
-            Err(e) => format!("Domain strap [mode: {}]: unreadable ({}).", mode, e),
-        }
-    };
 
     let registered_domains_line = if registered_domains.is_empty() {
         "Registered domains (0): none".to_string()
@@ -8225,34 +8164,6 @@ async fn get_snapshot_reading_with_delivery(
             Vec::new()
         }
     };
-    let show_ids: std::collections::HashSet<String> = delivery_plan
-        .show
-        .iter()
-        .map(|item| item.id.clone())
-        .collect();
-    all_memories.retain(|r| show_ids.contains(&r.id));
-
-    let body = if all_memories.is_empty() {
-        format!("No active memories found for namespace: {}", namespace)
-    } else {
-        // Capability C: snapshot rows carry the same structured presentation
-        // and prepended banner as search/file/related rows.
-        let mut rows: Vec<serde_json::Value> = all_memories
-            .iter()
-            .filter_map(|r| serde_json::to_value(r).ok())
-            .collect();
-        for (row, source) in rows.iter_mut().zip(all_memories.iter()) {
-            if let Some(payload) = row.get_mut("payload") {
-                crate::rdf::provenance::attach_presentation(
-                    payload,
-                    &source.payload.metadata,
-                    "content",
-                );
-            }
-        }
-        serde_json::to_string_pretty(&rows)
-            .map_err(|e| format!("Internal serialization error: {}", e))?
-    };
     // Communities (N) section (§5.6): render when communities exist.
     let communities_section = if communities_rows.is_empty() {
         String::new()
@@ -8461,6 +8372,131 @@ async fn get_snapshot_reading_with_delivery(
     let readiness_section =
         crate::task::snapshot_readiness::render_readiness_section(&readiness_input);
 
+    // Plan/record under one reply turn with epoch recheck (no awaits between
+    // plan and record) so concurrent replies cannot show+record the same keys.
+    let mut stale_epoch = reply_lease
+        .as_ref()
+        .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
+    let _turn = delivered.reply_turn();
+    let delivery_plan = crate::context::delivered::plan_once(
+        &delivered,
+        reply_lease.as_ref().map(|c| &c.scope),
+        &delivery_items,
+        5,
+    );
+    #[cfg(test)]
+    if let Some(hook) = crate::task::TASK_DELIVERY_AFTER_PLAN_HOOK
+        .lock()
+        .unwrap()
+        .take()
+    {
+        hook();
+    }
+    stale_epoch = stale_epoch
+        || reply_lease
+            .as_ref()
+            .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
+    let delivery_plan = if stale_epoch {
+        crate::context::delivered::plan_once(&delivered, None, &delivery_items, 5)
+    } else {
+        delivery_plan
+    };
+
+    // Exclude both shown and already-delivered omitted rows from the strap so
+    // a once-per-context row never reappears in the strap (spec §3.2 step 3).
+    let mut strap_exclude_ids: Vec<String> = delivery_plan
+        .show
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
+    strap_exclude_ids.extend(delivery_plan.omitted.iter().map(|item| item.id.clone()));
+    let selected = select_domain_strap(&all_memories, &strap_exclude_ids, mode, &requested_slugs);
+    let strap_entries: Vec<Value> = selected
+        .iter()
+        .map(|r| {
+            let slug = crate::domain::domain_keys(&r.payload.metadata)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let prefix = if crate::attempt::is_failed_attempt(&r.payload.metadata) {
+                crate::attempt::FAILED_ATTEMPT_PREFIX
+            } else {
+                ""
+            };
+            let budget = 120usize.saturating_sub(prefix.chars().count());
+            let snippet = format!(
+                "{}{}",
+                prefix,
+                r.payload.content.chars().take(budget).collect::<String>()
+            );
+            let valid_from = r
+                .payload
+                .metadata
+                .get("valid_from")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let access_count = r
+                .payload
+                .metadata
+                .get("access_count")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            serde_json::json!({
+                "id": r.id,
+                "memory_type": r.payload.memory_type,
+                "domain": slug,
+                "valid_from": valid_from,
+                "access_count": access_count,
+                "snippet": snippet,
+            })
+        })
+        .collect();
+    let domain_strap = if strap_entries.is_empty() {
+        format!("Domain strap [mode: {}] (0): []", mode)
+    } else {
+        match serde_json::to_string_pretty(&strap_entries) {
+            Ok(s) => format!(
+                "Domain strap [mode: {}] ({}):\n{}",
+                mode,
+                strap_entries.len(),
+                s
+            ),
+            Err(e) => format!("Domain strap [mode: {}]: unreadable ({}).", mode, e),
+        }
+    };
+
+    let show_ids: std::collections::HashSet<String> = delivery_plan
+        .show
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
+    let shown_memories: Vec<_> = all_memories
+        .iter()
+        .filter(|r| show_ids.contains(&r.id))
+        .cloned()
+        .collect();
+    let body = if shown_memories.is_empty() {
+        format!("No active memories found for namespace: {}", namespace)
+    } else {
+        // Capability C: snapshot rows carry the same structured presentation
+        // and prepended banner as search/file/related rows.
+        let mut rows: Vec<serde_json::Value> = shown_memories
+            .iter()
+            .filter_map(|r| serde_json::to_value(r).ok())
+            .collect();
+        for (row, source) in rows.iter_mut().zip(shown_memories.iter()) {
+            if let Some(payload) = row.get_mut("payload") {
+                crate::rdf::provenance::attach_presentation(
+                    payload,
+                    &source.payload.metadata,
+                    "content",
+                );
+            }
+        }
+        serde_json::to_string_pretty(&rows)
+            .map_err(|e| format!("Internal serialization error: {}", e))?
+    };
+
     let mut parts: Vec<String> = vec![task_head.to_string()];
     if !handoffs_line.is_empty() {
         parts.push(handoffs_line);
@@ -8519,8 +8555,16 @@ async fn get_snapshot_reading_with_delivery(
         Some(hint) => format!("{snapshot}\n{hint}"),
         None => snapshot,
     };
-    if let Some((scope, epoch)) = &reply_scope {
-        delivered.record(scope, Some(*epoch), None, false, &delivery_plan.keys);
+    if !stale_epoch {
+        if let Some(lease) = &reply_lease {
+            delivered.record(
+                &lease.scope,
+                Some(lease.epoch),
+                lease.request.as_deref(),
+                lease.pending,
+                &delivery_plan.keys,
+            );
+        }
     }
     Ok(out)
 }
@@ -25559,6 +25603,68 @@ mod tests {
             );
         }
         assert!(!line.contains("\"id\": \"6\""), "id 6 not omitted: {line}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn snapshot_concurrent_same_scope_does_not_duplicate_delivery() {
+        let (store, ids) = store_with_six_ranked_rows("probe", false).await;
+        let delivered = reported_ledger();
+        let args = serde_json::json!({"namespace": "probe", "session_id": "sess-a"});
+        crate::task::set_task_delivery_after_plan_hook(|| {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        });
+        let store_a = store.clone();
+        let delivered_a = delivered.clone();
+        let args_a = args.clone();
+        let mut first =
+            tokio::spawn(
+                async move { get_snapshot_with_delivery(args_a, store_a, delivered_a).await },
+            );
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let store_b = store.clone();
+        let delivered_b = delivered.clone();
+        let args_b = args.clone();
+        let mut second =
+            tokio::spawn(
+                async move { get_snapshot_with_delivery(args_b, store_b, delivered_b).await },
+            );
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(
+            !second.is_finished(),
+            "second snapshot must wait while reply_turn is held across planning"
+        );
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), &mut first)
+            .await
+            .expect("first snapshot should finish")
+            .expect("join")
+            .expect("first");
+        let second = tokio::time::timeout(std::time::Duration::from_secs(10), &mut second)
+            .await
+            .expect("second snapshot should finish")
+            .expect("join")
+            .expect("second");
+        let shown = |text: &str| {
+            ids[..5]
+                .iter()
+                .filter(|id| text.contains(&format!("\"id\": \"{}\"", id)))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let first_shown = shown(&first);
+        let second_shown = shown(&second);
+        assert_eq!(
+            first_shown,
+            ids[..5].to_vec(),
+            "first snapshot should show top-5: {first}"
+        );
+        assert!(
+            second_shown.is_empty(),
+            "second same-scope snapshot must not duplicate delivered keys; second showed {second_shown:?}\nFIRST:\n{first}\nSECOND:\n{second}"
+        );
+        assert!(
+            second.contains("### Already delivered (5):"),
+            "second should report delivered keys: {second}"
+        );
     }
 
     #[tokio::test]
