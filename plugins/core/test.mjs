@@ -168,6 +168,10 @@ import {
   prefetchMemoriesForFiles,
   formatFileTouchRecallBlocks,
   pendingPrefetchCountForTesting,
+  pendingPrefetchCountForSessionForTesting,
+  pendingPrefetchRefusalCountForTesting,
+  pendingPrefetchLimitsForTesting,
+  seedOversizePendingPrefetchForTesting,
   extractFilePaths,
   cachedTaskInjection,
   cachedSubagentPromptByTask,
@@ -1898,6 +1902,237 @@ describe('file touch through context_plan', () => {
       resetSessionEpoch('s4')
       assert.equal(pendingPrefetchCountForTesting(), 0)
     } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('bounds the pending pool per session, never evicting another session', async () => {
+    const { server, counters } = await touchDaemon({ ledger: new Map() })
+    try {
+      // Each session's first touch leaves one pending entry. A global
+      // oldest-first eviction drops s-0's only entry once the 65th session
+      // inserts; a per-session bound has nothing to evict.
+      const recalls = []
+      for (let i = 0; i < 65; i++) {
+        const [recall] = await prefetchMemoriesForFiles(
+          'pref-ns',
+          [`src/session-${i}.ts`],
+          { sessionId: `s-${i}` }
+        )
+        recalls.push(recall)
+      }
+      assert.equal(
+        pendingPrefetchCountForTesting(),
+        65,
+        'every session keeps its own entry'
+      )
+      await restorePrefetchDelivery('pref-ns', [recalls[0]])
+      const back = counters.contextPlanArgs.at(-1)
+      assert.equal(back.session_id, 's-0')
+      assert.deepEqual(
+        back.forget_request,
+        [recalls[0].request],
+        'another session must not evict the oldest session entry'
+      )
+    } finally {
+      for (let i = 0; i < 65; i++) incrementSessionEpoch(`s-${i}`)
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('bounds the pending pool across sessions without emptying any session', async () => {
+    // No ledger: the mock would dedup the same delivery_key within a session
+    // and never produce the entries needed to cross the aggregate cap.
+    const { server, counters } = await touchDaemon()
+    const { perSession, total } = pendingPrefetchLimitsForTesting()
+    const sessionCount = Math.ceil(total / perSession) + 1
+    const sessions = Array.from(
+      { length: sessionCount },
+      (_, i) => `flood-${i}`
+    )
+    try {
+      // Enough sessions at the per-session cap to cross the aggregate cap:
+      // the global bound must shed entries without draining a whole session.
+      const lastRecalls = []
+      for (const sid of sessions) {
+        let recall
+        for (let i = 0; i < perSession + 1; i++) {
+          ;[recall] = await prefetchMemoriesForFiles(
+            'pref-ns',
+            [`src/${sid}-${i}.ts`],
+            { sessionId: sid }
+          )
+        }
+        lastRecalls.push([sid, recall])
+      }
+      assert.equal(
+        pendingPrefetchCountForTesting(),
+        total,
+        `aggregate bound is ${total} across all sessions`
+      )
+      // Each session keeps its most recent undelivered recall: eviction
+      // takes from the largest holder, so a flood cannot steal another
+      // session's only/most-recent recall.
+      for (const [sid, recall] of lastRecalls) {
+        await restorePrefetchDelivery('pref-ns', [recall])
+        const back = counters.contextPlanArgs.at(-1)
+        assert.equal(back.session_id, sid, `lost give-back for ${sid}`)
+        assert.deepEqual(back.forget_request, [recall.request])
+      }
+    } finally {
+      for (const sid of sessions) incrementSessionEpoch(sid)
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('keeps a quiet session single recall when a flood hits the aggregate cap', async () => {
+    const { server, counters } = await touchDaemon()
+    const { perSession, total } = pendingPrefetchLimitsForTesting()
+    const floodSessions = Math.ceil(total / perSession)
+    try {
+      // Quiet session records one recall first; then other sessions flood the
+      // aggregate cap. Eviction must take from the largest holder and never a
+      // session's last entry, so the quiet session's only recall survives.
+      const [quietRecall] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/quiet.ts'],
+        { sessionId: 'quiet' }
+      )
+      assert.ok(quietRecall)
+      for (let s = 0; s < floodSessions; s++) {
+        for (let i = 0; i < perSession; i++) {
+          await prefetchMemoriesForFiles('pref-ns', [`src/f-${s}-${i}.ts`], {
+            sessionId: `flood-${s}`,
+          })
+        }
+      }
+      assert.equal(
+        pendingPrefetchCountForTesting(),
+        total,
+        `aggregate bound is ${total} across all sessions`
+      )
+      await restorePrefetchDelivery('pref-ns', [quietRecall])
+      const back = counters.contextPlanArgs.at(-1)
+      assert.equal(back.session_id, 'quiet')
+      assert.deepEqual(
+        back.forget_request,
+        [quietRecall.request],
+        'quiet session single recall must survive flood eviction'
+      )
+    } finally {
+      incrementSessionEpoch('quiet')
+      for (let s = 0; s < 8; s++) incrementSessionEpoch(`flood-${s}`)
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('refuses an incoming insert when every session holds only its last entry', async () => {
+    const { server, counters } = await touchDaemon()
+    const { total } = pendingPrefetchLimitsForTesting()
+    const sessions = Array.from({ length: total + 1 }, (_, i) => `solo-${i}`)
+    try {
+      const recalls = []
+      for (const sid of sessions) {
+        const [recall] = await prefetchMemoriesForFiles(
+          'pref-ns',
+          [`src/${sid}.ts`],
+          { sessionId: sid }
+        )
+        recalls.push([sid, recall])
+      }
+      assert.equal(
+        pendingPrefetchCountForTesting(),
+        total,
+        'aggregate bound holds without evicting any last entry'
+      )
+      assert.equal(
+        pendingPrefetchRefusalCountForTesting(),
+        1,
+        'the refused insert is counted, not silently dropped'
+      )
+      // Exact survivor identity: first `total` singletons remain; incoming
+      // one is refused.
+      const restoredSessions = new Set()
+      for (const [sid, recall] of recalls) {
+        const before = counters.contextPlanArgs.length
+        await restorePrefetchDelivery('pref-ns', [recall])
+        const after = counters.contextPlanArgs.length
+        if (after > before) {
+          const back = counters.contextPlanArgs.at(-1)
+          assert.equal(back.session_id, sid, `wrong session restored for ${sid}`)
+          assert.deepEqual(back.forget_request, [recall.request])
+          restoredSessions.add(sid)
+        }
+      }
+      const expectedSurvivors = new Set(sessions.slice(0, total))
+      assert.deepEqual(
+        [...restoredSessions].sort(),
+        [...expectedSurvivors].sort(),
+        'exact survivor identity must be the first singleton sessions'
+      )
+      assert.equal(
+        restoredSessions.has(`solo-${total}`),
+        false,
+        'the refused session must never deliver'
+      )
+      // Pop semantics: all survivors consumed; refused entry was never stored.
+      assert.equal(pendingPrefetchCountForTesting(), 0, 'all survivors popped')
+      const before = counters.contextPlanArgs.length
+      await restorePrefetchDelivery('pref-ns', [recalls.at(-1)[1]])
+      assert.equal(
+        counters.contextPlanArgs.length,
+        before,
+        'refused incoming singleton must not deliver on restore (pop)'
+      )
+      // Count/peek semantics: still absent after failed restore attempt.
+      assert.equal(pendingPrefetchCountForTesting(), 0, 'refused singleton remains absent')
+    } finally {
+      for (const sid of sessions) incrementSessionEpoch(sid)
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('keeps a real __default__ session out of the sessionless reset bucket', async () => {
+    const { server } = await touchDaemon()
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/default-session.ts'], {
+        sessionId: '__default__',
+      })
+      assert.equal(pendingPrefetchCountForSessionForTesting('__default__'), 1)
+      incrementSessionEpoch(undefined)
+      assert.equal(
+        pendingPrefetchCountForSessionForTesting('__default__'),
+        1,
+        'a sessionless reset must not clear a real __default__ session'
+      )
+    } finally {
+      incrementSessionEpoch('__default__')
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('restores the per-session bound from an oversize prestate in one insert', async () => {
+    const { server } = await touchDaemon()
+    const { perSession } = pendingPrefetchLimitsForTesting()
+    try {
+      seedOversizePendingPrefetchForTesting('oversize', perSession + 5)
+      await prefetchMemoriesForFiles('pref-ns', ['src/oversize.ts'], {
+        sessionId: 'oversize',
+      })
+      assert.equal(
+        pendingPrefetchCountForSessionForTesting('oversize'),
+        perSession,
+        'an oversize prestate must be corrected to the bound, not by one'
+      )
+      assert.ok(pendingPrefetchCountForTesting() <= perSession)
+    } finally {
+      incrementSessionEpoch('oversize')
       server.close()
       resetModuleState()
     }
@@ -11841,6 +12076,31 @@ describe('PR #435 regression tests', () => {
       )
       const afterSynthetic = await loadWorkingSet(scope)
       assert.deepEqual(afterSynthetic.recent_event_ids, [hostId])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('records fallback-shaped ids that do not match the producer template', async () => {
+    const root = canonicalTempDir('ns-core-ws-fallback-shape-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope, { turn_seq: 0 }))
+      const malformed = [
+        ':PostToolUse:fallback:0123456789abcdef',
+        'opencode::fallback:0123456789abcdef',
+        'opencode:PostToolUse:fallback:',
+        'opencode:PostToolUse:fallback:not-hex',
+        'opencode:PostToolUse:fallback:0123456789abcdeZ'
+      ]
+      for (const [i, id] of malformed.entries()) {
+        await runWorkingSetTurnBoundary(scope, id, `turn-m${i}`)
+        const state = await loadWorkingSet(scope)
+        assert.ok(
+          state.recent_event_ids.includes(id),
+          `${id} is not the producer's synthetic shape and must be recorded`
+        )
+      }
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

@@ -997,6 +997,18 @@ export declare function getTrackingState(worktree?: string | null): {
 export declare const DAEMON_MEMORY_ADVICE_MARKER = "NEUROSTRATA_ADVICE[daemon_memory]";
 /** Undelivered file-touch entries the plugin still holds. */
 export declare function pendingPrefetchCountForTesting(): number;
+/** Undelivered entries held for one session (symbol bucket for sessionless). */
+export declare function pendingPrefetchCountForSessionForTesting(sessionId: string | null): number;
+/** New touches refused because every session held only its last entry. */
+export declare function pendingPrefetchRefusalCountForTesting(): number;
+/** The pool's bounds, so tests derive from them instead of hardcoding. */
+export declare function pendingPrefetchLimitsForTesting(): {
+    perSession: number;
+    total: number;
+};
+/** Test-only: seeds an oversize prestate through the same index the live
+ *  pool uses, so the next insert must restore the invariant. */
+export declare function seedOversizePendingPrefetchForTesting(sessionId: string, count: number): void;
 export declare function resetAdvisoryStateForTesting(): void;
 /** Drain the live client's pending advisory (if any). Returns-and-clears. */
 export declare function flushPendingDaemonAdvisory(): string | null;
