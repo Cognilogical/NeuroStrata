@@ -237,12 +237,15 @@ mod tests {
         assert_eq!(row_read_retry_delay(usize::MAX), Duration::from_millis(200));
     }
 
-    #[tokio::test]
+    /// Paused time: any sleep advances virtual time, so exact zero proves
+    /// fail-fast neither retries nor sleeps. Counts alone cannot see a sleep.
+    #[tokio::test(start_paused = true)]
     async fn fail_fast_row_read_does_not_retry_or_sleep() {
         let store = Arc::new(crate::guard::testkit::MockStore::new());
         store.set_active_sources(vec![("src/a.rs".to_string(), 1)]);
         let reads = Arc::new(AtomicUsize::new(0));
         let reads_seen = Arc::clone(&reads);
+        let started = tokio::time::Instant::now();
         let err = bracket_generation_rows(
             store.as_ref(),
             "ns",
@@ -259,6 +262,7 @@ mod tests {
         )
         .await
         .expect_err("fail-fast must surface the row-read error");
+        let elapsed = started.elapsed();
         match err {
             BracketFailure::RowRead {
                 attempts,
@@ -271,6 +275,11 @@ mod tests {
             other => panic!("expected RowRead, got {other:?}"),
         }
         assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            elapsed,
+            Duration::ZERO,
+            "fail-fast must not sleep; any sleep would advance paused time"
+        );
     }
 
     /// Paused time advances exactly by the sleeps that actually run, so these
