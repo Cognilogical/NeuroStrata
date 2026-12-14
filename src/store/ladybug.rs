@@ -9730,8 +9730,6 @@ fn active_generations_checked(
     Ok(gens)
 }
 
-/// Row-pinned active-generation snapshot for ABA-safe bracketing.
-///
 /// Parse one snapshot generation, failing closed on anything that is not a
 /// plain integer: a non-numeric string, a typed NULL, or a value wider than
 /// i64. Never defaults to zero, which would disable the ABA check.
@@ -9743,6 +9741,8 @@ fn snapshot_generation_of(value: &lbug::Value, namespace: &str) -> Result<i64> {
     })
 }
 
+/// Row-pinned active-generation snapshot for ABA-safe bracketing.
+///
 /// Returns sorted `(source_key, active_generation, publication_version)` rows.
 /// `publication_version` changes on every write that moves the IngestGeneration
 /// active pointer (publish, advance CAS, rollback/abort restore, and a recovery
@@ -9784,11 +9784,11 @@ fn active_generation_snapshot_of(
             continue;
         }
         // Typed first: a NULL column is NULL regardless of how it formats. The
-        // string checks remain as defense for a literal key named "null" (no
-        // real source is) and for a store that renders NULL as text.
+        // empty key is the only other missing form; a source literally named
+        // "null" in any case is a legitimate name, not a missing value.
         let source_is_null = matches!(&row[0], lbug::Value::Null(_));
         let source_key = format!("{}", row[0]);
-        if source_is_null || source_key.is_empty() || source_key.eq_ignore_ascii_case("null") {
+        if source_is_null || source_key.is_empty() {
             anyhow::bail!(
                 "active-generation snapshot has a missing source_key for generation {generation} in namespace '{namespace}': {:?}",
                 row[0]
@@ -60793,13 +60793,16 @@ mod store_migration {
             .unwrap();
         let pointer =
             escape_ladybug_string(&crate::parser::ingest::generation_key("alpha", source));
+        let healthy = store.active_generation_snapshot("alpha").await.unwrap();
+        assert_eq!(healthy.len(), 1);
+        assert_eq!(healthy[0].1, first);
 
         for corrupt in ["NULL", "-3"] {
-            let pointer = pointer.clone();
+            let p = pointer.clone();
             store
                 .with_conn(move |conn| {
                     conn.query(&format!(
-                        "MATCH (g:IngestGeneration {{id: '{pointer}'}}) SET g.active_generation = {corrupt}"
+                        "MATCH (g:IngestGeneration {{id: '{p}'}}) SET g.active_generation = {corrupt}"
                     ))?;
                     Ok(())
                 })
@@ -60812,6 +60815,24 @@ mod store_migration {
             assert!(
                 error.to_string().contains("active_generation"),
                 "the error names the corrupt column: {error}"
+            );
+
+            // Restore and prove the snapshot recovers end-to-end, not just in
+            // the scalar helper: the corrupt row is repaired, not stuck.
+            let p = pointer.clone();
+            store
+                .with_conn(move |conn| {
+                    conn.query(&format!(
+                        "MATCH (g:IngestGeneration {{id: '{p}'}}) SET g.active_generation = {first}"
+                    ))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                store.active_generation_snapshot("alpha").await.unwrap(),
+                healthy,
+                "restoring the generation makes the snapshot healthy again ({corrupt})"
             );
         }
 
@@ -60880,9 +60901,9 @@ mod store_migration {
         assert_eq!(healthy.len(), 1);
         assert_eq!(healthy[0].0, source);
         assert_eq!(healthy[0].1, first);
-        // NULL exercises the typed check; '' is how a NULL formats; 'null' and
-        // 'NULL' are the literal string forms the stringly check claimed.
-        for corrupt in ["NULL", "''", "'null'", "'NULL'"] {
+        // NULL exercises the typed check; '' is how a NULL formats. A source
+        // literally named "null"/"Null" is legitimate and is pinned below.
+        for corrupt in ["NULL", "''"] {
             let p = pointer.clone();
             store
                 .with_conn(move |conn| {
@@ -60919,6 +60940,26 @@ mod store_migration {
                 "restoring the source_key makes the snapshot healthy again ({corrupt})"
             );
         }
+
+        // Only a typed NULL or an empty key is missing. A source literally
+        // named "Null" is a legitimate name; denying it would be a production
+        // behaviour change caused by matching on spelling instead of type.
+        let p = pointer.clone();
+        store
+            .with_conn(move |conn| {
+                conn.query(&format!(
+                    "MATCH (g:IngestGeneration {{id: '{p}'}}) SET g.source_key = 'Null'"
+                ))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let named = store.active_generation_snapshot("alpha").await.unwrap();
+        assert_eq!(named.len(), 1);
+        assert_eq!(
+            named[0].0, "Null",
+            "a source named Null is legitimate, not a missing key"
+        );
     }
 
     /// A corrupt source is never silently dropped from a mixed snapshot: with
