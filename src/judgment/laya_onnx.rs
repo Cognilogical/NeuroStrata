@@ -16,17 +16,14 @@ use tokenizers::Tokenizer;
 use crate::judgment::{DuplicateJudgment, JudgmentProvider};
 use crate::traits::{MemoryPayload, SearchResult};
 
-/// Size cap below which ONNX bytes cannot be a real exported Laya graph.
-pub const LAYA_MAX_STUB_BYTES: usize = 256;
-/// Marker embedded in the legacy compact validation stub graph.
-pub const LAYA_STUB_MARKER: &[u8] = b"builtin-graph";
 /// Maximum absolute value allowed for a calibration weight or bias.
 pub const MAX_CALIBRATION_ABS: f32 = 1_000.0;
 /// Maximum allowed calibration temperature (must also be finite and > 0).
 pub const MAX_CALIBRATION_TEMPERATURE: f32 = 100.0;
 
-/// Legacy compact stub graph (128 bytes, `builtin-graph` marker) kept only
-/// for stub detection and tests. It lives here, not in `learning`, so the
+/// Legacy compact stub graph kept only for tests. It is intentionally not a
+/// structurally valid Laya pair-scoring graph (missing opset/metadata contract)
+/// so structural validation rejects it. It lives here, not in `learning`, so the
 /// production dependency stays one-way (`learning` -> `judgment`);
 /// `learning::trainer` re-exports it for its fixtures.
 pub fn builtin_onnx_model_bytes() -> Vec<u8> {
@@ -66,18 +63,154 @@ pub struct LinearCalibration {
     pub feature_schema: String,
 }
 
-/// Returns true when ONNX bytes are the known compact validation stub / too
-/// small to be a real exported Laya graph.
+#[derive(Default)]
+struct ProtoFields<'a> {
+    varint_fields: Vec<u32>,
+    len_fields: Vec<(u32, &'a [u8])>,
+}
+
+impl<'a> ProtoFields<'a> {
+    fn has_varint(&self, n: u32) -> bool {
+        self.varint_fields.contains(&n)
+    }
+    fn has_len_field(&self, n: u32) -> bool {
+        self.len_fields.iter().any(|(f, _)| *f == n)
+    }
+    fn first_len_field(&self, n: u32) -> Option<&'a [u8]> {
+        self.len_fields
+            .iter()
+            .find(|(f, _)| *f == n)
+            .map(|(_, b)| *b)
+    }
+    fn count_len_field(&self, n: u32) -> usize {
+        self.len_fields.iter().filter(|(f, _)| *f == n).count()
+    }
+    fn all_len_fields(&self, n: u32) -> impl Iterator<Item = &'a [u8]> + '_ {
+        self.len_fields
+            .iter()
+            .filter(move |(f, _)| *f == n)
+            .map(|(_, b)| *b)
+    }
+}
+
+fn read_varint(buf: &[u8]) -> Option<(u64, &[u8])> {
+    let mut val: u64 = 0;
+    for i in 0..10 {
+        let b = *buf.get(i)?;
+        val |= ((b & 0x7f) as u64) << (i * 7);
+        if b & 0x80 == 0 {
+            return Some((val, &buf[i + 1..]));
+        }
+    }
+    None
+}
+
+fn scan_proto_fields(mut buf: &[u8]) -> std::result::Result<ProtoFields<'_>, String> {
+    let mut out = ProtoFields::default();
+    while !buf.is_empty() {
+        let (tag, rest) = read_varint(buf).ok_or_else(|| "truncated tag".to_string())?;
+        buf = rest;
+        let field = (tag >> 3) as u32;
+        let wire = (tag & 7) as u8;
+        if field == 0 {
+            return Err("invalid field 0".to_string());
+        }
+        match wire {
+            0 => {
+                let (_, rest) = read_varint(buf).ok_or_else(|| "truncated varint".to_string())?;
+                out.varint_fields.push(field);
+                buf = rest;
+            }
+            1 => {
+                if buf.len() < 8 {
+                    return Err("truncated fixed64".to_string());
+                }
+                buf = &buf[8..];
+            }
+            2 => {
+                let (len, rest) = read_varint(buf).ok_or_else(|| "truncated length".to_string())?;
+                let len = usize::try_from(len).map_err(|_| "length overflow".to_string())?;
+                if rest.len() < len {
+                    return Err("truncated length-delimited field".to_string());
+                }
+                out.len_fields.push((field, &rest[..len]));
+                buf = &rest[len..];
+            }
+            5 => {
+                if buf.len() < 4 {
+                    return Err("truncated fixed32".to_string());
+                }
+                buf = &buf[4..];
+            }
+            _ => return Err(format!("unsupported wire type {wire}")),
+        }
+    }
+    Ok(out)
+}
+
+/// Validate that ONNX bytes are a structurally valid Laya pair-scoring graph.
+/// Fail closed: malformed/truncated/unknown structure is rejected.
+pub fn validate_laya_onnx_graph_structure(bytes: &[u8]) -> Result<()> {
+    let top = scan_proto_fields(bytes).map_err(|e| anyhow!("invalid ONNX protobuf: {e}"))?;
+    if !top.has_varint(1) {
+        return Err(anyhow!("ONNX model missing ir_version"));
+    }
+    if !top.has_len_field(8) {
+        return Err(anyhow!("ONNX model missing opset_import"));
+    }
+    let graph_bytes = top
+        .first_len_field(7)
+        .ok_or_else(|| anyhow!("ONNX model missing graph"))?;
+    let graph =
+        scan_proto_fields(graph_bytes).map_err(|e| anyhow!("invalid ONNX graph protobuf: {e}"))?;
+    let node_count = graph.count_len_field(1);
+    let input_count = graph.count_len_field(11);
+    let output_count = graph.count_len_field(12);
+    if node_count < 1 || input_count < 1 || output_count < 1 {
+        return Err(anyhow!(
+            "ONNX graph missing required structure (nodes={node_count}, inputs={input_count}, outputs={output_count})"
+        ));
+    }
+    if graph
+        .first_len_field(2)
+        .map(|b| b.is_empty())
+        .unwrap_or(true)
+    {
+        return Err(anyhow!("ONNX graph missing name"));
+    }
+    let mut saw_schema = false;
+    for entry_bytes in top.all_len_fields(14) {
+        let entry = scan_proto_fields(entry_bytes)
+            .map_err(|e| anyhow!("invalid ONNX metadata_props: {e}"))?;
+        let key = entry
+            .first_len_field(1)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or("");
+        let val = entry
+            .first_len_field(2)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or("");
+        if key == "feature_schema" {
+            if val != "laya_pair_v1" {
+                return Err(anyhow!(
+                    "ONNX metadata feature_schema must be laya_pair_v1, got {val:?}"
+                ));
+            }
+            saw_schema = true;
+        }
+    }
+    if !saw_schema {
+        return Err(anyhow!(
+            "ONNX model missing metadata_props feature_schema=laya_pair_v1"
+        ));
+    }
+    Ok(())
+}
+
+/// Returns true when ONNX bytes are not a structurally valid Laya graph
+/// (stub, malformed, truncated, or missing required graph contract).
 pub fn is_stub_onnx_bytes(bytes: &[u8]) -> bool {
-    if bytes.len() <= LAYA_MAX_STUB_BYTES {
-        return true;
-    }
-    if bytes == builtin_onnx_model_bytes().as_slice() {
-        return true;
-    }
-    bytes
-        .windows(LAYA_STUB_MARKER.len())
-        .any(|w| w == LAYA_STUB_MARKER)
+    validate_laya_onnx_graph_structure(bytes).is_err()
 }
 
 /// Returns true when a bundle manifest declares (or phrases) a stub export.
@@ -340,13 +473,39 @@ impl LayaOnnxProvider {
         // judge the same artifact.
         let model_bytes =
             std::fs::read(&model_path).map_err(|e| anyhow!(format!("Cannot read model: {e}")))?;
-        if let Some(expected_sha) = manifest.get("model_sha256").and_then(|x| x.as_str()) {
+        let anchor_path = canonical.join("model.onnx.sha256");
+        let anchor_sha = std::fs::read_to_string(&anchor_path)
+            .map_err(|e| {
+                anyhow!(
+                    "Cannot read external model SHA-256 anchor {}: {e}",
+                    anchor_path.display()
+                )
+            })?
+            .trim()
+            .to_string();
+        if anchor_sha.is_empty() {
+            return Err(anyhow!("External model SHA-256 anchor is empty"));
+        }
+        let manifest_sha = manifest
+            .get("model_sha256")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                anyhow!("Manifest missing model_sha256; pinned external anchor required")
+            })?;
+        if !manifest_sha.eq_ignore_ascii_case(&anchor_sha) {
+            return Err(anyhow!(
+                "Manifest model_sha256 does not match pinned external anchor"
+            ));
+        }
+        {
             use sha2::{Digest, Sha256};
-            let mut hasher = Sha256::new();
-            hasher.update(&model_bytes);
-            let actual = hex::encode(hasher.finalize());
-            if !actual.eq_ignore_ascii_case(expected_sha) {
-                return Err(anyhow!("Manifest SHA-256 mismatch for model.onnx"));
+            let actual = hex::encode(Sha256::digest(&model_bytes));
+            if !actual.eq_ignore_ascii_case(&anchor_sha) {
+                return Err(anyhow!(
+                    "Model SHA-256 mismatch against pinned external anchor"
+                ));
             }
         }
 
@@ -1140,7 +1299,7 @@ fn tokenize_content(
         match tok.encode(content, false) {
             Ok(encoded) => {
                 for token_id in encoded.get_ids() {
-                    ids.insert(*token_id as u32);
+                    ids.insert(*token_id);
                 }
                 return ids;
             }
@@ -1359,14 +1518,15 @@ mod tests {
         let dir = std::env::temp_dir().join("ns-laya-bundle");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let manifest = serde_json::json!({"embedder_id": "laya", "model_version": "v1"});
+        let model = b"fake";
+        let manifest = serde_json::json!({"embedder_id": "laya", "model_version": "v1", "model_sha256": sha256_hex(model)});
         std::fs::write(
             dir.join("manifest.json"),
             serde_json::to_string(&manifest).unwrap(),
         )
         .unwrap();
-        // Place a model.onnx file so the judge enters the inference branch
-        std::fs::write(dir.join("model.onnx"), b"fake").unwrap();
+        std::fs::write(dir.join("model.onnx"), model).unwrap();
+        std::fs::write(dir.join("model.onnx.sha256"), sha256_hex(model)).unwrap();
         if let Ok(p) = LayaOnnxProvider::load(&dir, sem) {
             // With a present model and non-empty candidates, must error (not fake 0.75).
             let mem = MemoryPayload {
@@ -1403,14 +1563,15 @@ mod tests {
             let dir = std::env::temp_dir().join("ns-laya-health-check");
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let manifest = serde_json::json!({"embedder_id": "laya", "model_version": "v1"});
+            let model = b"fake";
+            let manifest = serde_json::json!({"embedder_id": "laya", "model_version": "v1", "model_sha256": sha256_hex(model)});
             std::fs::write(
                 dir.join("manifest.json"),
                 serde_json::to_string(&manifest).unwrap(),
             )
             .unwrap();
-            // Place model.onnx file
-            std::fs::write(dir.join("model.onnx"), b"fake").unwrap();
+            std::fs::write(dir.join("model.onnx"), model).unwrap();
+            std::fs::write(dir.join("model.onnx.sha256"), sha256_hex(model)).unwrap();
             // With fake model, session creation will fail -> health_check false
             let p =
                 LayaOnnxProvider::load(&dir, sem).expect("bundle with manifest and model loads");
@@ -1426,13 +1587,15 @@ mod tests {
             let dir = std::env::temp_dir().join("ns-laya-ready");
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let manifest = serde_json::json!({"embedder_id": "laya", "model_version": "v1"});
+            let model = b"fake";
+            let manifest = serde_json::json!({"embedder_id": "laya", "model_version": "v1", "model_sha256": sha256_hex(model)});
             std::fs::write(
                 dir.join("manifest.json"),
                 serde_json::to_string(&manifest).unwrap(),
             )
             .unwrap();
-            std::fs::write(dir.join("model.onnx"), b"fake").unwrap();
+            std::fs::write(dir.join("model.onnx"), model).unwrap();
+            std::fs::write(dir.join("model.onnx.sha256"), sha256_hex(model)).unwrap();
             let p =
                 LayaOnnxProvider::load(&dir, sem).expect("bundle with manifest and model loads");
             assert_eq!(p.state(), RuntimeState::Unavailable); // fake model fails session creation
@@ -1475,15 +1638,12 @@ mod tests {
     async fn laya_load_uses_declared_bundle_version() {
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let dir = std::env::temp_dir().join(format!("ns-laya-bundlever-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let manifest =
-            serde_json::json!({"embedder_id": "laya", "bundle_version": "0.4.14-bridge"});
-        std::fs::write(
-            dir.join("manifest.json"),
-            serde_json::to_string(&manifest).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(dir.join("model.onnx"), b"fake").unwrap();
+        test_bundle(
+            &dir,
+            serde_json::json!({"embedder_id": "laya", "bundle_version": "0.4.14-bridge"}),
+            b"fake",
+            None,
+        );
         let p =
             LayaOnnxProvider::load(&dir, sem).expect("bundle with declared bundle_version loads");
         assert_eq!(
@@ -1498,25 +1658,18 @@ mod tests {
     async fn laya_reports_promoted_candidate_identity() {
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let dir = std::env::temp_dir().join(format!("ns-laya-promoted-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        // Promotion records `model_version` as active; a different declared
-        // bundle_version must not leave the promoted bundle shadow-only.
-        let manifest = serde_json::json!({
-            "embedder_id": "laya",
-            "bundle_version": "0.4.14-bridge",
-            "model_version": "candidate-7",
-            "calibration_tier": "GoldShipped"
-        });
-        std::fs::write(
-            dir.join("manifest.json"),
-            serde_json::to_string(&manifest).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("model.onnx"),
-            crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0),
-        )
-        .unwrap();
+        let model = crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        test_bundle(
+            &dir,
+            serde_json::json!({
+                "embedder_id": "laya",
+                "bundle_version": "0.4.14-bridge",
+                "model_version": "candidate-7",
+                "calibration_tier": "GoldShipped"
+            }),
+            &model,
+            None,
+        );
         let p = LayaOnnxProvider::load(&dir, sem).expect("promoted bundle loads");
         assert_eq!(p.model_version(), "candidate-7");
         assert!(p.may_block(Some("candidate-7"), true));
@@ -1555,18 +1708,26 @@ mod tests {
     }
 
     /// Build a local `.tar.gz` bundle plus registry so fetch tests never
-    /// touch the network. The archive always carries manifest + model.onnx.
+    /// touch the network. The archive carries manifest + model + external sha256 anchor.
     fn local_registry_with_bundle(root: &Path, manifest: &str) {
         use flate2::write::GzEncoder;
         use flate2::Compression;
         use sha2::{Digest, Sha256};
         use tar::Builder;
+        let model_bytes = b"new-model".as_slice();
+        let model_sha = hex::encode(Sha256::digest(model_bytes));
+        let mut manifest_v: serde_json::Value = serde_json::from_str(manifest).unwrap();
+        if manifest_v.get("model_sha256").is_none() {
+            manifest_v["model_sha256"] = serde_json::Value::String(model_sha.clone());
+        }
+        let manifest_bytes = serde_json::to_vec(&manifest_v).unwrap();
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         {
             let mut builder = Builder::new(&mut encoder);
             for (name, bytes) in [
-                ("manifest.json", manifest.as_bytes()),
-                ("model.onnx", b"new-model".as_slice()),
+                ("manifest.json", manifest_bytes.as_slice()),
+                ("model.onnx", model_bytes),
+                ("model.onnx.sha256", model_sha.as_bytes()),
             ] {
                 let mut header = tar::Header::new_gnu();
                 header.set_size(bytes.len() as u64);
@@ -1587,7 +1748,7 @@ mod tests {
                 "url": format!("file://{}", archive_path.display()),
                 "sha256": hash,
                 "path": "model.onnx",
-                "files": ["manifest.json", "model.onnx"]
+                "files": ["manifest.json", "model.onnx", "model.onnx.sha256"]
             }]
         });
         std::fs::write(root.join("registry.json"), registry.to_string()).unwrap();
@@ -1816,22 +1977,17 @@ mod tests {
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let dir = std::env::temp_dir().join("ns-laya-may-block");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let manifest = serde_json::json!({
-            "embedder_id": "laya",
-            "model_version": "v1",
-            "calibration_tier": "GoldShipped"
-        });
-        std::fs::write(
-            dir.join("manifest.json"),
-            serde_json::to_string(&manifest).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("model.onnx"),
-            crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0),
-        )
-        .unwrap();
+        let model = crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        test_bundle(
+            &dir,
+            serde_json::json!({
+                "embedder_id": "laya",
+                "model_version": "v1",
+                "calibration_tier": "GoldShipped"
+            }),
+            &model,
+            None,
+        );
         let p = LayaOnnxProvider::load(&dir, sem).expect("bundle loads");
         assert_eq!(p.calibration_tier(), crate::judgment::CalibrationTier::Gold);
         // Gold + active + bare standalone add -> may block.
@@ -1855,7 +2011,12 @@ mod tests {
         calibration: Option<serde_json::Value>,
     ) {
         std::fs::create_dir_all(dir).unwrap();
+        let model_sha = sha256_hex(model);
+        if manifest.get("model_sha256").is_none() {
+            manifest["model_sha256"] = serde_json::Value::String(model_sha.clone());
+        }
         std::fs::write(dir.join("model.onnx"), model).unwrap();
+        std::fs::write(dir.join("model.onnx.sha256"), &model_sha).unwrap();
         if let Some(c) = calibration {
             let cal_bytes = serde_json::to_vec(&c).unwrap();
             if manifest.get("calibration_sha256").is_none() {
@@ -1921,16 +2082,34 @@ mod tests {
     }
 
     #[test]
-    fn is_stub_onnx_bytes_detects_small_and_builtin_and_marker() {
+    fn is_stub_onnx_bytes_uses_structural_graph_validation() {
+        // malformed / truncated / random bytes are invalid (fail closed)
         assert!(is_stub_onnx_bytes(&[]));
         assert!(is_stub_onnx_bytes(&[0u8; 100]));
+        assert!(is_stub_onnx_bytes(&[0xABu8; 1024]));
+        let real = crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        let mut truncated = real.clone();
+        truncated.truncate(real.len() / 2);
+        assert!(
+            is_stub_onnx_bytes(&truncated),
+            "truncated ONNX must be rejected"
+        );
+
+        // legacy compact stub is structurally invalid for Laya contract
         assert!(is_stub_onnx_bytes(
             &crate::learning::trainer::builtin_onnx_model_bytes()
         ));
-        let mut marker = vec![0u8; 300];
-        marker[10..10 + LAYA_STUB_MARKER.len()].copy_from_slice(LAYA_STUB_MARKER);
-        assert!(is_stub_onnx_bytes(&marker));
-        assert!(!is_stub_onnx_bytes(&[0xABu8; 1024]));
+
+        // a real Laya pair-scoring graph is accepted
+        assert!(
+            !is_stub_onnx_bytes(&real),
+            "valid calibrated linear ONNX must be accepted"
+        );
+        let legacy = crate::learning::trainer::build_legacy_two_feature_onnx([1.0, 2.0], 0.0);
+        assert!(
+            !is_stub_onnx_bytes(&legacy),
+            "valid legacy 2-feature ONNX must be accepted"
+        );
     }
 
     #[test]
@@ -2605,7 +2784,7 @@ mod ensure_ready_tests {
         assert_eq!(mgr.ensure_ready().await, Ready);
     }
 
-    /// Bytes longer than the stub threshold are not evidence of a model.
+    /// Random/malformed bytes are not evidence of a model.
     /// Readiness must agree with the load surface, which refuses these.
     #[tokio::test]
     async fn learning_runtime_manager_ensure_ready_degrades_on_unloadable_bytes() {
@@ -2616,8 +2795,10 @@ mod ensure_ready_tests {
         let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
         match mgr.ensure_ready().await {
             Degraded { reason } => assert!(
-                reason.contains("not loadable"),
-                "reason must say the artifact is unloadable, got {reason}"
+                reason.contains("not loadable")
+                    || reason.contains("stub")
+                    || reason.contains("structurally invalid"),
+                "reason must explain why artifact is not a loadable model, got {reason}"
             ),
             Ready => panic!("512 non-ONNX bytes must never report Ready"),
         }
@@ -2654,6 +2835,9 @@ mod ensure_ready_tests {
         )
         .unwrap();
         std::fs::write(dir.join("model.onnx"), model_bytes).unwrap();
+        if let Some(sha) = manifest.get("model_sha256").and_then(|v| v.as_str()) {
+            std::fs::write(dir.join("model.onnx.sha256"), sha).unwrap();
+        }
         if let Some(cal) = calibration {
             std::fs::write(dir.join("calibration.json"), cal).unwrap();
         }
@@ -2665,6 +2849,129 @@ mod ensure_ready_tests {
             "model_version": "v1",
             "model_sha256": sha256_hex(model_bytes),
         })
+    }
+
+    #[test]
+    fn load_rejects_missing_model_sha256_anchor() {
+        let dir = std::env::temp_dir().join(format!("ns-laya-no-anchor-{}", uuid::Uuid::new_v4()));
+        let model = crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        let mut manifest = base_manifest(&model);
+        manifest["calibration_tier"] = serde_json::json!("GoldShipped");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("model.onnx"), &model).unwrap();
+        // no model.onnx.sha256 anchor
+        let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+            .err()
+            .expect("missing external anchor must fail closed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("external model SHA-256 anchor"),
+            "unexpected error: {msg}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_rejects_empty_model_sha256_anchor() {
+        let dir =
+            std::env::temp_dir().join(format!("ns-laya-empty-anchor-{}", uuid::Uuid::new_v4()));
+        let model = crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        let manifest = base_manifest(&model);
+        write_laya_bundle(&dir, manifest, &model, None);
+        std::fs::write(dir.join("model.onnx.sha256"), " \n").unwrap();
+        let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+            .err()
+            .expect("empty external anchor must fail closed");
+        assert!(format!("{err:#}").contains("empty"), "{err:#}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_rejects_wrong_model_sha256_anchor() {
+        let dir = std::env::temp_dir().join(format!("ns-laya-bad-anchor-{}", uuid::Uuid::new_v4()));
+        let model = crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        let mut manifest = base_manifest(&model);
+        let wrong = "00".repeat(32);
+        manifest["model_sha256"] = serde_json::json!(wrong);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("model.onnx"), &model).unwrap();
+        std::fs::write(dir.join("model.onnx.sha256"), &wrong).unwrap();
+        let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+            .err()
+            .expect("wrong external anchor must fail closed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Model SHA-256 mismatch against pinned external anchor"),
+            "unexpected error: {msg}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_rejects_manifest_model_sha256_mismatch_with_anchor() {
+        let dir = std::env::temp_dir().join(format!(
+            "ns-laya-manifest-mismatch-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let model = crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        let mut manifest = base_manifest(&model);
+        manifest["model_sha256"] = serde_json::json!("11".repeat(32));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("model.onnx"), &model).unwrap();
+        std::fs::write(dir.join("model.onnx.sha256"), sha256_hex(&model)).unwrap();
+        let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+            .err()
+            .expect("manifest/anchor mismatch must fail closed");
+        assert!(
+            format!("{err:#}")
+                .contains("Manifest model_sha256 does not match pinned external anchor"),
+            "{err:#}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_rejects_missing_manifest_model_sha256_when_anchor_present() {
+        let dir = std::env::temp_dir().join(format!(
+            "ns-laya-missing-manifest-sha-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let model = crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        let manifest = serde_json::json!({
+            "embedder_id": "laya",
+            "model_version": "v1",
+        });
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("model.onnx"), &model).unwrap();
+        std::fs::write(dir.join("model.onnx.sha256"), sha256_hex(&model)).unwrap();
+        let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+            .err()
+            .expect("missing manifest model_sha256 must fail closed");
+        assert!(
+            format!("{err:#}").contains("Manifest missing model_sha256"),
+            "{err:#}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

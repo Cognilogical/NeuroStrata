@@ -706,6 +706,7 @@ impl Trainer {
             let mut hasher = Sha256::new();
             hasher.update(&model_bytes);
             let model_sha256 = hex::encode(hasher.finalize());
+            std::fs::write(cand_dir.join("model.onnx.sha256"), &model_sha256)?;
 
             let calibration = serde_json::json!({
                 "feature_schema": LAYA_PAIR_FEATURE_SCHEMA_V1,
