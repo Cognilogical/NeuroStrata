@@ -2826,6 +2826,31 @@ describe('extractFilePaths', () => {
       assert.deepEqual(extractFilePaths({ diff }), [path], anchor)
     }
   })
+  it('anchors a diff on a one-character rename/copy path', () => {
+    // `\S.+` needed two characters, so a path spelled `r` never anchored the
+    // following ---/+++ pair and the file was dropped.
+    for (const anchor of [
+      'rename from r',
+      'rename to r',
+      'copy from c',
+      'copy to c'
+    ]) {
+      const diff = [anchor, '--- a/src/x.ts', '+++ b/src/x.ts', '+x'].join('\n')
+      assert.deepEqual(extractFilePaths({ diff }), ['src/x.ts'], anchor)
+    }
+  })
+  it('rejects malformed patch markers with no separator before the second word', () => {
+    for (const line of [
+      '*** UpdateFile: src/a.ts',
+      '*** Update: src/a.ts',
+      '*** Update',
+      '*** MoveTo: src/a.ts',
+      '*** Move to src/a.ts'
+    ]) {
+      const text = ['*** Begin Patch', line, '*** End Patch'].join('\n')
+      assert.deepEqual(extractFilePaths({ patchText: text }), [], line)
+    }
+  })
   it('positive controls: valid hunk/index/envelope anchor real paths', () => {
     const hunk = [
       '--- a/src/x.ts',
