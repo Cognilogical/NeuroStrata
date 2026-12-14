@@ -519,16 +519,18 @@ task it last claimed or wrote a note on, and then ends all its live claims, also
 those on blocked and open tasks, which get no handoff; compaction writes the
 handoff and keeps the claims. The handoff is the task's
 `last_handoff` field, one slot that the next one overwrites, so `history` stays
-append-only and does not grow with every compaction. A report without a last
-message, or older than the stored one, does not overwrite it. A client sends a
+append-only and does not grow with every compaction. A report older than the
+stored one does not overwrite it. A newer one without a last message does, and
+names the last message known with that message's own time. A client sends a
 report again when it got no answer. Each task a report acts on lists it in
 `session_reports` as `{id, at}`: the id (kind, `occurred_at` as sent, session) and
 the time the daemon used for the event, which a resend then keeps. The list holds
 the last 16 and is saved with the change; task replies do not show it. The task picked for
 the handoff is saved first, and if that fails nothing else is. So when any task of
 the namespace lists the id, the handoff is done, and an end only ends the claims
-on tasks that do not list it. An end from before the session's latest `seen_at` or
-`claimed_at` ends no claims. One report of a session is handled at a time.
+on tasks that do not list it. An end from before the session's latest `seen_at`,
+`claimed_at` or `last_claimed_at` ends no claims. One report of a session is
+handled at a time.
 The looked-up paths are whitespace-free and path-shaped only: a spaced path is omitted on purpose
 so the single-line label cannot carry planted prose, and stays available in
 the originating tool result and the raw session record. A start that names
@@ -538,8 +540,10 @@ A claim the old session's own end closed moves only within
 `HANDOVER_GRACE_SECS` (60 s) of that end (`handover_allowed` in
 `src/formal_kernel.rs`, with its Lean theorems); a claim another session has
 taken since, or one ended another way, never moves. Codex ends the old
-session only after the next prompt, so its start carries `replaced_ended`
-and the daemon writes the old session's handoff before the handover.
+session only after the next prompt, so its start carries `replaced_ended`. That
+ends no claim. If such a start also carries a last message, the daemon writes it
+as the old session's handoff before the handover; our plugin sends none on a
+start, so the old session's own end writes the handoff.
 
 **Which task a call counts toward.** A call counts toward a task its session
 holds: first a claim in the caller's folder, then one anywhere; within each,

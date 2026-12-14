@@ -189,13 +189,14 @@ fn redact_task_payload(payload: &mut MemoryPayload) -> usize {
             }
         }
     }
-    if let Some(Value::String(note)) = task
-        .get_mut(session_events::LAST_HANDOFF)
-        .and_then(|h| h.get_mut("note"))
-    {
-        let (scrubbed, found) = crate::secrets::redact(note);
-        *note = scrubbed;
-        count += found.len();
+    if let Some(handoff) = task.get_mut(session_events::LAST_HANDOFF) {
+        for part in ["/note", "/message/text"] {
+            if let Some(Value::String(text)) = handoff.pointer_mut(part) {
+                let (scrubbed, found) = crate::secrets::redact(text);
+                *text = scrubbed;
+                count += found.len();
+            }
+        }
     }
     count
 }
