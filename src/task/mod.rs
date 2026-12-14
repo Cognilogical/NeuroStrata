@@ -10049,11 +10049,20 @@ pub async fn handle_task_complete(
         "AC4 commit-time precheck pinned {} source pointer(s)",
         precheck_at_commit.pinned_sources
     );
-    if precheck_before.pinned_sources != precheck_at_commit.pinned_sources {
+    if precheck_before.pinned_sources != precheck_at_commit.pinned_sources
+        || precheck_before.pinned_fingerprint != precheck_at_commit.pinned_fingerprint
+    {
+        // Structured fields, because a concurrent log cannot attribute a
+        // bare count pair to a namespace or a task. The fingerprint catches a
+        // same-count source change that the count alone would miss.
         tracing::warn!(
-            "AC4 precheck census changed before commit: early={} commit={}",
-            precheck_before.pinned_sources,
-            precheck_at_commit.pinned_sources
+            namespace = %namespace,
+            task_id = %id,
+            early = precheck_before.pinned_sources,
+            commit = precheck_at_commit.pinned_sources,
+            early_fingerprint = precheck_before.pinned_fingerprint,
+            commit_fingerprint = precheck_at_commit.pinned_fingerprint,
+            "AC4 precheck census changed before commit"
         );
     }
 
@@ -26251,6 +26260,54 @@ exit 0
         assert_eq!(status_of(&real, "MyProj", &id).await, Status::Done);
     }
 
+    /// The reverse of the rising case: the early census sees two sources and
+    /// the commit-time census falls to none. A reply that falls back to the
+    /// early number when the commit one is empty would report 2/"pinned", so
+    /// this pins that a falling census is reported as 0/"inapplicable".
+    #[tokio::test]
+    async fn task_complete_reply_reports_a_falling_commit_census() {
+        let real = store_with_namespace("MyProj").await;
+        let id = create_task(&real, "MyProj", "the work", 2).await;
+        claim(&real, &id).await;
+        seed_extraction_edge(&real, "MyProj", &id).await;
+
+        let pinned = vec![
+            ("src/a.rs".to_string(), 3, 7),
+            ("src/b.rs".to_string(), 4, 9),
+        ];
+        let store: Arc<dyn VectorStore> = Arc::new(SnapshotScriptStore::sequence(
+            real.clone(),
+            vec![
+                SnapshotAnswer::Fixed(pinned.clone()),
+                SnapshotAnswer::Fixed(pinned),
+                SnapshotAnswer::Fixed(Vec::new()),
+                SnapshotAnswer::Fixed(Vec::new()),
+            ],
+        ));
+        let reply = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "reason": "lesson extracted" }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("both stable snapshot pairs pass");
+
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(
+            parsed["ac4_precheck"]["pinned_sources"],
+            json!(0),
+            "the reply reports the falling commit-time census, not the early 2"
+        );
+        assert_eq!(
+            parsed["ac4_precheck"]["generation_pinning"],
+            json!("inapplicable")
+        );
+        assert_eq!(status_of(&real, "MyProj", &id).await, Status::Done);
+    }
+
     /// A failure that only the commit-time precheck sees must still block the
     /// completion: the early pass succeeded, so this exercises the second leg.
     #[tokio::test]
@@ -26322,6 +26379,28 @@ exit 0
             status_of(&real, "MyProj", &id).await,
             Status::InProgress,
             "a blocked completion changes nothing"
+        );
+    }
+
+    /// Exhaustion is a store error, not a panic, and it says which read and
+    /// namespace ran out: a bare panic would bypass the Result contract and
+    /// leave an operator with no count.
+    #[tokio::test]
+    async fn snapshot_script_store_reports_exhaustion_with_count_and_namespace() {
+        let real = store_with_namespace("MyProj").await;
+        let store = SnapshotScriptStore::sequence(real, vec![SnapshotAnswer::Fixed(Vec::new())]);
+        store
+            .active_generation_snapshot("MyProj")
+            .await
+            .expect("the one scripted answer serves the first read");
+        let error = store
+            .active_generation_snapshot("MyProj")
+            .await
+            .expect_err("the second read has no scripted answer");
+        let message = error.to_string();
+        assert!(
+            message.contains("read 2") && message.contains("MyProj"),
+            "exhaustion names the read count and namespace: {message}"
         );
     }
 
@@ -27565,13 +27644,17 @@ exit 0
     /// Wraps a real store and scripts `active_generation_snapshot`, so a
     /// completion test can tell an explicit empty snapshot (inapplicable)
     /// from a non-empty one and from a store that cannot answer at all.
-    /// A per-call sequence distinguishes the early precheck from the
-    /// commit-time one; a fixed answer serves every call. Everything else
-    /// delegates, keeping the task machinery real.
+    ///
+    /// Per-leg arity: one precheck read is a bracket around `list`, so it
+    /// consumes two scripted answers (before, after). A completion runs two
+    /// prechecks (early, then commit-time), so a full sequence is four
+    /// answers in that order. A fixed answer serves every call. Everything
+    /// else delegates, keeping the task machinery real.
     struct SnapshotScriptStore {
         inner: Arc<dyn VectorStore>,
         fixed: Option<SnapshotAnswer>,
         sequence: std::sync::Mutex<std::collections::VecDeque<SnapshotAnswer>>,
+        calls: std::sync::atomic::AtomicUsize,
     }
 
     impl SnapshotScriptStore {
@@ -27580,6 +27663,7 @@ exit 0
                 inner,
                 fixed: Some(answer),
                 sequence: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
 
@@ -27588,6 +27672,7 @@ exit 0
                 inner,
                 fixed: None,
                 sequence: std::sync::Mutex::new(answers.into()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
@@ -27599,8 +27684,9 @@ exit 0
         }
         async fn active_generation_snapshot(
             &self,
-            _namespace: &str,
+            namespace: &str,
         ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             let scripted = {
                 let mut sequence = self
                     .sequence
@@ -27611,7 +27697,11 @@ exit 0
             match scripted.or_else(|| self.fixed.clone()) {
                 Some(SnapshotAnswer::Fixed(rows)) => Ok(rows),
                 Some(SnapshotAnswer::Fail(message)) => Err(anyhow::anyhow!("{message}")),
-                None => panic!("SnapshotScriptStore ran out of scripted snapshot answers"),
+                None => Err(anyhow::anyhow!(
+                    "SnapshotScriptStore has no scripted answer for snapshot read {call} in \
+                     namespace '{namespace}': a precheck bracket consumes two reads (before, after) \
+                     and a completion runs two prechecks (early, commit-time)"
+                )),
             }
         }
         async fn upsert(

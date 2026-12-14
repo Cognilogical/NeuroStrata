@@ -9744,8 +9744,12 @@ fn active_generation_snapshot_of(
     conn: &Connection,
     namespace: &str,
 ) -> Result<Vec<(String, u64, u64)>> {
+    // Deliberately no `active_generation > 0` in the query: that filter would
+    // silently hide a corrupt (NULL, negative, unreadable) generation before
+    // the validator ever saw it. Exactly zero means "no active pointer" and is
+    // skipped below; everything else is validated or fails closed.
     let query = format!(
-        "MATCH (g:IngestGeneration) WHERE g.namespace = '{}' AND g.active_generation > 0 \
+        "MATCH (g:IngestGeneration) WHERE g.namespace = '{}' \
          RETURN g.source_key, g.active_generation, g.publication_version",
         escape_ladybug_string(namespace)
     );
@@ -9758,20 +9762,35 @@ fn active_generation_snapshot_of(
                 row.len()
             );
         }
-        let source_key = format!("{}", row[0]);
         // A corrupt or missing value must fail the bracket, never be skipped
         // or read as zero: skipping hides a source, and zero disables the
         // publication-version ABA check.
         let generation = format!("{}", row[1])
             .parse::<i64>()
-            .ok()
-            .filter(|generation| *generation > 0)
-            .ok_or_else(|| {
+            .map_err(|_| {
                 anyhow::anyhow!(
-                    "active-generation snapshot has an unreadable or nonpositive active_generation for source '{source_key}' in namespace '{namespace}': {:?}",
+                    "active-generation snapshot has an unreadable active_generation in namespace '{namespace}': {:?}",
                     row[1]
                 )
             })?;
+        if generation == 0 {
+            // No active pointer for this row: an explicit "none", not a
+            // corrupt value. The namespace counter row legitimately carries an
+            // empty source key and no stamp, so nothing else is validated.
+            continue;
+        }
+        let source_key = format!("{}", row[0]);
+        if source_key.is_empty() || source_key == "NULL" || source_key == "null" {
+            anyhow::bail!(
+                "active-generation snapshot has a missing source_key for generation {generation} in namespace '{namespace}': {:?}",
+                row[0]
+            );
+        }
+        if generation < 0 {
+            anyhow::bail!(
+                "active-generation snapshot has a nonpositive active_generation for source '{source_key}' in namespace '{namespace}': {generation}"
+            );
+        }
         let version = format!("{}", row[2])
             .parse::<i64>()
             .ok()
@@ -60656,6 +60675,65 @@ mod store_migration {
                 "the migration backfills a legacy {corrupt} stamp to the first version"
             );
         }
+    }
+
+    /// A corrupt active generation fails the bracket instead of being hidden
+    /// by the query's old `active_generation > 0` filter. Exactly zero stays
+    /// an explicit "no active pointer", which is not corruption.
+    #[tokio::test]
+    async fn active_generation_snapshot_fails_closed_on_a_corrupt_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("generations.lbug");
+        let store = LadybugStore::for_testing(&db, DIMS).unwrap();
+        store.init("alpha").await.unwrap();
+        let source = "source-a";
+        let first = store.begin_generation("alpha", source).await.unwrap();
+        store
+            .publish_generation("alpha", source, first)
+            .await
+            .unwrap();
+        let pointer =
+            escape_ladybug_string(&crate::parser::ingest::generation_key("alpha", source));
+
+        for corrupt in ["NULL", "-3"] {
+            let pointer = pointer.clone();
+            store
+                .with_conn(move |conn| {
+                    conn.query(&format!(
+                        "MATCH (g:IngestGeneration {{id: '{pointer}'}}) SET g.active_generation = {corrupt}"
+                    ))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let error = store
+                .active_generation_snapshot("alpha")
+                .await
+                .expect_err("a corrupt generation must fail the bracket, not be filtered out");
+            assert!(
+                error.to_string().contains("active_generation"),
+                "the error names the corrupt column: {error}"
+            );
+        }
+
+        let pointer = pointer.clone();
+        store
+            .with_conn(move |conn| {
+                conn.query(&format!(
+                    "MATCH (g:IngestGeneration {{id: '{pointer}'}}) SET g.active_generation = 0"
+                ))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(
+            store
+                .active_generation_snapshot("alpha")
+                .await
+                .unwrap()
+                .is_empty(),
+            "zero is an explicit no-active-pointer answer, not corruption"
+        );
     }
 
     /// A corrupt source is never silently dropped from a mixed snapshot: with

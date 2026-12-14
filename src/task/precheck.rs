@@ -14,6 +14,11 @@ pub struct PrecheckSummary {
     /// "checked, no active sources"), not that the check was skipped: a store
     /// that cannot answer the snapshot fails the precheck with an error.
     pub pinned_sources: usize,
+    /// Digest of the pinned `(source_key, generation, version)` rows, not just
+    /// their count: a same-count source change must still be visible to the
+    /// early-vs-commit census warning. Deterministic within one process
+    /// (`DefaultHasher`), which is the only scope that comparison needs.
+    pub pinned_fingerprint: u64,
 }
 
 /// Full AC4 pass over one namespace before completion: normalize declared
@@ -47,6 +52,7 @@ pub async fn normalize_and_precheck_namespace(
     let mut memories = None;
     let mut active_generations = None;
     let mut pinned_sources = 0usize;
+    let mut pinned_fingerprint = 0u64;
     for _ in 0..MAX_GENERATION_BRACKET_ATTEMPTS {
         // Snapshot rows are sorted by the store reader; sort defensively so
         // equality stays order-independent rather than depending on the
@@ -68,6 +74,12 @@ pub async fn normalize_and_precheck_namespace(
         if gen_before == gen_after {
             memories = Some(rows);
             pinned_sources = gen_after.len();
+            pinned_fingerprint = {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                gen_after.hash(&mut hasher);
+                hasher.finish()
+            };
             active_generations = Some(
                 gen_after
                     .into_iter()
@@ -114,6 +126,7 @@ pub async fn normalize_and_precheck_namespace(
         declared_targets: summary.declared_targets,
         raw_declared_targets: summary.raw_declared_targets,
         pinned_sources,
+        pinned_fingerprint,
     })
 }
 
@@ -398,17 +411,61 @@ mod tests {
             .await
             .unwrap();
         mock.set_active_generations(HashSet::from([1]));
-        let after_swap = crate::traits::VectorStore::active_generation_snapshot(&mock, "ns")
+        let after_same_set = crate::traits::VectorStore::active_generation_snapshot(&mock, "ns")
+            .await
+            .unwrap();
+        assert_ne!(
+            before_swap, after_same_set,
+            "a same-set publication write must still change the version"
+        );
+
+        // A real source swap: the same generation number moves from one
+        // source to another. The source key is part of the identity, so the
+        // fixture models the swap rather than re-calling a same-set setter.
+        mock.set_active_sources(vec![("src/a.rs".to_string(), 1)]);
+        let before_source_swap =
+            crate::traits::VectorStore::active_generation_snapshot(&mock, "ns")
+                .await
+                .unwrap();
+        mock.set_active_sources(vec![("src/b.rs".to_string(), 1)]);
+        let after_source_swap = crate::traits::VectorStore::active_generation_snapshot(&mock, "ns")
             .await
             .unwrap();
         assert_eq!(
-            generations(&before_swap),
-            generations(&after_swap),
-            "a source swap can leave the generation set unchanged"
+            generations(&before_source_swap),
+            generations(&after_source_swap),
+            "the source swap leaves the generation number unchanged"
         );
         assert_ne!(
-            before_swap, after_swap,
-            "a same-set publication write must still change the version"
+            before_source_swap[0].0, after_source_swap[0].0,
+            "the fixture swaps the source key, not just the setter call"
+        );
+        assert_ne!(
+            before_source_swap, after_source_swap,
+            "a source swap must still change the publication version"
+        );
+    }
+
+    /// The census warning must see a source change that keeps the count: the
+    /// pinned rows are fingerprinted, not only counted.
+    #[tokio::test]
+    async fn precheck_fingerprint_sees_a_same_count_source_change() {
+        let mock = crate::guard::testkit::MockStore::new();
+        let source_a = vec![("src/a.rs".to_string(), 1_u64, 1_u64)];
+        let source_b = vec![("src/b.rs".to_string(), 1_u64, 1_u64)];
+
+        mock.set_active_generation_snapshot_seq(vec![source_a.clone(), source_a]);
+        let first = normalize_and_precheck_namespace(&mock, "ns").await.unwrap();
+        mock.set_active_generation_snapshot_seq(vec![source_b.clone(), source_b]);
+        let second = normalize_and_precheck_namespace(&mock, "ns").await.unwrap();
+
+        assert_eq!(
+            first.pinned_sources, second.pinned_sources,
+            "both snapshots pin exactly one source"
+        );
+        assert_ne!(
+            first.pinned_fingerprint, second.pinned_fingerprint,
+            "a same-count source change must still change the fingerprint"
         );
     }
 }
