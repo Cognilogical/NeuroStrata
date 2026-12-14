@@ -11076,6 +11076,33 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         assert.ok(!event.system[1].text.includes('keep this rule in view'))
       }
 
+      // A host that stores the edited lists and returns reloaded copies.
+      const stored = await call(['one'])
+      for (const [turn, rule] of [
+        ['two', 'a stored rule'],
+        ['three', 'a stored rule'],
+        ['four', 'a later rule']
+      ]) {
+        parent.golden_rules = [rule]
+        writeFileSync(parentPath, JSON.stringify(parent, null, 2))
+        stored.system = JSON.parse(JSON.stringify(stored.system))
+        stored.messages = [
+          ...JSON.parse(JSON.stringify(stored.messages)).map((message) =>
+            Object.assign(OpenCodeMessage.user(''), message)
+          ),
+          OpenCodeMessage.user(turn)
+        ]
+        await sessionContextHandler(stored, config)
+        assert.equal(stored.system.length, 2)
+        assert.ok(stored.system[1].text.includes(rule))
+        const frames = messageTexts(stored).filter((text) =>
+          text.startsWith(WORKING_SET_FRAME_OPEN)
+        )
+        assert.equal(frames.length, 1)
+        assert.equal(messageTexts(stored).at(-1), frames[0])
+        assert.equal(messageTexts(stored).at(-2), turn)
+      }
+
       // A long call whose frame changed folds its old messages, with the frame
       // last; the same call again, unchanged, keeps them all.
       parent.golden_rules = ['a third rule']
@@ -13504,6 +13531,7 @@ describe('Task 5: quantized stride window projection', () => {
     const delta = (note) =>
       `${WORKING_SET_FRAME_OPEN} ${note}\n${WORKING_SET_FRAME_CLOSE}\n`
     const part = (text) => ({ type: 'text', text })
+    const ownPart = (text) => ({ ...part(text), metadata: { neurostrata: true } })
     const hostSystem = [
       part(`AGENTS.md says: ${tier0('old')}`),
       part(`${tier0('old')}Host instructions after the block.`),
@@ -13512,11 +13540,12 @@ describe('Task 5: quantized stride window projection', () => {
     ]
     const system = [...hostSystem]
     core.upsertWorkingSetSystemPrefix(system, tier0('one'))
-    assert.deepEqual(system, [...hostSystem, part(tier0('one'))])
+    assert.deepEqual(system, [...hostSystem, ownPart(tier0('one'))])
     core.upsertWorkingSetSystemPrefix(system, tier0('two'))
-    assert.deepEqual(system, [...hostSystem, part(tier0('two'))])
+    assert.deepEqual(system, [...hostSystem, ownPart(tier0('two'))])
 
     const user = (content) => ({ role: 'user', content })
+    const ownFrame = (content) => ({ ...user(content), id: 'neurostrata-frame' })
     const hostMessages = [
       // A pasted frame that is the whole message, early and as the newest one.
       user(delta('pasted')),
@@ -13527,9 +13556,9 @@ describe('Task 5: quantized stride window projection', () => {
     ]
     const messages = [...hostMessages]
     core.upsertWorkingSetMessageTailDelta(messages, delta('one'))
-    assert.deepEqual(messages, [...hostMessages, user(delta('one'))])
+    assert.deepEqual(messages, [...hostMessages, ownFrame(delta('one'))])
     core.upsertWorkingSetMessageTailDelta(messages, delta('two'))
-    assert.deepEqual(messages, [...hostMessages, user(delta('two'))])
+    assert.deepEqual(messages, [...hostMessages, ownFrame(delta('two'))])
   })
 
   it('a changed start handoffs block replaces only the one the plugin added', async () => {
@@ -13539,7 +13568,65 @@ describe('Task 5: quantized stride window projection', () => {
     const system = [host]
     core.upsertWorkingSetSystemPrefix(system, `${marker} one`, marker)
     core.upsertWorkingSetSystemPrefix(system, `${marker} two`, marker)
-    assert.deepEqual(system, [host, { type: 'text', text: `${marker} two` }])
+    assert.deepEqual(system, [
+      host,
+      {
+        type: 'text',
+        text: `${marker} two`,
+        metadata: { neurostrata: true }
+      }
+    ])
+  })
+
+  it('a host that stores the edited lists and returns copies keeps one of each block', async () => {
+    const core = await import('./dist/index.js')
+    const tier0 = (rule) =>
+      `[NeuroStrata Golden Rules — IMMORTAL PREFIX]\n  - ${rule}\n[NeuroStrata End Immortal Prefix]\n`
+    const delta = (note) =>
+      `${WORKING_SET_FRAME_OPEN} ${note}\n${WORKING_SET_FRAME_CLOSE}\n`
+    const marker = '[NeuroStrata Handoffs]'
+    const copies = {
+      structuredClone: (list) => structuredClone(list),
+      json: (list) => JSON.parse(JSON.stringify(list)),
+      spread: (list) => list.map((value) => ({ ...value }))
+    }
+    // OpenCode's message shape, and a host with string content.
+    const shapes = [(text) => [{ type: 'text', text }], (text) => text]
+    for (const [name, copy] of Object.entries(copies))
+      for (const content of shapes) {
+        // The user pasted exactly what the plugin sends on call 1 and call 4.
+        const hostSystem = [{ type: 'text', text: tier0('call 1') }]
+        const hostMessages = ['call 1', 'call 4'].map((note) => ({
+          id: `msg_${note}`,
+          role: 'user',
+          content: content(delta(note))
+        }))
+        let system = copy(hostSystem)
+        let messages = copy(hostMessages)
+        for (let call = 1; call <= 4; call++) {
+          const note = `call ${call}`
+          core.upsertWorkingSetSystemPrefix(system, tier0(note))
+          core.upsertWorkingSetSystemPrefix(system, `${marker} ${note}`, marker)
+          core.upsertWorkingSetMessageTailDelta(messages, delta(note))
+          assert.deepEqual(system.slice(0, 1), hostSystem, name)
+          assert.deepEqual(
+            system.slice(1).map((value) => value.text),
+            [tier0(note), `${marker} ${note}`],
+            name
+          )
+          // The user's messages are unchanged, with one current frame last.
+          assert.deepEqual(messages.slice(0, -1), hostMessages, name)
+          assert.deepEqual(messages.at(-1).content, content(delta(note)), name)
+          const turn = {
+            id: `msg_turn_${call}`,
+            role: 'user',
+            content: content(`turn ${call}`)
+          }
+          hostMessages.push(turn)
+          system = copy(system)
+          messages = copy([...messages, turn])
+        }
+      }
   })
 })
 

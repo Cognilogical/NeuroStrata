@@ -1111,19 +1111,25 @@ and epoch. `last_injected_fingerprint` persists the same fact across processes.
 
 When `event` carries `Array.isArray(event.system)` and
 `Array.isArray(event.messages)` (OpenCode V2 `SessionContextHook`), the host has
-built both lists anew for this model call. A host that stores the edited lists
-and returns copies of them is not supported. Steps 1 and 3 therefore run on every
-call; step 2 runs only when the frame fingerprint changed:
+built both lists anew for this model call. Steps 1 and 3 therefore run on every
+call; step 2 runs only when the frame fingerprint changed.
+
+The plugin replaces only the blocks it added. It knows them by a tag outside
+their text: `metadata.neurostrata` on the system part and the id
+`neurostrata-frame` on the message. The tag stays when a host copies or reloads
+its lists with these fields, so a new block replaces the old one instead of
+adding another. Text that only looks like a block has no tag and is never
+changed.
 
 1. **Tier 0 System Prefix**: `upsertWorkingSetSystemPrefix(event.system, tier0.text)`
-   appends one `{ type: "text", text: tier0.text }` entry, or replaces the one
-   the plugin added to this list before, without touching any other system
+   appends one tagged `{ type: "text", text: tier0.text }` entry, or replaces the
+   one the plugin added to this list before, without touching any other system
    part, even one that quotes the block.
 2. **Tier 1 Quantized Stride Folding**: `projectWorkingSetMessages` folds
    pre-frontier history in `event.messages` in place.
 3. **Tier 2 Tail Delta**: `upsertWorkingSetMessageTailDelta(event.messages, delta.text)`
    appends the volatile `[NeuroStrata Active Context]` delta block as the tail
-   message, or updates the one the plugin added to this list before, so prefix
+   message, after removing the one the plugin added to this list before, so prefix
    token positions `0..N-1` and the user's own messages remain untouched.
 
 For flat-context events without `event.system`/`event.messages`,

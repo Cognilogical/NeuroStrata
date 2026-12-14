@@ -728,7 +728,7 @@ export declare function projectWorkingSetMessages(messages: unknown[], state: Wo
 };
 /** Append the immutable-prefix system part, or replace the one added before. */
 export declare function upsertWorkingSetSystemPrefix(system: unknown[], tier0Text: string, marker?: string): boolean;
-/** Attach or update the volatile delta on the tail without touching prefix. */
+/** Put the one volatile delta last, without touching the host's messages. */
 export declare function upsertWorkingSetMessageTailDelta(messages: unknown[], deltaText: string): boolean;
 /** Upsert one mutable frame using context[], content, then additionalContext. */
 export declare function upsertWorkingSetFrame(sink: unknown, frame: string): boolean;

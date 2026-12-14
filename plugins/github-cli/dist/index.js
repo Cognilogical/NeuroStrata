@@ -4805,50 +4805,54 @@ export function projectWorkingSetMessages(messages, state, options) {
     };
 }
 /**
- * The system parts and messages this plugin added. Only these are ever
- * replaced: text alone cannot tell a block from one that a user pasted or an
- * AGENTS.md quotes. The host must build both lists from its own history for
- * each model call, as OpenCode does, or hand the same objects back. One that
- * stores the edited lists and returns copies is not supported: copies are not
- * recognized, so blocks would pile up.
+ * The plugin replaces only the blocks it added. It knows them by a tag
+ * outside their text: `metadata.neurostrata` on the system part and the id
+ * `neurostrata-frame` on the message. The tag stays when a host copies or
+ * reloads its lists with these fields, so a new block replaces the old one
+ * instead of adding another. Text that only looks like a block has no tag
+ * and is never changed.
  */
-const wsOwnBlocks = new WeakSet();
-function wsOwnBlock(block) {
-    wsOwnBlocks.add(block);
-    return block;
+const WS_OWN_PART_KEY = 'neurostrata';
+const WS_OWN_MESSAGE_ID = 'neurostrata-frame';
+function wsIsOwnPart(value) {
+    return wsRecord(wsRecord(value)?.metadata)?.[WS_OWN_PART_KEY] === true;
 }
-function wsOwnBlockIndex(list, marker, textOf) {
-    return list.findIndex((value) => typeof value === 'object' &&
-        value !== null &&
-        wsOwnBlocks.has(value) &&
-        textOf(value).startsWith(marker));
+function wsIsOwnMessage(value) {
+    return wsRecord(value)?.id === WS_OWN_MESSAGE_ID;
 }
 /** Append the immutable-prefix system part, or replace the one added before. */
 export function upsertWorkingSetSystemPrefix(system, tier0Text, marker = WORKING_SET_TIER0_OPEN) {
     if (!Array.isArray(system))
         return false;
-    const index = wsOwnBlockIndex(system, marker, wsPartText);
+    const index = system.findIndex((value) => wsIsOwnPart(value) && wsPartText(value).startsWith(marker));
     if (index !== -1 && wsPartText(system[index]) === tier0Text)
         return false;
-    const part = wsOwnBlock({ type: 'text', text: tier0Text });
+    const part = {
+        type: 'text',
+        text: tier0Text,
+        metadata: { [WS_OWN_PART_KEY]: true }
+    };
     if (index !== -1)
         system[index] = part;
     else
         system.push(part);
     return true;
 }
-/** Attach or update the volatile delta on the tail without touching prefix. */
+/** Put the one volatile delta last, without touching the host's messages. */
 export function upsertWorkingSetMessageTailDelta(messages, deltaText) {
     if (!Array.isArray(messages))
         return false;
-    const index = wsOwnBlockIndex(messages, WORKING_SET_FRAME_OPEN, wsMessageText);
-    if (index !== -1 && wsMessageText(messages[index]) === deltaText)
+    const index = messages.findIndex(wsIsOwnMessage);
+    if (index !== -1 &&
+        index === messages.length - 1 &&
+        wsMessageText(messages[index]) === deltaText)
         return false;
-    const message = wsOwnBlock(wsUserMessage(messages, deltaText));
+    const message = Object.assign(wsUserMessage(messages, deltaText), {
+        id: WS_OWN_MESSAGE_ID
+    });
     if (index !== -1)
-        messages[index] = message;
-    else
-        messages.push(message);
+        messages.splice(index, 1);
+    messages.push(message);
     return true;
 }
 function wsRegex(pattern) {
