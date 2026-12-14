@@ -243,7 +243,6 @@ mod tests {
         store.set_active_sources(vec![("src/a.rs".to_string(), 1)]);
         let reads = Arc::new(AtomicUsize::new(0));
         let reads_seen = Arc::clone(&reads);
-        let started = tokio::time::Instant::now();
         let err = bracket_generation_rows(
             store.as_ref(),
             "ns",
@@ -260,7 +259,6 @@ mod tests {
         )
         .await
         .expect_err("fail-fast must surface the row-read error");
-        let elapsed = started.elapsed();
         match err {
             BracketFailure::RowRead {
                 attempts,
@@ -273,12 +271,11 @@ mod tests {
             other => panic!("expected RowRead, got {other:?}"),
         }
         assert_eq!(reads.load(Ordering::SeqCst), 1);
-        // No wall-clock ceiling here: the count assertions already pin the
-        // no-retry property, and a loaded runner can stall a no-sleep path.
-        let _ = elapsed;
     }
 
-    #[tokio::test]
+    /// Paused time advances exactly by the sleeps that actually run, so these
+    /// are exact assertions, not wall-clock ceilings: deterministic under load.
+    #[tokio::test(start_paused = true)]
     async fn retry_row_read_backs_off_then_recovers() {
         let store = Arc::new(crate::guard::testkit::MockStore::new());
         store.set_active_sources(vec![("src/a.rs".to_string(), 1)]);
@@ -301,20 +298,20 @@ mod tests {
             .expect("retry path must recover after a transient row-read failure");
         let elapsed = started.elapsed();
         assert_eq!(reads.load(Ordering::SeqCst), 2);
-        // Lower bound only: a 25 ms sleep cannot return early, so this is
-        // sound under load (it can only flake in the impossible direction).
-        assert!(
-            elapsed >= row_read_retry_delay(1),
-            "the retry path sleeps before the next attempt: {elapsed:?}"
+        assert_eq!(
+            elapsed,
+            row_read_retry_delay(1),
+            "the retry path sleeps exactly the first delay before the next attempt"
         );
         assert_eq!(out.rows.len(), 0);
     }
 
-    /// The sleep is skipped after the final attempt. With a 1-attempt bound the
-    /// guarded path sleeps not at all, while dropping the
-    /// `attempts < max_attempts` guard would sleep the full 200 ms cap; the
-    /// 100 ms ceiling is far below that and far above a no-sleep path.
-    #[tokio::test]
+    /// The sleep is skipped after the final attempt. With a 4-attempt bound the
+    /// guarded path sleeps 25+50+100 = 175 ms; dropping the
+    /// `attempts < max_attempts` guard adds the 200 ms final sleep (375 ms).
+    /// Under paused time the elapsed value is exact, so the assertion
+    /// discriminates the guard instead of tolerating it.
+    #[tokio::test(start_paused = true)]
     async fn persistent_row_read_failure_does_not_sleep_after_the_final_attempt() {
         let store = Arc::new(crate::guard::testkit::MockStore::new());
         store.set_active_sources(vec![("src/a.rs".to_string(), 1)]);
@@ -322,7 +319,7 @@ mod tests {
         let err = bracket_generation_rows(
             store.as_ref(),
             "ns",
-            1,
+            4,
             RowReadRetry::Retry,
             "test",
             || async { Err::<Vec<crate::traits::SearchResult>, _>("boom".to_string()) },
@@ -330,9 +327,10 @@ mod tests {
         .await
         .expect_err("a persistent row-read failure surfaces");
         let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(100),
-            "no sleep follows the final (only) attempt; an unguarded sleep would take the 200 ms cap: {elapsed:?}"
+        let expected = row_read_retry_delay(1) + row_read_retry_delay(2) + row_read_retry_delay(3);
+        assert_eq!(
+            elapsed, expected,
+            "only retries followed by another attempt sleep: got {elapsed:?}, expected {expected:?}"
         );
         match err {
             BracketFailure::RowRead {
@@ -340,8 +338,8 @@ mod tests {
                 row_reads,
                 ..
             } => {
-                assert_eq!(attempts, 1);
-                assert_eq!(row_reads, 1);
+                assert_eq!(attempts, 4);
+                assert_eq!(row_reads, 4);
             }
             other => panic!("expected RowRead, got {other:?}"),
         }
