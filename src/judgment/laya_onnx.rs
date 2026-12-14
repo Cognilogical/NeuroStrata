@@ -2846,13 +2846,17 @@ impl LearningRuntimeManager {
                                     // hashed: reopening the path here would let
                                     // a replacement between read and probe be
                                     // validated under the old identity.
-                                    let session = builder
-                                        .commit_from_memory(&probe_bytes)
-                                        .map_err(|e| e.to_string())?;
+                                    let session =
+                                        builder.commit_from_memory(&probe_bytes).map_err(|e| {
+                                            format!("not loadable as an ONNX graph: {e}")
+                                        })?;
                                     validate_laya_model_shape(
                                         session.inputs().len(),
                                         laya_declared_input_shape(&session),
                                     )
+                                    .map_err(|e| {
+                                        format!("declared input shape is unsupported: {e}")
+                                    })
                                 })
                                 .await
                                 {
@@ -2868,7 +2872,7 @@ impl LearningRuntimeManager {
                         Ok(()) => LayaReadiness::Ready,
                         Err(e) => LayaReadiness::Degraded {
                             reason: format!(
-                                "model.onnx at {} is not loadable as an ONNX graph: {}",
+                                "model.onnx at {} failed validation: {}",
                                 model_artifact.display(),
                                 e
                             ),
@@ -3042,6 +3046,31 @@ mod ensure_ready_tests {
         std::fs::write(cache.join("model.onnx"), model).unwrap();
         let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
         assert_eq!(mgr.ensure_ready().await, Ready);
+    }
+
+    /// A valid ONNX with an unsupported declared width is a shape refusal, not
+    /// an unloadable graph: the readiness reason must name the check that failed.
+    #[tokio::test]
+    async fn learning_runtime_manager_ensure_ready_labels_a_width_refusal_as_a_shape_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join(".cache").join("laya");
+        std::fs::create_dir_all(&cache).unwrap();
+        let model = crate::learning::trainer::build_linear_onnx(&[1.0, 2.0, 3.0], 0.0);
+        std::fs::write(cache.join("model.onnx"), model).unwrap();
+        let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
+        match mgr.ensure_ready().await {
+            Degraded { reason } => {
+                assert!(
+                    reason.contains("declared input shape is unsupported"),
+                    "a width refusal must name the shape check, got: {reason}"
+                );
+                assert!(
+                    !reason.contains("not loadable as an ONNX graph"),
+                    "a loadable graph must not be reported as unloadable, got: {reason}"
+                );
+            }
+            other => panic!("width 3 must degrade, got {other:?}"),
+        }
     }
 
     /// The readiness probe opens a full ORT session; an unchanged artifact must
