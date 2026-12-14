@@ -572,7 +572,9 @@ fn first_sentence(content: &str) -> String {
 
 /// Byte budget for the session-start memory sections: the handoff note and
 /// the Golden Rules block. Whole rules are kept while they fit; the rest fall
-/// back to their first sentence, so the block never ends mid-sentence.
+/// back to their first sentence, so the block never ends mid-sentence. The
+/// subagent block ([`SUBAGENT_PROMPT_TARGET_CHARS`]) has no such limit: this
+/// session can fetch the rest, a blank subagent has only the block.
 pub const SESSION_START_SECTION_MAX_BYTES: usize = 4096;
 
 /// The handoff note is the context an agent needs first, but it shares the
@@ -3384,25 +3386,24 @@ fn persist_session_file_classified(
     }
 }
 
-/// The single rendered prompt used for BOTH the budget measurement and the
-/// final output, so what is measured is what is emitted. 3,500 chars is a
-/// target: code and doc rows, then bridges, then taxonomy give way to it. Golden
-/// Rules and other memory rows never do, so they can take the prompt past it.
+/// The size the subagent block aims for, not a limit: code and doc rows, then
+/// bridges, then taxonomy give way to it. Golden Rules and other memory rows
+/// never do, so they can take the block past it.
+const SUBAGENT_PROMPT_TARGET_CHARS: usize = 3500;
+
+/// Render the subagent block; `entries` are its memory lines.
 fn render_subagent_prompt(
     namespace: &str,
     task_id: &str,
     goal: &str,
-    golden_lines: &[String],
-    kept_hits: &[String],
+    entries: &[String],
     bridges_prompt: &str,
     taxonomy_prompt: &str,
 ) -> String {
-    let mut combined: Vec<String> = golden_lines.to_vec();
-    combined.extend(kept_hits.iter().cloned());
-    let hits_block = if combined.is_empty() {
+    let hits_block = if entries.is_empty() {
         "  - (no pre-existing memories matched; run neurostrata_search_memory / neurostrata_memories_for_file as you explore)".to_string()
     } else {
-        combined.join("\n")
+        entries.join("\n")
     };
     format!(
         "### NeuroStrata Task & Graph Context (PASTE INTO ALL SUBAGENT PROMPTS)\n\
@@ -5614,7 +5615,9 @@ pub async fn build_task_graph_context_with_delivery(
             .unwrap_or_default()
     };
     let mut hits_json = Vec::new();
-    let mut hit_lines: Vec<String> = Vec::new();
+    // Each line with whether it is a code or doc row: only those may give way
+    // to the size.
+    let mut kept_hits: Vec<(bool, String)> = Vec::new();
     for r in raw_hits {
         if r.id == task_id
             || seen_ids.contains(&r.id)
@@ -5650,16 +5653,19 @@ pub async fn build_task_graph_context_with_delivery(
             .get("depends_on")
             .cloned()
             .unwrap_or(Value::Null);
-        hit_lines.push(format!(
-            "  - [{}] `{}` ({}): {}",
-            r.payload.memory_type,
-            r.id,
-            if r.payload.location.is_empty() {
-                "memory"
-            } else {
-                &r.payload.location
-            },
-            presented.replace('\n', " ")
+        kept_hits.push((
+            is_structural_memory(&r.payload.memory_type),
+            format!(
+                "  - [{}] `{}` ({}): {}",
+                r.payload.memory_type,
+                r.id,
+                if r.payload.location.is_empty() {
+                    "memory"
+                } else {
+                    &r.payload.location
+                },
+                presented.replace('\n', " ")
+            ),
         ));
         let mut entry = json!({
             "id": r.id,
@@ -5682,12 +5688,6 @@ pub async fn build_task_graph_context_with_delivery(
             break;
         }
     }
-    let mut kept_hits = hit_lines;
-    // Parallel to `kept_hits`: only code and doc rows may give way to the size.
-    let mut kept_is_structural: Vec<bool> = hits_json
-        .iter()
-        .map(|h| is_structural_memory(h.get("memory_type").and_then(|v| v.as_str()).unwrap_or("")))
-        .collect();
     // Partition the retrieved items into reserved normative memories and structural anchors.
     let normative_memories: Vec<Value> = hits_json
         .iter()
@@ -5876,45 +5876,48 @@ pub async fn build_task_graph_context_with_delivery(
         })
         .unwrap_or_default();
 
-    // Full-prompt budget enforcement (Task 13 P1-9): one renderer for both
-    // measuring and output. Cap the Goal line, then shed in R2.4 order: code
-    // and doc rows (last-ranked first), bridges, taxonomy. Golden Rules are
-    // never shed nor cut, and the at most five other memory rows are never
-    // shed, so together they can take the prompt past 3,500 chars.
+    // One renderer for both measuring and output. Cut the Goal line, then shed
+    // in R2.4 order until the block meets its target or only Golden Rules and
+    // the at most five other memory rows are left.
     let goal: String = payload.content.chars().take(240).collect();
-    loop {
+    let mut dropped_rows = 0usize;
+    let subagent_prompt = loop {
+        let mut entries = golden_lines.clone();
+        entries.extend(kept_hits.iter().map(|(_, line)| line.clone()));
+        if dropped_rows > 0 {
+            entries.push(format!(
+                "  - (code or document rows left out for length: {dropped_rows}; neurostrata_search_memory finds them)"
+            ));
+        }
         let candidate = render_subagent_prompt(
             namespace,
             task_id,
             &goal,
-            &golden_lines,
-            &kept_hits,
+            &entries,
             &bridges_prompt,
             &taxonomy_prompt,
         );
-        if candidate.chars().count() <= 3500 {
-            break;
+        let chars = candidate.chars().count();
+        if chars <= SUBAGENT_PROMPT_TARGET_CHARS {
+            break candidate;
         }
-        if let Some(last) = kept_is_structural.iter().rposition(|s| *s) {
-            kept_is_structural.remove(last);
+        if let Some(last) = kept_hits.iter().rposition(|(structural, _)| *structural) {
             kept_hits.remove(last);
+            dropped_rows += 1;
         } else if !bridges_prompt.is_empty() {
             bridges_prompt = String::new();
         } else if !taxonomy_prompt.is_empty() {
             taxonomy_prompt = String::new();
         } else {
-            break;
+            tracing::warn!(
+                task_id,
+                chars,
+                golden_rules = golden_lines.len(),
+                "subagent prompt block is over its {SUBAGENT_PROMPT_TARGET_CHARS}-character target"
+            );
+            break candidate;
         }
-    }
-    let subagent_prompt = render_subagent_prompt(
-        namespace,
-        task_id,
-        &goal,
-        &golden_lines,
-        &kept_hits,
-        &bridges_prompt,
-        &taxonomy_prompt,
-    );
+    };
     (auto_retrieved_context, subagent_prompt)
 }
 
@@ -5933,7 +5936,7 @@ const CONTEXT_MEMORY_LISTS: [&str; 4] = [
 /// golden rule can live in `global`. A repeat claim by the session that holds
 /// the task returns no context at all, so `include_metadata` only helps on
 /// create or on the claim that takes the task.
-const TRIMMED_CONTEXT_NOTE: &str = "rows are trimmed to a snippet. One memory's whole text: neurostrata_get_memory with id and namespace (this task's namespace; a golden rule not found there is in global). Every row's details: pass include_metadata: true to neurostrata_task_create, or to the neurostrata_task_claim call that takes the task (a repeat claim by the same session returns no context)";
+const TRIMMED_CONTEXT_NOTE: &str = "golden_rules are whole; the other rows are trimmed to a snippet. One memory's whole text: neurostrata_get_memory with id and namespace (this task's namespace; a golden rule not found there is in global). Every row's details: pass include_metadata: true to neurostrata_task_create, or to the neurostrata_task_claim call that takes the task (a repeat claim by the same session returns no context)";
 
 /// One memory row as [`trimmed_graph_context`] sends it.
 fn slim_row(row: &Value) -> Value {
@@ -7238,7 +7241,13 @@ pub async fn task_create_with_delivery(
                         json!(subagent_prompt),
                     );
                 }
-                let _ = save_task(&store, &namespace, &id, latest_vec, latest_task.payload).await;
+                // The task exists and the reply carries the block, so only the
+                // stored copy is lost: not a reason to fail the create.
+                if let Err(e) =
+                    save_task(&store, &namespace, &id, latest_vec, latest_task.payload).await
+                {
+                    tracing::warn!(error = %e, "task_create: could not store the subagent prompt block");
+                }
             }
             {
                 let obj = task_obj_mut(&mut payload);
@@ -30661,8 +30670,40 @@ exit 0
         }
     }
 
-    /// Wraps a real store and fails the upsert of one follow-up row, so a
-    /// mid-loop failure can be injected deterministically.
+    /// A create whose second write (the stored block) fails still succeeds,
+    /// with the block in its reply, and logs the failure.
+    #[tokio::test]
+    async fn create_logs_a_block_it_could_not_store() {
+        let inner = store_with_namespace("proj").await;
+        let store: Arc<dyn VectorStore> = Arc::new(FollowUpFailingStore {
+            inner: inner.clone(),
+            fail_title: "Unstored block".to_string(),
+        });
+        let logs = crate::util::CapturedLogs::default();
+        let guard = tracing::dispatcher::set_default(&logs.warn_dispatch());
+        let reply = handle_task_create(
+            json!({ "namespace": "proj", "title": "Unstored block" }),
+            emb(),
+            store,
+        )
+        .await;
+        drop(guard);
+        let reply: Value = serde_json::from_str(&reply).expect(&reply);
+        assert!(reply["subagent_prompt_injection"].is_string(), "{reply}");
+        let id = reply["id"].as_str().unwrap();
+        let (_, stored) = inner.get("proj", id).await.unwrap().expect("the task");
+        assert!(stored.metadata["task"]
+            .get("subagent_prompt_injection")
+            .is_none());
+        let logged = logs.text();
+        assert!(
+            logged.contains("could not store the subagent prompt block"),
+            "{logged}"
+        );
+    }
+
+    /// Wraps a real store and fails the upsert of one follow-up row, or of a
+    /// row that carries its prompt block, so the failure is deterministic.
     struct FollowUpFailingStore {
         inner: Arc<dyn VectorStore>,
         fail_title: String,
@@ -30685,8 +30726,11 @@ exit 0
                 .get("task")
                 .and_then(|t| t.get("spawned_from"))
                 .is_some();
-            if is_follow_up && payload.content == self.fail_title {
-                anyhow::bail!("injected follow-up write failure");
+            let has_block = payload.metadata["task"]
+                .get("subagent_prompt_injection")
+                .is_some();
+            if (is_follow_up || has_block) && payload.content == self.fail_title {
+                anyhow::bail!("injected task write failure");
             }
             self.inner.upsert(namespace, id, vector, payload).await
         }
@@ -32993,8 +33037,14 @@ exit 0
             .map(|line| line.chars().count() + 1)
             .sum();
 
+        let rows = prompt.lines().filter(|l| l.starts_with(code_row)).count();
+        let note = format!(
+            "  - (code or document rows left out for length: {rows}; neurostrata_search_memory finds them)"
+        );
+        assert!(!prompt.contains("left out for length"), "{prompt}");
+
         // The rule length at which the block without code rows just fits.
-        let fits = 10 + 3500 - (size - code);
+        let fits = 10 + 3500 - (size - code + note.chars().count() + 1);
         let mut ctx = Value::Null;
         for (len, bridges_stay, background_stays) in [
             (fits, true, true),
@@ -33005,6 +33055,7 @@ exit 0
             let (built, prompt) =
                 build_task_graph_context(&store, "probe", "task-1", &[0.0f32; 4], &payload).await;
             assert!(!prompt.contains(code_row), "{prompt}");
+            assert!(prompt.lines().any(|line| line == note), "{prompt}");
             assert_eq!(
                 (
                     prompt.contains(TASK_BLOCK_BRIDGES_HEADER),
@@ -35008,6 +35059,7 @@ exit 0
         let (ctx, prompt) =
             build_task_graph_context(&store, "probe", "task-bound", &[0.5f32; 4], &payload).await;
         assert!(!prompt.contains(&"G".repeat(241)), "the goal is cut");
+        assert!(prompt.chars().count() > 3500, "{prompt}");
         for (i, id) in ids.iter().enumerate() {
             let whole = format!("rule {i}: {}", "g".repeat(200));
             assert!(
@@ -35036,7 +35088,9 @@ exit 0
                 .upsert(
                     "OnceNs",
                     &id,
-                    vec![0.5f32; 4],
+                    // Farther from the query than the fact, so the fact is
+                    // always among the retrieved rows.
+                    vec![1.0, 0.0, 0.0, 0.0],
                     MemoryPayload {
                         content: format!("rule {i}: {}", "p".repeat(600)),
                         user_id: "owner".to_string(),
@@ -35060,6 +35114,8 @@ exit 0
             location_lines: String::new(),
             metadata: json!({}),
         };
+        let logs = crate::util::CapturedLogs::default();
+        let guard = tracing::dispatcher::set_default(&logs.warn_dispatch());
         let (ctx, prompt) = build_task_graph_context(
             &store,
             "OnceNs",
@@ -35068,6 +35124,11 @@ exit 0
             &payload,
         )
         .await;
+        drop(guard);
+        assert!(prompt.chars().count() > 3500, "{prompt}");
+        let logged = logs.text();
+        assert_eq!(logged.matches("over its 3500").count(), 1, "{logged}");
+        assert!(!prompt.contains("left out for length"), "{prompt}");
         for (i, id) in ids.iter().enumerate() {
             let whole = format!("rule {i}: {}", "p".repeat(600));
             assert!(
@@ -35092,7 +35153,9 @@ exit 0
             ("row-3", "doc_section"),
             ("row-4", "rule"),
         ] {
-            seed_once(&store, id, kind, &format!("text of {id}"), json!({})).await;
+            // Longer than the line that reports left-out rows.
+            let text = format!("text of {id} {}", "x".repeat(110));
+            seed_once(&store, id, kind, &text, json!({})).await;
         }
         let task = MemoryPayload {
             content: "once fixture work".to_string(),
@@ -35138,6 +35201,7 @@ exit 0
         let (ranked, prompt) = build(10 + 3501 - size).await;
         assert!(prompt.contains(&format!("text of {}", ranked[0])));
         assert!(!prompt.contains(&format!("text of {}", ranked[1])));
+        assert!(prompt.contains("left out for length: 1;"), "{prompt}");
         assert!(prompt.chars().count() <= 3500, "{prompt}");
 
         // Far over it, both go and the rule and fact rows still stay.
