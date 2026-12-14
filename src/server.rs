@@ -33699,6 +33699,7 @@ mod context_plan_tests {
                 branch: None,
                 claimed_at: Some(now.clone()),
                 last_claimed_at: None,
+                earlier_claims: vec![],
                 seen_at: Some(now.clone()),
                 ended: None,
                 revived_at: None,

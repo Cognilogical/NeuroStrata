@@ -69,6 +69,9 @@ pub struct PastClaim {
     pub ended: Ended,
 }
 
+/// How many repeat claims before the last one a claim keeps.
+const EARLIER_CLAIMS_MAX: usize = 16;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Claim {
     pub holder: Holder,
@@ -82,6 +85,11 @@ pub struct Claim {
     /// first time, and this says which of its tasks it turned to last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_claimed_at: Option<String>,
+    /// The repeat claims before `last_claimed_at`, oldest first, at most
+    /// [`EARLIER_CLAIMS_MAX`]: a report sent late needs the latest claim from
+    /// before its event, not the latest of all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier_claims: Vec<String>,
     #[serde(default)]
     pub seen_at: Option<String>,
     #[serde(default)]
@@ -185,6 +193,7 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
         branch: view.branch.map(str::to_string),
         claimed_at: None,
         last_claimed_at: None,
+        earlier_claims: vec![],
         seen_at: None,
         ended: None,
         revived_at: None,
@@ -720,6 +729,7 @@ fn install(claim: &mut Claim, holder: Holder, at: &str) {
     claim.holder = holder;
     claim.claimed_at = Some(at.into());
     claim.last_claimed_at = None;
+    claim.earlier_claims.clear();
     claim.seen_at = Some(at.into());
     claim.ended = None;
     claim.revived_at = None;
@@ -732,6 +742,20 @@ pub fn revive(claim: &mut Claim, at: &str) {
         claim.revived_at = Some(at.into());
     }
     claim.seen_at = Some(at.into());
+}
+
+/// Records that the holder claimed the task again at `at`.
+pub fn claim_again(claim: &mut Claim, at: &str) {
+    if let Some(earlier) = claim.last_claimed_at.replace(at.into()) {
+        if earlier != at {
+            claim.earlier_claims.push(earlier);
+        }
+    }
+    let extra = claim
+        .earlier_claims
+        .len()
+        .saturating_sub(EARLIER_CLAIMS_MAX);
+    claim.earlier_claims.drain(..extra);
 }
 
 /// Whether a session-end report repeats an end from before the claim was last
@@ -903,6 +927,7 @@ mod tests {
             branch: Some("b".into()),
             claimed_at: Some(ts(seen_ago)),
             last_claimed_at: None,
+            earlier_claims: vec![],
             seen_at: Some(ts(seen_ago)),
             ended: None,
             revived_at: None,
@@ -1129,6 +1154,22 @@ mod tests {
         assert!(c.ended.is_none());
         assert_eq!(c.seen_at, Some(ts(0)));
         assert_eq!(c.claimed_at, claimed);
+    }
+
+    #[test]
+    fn repeat_claims_are_kept_up_to_the_cap_and_go_with_the_holder() {
+        let mut c = claim(100);
+        claim_again(&mut c, &ts(90));
+        claim_again(&mut c, &ts(90));
+        assert!(c.earlier_claims.is_empty(), "one claim, not two");
+        for ago in (0..=EARLIER_CLAIMS_MAX as i64 + 1).rev() {
+            claim_again(&mut c, &ts(ago));
+        }
+        assert_eq!(c.last_claimed_at, Some(ts(0)));
+        assert_eq!(c.earlier_claims.len(), EARLIER_CLAIMS_MAX);
+        assert_eq!(c.earlier_claims.last(), Some(&ts(1)), "the latest stay");
+        replace_holder(&mut c, holder("B"), &ts(0), EndReason::TakenOver);
+        assert!(c.last_claimed_at.is_none() && c.earlier_claims.is_empty());
     }
 
     /// A repeat claim renews a live claim through `revive` too; that must not

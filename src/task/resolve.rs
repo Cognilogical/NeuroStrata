@@ -437,6 +437,7 @@ mod tests {
             branch: None,
             claimed_at: Some(claimed_at.into()),
             last_claimed_at: None,
+            earlier_claims: vec![],
             seen_at: Some(claimed_at.into()),
             ended: None,
             revived_at: None,

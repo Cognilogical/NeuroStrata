@@ -476,6 +476,7 @@ pub(crate) async fn handle_session_event_at(
                         reason: &reason,
                         excerpt: excerpt.as_deref(),
                         paths: &paths,
+                        timed: timed_at.is_some(),
                     };
                     note_session_tasks(
                         &store, &namespace, old, &carried, &root, false, now, None, &mut did,
@@ -505,6 +506,7 @@ pub(crate) async fn handle_session_event_at(
                 reason: &reason,
                 excerpt: excerpt.as_deref(),
                 paths: &paths,
+                timed: timed_at.is_some(),
             };
             end_session(
                 &store, &namespace, session, &handoff, &root, now, timed_at, &mut did,
@@ -517,6 +519,7 @@ pub(crate) async fn handle_session_event_at(
                 reason: &reason,
                 excerpt: excerpt.as_deref(),
                 paths: &paths,
+                timed: timed_at.is_some(),
             };
             compact_session(&store, &namespace, session, &handoff, &root, now, &mut did).await;
         }
@@ -607,6 +610,9 @@ struct Handoff<'a> {
     reason: &'a str,
     excerpt: Option<&'a str>,
     paths: &'a [String],
+    /// Whether the report said when its event happened. One that did not is
+    /// stamped when it arrives, so only its text tells it was sent before.
+    timed: bool,
 }
 
 impl Handoff<'_> {
@@ -691,15 +697,18 @@ fn has_message(note: &str) -> bool {
 
 /// Whether `note`, about an event at `now`, takes the place of the task's
 /// latest handoff. Not when it is the same report sent again (a later event
-/// with the same text still counts, and moves the time), when it is the older
+/// with the same text still counts, and moves the time, but only a `timed`
+/// report shows that its event is a later one), when it is the older
 /// of the two (a queued report sent late), or when only the stored one has a
 /// last message (OpenCode's reports never have one).
-fn replaces_handoff(task: &Value, session: &str, note: &str, now: i64) -> bool {
+fn replaces_handoff(task: &Value, session: &str, note: &str, now: i64, timed: bool) -> bool {
     let Some(stored) = handoff_entry(task) else {
         return true;
     };
     let text = stored.get("note").and_then(Value::as_str).unwrap_or("");
-    let repeats = stored.get("session").and_then(Value::as_str) == Some(session) && text == note;
+    let untimed = |note| handoff_parts(note).map(|(reason, _, body)| (reason, body));
+    let repeats = stored.get("session").and_then(Value::as_str) == Some(session)
+        && (text == note || (!timed && untimed(text) == untimed(note)));
     let newer = handoff_parts(text)
         .and_then(|(_, stamp, _)| stamp_epoch(stamp))
         .is_some_and(|at| at > now);
@@ -868,7 +877,9 @@ fn worked_on(rows: &[SearchResult], session: &str, at: &str) -> Option<String> {
             .max();
         let claimed = [&c.claimed_at, &c.last_claimed_at]
             .into_iter()
-            .filter_map(|t| t.as_deref().and_then(stamp_epoch))
+            .flatten()
+            .chain(&c.earlier_claims)
+            .filter_map(|t| stamp_epoch(t))
             .filter(|claimed_at| !is_later(*claimed_at))
             .max();
         noted.max(claimed)
@@ -973,13 +984,15 @@ async fn note_session_tasks(
             reason: handoff.reason,
             excerpt: handoff.excerpt,
             paths: if foreign { &[] } else { handoff.paths },
+            timed: handoff.timed,
         };
         let mut redactions = Vec::new();
         let note = redact_into(
             &note_handoff.note(task.status().as_str(), &at),
             &mut redactions,
         );
-        let write = is_target && replaces_handoff(&task_value(&task), session, &note, now);
+        let write =
+            is_target && replaces_handoff(&task_value(&task), session, &note, now, handoff.timed);
         if !write && !end {
             continue;
         }
@@ -1447,6 +1460,7 @@ mod tests {
             branch: None,
             claimed_at: Some(at.clone()),
             last_claimed_at: None,
+            earlier_claims: vec![],
             seen_at: Some(at),
             ended: None,
             revived_at: None,
@@ -3741,7 +3755,7 @@ mod tests {
         let (mut task, vector) = load_task(&f.store, NS, id).await.unwrap();
         let obj = task_obj_mut(&mut task.payload);
         let mut c = claim::read_claim(&Value::Object(obj.clone())).unwrap();
-        c.last_claimed_at = Some(utc(at));
+        claim::claim_again(&mut c, &utc(at));
         claim::write_claim(obj, &c, None);
         save_task(&f.store, NS, id, vector, task.payload)
             .await
@@ -3761,6 +3775,50 @@ mod tests {
         send(&f, compact, NOW + 60).await;
         assert!(handoff(&task_of(&f.store, "t-a").await).contains("Wrote the parser"));
         assert_eq!(handoff(&task_of(&f.store, "t-b").await), "");
+    }
+
+    /// The case of #789: a claim made after the event must not hide the one
+    /// made before it.
+    #[tokio::test]
+    async fn a_claim_after_the_event_does_not_hide_an_earlier_repeat_claim() {
+        let f = fixture().await;
+        seed(&f.store, "t-a", ("ses-a", None), &f.root(), NOW - 90).await;
+        seed(&f.store, "t-b", ("ses-a", None), &f.root(), NOW - 60).await;
+        for at in [NOW - 30, NOW + 20, NOW + 30] {
+            claim_again(&f, "t-a", at).await;
+        }
+        let compact = report(&f, "compact", "ses-a", "Wrote the parser", NOW);
+        send(&f, compact, NOW + 60).await;
+        assert!(handoff(&task_of(&f.store, "t-a").await).contains("Wrote the parser"));
+        assert_eq!(handoff(&task_of(&f.store, "t-b").await), "");
+    }
+
+    /// A report without an event time, sent again, is told by its text: it
+    /// changes nothing, whichever event carried it.
+    #[tokio::test]
+    async fn an_untimed_report_sent_again_keeps_the_handoff_and_its_time() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        let mut compact = event("compact", "ses-a", &f.root());
+        compact["excerpt"] = json!("Wrote the parser");
+        let mut start = event("start", "ses-b", &f.root());
+        start["excerpt"] = json!("Wrote the lexer");
+        start["replaces"] = json!("ses-a");
+        start["replaced_ended"] = json!(true);
+        for (report, at) in [(compact, NOW + 5), (start, NOW + 20)] {
+            send(&f, report.clone(), at).await;
+            let first = task_of(&f.store, "t-1").await;
+            assert_eq!(first["last_handoff"]["at"], json!(utc(at)), "{first}");
+            let again = send(&f, report, at + 4).await;
+            assert_eq!(again["did"], json!([]), "{again}");
+            let after = task_of(&f.store, "t-1").await;
+            assert_eq!(after["last_handoff"], first["last_handoff"]);
+        }
+        // With news it is written, as before.
+        let mut news = event("compact", "ses-a", &f.root());
+        news["excerpt"] = json!("Wrote the docs");
+        send(&f, news, NOW + 40).await;
+        assert!(handoff(&task_of(&f.store, "t-1").await).contains("Wrote the docs"));
     }
 
     /// A harness that exits can cut the report off after the first write, so
@@ -4109,6 +4167,7 @@ mod tests {
             branch: None,
             claimed_at: Some(utc(now - 100)),
             last_claimed_at: None,
+            earlier_claims: vec![],
             seen_at: Some(utc(now - 10)),
             ended: None,
             revived_at: None,

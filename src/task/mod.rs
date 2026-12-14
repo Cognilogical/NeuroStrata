@@ -7987,7 +7987,7 @@ pub(crate) async fn claim_into(
                 && held.holder.agent_id == holder.agent_id
                 && held.last_claimed_at.as_ref().or(held.claimed_at.as_ref()) != Some(&at);
             if again {
-                held.last_claimed_at = Some(at.clone());
+                claim::claim_again(&mut held, &at);
             }
             if !(revive || due || backfilled || again) {
                 return Ok(ClaimOutcome::Held {
@@ -8174,7 +8174,7 @@ pub(crate) async fn claim_into(
             claim::revive(&mut c, &at);
             // As above: a subagent's call does not count for the session.
             if c.holder.agent_id == holder.agent_id {
-                c.last_claimed_at = Some(at);
+                claim::claim_again(&mut c, &at);
             }
             c
         }
@@ -8204,6 +8204,7 @@ pub(crate) async fn claim_into(
             branch: None,
             claimed_at: Some(at.clone()),
             last_claimed_at: None,
+            earlier_claims: vec![],
             seen_at: Some(at),
             ended: None,
             revived_at: None,
