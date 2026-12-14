@@ -2659,6 +2659,7 @@ fn persist_active_session_file_with_home(
         active_task,
         &[],
         None,
+        &std::collections::HashSet::new(),
         homes,
     );
 }
@@ -2671,6 +2672,12 @@ fn persist_active_session_file_with_home(
 /// top-level task while this map exists (#517). Entries are added by a claim that carries a session id and
 /// removed when that task leaves `in_progress` (complete, release, block) or a
 /// snapshot finds it no longer held (archived, taken over).
+///
+/// Attestation (#746): every entry whose claim is verified live is signed.
+/// An entry the timestamp guard keeps during a scan window, or whose row
+/// could not be read, keeps its existing attestation because it is not proven
+/// stale; a proven-stale entry loses it. There is no single "winner" session
+/// — multiple legitimate holders coexist.
 const SESSION_CLAIMS_KEY: &str = "sessions";
 
 /// Take the per-session claims out of a session object; a missing or
@@ -2717,12 +2724,226 @@ fn session_entry_task_ids(entry: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Domain separation for the session-attestation subkey (#766): a bearer
+/// credential is never used directly as an HMAC key across protocols. A
+/// purpose-bound 32-byte subkey keeps attestation MACs disjoint from every
+/// other use of the same operator secret.
+const SESSION_ATTESTATION_KEY_DOMAIN: &[u8] = b"ns.session_attestation.key.v1";
+
+/// Derive the attestation subkey from an operator secret; `None` when the
+/// secret is empty (a missing file reads as empty).
+fn session_attestation_subkey(operator_secret: &str) -> Option<[u8; 32]> {
+    let secret = operator_secret.trim();
+    if secret.is_empty() {
+        return None;
+    }
+    Some(hmac_sha256(
+        secret.as_bytes(),
+        SESSION_ATTESTATION_KEY_DOMAIN,
+    ))
+}
+
+/// The key a session-file WRITE signs with. Creating `operator.token` here is
+/// deliberate: an in-process CLI write (`task claim`) before the daemon ever
+/// started must still produce an attestation. The read-back keeps the mint
+/// honest: if the secret could not be persisted, no MAC is produced that the
+/// read-only verifier could never reproduce.
+fn session_attestation_key_write() -> Option<[u8; 32]> {
+    let created = crate::daemon::load_or_create_operator_token();
+    session_attestation_key_from_disk(&created, crate::daemon::read_operator_token())
+}
+
+/// The read-back half of the write key, split out so the divergence branch is
+/// directly testable: a secret that could not be persisted byte-for-byte must
+/// yield no MAC the read-only verifier could ever reproduce.
+fn session_attestation_key_from_disk(created: &str, on_disk: Option<String>) -> Option<[u8; 32]> {
+    let on_disk = on_disk?;
+    if on_disk != created.trim() {
+        return None;
+    }
+    session_attestation_subkey(&on_disk)
+}
+
+/// The key a VERIFY uses. Read-only and fail-closed: a missing, empty, or
+/// unreadable `operator.token` yields `None` and never creates a replacement.
+fn session_attestation_key_verify() -> Option<[u8; 32]> {
+    session_attestation_subkey(&crate::daemon::read_operator_token()?)
+}
+
+/// How long a daemon-minted attestation stays usable. It bounds replay of
+/// copied file bytes and the authority of a file no persist has refreshed
+/// since (an idle namespace has no live claim to re-prove the session), while
+/// a session that still holds its claim is re-authorized from the store
+/// regardless of the age (#746 P1/P2).
+pub(super) const SESSION_ATTESTATION_TTL_SECS: i64 = 3600;
+
+fn session_attestation_message(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    issued_at: i64,
+) -> Vec<u8> {
+    let mut msg = b"ns.session_attestation.v2\0".to_vec();
+    msg.extend_from_slice(namespace.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(session.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(canonical_root.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(issued_at.to_string().as_bytes());
+    msg
+}
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut k = key.to_vec();
+    if k.len() > 64 {
+        let mut h = Sha256::new();
+        h.update(&k);
+        k = h.finalize().to_vec();
+    }
+    k.resize(64, 0u8);
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for (i, b) in k.iter().enumerate() {
+        ipad[i] ^= *b;
+        opad[i] ^= *b;
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let out = outer.finalize();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    arr
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    // Truncating the length xor to u8 would alias differences of 256 bytes.
+    let mut diff = u8::from(a.len() != b.len());
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        diff |= av ^ bv;
+    }
+    diff == 0
+}
+
+pub(super) fn session_attestation_canonical_root(root: &std::path::Path) -> String {
+    std::fs::canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .to_string_lossy()
+        .to_string()
+}
+
+/// The attestation value for a key and message: `issued_at.tag`, the shape the
+/// verifier parses. Shared by the write path and the verify path so they cannot
+/// drift; only the key source differs between them.
+fn session_attestation_tag(
+    key: &[u8; 32],
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    issued_at: i64,
+) -> String {
+    let msg = session_attestation_message(namespace, session, canonical_root, issued_at);
+    format!("{issued_at}.{}", hex::encode(hmac_sha256(key, &msg)))
+}
+
+pub(super) fn session_attestation_at(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    issued_at: i64,
+) -> Option<String> {
+    let key = session_attestation_key_write()?;
+    Some(session_attestation_tag(
+        &key,
+        namespace,
+        session,
+        canonical_root,
+        issued_at,
+    ))
+}
+
+pub(super) fn session_attestation(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+) -> Option<String> {
+    session_attestation_at(
+        namespace,
+        session,
+        canonical_root,
+        chrono::Utc::now().timestamp(),
+    )
+}
+
+/// Verify an attestation at `now`: it must parse, be no more than
+/// [`SESSION_ATTESTATION_TTL_SECS`] old (and not from the future), and carry a
+/// MAC that matches the namespace/session/root/issued-at it names. Expiry is
+/// what bounds replay of copied bytes and stale-file authority; the MAC alone
+/// would verify forever (#746 P1/P2).
+pub(super) fn verify_session_attestation_at(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    presented: &str,
+    now: i64,
+) -> bool {
+    let Some((issued_at, _)) = presented.trim().split_once('.') else {
+        return false;
+    };
+    let Ok(issued_at) = issued_at.parse::<i64>() else {
+        return false;
+    };
+    // Small forward skew tolerated; a far-future stamp is not trusted.
+    if issued_at > now.saturating_add(60) {
+        return false;
+    }
+    if now.saturating_sub(issued_at) > SESSION_ATTESTATION_TTL_SECS {
+        return false;
+    }
+    let Some(key) = session_attestation_key_verify() else {
+        return false;
+    };
+    let expected = session_attestation_tag(&key, namespace, session, canonical_root, issued_at);
+    constant_time_eq(expected.as_bytes(), presented.trim().as_bytes())
+}
+
+pub(super) fn verify_session_attestation(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    presented: &str,
+) -> bool {
+    verify_session_attestation_at(
+        namespace,
+        session,
+        canonical_root,
+        presented,
+        chrono::Utc::now().timestamp(),
+    )
+}
+
 /// The session-file write. `stale_session_claims` are `(session, task)`
 /// entries a snapshot found no longer held; each is dropped while it still
 /// names that task. `stale_observed_at` is the wall-millis moment the
 /// snapshot's scan started: an entry re-stamped at or after it is a claim
 /// that landed between the scan and this write and survives the drop, so
 /// no second store read is needed under the lock (#517).
+/// `verified_live_sessions` are session ids verified as live holders before
+/// this write; only these (plus the active holder) receive or keep daemon
+/// attestation. `unverified_sessions` are entries whose row could not be read:
+/// together with guard-sheltered entries they keep their existing attestation
+/// because they are not proven stale (#746). A live holder whose attestation
+/// cannot be minted (token unavailable) keeps its existing value too.
+#[cfg(test)]
 fn persist_session_file_dropping_stale(
     project_root: &std::path::Path,
     namespace: &str,
@@ -2730,6 +2951,31 @@ fn persist_session_file_dropping_stale(
     active_task: Option<(&str, &MemoryPayload)>,
     stale_session_claims: &[(String, String)],
     stale_observed_at: Option<i64>,
+    verified_live_sessions: &std::collections::HashSet<String>,
+    homes: &[std::path::PathBuf],
+) {
+    persist_session_file_classified(
+        project_root,
+        namespace,
+        golden_rules,
+        active_task,
+        stale_session_claims,
+        stale_observed_at,
+        verified_live_sessions,
+        &std::collections::HashSet::new(),
+        homes,
+    );
+}
+
+fn persist_session_file_classified(
+    project_root: &std::path::Path,
+    namespace: &str,
+    golden_rules: &[SearchResult],
+    active_task: Option<(&str, &MemoryPayload)>,
+    stale_session_claims: &[(String, String)],
+    stale_observed_at: Option<i64>,
+    verified_live_sessions: &std::collections::HashSet<String>,
+    unverified_sessions: &std::collections::HashSet<String>,
     homes: &[std::path::PathBuf],
 ) {
     if let Some(reason) = session_root_denied(project_root, namespace, None, homes) {
@@ -2768,6 +3014,10 @@ fn persist_session_file_dropping_stale(
 
     active.insert("namespace".to_string(), json!(namespace));
     let mut claims = take_session_claims(&mut active);
+    // Sessions the timestamp guard shelters from the drop: their entry is kept
+    // because it may be a claim that landed during the scan, so their
+    // attestation is kept too rather than hard-denying a possible live claim.
+    let mut sheltered: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Only an entry that still names the task found stale is dropped: a
     // claim written since then keeps its entry.
     for (session, stale_task) in stale_session_claims {
@@ -2784,7 +3034,10 @@ fn persist_session_file_dropping_stale(
         if let Some(observed) = stale_observed_at {
             match session_updated_at(entry.get("updated_at")) {
                 Some(ts) if ts < observed => {}
-                _ => continue,
+                _ => {
+                    sheltered.insert(session.clone());
+                    continue;
+                }
             }
         }
         // Only the stale task goes: a sibling claim of the same session stays.
@@ -3047,6 +3300,77 @@ fn persist_session_file_dropping_stale(
         }
     }
     active.insert("golden_rules".to_string(), json!(golden_strings));
+
+    // Daemon-issued attestation: binds this session file to namespace/session/root
+    // so a planted file cannot authorize End/Compact (#746). It carries an
+    // issue time; authorization also bounds its age and re-checks the named
+    // claim against the store, so a retained value cannot authorize forever.
+    // Absent when the daemon token cannot be read (never a placeholder).
+    //
+    // Sign only what this write can prove live: every session the store verified
+    // as a live holder (the pre-lock scan plus the active task's revalidated
+    // holder). A guard-sheltered entry (kept because it may have landed during
+    // the scan) and an entry whose row could not be read keep their attestation:
+    // neither is proven stale, and stripping them would hard-deny a possibly
+    // live claim. A proven-stale entry loses it. A no-active-task persist has no
+    // authoritative winner, so nothing is attested by rank alone: the top-level
+    // value is kept only for a scan-proven-live session, and only scan-proven
+    // live per-session entries keep theirs; every other attestation drops.
+    // (#746 A-N2/A-N3/A-N4/A-N5/C-1)
+    let canonical_root = session_attestation_canonical_root(project_root);
+    let active_holder: Option<String> = active_task.and_then(|(_, payload)| {
+        let task_obj = payload.metadata.get("task");
+        claim::holder_of(task_obj).map(str::to_owned)
+    });
+    if let Some(sid) = active
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        let live = verified_live_sessions.contains(sid.as_str())
+            || active_holder.as_deref() == Some(sid.as_str());
+        if live {
+            if let Some(att) = session_attestation(namespace, &sid, &canonical_root) {
+                active.insert("session_attestation".to_string(), json!(att));
+            }
+            // Mint failure (token unavailable): keep existing attestation so a
+            // transient read failure does not strip evidence from a live holder.
+        } else if sheltered.contains(sid.as_str()) || unverified_sessions.contains(sid.as_str()) {
+            // Guard-sheltered (may have landed during the scan) or the row
+            // could not be read: neither is proven stale, so keep the
+            // existing value rather than hard-deny a possibly live claim.
+        } else {
+            // Proven not live by this write: drop the attestation.
+            active.remove("session_attestation");
+        }
+    } else {
+        // No top-level session id; nothing to attest.
+        active.remove("session_attestation");
+    }
+    if let Some(sessions) = active.get_mut("sessions").and_then(Value::as_object_mut) {
+        let session_ids: Vec<String> = sessions.keys().cloned().collect();
+        for sid in session_ids {
+            let live = verified_live_sessions.contains(sid.as_str())
+                || active_holder.as_deref() == Some(sid.as_str());
+            let uncertain =
+                sheltered.contains(sid.as_str()) || unverified_sessions.contains(sid.as_str());
+            if let Some(entry) = sessions.get_mut(&sid).and_then(Value::as_object_mut) {
+                if live {
+                    if let Some(att) = session_attestation(namespace, &sid, &canonical_root) {
+                        entry.insert("attestation".to_string(), json!(att));
+                    }
+                    // Mint failure (token unavailable): keep existing attestation.
+                } else if uncertain {
+                    // Guard-sheltered or unreadable row: not proven stale, so
+                    // keep the claim's evidence. Expiry and the authorization
+                    // liveness check bound what it can do (#746 P1/P2).
+                } else {
+                    // Proven not live: drop the attestation.
+                    entry.remove("attestation");
+                }
+            }
+        }
+    }
 
     if let Ok(serialized) = serde_json::to_string_pretty(&Value::Object(active)) {
         if let Err(err) = harness_plugins::write_atomically(&session_path, &serialized) {
@@ -4389,12 +4713,14 @@ async fn persist_active_session_file_async(
     active_task: Option<(String, MemoryPayload)>,
     stale_session_claims: Vec<(String, String)>,
     stale_observed_at: Option<i64>,
+    verified_live_sessions: std::collections::HashSet<String>,
+    unverified_sessions: std::collections::HashSet<String>,
 ) {
     let root = project_root.to_path_buf();
     let namespace = namespace.to_string();
     let rules = golden_rules.to_vec();
     if let Err(err) = tokio::task::spawn_blocking(move || {
-        persist_session_file_dropping_stale(
+        persist_session_file_classified(
             &root,
             &namespace,
             &rules,
@@ -4403,6 +4729,8 @@ async fn persist_active_session_file_async(
                 .map(|(id, payload)| (id.as_str(), payload)),
             &stale_session_claims,
             stale_observed_at,
+            &verified_live_sessions,
+            &unverified_sessions,
             &session_home_dirs(),
         );
     })
@@ -4443,14 +4771,23 @@ pub(crate) async fn refresh_active_session_file(
     // The wall-millis moment the scan starts: a claim that re-stamps an
     // entry at or after it lands between the scan and the write, and the
     // persist's drop guard keeps that entry without another store read
-    // (#517).
-    let mut stale_observed_at = None;
-    let stale = if claimed.is_none() {
-        stale_observed_at = Some(chrono::Utc::now().timestamp_millis());
-        stale_session_claims(store, namespace, project_root).await
-    } else {
-        Vec::new()
-    };
+    // (#517). The scan runs on both paths so persist can attest every
+    // verified-live holder (not just the active one). A proven-stale entry
+    // loses its attestation; a guard-sheltered one (possibly a claim that
+    // landed during the scan) or one whose row could not be read keeps it,
+    // bounded by attestation expiry and the authorization liveness check
+    // (A-N2/A-N5/C-1, #746 P1/P2).
+    let stale_observed_at = Some(chrono::Utc::now().timestamp_millis());
+    let scan = scan_session_claims(store, namespace, project_root).await;
+    let mut verified_live = scan.verified_live;
+    // Entries whose row could not be read: carry them too, so persist neither
+    // drops their claim nor strips their evidence on uncertain evidence.
+    let unverified = scan.unverified;
+    // Carry proven-stale entries through on both paths so persist can drop
+    // them and strip their attestation. A guard-sheltered entry keeps both row
+    // and attestation (it may have landed during the scan) but the expiry and
+    // liveness checks still bound its authority.
+    let stale = scan.stale;
     let _session_guard = SESSION_FILE_LOCK.lock().await;
     // The file is only ever this namespace's: a root that carries another
     // project's marker or session state -- including a different git checkout
@@ -4475,6 +4812,8 @@ pub(crate) async fn refresh_active_session_file(
         // claim this session just wrote.
         let claimed_session =
             claim::legacy_view_of(claimed_payload.metadata.get("task")).session_id;
+        let claimed_holder =
+            claim::holder_of(claimed_payload.metadata.get("task")).map(str::to_owned);
         let write = revalidated_refresh_write(
             store,
             namespace,
@@ -4484,13 +4823,22 @@ pub(crate) async fn refresh_active_session_file(
         )
         .await;
         if let RefreshWrite::Payload(payload) = write {
+            // The revalidated holder is live by definition; include it even if
+            // the pre-lock scan missed it or read a transient error.
+            if let Some(holder) = claim::holder_of(payload.metadata.get("task")) {
+                verified_live.insert(holder.to_string());
+            } else if let Some(holder) = claimed_holder {
+                verified_live.insert(holder);
+            }
             persist_active_session_file_async(
                 project_root,
                 namespace,
                 golden_rules,
                 Some((claimed_id.to_string(), payload)),
-                Vec::new(),
-                None,
+                stale,
+                stale_observed_at,
+                verified_live,
+                unverified,
             )
             .await;
         }
@@ -4567,6 +4915,14 @@ pub(crate) async fn refresh_active_session_file(
         (RefreshWrite::Clear, _) => None,
         (RefreshWrite::Leave, _) => return,
     };
+    // The task selected as the file's active top-level is live by construction
+    // (revalidated above). Its holder must be attestable even if the pre-lock
+    // scan missed it.
+    if let Some((_, ref payload)) = fresh {
+        if let Some(holder) = claim::holder_of(payload.metadata.get("task")) {
+            verified_live.insert(holder.to_string());
+        }
+    }
     persist_active_session_file_async(
         project_root,
         namespace,
@@ -4574,6 +4930,8 @@ pub(crate) async fn refresh_active_session_file(
         fresh,
         stale,
         stale_observed_at,
+        verified_live,
+        unverified,
     )
     .await;
 }
@@ -4629,22 +4987,37 @@ async fn refresh_handoff_after_note(
     }
 }
 
-/// The per-session entries of the session file at `project_root` whose task
-/// is no longer that session's claim in progress (completed elsewhere,
-/// archived, released, taken over), as `(session, task)` pairs. An entry
-/// whose row cannot be read is kept: a read error is never taken as
-/// "finished".
-async fn stale_session_claims(
+/// Classification of per-session claim entries against the store.
+struct SessionClaimScan {
+    /// `(session, task)` entries verified to no longer be that session's live claim.
+    stale: Vec<(String, String)>,
+    /// Session IDs verified as the live holder of their named in-progress claim.
+    verified_live: std::collections::HashSet<String>,
+    /// Session IDs whose row could not be read: neither stale nor live. Their
+    /// claims and attestations are left untouched -- a read error proves
+    /// nothing, and stripping evidence on uncertainty is a false deny (#746).
+    unverified: std::collections::HashSet<String>,
+}
+
+/// The per-session entries of the session file at `project_root` classified
+/// against live claim state. An entry whose row cannot be read is neither
+/// stale nor verified-live: a read error is never taken as "finished" and
+/// never taken as proof of liveness.
+async fn scan_session_claims(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     project_root: &std::path::Path,
-) -> Vec<(String, String)> {
+) -> SessionClaimScan {
     let Some(mut active) = read_session_object(
         &project_root
             .join(".NeuroStrata")
             .join("active_session.json"),
     ) else {
-        return Vec::new();
+        return SessionClaimScan {
+            stale: Vec::new(),
+            verified_live: std::collections::HashSet::new(),
+            unverified: std::collections::HashSet::new(),
+        };
     };
     let claims = take_session_claims(&mut active);
     let entries = claims
@@ -4654,17 +5027,20 @@ async fn stale_session_claims(
             (session.clone(), task.to_string())
         })
         .collect();
-    still_stale(store, namespace, entries).await
+    classify_session_claims(store, namespace, entries).await
 }
 
-/// The `(session, task)` entries whose task is no longer that session's
-/// claim in progress. An entry whose row cannot be read is kept out.
-async fn still_stale(
+/// Classify `(session, task)` entries as stale or verified-live. An entry
+/// whose row cannot be read is kept out of both sets so callers neither drop
+/// nor attest it on uncertain evidence.
+async fn classify_session_claims(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     entries: Vec<(String, String)>,
-) -> Vec<(String, String)> {
+) -> SessionClaimScan {
     let mut stale = Vec::new();
+    let mut verified_live = std::collections::HashSet::new();
+    let mut unverified = std::collections::HashSet::new();
     for (session, task_id) in entries {
         #[cfg(test)]
         run_stale_read_hook("scan");
@@ -4677,11 +5053,21 @@ async fn still_stale(
                     row.is_some_and(|task| file_names_current_claim(Some(session.as_str()), &task))
                 })
         };
-        if held == Ok(false) {
-            stale.push((session, task_id));
+        match held {
+            Ok(true) => {
+                verified_live.insert(session);
+            }
+            Ok(false) => stale.push((session, task_id)),
+            Err(()) => {
+                unverified.insert(session);
+            }
         }
     }
-    stale
+    SessionClaimScan {
+        stale,
+        verified_live,
+        unverified,
+    }
 }
 
 /// Test seam: runs before each task-store read of the session-file
@@ -24014,6 +24400,7 @@ exit 0
             Some(("MyProj-told", &older)),
             &[],
             None,
+            &std::collections::HashSet::new(),
             &session_home_dirs(),
         );
         let entry = stored_session(root.path())["sessions"]["ses_1"].clone();
@@ -24057,6 +24444,7 @@ exit 0
             Some(("MyProj-t1", &task_with_note)),
             &[],
             None,
+            &std::collections::HashSet::new(),
             &session_home_dirs(),
         );
         let after_first = stored_session(root.path());
@@ -24091,6 +24479,7 @@ exit 0
             Some(("MyProj-t2", &task_without_note)),
             &[],
             None,
+            &std::collections::HashSet::new(),
             &session_home_dirs(),
         );
         let after_second = stored_session(root.path());
@@ -24130,6 +24519,7 @@ exit 0
             Some(("MyProj-t1", &task_with_note)),
             &[],
             None,
+            &std::collections::HashSet::new(),
             &session_home_dirs(),
         );
         assert_eq!(
@@ -24163,6 +24553,7 @@ exit 0
             Some(("MyProj-t2", &task_whitespace_note)),
             &[],
             None,
+            &std::collections::HashSet::new(),
             &session_home_dirs(),
         );
         let after_second = stored_session(root.path());
@@ -24232,6 +24623,7 @@ exit 0
                 Some((reclaim_id.as_str(), &payload)),
                 &[],
                 None,
+                &std::collections::HashSet::new(),
                 &session_home_dirs(),
             );
         })));
@@ -24335,6 +24727,7 @@ exit 0
                     Some((hook_id.as_str(), &payload)),
                     &[],
                     None,
+                    &std::collections::HashSet::new(),
                     &session_home_dirs(),
                 );
             }));
@@ -24546,8 +24939,9 @@ exit 0
     }
 
     /// The `sessions` map with each entry's non-deterministic `updated_at`
-    /// field removed, so assertions compare only the deterministic claim
-    /// fields (`task_id`, `status`, `task_ids`).
+    /// field and its daemon `attestation` removed, so assertions compare only
+    /// the deterministic claim fields (`task_id`, `status`, `task_ids`).
+    /// Attestation itself is asserted by the dedicated attestation tests.
     fn sessions_shape(file: &Value) -> Value {
         let mut out = Map::new();
         if let Some(sessions) = file.get("sessions").and_then(Value::as_object) {
@@ -24555,6 +24949,7 @@ exit 0
                 let mut entry = entry.as_object().cloned().unwrap_or_default();
                 entry.remove("updated_at");
                 entry.remove("task_updated_at");
+                entry.remove("attestation");
                 out.insert(session.clone(), Value::Object(entry));
             }
         }
@@ -26370,6 +26765,1319 @@ exit 0
             !ns_dir.join("active_session.json.lock").exists(),
             "no lock may be created for a refused session file"
         );
+    }
+
+    fn ensure_test_token(path: &std::path::Path, value: &[u8]) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        // Never clobber a real/non-empty token file (P2-4). Only create a test
+        // token when missing/empty. Tests that make a token unavailable
+        // save/restore under the same shared lock.
+        let existing = std::fs::read(path).ok();
+        let needs_write = existing
+            .as_ref()
+            .map(|b| String::from_utf8_lossy(b).trim().is_empty())
+            .unwrap_or(true);
+        if needs_write {
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(path)
+                    .unwrap();
+                f.write_all(value).unwrap();
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = std::fs::write(path, value);
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+
+    /// Provision both credential files every attested-session test needs:
+    /// `daemon.token` (the ordinary bearer) and `operator.token` (the
+    /// daemon-only secret the attestation subkey derives from, #766). One
+    /// shared helper so no test clobbers a real token or leaves only half the
+    /// credentials in place.
+    pub(super) fn ensure_test_credential_tokens() {
+        let _g = crate::daemon::credential_file_test_lock();
+        ensure_test_token(&crate::daemon::token_path(), b"test-daemon-token-746a");
+        ensure_test_token(
+            &crate::daemon::operator_token_path(),
+            b"test-operator-token-746a",
+        );
+        for path in [
+            crate::daemon::token_path(),
+            crate::daemon::operator_token_path(),
+        ] {
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(
+                !String::from_utf8_lossy(&bytes).trim().is_empty(),
+                "test credential must be readable at {}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn hmac_sha256_rfc4231_case1() {
+        // RFC 4231 / RFC 2104 case 1: key=0x0b*20, data="Hi There"
+        let key = [0x0bu8; 20];
+        let msg = b"Hi There";
+        let got = super::hmac_sha256(&key, msg);
+        let expected: [u8; 32] = [
+            0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b,
+            0xf1, 0x2b, 0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9, 0x37, 0x6c,
+            0x2e, 0x32, 0xcf, 0xf7,
+        ];
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn hmac_sha256_rfc4231_case2() {
+        // RFC 4231 case 2: key="Jefe", data="what do ya want for nothing?"
+        let key = b"Jefe";
+        let msg = b"what do ya want for nothing?";
+        let got = super::hmac_sha256(key, msg);
+        let expected: [u8; 32] = [
+            0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e, 0x6a, 0x04, 0x24, 0x26, 0x08, 0x95,
+            0x75, 0xc7, 0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83, 0x9d, 0xec, 0x58, 0xb9,
+            0x64, 0xec, 0x38, 0x43,
+        ];
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn hmac_sha256_long_key_is_hashed_first() {
+        // Keys longer than block size (64) are hashed then used (RFC 2104).
+        let long_key = vec![0xAAu8; 100];
+        let msg = b"Test Using Larger Than Block-Size Key - Hash Key First";
+        let got = super::hmac_sha256(&long_key, msg);
+        let mut hashed_key = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(&long_key);
+            h.finalize().to_vec()
+        };
+        hashed_key.resize(64, 0);
+        // manual compute with hashed key
+        let direct = super::hmac_sha256(&hashed_key, msg); // hashed_key len==64 so no re-hash
+        assert_eq!(got, direct);
+        // also differs from using raw truncated key (sanity)
+        let truncated = super::hmac_sha256(&long_key[..64], msg);
+        assert_ne!(got, truncated);
+    }
+
+    #[test]
+    fn session_attestation_is_stable_and_hex_encoded() {
+        ensure_test_credential_tokens();
+        let root = "/tmp/ns-attest-root";
+        // A fixed issue time: the value is a deterministic MAC over it.
+        let a = super::session_attestation_at("NeuroStrata", "ses-a", root, 1_800_000_000).unwrap();
+        let b = super::session_attestation_at("NeuroStrata", "ses-a", root, 1_800_000_000).unwrap();
+        assert_eq!(a, b);
+        let (issued, tag) = a
+            .split_once('.')
+            .expect("attestation carries its issue time");
+        assert_eq!(issued, "1800000000");
+        assert_eq!(tag.len(), 64);
+        assert!(tag.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(tag, tag.to_lowercase());
+    }
+
+    /// The issue time is part of the MAC and the verifier bounds its age:
+    /// copied bytes stop verifying after the TTL, and a moved-forward stamp
+    /// does not extend them (#746 P1/P2).
+    #[test]
+    fn session_attestation_expires_after_its_ttl() {
+        ensure_test_credential_tokens();
+        let root = "/tmp/ns-attest-root";
+        let now = 1_800_000_000;
+        let at = |issued: i64| super::session_attestation_at("NeuroStrata", "ses-a", root, issued);
+        let verify = |presented: &str, now: i64| {
+            super::verify_session_attestation_at("NeuroStrata", "ses-a", root, presented, now)
+        };
+        let fresh = at(now - 10).unwrap();
+        assert!(verify(&fresh, now));
+        let at_limit = at(now - super::SESSION_ATTESTATION_TTL_SECS).unwrap();
+        assert!(verify(&at_limit, now), "the TTL boundary is still valid");
+        let expired = at(now - super::SESSION_ATTESTATION_TTL_SECS - 1).unwrap();
+        assert!(!verify(&expired, now), "one second past the TTL is not");
+        let future = at(now + 120).unwrap();
+        assert!(!verify(&future, now), "a far-future stamp is not trusted");
+        let skew_limit = at(now + 60).unwrap();
+        assert!(
+            verify(&skew_limit, now),
+            "the +60s skew boundary is tolerated"
+        );
+        let past_skew = at(now + 61).unwrap();
+        assert!(
+            !verify(&past_skew, now),
+            "one second past the skew boundary is not trusted"
+        );
+        // Re-stamping an expired tag with a fresh time does not revive it.
+        let (_, tag) = expired.split_once('.').unwrap();
+        let restamped = format!("{now}.{tag}");
+        assert!(!verify(&restamped, now));
+    }
+
+    #[test]
+    fn verify_session_attestation_accepts_only_exact_match() {
+        ensure_test_credential_tokens();
+        let root = "/tmp/ns-attest-root";
+        let a = super::session_attestation("NeuroStrata", "ses-a", root).unwrap();
+        assert!(super::verify_session_attestation(
+            "NeuroStrata",
+            "ses-a",
+            root,
+            &a
+        ));
+        let mut bad = a.clone();
+        bad.replace_range(0..1, if &a[0..1] == "a" { "b" } else { "a" });
+        assert!(!super::verify_session_attestation(
+            "NeuroStrata",
+            "ses-a",
+            root,
+            &bad
+        ));
+    }
+
+    /// #766: verification is read-only and fail-closed. A missing, empty, or
+    /// unreadable operator token verifies nothing and is never replaced by a
+    /// freshly created secret (which could never match an existing MAC).
+    /// Runs in an isolated token dir so the deliberate damage cannot race
+    /// parallel tests that share the process-wide credential dir.
+    #[test]
+    fn verify_fails_closed_without_creating_operator_token() {
+        crate::daemon::with_isolated_token_dir(|dir| {
+            let operator_path = dir.join("operator.token");
+            let daemon_path = dir.join("daemon.token");
+            // The ordinary bearer is present and readable the whole time, and
+            // the presented values include the tags a fallback to it would
+            // compute: both the raw-bearer key and the daemon-derived subkey.
+            // A verifier that silently fell back (read-only or not) would
+            // therefore accept one of these and fail the assertions below,
+            // exactly as correct code rejects all of them.
+            let daemon_bearer = b"readable-daemon-bearer";
+            std::fs::write(&daemon_path, daemon_bearer).unwrap();
+            let root = "/tmp/ns-attest-root";
+            let now = chrono::Utc::now().timestamp();
+            let msg = super::session_attestation_message("NeuroStrata", "ses-a", root, now);
+            let daemon_subkey =
+                super::hmac_sha256(daemon_bearer, super::SESSION_ATTESTATION_KEY_DOMAIN);
+            let presented: Vec<String> = vec![
+                format!("{now}.{}", "0".repeat(64)),
+                format!(
+                    "{now}.{}",
+                    hex::encode(super::hmac_sha256(daemon_bearer, &msg))
+                ),
+                format!(
+                    "{now}.{}",
+                    hex::encode(super::hmac_sha256(&daemon_subkey, &msg))
+                ),
+            ];
+            let verify = |presented: &str| {
+                super::verify_session_attestation("NeuroStrata", "ses-a", root, presented)
+            };
+            let reject_all = |label: &str| {
+                for presented in &presented {
+                    assert!(!verify(presented), "{label}: {presented} must not verify");
+                }
+            };
+
+            // Missing: no token is created by verification.
+            reject_all("missing operator token");
+            assert!(
+                !operator_path.exists(),
+                "verify must not create operator.token"
+            );
+
+            // Empty: still fails closed, and the empty file is not replaced.
+            std::fs::write(&operator_path, b"").unwrap();
+            reject_all("empty operator token");
+            assert_eq!(
+                std::fs::read(&operator_path).unwrap(),
+                b"",
+                "verify must not replace an empty token"
+            );
+
+            // Unreadable (a directory at the path): fails closed and stays as is.
+            std::fs::remove_file(&operator_path).unwrap();
+            std::fs::create_dir(&operator_path).unwrap();
+            reject_all("unreadable operator token");
+            assert!(
+                operator_path.is_dir(),
+                "verify must not replace an unreadable token"
+            );
+            assert_eq!(
+                std::fs::read(&daemon_path).unwrap(),
+                daemon_bearer,
+                "the daemon bearer must stay untouched"
+            );
+        });
+    }
+
+    /// #766 P3: pin the domain-separated subkey to a known answer, so a silent
+    /// change of domain string or hash cannot pass the behavioural tests.
+    #[test]
+    fn session_attestation_subkey_known_answer() {
+        let got = super::session_attestation_subkey("test-operator-secret-766a").unwrap();
+        assert_eq!(
+            hex::encode(got),
+            "30b6b2d02159a9edb11e54649e884c6759e0c9f13978ef84e3a349d8808bc9e6"
+        );
+        assert_eq!(super::session_attestation_subkey("   "), None);
+    }
+
+    /// #766 P3: the write path refuses to sign when the secret it created is
+    /// not the secret on disk (a lost write or a concurrent replacement): the
+    /// read-only verifier could never reproduce such a MAC.
+    #[test]
+    fn session_attestation_write_key_requires_read_back_equality() {
+        assert_eq!(
+            super::session_attestation_key_from_disk("secret-a", Some("secret-b".into())),
+            None
+        );
+        assert_eq!(
+            super::session_attestation_key_from_disk("secret-a", None),
+            None
+        );
+        assert_eq!(
+            super::session_attestation_key_from_disk(" secret-a ", Some("secret-a".into())),
+            super::session_attestation_subkey("secret-a")
+        );
+    }
+
+    /// #766: an in-process write (CLI `task claim` before the daemon ran) must
+    /// provision operator.token itself, at 0600, and sign a value the
+    /// read-only verify path accepts. The isolated token dir is the clean
+    /// temp dir; no other test can see the created credential.
+    #[test]
+    fn in_process_session_persist_creates_operator_token_when_absent() {
+        crate::daemon::with_isolated_token_dir(|token_dir| {
+            let operator_path = token_dir.join("operator.token");
+            assert!(
+                !operator_path.exists(),
+                "the isolated token dir starts empty"
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let payload = MemoryPayload {
+                content: "the work".to_string(),
+                user_id: "kenton".to_string(),
+                memory_type: "task".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({
+                    "task": {
+                        "status": "in_progress",
+                        "session_id": "ses-created",
+                        "updated_at": 1_700_000_000_000i64
+                    }
+                }),
+            };
+            super::persist_session_file_dropping_stale(
+                dir.path(),
+                "MyProj",
+                &[],
+                Some(("t-1", &payload)),
+                &[],
+                None,
+                &std::collections::HashSet::new(),
+                &[],
+            );
+
+            let created =
+                std::fs::read(&operator_path).expect("persist must create operator.token");
+            assert!(!String::from_utf8_lossy(&created).trim().is_empty());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&operator_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "operator.token must be created at 0600");
+            }
+
+            let session_path = dir.path().join(".NeuroStrata").join("active_session.json");
+            let file: Value =
+                serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+            let att = file
+                .get("session_attestation")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("persist must attest a live session: {file}"));
+            let canonical = super::session_attestation_canonical_root(dir.path());
+            assert!(
+                super::verify_session_attestation("MyProj", "ses-created", &canonical, att),
+                "the written attestation must verify with the created operator token"
+            );
+        });
+    }
+
+    #[test]
+    fn persist_session_file_does_not_attest_planted_foreign_session_id() {
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        // Attacker plants a victim session ID in the local session file.
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            serde_json::to_string_pretty(&json!({
+                "namespace": "NeuroStrata",
+                "session_id": "ses-victim",
+                "sessions": {
+                    "ses-victim": {
+                        "task_id": "neurostrata-victim",
+                        "status": "in_progress",
+                        "updated_at": 1,
+                        "attestation": "forged"
+                    }
+                },
+                "session_attestation": "forged-top-level"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let active = MemoryPayload {
+            content: "real task".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "task": {
+                    "status": "in_progress",
+                    "session_id": "ses-legit",
+                    "updated_at": "2026-06-01T00:00:00Z"
+                }
+            }),
+        };
+        // The victim is not verified-live and not proven stale-dropped here, so
+        // persist must not mint it a valid attestation (it may leave the
+        // un-judged forged value untouched; verification is the security gate).
+        persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            Some(("neurostrata-real", &active)),
+            &[],
+            None,
+            &std::collections::HashSet::new(),
+            &session_home_dirs(),
+        );
+
+        let stored = stored_session(root.path());
+        // Planted foreign session must not receive a VALID daemon attestation.
+        let victim = &stored["sessions"]["ses-victim"];
+        let victim_att = victim.get("attestation").and_then(|v| v.as_str());
+        assert!(
+            victim_att.is_none()
+                || !super::verify_session_attestation(
+                    "NeuroStrata",
+                    "ses-victim",
+                    &super::session_attestation_canonical_root(root.path()),
+                    victim_att.unwrap()
+                ),
+            "planted foreign session must not carry a valid attestation: {victim}"
+        );
+        // Top-level must bind only the authoritative session, never the planted one.
+        assert_eq!(
+            stored.get("session_id").and_then(|v| v.as_str()),
+            Some("ses-legit"),
+            "top-level session should be the authoritative holder: {stored}"
+        );
+        let top_att = stored
+            .get("session_attestation")
+            .and_then(|v| v.as_str())
+            .expect("authoritative top-level session should be attested");
+        assert!(super::verify_session_attestation(
+            "NeuroStrata",
+            "ses-legit",
+            &super::session_attestation_canonical_root(root.path()),
+            top_att
+        ));
+
+        // Authoritative session is evidenced; planted foreign session is not.
+        assert!(
+            super::session_events::session_evidenced_in_root(
+                root.path(),
+                "NeuroStrata",
+                "ses-legit",
+            ),
+            "authoritative holder session must be evidenced"
+        );
+        assert!(
+            !super::session_events::session_evidenced_in_root(
+                root.path(),
+                "NeuroStrata",
+                "ses-victim",
+            ),
+            "planted foreign session must not be evidenced"
+        );
+    }
+
+    #[test]
+    fn persist_attests_all_verified_live_holders_two_sessions() {
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = super::session_attestation_canonical_root(root.path());
+        let att_a = super::session_attestation("NeuroStrata", "ses-a", &canonical).unwrap();
+        let att_b = super::session_attestation("NeuroStrata", "ses-b", &canonical).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            serde_json::to_string_pretty(&json!({
+                "namespace": "NeuroStrata",
+                "session_id": "ses-a",
+                "task_id": "neurostrata-a",
+                "status": "in_progress",
+                "sessions": {
+                    "ses-a": {"task_id":"neurostrata-a","status":"in_progress","updated_at":1,"task_updated_at":100,"attestation":att_a},
+                    "ses-b": {"task_id":"neurostrata-b","status":"in_progress","updated_at":1,"task_updated_at":100,"attestation":att_b}
+                },
+                "session_attestation": super::session_attestation("NeuroStrata", "ses-a", &canonical).unwrap()
+            })).unwrap(),
+        ).unwrap();
+        let active_a = MemoryPayload {
+            content: "a".into(),
+            user_id: "k".into(),
+            memory_type: "task".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"task":{"status":"in_progress","session_id":"ses-a","updated_at":"2026-06-01T00:00:00Z"}}),
+        };
+        let mut live = std::collections::HashSet::new();
+        live.insert("ses-a".to_string());
+        live.insert("ses-b".to_string());
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            Some(("neurostrata-a", &active_a)),
+            &[],
+            None,
+            &live,
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        for sid in ["ses-a", "ses-b"] {
+            let entry = &stored["sessions"][sid];
+            let att = entry
+                .get("attestation")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("{sid} attestation missing (P1/A-N3): {entry}"));
+            assert!(
+                super::verify_session_attestation("NeuroStrata", sid, &canonical, att),
+                "{sid} must be evidenced after persist: {entry}"
+            );
+        }
+        // A-N3: interleaved persist with other holder as active must not flap.
+        let active_b = MemoryPayload {
+            content: "b".into(),
+            user_id: "k".into(),
+            memory_type: "task".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"task":{"status":"in_progress","session_id":"ses-b","updated_at":"2026-06-01T00:00:01Z"}}),
+        };
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            Some(("neurostrata-b", &active_b)),
+            &[],
+            None,
+            &live,
+            &session_home_dirs(),
+        );
+        let stored2 = stored_session(root.path());
+        for sid in ["ses-a", "ses-b"] {
+            let entry = &stored2["sessions"][sid];
+            let att = entry
+                .get("attestation")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| {
+                    panic!("{sid} attestation missing after interleaved persist: {entry}")
+                });
+            assert!(
+                super::verify_session_attestation("NeuroStrata", sid, &canonical, att),
+                "{sid} must remain evidenced after interleaved persist: {entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn persist_no_active_task_keeps_verified_live_attestations() {
+        // A-N2: no authoritative active task must not strip attestations it cannot judge.
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = super::session_attestation_canonical_root(root.path());
+        let att_a = super::session_attestation("NeuroStrata", "ses-a", &canonical).unwrap();
+        let att_b = super::session_attestation("NeuroStrata", "ses-b", &canonical).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            serde_json::to_string_pretty(&json!({
+                "namespace": "NeuroStrata",
+                "session_id": "ses-a",
+                "task_id": "neurostrata-a",
+                "status": "in_progress",
+                "session_attestation": att_a,
+                "sessions": {
+                    "ses-a": {"task_id":"neurostrata-a","status":"in_progress","updated_at":1,"task_updated_at":100,"attestation":super::session_attestation("NeuroStrata", "ses-a", &canonical).unwrap()},
+                    "ses-b": {"task_id":"neurostrata-b","status":"in_progress","updated_at":1,"task_updated_at":100,"attestation":att_b}
+                }
+            })).unwrap(),
+        ).unwrap();
+        let mut live = std::collections::HashSet::new();
+        live.insert("ses-a".to_string());
+        live.insert("ses-b".to_string());
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            None,
+            &[],
+            None,
+            &live,
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        for sid in ["ses-a", "ses-b"] {
+            let entry = &stored["sessions"][sid];
+            let att = entry
+                .get("attestation")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| {
+                    panic!("{sid} attestation stripped on no-active-task persist (A-N2): {entry}")
+                });
+            assert!(
+                super::verify_session_attestation("NeuroStrata", sid, &canonical, att),
+                "{sid} must remain evidenced: {entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn persist_keeps_stale_guard_protected_entry_and_its_attestation() {
+        // C-1/A-N4/P2: the timestamp guard keeps an entry that may be a claim
+        // that landed during the scan. It is not proven stale, so its
+        // attestation is kept too; authorization re-checks the claim against
+        // the store, so a really-dead session gains nothing from the bytes.
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = super::session_attestation_canonical_root(root.path());
+        let att_b = super::session_attestation("NeuroStrata", "ses-b", &canonical).unwrap();
+        // ses-b is in stale list but its updated_at is >= observed_at, so drop guard protects it.
+        let observed_at = 1_700_000_000_000i64;
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            serde_json::to_string_pretty(&json!({
+                "namespace": "NeuroStrata",
+                "session_id": "ses-b",
+                "session_attestation": att_b,
+                "sessions": {
+                    "ses-b": {"task_id":"neurostrata-b","status":"in_progress","updated_at": observed_at, "task_updated_at":100, "attestation": att_b}
+                }
+            })).unwrap(),
+        ).unwrap();
+        // stale list contains ses-b, but observed_at means guard keeps it.
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            None,
+            &[("ses-b".to_string(), "neurostrata-b".to_string())],
+            Some(observed_at),
+            &std::collections::HashSet::new(), // not verified live (scan said stale)
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        let entry = &stored["sessions"]["ses-b"];
+        assert_eq!(
+            entry.get("task_id").and_then(|v| v.as_str()),
+            Some("neurostrata-b"),
+            "guard-protected entry must not be dropped: {entry}"
+        );
+        assert!(
+            entry
+                .get("attestation")
+                .is_some_and(|att| super::verify_session_attestation(
+                    "NeuroStrata",
+                    "ses-b",
+                    &canonical,
+                    att.as_str().unwrap_or_default()
+                )),
+            "guard-protected entry is not proven stale; its attestation must survive: {entry}"
+        );
+        assert!(
+            super::session_events::session_evidenced_in_root(root.path(), "NeuroStrata", "ses-b",),
+            "the sheltered entry keeps its file evidence; the authorization liveness check is what refuses a dead claim"
+        );
+    }
+
+    /// #746 P2: a late claim from an older task must not demote the folder's
+    /// newer top-level claim, and the top-level session it keeps can be
+    /// guard-sheltered. Then its attestation must survive exactly like the
+    /// per-session entry's -- and a proven-stale one must still drop.
+    #[test]
+    fn persist_keeps_sheltered_top_level_attestation_when_an_older_claim_arrives_late() {
+        ensure_test_credential_tokens();
+        let older_claim = MemoryPayload {
+            content: "older work".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "task": {
+                    "status": "in_progress",
+                    "session_id": "ses-c",
+                    "updated_at": 100
+                }
+            }),
+        };
+        let observed_at = 1_700_000_000_000i64;
+        let write_file = |root: &std::path::Path, att_b: &str, entry_updated_at: i64| {
+            let ns_dir = root.join(".NeuroStrata");
+            std::fs::create_dir_all(&ns_dir).unwrap();
+            std::fs::write(
+                ns_dir.join("active_session.json"),
+                serde_json::to_string_pretty(&json!({
+                    "namespace": "NeuroStrata",
+                    "session_id": "ses-b",
+                    "task_updated_at": 200000,
+                    "session_attestation": att_b,
+                    "sessions": {
+                        "ses-b": {"task_id":"neurostrata-b","status":"in_progress","updated_at": entry_updated_at, "task_updated_at":200000, "attestation": att_b}
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        let persist = |root: &std::path::Path| {
+            super::persist_session_file_dropping_stale(
+                root,
+                "NeuroStrata",
+                &[],
+                Some(("neurostrata-c", &older_claim)),
+                &[("ses-b".to_string(), "neurostrata-b".to_string())],
+                Some(observed_at),
+                &std::collections::HashSet::new(),
+                &session_home_dirs(),
+            );
+        };
+
+        // Re-stamped at the scan's observation: a claim that may have landed
+        // during the scan, so it is sheltered, not proven stale.
+        let sheltered_root = git_checkout();
+        let canonical = super::session_attestation_canonical_root(sheltered_root.path());
+        let att_b = super::session_attestation("NeuroStrata", "ses-b", &canonical).unwrap();
+        write_file(sheltered_root.path(), &att_b, observed_at);
+        persist(sheltered_root.path());
+        let stored = stored_session(sheltered_root.path());
+        assert_eq!(
+            stored["session_id"],
+            json!("ses-b"),
+            "the older claim must not demote the newer top-level claim: {stored}"
+        );
+        assert!(
+            stored["session_attestation"].as_str().is_some_and(|att| {
+                super::verify_session_attestation("NeuroStrata", "ses-b", &canonical, att)
+            }),
+            "guard-sheltered top-level attestation must survive: {stored}"
+        );
+
+        // Control: the same shape, one millisecond older than the scan, is
+        // proven stale, so the kept top-level id loses its attestation.
+        let stale_root = git_checkout();
+        let canonical = super::session_attestation_canonical_root(stale_root.path());
+        let att_b = super::session_attestation("NeuroStrata", "ses-b", &canonical).unwrap();
+        write_file(stale_root.path(), &att_b, observed_at - 1);
+        persist(stale_root.path());
+        let stored = stored_session(stale_root.path());
+        assert_eq!(stored["session_id"], json!("ses-b"), "{stored}");
+        assert!(
+            stored.get("session_attestation").is_none(),
+            "a proven-stale top-level attestation must drop: {stored}"
+        );
+    }
+
+    /// An entry whose row could not be read is neither stale nor live: a read
+    /// error is not proof the claim ended, so the entry and its attestation
+    /// stay. The authorization liveness check (not a strip on uncertainty)
+    /// decides whether the claim still exists (#746 P2).
+    #[test]
+    fn persist_keeps_err_classified_entry_and_attestation() {
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = super::session_attestation_canonical_root(root.path());
+        let att = super::session_attestation("NeuroStrata", "ses-b", &canonical).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            serde_json::to_string_pretty(&json!({
+                "namespace": "NeuroStrata",
+                "session_id": "ses-b",
+                "session_attestation": att,
+                "sessions": {
+                    "ses-b": {"task_id":"neurostrata-b","status":"in_progress","updated_at":1,"task_updated_at":100,"attestation":att}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut unverified = std::collections::HashSet::new();
+        unverified.insert("ses-b".to_string());
+        super::persist_session_file_classified(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            None,
+            &[],
+            None,
+            &std::collections::HashSet::new(),
+            &unverified,
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        let entry = &stored["sessions"]["ses-b"];
+        assert_eq!(
+            entry.get("task_id").and_then(|v| v.as_str()),
+            Some("neurostrata-b"),
+            "an unreadable row must not drop the entry: {entry}"
+        );
+        let att = entry
+            .get("attestation")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("attestation stripped on a read error: {stored}"));
+        assert!(
+            super::verify_session_attestation("NeuroStrata", "ses-b", &canonical, att),
+            "attestation must stay valid: {stored}"
+        );
+    }
+
+    /// #746 P2: the scan's Err classification really feeds `unverified` (the
+    /// persist tests hand-build the set). A store read error is neither stale
+    /// nor live; an empty task id is stale; nothing is attested on error.
+    #[tokio::test]
+    async fn classify_session_claims_marks_store_read_error_unverified() {
+        let inner = temp_store().await;
+        let faulty: Arc<dyn VectorStore> = Arc::new(FaultStore {
+            fail_get_id: Some("t-unreadable".to_string()),
+            ..FaultStore::new(inner)
+        });
+        let scan = super::classify_session_claims(
+            &faulty,
+            "NeuroStrata",
+            vec![
+                ("ses-unreadable".to_string(), "t-unreadable".to_string()),
+                ("ses-empty".to_string(), String::new()),
+            ],
+        )
+        .await;
+        assert!(
+            scan.unverified.contains("ses-unreadable"),
+            "a read error must be unverified, not stale: stale={:?} live={:?}",
+            scan.stale,
+            scan.verified_live
+        );
+        assert!(
+            !scan.verified_live.contains("ses-unreadable")
+                && !scan.stale.iter().any(|(s, _)| s == "ses-unreadable"),
+            "an unreadable row is never classified live or stale: stale={:?} live={:?}",
+            scan.stale,
+            scan.verified_live
+        );
+        assert_eq!(
+            scan.stale,
+            vec![("ses-empty".to_string(), String::new())],
+            "an entry with no task id is stale"
+        );
+    }
+
+    #[test]
+    fn persist_strips_stale_session_attestation_on_claimed_path_shape() {
+        // #746 P1: claimed path must not leave a proven-stale session evidenced.
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = super::session_attestation_canonical_root(root.path());
+        let stale_att = super::session_attestation("NeuroStrata", "ses-stale", &canonical).unwrap();
+        let live_att = super::session_attestation("NeuroStrata", "ses-live", &canonical).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            serde_json::to_string_pretty(&json!({
+                "namespace": "NeuroStrata",
+                "session_id": "ses-live",
+                "task_id": "neurostrata-live",
+                "status": "in_progress",
+                "session_attestation": live_att,
+                "sessions": {
+                    "ses-live": {"task_id":"neurostrata-live","status":"in_progress","updated_at":1,"task_updated_at":100,"attestation":super::session_attestation("NeuroStrata","ses-live",&canonical).unwrap()},
+                    "ses-stale": {"task_id":"neurostrata-old","status":"in_progress","updated_at":1,"task_updated_at":50,"attestation":stale_att}
+                }
+            })).unwrap(),
+        ).unwrap();
+        let active = MemoryPayload {
+            content: "live".into(),
+            user_id: "k".into(),
+            memory_type: "task".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"task":{"status":"in_progress","session_id":"ses-live","updated_at":"2026-06-01T00:00:00Z"}}),
+        };
+        let mut live = std::collections::HashSet::new();
+        live.insert("ses-live".to_string());
+        // Claimed-path shape: active_task Some + stale list carried through.
+        // stale_observed_at is compared in ms domain (session_updated_at normalizes);
+        // updated_at=1 becomes 1000ms, so observed_at must be >1000ms to mark stale.
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            Some(("neurostrata-live", &active)),
+            &[("ses-stale".to_string(), "neurostrata-old".to_string())],
+            Some(2_000),
+            &live,
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        let stale_entry = &stored["sessions"]["ses-stale"];
+        assert!(
+            stale_entry.get("attestation").is_none(),
+            "proven-stale session must not keep attestation on claimed-path persist: {stale_entry}"
+        );
+        assert!(
+            !super::session_events::session_evidenced_in_root(
+                root.path(),
+                "NeuroStrata",
+                "ses-stale",
+            ),
+            "proven-stale session must not be evidenced after claimed-path persist"
+        );
+        // Live holder remains evidenced.
+        let live_entry = &stored["sessions"]["ses-live"];
+        let live_att = live_entry
+            .get("attestation")
+            .and_then(|v| v.as_str())
+            .expect("live holder attestation must remain");
+        assert!(super::verify_session_attestation(
+            "NeuroStrata",
+            "ses-live",
+            &canonical,
+            live_att
+        ));
+    }
+
+    #[test]
+    fn persist_unverifiable_active_holder_keeps_only_scan_verified_attestations() {
+        // #746 P1: when the active task names no holder, nothing attributes the
+        // file's session ids, so rank alone must not keep an attestation. Only
+        // a session the scan verified live does.
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = super::session_attestation_canonical_root(root.path());
+        let write_file = || {
+            let att = super::session_attestation("NeuroStrata", "ses-x", &canonical).unwrap();
+            std::fs::write(
+                ns_dir.join("active_session.json"),
+                serde_json::to_string_pretty(&json!({
+                    "namespace": "NeuroStrata",
+                    "session_id": "ses-x",
+                    "task_id": "neurostrata-x",
+                    "status": "in_progress",
+                    "session_attestation": att,
+                    "sessions": {
+                        "ses-x": {"task_id":"neurostrata-x","status":"in_progress","updated_at":1,"attestation":att}
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        // A legacy/no-holder payload: `holder_of` is None.
+        let holderless = MemoryPayload {
+            content: "x".into(),
+            user_id: "k".into(),
+            memory_type: "task".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"task":{"status":"in_progress","updated_at":"2026-06-01T00:00:00Z"}}),
+        };
+        write_file();
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            Some(("neurostrata-x", &holderless)),
+            &[],
+            Some(2_000),
+            &std::collections::HashSet::new(),
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        assert!(
+            stored.get("session_attestation").is_none(),
+            "an unattributable top-level session must not stay attested: {stored}"
+        );
+        assert!(
+            stored["sessions"]["ses-x"].get("attestation").is_none(),
+            "an unverified session must not keep its attestation: {stored}"
+        );
+        assert!(!super::session_events::session_evidenced_in_root(
+            root.path(),
+            "NeuroStrata",
+            "ses-x",
+        ));
+        // The same file, with the session scan-verified live, keeps evidence:
+        // the scan decides, not the active task's rank.
+        write_file();
+        let mut live = std::collections::HashSet::new();
+        live.insert("ses-x".to_string());
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            Some(("neurostrata-x", &holderless)),
+            &[],
+            Some(2_000),
+            &live,
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        assert!(
+            super::verify_session_attestation(
+                "NeuroStrata",
+                "ses-x",
+                &canonical,
+                stored["sessions"]["ses-x"]["attestation"]
+                    .as_str()
+                    .expect("a scan-verified session keeps its attestation"),
+            ),
+            "verified-live session must stay evidenced: {stored}"
+        );
+    }
+
+    #[test]
+    fn persist_active_session_file_with_home_strips_stale_unverified_attestation() {
+        // #746 P1: wrapper path passes no verified-live set; stale/unverified
+        // attestations must not survive as evidence.
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = super::session_attestation_canonical_root(root.path());
+        let stale_att = super::session_attestation("NeuroStrata", "ses-stale", &canonical).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            serde_json::to_string_pretty(&json!({
+                "namespace": "NeuroStrata",
+                "session_id": "ses-stale",
+                "task_id": "neurostrata-old",
+                "status": "in_progress",
+                "session_attestation": stale_att,
+                "sessions": {
+                    "ses-stale": {"task_id":"neurostrata-old","status":"in_progress","updated_at":1,"task_updated_at":50,"attestation":super::session_attestation("NeuroStrata","ses-stale",&canonical).unwrap()}
+                }
+            })).unwrap(),
+        ).unwrap();
+        // Wrapper shape: no verified-live set, no stale list, no active task.
+        persist_active_session_file_with_home(root.path(), "NeuroStrata", &[], None, &[]);
+        let stored = stored_session(root.path());
+        let stale_entry = &stored["sessions"]["ses-stale"];
+        assert!(
+            stale_entry.get("attestation").is_none(),
+            "wrapper persist must strip unverified/stale attestation: {stale_entry}"
+        );
+        assert!(
+            stored.get("session_attestation").is_none(),
+            "wrapper persist must strip top-level unverified/stale attestation: {stored}"
+        );
+        assert!(
+            !super::session_events::session_evidenced_in_root(
+                root.path(),
+                "NeuroStrata",
+                "ses-stale",
+            ),
+            "stale session must not be evidenced after wrapper persist"
+        );
+    }
+
+    #[test]
+    fn persist_keeps_existing_attestation_when_operator_token_unavailable_for_live_session() {
+        // #746 P2 / #766: a mint failure must not strip a live holder's attestation.
+        // The failure is induced in an isolated token dir so parallel tests in
+        // this binary keep a readable shared credential.
+        ensure_test_credential_tokens();
+        let shared_operator = crate::daemon::read_operator_token();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = super::session_attestation_canonical_root(root.path());
+        let att = {
+            // Mint under the shared lock: a daemon test rewriting the token
+            // file must not race this read.
+            let _g = crate::daemon::credential_file_test_lock();
+            super::session_attestation("NeuroStrata", "ses-live", &canonical).unwrap()
+        };
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            serde_json::to_string_pretty(&json!({
+                "namespace": "NeuroStrata",
+                "session_id": "ses-live",
+                "task_id": "neurostrata-live",
+                "status": "in_progress",
+                "session_attestation": att.clone(),
+                "sessions": {
+                    "ses-live": {"task_id":"neurostrata-live","status":"in_progress","updated_at":1,"task_updated_at":100,"attestation":att.clone()}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let active = MemoryPayload {
+            content: "live".into(),
+            user_id: "k".into(),
+            memory_type: "task".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"task":{"status":"in_progress","session_id":"ses-live","updated_at":"2026-06-01T00:00:00Z"}}),
+        };
+        let mut live = std::collections::HashSet::new();
+        live.insert("ses-live".to_string());
+        crate::daemon::with_isolated_token_dir(|dir| {
+            // A directory at the token path fails both the create and the read.
+            std::fs::create_dir(dir.join("operator.token")).unwrap();
+            super::persist_session_file_dropping_stale(
+                root.path(),
+                "NeuroStrata",
+                &[],
+                Some(("neurostrata-live", &active)),
+                &[],
+                None,
+                &live,
+                &session_home_dirs(),
+            );
+        });
+        assert_eq!(
+            crate::daemon::read_operator_token(),
+            shared_operator,
+            "the shared operator token must be untouched"
+        );
+
+        let stored = stored_session(root.path());
+        let top = stored.get("session_attestation").and_then(|v| v.as_str());
+        assert_eq!(
+            top,
+            Some(att.as_str()),
+            "live top-level attestation must survive operator-token mint failure: {stored}"
+        );
+        let entry = &stored["sessions"]["ses-live"];
+        let entry_att = entry.get("attestation").and_then(|v| v.as_str());
+        assert_eq!(
+            entry_att,
+            Some(att.as_str()),
+            "live per-session attestation must survive operator-token mint failure: {entry}"
+        );
+    }
+
+    #[test]
+    fn persist_strips_attestation_of_unverified_anti_demoted_newer_session() {
+        // A-N4/P1: anti-demotion preserves a newer top-level session ENTRY, but
+        // an unverified session must not keep attestation.
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = super::session_attestation_canonical_root(root.path());
+        let att_new = super::session_attestation("NeuroStrata", "ses-new", &canonical).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            serde_json::to_string_pretty(&json!({
+                "namespace": "NeuroStrata",
+                "session_id": "ses-new",
+                "task_id": "neurostrata-new",
+                "status": "in_progress",
+                "task_updated_at": 200000,
+                "session_attestation": att_new,
+                "sessions": {
+                    "ses-new": {"task_id":"neurostrata-new","status":"in_progress","updated_at":200,"task_updated_at":200000,"attestation":super::session_attestation("NeuroStrata","ses-new",&canonical).unwrap()}
+                }
+            })).unwrap(),
+        ).unwrap();
+        // Older claim arrives late (normalized incoming 100_000ms < existing 200_000ms) => demoted.
+        let older = MemoryPayload {
+            content: "old".into(),
+            user_id: "k".into(),
+            memory_type: "task".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"task":{"status":"in_progress","session_id":"ses-old","updated_at":100}}),
+        };
+        let mut live = std::collections::HashSet::new();
+        live.insert("ses-old".to_string()); // only old verified; ses-new not in this verified set
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            Some(("neurostrata-old", &older)),
+            &[],
+            None,
+            &live,
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        // Top-level must remain the newer session (anti-demotion preserved).
+        assert_eq!(
+            stored.get("session_id").and_then(|v| v.as_str()),
+            Some("ses-new")
+        );
+        // P1 (#746): ses-new was not in the verified-live set, so its attestation
+        // must be stripped (unverified) even though the session entry is preserved.
+        // Re-attestation happens only when the session is proven live.
+        assert!(
+            stored.get("session_attestation").is_none(),
+            "unverified anti-demoted session must not keep top-level attestation (P1 #746): {stored}"
+        );
+        let entry = &stored["sessions"]["ses-new"];
+        assert!(
+            entry.get("attestation").is_none(),
+            "unverified anti-demoted session must not keep per-session attestation (P1 #746): {entry}"
+        );
+        // The verified live holder (ses-old) must be attested.
+        let old_entry = &stored["sessions"]["ses-old"];
+        let old_att = old_entry
+            .get("attestation")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("verified live holder lost attestation: {old_entry}"));
+        assert!(
+            super::verify_session_attestation("NeuroStrata", "ses-old", &canonical, old_att),
+            "verified live holder attestation must verify: {old_entry}"
+        );
+    }
+
+    #[test]
+    fn verify_session_attestation_rejects_other_session_namespace_or_root() {
+        ensure_test_credential_tokens();
+        let root = "/tmp/ns-attest-root";
+        let a = super::session_attestation("NeuroStrata", "ses-a", root).unwrap();
+        assert!(!super::verify_session_attestation(
+            "OtherNs", "ses-a", root, &a
+        ));
+        assert!(!super::verify_session_attestation(
+            "NeuroStrata",
+            "ses-b",
+            root,
+            &a
+        ));
+        assert!(!super::verify_session_attestation(
+            "NeuroStrata",
+            "ses-a",
+            "/tmp/other-root",
+            &a
+        ));
+    }
+
+    #[test]
+    fn persist_session_file_writes_verifiable_attestation() {
+        ensure_test_credential_tokens();
+        let dir = tempfile::tempdir().unwrap();
+        let payload = MemoryPayload {
+            content: "the work".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "task": {
+                    "status": "in_progress",
+                    "session_id": "ses-attested",
+                    "updated_at": 1_700_000_000_000i64
+                }
+            }),
+        };
+        super::persist_session_file_dropping_stale(
+            dir.path(),
+            "MyProj",
+            &[],
+            Some(("t-1", &payload)),
+            &[],
+            None,
+            &std::collections::HashSet::new(),
+            &[],
+        );
+        let session_path = dir.path().join(".NeuroStrata").join("active_session.json");
+        let file: Value =
+            serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+        let att = file
+            .get("session_attestation")
+            .and_then(Value::as_str)
+            .expect("top-level attestation must be written");
+        let (_, tag) = att
+            .split_once('.')
+            .expect("attestation carries its issue time");
+        assert_eq!(tag.len(), 64);
+        assert!(tag.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(super::session_events::session_evidenced_in_root(
+            dir.path(),
+            "MyProj",
+            "ses-attested"
+        ));
+        // Legacy/unattested file is rejected (remove both top-level and per-session).
+        let mut legacy = file.clone();
+        if let Some(obj) = legacy.as_object_mut() {
+            obj.remove("session_attestation");
+            if let Some(sessions) = obj.get_mut("sessions").and_then(Value::as_object_mut) {
+                if let Some(entry) = sessions
+                    .get_mut("ses-attested")
+                    .and_then(Value::as_object_mut)
+                {
+                    entry.remove("attestation");
+                }
+            }
+        }
+        std::fs::write(&session_path, legacy.to_string()).unwrap();
+        assert!(!super::session_events::session_evidenced_in_root(
+            dir.path(),
+            "MyProj",
+            "ses-attested"
+        ));
     }
 
     /// Writing a task always overwrites or drops the claim fields the
