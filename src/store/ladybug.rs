@@ -2141,10 +2141,10 @@ pub(crate) struct StoreCaller {
 impl StoreCaller {
     /// The full tag, for the daemon log only.
     pub(crate) fn full(&self) -> String {
-        match &self.namespace {
+        one_line(match &self.namespace {
             Some(ns) => format!("{} ns={ns}", self.label),
             None => self.label.clone(),
-        }
+        })
     }
 
     /// The tag as told to `viewer`, the caller that is waiting. A busy error
@@ -2152,7 +2152,7 @@ impl StoreCaller {
     /// it names someone else's project, not anything the waiter asked about.
     fn as_seen_by(&self, viewer: Option<&StoreCaller>) -> String {
         let viewer_ns = viewer.and_then(|v| v.namespace.as_deref());
-        match &self.namespace {
+        one_line(match &self.namespace {
             None => self.label.clone(),
             Some(ns)
                 if viewer_ns.is_some_and(|v| crate::context::source::same_namespace(v, ns)) =>
@@ -2160,8 +2160,26 @@ impl StoreCaller {
                 format!("{} ns={ns}", self.label)
             }
             Some(_) => format!("{}, another namespace", self.label),
+        })
+    }
+}
+
+/// Escapes control characters. The namespace is the request's raw argument,
+/// tagged before any handler validates it, so a newline in it could
+/// otherwise start a forged log line.
+fn one_line(tag: String) -> String {
+    if !tag.contains(char::is_control) {
+        return tag;
+    }
+    let mut line = String::with_capacity(tag.len());
+    for c in tag.chars() {
+        if c.is_control() {
+            line.extend(c.escape_default());
+        } else {
+            line.push(c);
         }
     }
+    line
 }
 
 tokio::task_local! {
@@ -2170,12 +2188,13 @@ tokio::task_local! {
 }
 
 /// Runs `fut` with `label` and `namespace` as the store caller that a held
-/// turn and a busy error name.
+/// turn and a busy error name. A blank namespace counts as none.
 pub(crate) async fn with_store_caller<F: std::future::Future>(
     label: String,
     namespace: Option<String>,
     fut: F,
 ) -> F::Output {
+    let namespace = namespace.filter(|ns| !ns.trim().is_empty());
     STORE_CALLER
         .scope(StoreCaller { label, namespace }, fut)
         .await
@@ -2231,10 +2250,23 @@ impl TurnHolder {
     }
 }
 
-type HolderSlot = Arc<std::sync::Mutex<Option<TurnHolder>>>;
+/// How often a store logs that a caller gave up waiting for its turn.
+const BUSY_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Who holds one store's turn, and when a busy wait on it was last logged.
+#[derive(Default)]
+struct TurnSlot {
+    holder: std::sync::Mutex<Option<TurnHolder>>,
+    last_busy_warn: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+type HolderSlot = Arc<TurnSlot>;
 
 fn read_holder(slot: &HolderSlot) -> Option<TurnHolder> {
-    slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    slot.holder
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// Records the holder in the slot while it lives and clears it on drop, but
@@ -2253,7 +2285,7 @@ impl HolderMark {
     ) -> Self {
         static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let token = NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(TurnHolder {
+        *slot.holder.lock().unwrap_or_else(|e| e.into_inner()) = Some(TurnHolder {
             token,
             what,
             site,
@@ -2276,7 +2308,7 @@ impl HolderMark {
         if token == 0 {
             return None;
         }
-        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.slot.holder.lock().unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_some_and(|h| h.token == token) {
             slot.take()
         } else {
@@ -2328,7 +2360,8 @@ impl Drop for StoreTurn {
 }
 
 /// Puts the current holder into a [`StoreBusy`] that `viewer` gave up with
-/// and logs it at warn, at most once per 5 s. The error text hides another
+/// and logs it at warn, at most once per [`BUSY_WARN_INTERVAL`] for each
+/// store. The error text hides another
 /// namespace's name; the log line keeps it.
 fn annotate_store_busy(err: &mut anyhow::Error, slot: &HolderSlot, viewer: Option<&StoreCaller>) {
     let Some(busy) = err.downcast_mut::<StoreBusy>() else {
@@ -2336,9 +2369,11 @@ fn annotate_store_busy(err: &mut anyhow::Error, slot: &HolderSlot, viewer: Optio
     };
     let holder = read_holder(slot);
     busy.held_by = holder.as_ref().map(|h| h.describe_for(viewer));
-    static LAST_WARN: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    let mut last = LAST_WARN.lock().unwrap_or_else(|e| e.into_inner());
-    if last.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(5)) {
+    let mut last = slot
+        .last_busy_warn
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|at| at.elapsed() >= BUSY_WARN_INTERVAL) {
         *last = Some(std::time::Instant::now());
         drop(last);
         tracing::warn!(
@@ -2366,7 +2401,7 @@ fn db_alias_state(path: &std::path::Path) -> Arc<DbAliasState> {
             Arc::new(DbAliasState {
                 write_lock: Arc::new(tokio::sync::Mutex::new(())),
                 write_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                turn_holder: Arc::new(std::sync::Mutex::new(None)),
+                turn_holder: HolderSlot::default(),
             })
         })
         .clone()
@@ -52865,7 +52900,16 @@ mod turn_holder_tests {
     use std::time::Duration;
 
     fn slot() -> HolderSlot {
-        Arc::new(std::sync::Mutex::new(None))
+        HolderSlot::default()
+    }
+
+    /// A store turn held through `slot`, as the read and write paths hold it.
+    fn turn(slot: &HolderSlot, what: &'static str, caller: Option<StoreCaller>) -> StoreTurn {
+        let guard = Arc::new(tokio::sync::Mutex::new(()))
+            .try_lock_owned()
+            .expect("the turn is free");
+        let site = std::panic::Location::caller();
+        StoreTurn::new(HolderMark::claim(slot, what, site, caller), guard)
     }
 
     fn caller(label: &str, namespace: Option<&str>) -> Option<StoreCaller> {
@@ -52963,21 +53007,20 @@ mod turn_holder_tests {
     #[test]
     fn a_long_turn_is_logged_with_its_namespace() {
         let slot = slot();
-        let mark = HolderMark::claim(
+        let turn = turn(
             &slot,
             "reading the database",
-            std::panic::Location::caller(),
             caller("mcp:neurostrata_context_plan", Some("other-project")),
         );
         {
-            let mut held = slot.lock().unwrap();
+            let mut held = slot.holder.lock().unwrap();
             let holder = held.as_mut().expect("held");
             holder.since = std::time::Instant::now()
                 .checked_sub(LONG_TURN_WARN + Duration::from_secs(1))
                 .expect("the clock is past three seconds");
         }
         let logs = crate::util::CapturedLogs::default();
-        tracing::dispatcher::with_default(&logs.warn_dispatch(), || drop(mark));
+        tracing::dispatcher::with_default(&logs.warn_dispatch(), || drop(turn));
         let text = logs.text();
         assert!(
             text.contains("long store turn: reading the database at "),
@@ -53003,7 +53046,7 @@ mod turn_holder_tests {
             guard,
         );
         {
-            let mut held = slot.lock().unwrap();
+            let mut held = slot.holder.lock().unwrap();
             let holder = held.as_mut().expect("held");
             holder.since = std::time::Instant::now()
                 .checked_sub(LONG_TURN_WARN + Duration::from_secs(1))
@@ -53084,6 +53127,88 @@ mod turn_holder_tests {
             described(&slot).expect("held").contains("ns=other-project"),
             "the log text names the namespace"
         );
+    }
+
+    /// A caller that gives up is logged with the holder's full tag. More
+    /// give-ups on the same store within the interval are not logged, and
+    /// another store has its own limit.
+    #[test]
+    fn a_busy_wait_is_logged_once_per_interval_for_each_store() {
+        let viewer = caller("mcp:neurostrata_task_claim", Some("alpha"));
+        let give_up = |slot: &HolderSlot| {
+            let logs = crate::util::CapturedLogs::default();
+            tracing::dispatcher::with_default(&logs.warn_dispatch(), || {
+                annotate_store_busy(&mut busy_reading(), slot, viewer.as_ref());
+            });
+            logs.text()
+        };
+        let holder = || caller("mcp:neurostrata_context_plan", Some("other-project"));
+        let (first, second) = (slot(), slot());
+        let _first_turn = turn(&first, "reading the database", holder());
+        let _second_turn = turn(&second, "reading the database", holder());
+
+        let text = give_up(&first);
+        assert!(
+            text.contains(
+                "store busy for reading the database (mcp:neurostrata_task_claim ns=alpha): \
+                 turn held by reading the database at "
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("(mcp:neurostrata_context_plan ns=other-project) for "),
+            "{text}"
+        );
+
+        assert!(
+            first.last_busy_warn.lock().unwrap().is_some(),
+            "the warning is recorded"
+        );
+        // Pin the last warning to now, so a slow run cannot pass the interval.
+        *first.last_busy_warn.lock().unwrap() = Some(std::time::Instant::now());
+        assert_eq!(give_up(&first), "");
+        assert!(give_up(&second).contains("store busy for "));
+
+        *first.last_busy_warn.lock().unwrap() = Some(
+            std::time::Instant::now()
+                .checked_sub(BUSY_WARN_INTERVAL)
+                .expect("the clock is past five seconds"),
+        );
+        assert!(give_up(&first).contains("store busy for "));
+    }
+
+    /// The namespace is the raw request argument, so a newline in it must
+    /// not start a line of its own in the log or in the error text.
+    #[test]
+    fn a_namespace_with_a_newline_stays_on_one_line() {
+        let slot = slot();
+        let forged = || caller("mcp:neurostrata_list_namespaces", Some("a\nWARN forged\r"));
+        let _turn = turn(&slot, "reading the database", forged());
+        let mut err = busy_reading();
+        let logs = crate::util::CapturedLogs::default();
+        tracing::dispatcher::with_default(&logs.warn_dispatch(), || {
+            annotate_store_busy(&mut err, &slot, forged().as_ref());
+        });
+        let logged = logs.text();
+        assert_eq!(logged.lines().count(), 1, "{logged}");
+        let told = store_busy_message(&err).expect("still a busy error");
+        for text in [&logged, &told] {
+            assert!(text.contains(r"ns=a\nWARN forged\r)"), "{text}");
+        }
+        // Ordinary names, accented ones included, print unchanged.
+        let plain = caller("mcp:x", Some("caf\u{e9} \"p\"")).expect("a caller");
+        assert_eq!(plain.full(), "mcp:x ns=caf\u{e9} \"p\"");
+    }
+
+    #[tokio::test]
+    async fn a_blank_namespace_counts_as_none() {
+        for blank in ["", "  "] {
+            let seen = with_store_caller("mcp:x".to_string(), Some(blank.to_string()), async {
+                current_store_caller()
+            })
+            .await;
+            assert_eq!(seen, caller("mcp:x", None), "{blank:?}");
+        }
     }
 
     #[test]
