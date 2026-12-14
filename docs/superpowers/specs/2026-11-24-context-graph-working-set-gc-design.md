@@ -157,7 +157,7 @@ harness event
   -> canonicalize project, namespace, session, epoch, and event identity
   -> load and validate active_session.working_set
   -> mark touched roots and resolve page faults through ReBAC-filtered reads
-  -> dehydrate eligible inspection output
+  -> record eligible inspection output (the result itself stays whole)
   -> run deterministic mark-sweep
   -> render one frame <= 4096 UTF-8 bytes
   -> atomically merge working_set into active_session.json
@@ -201,8 +201,6 @@ clears in-memory state before reuse.
 | `WORKING_SET_MAX_ACTIVE_SESSION_BYTES` |               `1048576` |
 | `WORKING_SET_STRIDE_MESSAGES`          |                     `8` |
 | `WORKING_SET_HOT_TAIL_MESSAGES`        |                    `12` |
-| `TOOL_GC_HEAD_BYTES`                   |                   `512` |
-| `TOOL_GC_TAIL_BYTES`                   |                   `512` |
 | `TOOL_GC_STUB_MAX_BYTES`               |                   `512` |
 | `WORKING_SET_SUMMARY_MAX_BYTES`        |                   `512` |
 
@@ -295,15 +293,11 @@ runWorkingSetToolCycle(input: {
   toolInput: unknown,
   rawText: string | null,
   outputIsText: boolean,
-  partialText?: boolean,
   isError: boolean,
-  advanceTurn: boolean,
-  agentId?: string
+  advanceTurn: boolean
 }) -> Promise<{
-  replacementText: string | null,
   frame: string,
-  fingerprint: string,
-  dehydrated: boolean
+  fingerprint: string
 }>
 
 runWorkingSetPromptCycle(input: {
@@ -731,9 +725,8 @@ Pointer form:
 
 Pointer tokens use §8.2 escaping. If encoding all governing IDs exceeds 512
 bytes, the pointer uses `governing_ids=[]`; the structured stub retains the
-sorted IDs. If the pointer still exceeds 512 bytes, dehydration is rejected and
-the original output is preserved. Raw tool output is never persisted in
-`working_set`.
+sorted IDs. If the pointer still exceeds 512 bytes, the read is not recorded.
+Raw tool output is never persisted in `working_set`.
 
 ### 8.4 ToolOutputDigest
 
@@ -758,16 +751,14 @@ The 12-hex digest is SHA-256 over normalized raw UTF-8 output. The stable ID is
 SHA-256 over this exact LF-delimited UTF-8 preimage:
 
 ```text
-project_id\nnamespace\nsession_id\nepoch\nagent_id\ntool_name\npath_key\nsha256(input)\nsha256(raw output)
+project_id\nnamespace\nsession_id\nepoch\ntool_name\npath_key\nsha256
 ```
 
-`agent_id` is empty for the main agent. `input` is the tool input as JSON with
-sorted keys. The raw output is hashed whole and without newline normalization.
-
 `id` is `tool:` followed by the full 64-hex result. Digests are sorted by
-`path_key`, `tool_name`, `sha256`, then `id`. A changed file, another input, or
-another subagent creates a new digest; a repeat is a retained digest with the same
-`id`.
+`path_key`, `tool_name`, `sha256`, then `id`. A changed file creates a new digest;
+duplicate detection checks for any retained digest with the same `path_key` in
+the active scope and epoch. Cap eviction forgets old duplicate history but never
+changes heap authority.
 
 ### 8.5 WorkingSetEdge and 1-Hop/2-Hop Spreading Activation
 
@@ -925,63 +916,22 @@ GC never treats a successful in-memory transition as proof of persistence.
 temporary file. Concurrent writers use last-complete-write-wins semantics; the
 next reader validates scope and reconstructs on mismatch.
 
-## 10. Tool Output and Recall Dehydration
+## 10. Read Record and Recall Dehydration
 
-### 10.1 When a Result Is Shortened
+### 10.1 Read Results Stay Whole
 
-Only read-only inspection output from the existing `READ_FILE_TOOLS`
-classification can be shortened. Mutating results, guard verdicts, errors,
-unknown shapes, and output containing non-text content parts remain intact.
+No harness replaces a tool result. Every read, grep, glob, view or cat result
+reaches the agent whole, whatever its size, and so does an exact repeat.
 
-A result goes out whole, whatever its size. It is shortened only when all of
-these hold:
+### 10.2 `recordReadOutput`
 
-- the same tool call (tool, path, and full input) already returned exactly the
-  same text in the same project, namespace, session, subagent, and epoch;
-- the last delivery of that text was whole; and
-- the shortened text is smaller than the result.
+The frame's `[ToolStub]` lines name the reads of the session. This helper
+records a digest and a tool stub for each successful text result of a read-only
+tool in `READ_FILE_TOOLS`. Mutating results, errors, unknown shapes, and output
+containing non-text content parts are not recorded. Search output uses `path=-`.
 
-A changed file, another range, and another query are not repeats. The call after
-a shortened one gets the whole text again, so a repeat is always recoverable
-without storing raw output. A result also goes out whole when its call input is
-unknown, when the runner holds only part of it, or when the record could not be
-written.
-
-A shortened result contains:
-
-```text
-[NeuroStrata] This exact result was already sent whole in this context, so only its start and end follow; make the same call again to get the whole text.
-[NeuroStrata GC Summary — head]
-<first 512 UTF-8 bytes>
-[NeuroStrata GC Summary — tail]
-<last 512 UTF-8 bytes>
-[NeuroStrata GC Stub -> path=<relPath> | sha256=<12hex> | bytes=<N> | governing_ids=[...]]
-```
-
-Head and tail are cut only at UTF-8 and code-point boundaries. CRLF is normalized
-to LF in the head and tail, not in the comparison. Aggregate search output uses
-`path=-`.
-
-### 10.2 `dehydrateRepeatedReadOutput`
-
-This helper owns duplicate detection, digest persistence, and tool stub creation.
-Every eligible inspection read creates or updates a digest and tool stub,
-including reads whose output stays whole; `dehydrated` controls replacement only.
-Reading the record, deciding, and writing happen under the session file lock, and
-`persistWorkingSet` keeps the record that is in the file, so parallel calls do not
-lose each other's entries.
-
-`read_count` increments on an identical retained digest and saturates at
-`u32::MAX`. An odd count is a whole delivery, an even count a shortened one. If no
-valid stub fits, the output stays unchanged and no digest is committed.
-
-`forgetDeliveredReads` clears a session's digests and tool stubs. It runs at
-session start (startup, resume, clear, compaction), at PreCompact and session
-end, and in OpenCode when the plugin process first sees a session, when the
-message list did not grow since the last model request, and when the folded part
-of the history changes. If the session file cannot be written at that moment, an
-empty `.NeuroStrata/reads-reset-<12hex of session id>` file makes the session's
-next read clear the record first.
+A digest is committed only with a valid tool stub. `read_count` increments on an
+identical retained digest and saturates at `u32::MAX`.
 
 ### 10.3 Recall Blocks
 
@@ -1185,17 +1135,17 @@ native events, invokes the shared cycle, and maps the result to a native sink.
 
 ### 12.1 Capability Matrix
 
-| Harness      | Touch/cycle source                                     | Result dehydration                        | Frame sink                                                                                     |
-| ------------ | ------------------------------------------------------ | ----------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `opencode`   | `prompt` hook; `execute.after`; `context`/`compaction` | Replaces text result fields               | Tier 0 `event.system` + Tier 1/2 `event.messages` (`event.result = { summary }` on compaction) |
-| `claude`     | `UserPromptSubmit`; `PostToolUse`; `Stop` boundary     | `updatedToolOutput`                       | Hook `additionalContext`                                                                       |
-| `codex`      | `UserPromptSubmit`; `PostToolUse`; `Stop` boundary     | Observe and stub only; raw result remains | Hook `additionalContext` on start, prompt, and result events                                   |
-| `github-cli` | `postToolUse`; `agentStop` boundary                    | `modifiedResult.textResultForLlm`         | Hook `additionalContext`                                                                       |
-| `openclaw`   | `beforeFileOp`; `onTurnEnd` boundary                   | No result payload; marks path only        | Mutable turn `content` when exposed                                                            |
-| `hermes`     | `beforeToolCall`; `onTurnEnd` boundary                 | No result payload; marks path only        | Mutable turn `content` when exposed                                                            |
+| Harness      | Touch/cycle source                                     | Frame sink                                                                                     |
+| ------------ | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| `opencode`   | `prompt` hook; `execute.after`; `context`/`compaction` | Tier 0 `event.system` + Tier 1/2 `event.messages` (`event.result = { summary }` on compaction) |
+| `claude`     | `UserPromptSubmit`; `PostToolUse`; `Stop` boundary     | Hook `additionalContext`                                                                       |
+| `codex`      | `UserPromptSubmit`; `PostToolUse`; `Stop` boundary     | Hook `additionalContext` on start, prompt, and result events                                   |
+| `github-cli` | `postToolUse`; `agentStop` boundary                    | Hook `additionalContext`                                                                       |
+| `openclaw`   | `beforeFileOp`; `onTurnEnd` boundary                   | Mutable turn `content` when exposed                                                            |
+| `hermes`     | `beforeToolCall`; `onTurnEnd` boundary                 | Mutable turn `content` when exposed                                                            |
 
-OpenClaw's typed `FileOperation` covers write/edit/delete/mkdir, not read-result
-dehydration. Hermes exposes no post-tool result in the registered hook. Neither
+OpenClaw's typed `FileOperation` covers write/edit/delete/mkdir, not read
+results. Hermes exposes no post-tool result in the registered hook. Neither
 shim claims raw-output collection.
 
 ### 12.2 Native Event Mappings
@@ -1204,8 +1154,8 @@ shim claims raw-output collection.
 
 `executeAfterHandler` extracts text from `result.content` string or all-text
 content array, then from `result.output`, `output`, `result`, `response`, or
-`content`. Any non-text part disables dehydration. Eligible text is replaced in
-every existing string result field; non-text parts remain unchanged. The prompt
+`content`. It records the text and may add recalled memories around it; it never
+shortens it, and non-text parts remain unchanged. The prompt
 hook (`ctx.session.hook("prompt")`) calls `runWorkingSetPromptCycle` to activate
 prompt anchors and 1-hop/2-hop neighbors before the model request. The context
 hook (`ctx.session.hook("context")`) projects Tier 0 into `event.system`, folds
@@ -1410,7 +1360,7 @@ Runner catches are event-aware:
 | `plugins/core/test.mjs`           | GC, page-fault, immortality, cap, privacy, hook, and fail-soft tests                                   |
 | `plugins/core/bundle-adapter.mjs` | Fresh four-artifact bundles and compiled-adapter mode                                                  |
 | `src/task/harness_plugins.rs`     | Claude/Codex/GitHub native event installation and installer tests                                      |
-| `plugins/opencode/test.mjs`       | Result dehydration and mutable frame replacement tests                                                 |
+| `plugins/opencode/test.mjs`       | Whole read results and mutable frame replacement tests                                                 |
 | `plugins/claude/cli-hook.mjs`     | Native result-event mapping and event-aware catch                                                      |
 | `plugins/claude/test.mjs`         | `PostToolUse`, start, stop, and fail-soft tests                                                        |
 | `plugins/codex/cli-hook.mjs`      | Native result-event mapping without unsupported output fields                                          |
@@ -1506,9 +1456,8 @@ The core suite verifies:
 - rendered UTF-8 frame length never exceeds `4096`;
 - unchanged fingerprints cause no event mutation or hook context;
 - changed fingerprints replace exactly one mutable prior frame;
-- a small read is recorded and stays whole, also when it is repeated;
-- a first read is whole at any size, and an exact repeat produces a deterministic stub;
-- mutating output, errors, unknown shapes, and non-text parts remain unchanged;
+- every read result stays whole, repeats included;
+- mutating output, errors, unknown shapes, and non-text parts are not recorded;
 - corrupt state, scope mismatch, missing session ID, and write failure never
   block tool execution;
 - restricted IDs and raw output never enter persisted state;

@@ -9,8 +9,7 @@ import plugin, {
   isSubagentEvent,
   readHarnessConfig,
   resolveHookProjectDir,
-  usableNamespace,
-  subagentEventId
+  usableNamespace
 } from './dist/index.js'
 
 const HARNESS = 'codex'
@@ -229,8 +228,7 @@ async function postToolUseReply(projectDir, event) {
       event.tool_response?.is_error === true ||
       event.tool_response?.isError === true,
     advanceTurn: false,
-    subagent: isSubagent(event),
-    agentId: subagentEventId(event)
+    subagent: isSubagent(event)
   })
   const text = await mod.workingSetInjection(scope, cycle, {
     subagent: isSubagent(event)

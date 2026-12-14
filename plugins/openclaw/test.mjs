@@ -682,8 +682,6 @@ test('working-set GC bundled API and default export remain available', async () 
     'WORKING_SET_MAX_EVENT_IDS',
     'WORKING_SET_MAX_INJECTION_KEYS',
     'WORKING_SET_MAX_ACTIVE_SESSION_BYTES',
-    'TOOL_GC_HEAD_BYTES',
-    'TOOL_GC_TAIL_BYTES',
     'TOOL_GC_STUB_MAX_BYTES',
     'WORKING_SET_SUMMARY_MAX_BYTES',
     'WORKING_SET_FRAME_OPEN',

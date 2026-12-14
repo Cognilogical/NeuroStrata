@@ -21,7 +21,11 @@ import {
 import { tmpdir, homedir } from 'node:os'
 import { join, isAbsolute, relative, resolve, dirname, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { execFileSync as execFileSyncTop, spawn } from 'node:child_process'
+import {
+  execFileSync as execFileSyncTop,
+  spawn,
+  spawnSync
+} from 'node:child_process'
 
 // Windows cannot execute a .sh file directly (EFTYPE). Production hook
 // execution uses git's own shell, so resolve Git Bash through `git
@@ -210,8 +214,6 @@ import {
   WORKING_SET_MAX_EVENT_IDS,
   WORKING_SET_MAX_INJECTION_KEYS,
   WORKING_SET_MAX_ACTIVE_SESSION_BYTES,
-  TOOL_GC_HEAD_BYTES,
-  TOOL_GC_TAIL_BYTES,
   TOOL_GC_STUB_MAX_BYTES,
   STARTUP_CAPABILITY_TIMEOUT_MS,
   WORKING_SET_SUMMARY_MAX_BYTES,
@@ -223,15 +225,13 @@ import {
   advanceWorkingSetTurn,
   sweepWorkingSet,
   evaluateWorkingSetEviction,
-  dehydrateRepeatedReadOutput,
+  recordReadOutput,
   renderWorkingSetFrame,
   renderWorkingSetTier0Prefix,
   upsertWorkingSetFrame,
   projectWorkingSetMessages,
   runWorkingSetToolCycle,
   runWorkingSetContextCycle,
-  workingSetInjection,
-  lifecycleHookStep,
   runWorkingSetTurnBoundary,
   markWorkingSetTouches,
   wsSyncBridges,
@@ -7115,7 +7115,6 @@ export function resolveHookProjectDir(harness, event) {
 export const readHarnessConfig = () => ({});
 export const usableNamespace = () => undefined;
 export function isSubagentEvent() { return false; }
-export function subagentEventId() { return undefined; }
 export async function initialize() {}
 export async function onTurnEnd() {}
 export async function handleHookEvent() {
@@ -7301,13 +7300,12 @@ export async function runWorkingSetContextCycle() { return { changed: false } }
 export async function runWorkingSetPromptCycle() { return { changed: false } }
 export async function runWorkingSetToolCycle(args) {
   appendFileSync(process.env.NS_CAPTURE, JSON.stringify(args) + '\\n')
-  return { replacementText: null, changed: false }
+  return { changed: false }
 }
 export function resolveHookProjectDir(_harness, event) { return event.cwd ?? process.cwd() }
 export function readHarnessConfig() { return {} }
 export function usableNamespace() { return undefined }
 export function isSubagentEvent() { return false }
-export function subagentEventId() { return undefined }
 export async function initialize() {}
 export async function onTurnEnd() {}
 export default {}
@@ -7352,8 +7350,6 @@ export default {}
       let [call] = calls()
       assert.equal(call.eventId, 'opencode:PostToolUse:toolu_1')
       assert.equal(call.outputIsText, true)
-      // A cut text cannot be compared, so it never counts as a repeat.
-      assert.equal(call.partialText, true)
       const marker = '\n[truncated by NeuroStrata hook]'
       assert.equal(call.rawText.length, 16384 + marker.length)
       assert.ok(call.rawText.endsWith(marker))
@@ -7379,7 +7375,6 @@ export default {}
       await runPost({ tool_response: 'small' })
       await runPost({ tool_response: 'small' })
       await runPost({ tool_response: 'small', tool_input: { cmd: 'y' } })
-      assert.ok(calls().every((c) => c.partialText === false))
       const ids = calls().map((c) => c.eventId)
       assert.equal(ids[0], ids[1], 'the same event yields the same fallback id')
       assert.notEqual(ids[0], ids[2], 'different events yield different ids')
@@ -9545,15 +9540,10 @@ describe('working-set GC decision and strict state', () => {
         WORKING_SET_MAX_EVENT_IDS,
         WORKING_SET_MAX_INJECTION_KEYS,
         WORKING_SET_MAX_ACTIVE_SESSION_BYTES,
-        TOOL_GC_HEAD_BYTES,
-        TOOL_GC_TAIL_BYTES,
         TOOL_GC_STUB_MAX_BYTES,
         WORKING_SET_SUMMARY_MAX_BYTES
       ],
-      [
-        4096, 3, 192, 32, 64, 128, 128, 128, 128, 128, 1048576, 512, 512, 512,
-        512
-      ]
+      [4096, 3, 192, 32, 64, 128, 128, 128, 128, 128, 1048576, 512, 512]
     )
   })
 
@@ -10547,25 +10537,15 @@ describe('working-set GC cycles, sweep, and rendering', () => {
   })
 })
 
-describe('working-set tool-output and recall dehydration', () => {
-  it('records each read and builds the repeat stub from head, tail and pointer', async () => {
+describe('working-set read record and recall dehydration', () => {
+  it('records each read once and counts repeats, without its text', async () => {
     const root = canonicalTempDir('ns-core-ws-tool-')
     try {
       const scope = wsScope(root)
       wsParent(root, wsState(scope))
-      const raw = `head\r\n${'🙂'.repeat(2000)}`
-      const read = (toolName) =>
-        dehydrateRepeatedReadOutput(
-          scope,
-          raw,
-          toolName,
-          'src/a.ts',
-          ['rule-1'],
-          { input: { path: 'src/a.ts' } }
-        )
-      const first = await read('Read')
-      assert.equal(first.dehydrated, false)
-      assert.equal(first.text, raw)
+      await recordReadOutput(scope, 'tiny\r\ntext', 'Read', 'src/a.ts', [
+        'rule-1'
+      ])
       const firstState = await loadWorkingSet(scope)
       assert.equal(firstState.tool_output_digests.length, 1)
       assert.equal(firstState.tool_output_stubs.length, 1)
@@ -10580,17 +10560,13 @@ describe('working-set tool-output and recall dehydration', () => {
         'sha256',
         'tool_name'
       ])
-      const second = await read(' read ')
-      assert.equal(second.dehydrated, true)
-      assert.ok(second.text.includes('[NeuroStrata GC Summary — head]'))
-      assert.ok(second.text.includes('[NeuroStrata GC Summary — tail]'))
-      assert.ok(second.text.includes('[NeuroStrata GC Stub ->'))
-      assert.ok(!second.text.includes('\r'))
-      assert.ok(!second.text.includes('\ufffd'))
-      assert.equal((await read('read')).text, raw)
+      for (let i = 0; i < 2; i++)
+        await recordReadOutput(scope, 'tiny\r\ntext', 'read', 'src/a.ts', [
+          'rule-1'
+        ])
       const state = await loadWorkingSet(scope)
       assert.equal(state.tool_output_digests[0].read_count, 3)
-      assert.ok(!JSON.stringify(state).includes('🙂'))
+      assert.ok(!JSON.stringify(state).includes('tiny'))
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -10612,14 +10588,7 @@ describe('working-set tool-output and recall dehydration', () => {
       const ids = []
       for (const scope of variants) {
         wsParent(scope.projectRoot, wsState(scope))
-        const result = await dehydrateRepeatedReadOutput(
-          scope,
-          'same output',
-          'read',
-          'src/a.ts',
-          []
-        )
-        assert.equal(result.dehydrated, false)
+        await recordReadOutput(scope, 'same output', 'read', 'src/a.ts', [])
         const digest = (await loadWorkingSet(scope)).tool_output_digests[0]
         assert.match(digest.id, /^tool:[0-9a-f]{64}$/)
         assert.equal(digest.project_id, scope.projectId)
@@ -10631,7 +10600,7 @@ describe('working-set tool-output and recall dehydration', () => {
     }
   })
 
-  it('keeps mutating, errored, unknown, and non-text cycle output unchanged', async () => {
+  it('records no mutating, errored, unknown, or non-text cycle output', async () => {
     const root = canonicalTempDir('ns-core-ws-shapes-')
     try {
       const scope = wsScope(root)
@@ -10668,35 +10637,30 @@ describe('working-set tool-output and recall dehydration', () => {
           advanceTurn: false,
           ...input
         })
-        assert.equal(result.replacementText, null)
-        assert.equal(result.dehydrated, false)
         assert.ok(Buffer.byteLength(result.frame) <= 4096)
       }
+      assert.deepEqual((await loadWorkingSet(scope)).tool_output_digests, [])
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
   })
 
-  it('never persists raw or restricted output, whole or shortened', async () => {
+  it('records a large read without persisting its text', async () => {
     const root = canonicalTempDir('ns-core-ws-privacy-')
     try {
       const scope = wsScope(root)
       wsParent(root, wsState(scope))
       const raw = `raw-secret-${'x'.repeat(4000)}`
-      const read = () =>
-        runWorkingSetToolCycle({
-          scope,
-          toolName: 'read',
-          toolInput: { path: 'src/a.ts' },
-          rawText: raw,
-          outputIsText: true,
-          isError: false,
-          advanceTurn: true
-        })
-      assert.equal((await read()).replacementText, null)
-      const result = await read()
-      assert.equal(result.dehydrated, true)
-      assert.ok(result.replacementText.includes('[NeuroStrata GC Stub ->'))
+      const result = await runWorkingSetToolCycle({
+        scope,
+        toolName: 'read',
+        toolInput: { path: 'src/a.ts' },
+        rawText: raw,
+        outputIsText: true,
+        isError: false,
+        advanceTurn: true
+      })
+      assert.equal((await loadWorkingSet(scope)).tool_output_digests.length, 1)
       const persisted = readFileSync(
         join(root, '.NeuroStrata/active_session.json'),
         'utf8'
@@ -10710,292 +10674,150 @@ describe('working-set tool-output and recall dehydration', () => {
   })
 })
 
-describe('file reads arrive whole; only an exact repeat is shortened', () => {
-  const RAW = `HEAD\n${'line of source\n'.repeat(700)}TAIL`
-  const ALREADY_SENT = 'This exact result was already sent whole'
-  let calls = 0
-  /** One tool call; returns the text the agent receives. */
-  const deliver = async (scope, overrides = {}) => {
-    const rawText = overrides.rawText ?? RAW
-    const result = await runWorkingSetToolCycle({
-      scope,
-      eventId: `test:call:${++calls}`,
-      toolName: 'read',
-      toolInput: { path: 'src/a.ts' },
-      outputIsText: true,
-      isError: false,
-      advanceTurn: false,
-      ...overrides,
-      rawText
+describe('every runner leaves read results whole', () => {
+  const RAW = Array.from({ length: 400 }, (_, i) => `line ${i + 1}`).join('\n')
+  const SESSION = 'session-ws'
+
+  /** One read as each CLI sends it to its hook runner. */
+  const EVENTS = {
+    claude: (path, extra, text) => ({
+      hook_event_name: 'PostToolUse',
+      session_id: SESSION,
+      tool_name: 'Read',
+      tool_input: { file_path: path, ...extra },
+      tool_response: text
+    }),
+    codex: (path, extra, text) => ({
+      hook_event_name: 'PostToolUse',
+      session_id: SESSION,
+      tool_name: 'read',
+      tool_input: { path, ...extra },
+      tool_response: text
+    }),
+    opencode: (path, extra, text) => ({
+      hook_event_name: 'PostToolUse',
+      session_id: SESSION,
+      tool_name: 'read',
+      tool_input: { path, ...extra },
+      tool_response: text
+    }),
+    'github-cli': (path, extra, text) => ({
+      sessionId: SESSION,
+      toolName: 'view',
+      toolArgs: { path, ...extra },
+      toolResult: { resultType: 'success', textResultForLlm: text }
     })
-    return result.replacementText ?? rawText
-  }
-  const withScope = async (run) => {
-    const root = canonicalTempDir('ns-core-whole-reads-')
-    try {
-      const scope = wsScope(root)
-      wsParent(root, wsState(scope))
-      await run(scope, root)
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-      resetModuleState()
-    }
   }
 
-  it('sends a large first result whole for every read tool', () =>
-    withScope(async (scope) => {
-      for (const toolName of ['read', 'grep', 'glob', 'view', 'cat'])
-        assert.equal(await deliver(scope, { toolName }), RAW, toolName)
-    }))
-
-  it('sends a range whole after the full file was read', () =>
-    withScope(async (scope) => {
-      await deliver(scope)
-      const range = 'line of source\n'.repeat(140)
-      assert.equal(
-        await deliver(scope, {
-          rawText: range,
-          toolInput: { path: 'src/a.ts', offset: 100, limit: 140 }
-        }),
-        range
-      )
-    }))
-
-  it('sends a changed file whole, also when only its line endings changed', () =>
-    withScope(async (scope) => {
-      await deliver(scope)
-      const edited = `${RAW} edited`
-      assert.equal(await deliver(scope, { rawText: edited }), edited)
-      const crlf = RAW.replace(/\n/g, '\r\n')
-      assert.equal(await deliver(scope, { rawText: crlf }), crlf)
-    }))
-
-  it('sends the same text whole when another range or query returned it', () =>
-    withScope(async (scope) => {
-      await deliver(scope)
-      assert.equal(
-        await deliver(scope, { toolInput: { path: 'src/a.ts', offset: 900 } }),
-        RAW
-      )
-      for (const pattern of ['one', 'two'])
-        assert.equal(
-          await deliver(scope, { toolName: 'grep', toolInput: { pattern } }),
-          RAW
-        )
-      // Without the call's input nothing shows that it is the same query.
-      for (let i = 0; i < 2; i++)
-        assert.equal(
-          await deliver(scope, { toolName: 'grep', toolInput: {} }),
-          RAW
-        )
-    }))
-
-  it('shortens an exact repeat, says why, and sends the next repeat whole', () =>
-    withScope(async (scope, root) => {
-      assert.equal(
-        await deliver(scope, { toolInput: { path: 'src/a.ts', limit: 9 } }),
-        RAW
-      )
-      const stub = await deliver(scope, {
-        toolInput: { limit: 9, path: 'src/a.ts' }
-      })
-      assert.ok(stub.startsWith(`[NeuroStrata] ${ALREADY_SENT}`))
-      assert.match(stub, /make the same call again to get the whole text/)
-      assert.ok(stub.includes('[NeuroStrata GC Stub -> path=src/a.ts'))
-      assert.ok(stub.length < RAW.length / 4)
-      const again = { toolInput: { path: 'src/a.ts', limit: 9 } }
-      assert.equal(await deliver(scope, again), RAW)
-      assert.ok((await deliver(scope, again)).includes(ALREADY_SENT))
-      assert.equal(await deliver(scope, again), RAW)
-      assert.ok(
-        !readFileSync(
-          join(root, '.NeuroStrata/active_session.json'),
-          'utf8'
-        ).includes('line of source')
-      )
-    }))
-
-  it('never replaces a short repeat with a longer stub', () =>
-    withScope(async (scope) => {
-      for (let i = 0; i < 4; i++)
-        assert.equal(await deliver(scope, { rawText: 'tiny\r\n' }), 'tiny\r\n')
-    }))
-
-  it('keeps each repeat recoverable when calls run in parallel', () =>
-    withScope(async (scope) => {
-      const all = () =>
-        Promise.all(
-          ['a', 'b', 'c', 'd'].map((name) =>
-            deliver(scope, { toolInput: { path: `src/${name}.ts` } })
-          )
-        )
-      for (const text of await all()) assert.equal(text, RAW)
-      for (const text of await all()) assert.ok(text.includes(ALREADY_SENT))
-      for (const text of await all()) assert.equal(text, RAW)
-    }))
-
-  it("does not count a subagent's read for its parent or a sibling", () =>
-    withScope(async (scope) => {
-      assert.equal(await deliver(scope, { agentId: 'sub-1' }), RAW)
-      assert.equal(await deliver(scope), RAW)
-      assert.equal(await deliver(scope, { agentId: 'sub-2' }), RAW)
-      const own = await deliver(scope, { agentId: 'sub-1' })
-      assert.ok(own.includes(ALREADY_SENT))
-    }))
-
-  it('leaves a result whole when the runner holds only part of it', () =>
-    withScope(async (scope) => {
-      for (let i = 0; i < 2; i++)
-        assert.equal(await deliver(scope, { partialText: true }), RAW)
-    }))
-
-  it('sends a read whole again after a session start, resume or clear', () =>
-    withScope(async (scope) => {
-      await deliver(scope)
-      await workingSetInjection(scope, await runWorkingSetContextCycle(scope), {
-        sessionStart: true
-      })
-      assert.equal(await deliver(scope), RAW)
-    }))
-
-  it('stays whole when the session start could not clear the record', () =>
-    withScope(async (scope, root) => {
-      await deliver(scope)
-      // A folder in the lock's place makes every write fail at once.
-      const lock = join(root, '.NeuroStrata/active_session.json.lock')
-      const cycle = await runWorkingSetContextCycle(scope)
-      mkdirSync(lock)
-      await workingSetInjection(scope, cycle, { sessionStart: true })
-      rmSync(lock, { recursive: true })
-      assert.equal(await deliver(scope), RAW)
-      assert.ok((await deliver(scope)).includes(ALREADY_SENT))
-      assert.deepEqual(readdirSync(join(root, '.NeuroStrata')), [
-        'active_session.json'
-      ])
-    }))
-
-  it('keeps no record for a session whose file another session took over', () =>
-    withScope(async (scope) => {
-      const other = { ...scope, sessionId: 'session-other' }
-      await deliver(scope)
-      const stale = await loadWorkingSet(scope)
-      assert.equal(await deliver(other), RAW)
-      await persistWorkingSet(scope, stale)
-      assert.equal(await deliver(scope), RAW)
-      assert.equal(await deliver(other), RAW)
-    }))
-
-  /** The OpenCode hooks of one plugin process. */
-  const openCode = async (root) => {
-    const hooks = {}
-    await initialize({
-      location: { directory: root, project: { root, canonical: root } },
-      session: { hook: (name, cb) => (hooks[name] = cb) },
-      tool: { hook: (name, cb) => (hooks[name] = cb) },
-      hooks: {},
-      config: {
+  function seed(root) {
+    const scope = wsScope(root)
+    wsParent(root, wsState(scope))
+    writeFileSync(
+      join(root, '.NeuroStrata', 'neurostrata-plugin.json'),
+      JSON.stringify({
         namespace: 'NeuroStrata',
         endpoint: 'http://127.0.0.1:1/mcp',
-        requestTimeoutMs: 50,
-        intentDetection: { enabled: false, injectReminder: false }
-      }
-    })
-    return {
-      read: async (sessionID = 'session-ws', extra = {}) => {
-        const event = {
-          name: 'read',
-          callID: `call-${++calls}`,
-          sessionID,
-          args: { path: 'src/a.ts' },
-          result: { content: RAW, output: RAW },
-          ...extra
-        }
-        await hooks['execute.after'](event)
-        return event.result.content
-      },
-      request: (count) =>
-        hooks.context({
-          sessionID: 'session-ws',
-          system: [],
-          messages: Array.from({ length: count }, (_, i) => ({
-            role: 'user',
-            content: `message ${i}`
-          }))
-        }),
-      compact: () => hooks.compaction({ sessionID: 'session-ws' })
-    }
+        requestTimeoutMs: 50
+      })
+    )
+    return scope
   }
 
-  it('PreCompact makes the next read whole in the hook runners', () =>
-    withScope(async (scope, root) => {
-      await openCode(root)
-      await deliver(scope)
-      await lifecycleHookStep('preCompact', { sessionId: scope.sessionId }, {})
-      assert.equal(await deliver(scope), RAW)
-    }))
+  for (const harness of Object.keys(EVENTS))
+    it(`${harness}: no reply replaces a result, repeats included`, async () => {
+      const root = canonicalTempDir(`ns-core-whole-${harness}-`)
+      try {
+        const scope = seed(root)
+        const run = (event, name) => {
+          const env = { ...process.env, CLAUDE_PROJECT_DIR: root }
+          delete env.NEUROSTRATA_NAMESPACE
+          delete env.NEUROSTRATA_HOOK_EVENT
+          if (harness === 'github-cli') env.NEUROSTRATA_HOOK_EVENT = name
+          const child = spawnSync(
+            process.execPath,
+            [
+              fileURLToPath(
+                new URL(`../${harness}/cli-hook.mjs`, import.meta.url)
+              )
+            ],
+            {
+              input: JSON.stringify({ ...event, cwd: root }),
+              cwd: root,
+              env,
+              encoding: 'utf8',
+              timeout: 30000
+            }
+          )
+          assert.equal(child.status, 0, child.stderr)
+          return child.stdout
+        }
+        let call = 0
+        const read = (extra, text, event = {}) => {
+          const id = `call-${++call}`
+          const out = run(
+            {
+              ...EVENTS[harness]('src/a.ts', extra, text),
+              tool_use_id: id,
+              toolCallId: id,
+              ...event
+            },
+            'postToolUse'
+          )
+          for (const word of ['updatedToolOutput', 'modifiedResult', 'line 1'])
+            assert.ok(!out.includes(word), `read ${call}: ${out}`)
+        }
+        read({}, RAW)
+        read({ offset: 100, limit: 41 }, 'lines 100-140')
+        read({}, `${RAW}\nchanged`)
+        read({}, RAW)
+        read({}, RAW)
+        read({}, RAW, { agent_id: 'sub-1' })
+        run(
+          {
+            hook_event_name: 'SessionStart',
+            session_id: SESSION,
+            sessionId: SESSION,
+            source: 'compact'
+          },
+          'sessionStart'
+        )
+        read({}, RAW)
+        // The reads did reach the working set, so the replies prove something.
+        const { working_set: state } = JSON.parse(
+          readFileSync(join(root, '.NeuroStrata', 'active_session.json'))
+        )
+        assert.equal(state.session_id, scope.sessionId)
+        assert.ok(state.tool_output_digests.length > 0)
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
 
-  it('OpenCode: whole after a compaction', () =>
-    withScope(async (_scope, root) => {
-      const host = await openCode(root)
-      assert.equal(await host.read(), RAW)
-      assert.ok((await host.read()).includes(ALREADY_SENT))
-      assert.equal(await host.read(), RAW)
-      await host.compact()
-      assert.equal(await host.read(), RAW)
-    }))
-
-  it('OpenCode: whole in a resumed session and in a child session', () =>
-    withScope(async (_scope, root) => {
-      const first = await openCode(root)
-      assert.equal(await first.read(), RAW)
-      assert.equal(await first.read('child-session'), RAW)
-      assert.equal(await first.read(), RAW)
-      resetModuleState()
-      const resumed = await openCode(root)
-      assert.equal(await resumed.read(), RAW)
-      assert.ok((await resumed.read()).includes(ALREADY_SENT))
-    }))
-
-  it('OpenCode: a subagent named by the event has its own record', () =>
-    withScope(async (_scope, root) => {
-      const host = await openCode(root)
-      assert.equal(await host.read(), RAW)
-      const sub = { agent_id: 'sub-1' }
-      assert.equal(await host.read('session-ws', sub), RAW)
-      assert.ok((await host.read('session-ws', sub)).includes(ALREADY_SENT))
-      assert.ok((await host.read()).includes(ALREADY_SENT))
-    }))
-
-  it('OpenCode: a subagent without an id always gets the text whole', () =>
-    withScope(async (_scope, root) => {
-      const host = await openCode(root)
-      const sub = { parent_tool_use_id: 'call-1' }
-      assert.equal(await host.read(), RAW)
-      assert.equal(await host.read('session-ws', sub), RAW)
-      assert.equal(await host.read('session-ws', sub), RAW)
-      assert.ok((await host.read()).includes(ALREADY_SENT))
-    }))
-
-  it('OpenCode: whole after messages were undone or removed', () =>
-    withScope(async (_scope, root) => {
-      const host = await openCode(root)
-      await host.request(5)
-      assert.equal(await host.read(), RAW)
-      await host.request(7)
-      assert.ok((await host.read()).includes(ALREADY_SENT))
-      assert.equal(await host.read(), RAW)
-      await host.request(4)
-      assert.equal(await host.read(), RAW)
-    }))
-
-  it('OpenCode: whole after older messages were folded out of the request', () =>
-    withScope(async (_scope, root) => {
-      const host = await openCode(root)
-      await host.request(5)
-      assert.equal(await host.read(), RAW)
-      await host.request(30)
-      assert.equal(await host.read(), RAW)
-    }))
+  it('loads a session file written by an older plugin and ignores its reset marker', async () => {
+    const root = canonicalTempDir('ns-core-whole-old-')
+    try {
+      const scope = seed(root)
+      for (let i = 0; i < 2; i++)
+        await recordReadOutput(scope, RAW, 'read', 'src/a.ts', [])
+      writeFileSync(join(root, '.NeuroStrata', 'reads-reset-0123456789ab'), '')
+      const before = await loadWorkingSet(scope)
+      assert.equal(before.tool_output_digests[0].read_count, 2)
+      assert.equal(before.tool_output_stubs.length, 1)
+      await runWorkingSetToolCycle({
+        scope,
+        toolName: 'read',
+        toolInput: { path: 'src/a.ts' },
+        rawText: RAW,
+        outputIsText: true,
+        isError: false,
+        advanceTurn: false
+      })
+      const after = await loadWorkingSet(scope)
+      assert.equal(after.tool_output_digests[0].read_count, 3)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('working-set GC hook, recall, and fail-soft integration', () => {
@@ -11552,12 +11374,14 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       const after = await registerAfter(root)
       const raw = `HEAD${'x'.repeat(4000)}TAIL`
       // Shape captured from OpenCode 2.0.32 for a read.
-      const readEvent = (id) => ({
+      const read = {
         tool: 'read',
         sessionID: scope.sessionId,
         agent: 'build',
         messageID: 'msg-read',
-        id,
+        id: 'call-read',
+        // A recall waiting for this call makes the plugin write the content.
+        neurostrataContext: 'recalled for a',
         input: { path: join(root, 'src/a.ts'), limit: 20 },
         status: 'completed',
         result: {
@@ -11565,27 +11389,23 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
           content: [{ type: 'text', text: raw }],
           metadata: { truncated: true }
         }
-      })
-      const first = readEvent('call-first')
-      await after(first)
-      assert.deepEqual(first, readEvent('call-first'))
-      const read = readEvent('call-read')
+      }
       await after(read)
-      assert.ok(Array.isArray(read.result.content))
-      assert.ok(read.result.content.at(-1).text.includes('[NeuroStrata GC'))
+      assert.deepEqual(read.result.content, [
+        { type: 'text', text: `recalled for a\n\n${raw}` }
+      ])
       assert.equal(typeof read.result.output, 'object')
 
       // A result with text only in output still gets a part list, not a string.
-      const outputOnlyEvent = () => ({
+      const outputOnly = {
         tool: 'read',
         sessionID: scope.sessionId,
         id: 'call-output-only',
+        neurostrataContext: 'recalled for b',
         input: { path: join(root, 'src/b.ts') },
         status: 'completed',
         result: { output: `B${raw}` }
-      })
-      await after(outputOnlyEvent())
-      const outputOnly = outputOnlyEvent()
+      }
       await after(outputOnly)
       assert.ok(Array.isArray(outputOnly.result.content))
       assert.equal(outputOnly.result.content.length, 1)
@@ -11641,58 +11461,47 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     }
   })
 
-  it('shortens a repeated execute.after read and preserves non-text parts', async () => {
+  it('leaves execute.after text whole, records each read, and preserves non-text parts', async () => {
     const root = canonicalTempDir('ns-core-ws-after-hook-')
     try {
       const scope = wsScope(root)
       wsParent(root, wsState(scope))
       const after = await registerAfter(root)
       const raw = `HEAD${'x'.repeat(4000)}TAIL`
-      const read = async (callID) => {
-        const event = {
-          name: 'read',
-          callID,
-          sessionID: scope.sessionId,
-          args: { path: 'src/a.ts' },
-          result: { content: raw, output: raw }
-        }
-        await after(event)
-        return event
+      const large = {
+        name: 'read',
+        callID: 'call-large',
+        sessionID: scope.sessionId,
+        args: { path: 'src/a.ts' },
+        result: { content: raw, output: raw }
       }
-      const first = await read('call-first')
-      assert.equal(first.result.content, raw)
-      assert.equal(first.result.output, raw)
-      const large = await read('call-large')
-      assert.ok(
-        large.result.content.includes('[NeuroStrata GC Summary — head]')
-      )
-      assert.ok(large.result.content.includes('[NeuroStrata GC Stub ->'))
-      assert.equal(large.result.output, large.result.content)
-      assert.ok(!large.result.content.includes(raw))
+      await after(large)
+      assert.equal(large.result.content, raw)
+      assert.equal(large.result.output, raw)
       const largeState = await loadWorkingSet(scope)
       assert.equal(largeState.tool_output_digests.length, 1)
-      assert.equal(largeState.turn_seq, 2)
+      assert.equal(largeState.turn_seq, 1)
       assert.ok(largeState.roots.some((node) => node.id === 'file:src/a.ts'))
 
-      const changed = {
+      const repeated = {
         name: 'read',
         callID: 'call-small',
         sessionID: scope.sessionId,
         args: { path: 'src/a.ts' },
         result: {
-          content: 'small changed read',
-          output: 'small changed read'
+          content: 'small repeated read',
+          output: 'small repeated read'
         }
       }
-      await after(changed)
-      assert.equal(changed.result.content, 'small changed read')
+      await after(repeated)
+      assert.equal(repeated.result.content, 'small repeated read')
       const repeatedState = await loadWorkingSet(scope)
       assert.equal(repeatedState.tool_output_digests.length, 2)
       const changedRead = repeatedState.tool_output_digests.find(
-        (digest) => digest.bytes === Buffer.byteLength('small changed read')
+        (digest) => digest.bytes === Buffer.byteLength('small repeated read')
       )
       assert.equal(changedRead.read_count, 1)
-      assert.equal(repeatedState.turn_seq, 3)
+      assert.equal(repeatedState.turn_seq, 2)
 
       const image = { type: 'image', url: 'https://example.invalid/image.png' }
       const mixed = {
@@ -11713,7 +11522,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     }
   })
 
-  it('deduplicates native result events without advancing or replacing twice', async () => {
+  it('deduplicates native result events without advancing or recording twice', async () => {
     const root = canonicalTempDir('ns-core-ws-after-dedupe-')
     try {
       const scope = wsScope(root)

@@ -18,7 +18,7 @@
 // ──────────────────────────────────────────────────────────────────────
 // Node built-ins only (ESM). Zero require(), zero external runtime deps.
 // ──────────────────────────────────────────────────────────────────────
-import { closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
@@ -2787,8 +2787,6 @@ export const WORKING_SET_MAX_TOOL_DIGESTS = 128;
 export const WORKING_SET_MAX_EVENT_IDS = 128;
 export const WORKING_SET_MAX_INJECTION_KEYS = 128;
 export const WORKING_SET_MAX_ACTIVE_SESSION_BYTES = 1048576;
-export const TOOL_GC_HEAD_BYTES = 512;
-export const TOOL_GC_TAIL_BYTES = 512;
 export const TOOL_GC_STUB_MAX_BYTES = 512;
 export const WORKING_SET_SUMMARY_MAX_BYTES = 512;
 export const WORKING_SET_FRAME_OPEN = '[NeuroStrata Active Context]';
@@ -2960,21 +2958,6 @@ function wsTruncateUtf8(text, maxBytes) {
         used += size;
     }
     return out;
-}
-function wsTailUtf8(text, maxBytes) {
-    if (maxBytes <= 0)
-        return '';
-    const chars = Array.from(text);
-    let used = 0;
-    let start = chars.length;
-    while (start > 0) {
-        const size = Buffer.byteLength(chars[start - 1]);
-        if (used + size > maxBytes)
-            break;
-        start--;
-        used += size;
-    }
-    return chars.slice(start).join('');
 }
 function wsSha(text) {
     return createHash('sha256').update(text, 'utf8').digest('hex');
@@ -3553,16 +3536,10 @@ export async function loadWorkingSet(scopeInput) {
         return wsBlankState(wsFallbackScope(scopeInput));
     const clean = wsBlankState(active);
     const loaded = wsReadParent(active);
-    return loaded.status === 'valid'
-        ? wsStateFromParent(loaded.parent, active)
-        : clean;
-}
-/** The working set a session file holds for `active`, or a clean one. */
-function wsStateFromParent(parent, active) {
-    const clean = wsBlankState(active);
-    if (parent === null || !Object.hasOwn(parent, 'working_set'))
+    if (loaded.status !== 'valid' ||
+        !Object.hasOwn(loaded.parent, 'working_set'))
         return clean;
-    const raw = parent.working_set;
+    const raw = loaded.parent.working_set;
     const exact = wsValidateState(raw, active);
     if (exact !== null)
         return exact;
@@ -3586,12 +3563,7 @@ function wsStateFromParent(parent, active) {
     adopted.golden_injected_fingerprint = wsEmptyFingerprint();
     return adopted;
 }
-/**
- * Merge only working_set into a valid parent session file, best effort. The
- * record of delivered tool results always comes from the file: only
- * dehydrateRepeatedReadOutput and forgetDeliveredReads change it, so a cycle
- * that loaded its state earlier cannot undo a parallel call's record.
- */
+/** Merge only working_set into a valid parent session file, best effort. */
 export async function persistWorkingSet(scopeInput, stateInput) {
     const scope = wsScope(scopeInput);
     if (scope === null)
@@ -3608,12 +3580,7 @@ export async function persistWorkingSet(scopeInput, stateInput) {
     // file over the cap stays untouched rather than being buffered or replaced.
     mutateSessionFileLocked(scope.projectRoot, join(scope.projectRoot, '.NeuroStrata', 'active_session.json'), (current) => {
         const parent = current ?? {};
-        const held = wsValidateState(parent.working_set, scope);
-        parent.working_set = {
-            ...state,
-            tool_output_stubs: held?.tool_output_stubs ?? [],
-            tool_output_digests: held?.tool_output_digests ?? []
-        };
+        parent.working_set = state;
         return parent;
     }, WORKING_SET_MAX_ACTIVE_SESSION_BYTES);
 }
@@ -4193,11 +4160,7 @@ function wsToolPath(filePath, toolName, projectRoot) {
         return '-';
     if (filePath === null || filePath.trim() === '')
         return null;
-    return projectRoot === undefined
-        ? wsRelPath(filePath.trim())
-            ? filePath.trim()
-            : null
-        : wsNormalizeTouchPath(filePath, projectRoot);
+    return wsNormalizeTouchPath(filePath, projectRoot);
 }
 function wsGoverningIds(value) {
     if (!Array.isArray(value) || value.length > 8)
@@ -4215,39 +4178,7 @@ function wsToolPointer(path, sha256, bytes, governingIds) {
         : `${base} | governing_ids=[]]`;
     return Buffer.byteLength(pointer) <= TOOL_GC_STUB_MAX_BYTES ? pointer : null;
 }
-function wsOutputSummary(raw) {
-    const normalized = wsNormalizedText(raw);
-    const bytes = Buffer.byteLength(normalized);
-    if (bytes <= 1024)
-        return { head: normalized, tail: '' };
-    return {
-        head: wsTruncateUtf8(normalized, TOOL_GC_HEAD_BYTES),
-        tail: wsTailUtf8(normalized, TOOL_GC_TAIL_BYTES)
-    };
-}
-function wsDehydratedText(raw, pointer) {
-    const { head, tail } = wsOutputSummary(raw);
-    return [
-        '[NeuroStrata] This exact result was already sent whole in this context, so only its start and end follow; make the same call again to get the whole text.',
-        '[NeuroStrata GC Summary — head]',
-        head,
-        '[NeuroStrata GC Summary — tail]',
-        tail,
-        pointer,
-        ''
-    ].join('\n');
-}
-function wsSortedJson(value) {
-    return (JSON.stringify(value, (_key, entry) => {
-        const rec = wsRecord(entry);
-        return rec === null
-            ? entry
-            : Object.fromEntries(Object.keys(rec)
-                .sort()
-                .map((key) => [key, rec[key]]));
-    }) ?? '');
-}
-function wsRecordToolOutput(state, scope, rawText, toolName, filePath, governingIds, request) {
+function wsRecordToolOutput(state, scope, rawText, toolName, filePath, governingIds) {
     const tool = wsEligibleTool(toolName);
     const path = tool === null ? null : wsToolPath(filePath, tool, scope.projectRoot);
     const ids = wsGoverningIds(governingIds);
@@ -4255,15 +4186,14 @@ function wsRecordToolOutput(state, scope, rawText, toolName, filePath, governing
         path === null ||
         ids === null ||
         typeof rawText !== 'string')
-        return { text: rawText, dehydrated: false };
+        return;
     const normalized = wsNormalizedText(rawText);
     const bytes = Buffer.byteLength(normalized);
     const sha256 = wsSha(normalized).slice(0, 12);
     const pointer = wsToolPointer(path, sha256, bytes, ids);
     if (pointer === null)
-        return { text: rawText, dehydrated: false };
-    const input = wsSortedJson(request?.input);
-    const id = `tool:${wsSha(`${scope.projectId}\n${scope.namespace}\n${scope.sessionId}\n${scope.epoch}\n${request?.agentId ?? ''}\n${tool}\n${path}\n${wsSha(input)}\n${wsSha(rawText)}`)}`;
+        return;
+    const id = `tool:${wsSha(`${scope.projectId}\n${scope.namespace}\n${scope.sessionId}\n${scope.epoch}\n${tool}\n${path}\n${sha256}`)}`;
     const prior = state.tool_output_digests.find((digest) => digest.id === id);
     const digest = {
         id,
@@ -4297,85 +4227,18 @@ function wsRecordToolOutput(state, scope, rawText, toolName, filePath, governing
         stub
     ];
     wsCapToolPairs(state);
-    // The same call returned the same text before. Odd counts go out whole, so
-    // an agent that repeats the call after a stub gets the text back. Without
-    // the call's input, nothing shows that the query was the same.
-    const knownInput = !['', '{}', 'null', '""'].includes(input);
-    const stubText = wsDehydratedText(rawText, pointer);
-    const dehydrated = knownInput &&
-        digest.read_count % 2 === 0 &&
-        Buffer.byteLength(stubText) < Buffer.byteLength(rawText);
-    return { text: dehydrated ? stubText : rawText, dehydrated, digest };
 }
 /**
- * Record one read result and shorten it only when this context already got
- * the same result of the same call whole. Read, decision and write happen
- * under the session file lock; a result that could not be recorded goes out
- * whole.
+ * Record a read result's digest and stub for the working-set frame. The
+ * result itself always reaches the agent whole.
  */
-export async function dehydrateRepeatedReadOutput(scopeInput, rawText, toolName, filePath, governingIds, request) {
-    const whole = { text: rawText, dehydrated: false };
+export async function recordReadOutput(scopeInput, rawText, toolName, filePath, governingIds) {
     const scope = wsScope(scopeInput);
     if (scope === null)
-        return whole;
-    const resetMarker = wsReadsResetMarker(scope.projectRoot, scope.sessionId);
-    let result = whole;
-    const recorded = mutateSessionFileLocked(scope.projectRoot, join(scope.projectRoot, '.NeuroStrata', 'active_session.json'), (current) => {
-        const parent = current ?? {};
-        const state = wsStateFromParent(parent, scope);
-        if (existsSync(resetMarker)) {
-            state.tool_output_stubs = [];
-            state.tool_output_digests = [];
-        }
-        const candidate = wsRecordToolOutput(state, scope, rawText, toolName, filePath, governingIds, request);
-        const next = wsValidateState(sweepWorkingSet(state), scope);
-        if (candidate.digest === undefined || next === null)
-            return undefined;
-        result = candidate;
-        parent.working_set = next;
-        return parent;
-    }, WORKING_SET_MAX_ACTIVE_SESSION_BYTES);
-    if (!recorded)
-        return whole;
-    if (result !== whole)
-        rmSync(resetMarker, { force: true });
-    return result;
-}
-/** Stands in for a reset that could not be written to the session file. */
-function wsReadsResetMarker(projectRoot, sessionId) {
-    return join(projectRoot, '.NeuroStrata', `reads-reset-${wsSha(sessionId).slice(0, 12)}`);
-}
-/**
- * Forget which read results a session got: its context was started over or
- * cut, so it may no longer hold them. When the session file cannot be
- * written, a marker makes the session's next read clear the record instead.
- * False when neither could be written.
- */
-export function forgetDeliveredReads(projectRoot, sessionId) {
-    const path = join(projectRoot, '.NeuroStrata', 'active_session.json');
-    if (!existsSync(path))
-        return true;
-    const cleared = mutateSessionFileLocked(projectRoot, path, (current) => {
-        const state = wsRecord(current?.working_set);
-        if (state === null || state.session_id !== sessionId)
-            return undefined;
-        state.tool_output_stubs = [];
-        state.tool_output_digests = [];
-        return current;
-    }, WORKING_SET_MAX_ACTIVE_SESSION_BYTES);
-    if (cleared)
-        return true;
-    const marker = wsReadsResetMarker(projectRoot, sessionId);
-    if (isHomeWithoutGit(projectRoot) ||
-        !safeProjectStateDir(projectRoot, dirname(marker), marker))
-        return false;
-    try {
-        writeFileSync(marker, '');
-        return true;
-    }
-    catch {
-        return false;
-    }
+        return;
+    const state = await loadWorkingSet(scope);
+    wsRecordToolOutput(state, scope, rawText, toolName, filePath, governingIds);
+    await persistWorkingSet(scope, sweepWorkingSet(state));
 }
 function wsRecallStub(state, block, memoryIds) {
     const normalized = wsNormalizedText(block);
@@ -5511,15 +5374,13 @@ export async function markWorkingSetTouches(scopeInput, touched, eventId) {
     const final = wsFinalize(state, scope, parent);
     await persistWorkingSet(scope, final.state);
 }
-/** Shared tool cycle: observe touches, dehydrate text, and return one frame. */
+/** Shared tool cycle: observe touches, record the read, and return one frame. */
 export async function runWorkingSetToolCycle(input) {
     const scope = wsScope(input.scope);
     if (!scope)
         return {
-            replacementText: null,
             frame: '',
             fingerprint: wsEmptyFingerprint(),
-            dehydrated: false,
             changed: false
         };
     const current = await loadWorkingSet(scope);
@@ -5531,11 +5392,9 @@ export async function runWorkingSetToolCycle(input) {
         current.recent_event_ids.includes(input.eventId)) {
         const rendered = renderWorkingSetFrame(current, wsActiveParent(scope));
         return {
-            replacementText: null,
             frame: rendered.text,
             fingerprint: rendered.fingerprint,
             goldenFingerprint: rendered.goldenFingerprint,
-            dehydrated: false,
             changed: false
         };
     }
@@ -5557,21 +5416,10 @@ export async function runWorkingSetToolCycle(input) {
     else {
         await markWorkingSetTouches(scope, touched, input.eventId);
     }
-    let replacementText = null;
-    let dehydrated = false;
     if (!input.isError &&
         input.outputIsText &&
-        !input.partialText &&
-        // A subagent without an id cannot be told from its parent or siblings.
-        !(input.subagent && !input.agentId) &&
         typeof input.rawText === 'string') {
-        const result = await dehydrateRepeatedReadOutput(scope, input.rawText, input.toolName, filePath ?? null, [], {
-            input: input.toolInput,
-            agentId: callerSession(scope.sessionId, input.agentId).agentId
-        });
-        dehydrated = result.dehydrated;
-        if (dehydrated)
-            replacementText = result.text;
+        await recordReadOutput(scope, input.rawText, input.toolName, filePath ?? null, []);
     }
     const state = await loadWorkingSet(scope);
     const parent = wsActiveParent(scope);
@@ -5594,11 +5442,9 @@ export async function runWorkingSetToolCycle(input) {
     }
     await persistWorkingSet(scope, final.state);
     return {
-        replacementText,
         frame: final.frame,
         fingerprint: final.fingerprint,
         goldenFingerprint: final.goldenFingerprint,
-        dehydrated,
         changed
     };
 }
@@ -5633,8 +5479,6 @@ async function workingSetInjectionInner(scope, cycle, options) {
     const sessionStart = !!options?.sessionStart;
     if (subagent && !sessionStart && !cycle.changed)
         return '';
-    if (sessionStart)
-        forgetDeliveredReads(active.projectRoot, active.sessionId);
     const state = await loadWorkingSet(active);
     const parent = wsActiveParent(active);
     const full = renderWorkingSetFrame(state, parent);
@@ -5737,10 +5581,6 @@ export function isReadOnlyInspectionTool(name) {
 export function isSubagentTool(name) {
     return SUBAGENT_TOOLS.has(name);
 }
-/** The subagent id the harness put on a hook event, if any. */
-export function subagentEventId(event) {
-    return asString(event?.agent_id) ?? asString(event?.agentId);
-}
 /**
  * Whether a hook event comes from a subagent. A subagent shares its parent's
  * session id, so a missed signal lets it take the only copy of a changed rule
@@ -5751,7 +5591,7 @@ export function subagentEventId(event) {
 export function isSubagentEvent(event) {
     if (!event || typeof event !== 'object')
         return false;
-    if (subagentEventId(event))
+    if (asString(event.agent_id) ?? asString(event.agentId))
         return true;
     if (event.subagent === true || event.is_subagent === true)
         return true;
@@ -7461,14 +7301,7 @@ function sessionEpochState(sessionId) {
     const sid = sessionId ?? '__default__';
     let state = sessionEpochs.get(sid);
     if (!state) {
-        state = {
-            epoch: 0,
-            baselineInjectedEpoch: -1,
-            seenFiles: new Set(),
-            readsForgotten: false,
-            messageCount: 0,
-            foldedMessages: 0
-        };
+        state = { epoch: 0, baselineInjectedEpoch: -1, seenFiles: new Set() };
         sessionEpochs.set(sid, state);
     }
     return state;
@@ -7512,14 +7345,6 @@ export async function sessionContextHandler(event, config) {
     const scope = workingSetHookScope(config, sessionId);
     if (!scope || !event || typeof event !== 'object')
         return;
-    const session = sessionEpochState(sessionId);
-    if (Array.isArray(event.messages)) {
-        // Every step adds messages. A list that did not grow lost some (an undo,
-        // a compaction), maybe with a read in them.
-        if (event.messages.length <= session.messageCount)
-            session.readsForgotten = false;
-        session.messageCount = event.messages.length;
-    }
     const loaded = wsReadParent(scope);
     if (loaded.status !== 'valid' || !loaded.parent)
         return;
@@ -7553,12 +7378,7 @@ export async function sessionContextHandler(event, config) {
                 omitImmortalRules: true
             });
             const tier0Changed = upsertWorkingSetSystemPrefix(event.system, tier0.text);
-            const projected = projectWorkingSetMessages(event.messages, state);
-            event.messages = projected.messages;
-            // Folding more of the history can take a read out of the request.
-            if (projected.quantizedFrontier !== session.foldedMessages)
-                session.readsForgotten = false;
-            session.foldedMessages = projected.quantizedFrontier;
+            event.messages = projectWorkingSetMessages(event.messages, state).messages;
             upsertWorkingSetMessageTailDelta(event.messages, delta.text);
             // Persist the golden mark only when this call demonstrably delivered the
             // tier-0 text that carries the golden rules. A no-op tier-0 insertion must
@@ -8086,12 +7906,6 @@ const executeAfterHandler = async (output, secondArg) => {
                                 : '';
     const sessionId = asString(event?.sessionID ?? event?.session_id ?? meta?.sessionID ?? meta?.session_id);
     const epoch = currentSessionEpoch(sessionId);
-    // Who reads: the daemon scopes a subagent's context by (top-level session,
-    // agent), so a parent lifecycle reset must clear its child's ledger. The
-    // read record uses the same agent id.
-    const caller = sessionId
-        ? callerSession(sessionId, subagentEventId(event))
-        : undefined;
     const scope = workingSetHookScope(config, sessionId);
     const resultContent = event?.result?.content;
     // J-22: empty content[] and all-empty text parts are not successful text
@@ -8130,13 +7944,9 @@ const executeAfterHandler = async (output, secondArg) => {
         event?.isError === true ||
         targetRec?.isError === true ||
         asRecord(event?.result).isError === true;
-    let replacementText = null;
     if (scope) {
         try {
-            const session = sessionEpochState(sessionId);
-            if (!session.readsForgotten)
-                session.readsForgotten = forgetDeliveredReads(scope.projectRoot, scope.sessionId);
-            const cycle = await runWorkingSetToolCycle({
+            await runWorkingSetToolCycle({
                 scope,
                 turnId: asString(event?.turnID ?? event?.turn_id ?? meta?.turnID ?? meta?.turn_id),
                 eventId: workingSetEventId,
@@ -8144,13 +7954,9 @@ const executeAfterHandler = async (output, secondArg) => {
                 toolInput,
                 rawText: outputIsText ? rawText : null,
                 outputIsText,
-                partialText: !session.readsForgotten,
                 isError,
-                advanceTurn: true,
-                subagent: isSubagentEvent(event),
-                agentId: caller?.agentId
+                advanceTurn: true
             });
-            replacementText = cycle.replacementText;
         }
         catch {
             // Working-set collection is advisory and must not block tool execution.
@@ -8197,11 +8003,19 @@ const executeAfterHandler = async (output, secondArg) => {
             else if (!seen.has(dedupKey)) {
                 let snippets = [];
                 try {
+                    const agentId = asString(event?.agent_id) ??
+                        asString(event?.agentId) ??
+                        (sessionId ? callerSession(sessionId).agentId : undefined);
+                    // The daemon scopes a subagent's context by (top-level session,
+                    // agent): a parent lifecycle reset must clear its child's ledger.
+                    const prefetchSessionId = sessionId
+                        ? callerSession(sessionId).sessionId
+                        : sessionId;
                     snippets = await prefetchMemoriesForFile(config.namespace, fp, {
                         recordLedgerDir: config.projectRoot,
                         resolved,
-                        sessionId: caller?.sessionId,
-                        ...(caller?.agentId ? { agentId: caller.agentId } : {})
+                        sessionId: prefetchSessionId,
+                        ...(agentId ? { agentId } : {})
                     });
                     // Only mark the path as seen once the prefetch has actually run;
                     // a failed/empty prefetch leaves the path unmarked so a retry
@@ -8222,14 +8036,13 @@ const executeAfterHandler = async (output, secondArg) => {
     }
     const legacyPrefix = pendingBlock ? `${pendingBlock}\n\n` : '';
     const newSuffix = suffixParts.slice(pendingBlock ? 1 : 0).join('\n\n');
-    const outputText = replacementText ?? rawText;
-    const combined = outputText
-        ? `${legacyPrefix}${outputText}${newSuffix ? '\n\n' + newSuffix : ''}`
+    const combined = rawText
+        ? `${legacyPrefix}${rawText}${newSuffix ? '\n\n' + newSuffix : ''}`
         : `${legacyPrefix}${newSuffix}`;
     // Only mutate the event when there is actually something to prepend or
     // append; otherwise leave event.result.content / output / content untouched
     // (preserving the tool's original output, including V2 content arrays).
-    const hasAnything = !!pendingBlock || newSuffix !== '' || replacementText !== null;
+    const hasAnything = !!pendingBlock || newSuffix !== '';
     if (hasAnything && event && typeof event === 'object') {
         // OpenCode V2: mutate event.result.content in-place (and result.output).
         // Content stays a list of parts unless the host sent a string: OpenCode
@@ -9244,9 +9057,6 @@ export async function lifecycleHookStep(name, event, env = process.env) {
     try {
         const lower = name.toLowerCase();
         if (lower === 'sessionend' || lower === 'precompact') {
-            const sessionId = lifecycleSession(event);
-            if (sessionId)
-                forgetDeliveredReads(effectiveProjectRoot(config), sessionId);
             await writeSessionHandoff({ ...event, hook_event_name: name }, env);
             return '';
         }

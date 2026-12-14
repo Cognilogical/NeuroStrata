@@ -811,46 +811,33 @@ function runClaudeReply(event, root) {
   return JSON.parse(run.stdout)
 }
 
-test('working-set GC PostToolUse maps updatedToolOutput and additionalContext', () => {
+test('working-set GC PostToolUse adds context and leaves the result whole', () => {
   const root = canonicalTempDir('ns-claude-ws-result-')
   try {
     writeClaudeWorkingSetParent(root)
     const raw = `HEAD${'x'.repeat(4000)}TAIL`
-    const read = (id, extra = {}) =>
-      runClaudeReply(
-        {
-          hook_event_name: 'PostToolUse',
-          session_id: 'ses-claude-gc',
-          tool_name: 'Read',
-          tool_use_id: id,
-          tool_input: { file_path: 'src/a.ts' },
-          tool_response: raw,
-          cwd: root,
-          ...extra
-        },
-        root
-      )
-    // A subagent's read is not the main agent's, and a first read is whole.
-    const sub = read('tool-claude-sub', { agent_id: 'sub-1' })
-    const first = read('tool-claude-0')
-    for (const reply of [sub, first])
-      assert.equal(reply.hookSpecificOutput.updatedToolOutput, undefined)
-    const out = read('tool-claude-1')
+    const out = runClaudeReply(
+      {
+        hook_event_name: 'PostToolUse',
+        session_id: 'ses-claude-gc',
+        tool_name: 'Read',
+        tool_use_id: 'tool-claude-1',
+        tool_input: { file_path: 'src/a.ts' },
+        tool_response: raw,
+        cwd: root
+      },
+      root
+    )
     assert.deepEqual(Object.keys(out), ['hookSpecificOutput'])
     assert.deepEqual(Object.keys(out.hookSpecificOutput).sort(), [
-      'hookEventName',
-      'updatedToolOutput'
+      'additionalContext',
+      'hookEventName'
     ])
     assert.equal(out.hookSpecificOutput.hookEventName, 'PostToolUse')
-    assert.match(
-      out.hookSpecificOutput.updatedToolOutput,
-      /\[NeuroStrata GC Stub ->/
-    )
-    assert.ok(!out.hookSpecificOutput.updatedToolOutput.includes(raw))
     // Claude Code rejects the whole reply unless additionalContext is a string.
-    assert.equal(typeof first.hookSpecificOutput.additionalContext, 'string')
+    assert.equal(typeof out.hookSpecificOutput.additionalContext, 'string')
     assert.match(
-      first.hookSpecificOutput.additionalContext,
+      out.hookSpecificOutput.additionalContext,
       /task:task-claude-gc/
     )
 

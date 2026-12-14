@@ -8,8 +8,7 @@ import plugin, {
   isSubagentEvent,
   readHarnessConfig,
   resolveHookProjectDir,
-  usableNamespace,
-  subagentEventId
+  usableNamespace
 } from './dist/index.js'
 
 const HARNESS = 'github-cli'
@@ -175,15 +174,8 @@ async function postToolUseReply(projectDir, event) {
     outputIsText: rawText !== undefined,
     isError: !successful,
     advanceTurn: false,
-    subagent: isSubagent(event),
-    agentId: subagentEventId(event)
+    subagent: isSubagent(event)
   })
-  if (successful && cycle.replacementText !== null) {
-    output.modifiedResult = {
-      resultType: 'success',
-      textResultForLlm: cycle.replacementText
-    }
-  }
   const text = await mod.workingSetInjection(scope, cycle, {
     subagent: isSubagent(event)
   })

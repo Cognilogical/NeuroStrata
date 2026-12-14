@@ -487,8 +487,6 @@ export declare const WORKING_SET_MAX_TOOL_DIGESTS = 128;
 export declare const WORKING_SET_MAX_EVENT_IDS = 128;
 export declare const WORKING_SET_MAX_INJECTION_KEYS = 128;
 export declare const WORKING_SET_MAX_ACTIVE_SESSION_BYTES = 1048576;
-export declare const TOOL_GC_HEAD_BYTES = 512;
-export declare const TOOL_GC_TAIL_BYTES = 512;
 export declare const TOOL_GC_STUB_MAX_BYTES = 512;
 export declare const WORKING_SET_SUMMARY_MAX_BYTES = 512;
 export declare const WORKING_SET_FRAME_OPEN = "[NeuroStrata Active Context]";
@@ -652,12 +650,7 @@ export declare function computeWorkingSetQuantizedFrontier(totalMessages: number
 export declare function evaluateWorkingSetStrideFold(input: WorkingSetStrideInput): WorkingSetStrideAction;
 /** Load and strictly validate the reconstructible local L1 cache. */
 export declare function loadWorkingSet(scopeInput: WorkingSetScope): Promise<WorkingSetState>;
-/**
- * Merge only working_set into a valid parent session file, best effort. The
- * record of delivered tool results always comes from the file: only
- * dehydrateRepeatedReadOutput and forgetDeliveredReads change it, so a cycle
- * that loaded its state earlier cannot undo a parallel call's record.
- */
+/** Merge only working_set into a valid parent session file, best effort. */
 export declare function persistWorkingSet(scopeInput: WorkingSetScope, stateInput: WorkingSetState): Promise<void>;
 export declare const READ_FILE_TOOLS: Set<string>;
 export declare const MUTATING_FILE_TOOLS: Set<string>;
@@ -681,30 +674,11 @@ export declare function sweepWorkingSet(stateInput: WorkingSetState): WorkingSet
 export declare function recordWorkingSetEdges(stateInput: WorkingSetState, edges: Array<Partial<WorkingSetEdge> & Pick<WorkingSetEdge, 'from' | 'to' | 'kind'>>): WorkingSetState;
 /** Advance one deterministic turn, mark touches, and retry fitting page faults. */
 export declare function advanceWorkingSetTurn(stateInput: WorkingSetState, namespace: string, sessionId: string, projectRoot: string, touched: WorkingSetTouch[], expand: WorkingSetExpansion): Promise<WorkingSetState>;
-/** The call that produced a tool result. */
-export interface ToolRequest {
-    input: unknown;
-    /** Set for a subagent: it shares its parent's session id, not its context. */
-    agentId?: string;
-}
 /**
- * Record one read result and shorten it only when this context already got
- * the same result of the same call whole. Read, decision and write happen
- * under the session file lock; a result that could not be recorded goes out
- * whole.
+ * Record a read result's digest and stub for the working-set frame. The
+ * result itself always reaches the agent whole.
  */
-export declare function dehydrateRepeatedReadOutput(scopeInput: WorkingSetScope, rawText: string, toolName: string, filePath: string | null, governingIds: string[], request?: ToolRequest): Promise<{
-    text: string;
-    dehydrated: boolean;
-    digest?: ToolOutputDigest;
-}>;
-/**
- * Forget which read results a session got: its context was started over or
- * cut, so it may no longer hold them. When the session file cannot be
- * written, a marker makes the session's next read clear the record instead.
- * False when neither could be written.
- */
-export declare function forgetDeliveredReads(projectRoot: string, sessionId: string): boolean;
+export declare function recordReadOutput(scopeInput: WorkingSetScope, rawText: string, toolName: string, filePath: string | null, governingIds: string[]): Promise<void>;
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
 export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>, options?: {
     omitGoldenRules?: boolean;
@@ -789,7 +763,7 @@ export declare function runWorkingSetPromptCycle(input: {
 }>;
 /** Mark deterministic file/symbol/memory touches without advancing the turn. */
 export declare function markWorkingSetTouches(scopeInput: WorkingSetScope, touched: WorkingSetTouch[], eventId?: string): Promise<void>;
-/** Shared tool cycle: observe touches, dehydrate text, and return one frame. */
+/** Shared tool cycle: observe touches, record the read, and return one frame. */
 export declare function runWorkingSetToolCycle(input: {
     scope: WorkingSetScope;
     turnId?: string;
@@ -798,18 +772,13 @@ export declare function runWorkingSetToolCycle(input: {
     toolInput: unknown;
     rawText: string | null;
     outputIsText: boolean;
-    /** The runner holds only part of the result: it cannot be compared. */
-    partialText?: boolean;
     isError: boolean;
     advanceTurn: boolean;
     subagent?: boolean;
-    agentId?: string;
 }): Promise<{
-    replacementText: string | null;
     frame: string;
     fingerprint: string;
     goldenFingerprint?: string;
-    dehydrated: boolean;
     changed: boolean;
 }>;
 /**
@@ -842,8 +811,6 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
 export declare function persistInjectionMarks(scope: WorkingSetScope, golden: string, last: string | null, fallback: WorkingSetState): Promise<void>;
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;
-/** The subagent id the harness put on a hook event, if any. */
-export declare function subagentEventId(event: any): string | undefined;
 /**
  * Whether a hook event comes from a subagent. A subagent shares its parent's
  * session id, so a missed signal lets it take the only copy of a changed rule
@@ -1045,11 +1012,6 @@ export interface SessionEpochState {
     epoch: number;
     baselineInjectedEpoch: number;
     seenFiles: Set<string>;
-    /** Reads recorded before this process saw the session are forgotten. */
-    readsForgotten: boolean;
-    /** Length and folded part of the last model request's message list. */
-    messageCount: number;
-    foldedMessages: number;
 }
 /** Current epoch for a session (starts at 0, incremented by compaction). */
 export declare function currentSessionEpoch(sessionId: string | null | undefined): number;
