@@ -5,9 +5,11 @@ import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import plugin, {
   initialize,
+  isSubagentEvent,
   readHarnessConfig,
   resolveHookProjectDir,
-  usableNamespace
+  usableNamespace,
+  subagentEventId
 } from './dist/index.js'
 
 const HARNESS = 'github-cli'
@@ -39,14 +41,11 @@ function asString(value) {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
-function subagentId(event) {
-  return asString(event?.agent_id) ?? asString(event?.agentId)
-}
-
 // Subagent hooks share the parent's session id; core keeps them from taking
-// the only copy of a changed Golden Rule.
+// the only copy of a changed Golden Rule. Classification lives in core so all
+// adapters read the same host signals.
 function isSubagent(event) {
-  return !!subagentId(event)
+  return isSubagentEvent(event)
 }
 
 function eventName(event) {
@@ -176,7 +175,8 @@ async function postToolUseReply(projectDir, event) {
     outputIsText: rawText !== undefined,
     isError: !successful,
     advanceTurn: false,
-    agentId: subagentId(event)
+    subagent: isSubagent(event),
+    agentId: subagentEventId(event)
   })
   if (successful && cycle.replacementText !== null) {
     output.modifiedResult = {

@@ -975,6 +975,15 @@ test('a subagent PostToolUse gets a changed rule but the main agent still does t
       sub.hookSpecificOutput.additionalContext,
       /subagent-visible rule/
     )
+    // A host that names the parent call but no agent id is still a subagent:
+    // if it were classified as main, the assertion below would lose the rule.
+    const subByParent = touch('s2', 'src/s2.ts', {
+      parent_tool_use_id: 'call-9'
+    })
+    assert.match(
+      subByParent.hookSpecificOutput.additionalContext,
+      /subagent-visible rule/
+    )
     const main = touch('m1', 'src/m.ts')
     assert.match(
       main.hookSpecificOutput.additionalContext,

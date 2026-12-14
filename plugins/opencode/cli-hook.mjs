@@ -5,10 +5,12 @@ import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import plugin, {
   initialize,
+  isSubagentEvent,
   onTurnEnd,
   readHarnessConfig,
   resolveHookProjectDir,
-  usableNamespace
+  usableNamespace,
+  subagentEventId
 } from './dist/index.js'
 
 const HARNESS = 'opencode'
@@ -51,14 +53,10 @@ function asString(value) {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
-function subagentId(event) {
-  return asString(event?.agent_id) ?? asString(event?.agentId)
-}
-
 // Subagent hooks share the parent's session id; core keeps them from taking
 // the only copy of a changed Golden Rule.
 function isSubagent(event) {
-  return !!subagentId(event)
+  return isSubagentEvent(event)
 }
 
 function workingSetScope(projectDir, event) {
@@ -203,7 +201,8 @@ async function postToolUseReply(projectDir, event) {
       event.tool_response?.is_error === true ||
       event.tool_response?.isError === true,
     advanceTurn: false,
-    agentId: subagentId(event)
+    subagent: isSubagent(event),
+    agentId: subagentEventId(event)
   })
   if (cycle.replacementText !== null) {
     output.hookSpecificOutput.updatedToolOutput = cycle.replacementText

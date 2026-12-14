@@ -1025,6 +1025,52 @@ test('hook runner sends Golden Rules once per session start, not on every tool c
   }
 })
 
+test('a subagent PostToolUse does not consume the parent working-set frame', async () => {
+  const { spawnSync } = await import('node:child_process')
+  const { fileURLToPath } = await import('node:url')
+  const runner = fileURLToPath(new URL('./cli-hook.mjs', import.meta.url))
+  const root = canonicalTempDir('ns-oc-subagent-mark-')
+  try {
+    writeOpenCodeWorkingSetParent(root, 'claim before editing')
+    const env = { ...process.env }
+    delete env.NEUROSTRATA_NAMESPACE
+    delete env.NEUROSTRATA_HOOK_EVENT
+    const run = (event) => {
+      const r = spawnSync(process.execPath, [runner], {
+        input: JSON.stringify({ session_id: 'ses-gc', cwd: root, ...event }),
+        cwd: root,
+        env,
+        encoding: 'utf8',
+        timeout: 30000
+      })
+      assert.equal(r.status, 0, r.stderr)
+      return JSON.parse(r.stdout).hookSpecificOutput?.additionalContext ?? ''
+    }
+    run({ hook_event_name: 'SessionStart' })
+    // A subagent shares the parent's session file. Its tool cycle must forward
+    // the subagent flag, or it records the frame as injected and the parent's
+    // next call is silenced although only the child ever saw the frame.
+    run({
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Read',
+      tool_use_id: 'sub-1',
+      tool_input: { file_path: 'src/sub.ts' },
+      tool_response: 'ok',
+      agent_id: 'agent-1'
+    })
+    const parent = run({
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_use_id: 'parent-1',
+      tool_input: { command: 'true' },
+      tool_response: 'ok'
+    })
+    assert.match(parent, /src\/sub\.ts/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('hook runner rotates the deferred Golden Rules window on PostToolUse', async () => {
   const { spawnSync } = await import('node:child_process')
   const { fileURLToPath } = await import('node:url')

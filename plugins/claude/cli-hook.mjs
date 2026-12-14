@@ -40,14 +40,11 @@ function asString(value) {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
-function subagentId(event) {
-  return asString(event?.agent_id) ?? asString(event?.agentId)
-}
-
 // Subagent hooks share the parent's session id; core keeps them from taking
-// the only copy of a changed Golden Rule.
+// the only copy of a changed Golden Rule. Classification lives in core so all
+// adapters read the same host signals.
 function isSubagent(event) {
-  return !!subagentId(event)
+  return mod.isSubagentEvent(event)
 }
 
 function eventName(event) {
@@ -193,7 +190,8 @@ async function postToolUseReply(projectDir, event) {
       event.tool_response?.is_error === true ||
       event.tool_response?.isError === true,
     advanceTurn: false,
-    agentId: subagentId(event)
+    subagent: isSubagent(event),
+    agentId: mod.subagentEventId(event)
   })
   if (cycle.replacementText !== null) {
     output.hookSpecificOutput.updatedToolOutput = cycle.replacementText

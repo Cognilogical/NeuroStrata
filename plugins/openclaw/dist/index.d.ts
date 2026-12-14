@@ -719,6 +719,8 @@ export declare function renderWorkingSetTier0Prefix(state: WorkingSetState, acti
     text: string;
     usedBytes: number;
     fingerprint: string;
+    goldenFingerprint: string;
+    manifestOnly: boolean;
 };
 /** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0. */
 export declare function renderWorkingSetDeltaFrame(state: WorkingSetState, activeSession?: ActiveSessionState | null, options?: {
@@ -800,6 +802,7 @@ export declare function runWorkingSetToolCycle(input: {
     partialText?: boolean;
     isError: boolean;
     advanceTurn: boolean;
+    subagent?: boolean;
     agentId?: string;
 }): Promise<{
     replacementText: string | null;
@@ -832,8 +835,23 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
     sessionStart?: boolean;
     subagent?: boolean;
 }): Promise<string>;
+/**
+ * Write only the injection fingerprints inside the session file lock, so a
+ * parallel hook's roots and touches survive.
+ */
+export declare function persistInjectionMarks(scope: WorkingSetScope, golden: string, last: string | null, fallback: WorkingSetState): Promise<void>;
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;
+/** The subagent id the harness put on a hook event, if any. */
+export declare function subagentEventId(event: any): string | undefined;
+/**
+ * Whether a hook event comes from a subagent. A subagent shares its parent's
+ * session id, so a missed signal lets it take the only copy of a changed rule
+ * and the main agent never sees it. Every field the hosts are known to send is
+ * consulted; a false positive only costs the main agent one resend, while a
+ * false negative loses a rule.
+ */
+export declare function isSubagentEvent(event: any): boolean;
 export declare function isCodeExecTool(name: string): boolean;
 /**
  * True only for shell tools whose payload is provably read-only/verification.
@@ -1000,6 +1018,18 @@ export declare function getTrackingState(worktree?: string | null): {
 export declare const DAEMON_MEMORY_ADVICE_MARKER = "NEUROSTRATA_ADVICE[daemon_memory]";
 /** Undelivered file-touch entries the plugin still holds. */
 export declare function pendingPrefetchCountForTesting(): number;
+/** Undelivered entries held for one session (symbol bucket for sessionless). */
+export declare function pendingPrefetchCountForSessionForTesting(sessionId: string | null): number;
+/** New touches refused because every session held only its last entry. */
+export declare function pendingPrefetchRefusalCountForTesting(): number;
+/** The pool's bounds, so tests derive from them instead of hardcoding. */
+export declare function pendingPrefetchLimitsForTesting(): {
+    perSession: number;
+    total: number;
+};
+/** Test-only: seeds an oversize prestate through the same index the live
+ *  pool uses, so the next insert must restore the invariant. */
+export declare function seedOversizePendingPrefetchForTesting(sessionId: string, count: number): void;
 export declare function resetAdvisoryStateForTesting(): void;
 /** Drain the live client's pending advisory (if any). Returns-and-clears. */
 export declare function flushPendingDaemonAdvisory(): string | null;

@@ -3633,7 +3633,7 @@ impl ReadSource {
             // generation set, so it must not fail on that extra field (A-N2).
             ReadSource::Daemon => {
                 let reply = daemon_list_reply(namespace).await?;
-                Ok(serde_json::from_value(reply["rows"].clone())?)
+                daemon_rows_from_reply(&reply)
             }
         }
     }
@@ -3651,7 +3651,7 @@ impl ReadSource {
             }
             ReadSource::Daemon => {
                 let reply = daemon_list_reply(namespace).await?;
-                let rows: Vec<SearchResult> = serde_json::from_value(reply["rows"].clone())?;
+                let rows = daemon_rows_from_reply(&reply)?;
                 let active = pinned_generations_from_daemon_list(namespace, &reply)?;
                 Ok((rows, active))
             }
@@ -3671,6 +3671,11 @@ async fn daemon_list_reply(namespace: &str) -> anyhow::Result<serde_json::Value>
         anyhow::bail!("daemon /cli/read returned HTTP {}", res.status());
     }
     Ok(res.json().await?)
+}
+
+fn daemon_rows_from_reply(reply: &serde_json::Value) -> anyhow::Result<Vec<SearchResult>> {
+    serde_json::from_value(reply["rows"].clone())
+        .map_err(|e| anyhow::anyhow!("daemon /cli/read list rows could not be parsed: {e}"))
 }
 
 /// Read the pinned generation set out of a daemon `list` reply.
@@ -3882,16 +3887,6 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
     )?;
 
     // Mirror promoted bundle to serving location so `learn train` (and serving) loads the correct bundle.
-    let _root_model = paths
-        .root_dir()
-        .join("artifacts")
-        .join("laya-bundle")
-        .join("model.onnx");
-    let _root_manifest = paths
-        .root_dir()
-        .join("artifacts")
-        .join("laya-bundle")
-        .join("manifest.json");
     let _ = std::fs::create_dir_all(paths.root_dir().join("artifacts").join("laya-bundle"));
     if manifest.active_version.is_some() {
         // Copy active bundle files to serving location for live access.
@@ -4050,6 +4045,7 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
         println!("No namespaces differ only by case.\n");
     }
 
+    let mut skipped = 0usize;
     for ns in &namespaces {
         // Pinning needs the live generation set. If it cannot be read (or a
         // stale daemon does not send it), skip this namespace rather than
@@ -4058,7 +4054,8 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
         let (memories, active_generations) = match read.list_with_active_generations(ns).await {
             Ok(pair) => pair,
             Err(e) => {
-                eprintln!("doctor skipped '{ns}': cannot pin its live generation set: {e}");
+                skipped += 1;
+                eprintln!("doctor skipped '{ns}': cannot list/pin live generation set: {e}");
                 continue;
             }
         };
@@ -4067,7 +4064,7 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
             &memories,
             &active_generations,
         );
-        let resolvable = targets.raw_declared_targets;
+        let raw_declared = targets.raw_declared_targets;
         let missing = targets.orphaned_targets;
         let mut never_read = 0;
         let mut ingested = 0;
@@ -4120,9 +4117,9 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
         println!(
             "  [{}] declared targets that need the older absolute form resolved: {}",
             ns,
-            resolvable.len()
+            raw_declared.len()
         );
-        for target in resolvable.iter().take(3) {
+        for target in raw_declared.iter().take(3) {
             println!("    {}", target);
         }
         println!(
@@ -4160,6 +4157,10 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
             }
         }
         println!();
+    }
+
+    if skipped > 0 {
+        eprintln!("doctor: skipped {skipped} namespace(s); results are incomplete.");
     }
 
     Ok(())
@@ -4972,6 +4973,164 @@ mod tests {
             stage.exists(),
             "stage dir must be kept with the blocked stash"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rename_noreplace_concurrent_writers_never_clobber_dest() {
+        // Strict RED/GREEN: old check-then-rename lets multiple winners overwrite
+        // dest. rename_noreplace must yield exactly one winner and never clobber.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-noreplace-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dest = root.join("dest");
+
+        let n: usize = 8;
+        let barrier = Arc::new(Barrier::new(n));
+        let ok_count = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for i in 0..n {
+            let barrier = Arc::clone(&barrier);
+            let ok_count = Arc::clone(&ok_count);
+            let dest = dest.clone();
+            let src = root.join(format!("src-{i}"));
+            let payload = format!("payload-{i}").into_bytes();
+            std::fs::write(&src, &payload).unwrap();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                match rename_noreplace(&src, &dest) {
+                    Ok(()) => {
+                        ok_count.fetch_add(1, Ordering::SeqCst);
+                        (i, true, payload)
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (i, false, payload),
+                    Err(e) => panic!("unexpected rename_noreplace error: {e}"),
+                }
+            }));
+        }
+
+        let mut winner = None;
+        for h in handles {
+            let (i, won, payload) = h.join().unwrap();
+            let src = root.join(format!("src-{i}"));
+            if won {
+                assert!(winner.is_none(), "more than one winner clobbered dest");
+                winner = Some(payload);
+                assert!(!src.exists(), "winning src must be moved away");
+            } else {
+                assert!(
+                    src.exists(),
+                    "loser src must remain intact when dest was occupied"
+                );
+                assert_eq!(
+                    std::fs::read(&src).unwrap(),
+                    format!("payload-{i}").into_bytes()
+                );
+            }
+        }
+
+        assert_eq!(
+            ok_count.load(Ordering::SeqCst),
+            1,
+            "exactly one writer must win"
+        );
+        let winner = winner.expect("one winner");
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            winner,
+            "dest must contain the winner's bytes untouched"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_stashed_companion_if_empty_concurrent_writer_never_clobbers() {
+        // Strict RED/GREEN for the real call site: when a writer occupies dest,
+        // restore_stashed_companion_if_empty must refuse (false) and must not
+        // overwrite the writer's bytes or lose the stash.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stash-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dest = root.join("dest.wal");
+
+        let n: usize = 8;
+        let barrier = Arc::new(Barrier::new(n + 1));
+        let restored_count = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+
+        // One stash restorer.
+        let stash = root.join("stash-0");
+        std::fs::write(&stash, b"STASH-PAYLOAD").unwrap();
+        {
+            let barrier = Arc::clone(&barrier);
+            let restored_count = Arc::clone(&restored_count);
+            let dest = dest.clone();
+            let stash = stash.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                if restore_stashed_companion_if_empty(&stash, &dest) {
+                    restored_count.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        }
+
+        // N concurrent writers racing to occupy dest with distinct bytes.
+        for i in 0..n {
+            let barrier = Arc::clone(&barrier);
+            let dest = dest.clone();
+            let src = root.join(format!("writer-{i}"));
+            let payload = format!("FOREIGN-{i}").into_bytes();
+            std::fs::write(&src, &payload).unwrap();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                // Writer uses the same no-replace primitive (models a safe writer).
+                let _ = rename_noreplace(&src, &dest);
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let dest_bytes = std::fs::read(&dest).expect("dest must exist");
+        let stash_exists = stash.exists();
+        let restored = restored_count.load(Ordering::SeqCst);
+
+        // Exactly one actor (restorer or one writer) won the dest.
+        assert!(
+            restored <= 1,
+            "restore_stashed_companion_if_empty must not report success more than once"
+        );
+        let dest_is_stash = dest_bytes == b"STASH-PAYLOAD";
+        let dest_is_foreign = dest_bytes.starts_with(b"FOREIGN-");
+        assert!(
+            dest_is_stash || dest_is_foreign,
+            "dest corrupted/clobbered: {:?}",
+            String::from_utf8_lossy(&dest_bytes)
+        );
+        if dest_is_stash {
+            assert_eq!(restored, 1, "stash bytes present but restore not counted");
+            assert!(!stash_exists, "stash must be consumed when restore wins");
+        } else {
+            assert_eq!(
+                restored, 0,
+                "foreign bytes present but restore reported success"
+            );
+            assert!(stash_exists, "stash must remain when writer won");
+            assert_eq!(
+                std::fs::read(&stash).unwrap(),
+                b"STASH-PAYLOAD",
+                "stash bytes must be intact when writer won"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -9216,14 +9375,12 @@ fn reclaim_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<bool> 
             let mut dest_os = target.as_os_str().to_os_string();
             dest_os.push(RESTORE_COMPANION_SUFFIXES[*index]);
             let dest = std::path::PathBuf::from(dest_os);
-            match std::fs::symlink_metadata(&dest) {
-                Ok(_) => return Ok(false),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Ok(false),
-            }
             let stash = stage_dir.join(format!("stash-{index}"));
-            if std::fs::rename(&stash, &dest).is_err() {
-                return Ok(false);
+            // Atomic no-replace: closes TOCTOU between existence check and rename (#746).
+            match rename_noreplace(&stash, &dest) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+                Err(_) => return Ok(false),
             }
         }
     }
@@ -9379,16 +9536,91 @@ fn remove_installed_member_if_ours(dest: &std::path::Path, identity: Option<&std
     }
 }
 
+/// Rename `src` to `dest` without replacing an existing `dest`.
+///
+/// Linux: atomic `renameat2(RENAME_NOREPLACE)` closes the check-then-rename
+/// TOCTOU where a same-account writer could occupy `dest` between the
+/// existence check and a plain `rename` (#746).
+///
+/// Non-Linux Unix: `linkat` (flags=0, no symlink follow) + `unlink` keeps the
+/// no-clobber invariant atomic; the move itself is two steps, but a crash
+/// between them leaves both copies (dest occupied, src still present) which is
+/// safe for stash recovery. Windows: `std::fs::rename` already errors when the
+/// destination exists.
+fn rename_noreplace(src: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let src_c = std::ffi::CString::new(src.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "src path contains NUL")
+        })?;
+        let dest_c = std::ffi::CString::new(dest.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "dest path contains NUL")
+        })?;
+        // SAFETY: paths are valid C strings; renameat2 is a Linux syscall.
+        let rc = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                src_c.as_ptr(),
+                libc::AT_FDCWD,
+                dest_c.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let src_c = std::ffi::CString::new(src.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "src path contains NUL")
+        })?;
+        let dest_c = std::ffi::CString::new(dest.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "dest path contains NUL")
+        })?;
+        // SAFETY: valid C strings; linkat with flags=0 does not follow symlinks.
+        let rc = unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                src_c.as_ptr(),
+                libc::AT_FDCWD,
+                dest_c.as_ptr(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if let Err(e) = std::fs::remove_file(src) {
+            let _ = std::fs::remove_file(dest);
+            return Err(e);
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows rename fails when the destination exists, which is the
+        // no-replace guarantee this call site needs.
+        std::fs::rename(src, dest)
+    }
+}
+
 /// Restore a stashed companion during rollback only into an empty slot. A
 /// foreign file swapped into the destination after install is never
 /// overwritten: the stash stays in the stage dir for manual recovery, and
 /// the caller keeps that dir instead of deleting it (#746).
 fn restore_stashed_companion_if_empty(prev: &std::path::Path, dest: &std::path::Path) -> bool {
-    // symlink_metadata, not exists: a dangling symlink is an occupied slot.
-    if std::fs::symlink_metadata(dest).is_ok() {
-        return false;
+    // Atomic no-replace: a dangling symlink or any occupant makes rename_noreplace
+    // fail with AlreadyExists, so there is no check-then-rename TOCTOU window.
+    match rename_noreplace(prev, dest) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(_) => false,
     }
-    std::fs::rename(prev, dest).is_ok()
 }
 
 /// Put every stashed companion back into an empty slot, then drop the stage

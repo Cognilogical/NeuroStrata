@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use ort::session::Session;
+use ort::value::TensorElementType;
 use tokenizers::Tokenizer;
 
 use crate::judgment::{DuplicateJudgment, JudgmentProvider};
@@ -20,6 +21,10 @@ use crate::traits::{MemoryPayload, SearchResult};
 pub const LAYA_MAX_STUB_BYTES: usize = 256;
 /// Marker embedded in the legacy compact validation stub graph.
 pub const LAYA_STUB_MARKER: &[u8] = b"builtin-graph";
+/// Maximum absolute value allowed for a calibration weight or bias.
+pub const MAX_CALIBRATION_ABS: f32 = 1_000.0;
+/// Maximum allowed calibration temperature (must also be finite and > 0).
+pub const MAX_CALIBRATION_TEMPERATURE: f32 = 100.0;
 
 /// Legacy compact stub graph (128 bytes, `builtin-graph` marker) kept only
 /// for stub detection and tests. It lives here, not in `learning`, so the
@@ -88,16 +93,27 @@ pub fn is_stub_manifest(manifest: &serde_json::Value) -> bool {
         .unwrap_or(false)
 }
 
+/// Loaded calibration plus whether temperature was explicitly declared.
+struct CalibrationLoad {
+    cal: LinearCalibration,
+    temperature_explicit: bool,
+}
+
 /// Load and validate `calibration.json` from a bundle root. Accepts flat
 /// `{weights,bias,...}` or nested `{linear:{...}}` layouts; any malformed,
-/// non-finite, wrong-length, wrong-typed or unknown-schema calibration is
-/// refused. `temperature` and `feature_schema` may be absent (then the
-/// documented defaults, 1.0 and `laya_pair_v1`, apply) but a present field of
-/// the wrong type is an error, never silently replaced.
-fn load_calibration(bundle_root: &Path) -> Option<LinearCalibration> {
+/// non-finite, wrong-length, wrong-typed, out-of-range, or unknown-schema
+/// calibration is refused (fail closed). `temperature` and `feature_schema` may
+/// be absent (defaults: 1.0 and `laya_pair_v1`) but a present field of the wrong
+/// type or out of range is an error, never silently replaced.
+fn load_calibration(bundle_root: &Path) -> Result<Option<CalibrationLoad>> {
     let path = bundle_root.join("calibration.json");
-    let text = std::fs::read_to_string(path).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(anyhow!("Cannot read calibration.json: {e}")),
+    };
+    let v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| anyhow!("Bad calibration.json JSON: {e}"))?;
     let (weights_v, bias_v, temp_v, schema_v) = if let Some(lin) = v.get("linear") {
         (
             lin.get("weights"),
@@ -113,49 +129,74 @@ fn load_calibration(bundle_root: &Path) -> Option<LinearCalibration> {
             v.get("feature_schema"),
         )
     };
-    let arr = weights_v?.as_array()?;
+    let arr = weights_v
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| anyhow!("calibration.json missing weights array"))?;
     if arr.len() != 6 {
-        return None;
+        return Err(anyhow!(
+            "calibration.json weights must have length 6, got {}",
+            arr.len()
+        ));
     }
     let mut weights = [0.0f32; 6];
     for (i, x) in arr.iter().enumerate() {
-        let f = x.as_f64()? as f32;
-        if !f.is_finite() {
-            return None;
+        let f = x
+            .as_f64()
+            .ok_or_else(|| anyhow!("calibration.json weight[{i}] is not a number"))?
+            as f32;
+        if !f.is_finite() || f.abs() > MAX_CALIBRATION_ABS {
+            return Err(anyhow!(
+                "calibration.json weight[{i}] out of range (finite, abs <= {MAX_CALIBRATION_ABS} required)"
+            ));
         }
         weights[i] = f;
     }
-    let bias = bias_v?.as_f64()? as f32;
-    if !bias.is_finite() {
-        return None;
+    let bias = bias_v
+        .and_then(|x| x.as_f64())
+        .ok_or_else(|| anyhow!("calibration.json missing numeric bias"))? as f32;
+    if !bias.is_finite() || bias.abs() > MAX_CALIBRATION_ABS {
+        return Err(anyhow!(
+            "calibration.json bias out of range (finite, abs <= {MAX_CALIBRATION_ABS} required)"
+        ));
     }
-    // Absence means the documented default; presence with the wrong type is
-    // refused. Silently repairing a wrong-typed value would defeat the trust
-    // boundary this loader is (a calibration it accepts can make a bundle
-    // Ready), so a string temperature or a numeric schema is an error.
-    let temperature = match temp_v {
-        None => default_temperature(),
+    // Absence means the documented default; presence with the wrong type or
+    // out-of-range value is refused (fail closed, no silent repair).
+    let (temperature, temperature_explicit) = match temp_v {
+        None => (default_temperature(), false),
         Some(x) => {
-            let f = x.as_f64()? as f32;
-            if !f.is_finite() || f <= 0.0 {
-                return None;
+            let f = x
+                .as_f64()
+                .ok_or_else(|| anyhow!("calibration.json temperature is not a number"))?
+                as f32;
+            if !f.is_finite() || f <= 0.0 || f > MAX_CALIBRATION_TEMPERATURE {
+                return Err(anyhow!(
+                    "calibration.json temperature out of range (0 < t <= {MAX_CALIBRATION_TEMPERATURE} required)"
+                ));
             }
-            f
+            (f, true)
         }
     };
     let feature_schema = match schema_v {
         None => default_feature_schema_v1(),
-        Some(x) => x.as_str()?.to_string(),
+        Some(x) => x
+            .as_str()
+            .ok_or_else(|| anyhow!("calibration.json feature_schema is not a string"))?
+            .to_string(),
     };
     if feature_schema != LAYA_PAIR_FEATURE_SCHEMA_V1 {
-        return None;
+        return Err(anyhow!(
+            "calibration.json feature_schema must be {LAYA_PAIR_FEATURE_SCHEMA_V1}"
+        ));
     }
-    Some(LinearCalibration {
-        weights,
-        bias,
-        temperature,
-        feature_schema,
-    })
+    Ok(Some(CalibrationLoad {
+        cal: LinearCalibration {
+            weights,
+            bias,
+            temperature,
+            feature_schema,
+        },
+        temperature_explicit,
+    }))
 }
 
 /// The tokenizer a bundle supplies for pair-feature computation, when present.
@@ -267,15 +308,19 @@ impl LayaOnnxProvider {
             anyhow!("Bundle manifest declares no model_version, version or bundle_version")
         })?;
 
-        let temperature = manifest
-            .get("temperature")
-            .and_then(|x| x.as_f64())
-            .map(|v| v as f32)
-            .unwrap_or(1.0f32);
-        let temperature = if temperature > 0.0 {
-            temperature
-        } else {
-            1.0f32
+        // Manifest temperature: explicit presence must be valid (fail closed).
+        let manifest_temperature: Option<f32> = match manifest.get("temperature") {
+            None => None,
+            Some(x) => {
+                let f = x
+                    .as_f64()
+                    .ok_or_else(|| anyhow!("Manifest temperature invalid"))?
+                    as f32;
+                if !f.is_finite() || f <= 0.0 || f > MAX_CALIBRATION_TEMPERATURE {
+                    return Err(anyhow!("Manifest temperature invalid"));
+                }
+                Some(f)
+            }
         };
 
         let calibration_tier = if let Some(t) =
@@ -306,6 +351,30 @@ impl LayaOnnxProvider {
             }
         }
 
+        // Calibration integrity: when calibration.json exists, manifest must
+        // declare calibration_sha256 and the hash must match (fail closed).
+        let calibration_path = canonical.join("calibration.json");
+        let calibration_bytes = match std::fs::read(&calibration_path) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(anyhow!("Cannot read calibration.json: {e}")),
+        };
+        if let Some(bytes) = calibration_bytes.as_ref() {
+            let expected_sha = manifest
+                .get("calibration_sha256")
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| {
+                    anyhow!("Manifest missing calibration_sha256 for calibration.json")
+                })?;
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(bytes);
+            let actual = hex::encode(hasher.finalize());
+            if !actual.eq_ignore_ascii_case(expected_sha) {
+                return Err(anyhow!("Manifest SHA-256 mismatch for calibration.json"));
+            }
+        }
+
         let embedder_id = manifest["embedder_id"]
             .as_str()
             .ok_or_else(|| anyhow!("Manifest missing embedder_id"))?
@@ -314,7 +383,35 @@ impl LayaOnnxProvider {
         let stub_manifest = is_stub_manifest(&manifest);
         let stub_bytes = is_stub_onnx_bytes(&model_bytes);
         let is_stub_model = stub_manifest || stub_bytes;
-        let calibration = load_calibration(&canonical);
+        let calibration_load = load_calibration(&canonical)?;
+        let (calibration, calibration_temperature_explicit) = match calibration_load {
+            Some(load) => (Some(load.cal), load.temperature_explicit),
+            None => (None, false),
+        };
+
+        // Temperature precedence (no silent override): calibration-explicit >
+        // manifest-explicit > default 1.0. Mismatch between two explicit values
+        // is an error.
+        if calibration_temperature_explicit {
+            if let (Some(ct), Some(mt)) = (
+                calibration.as_ref().map(|c| c.temperature),
+                manifest_temperature,
+            ) {
+                if (ct - mt).abs() > f32::EPSILON {
+                    return Err(anyhow!("Manifest/calibration temperature mismatch"));
+                }
+            }
+        }
+        let temperature = if calibration_temperature_explicit {
+            calibration
+                .as_ref()
+                .map(|c| c.temperature)
+                .unwrap_or(default_temperature())
+        } else if let Some(mt) = manifest_temperature {
+            mt
+        } else {
+            default_temperature()
+        };
 
         // A compact stub is not neural inference: never build a session for it.
         // Real calibration weights (when present) keep the provider Ready in
@@ -336,7 +433,17 @@ impl LayaOnnxProvider {
                     None
                 }
                 Ok(mut b) => match b.commit_from_file(&model_path) {
-                    Ok(s) => Some(Arc::new(std::sync::Mutex::new(s))),
+                    Ok(s) => {
+                        let declared = laya_declared_input_shape(&s);
+                        if let Err(reason) = validate_laya_model_shape(s.inputs().len(), declared) {
+                            return Err(anyhow!(
+                                "Laya bundle model.onnx at {} has unsupported input shape: {}",
+                                model_path.display(),
+                                reason
+                            ));
+                        }
+                        Some(Arc::new(std::sync::Mutex::new(s)))
+                    }
                     Err(e) => {
                         tracing::warn!(
                             "LayaOnnx failed to commit model from {}: {e}",
@@ -350,15 +457,10 @@ impl LayaOnnxProvider {
 
         let state = match (&inference_session, &calibration) {
             (Some(_), _) => crate::judgment::RuntimeState::Ready,
-            (None, Some(_)) => crate::judgment::RuntimeState::Ready, // calibrated linear mode
+            // Calibrated linear mode: a real scoring path, but no opened graph.
+            (None, Some(_)) => crate::judgment::RuntimeState::Degraded,
             (None, None) => crate::judgment::RuntimeState::Unavailable,
         };
-
-        // Calibration temperature wins over the manifest's when present.
-        let temperature = calibration
-            .as_ref()
-            .map(|c| c.temperature)
-            .unwrap_or(temperature);
 
         Ok(Self {
             bundle_root: canonical,
@@ -821,11 +923,13 @@ impl JudgmentProvider for LayaOnnxProvider {
             return Ok(Vec::new());
         }
 
-        // Fail-closed: Ready requires a real session or explicit calibration;
-        // never return fabricated judgments otherwise.
-        if self.state() != crate::judgment::RuntimeState::Ready
-            || (self.inference_session().is_none() && self.calibration.is_none())
-        {
+        // Fail-closed: Ready requires a real session; Degraded is allowed only
+        // for an explicit calibration (linear scoring), never for fabricated
+        // judgments.
+        let state = self.state();
+        let usable = state == crate::judgment::RuntimeState::Ready
+            || (state == crate::judgment::RuntimeState::Degraded && self.calibration.is_some());
+        if !usable || (self.inference_session().is_none() && self.calibration.is_none()) {
             anyhow::bail!("Laya inference unavailable (model not loaded and no calibration)");
         }
         // Bound concurrent inference: owned semaphore permit.
@@ -866,6 +970,17 @@ impl JudgmentProvider for LayaOnnxProvider {
         let is_stub_model = self.is_stub_model;
         let temperature = self.temperature;
         let tokenizer = self.tokenizer.clone();
+
+        // Defense-in-depth: a serving provider must never run inference on a
+        // model whose declared input width is unsupported/missing. load() and
+        // ensure_ready() validate this, but judge_duplicates must not silently
+        // normalize a concrete unsupported width to the default path.
+        if let Some(session_arc_check) = &session_arc {
+            let session = session_arc_check.lock().unwrap_or_else(|e| e.into_inner());
+            let declared = laya_declared_input_shape(&session);
+            validate_laya_model_shape(session.inputs().len(), declared)
+                .map_err(|reason| anyhow!("Laya model input shape is unsupported: {reason}"))?;
+        }
 
         let judgments = tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -977,12 +1092,12 @@ impl JudgmentProvider for LayaOnnxProvider {
     }
 
     /// Health check - verify the provider is operational.
-    /// Honest readiness: Ready state plus a real inference session or explicit
-    /// calibration; a stub model is healthy only with calibration weights.
+    /// Health is neural readiness: only an opened ONNX session (Ready) is
+    /// healthy. A Degraded provider may still score linearly, but reporting it
+    /// healthy would hide that no graph was probed.
     async fn health_check(&self) -> Result<bool> {
         let is_healthy = self.state() == crate::judgment::RuntimeState::Ready
-            && (self.inference_session().is_some() || self.calibration.is_some())
-            && (!self.is_stub_model || self.calibration.is_some());
+            && self.inference_session().is_some();
         // Model identity is part of the health record: a green health
         // check for the wrong bundle is an operator-visible failure.
         tracing::debug!(
@@ -1401,6 +1516,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// P1: a real width-3 ONNX artifact must not load as a Ready serving provider.
+    #[tokio::test]
+    async fn laya_load_rejects_real_width3_artifact() {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let dir = std::env::temp_dir().join(format!("ns-laya-width3-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = serde_json::json!({"embedder_id": "laya", "model_version": "v-width3"});
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("model.onnx"),
+            crate::learning::trainer::build_linear_onnx(&[1.0, 2.0, 3.0], 0.0),
+        )
+        .unwrap();
+        let res = LayaOnnxProvider::load(&dir, sem);
+        assert!(
+            res.is_err(),
+            "width-3 model must not load as a serving provider"
+        );
+        let msg = res.err().unwrap().to_string();
+        assert!(msg.contains("input width 3"), "must name bad width: {msg}");
+        assert!(
+            msg.contains("not a supported Laya feature width"),
+            "must explain rejection: {msg}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn laya_reports_promoted_candidate_identity() {
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
@@ -1750,26 +1896,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(bytes))
+    }
+
     fn test_bundle(
         dir: &Path,
-        manifest: serde_json::Value,
+        mut manifest: serde_json::Value,
         model: &[u8],
         calibration: Option<serde_json::Value>,
     ) {
         std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("model.onnx"), model).unwrap();
+        if let Some(c) = calibration {
+            let cal_bytes = serde_json::to_vec(&c).unwrap();
+            if manifest.get("calibration_sha256").is_none() {
+                manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(&cal_bytes));
+            }
+            std::fs::write(dir.join("calibration.json"), cal_bytes).unwrap();
+        }
         std::fs::write(
             dir.join("manifest.json"),
             serde_json::to_string(&manifest).unwrap(),
         )
         .unwrap();
-        std::fs::write(dir.join("model.onnx"), model).unwrap();
-        if let Some(c) = calibration {
-            std::fs::write(
-                dir.join("calibration.json"),
-                serde_json::to_string(&c).unwrap(),
-            )
-            .unwrap();
-        }
     }
 
     /// Minimal WordLevel tokenizer: whitespace split, one known word, `<unk>`
@@ -1861,28 +2012,31 @@ mod tests {
 
         // Absent temperature/feature_schema take the documented defaults.
         write(serde_json::json!({"weights": weights(), "bias": 0.0}));
-        let cal = load_calibration(&dir).expect("absent optional fields use defaults");
-        assert_eq!(cal.temperature, 1.0);
-        assert_eq!(cal.feature_schema, "laya_pair_v1");
+        let cal = load_calibration(&dir)
+            .expect("absent optional fields use defaults")
+            .expect("calibration present");
+        assert_eq!(cal.cal.temperature, 1.0);
+        assert_eq!(cal.cal.feature_schema, "laya_pair_v1");
+        assert!(!cal.temperature_explicit);
 
-        // Wrong-typed temperature used to be silently repaired to 1.0.
+        // Wrong-typed temperature is refused (fail closed).
         write(serde_json::json!({"weights": weights(), "bias": 0.0, "temperature": "1.0"}));
         assert!(
-            load_calibration(&dir).is_none(),
+            load_calibration(&dir).is_err(),
             "string temperature refused"
         );
-        // Wrong-typed feature_schema used to become the current schema name.
+        // Wrong-typed feature_schema is refused.
         write(serde_json::json!({"weights": weights(), "bias": 0.0, "feature_schema": 3}));
-        assert!(load_calibration(&dir).is_none(), "numeric schema refused");
+        assert!(load_calibration(&dir).is_err(), "numeric schema refused");
         // Unknown schema is not interpretable.
         write(serde_json::json!({"weights": weights(), "bias": 0.0, "feature_schema": "other"}));
-        assert!(load_calibration(&dir).is_none(), "unknown schema refused");
+        assert!(load_calibration(&dir).is_err(), "unknown schema refused");
         // Non-positive temperature is not a calibration.
         write(serde_json::json!({"weights": weights(), "bias": 0.0, "temperature": 0.0}));
-        assert!(load_calibration(&dir).is_none(), "zero temperature refused");
+        assert!(load_calibration(&dir).is_err(), "zero temperature refused");
         // Wrong weight width is refused.
         write(serde_json::json!({"weights": [1.0, 2.0], "bias": 0.0}));
-        assert!(load_calibration(&dir).is_none(), "wrong width refused");
+        assert!(load_calibration(&dir).is_err(), "wrong width refused");
 
         // Nested layout is accepted and its fields win.
         write(serde_json::json!({
@@ -1893,9 +2047,12 @@ mod tests {
                 "feature_schema": "laya_pair_v1"
             }
         }));
-        let cal = load_calibration(&dir).expect("nested layout accepted");
-        assert_eq!(cal.temperature, 2.0);
-        assert_eq!(cal.bias, 0.5);
+        let cal = load_calibration(&dir)
+            .expect("nested layout accepted")
+            .expect("calibration present");
+        assert_eq!(cal.cal.temperature, 2.0);
+        assert_eq!(cal.cal.bias, 0.5);
+        assert!(cal.temperature_explicit);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1938,9 +2095,12 @@ mod tests {
         );
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let p = LayaOnnxProvider::load(&dir, sem).expect("calibrated stub bundle loads");
-        assert_eq!(p.state(), RuntimeState::Ready);
+        assert_eq!(p.state(), RuntimeState::Degraded);
         assert!(p.has_calibration());
-        assert!(p.health_check().await.unwrap());
+        assert!(
+            !p.health_check().await.unwrap(),
+            "a stub without an opened ONNX session is not healthy"
+        );
         assert!(p.is_stub_model());
         assert_eq!(p.temperature(), 1.5, "calibration temperature wins");
         assert!(!p.may_block(Some("v1"), true));
@@ -1970,8 +2130,8 @@ mod tests {
         let p = LayaOnnxProvider::load(&dir, sem).expect("calibrated bundle loads");
         assert_eq!(
             p.state(),
-            RuntimeState::Ready,
-            "linear calibration can score"
+            RuntimeState::Degraded,
+            "linear calibration can score, but without a probed graph it is degraded, not Ready"
         );
         assert!(p.has_calibration());
         assert!(
@@ -2194,6 +2354,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A session whose declared width is unsupported must fail the judge
+    /// closed: no normalization to the default width, no silent fallback to
+    /// calibration. load() rejects such a bundle, so inject the session to
+    /// exercise the judge-level defense-in-depth guard.
+    #[tokio::test]
+    async fn judge_duplicates_refuses_an_unsupported_model_width() {
+        let dir =
+            std::env::temp_dir().join(format!("ns-laya-judge-width-{}", uuid::Uuid::new_v4()));
+        let model = crate::learning::trainer::build_calibrated_linear_onnx(
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            0.0,
+        );
+        test_bundle(
+            &dir,
+            serde_json::json!({"embedder_id": "laya", "model_version": "width"}),
+            &model,
+            None,
+        );
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let mut p = LayaOnnxProvider::load(&dir, sem).expect("6-feature bundle loads");
+        let bad_model = crate::learning::trainer::build_linear_onnx(&[1.0, 2.0, 3.0], 0.0);
+        let env = crate::embed::shared_ort_environment().unwrap();
+        let mut builder = Session::builder(env).unwrap();
+        let bad_session = builder.commit_from_memory(&bad_model).unwrap();
+        p.inference_session = Some(std::sync::Arc::new(std::sync::Mutex::new(bad_session)));
+        let new = payload("alpha beta", "fact", None);
+        let cand = payload("alpha beta", "fact", None);
+        let err = p
+            .judge_duplicates(&new, &[result("c1", 0.5, &cand)])
+            .await
+            .expect_err("width-3 session must be refused at the judge");
+        let message = format!("{err}");
+        assert!(
+            message.contains("unsupported") && message.contains("input width 3"),
+            "judge must name the unsupported width, got {message}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn judge_duplicates_supports_6_feature_onnx_input() {
         let dir = std::env::temp_dir().join(format!("ns-laya-judge-six-{}", uuid::Uuid::new_v4()));
@@ -2302,6 +2501,10 @@ pub struct LocalTrainingRuntime {
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeState {
     Ready,
+    /// Usable scoring path without an opened ONNX session (explicit linear
+    /// calibration or a recognized stub): it can score, but no neural graph
+    /// was probed, so it is not Ready and not healthy.
+    Degraded,
     Provisioning,
     Unavailable,
 }
@@ -2321,6 +2524,261 @@ pub enum LayaReadiness {
 /// and querying the runtime in the background without blocking daemon startup.
 pub struct LearningRuntimeManager {
     paths: LearningPaths,
+}
+
+/// Test-only probe counter keyed by artifact path: proves the readiness probe
+/// is cached for an unchanged artifact without relying on wall-clock timing.
+#[cfg(test)]
+static ENSURE_READY_PROBE_COUNTS: std::sync::Mutex<
+    std::collections::BTreeMap<std::path::PathBuf, usize>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+fn record_ensure_ready_probe(path: &Path) {
+    let mut counts = ENSURE_READY_PROBE_COUNTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *counts.entry(path.to_path_buf()).or_default() += 1;
+}
+
+#[cfg(test)]
+fn ensure_ready_probe_count(path: &Path) -> usize {
+    let counts = ENSURE_READY_PROBE_COUNTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    counts.get(path).copied().unwrap_or(0)
+}
+
+/// Declared shape of the session's first input.
+///
+/// Distinguishes a dynamic/symbolic tensor dimension (usable by inference via
+/// its default width) from a missing or non-tensor shape (not a usable Laya
+/// pair-feature input and must not be reported Ready). Rank and element type
+/// travel with it: a rank-3 or integer graph is as unusable as a wrong width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeclaredInputShape {
+    /// Tensor rank, when a tensor shape is declared.
+    rank: Option<usize>,
+    /// Last-dimension width classification.
+    width: DeclaredInputWidth,
+    /// Declared element type, when the input is a tensor.
+    element_type: Option<TensorElementType>,
+}
+
+impl DeclaredInputShape {
+    const MISSING: Self = Self {
+        rank: None,
+        width: DeclaredInputWidth::Missing,
+        element_type: None,
+    };
+}
+
+/// Declared input width classification for the session's first input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeclaredInputWidth {
+    /// Tensor-shaped input whose last dimension is dynamic/unknown.
+    Symbolic,
+    /// Tensor-shaped input with a concrete last dimension.
+    Concrete(usize),
+    /// No usable tensor shape (non-tensor input, missing shape, empty/rank-0).
+    Missing,
+}
+
+/// A model artifact is usable only when it declares exactly one rank-2 f32
+/// tensor input of a supported Laya feature width: "some valid ONNX graph" is
+/// not enough. A symbolic/unknown dimension is accepted (inference defaults to
+/// width 6); a concrete unsupported width (e.g. 3), a rank other than
+/// `[batch, features]`, a non-f32 element type, or a missing/non-tensor shape
+/// must fail rather than be normalized/defaulted and misreported as Ready.
+fn validate_laya_model_shape(
+    input_count: usize,
+    declared: DeclaredInputShape,
+) -> Result<(), String> {
+    if input_count != 1 {
+        return Err(format!(
+            "expected exactly one model input, found {input_count}"
+        ));
+    }
+    let Some(rank) = declared.rank else {
+        return Err(
+            "model input is missing a usable tensor shape (non-tensor, empty, or rank-0)"
+                .to_string(),
+        );
+    };
+    if rank != 2 {
+        return Err(format!(
+            "model input must be rank 2 [batch, features], found rank {rank}"
+        ));
+    }
+    if declared.element_type != Some(TensorElementType::Float32) {
+        return Err(format!(
+            "model input element type {:?} is not f32",
+            declared.element_type
+        ));
+    }
+    match declared.width {
+        DeclaredInputWidth::Symbolic => Ok(()),
+        DeclaredInputWidth::Concrete(width) if width == 2 || width == 6 => Ok(()),
+        DeclaredInputWidth::Concrete(width) => Err(format!(
+            "input width {width} is not a supported Laya feature width (2 or 6)"
+        )),
+        DeclaredInputWidth::Missing => Err(
+            "model input is missing a usable tensor shape (non-tensor, empty, or rank-0)"
+                .to_string(),
+        ),
+    }
+}
+
+/// Declared shape of the session's first input, including shapes and element
+/// types the inference path cannot use. Symbolic dynamic dims are reported as
+/// `Symbolic`; missing/non-tensor/empty shapes as `Missing`.
+fn laya_declared_input_shape(session: &Session) -> DeclaredInputShape {
+    let Some(input) = session.inputs().first() else {
+        return DeclaredInputShape::MISSING;
+    };
+    let element_type = input.dtype().tensor_type();
+    let Some(shape) = input.dtype().tensor_shape() else {
+        return DeclaredInputShape {
+            rank: None,
+            width: DeclaredInputWidth::Missing,
+            element_type,
+        };
+    };
+    let width = match shape.last().copied() {
+        None => DeclaredInputWidth::Missing,
+        Some(last) if last < 0 => DeclaredInputWidth::Symbolic,
+        Some(last) => match usize::try_from(last) {
+            Ok(width) => DeclaredInputWidth::Concrete(width),
+            Err(_) => DeclaredInputWidth::Missing,
+        },
+    };
+    DeclaredInputShape {
+        rank: Some(shape.len()),
+        width,
+        element_type,
+    }
+}
+
+/// One in-flight probe for an artifact, shared by concurrent callers so a
+/// burst of readiness checks opens one ORT session instead of one per caller.
+struct InflightProbe {
+    identity: String,
+    /// `None` until the leader publishes its outcome; waiters subscribe and
+    /// take that outcome instead of repeating the load.
+    result: tokio::sync::watch::Sender<Option<Result<(), String>>>,
+}
+
+impl InflightProbe {
+    fn new(identity: String) -> Self {
+        let (result, _) = tokio::sync::watch::channel(None);
+        Self { identity, result }
+    }
+}
+
+/// Last ONNX artifact probe, keyed by path and content identity (SHA-256 of
+/// the bytes already read). Opening a full ORT session is the expensive part
+/// of a readiness check; an unchanged artifact must not pay it again, while a
+/// replaced artifact changes its identity and is probed afresh. Only successful
+/// probes are cached: a transient load failure must not become a permanent
+/// verdict until the artifact content actually changes.
+#[derive(Default)]
+struct ArtifactProbeCache {
+    /// Successfully probed artifacts, with the content identity validated.
+    validated: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, String>>,
+    /// Probes currently running, keyed by path, so concurrent callers join
+    /// rather than start a second load.
+    inflight: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Arc<InflightProbe>>>,
+}
+
+impl ArtifactProbeCache {
+    async fn probe<F, Fut>(&self, path: &Path, identity: String, probe: F) -> Result<(), String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>>,
+    {
+        let mut probe = Some(probe);
+        loop {
+            enum Role {
+                Cached,
+                Leader(Arc<InflightProbe>),
+                Waiter(Arc<InflightProbe>, bool),
+            }
+            let role = {
+                let validated = self.validated.lock().unwrap_or_else(|e| e.into_inner());
+                if validated.get(path).is_some_and(|id| id == &identity) {
+                    Role::Cached
+                } else {
+                    drop(validated);
+                    let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                    match inflight.get(path).cloned() {
+                        Some(existing) => {
+                            Role::Waiter(existing.clone(), existing.identity == identity)
+                        }
+                        None => {
+                            let flight = Arc::new(InflightProbe::new(identity.clone()));
+                            inflight.insert(path.to_path_buf(), flight.clone());
+                            Role::Leader(flight)
+                        }
+                    }
+                }
+            };
+            match role {
+                Role::Cached => return Ok(()),
+                Role::Leader(flight) => {
+                    let result = probe
+                        .take()
+                        .expect("the leader runs the probe exactly once")(
+                    )
+                    .await;
+                    flight.result.send_replace(Some(result.clone()));
+                    {
+                        let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                        if inflight
+                            .get(path)
+                            .is_some_and(|current| Arc::ptr_eq(current, &flight))
+                        {
+                            inflight.remove(path);
+                        }
+                    }
+                    if result.is_ok() {
+                        self.validated
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(path.to_path_buf(), identity);
+                    }
+                    return result;
+                }
+                Role::Waiter(flight, same_identity) => {
+                    // The leader always publishes a result; a waiter then
+                    // takes it instead of repeating the load. A failure is
+                    // returned to the waiters but never cached, so the next
+                    // call retries.
+                    let mut receiver = flight.result.subscribe();
+                    let outcome = loop {
+                        let current = receiver.borrow().clone();
+                        if current.is_some() {
+                            break current;
+                        }
+                        if receiver.changed().await.is_err() {
+                            break None;
+                        }
+                    };
+                    if same_identity {
+                        if let Some(outcome) = outcome {
+                            return outcome;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Process-wide because readiness is asked from short-lived managers.
+static ARTIFACT_PROBE_CACHE: std::sync::OnceLock<ArtifactProbeCache> = std::sync::OnceLock::new();
+
+fn artifact_probe_cache() -> &'static ArtifactProbeCache {
+    ARTIFACT_PROBE_CACHE.get_or_init(ArtifactProbeCache::default)
 }
 
 impl LearningRuntimeManager {
@@ -2364,30 +2822,60 @@ impl LearningRuntimeManager {
                     }
                     // Non-stub bytes still prove nothing: readiness must rest
                     // on semantic validity, so actually open the artifact with
-                    // ORT. The old tiny/corrupt guard here was unreachable
-                    // (is_stub_onnx_bytes already owns the size signal).
-                    let artifact = model_artifact.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        let env =
-                            crate::embed::shared_ort_environment().map_err(|e| e.to_string())?;
-                        let mut builder = Session::builder(env).map_err(|e| e.to_string())?;
-                        builder
-                            .commit_from_file(&artifact)
-                            .map_err(|e| e.to_string())?;
-                        Ok::<(), String>(())
-                    })
-                    .await
-                    {
-                        Ok(Ok(())) => LayaReadiness::Ready,
-                        Ok(Err(e)) => LayaReadiness::Degraded {
+                    // ORT. The probe is cached per artifact content identity: a
+                    // full session load is the cost, not the stat.
+                    let identity = {
+                        use sha2::{Digest, Sha256};
+                        let mut hasher = Sha256::new();
+                        hasher.update(&bytes);
+                        hex::encode(hasher.finalize())
+                    };
+                    let probe_bytes = bytes;
+                    let probe = artifact_probe_cache()
+                        .probe(&model_artifact, identity, || {
+                            let artifact = model_artifact.clone();
+                            async move {
+                                match tokio::task::spawn_blocking(move || {
+                                    #[cfg(test)]
+                                    record_ensure_ready_probe(&artifact);
+                                    let env = crate::embed::shared_ort_environment()
+                                        .map_err(|e| e.to_string())?;
+                                    let mut builder =
+                                        Session::builder(env).map_err(|e| e.to_string())?;
+                                    // Load exactly the bytes whose identity was
+                                    // hashed: reopening the path here would let
+                                    // a replacement between read and probe be
+                                    // validated under the old identity.
+                                    let session =
+                                        builder.commit_from_memory(&probe_bytes).map_err(|e| {
+                                            format!("not loadable as an ONNX graph: {e}")
+                                        })?;
+                                    validate_laya_model_shape(
+                                        session.inputs().len(),
+                                        laya_declared_input_shape(&session),
+                                    )
+                                    .map_err(|e| {
+                                        format!("declared input shape is unsupported: {e}")
+                                    })
+                                })
+                                .await
+                                {
+                                    Ok(result) => result,
+                                    Err(e) => {
+                                        Err(format!("model.onnx validation task failed: {e}"))
+                                    }
+                                }
+                            }
+                        })
+                        .await;
+                    match probe {
+                        Ok(()) => LayaReadiness::Ready,
+                        Err(e) => LayaReadiness::Degraded {
                             reason: format!(
-                                "model.onnx at {} is not loadable as an ONNX graph: {}",
+                                "model.onnx at {} failed validation: {}",
                                 model_artifact.display(),
                                 e
                             ),
-                        },
-                        Err(e) => LayaReadiness::Degraded {
-                            reason: format!("model.onnx validation task failed: {e}"),
                         },
                     }
                 }
@@ -2431,6 +2919,72 @@ impl LearningRuntimeManager {
 mod ensure_ready_tests {
     use super::*;
     use LayaReadiness::{Degraded, Ready};
+
+    fn shape(
+        rank: Option<usize>,
+        width: DeclaredInputWidth,
+        element_type: Option<TensorElementType>,
+    ) -> DeclaredInputShape {
+        DeclaredInputShape {
+            rank,
+            width,
+            element_type,
+        }
+    }
+
+    fn f32_shape(rank: usize, width: DeclaredInputWidth) -> DeclaredInputShape {
+        shape(Some(rank), width, Some(TensorElementType::Float32))
+    }
+
+    #[test]
+    fn validate_laya_model_shape_requires_one_supported_input() {
+        assert!(
+            validate_laya_model_shape(1, f32_shape(2, DeclaredInputWidth::Concrete(2))).is_ok()
+        );
+        assert!(
+            validate_laya_model_shape(1, f32_shape(2, DeclaredInputWidth::Concrete(6))).is_ok()
+        );
+        let err = validate_laya_model_shape(2, f32_shape(2, DeclaredInputWidth::Concrete(6)))
+            .unwrap_err();
+        assert!(err.contains("exactly one model input"), "{err}");
+        let err = validate_laya_model_shape(1, f32_shape(2, DeclaredInputWidth::Concrete(3)))
+            .unwrap_err();
+        assert!(err.contains("input width 3"), "{err}");
+        // A symbolic/dynamic width is inferred at 6; readiness must not
+        // reject a graph it can actually run.
+        assert!(validate_laya_model_shape(1, f32_shape(2, DeclaredInputWidth::Symbolic)).is_ok());
+        // Missing/non-tensor shape is not a usable Laya input.
+        let err =
+            validate_laya_model_shape(1, f32_shape(2, DeclaredInputWidth::Missing)).unwrap_err();
+        assert!(err.contains("missing a usable tensor shape"), "{err}");
+    }
+
+    #[test]
+    fn validate_laya_model_shape_rejects_rank_and_dtype_mismatches() {
+        // Inference feeds a rank-2 [batch, features] f32 tensor; a graph that
+        // declares anything else is not runnable and must not report Ready.
+        let err = validate_laya_model_shape(1, f32_shape(3, DeclaredInputWidth::Concrete(6)))
+            .unwrap_err();
+        assert!(err.contains("rank 2"), "{err}");
+        assert!(err.contains("found rank 3"), "{err}");
+        let err = validate_laya_model_shape(1, f32_shape(1, DeclaredInputWidth::Concrete(6)))
+            .unwrap_err();
+        assert!(err.contains("found rank 1"), "{err}");
+        let err = validate_laya_model_shape(
+            1,
+            shape(
+                Some(2),
+                DeclaredInputWidth::Concrete(6),
+                Some(TensorElementType::Int64),
+            ),
+        )
+        .unwrap_err();
+        assert!(err.contains("is not f32"), "{err}");
+        let err =
+            validate_laya_model_shape(1, shape(Some(2), DeclaredInputWidth::Concrete(6), None))
+                .unwrap_err();
+        assert!(err.contains("is not f32"), "{err}");
+    }
 
     #[tokio::test]
     async fn learning_runtime_manager_ensure_ready_degrades_on_empty_cache_dir() {
@@ -2494,6 +3048,140 @@ mod ensure_ready_tests {
         assert_eq!(mgr.ensure_ready().await, Ready);
     }
 
+    /// A valid ONNX with an unsupported declared width is a shape refusal, not
+    /// an unloadable graph: the readiness reason must name the check that failed.
+    #[tokio::test]
+    async fn learning_runtime_manager_ensure_ready_labels_a_width_refusal_as_a_shape_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join(".cache").join("laya");
+        std::fs::create_dir_all(&cache).unwrap();
+        let model = crate::learning::trainer::build_linear_onnx(&[1.0, 2.0, 3.0], 0.0);
+        std::fs::write(cache.join("model.onnx"), model).unwrap();
+        let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
+        match mgr.ensure_ready().await {
+            Degraded { reason } => {
+                assert!(
+                    reason.contains("declared input shape is unsupported"),
+                    "a width refusal must name the shape check, got: {reason}"
+                );
+                assert!(
+                    !reason.contains("not loadable as an ONNX graph"),
+                    "a loadable graph must not be reported as unloadable, got: {reason}"
+                );
+            }
+            other => panic!("width 3 must degrade, got {other:?}"),
+        }
+    }
+
+    /// The readiness probe opens a full ORT session; an unchanged artifact must
+    /// not pay that cost on every call.
+    #[tokio::test]
+    async fn learning_runtime_manager_ensure_ready_probes_an_unchanged_artifact_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join(".cache").join("laya");
+        std::fs::create_dir_all(&cache).unwrap();
+        let model = crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        let artifact = cache.join("model.onnx");
+        std::fs::write(&artifact, model).unwrap();
+        let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
+        assert_eq!(mgr.ensure_ready().await, Ready);
+        assert_eq!(mgr.ensure_ready().await, Ready);
+        assert_eq!(
+            ensure_ready_probe_count(&artifact),
+            1,
+            "an unchanged model artifact must be probed only once"
+        );
+    }
+
+    /// A failed probe is a transient verdict, never cached: the next readiness
+    /// check must try again rather than believe the old failure forever.
+    #[tokio::test]
+    async fn learning_runtime_manager_ensure_ready_retries_an_unloadable_artifact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join(".cache").join("laya");
+        std::fs::create_dir_all(&cache).unwrap();
+        let artifact = cache.join("model.onnx");
+        std::fs::write(&artifact, vec![0xABu8; 512]).unwrap();
+        let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
+        assert!(matches!(mgr.ensure_ready().await, Degraded { .. }));
+        assert!(matches!(mgr.ensure_ready().await, Degraded { .. }));
+        assert_eq!(
+            ensure_ready_probe_count(&artifact),
+            2,
+            "a failed probe must not become a permanent verdict"
+        );
+    }
+
+    /// Concurrent readiness checks of one artifact join the running probe:
+    /// one ORT session is opened, not one per caller.
+    #[tokio::test]
+    async fn artifact_probe_cache_single_flights_concurrent_probes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = ArtifactProbeCache::default();
+        let path = std::path::PathBuf::from("/nonexistent/laya-single-flight.onnx");
+        let runs = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let counted = |runs: Arc<AtomicUsize>,
+                       in_flight: Arc<AtomicUsize>,
+                       max_in_flight: Arc<AtomicUsize>| async move {
+            runs.fetch_add(1, Ordering::SeqCst);
+            let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            max_in_flight.fetch_max(now, Ordering::SeqCst);
+            // Yield so the second caller runs while this probe is unresolved;
+            // on the single-threaded test runtime it must become a waiter.
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok::<(), String>(())
+        };
+        let (first, second) = tokio::join!(
+            cache.probe(&path, "identity".to_string(), || counted(
+                runs.clone(),
+                in_flight.clone(),
+                max_in_flight.clone()
+            )),
+            cache.probe(&path, "identity".to_string(), || counted(
+                runs.clone(),
+                in_flight.clone(),
+                max_in_flight.clone()
+            )),
+        );
+        assert_eq!(first, Ok(()));
+        assert_eq!(second, Ok(()));
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "concurrent probes of one artifact must share one load"
+        );
+        assert_eq!(
+            max_in_flight.load(Ordering::SeqCst),
+            1,
+            "the probe must never run concurrently with itself"
+        );
+    }
+
+    /// A replaced artifact changes its identity, so the cached probe must not
+    /// keep reporting the old verdict.
+    #[tokio::test]
+    async fn learning_runtime_manager_ensure_ready_revalidates_a_replaced_artifact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join(".cache").join("laya");
+        std::fs::create_dir_all(&cache).unwrap();
+        let model = crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        let artifact = cache.join("model.onnx");
+        std::fs::write(&artifact, model).unwrap();
+        let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
+        assert_eq!(mgr.ensure_ready().await, Ready);
+        std::fs::write(&artifact, vec![0xABu8; 512]).unwrap();
+        assert!(
+            matches!(mgr.ensure_ready().await, Degraded { .. }),
+            "a replaced artifact must be probed again, not served from cache"
+        );
+    }
+
     /// Bytes longer than the stub threshold are not evidence of a model.
     /// Readiness must agree with the load surface, which refuses these.
     #[tokio::test]
@@ -2512,6 +3200,31 @@ mod ensure_ready_tests {
         }
     }
 
+    /// A real ONNX graph with a concrete but unsupported input width must not
+    /// be reported Ready (P1/P2: width validation must reach the serving path).
+    #[tokio::test]
+    async fn learning_runtime_manager_ensure_ready_degrades_on_unsupported_input_width() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join(".cache").join("laya");
+        std::fs::create_dir_all(&cache).unwrap();
+        let model = crate::learning::trainer::build_linear_onnx(&[1.0, 2.0, 3.0], 0.0);
+        std::fs::write(cache.join("model.onnx"), model).unwrap();
+        let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
+        match mgr.ensure_ready().await {
+            Degraded { reason } => {
+                assert!(
+                    reason.contains("input width 3"),
+                    "reason must name the unsupported width, got {reason}"
+                );
+                assert!(
+                    reason.contains("not a supported Laya feature width"),
+                    "reason must explain rejection, got {reason}"
+                );
+            }
+            Ready => panic!("width-3 model must never report Ready"),
+        }
+    }
+
     #[tokio::test]
     async fn learning_runtime_manager_ensure_ready_ready_when_trainer_binary_present() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2523,5 +3236,155 @@ mod ensure_ready_tests {
             "laya-train binary present must report Ready, got {:?}",
             state
         );
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    fn write_laya_bundle(
+        dir: &Path,
+        manifest: serde_json::Value,
+        model_bytes: &[u8],
+        calibration: Option<&str>,
+    ) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("model.onnx"), model_bytes).unwrap();
+        if let Some(cal) = calibration {
+            std::fs::write(dir.join("calibration.json"), cal).unwrap();
+        }
+    }
+
+    fn base_manifest(model_bytes: &[u8]) -> serde_json::Value {
+        serde_json::json!({
+            "embedder_id": "laya",
+            "model_version": "v1",
+            "model_sha256": sha256_hex(model_bytes),
+        })
+    }
+
+    #[test]
+    fn load_calibration_rejects_out_of_range_weight() {
+        let dir = std::env::temp_dir().join(format!("ns-laya-cal-w-{}", uuid::Uuid::new_v4()));
+        let model = b"fake";
+        let cal = r#"{"weights":[1001.0,0,0,0,0,0],"bias":0.0,"temperature":1.0,"feature_schema":"laya_pair_v1"}"#;
+        let mut manifest = base_manifest(model);
+        manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(cal.as_bytes()));
+        write_laya_bundle(&dir, manifest, model, Some(cal));
+        let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+            .err()
+            .expect("out-of-range weight must be rejected");
+        assert!(format!("{err}").contains("weight[0] out of range"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_calibration_rejects_out_of_range_bias() {
+        let dir = std::env::temp_dir().join(format!("ns-laya-cal-b-{}", uuid::Uuid::new_v4()));
+        let model = b"fake";
+        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":-1001.0,"temperature":1.0,"feature_schema":"laya_pair_v1"}"#;
+        let mut manifest = base_manifest(model);
+        manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(cal.as_bytes()));
+        write_laya_bundle(&dir, manifest, model, Some(cal));
+        let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+            .err()
+            .expect("out-of-range bias must be rejected");
+        assert!(format!("{err}").contains("bias out of range"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_calibration_rejects_out_of_range_temperature() {
+        let dir = std::env::temp_dir().join(format!("ns-laya-cal-t-{}", uuid::Uuid::new_v4()));
+        let model = b"fake";
+        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":101.0,"feature_schema":"laya_pair_v1"}"#;
+        let mut manifest = base_manifest(model);
+        manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(cal.as_bytes()));
+        write_laya_bundle(&dir, manifest, model, Some(cal));
+        let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+            .err()
+            .expect("out-of-range temperature must be rejected");
+        assert!(
+            format!("{err}").contains("temperature out of range"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_rejects_calibration_without_manifest_hash() {
+        let dir = std::env::temp_dir().join(format!("ns-laya-cal-nohash-{}", uuid::Uuid::new_v4()));
+        let model = b"fake";
+        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":1.0,"feature_schema":"laya_pair_v1"}"#;
+        let manifest = base_manifest(model); // no calibration_sha256
+        write_laya_bundle(&dir, manifest, model, Some(cal));
+        let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+            .err()
+            .expect("missing calibration_sha256 must be rejected");
+        assert!(
+            format!("{err}").contains("Manifest missing calibration_sha256 for calibration.json"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_rejects_calibration_hash_mismatch() {
+        let dir =
+            std::env::temp_dir().join(format!("ns-laya-cal-badhash-{}", uuid::Uuid::new_v4()));
+        let model = b"fake";
+        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":1.0,"feature_schema":"laya_pair_v1"}"#;
+        let mut manifest = base_manifest(model);
+        manifest["calibration_sha256"] = serde_json::Value::String("00".repeat(32));
+        write_laya_bundle(&dir, manifest, model, Some(cal));
+        let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+            .err()
+            .expect("bad calibration hash must be rejected");
+        assert!(
+            format!("{err}").contains("Manifest SHA-256 mismatch for calibration.json"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_rejects_manifest_calibration_temperature_mismatch() {
+        let dir =
+            std::env::temp_dir().join(format!("ns-laya-cal-mismatch-{}", uuid::Uuid::new_v4()));
+        let model = b"fake";
+        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":2.0,"feature_schema":"laya_pair_v1"}"#;
+        let mut manifest = base_manifest(model);
+        manifest["temperature"] = serde_json::json!(1.0);
+        manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(cal.as_bytes()));
+        write_laya_bundle(&dir, manifest, model, Some(cal));
+        let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+            .err()
+            .expect("manifest/calibration temperature mismatch must be rejected");
+        assert!(
+            format!("{err}").contains("Manifest/calibration temperature mismatch"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_accepts_consistent_manifest_and_calibration_temperature() {
+        let dir = std::env::temp_dir().join(format!("ns-laya-cal-ok-{}", uuid::Uuid::new_v4()));
+        let model = b"fake";
+        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":1.5,"feature_schema":"laya_pair_v1"}"#;
+        let mut manifest = base_manifest(model);
+        manifest["temperature"] = serde_json::json!(1.5);
+        manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(cal.as_bytes()));
+        write_laya_bundle(&dir, manifest, model, Some(cal));
+        let p = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+            .expect("consistent manifest+calibration temperature should load");
+        assert!((p.temperature() - 1.5).abs() < f32::EPSILON);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -98,6 +98,7 @@ pub fn validate_rdf_with_ontobug(
 /// Validate RDF data against a ShExC schema using ontobug/rudof.
 ///
 /// `shape_map` is a compact shape-map string such as `<http://ex/a>@<http://ex/Shape>`.
+#[allow(dead_code)] // No in-tree caller: tests exercise ontobug::validate::shex directly.
 pub fn validate_shex_with_ontobug(
     data: &str,
     shexc: &str,
@@ -466,6 +467,13 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
                 emit_i64(&mut triples, "stale_after", i);
             } else if let Some(u) = sa.as_u64() {
                 triples.push(format!("ns:focus ns:stale_after \"{}\"^^xsd:integer .", u));
+            } else if let Some(n) = sa.as_f64() {
+                // Preserve finite f64 rather than silently dropping it (#731).
+                // Non-finite values emit no triple: the shapes admit absence
+                // (`sh:minCount 0`), so omission is not a rejection path.
+                if n.is_finite() {
+                    emit_f64(&mut triples, "stale_after", n);
+                }
             }
         }
         if let Some(nd) = meta.get("not_definition") {
@@ -481,23 +489,29 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
         if let Some(s) = meta.get("enforcement").and_then(|v| v.as_str()) {
             emit_str(&mut triples, "enforcement", s);
         }
-        // Presence, not usability: a present-but-unusable source must fail the
-        // non-blank check, never the required check. Projecting a placeholder
-        // keeps RuleShape's sh:minCount from misreading null, blank, or
-        // non-string sources as absent. Emit when the key is present (even if
-        // unusable) so W3C minCount distinguishes present-but-invalid from
-        // missing; the legacy check owns the non-blank/non-empty-object
-        // semantic.
+        // Provenance must be real, not fabricated (#707 D-P2-1 / #731).
+        // A present-but-unusable source (null/blank/wrong type/empty container)
+        // is omitted so W3C SHACL minCount rejects it; the legacy has_source
+        // check rejects it too. Non-empty object sources are preserved as their
+        // JSON representation (real provenance) rather than a placeholder.
+        // `has_source` is a function of `metadata.source` alone, so when the
+        // key is absent it is always false: there is no separate structured
+        // fallback to project.
         if let Some(src_val) = meta.get("source") {
-            let src = src_val
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "structured-source".to_string());
-            emit_str(&mut triples, "source", &src);
-        } else if crate::traits::has_source(&payload.metadata) {
-            emit_str(&mut triples, "source", "structured-source");
+            if let Some(s) = src_val.as_str().filter(|s| !s.trim().is_empty()) {
+                emit_str(&mut triples, "source", s);
+            } else if let Some(obj) = src_val.as_object() {
+                if !obj.is_empty() {
+                    let serialized = serde_json::to_string(src_val).unwrap_or_default();
+                    if !serialized.is_empty() {
+                        emit_str(&mut triples, "source", &serialized);
+                    }
+                }
+                // empty object: unusable provenance, omit (fail closed).
+            }
+            // null/blank string/number/bool/array: unusable provenance, omit.
         }
+        // missing source key: omit (fail closed). Never fabricate "structured-source".
         if let Some(i) = meta.get("performance_count").and_then(|v| v.as_i64()) {
             emit_i64(&mut triples, "performance_count", i);
         }
@@ -1423,10 +1437,8 @@ mod tests {
 
     #[test]
     fn rule_source_null_is_present_but_unusable() {
-        // A key that is PRESENT but null is not the same as an absent key:
-        // the absent case says "required", the present-but-unusable case says
-        // "must be non-blank". Which message comes back tells the caller
-        // whether to supply a source or to fix the one it already supplied.
+        // #707 D-P2-1: null source is unusable provenance and must be rejected.
+        // We must NOT fabricate a "structured-source" placeholder to satisfy W3C.
         let payload = MemoryPayload {
             content: "x".to_string(),
             user_id: "u".to_string(),
@@ -1436,17 +1448,30 @@ mod tests {
             location_lines: "".to_string(),
             metadata: serde_json::json!({ "source": null }),
         };
-        let v = validate_memory(&payload);
+        let ttl = project_memory_payload_to_turtle(&payload);
         assert!(
-            v.iter()
-                .any(|vi| vi.field == "metadata.source" && vi.why.contains("must be non-blank")),
-            "a null source is present but unusable: {:?}",
-            v
+            !ttl.contains("structured-source"),
+            "null source must not fabricate placeholder: {ttl}"
         );
         assert!(
-            !v.iter()
-                .any(|vi| vi.field == "metadata.source" && vi.why.contains("source is required")),
-            "a present source is not a missing source: {:?}",
+            !ttl.contains("ns:source"),
+            "null source must be omitted: {ttl}"
+        );
+        let v = validate_memory(&payload);
+        // Legacy provenance keeps the supply-vs-fix distinction: a present but
+        // unusable source says "must be non-blank".
+        assert!(
+            v.iter().any(|vi| vi.field == "metadata.source"
+                && vi.why == "source must be non-blank for a rule"),
+            "the legacy non-blank message must survive: {:?}",
+            v
+        );
+        // The W3C minCount message also fires because the unusable value is
+        // omitted from the projection; it does not replace the legacy message.
+        assert!(
+            v.iter().any(|vi| vi.field == "metadata.source"
+                && vi.why.contains("source is required for a rule")),
+            "the W3C required message is expected for an omitted source: {:?}",
             v
         );
     }
@@ -1660,6 +1685,265 @@ ns:CriticalityShape a sh:NodeShape ;
     }
 
     #[test]
+    fn projection_does_not_fabricate_source_placeholder_for_unusable_source() {
+        // #707 D-P2-1: present-but-unusable provenance must not be projected as
+        // the fabricated "structured-source" placeholder; W3C SHACL must reject.
+        let base = MemoryPayload {
+            content: "r".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: "".to_string(),
+            location_lines: "".to_string(),
+            metadata: json!({"source": "   "}),
+        };
+        // Every unusable shape: blank string, null, number, bool, array, empty
+        // object. Omission by fall-through must be pinned for each.
+        for unusable in [
+            json!("   "),
+            json!(null),
+            json!(42),
+            json!(true),
+            json!(["a"]),
+            json!({}),
+        ] {
+            let payload = MemoryPayload {
+                metadata: json!({ "source": unusable }),
+                ..base.clone()
+            };
+            let ttl = project_memory_payload_to_turtle(&payload);
+            assert!(
+                !ttl.contains("structured-source"),
+                "fabricated placeholder must not be emitted for {unusable}: {ttl}"
+            );
+            assert!(
+                !ttl.contains("ns:source"),
+                "unusable source {unusable} must be omitted: {ttl}"
+            );
+            let v = validate_memory(&payload);
+            // Both rejection paths must survive per shape: the legacy
+            // supply-vs-fix message and the W3C minCount message.
+            assert!(
+                v.iter().any(|x| x.field == "metadata.source"
+                    && x.why == "source must be non-blank for a rule"),
+                "unusable source {unusable} must keep the legacy rejection: {v:?}"
+            );
+            assert!(
+                v.iter().any(|x| x.field == "metadata.source"
+                    && x.why.contains("source is required for a rule")),
+                "unusable source {unusable} must keep the W3C rejection: {v:?}"
+            );
+        }
+
+        let missing = MemoryPayload {
+            metadata: json!({"enforcement": "ENFORCED"}),
+            ..base
+        };
+        let ttl_missing = project_memory_payload_to_turtle(&missing);
+        assert!(
+            !ttl_missing.contains("structured-source"),
+            "missing source must not fabricate placeholder: {ttl_missing}"
+        );
+        // `has_source` reads only `metadata.source`, so the removed fallback
+        // branch was unreachable when the key is absent.
+        assert!(
+            !ttl_missing.contains("ns:source"),
+            "missing source must not project ns:source: {ttl_missing}"
+        );
+        let v_missing = validate_memory(&missing);
+        assert!(
+            v_missing.iter().any(|x| x.field == "metadata.source"),
+            "missing source must be rejected: {v_missing:?}"
+        );
+    }
+
+    #[test]
+    fn projection_preserves_object_source_as_serialized_json() {
+        // #707 D-P2-1: a non-empty object source is real provenance and must be
+        // projected as its actual JSON, not a constant placeholder.
+        let source = json!({"kind": "owner", "release-run": "r1"});
+        let payload = MemoryPayload {
+            content: "r".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: "".to_string(),
+            location_lines: "".to_string(),
+            metadata: json!({"source": source}),
+        };
+        let expected = serde_json::to_string(&source).expect("source serializes");
+        let ttl = project_memory_payload_to_turtle(&payload);
+        assert!(
+            ttl.contains(&ttl_string(&expected)),
+            "object source must project its serialized JSON {expected}: {ttl}"
+        );
+        assert!(
+            !ttl.contains("structured-source"),
+            "object source must not collapse to a placeholder: {ttl}"
+        );
+        let v = validate_memory(&payload);
+        assert!(
+            !v.iter().any(|x| x.field == "metadata.source"),
+            "non-empty object source must be accepted: {v:?}"
+        );
+    }
+
+    #[test]
+    fn projection_preserves_finite_stale_after_f64() {
+        // #731: f64 stale_after must not be silently dropped.
+        let payload = MemoryPayload {
+            content: "f".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: "".to_string(),
+            location_lines: "".to_string(),
+            metadata: json!({"stale_after": 1.5}),
+        };
+        let ttl = project_memory_payload_to_turtle(&payload);
+        assert!(
+            ttl.contains("ns:stale_after \"1.5\"^^xsd:decimal"),
+            "finite f64 stale_after must be projected as xsd:decimal: {ttl}"
+        );
+
+        // JSON cannot carry NaN/Inf (serde_json turns them into null), so the
+        // non-finite guard is only exercised by calling the emitter directly.
+        let mut emitted = Vec::new();
+        emit_f64(&mut emitted, "stale_after", f64::NAN);
+        emit_f64(&mut emitted, "stale_after", f64::INFINITY);
+        emit_f64(&mut emitted, "stale_after", f64::NEG_INFINITY);
+        assert!(
+            emitted.is_empty(),
+            "non-finite f64 must emit no triple: {emitted:?}"
+        );
+
+        // A JSON null is a separate omission path: no triple either.
+        let null_payload = MemoryPayload {
+            metadata: json!({"stale_after": null}),
+            ..payload
+        };
+        let ttl_null = project_memory_payload_to_turtle(&null_payload);
+        assert!(
+            !ttl_null.contains("ns:stale_after"),
+            "null stale_after must be omitted: {ttl_null}"
+        );
+    }
+
+    #[test]
+    fn finite_f64_stale_after_is_rejected_not_dropped() {
+        // The honest claim: a finite f64 is projected as xsd:decimal so the
+        // stale_after validator rejects it, instead of silently dropping it.
+        // The rejection comes from the provenance parser (integer epoch or
+        // RFC3339 only), not from StaleAfterPropertyShape, which is not
+        // attached to any targeted node shape in the shipped shapes graph.
+        let payload = MemoryPayload {
+            content: "f".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: "".to_string(),
+            location_lines: "".to_string(),
+            metadata: json!({"stale_after": 1.5}),
+        };
+        let ttl = project_memory_payload_to_turtle(&payload);
+        assert!(
+            ttl.contains("\"1.5\"^^xsd:decimal"),
+            "f64 must project as xsd:decimal: {ttl}"
+        );
+        let v = validate_memory(&payload);
+        assert!(
+            v.iter().any(|x| x.field == "stale_after"
+                && x.why
+                    == "stale_after must be an RFC3339 timestamp or a non-negative Unix epoch"),
+            "the exact provenance rejection message must fire: {v:?}"
+        );
+    }
+
+    #[test]
+    fn stale_after_projection_matrix_is_explicit() {
+        // R4: every JSON arm that reaches the emitter is pinned: projected arms
+        // emit one typed triple, fall-through arms omit it. Omission is only
+        // safe for malformed values because the provenance validator still
+        // rejects them.
+        let payload = |value: serde_json::Value| MemoryPayload {
+            content: "f".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: "".to_string(),
+            location_lines: "".to_string(),
+            metadata: json!({ "stale_after": value }),
+        };
+        // Trailing boundary: `ns:stale_after "1767225600" .` cannot be
+        // satisfied by the mis-typed `"1767225600"^^xsd:integer .`.
+        const MALFORMED: &str =
+            "stale_after must be an RFC3339 timestamp or a non-negative Unix epoch";
+        for (value, expected, accepted) in [
+            (
+                json!("2026-01-01T00:00:00Z"),
+                "\"2026-01-01T00:00:00Z\"",
+                true,
+            ),
+            (json!("1767225600"), "\"1767225600\"", true),
+            (json!(42), "\"42\"^^xsd:integer", true),
+            (json!(-5), "\"-5\"^^xsd:integer", false),
+            (json!(1.5), "\"1.5\"^^xsd:decimal", false),
+            // f64 Display drops the fractional zero: 42.0 renders as "42".
+            (json!(42.0), "\"42\"^^xsd:decimal", false),
+            (json!("not-a-timestamp"), "\"not-a-timestamp\"", false),
+            (json!(""), "\"\"", false),
+            (
+                json!(u64::MAX),
+                "\"18446744073709551615\"^^xsd:integer",
+                false,
+            ),
+        ] {
+            let p = payload(value.clone());
+            let ttl = project_memory_payload_to_turtle(&p);
+            assert!(
+                ttl.contains(&format!("ns:stale_after {expected} .")),
+                "{value} must project as {expected} with a trailing boundary: {ttl}"
+            );
+            let v = validate_memory(&p);
+            if accepted {
+                assert!(
+                    !v.iter().any(|x| x.field == "stale_after"),
+                    "{value} must be accepted: {v:?}"
+                );
+            } else {
+                assert!(
+                    v.iter()
+                        .any(|x| x.field == "stale_after" && x.why == MALFORMED),
+                    "{value} must be rejected with the exact provenance message: {v:?}"
+                );
+            }
+        }
+        for value in [json!(null), json!(true), json!(["a"]), json!({"k": "v"})] {
+            let p = payload(value.clone());
+            let ttl = project_memory_payload_to_turtle(&p);
+            assert!(
+                !ttl.contains("ns:stale_after"),
+                "{value} must be omitted from projection: {ttl}"
+            );
+            let v = validate_memory(&p);
+            if value.is_null() {
+                // Null means absent, and the shapes admit absence.
+                assert!(
+                    !v.iter().any(|x| x.field == "stale_after"),
+                    "null stale_after is absent, not a violation: {v:?}"
+                );
+            } else {
+                assert!(
+                    v.iter().any(|x| x.field == "stale_after"
+                        && x.why
+                            == "stale_after must be an RFC3339 timestamp or a non-negative Unix epoch"),
+                    "malformed {value} must still be rejected: {v:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn validate_memory_runs_w3c_shacl_and_keeps_legacy_messages() {
         let mut payload = payload_with_metadata(json!({"feedback_score": 2.0}));
         let v = validate_memory(&payload);
@@ -1753,6 +2037,16 @@ ns:CriticalityShape a sh:NodeShape ;
         assert!(out.contains("\\u007F"));
         assert!(out.contains("\\u0080"));
         assert!(out.contains("\\u009F"));
+    }
+
+    /// P3-2: the test above pins absence only; a regression that escaped every
+    /// control but mangled the named escapes or a non-control character would
+    /// still pass it. Pin the exact output instead.
+    #[test]
+    fn ttl_string_emits_the_exact_escaped_form() {
+        let input = "a\"b\\c\n\r\t\u{0}\u{1F}\u{7F}\u{80}\u{9F}é𝄞";
+        let expected = "\"a\\\"b\\\\c\\n\\r\\t\\u0000\\u001F\\u007F\\u0080\\u009Fé𝄞\"";
+        assert_eq!(super::ttl_string(input), expected);
     }
 
     #[test]
