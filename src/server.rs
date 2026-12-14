@@ -7851,111 +7851,82 @@ async fn get_snapshot_reading_with_delivery(
         // the same active generation number, which a plain generation-number
         // set would miss.
         const MAX_DOCTOR_GEN_ATTEMPTS: usize = 8;
-        let mut last_err: Option<String> = None;
-        // A snapshot read error is a store contract failure (corrupt stamp,
-        // unsupported store), not a transient row read: keep it apart so the
-        // report can name it instead of losing the section silently.
-        let mut snapshot_err: Option<String> = None;
         // Set when the bracket never settled, so the report says the target
         // section was skipped instead of omitting it silently.
         let mut bracket_skip: Option<String> = None;
-        let mut bracket_row_reads = 0usize;
-        let mut bracket_attempts = 0usize;
         {
             // Always reload rows inside a before/after snapshot bracket. Even in
             // full_read mode the snapshot rows were loaded earlier, so a single
             // post-read snapshot cannot prove those rows match the generation
             // state (an ingest can publish between row read and snapshot).
-            let mut bracketed: Option<(Vec<SearchResult>, std::collections::HashSet<u64>)> = None;
-            for _ in 0..MAX_DOCTOR_GEN_ATTEMPTS {
-                bracket_attempts += 1;
-                // The store sorts snapshot rows; sort defensively so equality
-                // stays order-independent.
-                let mut gen_before = match store.active_generation_snapshot(namespace).await {
-                    Ok(g) => g,
-                    Err(e) => {
-                        snapshot_err = Some(e.to_string());
-                        last_err = Some(e.to_string());
-                        break;
+            let read_store = Arc::clone(&store);
+            let bracket = crate::diagnostic::bracket::bracket_generation_rows(
+                store.as_ref(),
+                namespace,
+                MAX_DOCTOR_GEN_ATTEMPTS,
+                crate::diagnostic::bracket::RowReadRetry::Retry,
+                "doctor",
+                || {
+                    let store = Arc::clone(&read_store);
+                    async move {
+                        snapshot_full_rows(&store, namespace, include_archived)
+                            .await
+                            .map(|(mut rows, _)| {
+                                rows.retain(|r| snapshot_row_live(r, now));
+                                rows
+                            })
                     }
-                };
-                gen_before.sort();
-                bracket_row_reads += 1;
-                let rows_res = snapshot_full_rows(&store, namespace, include_archived)
-                    .await
-                    .map(|(mut rows, _)| {
-                        rows.retain(|r| snapshot_row_live(r, now));
-                        rows
-                    });
-                let mut rows = match rows_res {
-                    Ok(r) => r,
-                    Err(e) => {
-                        // A row-read error may be transient: stay inside the
-                        // bounded bracket and retry. If it persists the report
-                        // names it below instead of losing the section silently.
-                        tracing::debug!(
-                            "doctor bracket attempt {bracket_attempts}/{MAX_DOCTOR_GEN_ATTEMPTS} for '{namespace}': row read failed: {e}"
-                        );
-                        last_err = Some(e.to_string());
-                        continue;
-                    }
-                };
-                let mut gen_after = match store.active_generation_snapshot(namespace).await {
-                    Ok(g) => g,
-                    Err(e) => {
-                        snapshot_err = Some(e.to_string());
-                        last_err = Some(e.to_string());
-                        break;
-                    }
-                };
-                gen_after.sort();
-                if gen_before == gen_after {
+                },
+            )
+            .await;
+            match bracket {
+                Ok(bracketed) => {
+                    let mut rows = bracketed.rows;
                     rows.sort_by(|a, b| a.id.cmp(&b.id));
-                    bracketed = Some((
-                        rows,
-                        gen_after
-                            .into_iter()
-                            .map(|(_, generation, _)| generation)
-                            .collect(),
-                    ));
-                    break;
-                }
-                tracing::debug!(
-                    "doctor bracket attempt {bracket_attempts}/{MAX_DOCTOR_GEN_ATTEMPTS} for '{namespace}': generation state moved during the row read; retrying"
-                );
-            }
-            match bracketed {
-                Some((rows, gens)) => {
                     doctor_rows_vec = Some(rows);
-                    doctor_active_generations = Some(gens);
+                    doctor_active_generations = Some(bracketed.active_generations);
                     doctor_ran = true;
                     doctor_read_failed = false;
                 }
-                None => {
-                    if let Some(reason) = snapshot_err {
-                        // A store that cannot answer the snapshot is a
-                        // contract failure, not a transient read: the target
-                        // section is gone until it is fixed, so say so.
-                        tracing::warn!("doctor pass skipped for '{namespace}': {reason}");
-                        bracket_skip = Some(format!(
-                            "active-generation snapshot failed ({reason}) after {bracket_attempts} attempt(s) and {bracket_row_reads} row read(s); doctor state not advanced"
-                        ));
-                    } else if let Some(reason) = last_err {
-                        // A row read that never recovered inside the bracket:
-                        // name it too, so a persistent failure is not a silent
-                        // loss of the target section.
-                        tracing::warn!("doctor pass skipped for '{namespace}': {reason}");
-                        bracket_skip = Some(format!(
-                            "row read failed ({reason}) after {bracket_attempts} attempt(s); doctor state not advanced"
-                        ));
-                    } else {
-                        let reason = format!(
-                            "generation set unstable after {MAX_DOCTOR_GEN_ATTEMPTS} attempts"
-                        );
-                        tracing::warn!("doctor pass skipped for '{namespace}': {reason}");
-                        bracket_skip = Some(format!(
-                            "active-generation bracket did not settle ({reason}) after {bracket_attempts} attempt(s) and {bracket_row_reads} row read(s); doctor state not advanced"
-                        ));
+                Err(failure) => {
+                    use crate::diagnostic::bracket::BracketFailure;
+                    match &failure {
+                        BracketFailure::Snapshot {
+                            error,
+                            attempts,
+                            row_reads,
+                        } => {
+                            // A store that cannot answer the snapshot is a
+                            // contract failure, not a transient read: the
+                            // target section is gone until it is fixed.
+                            tracing::warn!("doctor pass skipped for '{namespace}': {error}");
+                            bracket_skip = Some(format!(
+                                "active-generation snapshot failed ({error}) after {attempts} attempt(s) and {row_reads} row read(s); doctor state not advanced"
+                            ));
+                        }
+                        BracketFailure::RowRead {
+                            error, attempts, ..
+                        } => {
+                            // A row read that never recovered inside the
+                            // bracket: name it too, so a persistent failure is
+                            // not a silent loss of the target section.
+                            tracing::warn!("doctor pass skipped for '{namespace}': {error}");
+                            bracket_skip = Some(format!(
+                                "row read failed ({error}) after {attempts} attempt(s); doctor state not advanced"
+                            ));
+                        }
+                        BracketFailure::Unstable {
+                            attempts,
+                            row_reads,
+                            max_attempts,
+                        } => {
+                            let reason =
+                                format!("generation set unstable after {max_attempts} attempts");
+                            tracing::warn!("doctor pass skipped for '{namespace}': {reason}");
+                            bracket_skip = Some(format!(
+                                "active-generation bracket did not settle ({reason}) after {attempts} attempt(s) and {row_reads} row read(s); doctor state not advanced"
+                            ));
+                        }
                     }
                     doctor_ran = false;
                     doctor_read_failed = true;

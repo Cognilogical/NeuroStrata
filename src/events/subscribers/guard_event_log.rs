@@ -301,7 +301,22 @@ fn quarantine_payload(
 ///
 /// A durable delivery gets the deterministic outbox identity, so a retry can
 /// only find -- never duplicate -- the evidence an earlier attempt committed.
-/// A lossy delivery has no retry and keeps a fresh v4.
+///
+/// A lossy delivery deliberately keeps a fresh v4, and that is complete rather
+/// than a gap:
+/// - There is nothing to dedupe. A lossy pulse has no outbox entry, no offset,
+///   and `GuardEventLog` does not opt into `retry_on_timeout`, so the bus
+///   invokes it exactly once per pulse; there is no replay path that could
+///   observe one delivery twice.
+/// - No deterministic identity is even available. Without a delivery identity
+///   the only inputs are the pulse fields and the context stamp, and two
+///   distinct guard calls can agree on all of them (the stamp is
+///   second-resolution). Any deterministic function of those inputs maps the
+///   two to one id, which would silently merge two real drops -- the exact
+///   loss this trail must never have. A fresh v4 is injective across
+///   observations, so the worst case is an extra row, never a missing one.
+/// If lossy delivery ever gains a retry, it must mint a durable identity where
+/// the retry is created; hashing the content is not a substitute.
 fn drop_evidence_id(namespace: &str, delivery: Option<DurableDelivery>) -> String {
     match durable_audit_identity(delivery) {
         Some((generation, seq)) => {
@@ -1693,6 +1708,39 @@ mod tests {
             1,
             "the row is the same drop, so it is counted once"
         );
+    }
+
+    /// Two content-identical lossy drops are two observations. This is the
+    /// discriminating half of the lossy-identity argument: a deterministic id
+    /// derived from the pulse fields (the only inputs a lossy delivery has)
+    /// would map both to one row and hide the second drop, so the fresh v4 is
+    /// the only identity that cannot lose evidence.
+    #[tokio::test]
+    async fn two_identical_lossy_drops_stay_two_rows() {
+        let store = crate::guard::testkit::MockStore::new();
+        let ctx = SubscriberContext::new(&store, "context-ns", 1_700_000_000);
+        let sub = GuardEventLog::new(TEST_DIMENSIONS);
+        let token = RecursionToken::root();
+        let pulse = guarded("pulse-ns", "trace-lossy");
+
+        sub.handle(&pulse, &token, &ctx)
+            .await
+            .expect("the first lossy drop records evidence");
+        sub.handle(&pulse, &token, &ctx)
+            .await
+            .expect("the second lossy drop records evidence");
+
+        let rows = store
+            .list("context-ns", None, None)
+            .await
+            .expect("the context namespace is readable");
+        assert_eq!(
+            rows.len(),
+            2,
+            "identical pulse fields are still two drops: a content-derived id would hide one"
+        );
+        assert_ne!(rows[0].id, rows[1].id, "the ids are per observation");
+        assert_eq!(sub.namespace_mismatch_drops(), 2);
     }
 
     /// The counted-id set is a diagnostic window, not a ledger: it must not

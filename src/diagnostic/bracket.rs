@@ -1,0 +1,186 @@
+//! One generation-bracketed row read, shared by the AC4 precheck and the
+//! doctor.
+//!
+//! Both callers need the same thing: rows that are provably consistent with
+//! the namespace's active-generation state. The row read alone cannot prove
+//! that (an ingest may publish while it runs), so it is bracketed by two
+//! row-pinned snapshots of `(source_key, active_generation,
+//! publication_version)` and accepted only when the pair is equal. The
+//! publication version is what catches an A→B→A flip that restores the same
+//! generation number.
+//!
+//! The callers differ in one deliberate way, expressed as [`RowReadRetry`]:
+//! the precheck is fail-fast (its error blocks completion), while the doctor
+//! retries a transient row-read error inside the same bounded bracket so a
+//! single hiccup does not lose its target section. A snapshot error is never
+//! retried: it is a store-contract failure (corrupt stamp, unsupported
+//! store), not a transient read.
+
+use std::collections::HashSet;
+use std::future::Future;
+
+use crate::traits::{SearchResult, VectorStore};
+
+/// How a row-read error inside the bracket is treated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowReadRetry {
+    /// Return the error immediately (the AC4 precheck blocks on it).
+    FailFast,
+    /// Retry within the bounded bracket (the doctor's diagnostic read).
+    Retry,
+}
+
+/// Why a bracket produced no consistent row set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BracketFailure {
+    /// The active-generation snapshot itself failed. Never retried.
+    Snapshot {
+        error: String,
+        attempts: usize,
+        row_reads: usize,
+    },
+    /// The row read failed and the policy returned it (fail-fast), or every
+    /// attempt failed (retry exhausted).
+    RowRead {
+        error: String,
+        attempts: usize,
+        row_reads: usize,
+    },
+    /// Every attempt saw the generation state move across the row read.
+    Unstable {
+        attempts: usize,
+        row_reads: usize,
+        max_attempts: usize,
+    },
+}
+
+impl BracketFailure {
+    /// Attempts spent before this failure.
+    pub fn attempts(&self) -> usize {
+        match self {
+            Self::Snapshot { attempts, .. }
+            | Self::RowRead { attempts, .. }
+            | Self::Unstable { attempts, .. } => *attempts,
+        }
+    }
+
+    /// Row reads attempted before this failure.
+    pub fn row_reads(&self) -> usize {
+        match self {
+            Self::Snapshot { row_reads, .. }
+            | Self::RowRead { row_reads, .. }
+            | Self::Unstable { row_reads, .. } => *row_reads,
+        }
+    }
+}
+
+/// A row set pinned to one active-generation state.
+#[derive(Debug)]
+pub struct BracketedRows {
+    /// The rows read between the two equal snapshots, in store order.
+    pub rows: Vec<SearchResult>,
+    /// The generation numbers of the pinned snapshot.
+    pub active_generations: HashSet<u64>,
+    /// The full pinned `(source_key, generation, version)` rows, sorted.
+    pub pinned: Vec<(String, u64, u64)>,
+    /// Attempts spent (one attempt is one before/after pair).
+    pub attempts: usize,
+    /// Row reads attempted (a failed read still counts).
+    pub row_reads: usize,
+}
+
+/// Read rows between two equal active-generation snapshots, retrying the whole
+/// bracket when the state moves.
+///
+/// `context` names the caller in retry debug logs; pass `""` for a caller that
+/// wants none. `read_rows` is re-run on every attempt, so it must observe the
+/// store afresh rather than replay a cached vector.
+pub async fn bracket_generation_rows<F, Fut>(
+    store: &dyn VectorStore,
+    namespace: &str,
+    max_attempts: usize,
+    row_read_retry: RowReadRetry,
+    context: &str,
+    mut read_rows: F,
+) -> Result<BracketedRows, BracketFailure>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Vec<SearchResult>, String>>,
+{
+    let mut attempts = 0usize;
+    let mut row_reads = 0usize;
+    let mut last_row_error: Option<String> = None;
+    for _ in 0..max_attempts {
+        attempts += 1;
+        // The store sorts snapshot rows; sort defensively so equality stays
+        // order-independent rather than depending on the engine's row order.
+        let mut before = match store.active_generation_snapshot(namespace).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return Err(BracketFailure::Snapshot {
+                    error: error.to_string(),
+                    attempts,
+                    row_reads,
+                });
+            }
+        };
+        before.sort();
+        row_reads += 1;
+        let rows = match read_rows().await {
+            Ok(rows) => rows,
+            Err(error) => {
+                if row_read_retry == RowReadRetry::FailFast {
+                    return Err(BracketFailure::RowRead {
+                        error,
+                        attempts,
+                        row_reads,
+                    });
+                }
+                if !context.is_empty() {
+                    tracing::debug!(
+                        "{context} bracket attempt {attempts}/{max_attempts} for '{namespace}': row read failed: {error}"
+                    );
+                }
+                last_row_error = Some(error);
+                continue;
+            }
+        };
+        let mut after = match store.active_generation_snapshot(namespace).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return Err(BracketFailure::Snapshot {
+                    error: error.to_string(),
+                    attempts,
+                    row_reads,
+                });
+            }
+        };
+        after.sort();
+        if before == after {
+            return Ok(BracketedRows {
+                rows,
+                active_generations: after.iter().map(|(_, generation, _)| *generation).collect(),
+                pinned: after,
+                attempts,
+                row_reads,
+            });
+        }
+        if !context.is_empty() {
+            tracing::debug!(
+                "{context} bracket attempt {attempts}/{max_attempts} for '{namespace}': generation state moved during the row read; retrying"
+            );
+        }
+    }
+    if let Some(error) = last_row_error {
+        return Err(BracketFailure::RowRead {
+            error,
+            attempts,
+            row_reads,
+        });
+    }
+    Err(BracketFailure::Unstable {
+        attempts,
+        row_reads,
+        max_attempts,
+    })
+}

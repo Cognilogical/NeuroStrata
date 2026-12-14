@@ -49,55 +49,38 @@ pub async fn normalize_and_precheck_namespace(
     // publication_version) before and after; the publication version detects an
     // A→B→A flip that restores the same active generation number.
     const MAX_GENERATION_BRACKET_ATTEMPTS: usize = 8;
-    let mut memories = None;
-    let mut active_generations = None;
-    let mut pinned_sources = 0usize;
-    let mut pinned_fingerprint = 0u64;
-    for _ in 0..MAX_GENERATION_BRACKET_ATTEMPTS {
-        // Snapshot rows are sorted by the store reader; sort defensively so
-        // equality stays order-independent rather than depending on the
-        // engine's row order.
-        let mut gen_before = store
-            .active_generation_snapshot(namespace)
-            .await
-            .map_err(|e| e.to_string())?;
-        gen_before.sort();
-        let rows = store
-            .list(namespace, None, None)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut gen_after = store
-            .active_generation_snapshot(namespace)
-            .await
-            .map_err(|e| e.to_string())?;
-        gen_after.sort();
-        if gen_before == gen_after {
-            memories = Some(rows);
-            pinned_sources = gen_after.len();
-            pinned_fingerprint = {
-                use std::hash::{Hash, Hasher};
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                gen_after.hash(&mut hasher);
-                hasher.finish()
-            };
-            active_generations = Some(
-                gen_after
-                    .into_iter()
-                    .map(|(_, generation, _)| generation)
-                    .collect(),
-            );
-            break;
-        }
-    }
-    let (memories, active_generations) = match (memories, active_generations) {
-        (Some(rows), Some(gens)) => (rows, gens),
-        _ => {
-            return Err(format!(
-                "generation set unstable for namespace '{namespace}': \
-                 active_generation_snapshot changed across list() after {MAX_GENERATION_BRACKET_ATTEMPTS} attempts"
-            ));
-        }
+    let bracketed = crate::diagnostic::bracket::bracket_generation_rows(
+        store,
+        namespace,
+        MAX_GENERATION_BRACKET_ATTEMPTS,
+        crate::diagnostic::bracket::RowReadRetry::FailFast,
+        "",
+        || async move {
+            store
+                .list(namespace, None, None)
+                .await
+                .map_err(|e| e.to_string())
+        },
+    )
+    .await
+    .map_err(|failure| match failure {
+        crate::diagnostic::bracket::BracketFailure::Unstable { max_attempts, .. } => format!(
+            "generation set unstable for namespace '{namespace}': \
+             active_generation_snapshot changed across list() after {max_attempts} attempts"
+        ),
+        crate::diagnostic::bracket::BracketFailure::Snapshot { error, .. }
+        | crate::diagnostic::bracket::BracketFailure::RowRead { error, .. } => error,
+    })?;
+    let memories = bracketed.rows;
+    let pinned_sources = bracketed.pinned.len();
+    let pinned_fingerprint = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bracketed.pinned.hash(&mut hasher);
+        hasher.finish()
     };
+    let active_generations = bracketed.active_generations;
+
     let summary = crate::diagnostic::classify::classify_namespace_targets(
         namespace,
         &memories,
