@@ -3338,8 +3338,23 @@ mod tests {
     fn request_authenticated_principal_header_rules() {
         use axum::http::{HeaderMap, HeaderValue};
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Restores on drop, so a panicking assertion cannot leak a privileged
+        // principal into every later test in this process.
+        struct EnvRestore(&'static str, Option<String>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(v) => std::env::set_var(self.0, v),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+
         let prev_principal = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
         let prev_strict = std::env::var("NEUROSTRATA_STRICT_REBAC").ok();
+        let _principal_restore = EnvRestore("NEUROSTRATA_PRINCIPAL", prev_principal);
+        let _strict_restore = EnvRestore("NEUROSTRATA_STRICT_REBAC", prev_strict);
         std::env::remove_var("NEUROSTRATA_STRICT_REBAC");
 
         fn headers(value: Option<&'static str>) -> HeaderMap {
@@ -3391,21 +3406,20 @@ mod tests {
             "anonymous",
             "a non-admin base cannot name a session principal via the header"
         );
+        // A second non-admin base: delegation is admin-only, not
+        // "everything except anonymous".
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "owner");
+        assert_eq!(
+            super::request_authenticated_principal(&headers(Some("ses-victim"))),
+            "owner",
+            "a non-admin owner base cannot name a session principal via the header"
+        );
         std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
         assert_eq!(
             super::request_authenticated_principal(&headers(Some("ses-victim"))),
             "ses-victim",
             "admin delegation may name a session principal"
         );
-
-        match prev_principal {
-            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
-            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
-        }
-        match prev_strict {
-            Some(v) => std::env::set_var("NEUROSTRATA_STRICT_REBAC", v),
-            None => std::env::remove_var("NEUROSTRATA_STRICT_REBAC"),
-        }
     }
 
     /// `/cli/root` takes a caller path, so it is held to the same policy as
@@ -5599,6 +5613,113 @@ mod tests {
         .into_response();
         assert_eq!(reply.status(), axum::http::StatusCode::OK);
         assert!(!state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
+    }
+
+    /// #766 P2-2: the route derives the principal from the transport only.
+    /// The body names a session that holds a live claim, but the caller is
+    /// anonymous with no session-file evidence: if the handler read the
+    /// body's `session_id` as the principal, the claim would be ended. It
+    /// must be refused and the claim left live.
+    #[tokio::test]
+    async fn session_event_route_ignores_body_session_id_for_the_principal() {
+        use axum::response::IntoResponse;
+
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct EnvRestore(Option<String>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
+                    None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
+                }
+            }
+        }
+        let _restore = EnvRestore(std::env::var("NEUROSTRATA_PRINCIPAL").ok());
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "anonymous");
+
+        let root = scratch_root("session-event-body-principal");
+        std::fs::create_dir_all(&root).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let db_dir = root.join("db");
+        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(&db_dir, 8).expect("open LadybugStore"),
+        );
+        store.init("global").await.unwrap();
+        store.init("NS").await.unwrap();
+        let emb: Arc<dyn crate::traits::Embedder> = Arc::new(StubEmbedder { dimensions: 8 });
+        crate::registry::cache_project_root(&store, Some(&emb), "NS", &root_s).await;
+
+        // One in-progress task held by the session the body will name.
+        let at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let mut task = serde_json::Map::new();
+        task.insert("status".into(), serde_json::json!("in_progress"));
+        task.insert("updated_at".into(), serde_json::json!(at));
+        let claim = crate::task::claim::Claim {
+            holder: crate::task::claim::Holder {
+                session_id: "ses-victim".into(),
+                agent_id: None,
+            },
+            worktree: Some(root_s.clone()),
+            branch: None,
+            claimed_at: Some(at.clone()),
+            seen_at: Some(at.clone()),
+            ended: None,
+            history: vec![],
+            legacy: false,
+            corrupt_downgraded: false,
+        };
+        crate::task::claim::write_claim(&mut task, &claim, Some("agent"));
+        let vector = emb.embed("t-victim").await.unwrap();
+        store
+            .upsert(
+                "NS",
+                "t-victim",
+                vector,
+                crate::traits::MemoryPayload {
+                    content: "title of t-victim".into(),
+                    user_id: "tester".into(),
+                    memory_type: "task".into(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({ "task": serde_json::Value::Object(task) }),
+                },
+            )
+            .await
+            .unwrap();
+
+        let state = state_with_store(&root, vec![], store.clone()).await;
+        let body = serde_json::json!({
+            "namespace": "NS", "session_id": "ses-victim", "folder": root_s, "kind": "end"
+        });
+        let response =
+            handle_http_session_event(State(state), axum::http::HeaderMap::new(), Json(body))
+                .await
+                .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        // The identity gate, not the evidence gate, is what refuses here: the
+        // caller is anonymous, so even a held claim named by the body cannot
+        // be ended. A body-selected principal would pass this gate.
+        assert_eq!(
+            reply["skipped"],
+            serde_json::json!("caller is not authorized to end this session"),
+            "{reply}"
+        );
+        let (_, payload) = store
+            .get("NS", "t-victim")
+            .await
+            .unwrap()
+            .expect("task row");
+        let stored = crate::task::claim::read_claim(&payload.metadata["task"]).expect("claim");
+        assert_eq!(stored.holder.session_id, "ses-victim");
+        assert!(
+            stored.ended.is_none(),
+            "the body's session_id must not have selected the principal: {stored:?}"
+        );
     }
 
     /// F-10 wiring pin: `auth_middleware` creates the memory guard for

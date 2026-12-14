@@ -2862,6 +2862,10 @@ mod tests {
     async fn anonymous_end_and_compact_skip_with_no_claim_even_when_attested() {
         let f = fixture().await;
         write_attested_session_file(&f.root(), NS, "ses-ghost");
+        let file = Path::new(&f.root())
+            .join(".NeuroStrata")
+            .join("active_session.json");
+        let before = std::fs::read(&file).unwrap();
         for kind in ["end", "compact"] {
             let body = event(kind, "ses-ghost", &f.root());
             let reply = handle_session_event_at(
@@ -2878,6 +2882,11 @@ mod tests {
                 "{kind}: {reply}"
             );
             assert_eq!(reply["did"], json!([]), "{kind}: {reply}");
+            assert_eq!(
+                std::fs::read(&file).unwrap(),
+                before,
+                "{kind}: a skipped report must not rewrite the session file"
+            );
         }
     }
 
@@ -2891,6 +2900,10 @@ mod tests {
         seed(&f.store, "t-dead", ("ses-old", None), &f.root(), NOW).await;
         seed(&f.store, "t-dead", ("ses-new", None), &f.root(), NOW + 1).await;
         write_attested_session_file(&f.root(), NS, "ses-old");
+        let file = Path::new(&f.root())
+            .join(".NeuroStrata")
+            .join("active_session.json");
+        let before = std::fs::read(&file).unwrap();
         for principal in ["admin", "owner", "ses-old"] {
             for kind in ["end", "compact"] {
                 let body = event(kind, "ses-old", &f.root());
@@ -2908,6 +2921,11 @@ mod tests {
                     "{principal}/{kind}: {reply}"
                 );
                 assert_eq!(reply["did"], json!([]), "{principal}/{kind}: {reply}");
+                assert_eq!(
+                    std::fs::read(&file).unwrap(),
+                    before,
+                    "{principal}/{kind}: a refused report must not rewrite the session file"
+                );
             }
         }
         let c = claim_of(&f.store, "t-dead").await;
@@ -3227,6 +3245,114 @@ mod tests {
         .await;
         assert_eq!(end["skipped"], json!(null), "{end}");
         assert!(claim_of(&f.store, "t-victim").await.ended.is_some());
+    }
+
+    /// #766 P2: the event path must not fall back to a daemon-keyed or
+    /// empty-key tag exactly when `operator.token` is unusable. Each state is
+    /// driven through anonymous End and Compact with every fallback tag
+    /// presented; a fallback that engages only in these states would accept
+    /// one and end the victim's claim.
+    #[test]
+    fn event_path_never_falls_back_when_operator_token_unusable() {
+        crate::daemon::with_isolated_token_dir(|dir| {
+            // The token-dir override is thread-local, so keep the whole async
+            // body on this thread.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let f = fixture().await;
+                let now = chrono::Utc::now().timestamp();
+                seed(&f.store, "t-victim", ("ses-victim", None), &f.root(), now).await;
+                let daemon_bearer = b"readable-daemon-bearer";
+                std::fs::write(dir.join("daemon.token"), daemon_bearer).unwrap();
+                let canonical_root =
+                    super::super::session_attestation_canonical_root(Path::new(&f.root()));
+                let msg = super::super::session_attestation_message(
+                    NS,
+                    "ses-victim",
+                    &canonical_root,
+                    now,
+                );
+                let daemon_subkey = super::super::hmac_sha256(
+                    daemon_bearer,
+                    super::super::SESSION_ATTESTATION_KEY_DOMAIN,
+                );
+                let empty_subkey =
+                    super::super::hmac_sha256(b"", super::super::SESSION_ATTESTATION_KEY_DOMAIN);
+                let tags: [(&str, [u8; 32]); 4] = [
+                    (
+                        "raw daemon bearer",
+                        super::super::hmac_sha256(daemon_bearer, &msg),
+                    ),
+                    (
+                        "daemon-derived subkey",
+                        super::super::hmac_sha256(&daemon_subkey, &msg),
+                    ),
+                    ("empty key", super::super::hmac_sha256(b"", &msg)),
+                    (
+                        "empty-key subkey",
+                        super::super::hmac_sha256(&empty_subkey, &msg),
+                    ),
+                ];
+                let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
+                std::fs::create_dir_all(&ns_dir).unwrap();
+                let operator_path = dir.join("operator.token");
+
+                for state in ["missing", "empty", "unreadable"] {
+                    let _ = std::fs::remove_file(&operator_path);
+                    let _ = std::fs::remove_dir_all(&operator_path);
+                    match state {
+                        "empty" => std::fs::write(&operator_path, b"").unwrap(),
+                        "unreadable" => std::fs::create_dir(&operator_path).unwrap(),
+                        _ => {}
+                    }
+                    for (label, tag) in &tags {
+                        std::fs::write(
+                            ns_dir.join("active_session.json"),
+                            json!({
+                                "namespace": NS,
+                                "session_id": "ses-victim",
+                                "session_attestation": format!("{now}.{}", hex::encode(tag)),
+                            })
+                            .to_string(),
+                        )
+                        .unwrap();
+                        for kind in ["end", "compact"] {
+                            let mut body = event(kind, "ses-victim", &f.root());
+                            if kind == "compact" {
+                                body["reason"] = json!("compacted");
+                            }
+                            let reply = handle_session_event_at(
+                                SessionEvent::from_json(&body),
+                                f.store.clone(),
+                                "anonymous",
+                                now,
+                            )
+                            .await;
+                            assert_eq!(
+                                reply["skipped"],
+                                json!("session not evidenced in reporting folder"),
+                                "{state}/{label}/{kind}: {reply}"
+                            );
+                        }
+                    }
+                    if state == "missing" {
+                        assert!(
+                            !operator_path.exists(),
+                            "verification must not create operator.token"
+                        );
+                    }
+                    let c = claim_of(&f.store, "t-victim").await;
+                    assert!(
+                        c.ended.is_none(),
+                        "{state}: victim claim must stay live: {c:?}"
+                    );
+                    assert_eq!(c.holder.session_id, "ses-victim");
+                }
+            });
+        });
     }
 
     /// #746 A2: admin/owner paths with attestation and held-claim fallback.

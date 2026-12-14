@@ -146,17 +146,32 @@ at that point; do not add it in this PR.
     accepted and fail the assertions.
 11. `anonymous_end_and_compact_skip_with_no_claim_even_when_attested`: a fresh,
     valid attestation with an anonymous principal and no claim at all: End and
-    Compact are skipped as "session not evidenced in reporting folder" and
-    write nothing. The attestation proves the file, never the claim.
-12. `privileged_caller_cannot_mutate_a_dead_claim`: after a takeover, both
-    `admin` and the old session itself are still refused for End and Compact
-    (privilege bypasses only the file-evidence gate), and the successor's claim
-    stays live.
+    Compact are skipped as "session not evidenced in reporting folder", the
+    reply's `did` is empty, and the session file is re-read byte-identical.
+    The attestation proves the file, never the claim.
+12. `privileged_caller_cannot_mutate_a_dead_claim`: after a takeover,
+    `admin`, `owner`, and the old session itself are still refused for End and
+    Compact (privilege bypasses only the file-evidence gate); the reply's
+    `did` is empty, the session file is re-read byte-identical, and the
+    successor's claim stays live in the store.
 13. `request_authenticated_principal_header_rules` (`src/daemon.rs`): the
     session principal is a transport claim; only an admin-authenticated base
-    may delegate it via `x-neurostrata-principal`, a non-admin base sending a
-    session id stays itself, and the event body's `session_id` never
-    participates.
+    may delegate it via `x-neurostrata-principal`, and non-admin bases
+    (`anonymous`, `alice`, `owner`) sending a session id stay themselves.
+14. `event_path_never_falls_back_when_operator_token_unusable`
+    (`src/task/session_events.rs`): with `operator.token` missing, empty, or
+    unreadable (isolated token dir) and a readable `daemon.token`, anonymous
+    End and Compact present four fallback tags over the v2 message: the raw
+    daemon bearer, the daemon-derived subkey, the empty-key HMAC, and its
+    subkey variant. All are refused, no token is created or replaced, and the
+    victim's claim stays live. A fallback that engages only when the operator
+    token is unusable accepts one and fails this test.
+15. `session_event_route_ignores_body_session_id_for_the_principal`
+    (`src/daemon.rs`): through the real `/session/event` handler over a store
+    holding one live claim, an anonymous caller whose body names that claim's
+    session is refused at the End identity gate and the claim is left live.
+    Deriving the principal from the parsed body instead of the headers passes
+    the identity gate and ends the claim, failing this test.
 
 Attested-session test helpers provision BOTH `daemon.token` and
 `operator.token` under the shared credential-file test lock.
