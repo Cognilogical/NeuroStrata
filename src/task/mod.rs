@@ -22638,7 +22638,8 @@ exit 0
         for status in ["open", "blocked"] {
             let id = create_task(&store, "MyProj", "the work", 2).await;
             claim_from(&store, &id, "ses_a", root.path()).await;
-            assert!(stored_task(&store, &id).await["worktree"].is_string());
+            let before = stored_task(&store, &id).await;
+            assert!(before["worktree"].is_string());
             let reply = update_with(
                 &store,
                 &id,
@@ -22653,6 +22654,12 @@ exit 0
             for key in ["assignee", "session_id", "branch", "worktree"] {
                 assert!(task.get(key).is_none(), "{status}: {key} stays: {task}");
             }
+            // The ended claim still says where the work was done.
+            assert_eq!(
+                claim::scope_of(Some(&task)),
+                claim::scope_of(Some(&before)),
+                "{status}: {task}"
+            );
             let view = claim::view_of(Some(&task), chrono::Utc::now().timestamp());
             assert_eq!(view["live"], false, "{view}");
         }
@@ -22792,7 +22799,19 @@ exit 0
                 // An end time no later write could produce by chance.
                 edit_task(&store, &id, |t| t["claim"]["ended"]["at"] = json!(ended_at)).await;
             }
-            assert_eq!(stored_task(&store, &id).await["status"], "open", "{shape}");
+            // What the stored row says before the block decides the release.
+            let before = stored_task(&store, &id).await;
+            assert_eq!(before["status"], "open", "{shape}");
+            assert_eq!(
+                claim::is_unheld(Some(&before)),
+                already_ended,
+                "{shape}: {before}"
+            );
+            if shape == "stale claim" {
+                let view = claim::view_of(Some(&before), chrono::Utc::now().timestamp());
+                assert_eq!(view["live"], false, "{view}");
+                assert!(view["ended"].is_null(), "{view}");
+            }
 
             let reply = update_with(
                 &store,
@@ -22834,9 +22853,10 @@ exit 0
             claim_as(&store, &id, "ses_a").await;
             edit_task(&store, &id, |t| t["status"] = json!("blocked")).await;
             let go = json!({ "session_id": "ses_b", "status": next, "note": "go on" });
+            let before = stored_task(&store, &id).await;
             let refused = update_with(&store, &id, go.clone()).await;
             assert!(refused.contains("is held by"), "{next}: {refused}");
-            assert_eq!(stored_task(&store, &id).await["status"], "blocked");
+            assert_eq!(stored_task(&store, &id).await, before, "{next}");
             edit_task(&store, &id, |t| {
                 t["claim"]["seen_at"] = stamp_secs_ago(gate::STALE_AFTER_SECS + 60)
             })
@@ -22856,6 +22876,9 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_from(&store, &id, "ses_a", root.path()).await;
         let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        for key in ["assignee", "session_id", "worktree"] {
+            assert!(payload.metadata["task"][key].is_string(), "{key} is set");
+        }
         let (_, _, staged) =
             stage_task_transition_at(&id, &payload, "blocked", "waits", "op", "", 1).unwrap();
         let task = &staged.metadata["task"];
