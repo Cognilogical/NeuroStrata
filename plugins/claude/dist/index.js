@@ -4553,34 +4553,22 @@ export function renderWorkingSetTier0Prefix(state, activeSession) {
     const open = `${WORKING_SET_TIER0_OPEN}\n`;
     const close = `${WORKING_SET_TIER0_CLOSE}\n`;
     const rules = wsGoldenRules(state, parent);
-    const handoff = wsHandoffLine(parent);
     const goldenFingerprint = wsSha(rules
         .map((rule) => wsGoldenProjection({ id: rule.id }, rule.summary))
         .join(''));
     const projections = rules.map((rule) => wsGoldenProjection({ id: rule.id }, wsTruncateUtf8(rule.summary, WORKING_SET_SUMMARY_MAX_BYTES)));
-    let body = handoff + projections.join('');
+    let body = projections.join('');
     let manifestOnly = false;
     if (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES) {
         manifestOnly = true;
-        // J-5/J-14/J-18(b): keep manifest ahead of/with a truncated handoff.
         const idsHash = wsSha(rules
             .map((rule) => rule.id)
             .sort()
             .join('\n'));
         const manifest = `[NeuroStrata Golden Rule Manifest] count=${rules.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`;
-        let handoffLine = handoff;
-        body = manifest + handoffLine;
-        while (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES &&
-            handoffLine.length > 0) {
-            handoffLine = wsTruncateUtf8(handoffLine, Math.max(0, Buffer.byteLength(handoffLine) - 1));
-            body = manifest + handoffLine;
-        }
-        if (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES) {
-            // J-19: the manifest is the last resort, not an exemption -- an
-            // over-cap prefix is worse than a truncated manifest line.
-            const available = Math.max(0, WORKING_SET_TIER0_MAX_BYTES - Buffer.byteLength(open + close));
-            body = wsTruncateUtf8(manifest, available);
-        }
+        // J-19: the manifest is the last resort, not an exemption -- an
+        // over-cap prefix is worse than a truncated manifest line.
+        body = wsTruncateUtf8(manifest, Math.max(0, WORKING_SET_TIER0_MAX_BYTES - Buffer.byteLength(open + close)));
     }
     const text = open + body + close;
     return {
@@ -4596,6 +4584,9 @@ export function renderWorkingSetDeltaFrame(state, activeSession, options) {
     const parent = wsRecord(activeSession) ?? {};
     const close = `${WORKING_SET_FRAME_CLOSE}\n`;
     const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(parent.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(parent.task_id ?? parent.active_task_id, 128)} [${wsHeaderValue(parent.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`;
+    // The handoff goes here, not in tier 0: it has its own size limit, so it
+    // takes room from the roots and stubs below, never from the Golden Rules.
+    const handoff = wsHandoffLine(parent);
     const tier0Bytes = renderWorkingSetTier0Prefix(state, activeSession).usedBytes;
     const maxAllowed = Math.max(0, WORKING_SET_MAX_FRAME_BYTES - tier0Bytes);
     const budget = Math.min(wsU32(options?.maxBytes) ? options.maxBytes : maxAllowed, maxAllowed);
@@ -4604,7 +4595,7 @@ export function renderWorkingSetDeltaFrame(state, activeSession, options) {
     const goldenLines = options?.omitImmortalRules
         ? []
         : wsGoldenRules(state, parent).map((rule) => wsGoldenProjection({ id: rule.id }, wsTruncateUtf8(rule.summary, WORKING_SET_SUMMARY_MAX_BYTES)));
-    const baseBytes = Buffer.byteLength(header + workingHeading + close) +
+    const baseBytes = Buffer.byteLength(header + handoff + workingHeading + close) +
         (options?.omitImmortalRules ? 0 : Buffer.byteLength(goldenHeading)) +
         goldenLines.reduce((sum, line) => sum + Buffer.byteLength(line), 0);
     const candidates = [
@@ -4631,6 +4622,7 @@ export function renderWorkingSetDeltaFrame(state, activeSession, options) {
         used += Buffer.byteLength(line);
     }
     let text = header +
+        handoff +
         (options?.omitImmortalRules ? '' : goldenHeading) +
         goldenLines.join('') +
         workingHeading +
@@ -4743,48 +4735,55 @@ export function projectWorkingSetMessages(messages, state, options) {
         foldedCount: frontier
     };
 }
-/** Replace or append the immutable-prefix system part in place. */
+/**
+ * The plugin replaces only the blocks it added. It knows them by a tag
+ * outside their text: `metadata.neurostrata` on the system part and the id
+ * `neurostrata-frame` on the message. The tag stays when a host copies or
+ * reloads its lists with these fields, so a new block replaces the old one
+ * instead of adding another. Text that only looks like a block has no tag
+ * and is never changed.
+ */
+const WS_OWN_PART_KEY = 'neurostrata';
+const WS_OWN_MESSAGE_ID = 'neurostrata-frame';
+function wsIsOwnPart(value) {
+    return wsRecord(wsRecord(value)?.metadata)?.[WS_OWN_PART_KEY] === true;
+}
+function wsIsOwnMessage(value) {
+    return wsRecord(value)?.id === WS_OWN_MESSAGE_ID;
+}
+/** Append the immutable-prefix system part, or replace the one added before. */
 export function upsertWorkingSetSystemPrefix(system, tier0Text, marker = WORKING_SET_TIER0_OPEN) {
     if (!Array.isArray(system))
         return false;
-    let index = -1;
-    for (let i = 0; i < system.length; i++) {
-        if (wsPartText(system[i]).includes(marker)) {
-            index = i;
-            break;
-        }
-    }
-    if (index !== -1) {
-        if (wsPartText(system[index]) === tier0Text)
-            return false;
-        const record = wsRecord(system[index]);
-        system[index] =
-            record && typeof record.text === 'string'
-                ? { ...record, text: tier0Text }
-                : { type: 'text', text: tier0Text };
-        return true;
-    }
-    system.push({ type: 'text', text: tier0Text });
+    const index = system.findIndex((value) => wsIsOwnPart(value) && wsPartText(value).startsWith(marker));
+    if (index !== -1 && wsPartText(system[index]) === tier0Text)
+        return false;
+    const part = {
+        type: 'text',
+        text: tier0Text,
+        metadata: { [WS_OWN_PART_KEY]: true }
+    };
+    if (index !== -1)
+        system[index] = part;
+    else
+        system.push(part);
     return true;
 }
-/** Attach or update the volatile delta on the tail without touching prefix. */
+/** Put the one volatile delta last, without touching the host's messages. */
 export function upsertWorkingSetMessageTailDelta(messages, deltaText) {
     if (!Array.isArray(messages))
         return false;
-    let index = -1;
-    for (let i = 0; i < messages.length; i++) {
-        if (wsMessageText(messages[i]).includes(WORKING_SET_FRAME_OPEN)) {
-            index = i;
-            break;
-        }
-    }
-    if (index !== -1) {
-        if (wsMessageText(messages[index]) === deltaText)
-            return false;
-        messages[index] = wsUserMessage(messages, deltaText);
-        return true;
-    }
-    messages.push(wsUserMessage(messages, deltaText));
+    const index = messages.findIndex(wsIsOwnMessage);
+    if (index !== -1 &&
+        index === messages.length - 1 &&
+        wsMessageText(messages[index]) === deltaText)
+        return false;
+    const message = Object.assign(wsUserMessage(messages, deltaText), {
+        id: WS_OWN_MESSAGE_ID
+    });
+    if (index !== -1)
+        messages.splice(index, 1);
+    messages.push(message);
     return true;
 }
 function wsRegex(pattern) {
@@ -7335,9 +7334,10 @@ export function resetAllSessionEpochs() {
 }
 /**
  * `session.hook("context")` handler. Reads `.NeuroStrata/active_session.json`
- * from the project root; when an active task exists and its baseline has not
- * been injected this epoch, injects `[NeuroStrata Active Context] ...` once.
- * Same-epoch repeat calls leave the event untouched.
+ * from the project root. An event with `system` and `messages` lists (OpenCode)
+ * gets the Golden Rules and the `[NeuroStrata Active Context]` frame on every
+ * call, because the host rebuilds both lists for each model call. Any other
+ * event gets the frame only when it changed.
  */
 export async function sessionContextHandler(event, config) {
     const sessionId = asString(event?.sessionID ?? event?.session_id);
@@ -7360,12 +7360,12 @@ export async function sessionContextHandler(event, config) {
         return;
     try {
         const cycle = await runWorkingSetContextCycle(scope);
-        if (!cycle.changed)
-            return;
         let deliveredState = null;
         let deliveredGoldenFingerprint = null;
         let deliveredFrameFingerprint = null;
         if (Array.isArray(event.system) && Array.isArray(event.messages)) {
+            // OpenCode builds both lists anew for each model call, so the rules and
+            // the frame go into every call. An unchanged call folds no messages.
             const state = await loadWorkingSet(scope);
             // The cycle reloads the parent after loading state; a parent field that
             // changed in between must not leave us rendering from the stale capture.
@@ -7378,14 +7378,16 @@ export async function sessionContextHandler(event, config) {
                 omitImmortalRules: true
             });
             const tier0Changed = upsertWorkingSetSystemPrefix(event.system, tier0.text);
-            event.messages = projectWorkingSetMessages(event.messages, state).messages;
+            if (cycle.changed)
+                event.messages = projectWorkingSetMessages(event.messages, state).messages;
             upsertWorkingSetMessageTailDelta(event.messages, delta.text);
             // Persist the golden mark only when this call demonstrably delivered the
             // tier-0 text that carries the golden rules. A no-op tier-0 insertion must
             // not record delivery that did not happen (V2 never delivers the full
             // frame; only tier0 carries golden rules). A manifest-only tier-0 (over
-            // cap) omits rule text, so do not persist a full golden mark for it.
-            if (tier0Changed && !tier0.manifestOnly) {
+            // cap) omits rule text, so do not persist a full golden mark for it. An
+            // unchanged frame was recorded by the call that sent it first.
+            if (cycle.changed && tier0Changed && !tier0.manifestOnly) {
                 deliveredState = state;
                 // Bind to the exact delivered tier-0 text (not full-frame/reloaded).
                 deliveredGoldenFingerprint = tier0.goldenFingerprint;
@@ -7396,6 +7398,8 @@ export async function sessionContextHandler(event, config) {
             }
         }
         else {
+            if (!cycle.changed)
+                return;
             if (!Array.isArray(event.context) &&
                 typeof event.content !== 'string' &&
                 typeof event.additionalContext !== 'string') {
@@ -8357,8 +8361,8 @@ export async function initialize(ctx) {
     // on each ctx.tool.hook call and expect execute.before as the last registered hook).
     await registerHook('execute.after', executeAfterHandler);
     await registerHook('execute.before', executeBeforeHandler);
-    // OpenCode V2 session hooks: context injects the active-task baseline once per
-    // epoch; compaction bumps the epoch so the next context hook re-injects it.
+    // OpenCode V2 session hooks: context adds the rules and the frame to every
+    // model call; compaction starts a new epoch.
     if (typeof ctx?.session?.hook === 'function') {
         ctx.session.hook('context', (event) => sessionContextHandler(event, config));
         ctx.session.hook('compaction', (event) => sessionCompactionHandler(event, config));

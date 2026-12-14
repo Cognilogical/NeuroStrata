@@ -9090,7 +9090,11 @@ export async function sessionContextHandler(
         event.system,
         tier0.text
       )
-      event.messages = projectWorkingSetMessages(event.messages, state).messages
+      if (cycle.changed)
+        event.messages = projectWorkingSetMessages(
+          event.messages,
+          state
+        ).messages
       upsertWorkingSetMessageTailDelta(event.messages, delta.text)
       // Persist the golden mark only when this call demonstrably delivered the
       // tier-0 text that carries the golden rules. A no-op tier-0 insertion must
@@ -9111,6 +9115,7 @@ export async function sessionContextHandler(
         ).fingerprint
       }
     } else {
+      if (!cycle.changed) return
       if (
         !Array.isArray(event.context) &&
         typeof event.content !== 'string' &&
