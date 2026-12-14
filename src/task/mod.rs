@@ -8557,6 +8557,23 @@ pub async fn task_claim_with_delivery(
             drop(_claim_guard);
             add_task_decisions(&mut body, &store, &namespace, &id).await;
             add_related_rulings(&mut body, &store, &namespace, &id).await;
+            // The same once-per-context rule as task_get: a ruling already
+            // sent in this context is omitted and named, not resent, and the
+            // repeat claim records what it sent so later replies know.
+            if let Some(rc) = reply_scope.as_ref() {
+                let stale = delivered.epoch(&rc.scope) != rc.epoch;
+                let _turn = delivered.reply_turn();
+                let keys = leave_out_delivered_rulings(&mut body, delivered, &rc.scope);
+                if !stale {
+                    delivered.record(
+                        &rc.scope,
+                        Some(rc.epoch),
+                        rc.request.as_deref(),
+                        rc.pending,
+                        &keys,
+                    );
+                }
+            }
             return encode_task_reply(body);
         }
         Ok(ClaimOutcome::Claimed {
@@ -8706,6 +8723,13 @@ pub async fn task_claim_with_delivery(
     let mut keys = reply_scope
         .as_ref()
         .map(|rc| leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope));
+    // Rulings follow the same once-per-context rule as the memory context:
+    // leave out what this context already holds and record what is sent.
+    if let (Some(rc), Some(keys)) = (reply_scope.as_ref(), keys.as_mut()) {
+        keys.extend(leave_out_delivered_rulings(
+            &mut reply, delivered, &rc.scope,
+        ));
+    }
     #[cfg(test)]
     if let Some(hook) = TASK_DELIVERY_AFTER_PLAN_HOOK.lock().unwrap().take() {
         hook();
@@ -9430,9 +9454,12 @@ pub async fn handle_task_update(
         .filter(|h| h.len() > history_before)
         .and_then(|h| h.last())
         .cloned();
-    // task_update cannot change the description, and the caller almost
-    // always has it already (from the create or claim; task_get otherwise),
-    // so the echo leaves it out: it was most of the reply's size.
+    // task_update cannot change the description itself, and the caller
+    // almost always has it already (from the create or claim; task_get
+    // otherwise), so the echo leaves it out: on the worked example it was
+    // about half of the reply's size. A save can still redact a legacy
+    // stored description, so the omitted echo is not a promise the stored
+    // value is unchanged.
     let mut summary = task_summary(&id, &task.payload, false);
     if let Some(obj) = summary.as_object_mut() {
         obj.remove("description");
@@ -18920,8 +18947,9 @@ exit 0
         assert_eq!(parsed.get("graph_lookup_nudge"), Some(&Value::Null));
     }
 
-    /// The update reply's task leaves out the description (the caller has
-    /// it, and an update cannot change it) and keeps every other field.
+    /// The update reply's task leaves out the description (the caller almost
+    /// always has it, and an update cannot change it) and keeps every other
+    /// summary field; a rename and a note-only update keep that shape.
     #[tokio::test]
     async fn task_update_reply_leaves_out_the_description() {
         let store = store_with_namespace("MyProj").await;
@@ -18956,6 +18984,33 @@ exit 0
         let task = parsed["task"].as_object().expect("task object");
         assert!(!task.contains_key("description"), "{reply}");
         assert!(!reply.contains("a long description"), "{reply}");
+        // Every other summary field is pinned by name: dropping or renaming
+        // any one of them (notably `updated_at`, rewritten on every update)
+        // fails here instead of slipping through unasserted.
+        let expected: std::collections::BTreeSet<&str> = [
+            "id",
+            "title",
+            "status",
+            "priority",
+            "task_type",
+            "assignee",
+            "session_id",
+            "session_token",
+            "branch",
+            "worktree",
+            "labels",
+            "blocked_by",
+            "resolution",
+            "close_reason",
+            "created_at",
+            "updated_at",
+            "history_count",
+        ]
+        .into_iter()
+        .collect();
+        let actual: std::collections::BTreeSet<&str> = task.keys().map(String::as_str).collect();
+        assert_eq!(actual, expected, "{reply}");
+        assert_eq!(task["id"], json!(id));
         assert_eq!(task["title"], "the work");
         assert_eq!(task["status"], "in_progress");
         assert_eq!(task["labels"], json!(["burn"]));
@@ -18963,6 +19018,50 @@ exit 0
         assert!(task.contains_key("blocked_by"), "{reply}");
         assert_eq!(task["assignee"], "agent");
         assert!(task.contains_key("history_count"), "{reply}");
+
+        // The rename shape: title refreshed, description still absent, same id.
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "title": "renamed work",
+                "session_id": "ses_a",
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let renamed: Value = serde_json::from_str(&reply).expect(&reply);
+        let renamed_task = renamed["task"].as_object().expect("task object");
+        assert!(!renamed_task.contains_key("description"), "{reply}");
+        assert_eq!(renamed_task["title"], "renamed work");
+        assert_eq!(renamed_task["id"], json!(id));
+        let history_after_rename = renamed_task["history_count"]
+            .as_u64()
+            .expect("history_count");
+
+        // The note-only shape: title kept, description still absent, one more
+        // history entry.
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "note": "a second note",
+                "session_id": "ses_a",
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let noted: Value = serde_json::from_str(&reply).expect(&reply);
+        let noted_task = noted["task"].as_object().expect("task object");
+        assert!(!noted_task.contains_key("description"), "{reply}");
+        assert_eq!(noted_task["title"], "renamed work");
+        assert_eq!(
+            noted_task["history_count"].as_u64().expect("history_count"),
+            history_after_rename + 1,
+            "{reply}"
+        );
     }
 
     #[tokio::test]
@@ -21485,6 +21584,61 @@ exit 0
         )
         .unwrap();
         assert_eq!(ruling_notes(&again), [SLOW_CI_RULING], "{again}");
+    }
+
+    /// A related ruling is sent once per context on the claim surface too: the
+    /// repeat claim omits it, names it as already delivered, and records it so
+    /// a later task_get in the same context knows claim already sent it.
+    #[tokio::test]
+    async fn claim_sends_a_related_ruling_once_per_context() {
+        let store = store_with_namespace("MyProj").await;
+        let a = create_related_task(&store, "ruling source", json!({ "labels": ["y"] })).await;
+        let b = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        add_dated_note(&store, &a, SLOW_CI_RULING, 1).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let scope = crate::context::delivered::SessionScope::new("MyProj", "s1", None);
+        ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Startup);
+        let claim_args =
+            || json!({ "namespace": "MyProj", "id": b, "assignee": "agent-b", "session_id": "s1" });
+
+        let first: Value = serde_json::from_str(
+            &task_claim_with_delivery(claim_args(), store.clone(), &ledger).await,
+        )
+        .unwrap();
+        assert_eq!(ruling_notes(&first), [SLOW_CI_RULING], "{first}");
+
+        // Repeat claim in the same context: omitted, not resent.
+        let again: Value = serde_json::from_str(
+            &task_claim_with_delivery(claim_args(), store.clone(), &ledger).await,
+        )
+        .unwrap();
+        assert!(
+            ruling_notes(&again).is_empty(),
+            "ruling must not be resent: {again}"
+        );
+        let held = &again["related_rulings_already_delivered"];
+        assert_eq!(held[0]["task_id"], json!(a), "{again}");
+        assert!(held[0]["title"].is_string(), "{again}");
+
+        // The claim's delivery was recorded: a later task_get in the same
+        // context also omits it instead of resending it.
+        let read: Value = serde_json::from_str(
+            &task_get_with_delivery(
+                json!({ "id": b, "namespace": "MyProj", "session_id": "s1" }),
+                store.clone(),
+                &ledger,
+            )
+            .await,
+        )
+        .unwrap();
+        assert!(
+            ruling_notes(&read).is_empty(),
+            "claim already sent it: {read}"
+        );
+        assert_eq!(
+            read["related_rulings_already_delivered"][0]["task_id"],
+            json!(a)
+        );
     }
 
     /// A parent's ruling reaches its child, and a sibling under the same

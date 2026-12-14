@@ -1,9 +1,9 @@
 # 754 RtE — refresh ruling title in delivered markers
 
 ## Context
-- Namespace: `NeuroStrata`. Task: `neurostrata-erej` (umbrella `neurostrata-jm1x`).
-- Worktree: `<feature-worktree>`, branch `issue-754-rte-title`, base/head `af863c36` (official PR #754 `feat/once-task-get` head).
-- Unresolved PR #754 RtE thread: `PRRT_kwDOSGVZFM7DRxtE`.
+- Namespace: `NeuroStrata`. Task: the RtE title-refresh follow-on work.
+- Worktree: `<feature-worktree>`, branch `<feature-branch>`, based on the then-current official `main`.
+- Unresolved PR #754 RtE thread (see the PR #754 review threads).
 
 ## Problem (verified)
 `leave_out_delivered_rulings` (`src/task/mod.rs:2245-2283`) plans delivery with `DeliveryItem.id = delivery_key("ruling:{task_id}@{at}", note)` (note text is part of id; timestamp+task disambiguates). When a ruling was already delivered in the session scope, it is omitted from `related_rulings` and named in `related_rulings_already_delivered` as `{task_id, task_status, at}` (refreshed status at `:2275-2279`). The marker does **not** carry `title`. A task renamed after its ruling note was delivered leaves the stale old title in agent context; the agent has no refreshed title to read without fetching history.
@@ -50,14 +50,14 @@ No new data exposure: title is already returned in full `related_rulings` entrie
 - RED: add rename-refresh test, observe failure (marker lacks `title`).
 - GREEN: implement marker title.
 - Commands (one cargo at a time):
-  - `CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=/var/tmp/ns-754-target cargo test --bin neurostrata-mcp <filter> -- --nocapture`
-  - `CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=/var/tmp/ns-754-target cargo fmt --check`
-  - `CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=/var/tmp/ns-754-target cargo test --bin neurostrata-mcp -- --nocapture`
+  - `CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=<cargo-target-dir> cargo test --bin neurostrata-mcp <filter> -- --nocapture`
+  - `CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=<cargo-target-dir> cargo fmt --check`
+  - `CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=<cargo-target-dir> cargo test --bin neurostrata-mcp -- --nocapture`
 - No `--all-targets`, no `scripts/check-staged-quality.sh`.
 
 ## Landing
-- Follow-on PR off `af863c36` targeting official `main` in `Cognilogical/NeuroStrata` (PR #754 still open; owner merges it first). No fork writes, no direct push to `feat/once-task-get`.
+- Follow-on PR from this feature branch targeting official `main` in `Cognilogical/NeuroStrata` (depends on PR #754). No fork writes, no direct push to `feat/once-task-get`.
 - PR body: `Refs #746` / `Refs #743` (do not claim fix/close of umbrella). Parent opens PR and replies/resolves threads; owner merges.
-- Commits `--no-verify` with `Refs #746`/`Refs #743`; push `NEUROSTRATA_SKIP_GATE=1`.
+- Commits go through the repository hooks with `Refs #746`/`Refs #743`; push through the pre-push gate.
 - Exit: RED/GREEN, fmt check, focused + full `--bin neurostrata-mcp`, checker-free PASS, CI green, zero unresolved threads, gate-receipt at head, owner merges.
 - No `#[ignore]`, stubs, skipped tests, weakened assertions, deferrals.
