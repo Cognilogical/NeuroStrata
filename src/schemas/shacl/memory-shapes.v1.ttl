@@ -203,6 +203,11 @@ ns:StaleAfterPropertyShape a sh:PropertyShape ;
     ) ;
     sh:message "stale_after must be an RFC3339 timestamp string or integer epoch seconds" .
 
+# Documentation-only: no node shape references this property shape, so the
+# engine never evaluates it. The provenance validator (src/rdf/provenance.rs)
+# owns stale_after semantics; this only records the literal types the
+# projection can emit. Do not read it as an active gate.
+
 ns:NotDefinitionPropertyShape a sh:PropertyShape ;
     sh:path ns:not_definition ;
     sh:minCount 0 ;
