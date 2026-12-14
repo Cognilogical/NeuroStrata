@@ -650,7 +650,7 @@ fn handoff_note(
     }
     if let Some(Message { at, text }) = message.filter(|_| !own) {
         note.push_str(&format!(
-            " No message from this session. Last message, from {at}: {text}{}",
+            " No message with this report. Last message, from {at}: {text}{}",
             stop(text)
         ));
     }
@@ -4272,7 +4272,7 @@ mod tests {
                 last = task_of(&f.store, "t-1").await[LAST_HANDOFF].clone();
                 let note = format!(
                     "handoff (idle, {}): status in_progress. Paths looked up: src/new.rs. \
-                     No message from this session. Last message, from {}: Wrote the parser.",
+                     No message with this report. Last message, from {}: Wrote the parser.",
                     utc(at),
                     utc(NOW + 5)
                 );
