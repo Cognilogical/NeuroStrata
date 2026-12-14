@@ -140,8 +140,23 @@ at that point; do not add it in this PR.
    written attestation verifies.
 10. `verify_fails_closed_without_creating_operator_token`: missing, empty, and
     unreadable `operator.token` verify nothing and none is replaced, while a
-    readable `daemon.token` is present throughout (so a daemon-token fallback
-    would otherwise pass every assertion).
+    readable `daemon.token` is present throughout and the presented values
+    include the tags a daemon-token fallback would compute (the raw bearer and
+    the daemon-derived subkey), so a silent fallback of either shape would be
+    accepted and fail the assertions.
+11. `anonymous_end_and_compact_skip_with_no_claim_even_when_attested`: a fresh,
+    valid attestation with an anonymous principal and no claim at all: End and
+    Compact are skipped as "session not evidenced in reporting folder" and
+    write nothing. The attestation proves the file, never the claim.
+12. `privileged_caller_cannot_mutate_a_dead_claim`: after a takeover, both
+    `admin` and the old session itself are still refused for End and Compact
+    (privilege bypasses only the file-evidence gate), and the successor's claim
+    stays live.
+13. `request_authenticated_principal_header_rules` (`src/daemon.rs`): the
+    session principal is a transport claim; only an admin-authenticated base
+    may delegate it via `x-neurostrata-principal`, a non-admin base sending a
+    session id stays itself, and the event body's `session_id` never
+    participates.
 
 Attested-session test helpers provision BOTH `daemon.token` and
 `operator.token` under the shared credential-file test lock.

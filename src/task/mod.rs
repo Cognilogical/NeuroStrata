@@ -3280,9 +3280,10 @@ fn persist_session_file_classified(
             }
             // Mint failure (token unavailable): keep existing attestation so a
             // transient read failure does not strip evidence from a live holder.
-        } else if unverified_sessions.contains(sid.as_str()) {
-            // The row could not be read: keep the existing value rather than
-            // treat an error as proof the claim ended.
+        } else if sheltered.contains(sid.as_str()) || unverified_sessions.contains(sid.as_str()) {
+            // Guard-sheltered (may have landed during the scan) or the row
+            // could not be read: neither is proven stale, so keep the
+            // existing value rather than hard-deny a possibly live claim.
         } else {
             // Proven not live by this write: drop the attestation.
             active.remove("session_attestation");
@@ -25919,6 +25920,16 @@ exit 0
         assert!(!verify(&expired, now), "one second past the TTL is not");
         let future = at(now + 120).unwrap();
         assert!(!verify(&future, now), "a far-future stamp is not trusted");
+        let skew_limit = at(now + 60).unwrap();
+        assert!(
+            verify(&skew_limit, now),
+            "the +60s skew boundary is tolerated"
+        );
+        let past_skew = at(now + 61).unwrap();
+        assert!(
+            !verify(&past_skew, now),
+            "one second past the skew boundary is not trusted"
+        );
         // Re-stamping an expired tag with a fresh time does not revive it.
         let (_, tag) = expired.split_once('.').unwrap();
         let restamped = format!("{now}.{tag}");
@@ -25956,18 +25967,41 @@ exit 0
         crate::daemon::with_isolated_token_dir(|dir| {
             let operator_path = dir.join("operator.token");
             let daemon_path = dir.join("daemon.token");
-            // The ordinary bearer is present and readable the whole time: a
-            // future verifier that fell back to daemon.token would have a key
-            // here and would pass every other assertion in this test.
-            std::fs::write(&daemon_path, b"readable-daemon-bearer").unwrap();
+            // The ordinary bearer is present and readable the whole time, and
+            // the presented values include the tags a fallback to it would
+            // compute: both the raw-bearer key and the daemon-derived subkey.
+            // A verifier that silently fell back (read-only or not) would
+            // therefore accept one of these and fail the assertions below,
+            // exactly as correct code rejects all of them.
+            let daemon_bearer = b"readable-daemon-bearer";
+            std::fs::write(&daemon_path, daemon_bearer).unwrap();
             let root = "/tmp/ns-attest-root";
             let now = chrono::Utc::now().timestamp();
-            let presented = format!("{now}.{}", "0".repeat(64));
-            let verify =
-                || super::verify_session_attestation("NeuroStrata", "ses-a", root, &presented);
+            let msg = super::session_attestation_message("NeuroStrata", "ses-a", root, now);
+            let daemon_subkey =
+                super::hmac_sha256(daemon_bearer, super::SESSION_ATTESTATION_KEY_DOMAIN);
+            let presented: Vec<String> = vec![
+                format!("{now}.{}", "0".repeat(64)),
+                format!(
+                    "{now}.{}",
+                    hex::encode(super::hmac_sha256(daemon_bearer, &msg))
+                ),
+                format!(
+                    "{now}.{}",
+                    hex::encode(super::hmac_sha256(&daemon_subkey, &msg))
+                ),
+            ];
+            let verify = |presented: &str| {
+                super::verify_session_attestation("NeuroStrata", "ses-a", root, presented)
+            };
+            let reject_all = |label: &str| {
+                for presented in &presented {
+                    assert!(!verify(presented), "{label}: {presented} must not verify");
+                }
+            };
 
             // Missing: no token is created by verification.
-            assert!(!verify(), "missing operator token must fail closed");
+            reject_all("missing operator token");
             assert!(
                 !operator_path.exists(),
                 "verify must not create operator.token"
@@ -25975,7 +26009,7 @@ exit 0
 
             // Empty: still fails closed, and the empty file is not replaced.
             std::fs::write(&operator_path, b"").unwrap();
-            assert!(!verify(), "empty operator token must fail closed");
+            reject_all("empty operator token");
             assert_eq!(
                 std::fs::read(&operator_path).unwrap(),
                 b"",
@@ -25985,14 +26019,14 @@ exit 0
             // Unreadable (a directory at the path): fails closed and stays as is.
             std::fs::remove_file(&operator_path).unwrap();
             std::fs::create_dir(&operator_path).unwrap();
-            assert!(!verify(), "unreadable operator token must fail closed");
+            reject_all("unreadable operator token");
             assert!(
                 operator_path.is_dir(),
                 "verify must not replace an unreadable token"
             );
             assert_eq!(
                 std::fs::read(&daemon_path).unwrap(),
-                b"readable-daemon-bearer",
+                daemon_bearer,
                 "the daemon bearer must stay untouched"
             );
         });
@@ -26367,6 +26401,8 @@ exit 0
             ns_dir.join("active_session.json"),
             serde_json::to_string_pretty(&json!({
                 "namespace": "NeuroStrata",
+                "session_id": "ses-b",
+                "session_attestation": att_b,
                 "sessions": {
                     "ses-b": {"task_id":"neurostrata-b","status":"in_progress","updated_at": observed_at, "task_updated_at":100, "attestation": att_b}
                 }
@@ -26404,6 +26440,95 @@ exit 0
         assert!(
             super::session_events::session_evidenced_in_root(root.path(), "NeuroStrata", "ses-b",),
             "the sheltered entry keeps its file evidence; the authorization liveness check is what refuses a dead claim"
+        );
+    }
+
+    /// #746 P2: a late claim from an older task must not demote the folder's
+    /// newer top-level claim, and the top-level session it keeps can be
+    /// guard-sheltered. Then its attestation must survive exactly like the
+    /// per-session entry's -- and a proven-stale one must still drop.
+    #[test]
+    fn persist_keeps_sheltered_top_level_attestation_when_an_older_claim_arrives_late() {
+        ensure_test_credential_tokens();
+        let older_claim = MemoryPayload {
+            content: "older work".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "task": {
+                    "status": "in_progress",
+                    "session_id": "ses-c",
+                    "updated_at": 100
+                }
+            }),
+        };
+        let observed_at = 1_700_000_000_000i64;
+        let write_file = |root: &std::path::Path, att_b: &str, entry_updated_at: i64| {
+            let ns_dir = root.join(".NeuroStrata");
+            std::fs::create_dir_all(&ns_dir).unwrap();
+            std::fs::write(
+                ns_dir.join("active_session.json"),
+                serde_json::to_string_pretty(&json!({
+                    "namespace": "NeuroStrata",
+                    "session_id": "ses-b",
+                    "task_updated_at": 200000,
+                    "session_attestation": att_b,
+                    "sessions": {
+                        "ses-b": {"task_id":"neurostrata-b","status":"in_progress","updated_at": entry_updated_at, "task_updated_at":200000, "attestation": att_b}
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        let persist = |root: &std::path::Path| {
+            super::persist_session_file_dropping_stale(
+                root,
+                "NeuroStrata",
+                &[],
+                Some(("neurostrata-c", &older_claim)),
+                &[("ses-b".to_string(), "neurostrata-b".to_string())],
+                Some(observed_at),
+                &std::collections::HashSet::new(),
+                &session_home_dirs(),
+            );
+        };
+
+        // Re-stamped at the scan's observation: a claim that may have landed
+        // during the scan, so it is sheltered, not proven stale.
+        let sheltered_root = git_checkout();
+        let canonical = super::session_attestation_canonical_root(sheltered_root.path());
+        let att_b = super::session_attestation("NeuroStrata", "ses-b", &canonical).unwrap();
+        write_file(sheltered_root.path(), &att_b, observed_at);
+        persist(sheltered_root.path());
+        let stored = stored_session(sheltered_root.path());
+        assert_eq!(
+            stored["session_id"],
+            json!("ses-b"),
+            "the older claim must not demote the newer top-level claim: {stored}"
+        );
+        assert!(
+            stored["session_attestation"].as_str().is_some_and(|att| {
+                super::verify_session_attestation("NeuroStrata", "ses-b", &canonical, att)
+            }),
+            "guard-sheltered top-level attestation must survive: {stored}"
+        );
+
+        // Control: the same shape, one millisecond older than the scan, is
+        // proven stale, so the kept top-level id loses its attestation.
+        let stale_root = git_checkout();
+        let canonical = super::session_attestation_canonical_root(stale_root.path());
+        let att_b = super::session_attestation("NeuroStrata", "ses-b", &canonical).unwrap();
+        write_file(stale_root.path(), &att_b, observed_at - 1);
+        persist(stale_root.path());
+        let stored = stored_session(stale_root.path());
+        assert_eq!(stored["session_id"], json!("ses-b"), "{stored}");
+        assert!(
+            stored.get("session_attestation").is_none(),
+            "a proven-stale top-level attestation must drop: {stored}"
         );
     }
 
@@ -26459,6 +26584,45 @@ exit 0
         assert!(
             super::verify_session_attestation("NeuroStrata", "ses-b", &canonical, att),
             "attestation must stay valid: {stored}"
+        );
+    }
+
+    /// #746 P2: the scan's Err classification really feeds `unverified` (the
+    /// persist tests hand-build the set). A store read error is neither stale
+    /// nor live; an empty task id is stale; nothing is attested on error.
+    #[tokio::test]
+    async fn classify_session_claims_marks_store_read_error_unverified() {
+        let inner = temp_store().await;
+        let faulty: Arc<dyn VectorStore> = Arc::new(FaultStore {
+            fail_get_id: Some("t-unreadable".to_string()),
+            ..FaultStore::new(inner)
+        });
+        let scan = super::classify_session_claims(
+            &faulty,
+            "NeuroStrata",
+            vec![
+                ("ses-unreadable".to_string(), "t-unreadable".to_string()),
+                ("ses-empty".to_string(), String::new()),
+            ],
+        )
+        .await;
+        assert!(
+            scan.unverified.contains("ses-unreadable"),
+            "a read error must be unverified, not stale: stale={:?} live={:?}",
+            scan.stale,
+            scan.verified_live
+        );
+        assert!(
+            !scan.verified_live.contains("ses-unreadable")
+                && !scan.stale.iter().any(|(s, _)| s == "ses-unreadable"),
+            "an unreadable row is never classified live or stale: stale={:?} live={:?}",
+            scan.stale,
+            scan.verified_live
+        );
+        assert_eq!(
+            scan.stale,
+            vec![("ses-empty".to_string(), String::new())],
+            "an entry with no task id is stale"
         );
     }
 

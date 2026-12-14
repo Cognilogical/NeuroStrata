@@ -2855,6 +2855,66 @@ mod tests {
         assert!(c.ended.is_none(), "successor claim must stay live: {c:?}");
     }
 
+    /// #746 P2: a fresh, valid attestation proves the daemon wrote the file,
+    /// not that the claim it names exists. With no claim at all, anonymous End
+    /// and Compact are skipped and nothing is written.
+    #[tokio::test]
+    async fn anonymous_end_and_compact_skip_with_no_claim_even_when_attested() {
+        let f = fixture().await;
+        write_attested_session_file(&f.root(), NS, "ses-ghost");
+        for kind in ["end", "compact"] {
+            let body = event(kind, "ses-ghost", &f.root());
+            let reply = handle_session_event_at(
+                SessionEvent::from_json(&body),
+                f.store.clone(),
+                "anonymous",
+                NOW,
+            )
+            .await;
+            assert_eq!(reply["ok"], json!(true), "{kind}: {reply}");
+            assert_eq!(
+                reply["skipped"],
+                json!("session not evidenced in reporting folder"),
+                "{kind}: {reply}"
+            );
+            assert_eq!(reply["did"], json!([]), "{kind}: {reply}");
+        }
+    }
+
+    /// #746 P2: privileged callers (admin, or the session itself) bypass only
+    /// the file-evidence gate. A claim that is already dead (taken over here)
+    /// is still refused for End and Compact, and the successor's claim is
+    /// untouched.
+    #[tokio::test]
+    async fn privileged_caller_cannot_mutate_a_dead_claim() {
+        let f = fixture().await;
+        seed(&f.store, "t-dead", ("ses-old", None), &f.root(), NOW).await;
+        seed(&f.store, "t-dead", ("ses-new", None), &f.root(), NOW + 1).await;
+        write_attested_session_file(&f.root(), NS, "ses-old");
+        for principal in ["admin", "ses-old"] {
+            for kind in ["end", "compact"] {
+                let body = event(kind, "ses-old", &f.root());
+                let reply = handle_session_event_at(
+                    SessionEvent::from_json(&body),
+                    f.store.clone(),
+                    principal,
+                    NOW + 2,
+                )
+                .await;
+                assert_eq!(reply["ok"], json!(true), "{principal}/{kind}: {reply}");
+                assert_eq!(
+                    reply["skipped"],
+                    json!("session not evidenced in reporting folder"),
+                    "{principal}/{kind}: {reply}"
+                );
+                assert_eq!(reply["did"], json!([]), "{principal}/{kind}: {reply}");
+            }
+        }
+        let c = claim_of(&f.store, "t-dead").await;
+        assert_eq!(c.holder.session_id, "ses-new");
+        assert!(c.ended.is_none(), "successor claim must stay live: {c:?}");
+    }
+
     /// #746 P1/P2: an attestation past its TTL no longer verifies, even though
     /// the session still holds a claim and the bytes are otherwise intact.
     #[tokio::test]

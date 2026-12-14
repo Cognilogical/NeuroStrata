@@ -3381,6 +3381,23 @@ mod tests {
             "alice"
         );
 
+        // The session principal is a transport claim like any other: only an
+        // admin-authenticated base may delegate it, and a non-admin base that
+        // sends a session id stays itself. The event body's session_id never
+        // participates in this decision.
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "anonymous");
+        assert_eq!(
+            super::request_authenticated_principal(&headers(Some("ses-victim"))),
+            "anonymous",
+            "a non-admin base cannot name a session principal via the header"
+        );
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
+        assert_eq!(
+            super::request_authenticated_principal(&headers(Some("ses-victim"))),
+            "ses-victim",
+            "admin delegation may name a session principal"
+        );
+
         match prev_principal {
             Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
             None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
