@@ -409,16 +409,27 @@ impl DeliveredLedger {
     /// subagent context reset in step costs only a second copy. Only a
     /// lifecycle report calls it: it marks the session as reported, which
     /// [`Self::open_reply`] asks for.
+    ///
+    /// A client may name its principal on only one of its two routes; the
+    /// other then runs as the base principal. So an emptied context also
+    /// resets the same session id across those two: a base report resets
+    /// every principal's scopes, a named one the base's. That can only send
+    /// memories again. Two named principals stay apart, and no other
+    /// principal's session becomes reported.
     pub fn begin_session_epoch(&self, scope: &SessionScope, start: EpochStart) -> u64 {
+        // What a request without a principal header runs as.
+        let base = Some(crate::rebac::current_authenticated_principal());
+        let emptied = start != EpochStart::Resume;
         let mut inner = self.lock();
         let siblings: Vec<SessionScope> = inner
             .scopes
             .keys()
             .filter(|s| {
-                s.agent_id.is_some()
-                    && s.principal == scope.principal
+                *s != scope
                     && s.namespace == scope.namespace
                     && s.session_id == scope.session_id
+                    && (s.principal == scope.principal
+                        || (emptied && (s.principal == base || scope.principal == base)))
             })
             .cloned()
             .collect();
@@ -687,6 +698,7 @@ mod tests {
     #[test]
     fn one_session_id_under_two_principals_is_two_scopes() {
         use crate::server::as_principal;
+        let _base = crate::test_support::base_principal("admin");
         let l = DeliveredLedger::new(8);
         let of = |who: &str, agent: Option<&str>| as_principal(who, || scope("s1", agent));
         let opens = |who: &str| {
@@ -711,6 +723,42 @@ mod tests {
             assert!(l.is_delivered(&of("alice", agent), "m1#a"), "{agent:?}");
         }
         assert!(opens("alice").is_some());
+    }
+
+    /// One client can reach the ledger as the base principal on one route
+    /// and as a named one on the other: an emptied context resets both, a
+    /// resume neither, and only the reporting principal becomes reported.
+    #[test]
+    fn an_emptied_context_resets_the_session_across_the_base_principal() {
+        use crate::server::as_principal;
+        let _base = crate::test_support::base_principal("admin");
+        let of = |who: &str, agent: Option<&str>| as_principal(who, || scope("s1", agent));
+        for (reports, calls) in [("admin", "alice"), ("alice", "admin")] {
+            let l = DeliveredLedger::new(8);
+            let other = as_principal(calls, || scope("s2", None));
+            let epoch = l.begin_epoch(&of(calls, None), EpochStart::Resume);
+            for s in [of(calls, None), of(calls, Some("a1")), other.clone()] {
+                l.mark_delivered(&s, &keys("m1#a"));
+            }
+            l.forget_request(&of(calls, None), "r1");
+            l.begin_session_epoch(&of(reports, None), EpochStart::Resume);
+            assert!(l.is_delivered(&of(calls, None), "m1#a"), "a resume");
+
+            l.begin_session_epoch(&of(reports, None), EpochStart::Clear);
+            for agent in [None, Some("a1")] {
+                assert!(!l.is_delivered(&of(calls, agent), "m1#a"), "{agent:?}");
+            }
+            assert!(l.is_delivered(&other, "m1#a"), "another session");
+            let args = serde_json::json!({"session_id": "s1"});
+            let opened = as_principal(calls, || l.open_reply(&args, "ns").unwrap());
+            assert!(opened.is_none(), "{calls} was never reported");
+
+            // A reply planned before the clear, or given up before it
+            // finished, still records nothing.
+            l.record(&of(calls, None), Some(epoch), None, false, &keys("m1#a"));
+            l.record(&of(calls, None), None, Some("r1"), false, &keys("m1#a"));
+            assert!(!l.is_delivered(&of(calls, None), "m1#a"));
+        }
     }
 
     #[test]

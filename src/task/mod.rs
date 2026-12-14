@@ -22352,13 +22352,7 @@ exit 0
         }
 
         let reason = "owner: session A's process was killed";
-        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-        let _g = LOCK
-            .get_or_init(|| tokio::sync::Mutex::new(()))
-            .lock()
-            .await;
-        let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
+        let principal = crate::test_support::base_principal("admin");
         let took = claim_with(
             &store,
             &id,
@@ -22366,11 +22360,7 @@ exit 0
             json!({ "takeover": true, "reason": reason, "holder_session_id": "ses_a" }),
         )
         .await;
-        match oldp {
-            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
-            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
-        }
-        drop(_g);
+        drop(principal);
         assert!(!took.starts_with("ERROR"), "{took}");
         let task = stored_task(&store, &id).await;
         assert_eq!(task["status"], "in_progress", "{task}");
@@ -22401,18 +22391,12 @@ exit 0
     /// live-claim takeover; an authenticated admin/owner principal is required.
     #[tokio::test]
     async fn live_takeover_requires_authenticated_admin_owner() {
-        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-        let _g = LOCK
-            .get_or_init(|| tokio::sync::Mutex::new(()))
-            .lock()
-            .await;
-        let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_as(&store, &id, "ses_a").await;
 
         // (a) unprivileged caller guessing the holder id is refused.
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "anonymous");
+        let principal = crate::test_support::base_principal("anonymous");
         let refused = claim_with(
             &store,
             &id,
@@ -22430,7 +22414,8 @@ exit 0
         assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
 
         // (b) authorized principal with the same args succeeds.
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
+        drop(principal);
+        let principal = crate::test_support::base_principal("admin");
         let took = claim_with(
             &store,
             &id,
@@ -22438,11 +22423,7 @@ exit 0
             json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_a" }),
         )
         .await;
-        match oldp {
-            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
-            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
-        }
-        drop(_g);
+        drop(principal);
         assert!(!took.starts_with("ERROR"), "{took}");
         let task = stored_task(&store, &id).await;
         assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
@@ -22499,13 +22480,9 @@ exit 0
         claim_as(&store, &id, "ses_a").await;
         let replace_a = json!({ "takeover": true, "reason": "owner: A was killed",
                                 "holder_session_id": "ses_a" });
-        let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
+        let principal = crate::test_support::base_principal("admin");
         let first = claim_with(&store, &id, "ses_b", replace_a.clone()).await;
-        match oldp {
-            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
-            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
-        }
+        drop(principal);
         assert!(!first.starts_with("ERROR"), "{first}");
         let before = stored_task(&store, &id).await;
         assert_eq!(before["claim"]["holder"]["session_id"], "ses_b", "{before}");
@@ -22545,8 +22522,7 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_as(&store, &id, "ses_a").await;
         let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
-        let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
+        let principal = crate::test_support::base_principal("admin");
         let took = claim_with(
             &store,
             &id,
@@ -22555,10 +22531,7 @@ exit 0
                     "holder_session_id": "ses_a" }),
         )
         .await;
-        match oldp {
-            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
-            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
-        }
+        drop(principal);
         assert!(!took.starts_with("ERROR"), "{took}");
         let task = stored_task(&store, &id).await;
         assert!(!task.to_string().contains(secret), "{task}");
