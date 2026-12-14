@@ -30,19 +30,19 @@ each real fix with a discriminating test. No speculative widening.
 
 ### #707 P1-3 - custom W3C shape production gate (REAL, fixed)
 
-`OntologyIndex::validate_strict_post_image` (`src/rdf/ontology.rs:1573`) is the
+`OntologyIndex::validate_strict_post_image` (`src/rdf/ontology.rs:1580`) is the
 production write gate used by `src/rdf/action.rs:2546,3821,4045` and
 `src/learning/hooks.rs:569`. Prior tests only exercised `shacl_validate()`
 directly. A custom W3C shape must gate the strict post-image path itself.
 
 Test: `validate_strict_post_image_gates_on_custom_w3c_shape`
-(`src/rdf/ontology.rs:3260`) loads a `sh:targetClass ns:Rule` shape requiring
+(`src/rdf/ontology.rs:3299`) loads a `sh:targetClass ns:Rule` shape requiring
 `ns:domain` and asserts `validate_strict_post_image` reports
 `custom domain required`.
 
 ### #707 D-P2-1 - fabricated provenance placeholder (REAL, fixed)
 
-`project_memory_payload_to_turtle` (`src/rdf/shacl.rs:486-509`) emitted the
+`project_memory_payload_to_turtle` (`src/rdf/shacl.rs:500-514`) emitted the
 fabricated literal `"structured-source"` whenever `source` was present but
 unusable (null/blank/number/bool/array/empty object) or absent but
 `has_source` misread. W3C `sh:minCount 1` on `ns:source` then passed for a
@@ -70,7 +70,7 @@ Tests:
 
 ### #731 - `stale_after` f64 silent drop (REAL, fixed)
 
-The dedicated `stale_after` projection (`src/rdf/shacl.rs:462-476`) handled
+The dedicated `stale_after` projection (`src/rdf/shacl.rs:463-478`) handled
 string, i64, and u64 but silently dropped every `f64`. Now a finite `f64` is
 projected as `xsd:decimal`, so the validator rejects it with the exact
 provenance message instead of silently dropping it. Non-finite values emit no
@@ -86,18 +86,18 @@ Tests:
 - `finite_f64_stale_after_is_rejected_not_dropped`: the projected
   `xsd:decimal` produces the exact provenance rejection
   `stale_after must be an RFC3339 timestamp or a non-negative Unix epoch`. The
-  rejecting oracle is that parser (`src/rdf/provenance.rs:444-453`), not
+  rejecting oracle is that parser (`src/rdf/provenance.rs:463-481`), not
   `StaleAfterPropertyShape`: the shipped property shape
   (`src/schemas/shacl/memory-shapes.v1.ttl:196-204`) is not attached to a
   targeted node shape, so the engine never evaluates it.
 
 The second half of `#731` (`FIXED_METADATA_KEYS` omits marker predicates at
-`src/rdf/shacl.rs:135`) is not confirmed in current source: no marker predicate
+`src/rdf/shacl.rs:136`) is not confirmed in current source: no marker predicate
 has a dedicated projection, so adding one would be speculative. No change.
 
 ### #718 P1-1 residual - truncation guard (MOSTLY MOOT, test added)
 
-`certified_closure_with_limit` (`src/rdf/ontology.rs:1918-1942`) fail-closes
+`certified_closure_with_limit` (`src/rdf/ontology.rs:1925-1939`) fail-closes
 through `closure_truncation_error`, which checks
 `cert.truncated || cert.audit_work_budget_exhausted`; `#782` currently folds an
 exhausted audit-work budget into `truncated`
@@ -112,8 +112,8 @@ certificate returns `None`.
 ### #656 F3 - truncation signal (ALREADY FIXED / MOOT)
 
 `MaterializationCertificate` exposes explicit `truncated` and
-`audit_work_budget_exhausted` (`src/rdf/reasoning.rs:774-781`), populated across
-the bounded phases (`src/rdf/reasoning.rs:3603-3725`). No `fuel_exhausted`
+`audit_work_budget_exhausted` (`src/rdf/reasoning.rs:774-779`), populated across
+the bounded phases (`src/rdf/reasoning.rs:3603-3726`). No `fuel_exhausted`
 symbol remains. No change.
 
 ### #656 F5 - premise/conclusion binding (ALREADY SATISFIED)
@@ -122,7 +122,7 @@ symbol remains. No change.
 schema gate. The binding obligation is enforced by
 `verify_persisted_certificate`: each step is re-derived with the deterministic
 `audit_step` over base + inferred, requiring an exact rule and premise-set match
-(`src/rdf/reasoning.rs:3334-3375`), and the disjointness set is re-derived. No
+(`src/rdf/reasoning.rs:3330-3372`), and the disjointness set is re-derived. No
 duplicate or contradicting change.
 
 ## Evidence

@@ -127,7 +127,8 @@ pub enum VocabularySelectionError {
         max_nodes: usize,
     },
     EmptyVocabulary(String),
-    // Part of the public error surface; producers live outside this binary.
+    // No in-tree producer constructs these two; `map_vocab_error` in
+    // src/rdf/ingest.rs is their only consumer.
     #[allow(dead_code)]
     MalformedIri(String),
     #[allow(dead_code)]
@@ -1933,6 +1934,14 @@ fn certified_closure_with_limit(
             ReasoningProfile::OwlRl,
         )
         .map_err(|e| OntologyPlanError::Reasoning(e.to_string()))?;
+    certify_closure(cert)
+}
+
+/// Consumer-side gate: a certificate carrying either explicit truncation
+/// signal must never escape `certified_closure_with_limit` as a success.
+fn certify_closure(
+    cert: MaterializationCertificate,
+) -> Result<MaterializationCertificate, OntologyPlanError> {
     if let Some(err) = closure_truncation_error(&cert) {
         return Err(err);
     }
@@ -2333,21 +2342,20 @@ mod tests {
         // and the exact consumer message is asserted.
         const EXACT: &str = "OWL-RL materialization truncated: closure incomplete";
 
-        match closure_truncation_error(&cert_with_flags(true, false)) {
-            Some(OntologyPlanError::Reasoning(msg)) => assert_eq!(msg, EXACT),
+        match certify_closure(cert_with_flags(true, false)) {
+            Err(OntologyPlanError::Reasoning(msg)) => assert_eq!(msg, EXACT),
             other => panic!("truncated=true must fail closed, got {other:?}"),
         }
-        match closure_truncation_error(&cert_with_flags(false, true)) {
-            Some(OntologyPlanError::Reasoning(msg)) => assert_eq!(msg, EXACT),
+        match certify_closure(cert_with_flags(false, true)) {
+            Err(OntologyPlanError::Reasoning(msg)) => assert_eq!(msg, EXACT),
             other => panic!("audit_work_budget_exhausted=true must fail closed, got {other:?}"),
         }
-        assert!(
-            closure_truncation_error(&cert_with_flags(false, false)).is_none(),
-            "a complete closure must pass the guard"
-        );
+        let complete = certify_closure(cert_with_flags(false, false))
+            .expect("a complete closure must pass the guard");
+        assert!(!complete.truncated && !complete.audit_work_budget_exhausted);
         // Dual flag: still exactly one Reasoning error.
-        match closure_truncation_error(&cert_with_flags(true, true)) {
-            Some(OntologyPlanError::Reasoning(msg)) => assert_eq!(msg, EXACT),
+        match certify_closure(cert_with_flags(true, true)) {
+            Err(OntologyPlanError::Reasoning(msg)) => assert_eq!(msg, EXACT),
             other => panic!("dual flag must fail closed, got {other:?}"),
         }
     }

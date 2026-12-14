@@ -59,7 +59,7 @@ only the real ones, and pin each with a discriminating test.
       provenance message
       `stale_after must be an RFC3339 timestamp or a non-negative Unix epoch`.
       The rejecting oracle is the provenance parser
-      (`src/rdf/provenance.rs:444-453`); `StaleAfterPropertyShape` is not attached
+      (`src/rdf/provenance.rs:463-481`); `StaleAfterPropertyShape` is not attached
       to a targeted node shape, so no W3C-shape claim is made.
 - [x] Step 5: Marker-predicate half of `#731` is not confirmed in source; no
       speculative change.
@@ -81,7 +81,7 @@ only the real ones, and pin each with a discriminating test.
 
 - [x] Step 1: Verify - `certified_closure_with_limit` fail-closes on
       `cert.truncated || cert.audit_work_budget_exhausted`
-      (`src/rdf/ontology.rs:1931-1935`); `#782` sets `truncated` on audit-budget
+      (`src/rdf/ontology.rs:1925-1939`); `#782` sets `truncated` on audit-budget
       exhaustion (`src/rdf/reasoning.rs:3658-3660`).
 - [x] Step 2: GREEN - `closure_truncation_error` checks both explicit flags;
       `truncation_guard_fails_closed_on_each_explicit_flag` constructs
@@ -95,7 +95,7 @@ only the real ones, and pin each with a discriminating test.
 **Files:** none
 
 - [x] Step 1: F3 - `MaterializationCertificate` exposes `truncated` and
-      `audit_work_budget_exhausted` (`src/rdf/reasoning.rs:774-781`), populated
+      `audit_work_budget_exhausted` (`src/rdf/reasoning.rs:774-779`), populated
       across bounded phases (`3603-3725`); no `fuel_exhausted` symbol remains.
 - [x] Step 2: F5 - `verify_step_schema` is a coarse schema gate by design;
       `verify_persisted_certificate` re-derives every step with `audit_step` and

@@ -1721,9 +1721,17 @@ ns:CriticalityShape a sh:NodeShape ;
                 "unusable source {unusable} must be omitted: {ttl}"
             );
             let v = validate_memory(&payload);
+            // Both rejection paths must survive per shape: the legacy
+            // supply-vs-fix message and the W3C minCount message.
             assert!(
-                v.iter().any(|x| x.field == "metadata.source"),
-                "unusable source {unusable} must be rejected: {v:?}"
+                v.iter().any(|x| x.field == "metadata.source"
+                    && x.why == "source must be non-blank for a rule"),
+                "unusable source {unusable} must keep the legacy rejection: {v:?}"
+            );
+            assert!(
+                v.iter().any(|x| x.field == "metadata.source"
+                    && x.why.contains("source is required for a rule")),
+                "unusable source {unusable} must keep the W3C rejection: {v:?}"
             );
         }
 
@@ -1853,9 +1861,10 @@ ns:CriticalityShape a sh:NodeShape ;
 
     #[test]
     fn stale_after_projection_matrix_is_explicit() {
-        // R4: every JSON arm is pinned: projected arms emit one typed triple,
-        // fall-through arms omit it. Omission is only safe for malformed values
-        // because the provenance validator still rejects them.
+        // R4: every JSON arm that reaches the emitter is pinned: projected arms
+        // emit one typed triple, fall-through arms omit it. Omission is only
+        // safe for malformed values because the provenance validator still
+        // rejects them.
         let payload = |value: serde_json::Value| MemoryPayload {
             content: "f".to_string(),
             user_id: "u".to_string(),
@@ -1865,18 +1874,49 @@ ns:CriticalityShape a sh:NodeShape ;
             location_lines: "".to_string(),
             metadata: json!({ "stale_after": value }),
         };
-        for (value, expected) in [
-            (json!("2026-01-01T00:00:00Z"), "\"2026-01-01T00:00:00Z\""),
-            (json!("1767225600"), "\"1767225600\""),
-            (json!(-5), "\"-5\"^^xsd:integer"),
-            (json!(42), "\"42\"^^xsd:integer"),
-            (json!(1.5), "\"1.5\"^^xsd:decimal"),
+        // Trailing boundary: `ns:stale_after "1767225600" .` cannot be
+        // satisfied by the mis-typed `"1767225600"^^xsd:integer .`.
+        const MALFORMED: &str =
+            "stale_after must be an RFC3339 timestamp or a non-negative Unix epoch";
+        for (value, expected, accepted) in [
+            (
+                json!("2026-01-01T00:00:00Z"),
+                "\"2026-01-01T00:00:00Z\"",
+                true,
+            ),
+            (json!("1767225600"), "\"1767225600\"", true),
+            (json!(42), "\"42\"^^xsd:integer", true),
+            (json!(-5), "\"-5\"^^xsd:integer", false),
+            (json!(1.5), "\"1.5\"^^xsd:decimal", false),
+            // f64 Display drops the fractional zero: 42.0 renders as "42".
+            (json!(42.0), "\"42\"^^xsd:decimal", false),
+            (json!("not-a-timestamp"), "\"not-a-timestamp\"", false),
+            (json!(""), "\"\"", false),
+            (
+                json!(u64::MAX),
+                "\"18446744073709551615\"^^xsd:integer",
+                false,
+            ),
         ] {
-            let ttl = project_memory_payload_to_turtle(&payload(value.clone()));
+            let p = payload(value.clone());
+            let ttl = project_memory_payload_to_turtle(&p);
             assert!(
-                ttl.contains(&format!("ns:stale_after {expected}")),
-                "{value} must project as {expected}: {ttl}"
+                ttl.contains(&format!("ns:stale_after {expected} .")),
+                "{value} must project as {expected} with a trailing boundary: {ttl}"
             );
+            let v = validate_memory(&p);
+            if accepted {
+                assert!(
+                    !v.iter().any(|x| x.field == "stale_after"),
+                    "{value} must be accepted: {v:?}"
+                );
+            } else {
+                assert!(
+                    v.iter()
+                        .any(|x| x.field == "stale_after" && x.why == MALFORMED),
+                    "{value} must be rejected with the exact provenance message: {v:?}"
+                );
+            }
         }
         for value in [json!(null), json!(true), json!(["a"]), json!({"k": "v"})] {
             let p = payload(value.clone());
