@@ -9,6 +9,11 @@
 pub struct PrecheckSummary {
     pub declared_targets: Vec<String>,
     pub raw_declared_targets: Vec<String>,
+    /// How many active source pointers the stable snapshot pinned. Zero means
+    /// generation pinning was inapplicable for this namespace (an explicit
+    /// "checked, no active sources"), not that the check was skipped: a store
+    /// that cannot answer the snapshot fails the precheck with an error.
+    pub pinned_sources: usize,
 }
 
 /// Full AC4 pass over one namespace before completion: normalize declared
@@ -41,6 +46,7 @@ pub async fn normalize_and_precheck_namespace(
     const MAX_GENERATION_BRACKET_ATTEMPTS: usize = 8;
     let mut memories = None;
     let mut active_generations = None;
+    let mut pinned_sources = 0usize;
     for _ in 0..MAX_GENERATION_BRACKET_ATTEMPTS {
         // Snapshot rows are sorted by the store reader; sort defensively so
         // equality stays order-independent rather than depending on the
@@ -61,6 +67,7 @@ pub async fn normalize_and_precheck_namespace(
         gen_after.sort();
         if gen_before == gen_after {
             memories = Some(rows);
+            pinned_sources = gen_after.len();
             active_generations = Some(
                 gen_after
                     .into_iter()
@@ -106,6 +113,7 @@ pub async fn normalize_and_precheck_namespace(
     Ok(PrecheckSummary {
         declared_targets: summary.declared_targets,
         raw_declared_targets: summary.raw_declared_targets,
+        pinned_sources,
     })
 }
 
@@ -245,6 +253,46 @@ mod tests {
         assert!(
             err.contains("generation set unstable"),
             "expected distinct unstable-generation error, got: {err}"
+        );
+    }
+
+    /// An explicit empty snapshot is an APPLICABLE answer ("checked, none"),
+    /// not a silent skip: the precheck succeeds and reports zero pinned
+    /// sources, so a caller can tell it apart from a store that could not
+    /// answer at all.
+    #[tokio::test]
+    async fn precheck_reports_an_explicit_empty_snapshot_as_inapplicable() {
+        let mock = crate::guard::testkit::MockStore::new();
+        mock.set_active_generation_snapshot_seq(vec![Vec::new(), Vec::new()]);
+        let store: &dyn crate::traits::VectorStore = &mock;
+        let summary = normalize_and_precheck_namespace(store, "ns")
+            .await
+            .expect("an empty snapshot is an answer, not a failure");
+        assert_eq!(
+            summary.pinned_sources, 0,
+            "the summary says the pinning was inapplicable instead of hiding it"
+        );
+        assert_eq!(
+            mock.active_generation_snapshot_seq_remaining(),
+            0,
+            "both bracket reads really happened (the empty answer was not cached or skipped)"
+        );
+    }
+
+    /// The other side of the same distinction: a store that cannot report the
+    /// snapshot blocks the precheck with its error. It must never degrade to
+    /// an empty set, which would pass the bracket vacuously.
+    #[tokio::test]
+    async fn precheck_blocks_when_the_store_cannot_report_the_snapshot() {
+        let mock = crate::guard::testkit::MockStore::new();
+        mock.set_active_generation_snapshot_fails(true);
+        let store: &dyn crate::traits::VectorStore = &mock;
+        let error = normalize_and_precheck_namespace(store, "ns")
+            .await
+            .expect_err("an unanswerable snapshot must block, not pass vacuously");
+        assert!(
+            error.contains("active_generation_snapshot configured to fail"),
+            "the error names the unavailable snapshot: {error}"
         );
     }
 

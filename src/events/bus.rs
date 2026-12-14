@@ -122,6 +122,12 @@ impl VectorStore for StoreNotAttached {
     async fn init(&self, _namespace: &str) -> anyhow::Result<()> {
         Err(Self::err())
     }
+    async fn active_generation_snapshot(
+        &self,
+        _namespace: &str,
+    ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+        Err(Self::err())
+    }
     async fn upsert(
         &self,
         _namespace: &str,
@@ -2120,6 +2126,12 @@ mod tests {
     #[async_trait]
     impl VectorStore for RecordingStore {
         async fn init(&self, _namespace: &str) -> anyhow::Result<()> {
+            Err(anyhow!("recording store: unused by this test"))
+        }
+        async fn active_generation_snapshot(
+            &self,
+            _namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
             Err(anyhow!("recording store: unused by this test"))
         }
         async fn upsert(

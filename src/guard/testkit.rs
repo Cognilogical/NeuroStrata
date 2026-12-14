@@ -14,7 +14,7 @@ use crate::traits::{
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// One stored row: the namespace it belongs to, its id, its vector, its payload.
@@ -65,6 +65,16 @@ pub struct MockStore {
     /// Optional scripted row-pinned snapshots consumed one per
     /// `active_generation_snapshot` call (ABA-safe bracket tests).
     active_generation_snapshot_sequence: Mutex<std::collections::VecDeque<Vec<(String, u64, u64)>>>,
+    /// The last generation set the unscripted fallback observed, and how many
+    /// changes it has seen: the fallback's publication version is that change
+    /// count, never the generation value. A constant set is stable; a scripted
+    /// A→B→A flip bumps the version and fails the bracket, while a publish the
+    /// generation set cannot see still needs exact scripted rows.
+    last_snapshot_generations: Mutex<Option<HashSet<u64>>>,
+    snapshot_change_count: AtomicU64,
+    /// Toggle to make `active_generation_snapshot` fail as an unsupported or
+    /// corrupt store does.
+    snapshot_fails: Mutex<bool>,
 }
 
 impl MockStore {
@@ -83,6 +93,9 @@ impl MockStore {
             active_generations: Mutex::new(HashSet::new()),
             active_generations_sequence: Mutex::new(std::collections::VecDeque::new()),
             active_generation_snapshot_sequence: Mutex::new(std::collections::VecDeque::new()),
+            last_snapshot_generations: Mutex::new(None),
+            snapshot_change_count: AtomicU64::new(0),
+            snapshot_fails: Mutex::new(false),
         }
     }
 
@@ -116,6 +129,12 @@ impl MockStore {
             .active_generation_snapshot_sequence
             .lock()
             .expect("mock store lock") = seq.into();
+    }
+
+    /// Make `active_generation_snapshot` fail, as a store that cannot report
+    /// the row-pinned snapshot (or one with a corrupt stamp) does.
+    pub fn set_active_generation_snapshot_fails(&self, fails: bool) {
+        *self.snapshot_fails.lock().expect("mock store lock") = fails;
     }
 
     /// Remaining scripted snapshot answers (0 means the full scripted ABA
@@ -492,6 +511,11 @@ impl VectorStore for MockStore {
         &self,
         _namespace: &str,
     ) -> Result<Vec<(String, u64, u64)>> {
+        if *self.snapshot_fails.lock().expect("mock store lock") {
+            return Err(anyhow::anyhow!(
+                "MockStore active_generation_snapshot configured to fail"
+            ));
+        }
         if let Some(scripted) = self
             .active_generation_snapshot_sequence
             .lock()
@@ -500,13 +524,27 @@ impl VectorStore for MockStore {
         {
             return Ok(scripted);
         }
-        // Fallback for tests that only script the generation set: derive a
-        // positive version from the generation so a row never looks corrupt.
-        // ABA-sensitive tests script exact snapshot rows instead.
+        // Fallback for tests that only script the generation set: the
+        // publication version is the number of observed generation-set
+        // changes, not the generation value. A constant set stays stable (the
+        // bracket passes); a scripted A→B→A flip bumps the version and is
+        // caught. A publish that leaves the generation set unchanged must
+        // script exact snapshot rows instead.
         let gens = self.active_generations(_namespace).await?;
+        let version = {
+            let mut last = self
+                .last_snapshot_generations
+                .lock()
+                .expect("mock store lock");
+            if last.as_ref() != Some(&gens) {
+                *last = Some(gens.clone());
+                self.snapshot_change_count.fetch_add(1, Ordering::SeqCst);
+            }
+            self.snapshot_change_count.load(Ordering::SeqCst) + 1
+        };
         let mut out: Vec<(String, u64, u64)> = gens
             .into_iter()
-            .map(|g| (String::new(), g, g.max(1)))
+            .map(|g| (String::new(), g, version))
             .collect();
         out.sort();
         Ok(out)

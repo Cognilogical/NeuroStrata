@@ -29,7 +29,9 @@ use crate::events::{
 use crate::traits::MemoryPayload;
 use async_trait::async_trait;
 use serde_json::json;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// The `memory_type` that marks a row as a guard audit record rather than a
 /// memory, so a reader can find the trail without guessing from the content.
@@ -75,6 +77,10 @@ pub struct GuardEventLog {
     /// row is the durable half; the counter is the countable half, so an
     /// operator can see a drop happened even before scanning the store.
     namespace_mismatch_drops: AtomicU64,
+    /// Evidence ids already counted by this instance. A retry on the counting
+    /// instance must not count twice, while a fresh instance replaying a
+    /// crash-after-append delivery must count the durable row it finds.
+    counted_drops: Mutex<HashSet<String>>,
 }
 
 impl GuardEventLog {
@@ -84,6 +90,15 @@ impl GuardEventLog {
         Self {
             dimensions,
             namespace_mismatch_drops: AtomicU64::new(0),
+            counted_drops: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Count one durable drop evidence row at most once per instance.
+    fn count_drop(&self, id: &str) {
+        let mut counted = self.counted_drops.lock().expect("counted drops lock");
+        if counted.insert(id.to_string()) {
+            self.namespace_mismatch_drops.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -142,13 +157,18 @@ impl GuardEventLog {
             .await
         {
             Ok(()) => {
-                self.namespace_mismatch_drops.fetch_add(1, Ordering::SeqCst);
+                self.count_drop(&id);
                 Ok(())
             }
             Err(error) => match ctx.store.get(namespace, &id).await {
                 Ok(Some((_, found))) if same_payload(&found, &payload, GUARD_EVENT_DROP_TYPE) => {
                     // The row was already committed by an earlier attempt whose
-                    // append was abandoned; ack without double counting.
+                    // append was abandoned (the crash-after-append replay). The
+                    // durable row is the drop: count it on this instance too,
+                    // or the counter reports 0 while the evidence exists. The
+                    // counted-id set keeps a retry on the counting instance
+                    // from counting the same row twice.
+                    self.count_drop(&id);
                     Ok(())
                 }
                 _ => Err(error),
@@ -1572,6 +1592,40 @@ mod tests {
             .expect("the context namespace is readable");
         assert_eq!(rows.len(), 1, "one evidence row, no audit row");
         assert_eq!(rows[0].payload.memory_type, GUARD_EVENT_DROP_TYPE);
+    }
+
+    /// The crash-after-append replay: an earlier attempt committed the evidence
+    /// row but its append reported an error. A fresh instance replays the same
+    /// delivery, the append refuses the existing id, the read-back matches --
+    /// and the drop must still be counted. Reporting 0 while the durable row
+    /// exists is a lie an operator cannot debug.
+    #[tokio::test]
+    async fn a_replayed_drop_evidence_append_counts_the_drop_once() {
+        let store = crate::guard::testkit::MockStore::new();
+        let delivery = audit_delivery(77, 44);
+        let ts = 1_700_000_000;
+        let pulse = guarded("pulse-ns", "trace-drop");
+        let token = RecursionToken::root();
+
+        let first = GuardEventLog::new(TEST_DIMENSIONS);
+        let ctx = SubscriberContext::new(&store, "context-ns", ts);
+        crate::events::with_delivery(Some(delivery), first.handle(&pulse, &token, &ctx))
+            .await
+            .expect("the first delivery records the evidence");
+        assert_eq!(first.namespace_mismatch_drops(), 1);
+
+        // Same delivery, same stamp: the evidence id and payload are identical,
+        // so the append now fails on the existing row and the replay acks.
+        let replay = GuardEventLog::new(TEST_DIMENSIONS);
+        let ctx = SubscriberContext::new(&store, "context-ns", ts);
+        crate::events::with_delivery(Some(delivery), replay.handle(&pulse, &token, &ctx))
+            .await
+            .expect("the replay of committed evidence is acked");
+        assert_eq!(
+            replay.namespace_mismatch_drops(),
+            1,
+            "the durable evidence row proves the drop happened, even though this append failed"
+        );
     }
 
     /// The evidence is the ack's precondition: when the store cannot take it,

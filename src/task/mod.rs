@@ -17639,6 +17639,12 @@ exit 0
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
         }
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.inner.active_generation_snapshot(namespace).await
+        }
         async fn upsert(
             &self,
             namespace: &str,
@@ -27189,6 +27195,12 @@ exit 0
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
         }
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.inner.active_generation_snapshot(namespace).await
+        }
         async fn upsert(
             &self,
             namespace: &str,
@@ -27301,6 +27313,12 @@ exit 0
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
         }
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.inner.active_generation_snapshot(namespace).await
+        }
         async fn upsert(
             &self,
             namespace: &str,
@@ -27409,6 +27427,12 @@ exit 0
     impl VectorStore for GatedFilterStore {
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
+        }
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.inner.active_generation_snapshot(namespace).await
         }
         async fn upsert(
             &self,
@@ -33089,6 +33113,12 @@ exit 0
         impl VectorStore for RegistryRaceStore {
             async fn init(&self, namespace: &str) -> anyhow::Result<()> {
                 self.inner.init(namespace).await
+            }
+            async fn active_generation_snapshot(
+                &self,
+                namespace: &str,
+            ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+                self.inner.active_generation_snapshot(namespace).await
             }
             async fn upsert(
                 &self,

@@ -3622,6 +3622,15 @@ mod tests {
         async fn init(&self, _namespace: &str) -> anyhow::Result<()> {
             Ok(())
         }
+        async fn active_generation_snapshot(
+            &self,
+            _namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            // This double models no ingestion generations at all, so the
+            // applicable answer is an explicit empty snapshot ("checked,
+            // none") -- not a synthesized version-0 row.
+            Ok(Vec::new())
+        }
         async fn upsert(
             &self,
             namespace: &str,

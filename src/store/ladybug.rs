@@ -9733,8 +9733,13 @@ fn active_generations_checked(
 /// Row-pinned active-generation snapshot for ABA-safe bracketing.
 ///
 /// Returns sorted `(source_key, active_generation, publication_version)` rows.
-/// `publication_version` changes on every publication, so an A→B→A flip that
-/// restores the same active generation number is still detected.
+/// `publication_version` changes on every write that moves the IngestGeneration
+/// active pointer (publish, advance CAS, rollback/abort restore, and a recovery
+/// advance that actually moves it), so an A→B→A flip that restores the same
+/// active generation number is still detected. A recovery pass that only
+/// reconciles leftovers moves the legacy alias and quarantines bare rows, not
+/// this pointer, so it leaves the stamp alone -- the claim is scoped to the
+/// snapshot pointer, not to every write the publication path makes.
 fn active_generation_snapshot_of(
     conn: &Connection,
     namespace: &str,
@@ -19611,12 +19616,17 @@ impl VectorStore for LadybugStore {
                 }
             }
             // Backfill the publication stamp for pointer rows that predate the
-            // column: a snapshot reader now fails closed on a missing stamp,
-            // so legacy rows get the first version instead of a silent zero.
+            // column (NULL) or carry a corrupt one (0/negative): the snapshot
+            // reader fails closed on any nonpositive stamp, so both become the
+            // first version instead of leaving the store permanently unreadable.
+            // A failed backfill is not a note: the store stays unreadable to
+            // every bracket, so say it loudly.
             if let Err(e) = conn.query(
-                "MATCH (g:IngestGeneration) WHERE g.publication_version IS NULL SET g.publication_version = 1",
+                "MATCH (g:IngestGeneration) WHERE g.publication_version IS NULL OR g.publication_version <= 0 SET g.publication_version = 1",
             ) {
-                tracing::debug!("publication_version backfill note: {e}");
+                tracing::warn!(
+                    "publication_version backfill failed; generation-bracketed reads will fail closed until it succeeds: {e}"
+                );
             }
 
             let create_metric_table = "CREATE NODE TABLE MemoryMetric (id STRING, namespace STRING, kind STRING, name STRING, ts INT64, value DOUBLE, labels STRING, PRIMARY KEY (id))";
@@ -60262,6 +60272,66 @@ mod store_migration {
         );
     }
 
+    /// The claim is scoped to the IngestGeneration pointer: a recovery that
+    /// only RECONCILES leftovers (the flip is already durable) moves the
+    /// legacy alias and quarantines bare rows, but not the snapshot pointer,
+    /// so the stamp stays put. Without this evidence the claim "every pointer
+    /// move bumps the stamp" could only be read as covering reconcile too.
+    #[tokio::test]
+    async fn recovery_reconcile_without_a_pointer_move_keeps_the_publication_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("generations.lbug");
+        let fixture = publication_fixture(&db).await;
+        let _faults = FaultGuard::arm(
+            &fixture.store,
+            &[
+                fault_injection::Fault::PublicationReconcile,
+                fault_injection::Fault::JournalRollback,
+            ],
+        );
+        fixture
+            .store
+            .publish_generation("alpha", "source-a", fixture.second)
+            .await
+            .expect_err("the reconciliation and the journal rollback fail");
+        drop(_faults);
+        assert_eq!(
+            fixture.pointer_value("active_generation").await,
+            Some(fixture.second as i64),
+            "the flip is durable: recovery will reconcile, not advance"
+        );
+        let version_before = fixture
+            .pointer_value("publication_version")
+            .await
+            .expect("the pointer carries a stamp");
+
+        drop(fixture.store);
+        let store = LadybugStore::for_testing(&db, DIMS).unwrap();
+        store
+            .init("alpha")
+            .await
+            .expect("recovery reconciles the interrupted publication");
+        assert_eq!(
+            alias_target(&store, "alpha::src/b.rs").await.as_deref(),
+            Some(fixture.second_row.as_str()),
+            "the reconcile leg really ran and repointed the legacy alias"
+        );
+        let version_after = stored_int(
+            &store,
+            format!(
+                "MATCH (g:IngestGeneration {{id: '{}'}}) RETURN g.publication_version",
+                fixture.pointer
+            ),
+            0,
+        )
+        .await
+        .expect("the reconciled pointer carries a stamp");
+        assert_eq!(
+            version_after, version_before,
+            "no snapshot pointer move, no stamp bump: the claim is scoped to IngestGeneration"
+        );
+    }
+
     /// `#M1`: a selective bare-row rollback failure with a SUCCESSFUL alias
     /// delete leaves a heterogeneous partial state — the bare row stays in
     /// `__neurostrata_migration_quarantine_408_b76e9591` while the alias this
@@ -60526,7 +60596,7 @@ mod store_migration {
     async fn active_generation_snapshot_fails_closed_on_a_corrupt_version() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("generations.lbug");
-        let store = LadybugStore::for_testing(&db, DIMS).unwrap();
+        let mut store = LadybugStore::for_testing(&db, DIMS).unwrap();
         store.init("alpha").await.unwrap();
         let source = "source-a";
         let first = store.begin_generation("alpha", source).await.unwrap();
@@ -60563,25 +60633,76 @@ mod store_migration {
             );
         }
 
-        // A legacy row (NULL stamp) becomes readable again after the explicit
-        // migration backfill.
-        let pointer = pointer.clone();
+        // A legacy row (NULL stamp) or a corrupt one (0) becomes readable again
+        // after the explicit migration backfill: the reader fails closed on
+        // both, so both must be repaired, not only NULL.
+        for corrupt in ["NULL", "0"] {
+            let pointer = pointer.clone();
+            store
+                .with_conn(move |conn| {
+                    conn.query(&format!(
+                        "MATCH (g:IngestGeneration {{id: '{pointer}'}}) SET g.publication_version = {corrupt}"
+                    ))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            drop(store);
+            store = LadybugStore::for_testing(&db, DIMS).unwrap();
+            store.init("alpha").await.unwrap();
+            assert_eq!(
+                store.active_generation_snapshot("alpha").await.unwrap(),
+                vec![(source.to_string(), first, 1)],
+                "the migration backfills a legacy {corrupt} stamp to the first version"
+            );
+        }
+    }
+
+    /// A corrupt source is never silently dropped from a mixed snapshot: with
+    /// one healthy pointer and one corrupt one, the whole snapshot errors and
+    /// names the bad source. Skipping it would hide a source from the bracket
+    /// and let the doctor classify against an incomplete generation set.
+    #[tokio::test]
+    async fn active_generation_snapshot_never_skips_a_corrupt_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("generations.lbug");
+        let store = LadybugStore::for_testing(&db, DIMS).unwrap();
+        store.init("alpha").await.unwrap();
+        for source in ["source-a", "source-b"] {
+            let generation = store.begin_generation("alpha", source).await.unwrap();
+            store
+                .publish_generation("alpha", source, generation)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .active_generation_snapshot("alpha")
+                .await
+                .unwrap()
+                .len(),
+            2,
+            "both sources are pinned before the corruption"
+        );
+        let corrupt_pointer =
+            escape_ladybug_string(&crate::parser::ingest::generation_key("alpha", "source-b"));
         store
             .with_conn(move |conn| {
                 conn.query(&format!(
-                    "MATCH (g:IngestGeneration {{id: '{pointer}'}}) SET g.publication_version = NULL"
+                    "MATCH (g:IngestGeneration {{id: '{corrupt_pointer}'}}) SET g.publication_version = 0"
                 ))?;
                 Ok(())
             })
             .await
             .unwrap();
-        drop(store);
-        let store = LadybugStore::for_testing(&db, DIMS).unwrap();
-        store.init("alpha").await.unwrap();
-        assert_eq!(
-            store.active_generation_snapshot("alpha").await.unwrap(),
-            vec![(source.to_string(), first, 1)],
-            "the migration backfills a legacy stamp to the first version"
+        let error = store
+            .active_generation_snapshot("alpha")
+            .await
+            .expect_err("a corrupt source fails the whole snapshot");
+        let message = error.to_string();
+        assert!(
+            message.contains("source-b") && message.contains("publication_version"),
+            "the error names the corrupt source and column: {message}"
         );
     }
 
