@@ -8967,7 +8967,14 @@ pub async fn handle_task_complete(
     let complete_lock = claim_lock(&effective_id);
     let _complete_guard = complete_lock.lock().await;
 
-    precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
+    let precheck_before = precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
+    // The precheck is the gate; its stable-snapshot census is diagnostic here.
+    // The commit-time pass below is the one the reply reports, because it is
+    // the snapshot the atomic write is validated against.
+    tracing::debug!(
+        "AC4 precheck before task load pinned {} source pointer(s)",
+        precheck_before.pinned_sources
+    );
 
     let (task, vector) = load_task(&store, &namespace, &id).await?;
     let id = task.id.clone();
@@ -10034,7 +10041,8 @@ pub async fn handle_task_complete(
     // Re-normalize and revalidate namespace targets immediately before the
     // atomic completion commit so any concurrent ingest or rule write that
     // landed while building the completion batch cannot bypass AC4.
-    precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
+    let precheck_at_commit =
+        precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
 
     // P2-1: AC4 recheck immediately before the atomic commit. No write lock
     // is taken here: existence/activity of every referenced own-namespace
@@ -10536,6 +10544,18 @@ pub async fn handle_task_complete(
         );
     }
     reply["waiting_memories"] = json!(waiting);
+    // Caller-visible AC4 census: the commit-time precheck's stable snapshot
+    // pinned this many source pointers. Zero is an explicit "inapplicable"
+    // answer (checked, no active sources), never a skipped check -- a store
+    // that cannot answer the snapshot blocks before this reply exists.
+    reply["ac4_precheck"] = json!({
+        "pinned_sources": precheck_at_commit.pinned_sources,
+        "generation_pinning": if precheck_at_commit.pinned_sources == 0 {
+            "inapplicable"
+        } else {
+            "pinned"
+        },
+    });
     reply["learning_hook"] = serde_json::to_value(&learning_report)
         .unwrap_or_else(|_| json!({ "errors": ["serialize learning hook report"] }));
     if !registry_warnings.is_empty() {
@@ -15135,6 +15155,36 @@ exit 0
         let parsed: Value = serde_json::from_str(&reply)
             .unwrap_or_else(|e| panic!("create failed: {} -- {}", reply, e));
         parsed["id"].as_str().expect("id").to_string()
+    }
+
+    /// A memory that declares `extracted_from: [task_id]`, so Lock 2 sees the
+    /// extraction edge already present and the completion can proceed without
+    /// passing new memory content.
+    async fn seed_extraction_edge(
+        store: &Arc<dyn VectorStore>,
+        namespace: &str,
+        task_id: &str,
+    ) -> String {
+        let mem_id = uuid::Uuid::new_v4().to_string();
+        let vector = StubEmbedder.embed("the lesson").await.unwrap();
+        store
+            .upsert(
+                namespace,
+                &mem_id,
+                vector,
+                MemoryPayload {
+                    content: "the lesson".to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "extracted_from": [task_id] }),
+                },
+            )
+            .await
+            .unwrap();
+        mem_id
     }
 
     /// The trimmed context keeps every key, cuts each memory row to id,
@@ -26072,6 +26122,110 @@ exit 0
         assert_eq!(status_of(&store, "MyProj", &id).await, Status::Done);
     }
 
+    /// The completion reply must carry the precheck's pinned-source count, so
+    /// an explicit empty snapshot is visible as inapplicable to the caller,
+    /// not only inside the precheck function.
+    #[tokio::test]
+    async fn task_complete_reply_reports_an_explicit_empty_snapshot_as_inapplicable() {
+        let real = store_with_namespace("MyProj").await;
+        let id = create_task(&real, "MyProj", "the work", 2).await;
+        claim(&real, &id).await;
+        seed_extraction_edge(&real, "MyProj", &id).await;
+
+        let store: Arc<dyn VectorStore> = Arc::new(SnapshotScriptStore::new(
+            real.clone(),
+            SnapshotAnswer::Fixed(Vec::new()),
+        ));
+        let reply = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "reason": "lesson extracted" }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("an explicit empty snapshot is inapplicable, not blocking");
+
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed["ac4_precheck"]["pinned_sources"], json!(0));
+        assert_eq!(
+            parsed["ac4_precheck"]["generation_pinning"],
+            json!("inapplicable")
+        );
+        assert_eq!(status_of(&real, "MyProj", &id).await, Status::Done);
+    }
+
+    /// A non-empty snapshot reports how many source pointers it pinned.
+    #[tokio::test]
+    async fn task_complete_reply_reports_the_pinned_source_count() {
+        let real = store_with_namespace("MyProj").await;
+        let id = create_task(&real, "MyProj", "the work", 2).await;
+        claim(&real, &id).await;
+        seed_extraction_edge(&real, "MyProj", &id).await;
+
+        let store: Arc<dyn VectorStore> = Arc::new(SnapshotScriptStore::new(
+            real.clone(),
+            SnapshotAnswer::Fixed(vec![
+                ("src/a.rs".to_string(), 3, 7),
+                ("src/b.rs".to_string(), 4, 9),
+            ]),
+        ));
+        let reply = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "reason": "lesson extracted" }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("a stable non-empty snapshot passes");
+
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed["ac4_precheck"]["pinned_sources"], json!(2));
+        assert_eq!(
+            parsed["ac4_precheck"]["generation_pinning"],
+            json!("pinned")
+        );
+        assert_eq!(status_of(&real, "MyProj", &id).await, Status::Done);
+    }
+
+    /// A store that cannot answer the snapshot still blocks completion, and
+    /// the error names the cause instead of being swallowed.
+    #[tokio::test]
+    async fn task_complete_blocks_when_the_snapshot_cannot_be_answered() {
+        let real = store_with_namespace("MyProj").await;
+        let id = create_task(&real, "MyProj", "the work", 2).await;
+        claim(&real, &id).await;
+        seed_extraction_edge(&real, "MyProj", &id).await;
+
+        let store: Arc<dyn VectorStore> = Arc::new(SnapshotScriptStore::new(
+            real.clone(),
+            SnapshotAnswer::Fail("snapshot unavailable for the test".to_string()),
+        ));
+        let err = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "reason": "lesson extracted" }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect_err("an unanswerable snapshot must block completion");
+
+        assert!(
+            err.contains("snapshot unavailable for the test"),
+            "the block names the snapshot error: {err}"
+        );
+        assert_eq!(
+            status_of(&real, "MyProj", &id).await,
+            Status::InProgress,
+            "a blocked completion changes nothing"
+        );
+    }
+
     /// Lock 2 (Path 2): linking a retired or superseded memory must not satisfy extraction.
     #[tokio::test]
     async fn task_complete_rejects_retired_or_superseded_linked_memory() {
@@ -27295,6 +27449,151 @@ exit 0
     }
 
     impl crate::traits::AsAny for SlowGetStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// What a [`SnapshotScriptStore`] answers for every active-generation
+    /// snapshot read: a fixed row-pinned set, or the error a store that cannot
+    /// answer the contract returns.
+    enum SnapshotAnswer {
+        Fixed(Vec<(String, u64, u64)>),
+        Fail(String),
+    }
+
+    /// Wraps a real store and scripts `active_generation_snapshot`, so a
+    /// completion test can tell an explicit empty snapshot (inapplicable)
+    /// from a non-empty one and from a store that cannot answer at all.
+    /// Everything else delegates, keeping the task machinery real.
+    struct SnapshotScriptStore {
+        inner: Arc<dyn VectorStore>,
+        answer: std::sync::Mutex<SnapshotAnswer>,
+    }
+
+    impl SnapshotScriptStore {
+        fn new(inner: Arc<dyn VectorStore>, answer: SnapshotAnswer) -> Self {
+            Self {
+                inner,
+                answer: std::sync::Mutex::new(answer),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VectorStore for SnapshotScriptStore {
+        async fn init(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.init(namespace).await
+        }
+        async fn active_generation_snapshot(
+            &self,
+            _namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            match &*self.answer.lock().expect("snapshot answer lock") {
+                SnapshotAnswer::Fixed(rows) => Ok(rows.clone()),
+                SnapshotAnswer::Fail(message) => Err(anyhow::anyhow!("{message}")),
+            }
+        }
+        async fn upsert(
+            &self,
+            namespace: &str,
+            id: &str,
+            vector: Vec<f32>,
+            payload: MemoryPayload,
+        ) -> anyhow::Result<crate::traits::UpsertReport> {
+            self.inner.upsert(namespace, id, vector, payload).await
+        }
+        async fn search(
+            &self,
+            namespace: &str,
+            vector: Vec<f32>,
+            limit: usize,
+            include_tasks: bool,
+            include_archived: bool,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner
+                .search(namespace, vector, limit, include_tasks, include_archived)
+                .await
+        }
+        async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.delete(namespace, id).await
+        }
+        async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.clear_ingested(namespace).await
+        }
+        async fn relink_edges(&self, namespace: &str, source_key: &str) -> anyhow::Result<usize> {
+            self.inner.relink_edges(namespace, source_key).await
+        }
+        async fn list(
+            &self,
+            namespace: &str,
+            user_id: Option<&str>,
+            memory_type: Option<&str>,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list(namespace, user_id, memory_type).await
+        }
+        async fn get(
+            &self,
+            namespace: &str,
+            id: &str,
+        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+            self.inner.get(namespace, id).await
+        }
+        async fn relocate(
+            &self,
+            id: &str,
+            from: &str,
+            to: &str,
+        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+            self.inner.relocate(id, from, to).await
+        }
+        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            self.inner.list_namespaces().await
+        }
+        async fn export_graph(
+            &self,
+            include_retired: bool,
+            include_archived: bool,
+            project_contexts: &std::collections::HashMap<String, std::path::PathBuf>,
+            anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.inner
+                .export_graph(
+                    include_retired,
+                    include_archived,
+                    project_contexts,
+                    anchor_override,
+                )
+                .await
+        }
+        async fn increment_access_count(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.increment_access_count(namespace, id).await
+        }
+        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+            self.inner.export_database(dir).await
+        }
+        async fn checkpoint(&self) -> anyhow::Result<()> {
+            self.inner.checkpoint().await
+        }
+        async fn commit_action_batch(
+            &self,
+            namespace: &str,
+            batch: crate::rdf::action::ActionWriteSet,
+        ) -> std::result::Result<(), crate::rdf::action::ActionError> {
+            self.inner.commit_action_batch(namespace, batch).await
+        }
+        fn as_intake_store(&self) -> Option<&dyn crate::traits::IntakeStore> {
+            self.inner.as_intake_store()
+        }
+        fn opened_via_recovery(&self) -> bool {
+            self.inner.opened_via_recovery()
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    impl crate::traits::AsAny for SnapshotScriptStore {
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
