@@ -14142,7 +14142,7 @@ async fn handle_search_memory(
                 let store_clone = store.clone();
                 let ns_clone = namespace.to_string();
                 let id_clone = res.id.clone();
-                tokio::spawn(async move {
+                tokio::spawn(crate::store::ladybug::as_current_caller(async move {
                     if let Err(e) = store_clone
                         .increment_access_count(&ns_clone, &id_clone)
                         .await
@@ -14151,7 +14151,7 @@ async fn handle_search_memory(
                             "increment_access_count failed for '{ns_clone}:{id_clone}': {e}"
                         );
                     }
-                });
+                }));
             }
         }
 
@@ -14485,7 +14485,7 @@ async fn handle_search_memory(
                     let store_clone = store.clone();
                     let ns_clone = namespace.to_string();
                     let id_clone = res.id.clone();
-                    tokio::spawn(async move {
+                    tokio::spawn(crate::store::ladybug::as_current_caller(async move {
                         if let Err(e) = store_clone
                             .increment_access_count(&ns_clone, &id_clone)
                             .await
@@ -14494,7 +14494,7 @@ async fn handle_search_memory(
                                 "increment_access_count failed for '{ns_clone}:{id_clone}': {e}"
                             );
                         }
-                    });
+                    }));
                 }
             }
 

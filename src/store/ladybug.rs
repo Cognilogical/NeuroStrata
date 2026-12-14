@@ -2164,16 +2164,29 @@ impl StoreCaller {
     }
 }
 
-/// Escapes control characters. The namespace is the request's raw argument,
-/// tagged before any handler validates it, so a newline in it could
-/// otherwise start a forged log line.
+/// The longest tag shown, in characters.
+const MAX_TAG_CHARS: usize = 200;
+
+/// Escapes control characters, Unicode line separators and direction marks,
+/// and the backslash that marks an escape, and cuts an overlong tag. The
+/// namespace is the request's raw argument, tagged before any handler
+/// validates it, so a newline in it could otherwise start a forged log line.
 fn one_line(tag: String) -> String {
-    if !tag.contains(char::is_control) {
+    let escaped = |c: char| {
+        c.is_control()
+            || matches!(c, '\\' | '\u{61c}' | '\u{200e}' | '\u{200f}')
+            || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    if !tag.contains(escaped) && tag.chars().nth(MAX_TAG_CHARS).is_none() {
         return tag;
     }
     let mut line = String::with_capacity(tag.len());
-    for c in tag.chars() {
-        if c.is_control() {
+    for (i, c) in tag.chars().enumerate() {
+        if i == MAX_TAG_CHARS {
+            line.push_str("...");
+            break;
+        }
+        if escaped(c) {
             line.extend(c.escape_default());
         } else {
             line.push(c);
@@ -2204,7 +2217,27 @@ pub(crate) fn current_store_caller() -> Option<StoreCaller> {
     STORE_CALLER.try_with(StoreCaller::clone).ok()
 }
 
-/// A turn held longer than this is logged at warn when it is released.
+/// Runs `fut` as the request that calls this, for work handed to a spawned
+/// task: a task starts without its parent's caller.
+pub(crate) fn as_current_caller<F: std::future::Future>(
+    fut: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let caller = current_store_caller();
+    async move {
+        match caller {
+            Some(caller) => STORE_CALLER.scope(caller, fut).await,
+            None => fut.await,
+        }
+    }
+}
+
+/// Runs `fut` as the daemon's own background job `job`.
+pub(crate) async fn in_background<F: std::future::Future>(job: &str, fut: F) -> F::Output {
+    with_store_caller(format!("background:{job}"), None, fut).await
+}
+
+/// A turn held longer than this is logged at warn, while it is held (see
+/// [`LadybugStore::watch_held_turn`]) and when it is released.
 const LONG_TURN_WARN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The current owner of a store turn.
@@ -2215,9 +2248,17 @@ struct TurnHolder {
     site: &'static std::panic::Location<'static>,
     caller: Option<StoreCaller>,
     since: std::time::Instant,
+    /// Set on a copy that a waiting caller keeps: when it was taken.
+    seen: Option<std::time::Instant>,
 }
 
 impl TurnHolder {
+    fn held(&self) -> std::time::Duration {
+        self.seen
+            .unwrap_or_else(std::time::Instant::now)
+            .saturating_duration_since(self.since)
+    }
+
     fn describe_with(&self, tag: &str) -> String {
         format!(
             "{} at {}:{} ({}) for {:.1}s",
@@ -2225,7 +2266,7 @@ impl TurnHolder {
             self.site.file(),
             self.site.line(),
             tag,
-            self.since.elapsed().as_secs_f64()
+            self.held().as_secs_f64()
         )
     }
 
@@ -2291,6 +2332,7 @@ impl HolderMark {
             site,
             caller,
             since: std::time::Instant::now(),
+            seen: None,
         });
         Self {
             slot: Arc::clone(slot),
@@ -2359,16 +2401,94 @@ impl Drop for StoreTurn {
     }
 }
 
-/// Puts the current holder into a [`StoreBusy`] that `viewer` gave up with
-/// and logs it at warn, at most once per [`BUSY_WARN_INTERVAL`] for each
-/// store. The error text hides another
-/// namespace's name; the log line keeps it.
-fn annotate_store_busy(err: &mut anyhow::Error, slot: &HolderSlot, viewer: Option<&StoreCaller>) {
+/// Logs a turn that is held longer than [`LONG_TURN_WARN`] and not released
+/// yet. One turn is logged again each time its held time has doubled;
+/// `logged` keeps its token and the held time of its next line.
+fn warn_if_still_held(slot: &HolderSlot, logged: &mut Option<(u64, std::time::Duration)>) {
+    let Some(holder) = read_holder(slot) else {
+        return;
+    };
+    let held = holder.held();
+    let due = match logged {
+        Some((token, next)) if *token == holder.token => *next,
+        _ => LONG_TURN_WARN,
+    };
+    if held > due {
+        *logged = Some((holder.token, held * 2));
+        tracing::warn!("store turn still held: {}", holder.describe_full());
+    }
+}
+
+/// Waits up to `budget` for the store turn. A caller that gives up hears who
+/// held the turn when its wait began, and who holds it now if that changed.
+async fn wait_for_turn(
+    lock: Arc<tokio::sync::Mutex<()>>,
+    slot: &HolderSlot,
+    what: &'static str,
+    budget: std::time::Duration,
+    viewer: Option<&StoreCaller>,
+) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+    // Fails while anyone holds the turn or waits for it, so this is no way
+    // around the queue. It spares a free turn the copy of its holder.
+    if let Ok(guard) = Arc::clone(&lock).try_lock_owned() {
+        return Ok(guard);
+    }
+    let waited_on = read_holder(slot).map(|mut holder| {
+        holder.seen = Some(std::time::Instant::now());
+        holder
+    });
+    let mut outcome = bounded(
+        what,
+        budget,
+        false,
+        async move { Ok(lock.lock_owned().await) },
+    )
+    .await;
+    if let Err(err) = outcome.as_mut() {
+        annotate_store_busy(err, slot, waited_on.as_ref(), viewer);
+    }
+    outcome
+}
+
+/// Names the holder a caller waited on: `waited_on`, the one when its wait
+/// began, and `now`, the one when it gave up, if that is another. A turn that
+/// was just changing hands when the wait began has no `waited_on`; `now` is
+/// then named as the holder at the end only.
+fn name_holders(
+    waited_on: Option<&TurnHolder>,
+    now: Option<&TurnHolder>,
+    describe: impl Fn(&TurnHolder) -> String,
+) -> Option<String> {
+    match (waited_on, now) {
+        (Some(first), Some(now)) if first.token != now.token => Some(format!(
+            "{} when the wait began, now by {}",
+            describe(first),
+            describe(now)
+        )),
+        (Some(first), None) => Some(format!(
+            "{} when the wait began, released since",
+            describe(first)
+        )),
+        (None, Some(now)) => Some(format!("{} when the wait ended", describe(now))),
+        (_, now) => now.map(describe),
+    }
+}
+
+/// Puts the holder (see [`name_holders`]) into a [`StoreBusy`] that `viewer`
+/// gave up with and logs it at warn, at most once per [`BUSY_WARN_INTERVAL`]
+/// for each store. The error text hides another namespace's name; the log
+/// line keeps it.
+fn annotate_store_busy(
+    err: &mut anyhow::Error,
+    slot: &HolderSlot,
+    waited_on: Option<&TurnHolder>,
+    viewer: Option<&StoreCaller>,
+) {
     let Some(busy) = err.downcast_mut::<StoreBusy>() else {
         return;
     };
-    let holder = read_holder(slot);
-    busy.held_by = holder.as_ref().map(|h| h.describe_for(viewer));
+    let now = read_holder(slot);
+    busy.held_by = name_holders(waited_on, now.as_ref(), |h| h.describe_for(viewer));
     let mut last = slot
         .last_busy_warn
         .lock()
@@ -2380,10 +2500,8 @@ fn annotate_store_busy(err: &mut anyhow::Error, slot: &HolderSlot, viewer: Optio
             "store busy for {} ({}): turn held by {}",
             busy.operation,
             viewer.map_or_else(|| "untagged".to_string(), StoreCaller::full),
-            holder.as_ref().map_or_else(
-                || "nobody (released before the report)".to_string(),
-                TurnHolder::describe_full
-            )
+            name_holders(waited_on, now.as_ref(), TurnHolder::describe_full)
+                .unwrap_or_else(|| "nobody (released before the report)".to_string())
         );
     }
 }
@@ -8706,17 +8824,14 @@ impl LadybugStore {
         // started before the turn is acquired.
         let queue_wait_budget = write_queue_wait_budget();
         write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let guard = match bounded(what, queue_wait_budget, false, async {
-            Ok(write_lock.lock_owned().await)
-        })
-        .await
-        {
-            Ok(guard) => guard,
-            Err(mut err) => {
-                annotate_store_busy(&mut err, &self.turn_holder, caller.as_ref());
-                return Err(err);
-            }
-        };
+        let guard = wait_for_turn(
+            write_lock,
+            &self.turn_holder,
+            what,
+            queue_wait_budget,
+            caller.as_ref(),
+        )
+        .await?;
         let mut turn = StoreTurn::new(
             HolderMark::claim(&self.turn_holder, what, site, caller.clone()),
             guard,
@@ -8939,22 +9054,32 @@ impl LadybugStore {
         budget: std::time::Duration,
         site: &'static std::panic::Location<'static>,
     ) -> Result<StoreTurn> {
-        let write_lock = Arc::clone(&self.write_lock);
-        let turn_holder = Arc::clone(&self.turn_holder);
         let caller = current_store_caller();
-        let holder_caller = caller.clone();
-        let mut outcome = bounded(what, budget, false, async move {
-            let guard = write_lock.lock_owned().await;
-            Ok(StoreTurn::new(
-                HolderMark::claim(&turn_holder, what, site, holder_caller),
-                guard,
-            ))
-        })
-        .await;
-        if let Err(err) = outcome.as_mut() {
-            annotate_store_busy(err, &self.turn_holder, caller.as_ref());
+        let guard = wait_for_turn(
+            Arc::clone(&self.write_lock),
+            &self.turn_holder,
+            what,
+            budget,
+            caller.as_ref(),
+        )
+        .await?;
+        Ok(StoreTurn::new(
+            HolderMark::claim(&self.turn_holder, what, site, caller),
+            guard,
+        ))
+    }
+
+    /// Logs a turn while it is still held too long, so a stuck one shows up
+    /// even when no other call waits for it. Runs until it is dropped.
+    pub(crate) fn watch_held_turn(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let slot = Arc::clone(&self.turn_holder);
+        async move {
+            let mut logged = None;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                warn_if_still_held(&slot, &mut logged);
+            }
         }
-        outcome
     }
 
     /// Runs one read with a bounded wait for the turn.
@@ -52977,7 +53102,12 @@ mod turn_holder_tests {
         );
         let mut err = busy_reading();
         let viewer = caller("mcp:neurostrata_search_memory", Some("alpha"));
-        annotate_store_busy(&mut err, &slot, viewer.as_ref());
+        annotate_store_busy(
+            &mut err,
+            &slot,
+            read_holder(&slot).as_ref(),
+            viewer.as_ref(),
+        );
         let text = store_busy_message(&err).expect("still a busy error");
         assert!(
             text.starts_with(
@@ -53088,7 +53218,12 @@ mod turn_holder_tests {
         );
         let mut err = busy_reading();
         let viewer = caller("mcp:neurostrata_search_memory", Some("alpha"));
-        annotate_store_busy(&mut err, &slot, viewer.as_ref());
+        annotate_store_busy(
+            &mut err,
+            &slot,
+            read_holder(&slot).as_ref(),
+            viewer.as_ref(),
+        );
         let text = store_busy_message(&err).expect("still a busy error");
         assert!(text.starts_with("the database is busy: "), "{text}");
         assert!(
@@ -53113,7 +53248,12 @@ mod turn_holder_tests {
             None,
         ] {
             let mut err = busy_reading();
-            annotate_store_busy(&mut err, &slot, viewer.as_ref());
+            annotate_store_busy(
+                &mut err,
+                &slot,
+                read_holder(&slot).as_ref(),
+                viewer.as_ref(),
+            );
             let text = store_busy_message(&err).expect("still a busy error");
             assert!(
                 text.contains("(mcp:neurostrata_context_plan, another namespace) for "),
@@ -53138,7 +53278,12 @@ mod turn_holder_tests {
         let give_up = |slot: &HolderSlot| {
             let logs = crate::util::CapturedLogs::default();
             tracing::dispatcher::with_default(&logs.warn_dispatch(), || {
-                annotate_store_busy(&mut busy_reading(), slot, viewer.as_ref());
+                annotate_store_busy(
+                    &mut busy_reading(),
+                    slot,
+                    read_holder(slot).as_ref(),
+                    viewer.as_ref(),
+                );
             });
             logs.text()
         };
@@ -53187,7 +53332,12 @@ mod turn_holder_tests {
         let mut err = busy_reading();
         let logs = crate::util::CapturedLogs::default();
         tracing::dispatcher::with_default(&logs.warn_dispatch(), || {
-            annotate_store_busy(&mut err, &slot, forged().as_ref());
+            annotate_store_busy(
+                &mut err,
+                &slot,
+                read_holder(&slot).as_ref(),
+                forged().as_ref(),
+            );
         });
         let logged = logs.text();
         assert_eq!(logged.lines().count(), 1, "{logged}");
@@ -53198,6 +53348,273 @@ mod turn_holder_tests {
         // Ordinary names, accented ones included, print unchanged.
         let plain = caller("mcp:x", Some("caf\u{e9} \"p\"")).expect("a caller");
         assert_eq!(plain.full(), "mcp:x ns=caf\u{e9} \"p\"");
+        // So do other line breaks, direction marks and a literal backslash.
+        let odd = caller("mcp:x", Some("a\u{2028}b\u{202e}c\\n")).expect("a caller");
+        assert_eq!(odd.full(), r"mcp:x ns=a\u{2028}b\u{202e}c\\n");
+        let long = caller("mcp:x", Some(&"n".repeat(5_000))).expect("a caller");
+        assert_eq!(long.full().chars().count(), MAX_TAG_CHARS + 3);
+    }
+
+    /// The error names the turn the caller waited on from the start, and a
+    /// later holder only as what it is.
+    #[test]
+    fn a_busy_message_keeps_the_holder_from_the_start_of_the_wait() {
+        let slot = slot();
+        let told = |waited_on: Option<&TurnHolder>| {
+            let mut err = busy_reading();
+            annotate_store_busy(&mut err, &slot, waited_on, None);
+            store_busy_message(&err).expect("still a busy error")
+        };
+        let site = std::panic::Location::caller();
+        let first = HolderMark::claim(&slot, "the first read", site, caller("mcp:a", None));
+        let mut waited_on = read_holder(&slot).expect("held");
+        waited_on.seen = Some(waited_on.since + Duration::from_millis(300));
+
+        let same = told(Some(&waited_on));
+        assert!(
+            same.contains("Turn held by the first read at ") && !same.contains("wait began"),
+            "{same}"
+        );
+        drop(first);
+        let released = told(Some(&waited_on));
+        assert!(
+            released.contains("Turn held by the first read at ")
+                && released.ends_with("(mcp:a) for 0.3s when the wait began, released since."),
+            "{released}"
+        );
+        let _second = HolderMark::claim(&slot, "the second read", site, caller("mcp:b", None));
+        let changed = told(Some(&waited_on));
+        assert!(
+            changed.contains("Turn held by the first read at ")
+                && changed
+                    .contains("(mcp:a) for 0.3s when the wait began, now by the second read at ")
+                && changed.contains("(mcp:b) for "),
+            "{changed}"
+        );
+        let unseen = told(None);
+        assert!(
+            unseen.contains("Turn held by the second read at ")
+                && unseen.ends_with("s when the wait ended."),
+            "{unseen}"
+        );
+    }
+
+    /// Through the store: the turn passes to a caller that queued earlier,
+    /// and the one that gives up still names the holder it found.
+    #[tokio::test]
+    async fn a_reader_names_the_holder_it_found_after_the_turn_moved_on() {
+        let store = holder_test_store().await;
+        let take = |what: &'static str, budget: Duration| {
+            store.acquire_write_turn_within(what, budget, std::panic::Location::caller())
+        };
+        let first = take("the first turn", Duration::from_secs(5))
+            .await
+            .expect("turn is free");
+        let long = Duration::from_secs(30);
+        let (second, err, ()) = tokio::join!(
+            biased;
+            take("the second turn", long),
+            take("the late read", Duration::from_secs(1)),
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                drop(first);
+            }
+        );
+        let _second = second.expect("the queued caller gets the turn");
+        let text = match err {
+            Ok(_) => panic!("the late read must not get the turn"),
+            Err(err) => store_busy_message(&err).expect("busy"),
+        };
+        assert!(
+            text.contains("Turn held by the first turn at ")
+                && text.contains("when the wait began, now by the second turn at "),
+            "{text}"
+        );
+    }
+
+    /// A turn nobody waits for is logged while it is held, again only once
+    /// its held time has doubled, and a new turn on its own.
+    #[test]
+    fn a_turn_still_held_is_logged_before_it_is_released() {
+        let slot = slot();
+        let mut logged = None;
+        let mut check = || {
+            let logs = crate::util::CapturedLogs::default();
+            tracing::dispatcher::with_default(&logs.warn_dispatch(), || {
+                warn_if_still_held(&slot, &mut logged);
+            });
+            logs.text()
+        };
+        let held_for = |secs: u64| {
+            let mut held = slot.holder.lock().unwrap();
+            held.as_mut().expect("held").since = std::time::Instant::now()
+                .checked_sub(Duration::from_secs(secs))
+                .expect("the clock is past a minute");
+        };
+        assert_eq!(check(), "", "nothing is held");
+        let first = turn(&slot, "a stuck read", caller("mcp:a", Some("alpha")));
+        assert_eq!(check(), "", "held for a moment");
+        held_for(10);
+        let text = check();
+        assert!(
+            text.contains("store turn still held: a stuck read at ")
+                && text.contains("(mcp:a ns=alpha) for 10."),
+            "{text}"
+        );
+        assert_eq!(check(), "", "logged a moment ago");
+        held_for(30);
+        assert!(check().contains("a stuck read at "), "held much longer");
+        let logs = crate::util::CapturedLogs::default();
+        tracing::dispatcher::with_default(&logs.warn_dispatch(), || drop(first));
+
+        let _second = turn(&slot, "another read", None);
+        held_for(10);
+        assert!(check().contains("another read at "), "a new turn");
+    }
+
+    /// The watch itself, as the daemon runs it: it keeps going, and logs one
+    /// held turn once.
+    #[tokio::test]
+    async fn the_turn_watch_logs_a_held_turn_that_nobody_waits_for() {
+        use tracing::instrument::WithSubscriber;
+        let store = holder_test_store().await;
+        let _held = store
+            .acquire_write_turn_within(
+                "a stuck write",
+                Duration::from_secs(5),
+                std::panic::Location::caller(),
+            )
+            .await
+            .expect("turn is free");
+        {
+            let mut held = store.turn_holder.holder.lock().unwrap();
+            held.as_mut().expect("held").since = std::time::Instant::now()
+                .checked_sub(Duration::from_secs(60))
+                .expect("the clock is past a minute");
+        }
+        let logs = crate::util::CapturedLogs::default();
+        let watch = store
+            .watch_held_turn()
+            .with_subscriber(logs.warn_dispatch());
+        tokio::time::timeout(Duration::from_millis(3_500), watch)
+            .await
+            .expect_err("the watch does not end by itself");
+        let text = logs.text();
+        assert_eq!(
+            text.matches("still held: a stuck write at ").count(),
+            1,
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawned_work_keeps_its_caller() {
+        let seen = with_store_caller("mcp:x".to_string(), Some("alpha".to_string()), async {
+            let carried = tokio::spawn(as_current_caller(async { current_store_caller() }));
+            let job = tokio::spawn(in_background("checkpoint", async {
+                current_store_caller()
+            }));
+            (carried.await.unwrap(), job.await.unwrap())
+        })
+        .await;
+        assert_eq!(seen.0, caller("mcp:x", Some("alpha")));
+        assert_eq!(seen.1, caller("background:checkpoint", None));
+        assert_eq!(
+            as_current_caller(async { current_store_caller() }).await,
+            None
+        );
+    }
+
+    /// Spawned tasks that never use the store, by file, with how many.
+    const SPAWNS_WITHOUT_STORE: &[(&str, usize, &str)] = &[
+        (
+            "src/daemon.rs",
+            2,
+            "the judgment provider probe, and the turn watch itself",
+        ),
+        ("src/guard/sandbox.rs", 2, "pipes of a sandbox run"),
+        ("src/parser/ingest.rs", 1, "parser threads"),
+        ("src/procmem.rs", 2, "memory sampler"),
+        ("src/rdf/sparql.rs", 4, "query timers"),
+        ("src/semantic_eval/competency.rs", 1, "query timer"),
+        (
+            "src/synaptic_mesh/cli.rs",
+            2,
+            "mesh node start and its inbound frames",
+        ),
+        (
+            "src/synaptic_mesh/mesh_service.rs",
+            1,
+            "a remote daemon's reply",
+        ),
+        ("src/synaptic_mesh/nats.rs", 1, "a mesh connection"),
+        ("src/synaptic_mesh/p2p.rs", 2, "mesh connections"),
+        (
+            "src/synaptic_mesh/storage.rs",
+            3,
+            "output and exit of a git process",
+        ),
+        ("src/task/mod.rs", 1, "embedding a note"),
+    ];
+
+    /// Every spawn in production code names its store caller, or is listed
+    /// above. A new one that does neither would hold the store `untagged`.
+    #[test]
+    fn every_spawned_task_names_its_store_caller() {
+        fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read a source folder") {
+                let path = entry.expect("a source entry").path();
+                if path.is_dir() {
+                    rust_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        rust_files(&root.join("src"), &mut files);
+        let mut found = std::collections::BTreeMap::<String, Vec<usize>>::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file).expect("read a source file");
+            let lines: Vec<&str> = text.lines().collect();
+            let mut in_tests = false;
+            for (i, line) in lines.iter().enumerate() {
+                // Inline modules hold tests or code without the store. rustfmt
+                // opens and closes a top-level one in column 0.
+                in_tests = (in_tests && *line != "}")
+                    || (!line.starts_with(' ') && line.contains("mod ") && line.ends_with('{'));
+                let code = line.trim_start();
+                let spawns = code.contains("tokio::spawn(")
+                    || code.contains("task::spawn(")
+                    || (code.contains(".spawn(") && !code.contains(".spawn()"));
+                if in_tests || code.starts_with("//") || !spawns {
+                    continue;
+                }
+                // rustfmt breaks after the parenthesis when the call is long.
+                let next = if code.ends_with('(') { i + 2 } else { i + 1 };
+                let named = lines[i..lines.len().min(next)].iter().any(|l| {
+                    ["as_current_caller(", "in_background("]
+                        .iter()
+                        .any(|f| l.contains(f))
+                });
+                if !named {
+                    let rel = file.strip_prefix(root).expect("under the root");
+                    let rel = rel.to_string_lossy().replace('\\', "/");
+                    found.entry(rel).or_default().push(i + 1);
+                }
+            }
+        }
+        let counted: Vec<(&str, usize)> =
+            found.iter().map(|(f, l)| (f.as_str(), l.len())).collect();
+        let listed: Vec<(&str, usize)> = SPAWNS_WITHOUT_STORE
+            .iter()
+            .map(|(file, count, _)| (*file, *count))
+            .collect();
+        assert_eq!(
+            counted, listed,
+            "wrap store work in as_current_caller or in_background, or list it: {found:?}"
+        );
     }
 
     #[tokio::test]
@@ -53215,7 +53632,7 @@ mod turn_holder_tests {
     fn annotating_an_ordinary_error_changes_nothing() {
         let slot = slot();
         let mut err = anyhow::anyhow!("plain failure");
-        annotate_store_busy(&mut err, &slot, None);
+        annotate_store_busy(&mut err, &slot, None, None);
         assert_eq!(err.to_string(), "plain failure");
     }
 

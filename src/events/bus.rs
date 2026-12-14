@@ -609,7 +609,7 @@ impl ThalamicBus {
     fn start_dispatcher(&self) {
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
-                handle.spawn(dispatch(
+                handle.spawn(crate::store::ladybug::in_background("event-bus", dispatch(
                     self.queue.clone(),
                     self.subs.clone(),
                     self.subs_poison_reported.clone(),
@@ -623,7 +623,7 @@ impl ThalamicBus {
                     self.checked_acks.clone(),
                     self.retry_backoff.clone(),
                     self.capacity,
-                ));
+                )));
             }
             Err(_) => tracing::warn!(
                 "ThalamicBus constructed outside a Tokio runtime; no dispatcher started, emitted pulses will queue and then drop oldest at capacity"
@@ -1556,7 +1556,7 @@ async fn dispatch(
                         let retry_completion = completion.clone();
                         let ns = namespace.to_string();
                         let name = name.clone();
-                        tokio::spawn(async move {
+                        tokio::spawn(crate::store::ladybug::as_current_caller(async move {
                             let ctx = SubscriberContext {
                                 store: store.as_ref(),
                                 namespace: &ns,
@@ -1639,7 +1639,7 @@ async fn dispatch(
                                     );
                                 }
                             }
-                        });
+                        }));
                     } else {
                         note_delivery(&completion, false, counts, delivery, &deps, false);
                     }

@@ -341,10 +341,9 @@ async fn rules_a_ruling_may_change(
         let ns = namespace.to_string();
         let note2 = note.to_string();
         let vector2 = vector.clone();
-        let search_handle =
-            tokio::spawn(
-                async move { ruling_search_round(&store2, &ns, vector2, &note2, fetch).await },
-            );
+        let search_handle = tokio::spawn(crate::store::ladybug::as_current_caller(async move {
+            ruling_search_round(&store2, &ns, vector2, &note2, fetch).await
+        }));
         let round = tokio::time::timeout_at(deadline, search_handle).await;
         let hits = match round {
             Ok(Ok(Ok(result))) => result,
@@ -436,7 +435,9 @@ async fn ruling_candidates_still_nameable(
     let store2 = Arc::clone(store);
     let ns = namespace.to_string();
     let ids2 = ids.clone();
-    let read_handle = tokio::spawn(async move { store2.get_many(&[ns.as_str()], &ids2).await });
+    let read_handle = tokio::spawn(crate::store::ladybug::as_current_caller(async move {
+        store2.get_many(&[ns.as_str()], &ids2).await
+    }));
     let fresh: HashMap<String, MemoryPayload> = match tokio::time::timeout_at(deadline, read_handle)
         .await
     {
