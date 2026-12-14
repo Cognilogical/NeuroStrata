@@ -60736,6 +60736,57 @@ mod store_migration {
         );
     }
 
+    /// A positive generation with a missing source key is corrupt, not a
+    /// no-pointer row: fail closed and name the source_key.
+    #[tokio::test]
+    async fn active_generation_snapshot_fails_closed_on_missing_source_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("generations.lbug");
+        let mut store = LadybugStore::for_testing(&db, DIMS).unwrap();
+        store.init("alpha").await.unwrap();
+        let source = "source-a";
+        let first = store.begin_generation("alpha", source).await.unwrap();
+        store
+            .publish_generation("alpha", source, first)
+            .await
+            .unwrap();
+        let pointer =
+            escape_ladybug_string(&crate::parser::ingest::generation_key("alpha", source));
+
+        for corrupt in ["''", "NULL"] {
+            let p = pointer.clone();
+            store
+                .with_conn(move |conn| {
+                    conn.query(&format!(
+                        "MATCH (g:IngestGeneration {{id: '{p}'}}) SET g.source_key = {corrupt}"
+                    ))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let error = store
+                .active_generation_snapshot("alpha")
+                .await
+                .expect_err("a positive generation with a missing source_key must fail closed");
+            assert!(
+                error.to_string().contains("missing source_key"),
+                "the error names the corrupt column: {error}"
+            );
+
+            // Restore for the next iteration.
+            let p = pointer.clone();
+            store
+                .with_conn(move |conn| {
+                    conn.query(&format!(
+                        "MATCH (g:IngestGeneration {{id: '{p}'}}) SET g.source_key = 'source-a'"
+                    ))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+    }
+
     /// A corrupt source is never silently dropped from a mixed snapshot: with
     /// one healthy pointer and one corrupt one, the whole snapshot errors and
     /// names the bad source. Skipping it would hide a source from the bracket

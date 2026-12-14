@@ -1724,15 +1724,17 @@ mod tests {
 
         // Plant a row at the deterministic drop-evidence id but for a different
         // trace. The id is the same (same delivery identity), the identity is not.
+        // Every other identity field matches the real pulse/context payload so a
+        // future comparison that wrongly excludes only trace_id would fail this.
         let id = drop_evidence_id("context-ns", Some(delivery));
         let wrong = drop_evidence_payload(
             "context-ns",
             "pulse-ns",
             "trace-WRONG",
-            "semantic_guard",
-            0,
-            "allow",
-            &[],
+            "shell",
+            0xDEAD_BEEF,
+            "deny",
+            &["rule.no-rm-rf".to_string()],
             1_700_000_000,
         );
         store

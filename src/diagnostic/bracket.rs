@@ -28,6 +28,10 @@ use crate::traits::{SearchResult, VectorStore};
 const ROW_READ_RETRY_BASE_MS: u64 = 25;
 const ROW_READ_RETRY_MAX_MS: u64 = 200;
 
+/// Default bound on bracket attempts for both the doctor and the AC4 precheck.
+/// Kept here so the shared helper's callers cannot drift on the bound.
+pub(crate) const DEFAULT_MAX_ATTEMPTS: usize = 8;
+
 pub(crate) fn row_read_retry_delay(attempt: usize) -> Duration {
     let shift = attempt.saturating_sub(1).min(4) as u32;
     let delay_ms = ROW_READ_RETRY_BASE_MS
@@ -162,7 +166,11 @@ where
                     );
                 }
                 last_row_error = Some(error);
-                tokio::time::sleep(row_read_retry_delay(attempts)).await;
+                // Back off only when another attempt will follow; sleeping after
+                // the final attempt wastes budget and contradicts the contract.
+                if attempts < max_attempts {
+                    tokio::time::sleep(row_read_retry_delay(attempts)).await;
+                }
                 continue;
             }
         };
@@ -208,7 +216,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::row_read_retry_delay;
+    use super::{bracket_generation_rows, row_read_retry_delay, BracketFailure, RowReadRetry};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
 
     /// The backoff is bounded and deterministic: 25, 50, 100, 200, then capped.
@@ -225,5 +235,77 @@ mod tests {
             "retry backoff must stay bounded at 200ms after the ramp"
         );
         assert_eq!(row_read_retry_delay(usize::MAX), Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn fail_fast_row_read_does_not_retry_or_sleep() {
+        let store = Arc::new(crate::guard::testkit::MockStore::new());
+        store.set_active_sources(vec![("src/a.rs".to_string(), 1)]);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reads_seen = Arc::clone(&reads);
+        let started = std::time::Instant::now();
+        let err = bracket_generation_rows(
+            store.as_ref(),
+            "ns",
+            8,
+            RowReadRetry::FailFast,
+            "test",
+            || {
+                let reads = Arc::clone(&reads_seen);
+                async move {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    Err::<Vec<crate::traits::SearchResult>, _>("boom".to_string())
+                }
+            },
+        )
+        .await
+        .expect_err("fail-fast must surface the row-read error");
+        let elapsed = started.elapsed();
+        match err {
+            BracketFailure::RowRead {
+                attempts,
+                row_reads,
+                ..
+            } => {
+                assert_eq!(attempts, 1, "fail-fast must not retry");
+                assert_eq!(row_reads, 1, "fail-fast must not retry the row read");
+            }
+            other => panic!("expected RowRead, got {other:?}"),
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(
+            elapsed < Duration::from_millis(20),
+            "fail-fast must not sleep: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_row_read_backs_off_then_recovers() {
+        let store = Arc::new(crate::guard::testkit::MockStore::new());
+        store.set_active_sources(vec![("src/a.rs".to_string(), 1)]);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reads_seen = Arc::clone(&reads);
+        let started = std::time::Instant::now();
+        let out =
+            bracket_generation_rows(store.as_ref(), "ns", 8, RowReadRetry::Retry, "test", || {
+                let reads = Arc::clone(&reads_seen);
+                async move {
+                    let n = reads.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        Err("transient".to_string())
+                    } else {
+                        Ok(vec![])
+                    }
+                }
+            })
+            .await
+            .expect("retry path must recover after a transient row-read failure");
+        let elapsed = started.elapsed();
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert!(
+            elapsed >= Duration::from_millis(20),
+            "retry path must sleep before the next attempt: {elapsed:?}"
+        );
+        assert_eq!(out.rows.len(), 0);
     }
 }

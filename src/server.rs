@@ -7850,7 +7850,6 @@ async fn get_snapshot_reading_with_delivery(
         // row read. The publication version detects an A→B→A flip that restores
         // the same active generation number, which a plain generation-number
         // set would miss.
-        const MAX_DOCTOR_GEN_ATTEMPTS: usize = 8;
         // Set when the bracket never settled, so the report says the target
         // section was skipped instead of omitting it silently.
         let mut bracket_skip: Option<String> = None;
@@ -7863,7 +7862,7 @@ async fn get_snapshot_reading_with_delivery(
             let bracket = crate::diagnostic::bracket::bracket_generation_rows(
                 store.as_ref(),
                 namespace,
-                MAX_DOCTOR_GEN_ATTEMPTS,
+                crate::diagnostic::bracket::DEFAULT_MAX_ATTEMPTS,
                 crate::diagnostic::bracket::RowReadRetry::Retry,
                 "doctor",
                 || {
@@ -35244,7 +35243,9 @@ mod snapshot_narrow_read_tests {
         let store = wrap_counting(inner);
         store.fail_full_lists.store(true, Ordering::SeqCst);
         let dyn_store: Arc<dyn VectorStore> = store.clone();
-        let min_backoff_ms: u64 = (1..=8)
+        // Only attempts followed by another retry sleep: 1..=7 (the 8th fails
+        // and returns immediately). Sum = 25+50+100+200+200+200+200 = 975ms.
+        let min_backoff_ms: u64 = (1..=7)
             .map(|attempt| {
                 crate::diagnostic::bracket::row_read_retry_delay(attempt).as_millis() as u64
             })

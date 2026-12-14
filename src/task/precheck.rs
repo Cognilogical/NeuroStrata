@@ -48,11 +48,10 @@ pub async fn normalize_and_precheck_namespace(
     // row-pinned active-generation snapshot (source_key, active_generation,
     // publication_version) before and after; the publication version detects an
     // A→B→A flip that restores the same active generation number.
-    const MAX_GENERATION_BRACKET_ATTEMPTS: usize = 8;
     let bracketed = crate::diagnostic::bracket::bracket_generation_rows(
         store,
         namespace,
-        MAX_GENERATION_BRACKET_ATTEMPTS,
+        crate::diagnostic::bracket::DEFAULT_MAX_ATTEMPTS,
         crate::diagnostic::bracket::RowReadRetry::FailFast,
         "",
         || async move {
