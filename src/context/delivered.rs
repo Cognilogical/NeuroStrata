@@ -57,6 +57,62 @@ pub fn delivery_key(id: &str, content: &str) -> String {
     format!("{id}#{}", &digest[..12])
 }
 
+/// One item the planner may show once per context epoch.
+pub struct DeliveryItem {
+    pub id: String,
+    pub content: String,
+}
+
+/// The result of planning once-only delivery.
+pub struct OnceOnlyPlan<'a> {
+    pub show: Vec<&'a DeliveryItem>,
+    pub omitted: Vec<&'a DeliveryItem>,
+    pub keys: Vec<String>,
+}
+
+/// Plans which items to show once per context epoch.
+///
+/// Pure: no ledger writes. Preserves input order, dedupes by id, and
+/// backfills delivered rows from later unseen rows up to `limit`.
+/// `scope: None` is stateless (no ledger reads, no omitted/keys).
+pub fn plan_once<'a>(
+    ledger: &DeliveredLedger,
+    scope: Option<&SessionScope>,
+    items: &'a [DeliveryItem],
+    limit: usize,
+) -> OnceOnlyPlan<'a> {
+    let mut show: Vec<&'a DeliveryItem> = Vec::new();
+    let mut omitted: Vec<&'a DeliveryItem> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    for item in items {
+        if show.len() >= limit {
+            break;
+        }
+        if !seen_ids.insert(item.id.clone()) {
+            continue;
+        }
+        if let Some(scope) = scope {
+            let key = delivery_key(&item.id, &item.content);
+            if ledger.is_delivered(scope, &key) {
+                omitted.push(item);
+                continue;
+            }
+            keys.push(key);
+            show.push(item);
+        } else {
+            show.push(item);
+        }
+    }
+
+    OnceOnlyPlan {
+        show,
+        omitted,
+        keys,
+    }
+}
+
 /// A pending request's keys (a call the guard may still deny) do not keep
 /// other requests from sending them until the caller settles it, or at the
 /// latest this long after it recorded them: a request that left a rule out
@@ -89,6 +145,10 @@ struct ScopeState {
     delivered: HashMap<String, HashSet<Option<String>>>,
     requests: HashMap<String, (Request, Instant)>,
     last_used: Option<Instant>,
+    /// A lifecycle report named this session, so the daemon hears when its
+    /// context is emptied. Kept across epochs, dropped with the scope and
+    /// when the session ends.
+    reported: bool,
 }
 
 impl ScopeState {
@@ -265,6 +325,7 @@ pub const SESSION_IDLE_EXPIRY: Duration = Duration::from_secs(24 * 60 * 60);
 #[derive(Clone)]
 pub struct DeliveredLedger {
     inner: Arc<Mutex<Inner>>,
+    reply_turn: Arc<Mutex<()>>,
 }
 
 impl Default for DeliveredLedger {
@@ -300,6 +361,7 @@ impl DeliveredLedger {
                 scopes: HashMap::new(),
                 order: VecDeque::new(),
             })),
+            reply_turn: Arc::default(),
         }
     }
 
@@ -314,6 +376,12 @@ impl DeliveredLedger {
         inner
     }
 
+    /// Held by a reply from looking up what its scope holds until it has
+    /// recorded what it sends, so two calls at once do not both send it.
+    pub(crate) fn reply_turn(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.reply_turn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Startup, Clear and Compact open a new epoch and empty the set;
     /// Resume keeps both, except that a scope's first call opens one.
     /// Epochs are unique across the ledger. Returns the epoch.
@@ -323,7 +391,9 @@ impl DeliveredLedger {
 
     /// [`Self::begin_epoch`] for `scope` and every other scope of its
     /// session (its subagents): a lifecycle report names no agent, and a
-    /// subagent context reset in step costs only a second copy.
+    /// subagent context reset in step costs only a second copy. Only a
+    /// lifecycle report calls it: it marks the session as reported, which
+    /// [`Self::open_reply`] asks for.
     pub fn begin_session_epoch(&self, scope: &SessionScope, start: EpochStart) -> u64 {
         let mut inner = self.lock();
         let siblings: Vec<SessionScope> = inner
@@ -339,7 +409,51 @@ impl DeliveredLedger {
         for s in &siblings {
             inner.begin(s, start);
         }
-        inner.begin(scope, start)
+        let epoch = inner.begin(scope, start);
+        inner.touch(scope).reported = true;
+        epoch
+    }
+
+    /// The session ended: until its next start or compaction report,
+    /// [`Self::open_reply`] leaves nothing out for it. A later session that
+    /// passes this id by mistake (a handoff note named it) then still gets
+    /// everything. The set is kept: a resumed session holds it.
+    pub fn end_session(&self, scope: &SessionScope) {
+        if let Some(state) = self.lock().scopes.get_mut(scope) {
+            state.reported = false;
+        }
+    }
+
+    /// The scope a tool reply is planned in, and its epoch, from the call's
+    /// `session_id`. `None` without a session id, with `stateless: true`,
+    /// for a subagent (`agent_id`), or when no lifecycle report has named
+    /// the session or it has ended: the reply then leaves nothing out and records nothing.
+    /// Lifecycle reports name no agent, so a subagent's own compaction can
+    /// go unheard.
+    /// Call it when the request begins and pass the epoch to [`Self::record`]:
+    /// a clear or compact in between then records nothing.
+    pub fn open_reply(
+        &self,
+        args: &serde_json::Value,
+        namespace: &str,
+    ) -> Option<(SessionScope, u64)> {
+        use crate::task::{arg_str, caller_session_id};
+        if args.get("stateless").and_then(serde_json::Value::as_bool) == Some(true) {
+            return None;
+        }
+        let session = caller_session_id(arg_str(args, "session_id"))?;
+        if caller_session_id(arg_str(args, "agent_id")).is_some() {
+            return None;
+        }
+        let scope = SessionScope::new(namespace, &session, None);
+        // One lock for both: a clear between the check and the epoch would
+        // hand this reply the new context's epoch.
+        let mut inner = self.lock();
+        if !inner.scopes.get(&scope).is_some_and(|s| s.reported) {
+            return None;
+        }
+        let epoch = inner.begin(&scope, EpochStart::Resume);
+        Some((scope, epoch))
     }
 
     pub fn epoch(&self, scope: &SessionScope) -> u64 {
@@ -512,6 +626,32 @@ mod tests {
         let l = DeliveredLedger::new(8);
         l.mark_delivered(&scope("s1", None), &keys("m1#a"));
         assert!(!l.is_delivered(&scope("s2", None), "m1#a"));
+    }
+
+    #[test]
+    fn open_reply_needs_a_reported_main_session() {
+        let l = DeliveredLedger::new(2);
+        let open = |args: serde_json::Value| l.open_reply(&args, "ns");
+        // A file touch or a snapshot opens a scope but reports nothing.
+        l.begin_epoch(&scope("s1", None), EpochStart::Resume);
+        assert!(open(serde_json::json!({"session_id": "s1"})).is_none());
+        l.begin_session_epoch(&scope("s1", None), EpochStart::Resume);
+        for args in [
+            serde_json::json!({}),
+            serde_json::json!({"session_id": "  "}),
+            serde_json::json!({"session_id": "s1", "stateless": true}),
+            serde_json::json!({"session_id": "s1", "agent_id": "a1"}),
+        ] {
+            assert!(open(args).is_none());
+        }
+        let (main, epoch) = open(serde_json::json!({"session_id": " s1 "})).unwrap();
+        assert_eq!((&main, epoch), (&scope("s1", None), 1));
+        // A clear keeps the report; an evicted scope loses it.
+        l.begin_epoch(&main, EpochStart::Clear);
+        assert!(open(serde_json::json!({"session_id": "s1"})).is_some());
+        l.begin_epoch(&scope("s2", None), EpochStart::Resume);
+        l.begin_epoch(&scope("s3", None), EpochStart::Resume);
+        assert!(open(serde_json::json!({"session_id": "s1"})).is_none());
     }
 
     #[test]
@@ -752,5 +892,127 @@ mod tests {
         assert!(!l.is_delivered(&s, "r#b"));
         l.settle(&s, "edit");
         assert!(l.is_delivered(&s, "r#b"));
+    }
+
+    #[test]
+    fn plan_once_keeps_input_order_backfills_and_names_only_omitted() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let items = vec![
+            DeliveryItem {
+                id: "a".into(),
+                content: "ca".into(),
+            },
+            DeliveryItem {
+                id: "b".into(),
+                content: "cb".into(),
+            },
+            DeliveryItem {
+                id: "c".into(),
+                content: "cc".into(),
+            },
+            DeliveryItem {
+                id: "d".into(),
+                content: "cd".into(),
+            },
+        ];
+        l.mark_delivered(&s, &[delivery_key("a", "ca"), delivery_key("b", "cb")]);
+        let plan = plan_once(&l, Some(&s), &items, 3);
+        let show_ids: Vec<&str> = plan.show.iter().map(|i| i.id.as_str()).collect();
+        let omitted_ids: Vec<&str> = plan.omitted.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(show_ids, ["c", "d"]);
+        assert_eq!(omitted_ids, ["a", "b"]);
+        let expected_keys: Vec<String> = plan
+            .show
+            .iter()
+            .map(|i| delivery_key(&i.id, &i.content))
+            .collect();
+        assert_eq!(plan.keys, expected_keys);
+        // fourth item beyond limit is neither shown nor omitted
+        let plan2 = plan_once(&l, Some(&s), &items, 1);
+        let show2: Vec<&str> = plan2.show.iter().map(|i| i.id.as_str()).collect();
+        let omitted2: Vec<&str> = plan2.omitted.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(show2, ["c"]);
+        assert_eq!(omitted2, ["a", "b"]);
+        assert!(!show2.contains(&"d"));
+        assert!(!omitted2.contains(&"d"));
+    }
+
+    #[test]
+    fn plan_once_shows_a_duplicate_id_once() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let items = vec![
+            DeliveryItem {
+                id: "a".into(),
+                content: "ca".into(),
+            },
+            DeliveryItem {
+                id: "a".into(),
+                content: "ca".into(),
+            },
+        ];
+        let plan = plan_once(&l, Some(&s), &items, 5);
+        let show_ids: Vec<&str> = plan.show.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(show_ids, ["a"]);
+    }
+
+    #[test]
+    fn plan_once_is_stateless_without_a_scope() {
+        let l = DeliveredLedger::new(8);
+        let items = vec![
+            DeliveryItem {
+                id: "a".into(),
+                content: "ca".into(),
+            },
+            DeliveryItem {
+                id: "b".into(),
+                content: "cb".into(),
+            },
+            DeliveryItem {
+                id: "c".into(),
+                content: "cc".into(),
+            },
+        ];
+        let plan = plan_once(&l, None, &items, 2);
+        let show_ids: Vec<&str> = plan.show.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(show_ids, ["a", "b"]);
+        assert!(plan.omitted.is_empty());
+        assert!(plan.keys.is_empty());
+        assert!(!l.is_delivered(&scope("s1", None), &delivery_key("a", "ca")));
+        assert!(!l.is_delivered(&scope("s1", None), &delivery_key("b", "cb")));
+    }
+
+    #[test]
+    fn plan_once_scopes_by_session_agent_and_namespace() {
+        let l = DeliveredLedger::new(8);
+        let s = scope("s1", None);
+        let items = vec![DeliveryItem {
+            id: "a".into(),
+            content: "ca".into(),
+        }];
+        l.mark_delivered(&s, &[delivery_key("a", "ca")]);
+        let plan_same = plan_once(&l, Some(&s), &items, 5);
+        assert!(plan_same.show.is_empty());
+        assert_eq!(plan_same.omitted.len(), 1);
+
+        let plan_sibling_session = plan_once(&l, Some(&scope("s2", None)), &items, 5);
+        let show_sibling: Vec<&str> = plan_sibling_session
+            .show
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(show_sibling, ["a"]);
+
+        let plan_sibling_agent = plan_once(&l, Some(&scope("s1", Some("agent2"))), &items, 5);
+        let show_agent: Vec<&str> = plan_sibling_agent
+            .show
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(show_agent, ["a"]);
+
+        let other_ns = SessionScope::new("other", "s1", None);
+        let plan_other_ns = plan_once(&l, Some(&other_ns), &items, 5);
+        let show_ns: Vec<&str> = plan_other_ns.show.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(show_ns, ["a"]);
     }
 }

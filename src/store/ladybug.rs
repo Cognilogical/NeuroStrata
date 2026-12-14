@@ -27706,6 +27706,33 @@ pub fn is_store_busy(err: &anyhow::Error) -> bool {
         .any(|cause| cause.downcast_ref::<StoreBusy>().is_some())
 }
 
+/// Whether this busy error means no statement was dispatched, so retrying the
+/// same write is safe. Post-dispatch busy is ambiguous (the statement may have
+/// landed) and must not be retried blindly.
+pub fn is_store_busy_pre_dispatch(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<StoreBusy>()
+            .is_some_and(|busy| !busy.dispatched)
+    })
+}
+
+/// Build a typed busy error for tests that need to distinguish pre- and
+/// post-dispatch retry behavior.
+#[cfg(test)]
+pub(crate) fn store_busy_error_for_test(
+    operation: &str,
+    budget: std::time::Duration,
+    dispatched: bool,
+) -> anyhow::Error {
+    StoreBusy {
+        operation: operation.to_string(),
+        budget,
+        dispatched,
+    }
+    .into()
+}
+
 /// The busy message when this error carries [`StoreBusy`].
 pub fn store_busy_message(err: &anyhow::Error) -> Option<String> {
     if !is_store_busy(err) {
@@ -27713,16 +27740,6 @@ pub fn store_busy_message(err: &anyhow::Error) -> Option<String> {
     }
     err.chain()
         .find_map(|cause| cause.downcast_ref::<StoreBusy>().map(ToString::to_string))
-}
-
-/// Whether this error is a busy store turn that sent nothing to the engine,
-/// so running the same read again is safe.
-pub fn is_undispatched_store_busy(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause
-            .downcast_ref::<StoreBusy>()
-            .is_some_and(|busy| !busy.dispatched)
-    })
 }
 
 /// Tries in total for a read retried by [`retry_undispatched_busy`].
@@ -27760,7 +27777,7 @@ where
     let mut attempt = 1;
     loop {
         match read().await {
-            Err(err) if attempt < BUSY_READ_ATTEMPTS && is_undispatched_store_busy(&err) => {
+            Err(err) if attempt < BUSY_READ_ATTEMPTS && is_store_busy_pre_dispatch(&err) => {
                 // Jitter keeps callers queued behind the same holder from
                 // coming back at the same instant.
                 let pause = std::time::Duration::from_millis(rand::random_range(100..=300u64));
@@ -52286,6 +52303,40 @@ eurostrata\src\daemon.rs",
             );
         }
 
+        /// Only a pre-dispatch busy failure is safe to retry blindly: nothing was
+        /// sent, so re-applying the write cannot overcount. A post-dispatch busy
+        /// error is ambiguous (the statement may have landed) and must not be
+        /// retried.
+        #[test]
+        fn busy_pre_dispatch_is_retryable_post_dispatch_is_not() {
+            let pre = anyhow::Error::new(StoreBusy {
+                operation: "recording a guard rule hit".to_string(),
+                budget: Duration::from_millis(5),
+                dispatched: false,
+            });
+            let post = anyhow::Error::new(StoreBusy {
+                operation: "recording a guard rule hit".to_string(),
+                budget: Duration::from_millis(5),
+                dispatched: true,
+            });
+
+            assert!(is_store_busy(&pre));
+            assert!(is_store_busy(&post), "both are busy");
+            assert!(
+                is_store_busy_pre_dispatch(&pre),
+                "pre-dispatch busy is safe to retry: {pre}"
+            );
+            assert!(
+                !is_store_busy_pre_dispatch(&post),
+                "post-dispatch busy may have landed; retry would overcount: {post}"
+            );
+
+            // Mirror the retry gate used by the concurrent hit-count test.
+            let attempts = 1u32;
+            assert!(attempts < 16 && is_store_busy_pre_dispatch(&pre));
+            assert!(!(attempts < 16 && is_store_busy_pre_dispatch(&post)));
+        }
+
         /// A busy refresh must leave the last good list in place: an empty list
         /// cached here would silently drop every mention the caller checks.
         #[tokio::test]
@@ -52564,7 +52615,7 @@ eurostrata\src\daemon.rs",
             let elapsed = started.elapsed();
             drop(held);
 
-            assert!(is_undispatched_store_busy(&err), "{err:?}");
+            assert!(is_store_busy_pre_dispatch(&err), "{err:?}");
             assert_eq!(
                 store.read_attempts.load(Ordering::Relaxed),
                 BUSY_READ_ATTEMPTS as usize
@@ -52599,7 +52650,7 @@ eurostrata\src\daemon.rs",
                 })
                 .await
                 .expect_err("the error comes back");
-                assert!(!is_undispatched_store_busy(&err), "{err:?}");
+                assert!(!is_store_busy_pre_dispatch(&err), "{err:?}");
                 assert_eq!(calls.load(Ordering::Relaxed), 1, "{err}");
             }
         }
@@ -52622,7 +52673,7 @@ eurostrata\src\daemon.rs",
             .expect_err("the busy error comes back");
             let elapsed = started.elapsed();
 
-            assert!(is_undispatched_store_busy(&err), "{err:?}");
+            assert!(is_store_busy_pre_dispatch(&err), "{err:?}");
             // Try 1 ends at ~0.6 s, so try 2 starts within the window; it
             // ends at ~1.3-1.5 s, past it, so no third try.
             assert_eq!(calls.load(Ordering::Relaxed), 2);

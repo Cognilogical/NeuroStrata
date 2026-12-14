@@ -1,4 +1,4 @@
-import { describe, it, beforeEach, afterEach } from 'node:test'
+import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { createHash } from 'node:crypto'
@@ -160,6 +160,7 @@ import {
   isFileTouchTool,
   isMutatingTool,
   isSubagentTool,
+  isSubagentEvent,
   isCodeExecTool,
   adapterStatus,
   pendingRecallBlocks,
@@ -172,6 +173,8 @@ import {
   cachedSubagentPromptByTask,
   PREFETCH_MAX_CHARS,
   sessionContextHandler,
+  persistInjectionMarks,
+  recordSessionParent,
   sessionOwnParent,
   readActiveTaskId,
   sessionCompactionHandler,
@@ -262,6 +265,7 @@ function createMockDaemonServer({
 } = {}) {
   const counters = {
     memoriesForFile: 0,
+    memoriesForFileLookups: 0,
     taskList: 0,
     guardValidate: 0,
     taskCandidates: 0,
@@ -318,6 +322,8 @@ function createMockDaemonServer({
               name === 'neurostrata_context_plan'
                 ? (args.files ?? [])
                 : [args.path].filter((p) => typeof p === 'string')
+            if (name === 'neurostrata_memories_for_file')
+              counters.memoriesForFileLookups++
             counters.memoriesForFile += paths.length
             counters.memoriesForFilePaths.push(...paths)
             const bodyFor = (path) => ({
@@ -1162,6 +1168,23 @@ describe('is*Tool predicates', () => {
     assert.equal(isSubagentTool('Task'), true)
     assert.equal(isSubagentTool('read'), false)
   })
+  it('isSubagentEvent reads every host signal, not one field (#670 P2-5)', () => {
+    for (const event of [
+      { agent_id: 'a' },
+      { agentId: 'a' },
+      { subagent: true },
+      { is_subagent: true },
+      { parent_tool_use_id: 'call-1' },
+      { parentToolUseId: 'call-1' },
+      { subagent_type: 'explore' },
+      { subagentType: 'explore' }
+    ])
+      assert.equal(isSubagentEvent(event), true, JSON.stringify(event))
+    assert.equal(isSubagentEvent({}), false)
+    assert.equal(isSubagentEvent(null), false)
+    // An agent type alone is what a main agent can carry too: not proof.
+    assert.equal(isSubagentEvent({ agent_type: 'general-purpose' }), false)
+  })
   it('isCodeExecTool execute true, write false', () => {
     assert.equal(isCodeExecTool('execute'), true)
     assert.equal(isCodeExecTool('write'), false)
@@ -1289,6 +1312,38 @@ describe('handleHookEvent / handleClaudeHookEvent alias', () => {
           '[NeuroStrata Governing Memories for src/foo.ts]'
         )
       )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('PreToolUse file-touch prefetch canonicalizes child session to parent', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    try {
+      resetClientForTesting()
+      const ctx = {
+        config: {
+          namespace: 'pref-ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      }
+      await initialize(ctx)
+      recordSessionParent('ses-child', 'ses-parent')
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'read',
+        tool_input: { file_path: 'src/foo.ts' },
+        session_id: 'ses-child'
+      })
+      const plan = counters.contextPlanArgs.at(-1)
+      assert.equal(plan.session_id, 'ses-parent')
+      assert.equal(plan.agent_id, 'ses-child')
     } finally {
       server.close()
       resetModuleState()
@@ -1728,7 +1783,7 @@ describe('file touch through context_plan', () => {
     return mock
   }
 
-  it('an older daemon still recalls the first file', async () => {
+  it('an older daemon falls back to recalling every requested file', async () => {
     const root = mkdtempSync(join(tmpdir(), 'ns-core-old-'))
     mkdirSync(join(root, '.NeuroStrata'))
     const { server, counters } = await touchDaemon({ oldPlanner: true }, root)
@@ -1740,10 +1795,17 @@ describe('file touch through context_plan', () => {
       )
       assert.deepEqual(
         recalls.map((r) => [r.path, r.snippets.length]),
-        [['src/foo.ts', 1]]
+        [
+          ['src/foo.ts', 1],
+          ['src/bar.ts', 1]
+        ]
       )
       assert.equal(counters.contextPlanArgs.length, 1)
-      assert.equal(counters.memoriesForFile, 3, '2 planned + 1 looked up')
+      assert.equal(
+        counters.memoriesForFile,
+        4,
+        '1 context_plan + 2 per-file fallback lookups'
+      )
     } finally {
       server.close()
       resetModuleState()
@@ -1881,7 +1943,7 @@ describe('file touch through context_plan', () => {
     }
   })
 
-  it('an older daemon looks up the first file with the whole budget', async () => {
+  it('an older daemon looks up every requested file with the whole budget', async () => {
     const budgets = []
     const roots = []
     const server = http.createServer((req, res) => {
@@ -1926,19 +1988,62 @@ describe('file touch through context_plan', () => {
         tool: { hook: async () => {} },
         hooks: {}
       })
-      const files = Array.from({ length: 8 }, (_, i) => `src/f${i}.ts`)
+      const files = Array.from({ length: 6 }, (_, i) => `src/f${i}.ts`)
       const recalls = await prefetchMemoriesForFiles('pref-ns', files, {
         projectRoot: '/work/tree-b'
       })
-      assert.deepEqual(budgets, [PREFETCH_MAX_CHARS])
-      assert.deepEqual(roots, ['/work/tree-b'], 'names the caller worktree')
+      assert.deepEqual(budgets, Array(6).fill(PREFETCH_MAX_CHARS))
+      assert.deepEqual(
+        roots,
+        Array(6).fill('/work/tree-b'),
+        'names the caller worktree'
+      )
       assert.deepEqual(
         recalls.map((r) => r.path),
-        ['src/f0.ts']
+        files
       )
     } finally {
       server.close()
       resetModuleState()
+    }
+  })
+
+  it('an older daemon looks up at most 6 files and names the rest', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ns-core-cap-'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    const { server, counters } = await touchDaemon({ oldPlanner: true }, root)
+    try {
+      // The daemon's file-touch cap (FILE_TOUCH_MAX_FILES).
+      const fallbackCap = 6
+      const files = Array.from({ length: 8 }, (_, i) => `src/f${i}.ts`)
+      const recalls = await prefetchMemoriesForFiles('pref-ns', files, {
+        sessionId: 's-old'
+      })
+      assert.equal(
+        counters.memoriesForFileLookups,
+        fallbackCap,
+        'the fallback keeps the daemon file-touch cap'
+      )
+      assert.deepEqual(
+        counters.memoriesForFilePaths.slice(files.length),
+        files.slice(0, fallbackCap)
+      )
+      // Every requested file is still shown; the ones past the cap are
+      // named rather than silently dropped.
+      assert.deepEqual(
+        recalls.map((r) => r.path),
+        files
+      )
+      assert.deepEqual(
+        recalls.slice(0, fallbackCap).map((r) => r.snippets.length),
+        Array(fallbackCap).fill(1)
+      )
+      assert.ok(recalls[6].snippets[0].includes('Not looked up for src/f6.ts'))
+      assert.ok(recalls[7].snippets[0].includes('Not looked up for src/f7.ts'))
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
     }
   })
 
@@ -1948,7 +2053,7 @@ describe('file touch through context_plan', () => {
       const touch = () =>
         prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], { sessionId: 's1' })
       const [first] = await touch()
-      confirmPrefetchDelivery('pref-ns', [first])
+      await confirmPrefetchDelivery('pref-ns', [first])
       for (let i = 0; i < 20; i++) await touch()
       // The one-file wrapper (Hermes, OpenClaw) confirms what it returns.
       const shown = await prefetchMemoriesForFile('pref-ns', 'src/foo.ts', {
@@ -2081,7 +2186,7 @@ describe('file touch through context_plan', () => {
         sessionId: 's1'
       })
       assert.equal(counters.contextPlanArgs[0].pending, undefined)
-      confirmPrefetchDelivery('pref-ns', [read])
+      await confirmPrefetchDelivery('pref-ns', [read])
       const [again] = await prefetchMemoriesForFiles(
         'pref-ns',
         ['src/foo.ts'],
@@ -2101,14 +2206,38 @@ describe('file touch through context_plan', () => {
         { sessionId: 's2' }
       )
       assert.ok(concurrent.snippets.length > 0, 'the read still gets the rule')
-      confirmPrefetchDelivery('pref-ns', [concurrent])
-      // The edit is allowed: settled with the next touch, then held.
-      confirmPrefetchDelivery('pref-ns', [edit])
+      await confirmPrefetchDelivery('pref-ns', [concurrent])
+      // The edit is allowed: settled immediately on daemon (V9), then held.
+      const beforeSettle = counters.contextPlanArgs.length
+      await confirmPrefetchDelivery('pref-ns', [edit])
+      const settleCall = counters.contextPlanArgs[beforeSettle]
+      assert.deepEqual(settleCall.settled, [edit.request])
+      assert.deepEqual(settleCall.files, [])
       const [next] = await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
         sessionId: 's2'
       })
-      assert.deepEqual(counters.contextPlanArgs.at(-1).settled, [edit.request])
       assert.deepEqual(next.snippets, [])
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('settles a confirmed pending touch immediately via daemon (V9)', async () => {
+    const { server, counters } = await touchDaemon({ ledger: new Map() })
+    try {
+      const [edit] = await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+        sessionId: 's1',
+        pending: true
+      })
+      const before = counters.contextPlanArgs.length
+      await confirmPrefetchDelivery('pref-ns', [edit])
+      const settle = counters.contextPlanArgs[before]
+      assert.ok(settle, 'settle call sent')
+      assert.deepEqual(settle.files, [])
+      assert.equal(settle.session_id, 's1')
+      assert.deepEqual(settle.settled, [edit.request])
+      assert.equal(counters.contextPlanArgs.length, before + 1)
     } finally {
       server.close()
       resetModuleState()
@@ -2510,6 +2639,269 @@ describe('extractFilePaths', () => {
     ].join('\n')
     assert.deepEqual(extractFilePaths({ diff }), ['src/a.rs'])
   })
+  it('pairs diff headers: a `+++ b/` content line is not a file (#666 V18)', () => {
+    const diff = [
+      'diff --git a/src/real.ts b/src/real.ts',
+      '--- a/src/real.ts',
+      '+++ b/src/real.ts',
+      '@@ -1 +1 @@',
+      '+ok',
+      '+++ b/evil.ts',
+      'diff --git a/src/gone.ts b/src/gone.ts',
+      '--- a/src/gone.ts',
+      '+++ /dev/null',
+      '@@ -1 +1 @@',
+      '-bye',
+      'diff --git a/src/new.ts b/src/new.ts',
+      '--- /dev/null',
+      '+++ b/src/new.ts',
+      '@@ -0,0 +1 @@',
+      '+hi'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ diff }), [
+      'src/real.ts',
+      'src/gone.ts',
+      'src/new.ts'
+    ])
+  })
+  it('does not mint files from paired ---/+++ content decoys without patch structure', () => {
+    const diff = [
+      'some log output:',
+      '--- a/evil.ts',
+      '+++ b/evil.ts',
+      'not a real hunk follows',
+      '--- /dev/null',
+      '+++ b/also-evil.ts',
+      'still not a diff'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ diff }), [])
+  })
+  it('rejects decoy ---/+++ pair followed by non-hunk @@ line', () => {
+    const diff = [
+      '--- a/evil.ts',
+      '+++ b/evil.ts',
+      '@@ this is not a real hunk header @@',
+      '+looks like content'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ diff }), [])
+  })
+  it('rejects decoy ---/+++ pair preceded by prose starting with index', () => {
+    const diff = [
+      'index of files in this release:',
+      '--- a/evil.ts',
+      '+++ b/evil.ts',
+      'plain text follows'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ diff }), [])
+  })
+  it('rejects *** marker lines in plain text without Begin Patch envelope', () => {
+    const text = [
+      'notes:',
+      '*** Update File: plugins/core/index.ts',
+      '*** Add File: plugins/core/evil.ts',
+      '*** Move to: plugins/core/moved.ts'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('rejects decoy pair anchored by invalid index line shapes', () => {
+    for (const prev of [
+      'index abcdef1..abcdef2 trailing prose here',
+      'index a..b 100644',
+      'index 1..2'
+    ]) {
+      const diff = [prev, '--- a/evil.ts', '+++ b/evil.ts', '+x'].join('\n')
+      assert.deepEqual(extractFilePaths({ diff }), [], prev)
+    }
+  })
+  it('rejects decoy pair anchored by bare diff metadata prefixes', () => {
+    for (const prev of [
+      'diff --git',
+      'diff --git foo',
+      'old mode',
+      'copy to '
+    ]) {
+      const diff = [prev, '--- a/evil.ts', '+++ b/evil.ts', '+x'].join('\n')
+      assert.deepEqual(extractFilePaths({ diff }), [], prev)
+    }
+  })
+  it('rejects pathological diff --git anchor in linear time (CodeQL #136)', () => {
+    const evil = 'diff --git a/a a/' + ' a/'.repeat(2000)
+    const diff = [evil, '--- a/evil.ts', '+++ b/evil.ts', '+x'].join('\n')
+    const t0 = Date.now()
+    assert.deepEqual(extractFilePaths({ diff }), [])
+    assert.ok(
+      Date.now() - t0 < 500,
+      'pathological diff --git must be rejected quickly'
+    )
+  })
+  it('rejects decoy pair with invalid hunk headers', () => {
+    for (const hunk of [
+      '@@@ -1,1 +1,1 @@@',
+      '@@ -1 +1 @@trailing-junk',
+      '@@ -1 +1',
+      '@@ junk @@'
+    ]) {
+      const diff = ['--- a/evil.ts', '+++ b/evil.ts', hunk, '+x'].join('\n')
+      assert.deepEqual(extractFilePaths({ diff }), [], hunk)
+    }
+  })
+  it('requires real Begin/End envelope pair (no suffix, no unpaired begin)', () => {
+    const suffixBegin = [
+      '*** Begin Patch please',
+      '*** Update File: a/evil.ts',
+      '*** End Patch'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: suffixBegin }), [])
+    const noEnd = ['*** Begin Patch', '*** Update File: a/evil.ts'].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: noEnd }), [])
+  })
+  it('accepts raw multi-file Codex fragment without envelope (N2 recall)', () => {
+    const frag = [
+      '*** Update File: src/a.ts',
+      '@@ -1 +1 @@',
+      '-a',
+      '+b',
+      '*** Add File: src/b.ts',
+      '+hello'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: frag }), [
+      'src/a.ts',
+      'src/b.ts'
+    ])
+  })
+  it('rejects single marker line with no patch structure (N2 prose mint)', () => {
+    const text = '*** Update File: plugins/core/index.ts'
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('rejects two marker lines without patch structure (raw fragment)', () => {
+    const text = ['*** Update File: src/a.ts', '*** Add File: src/b.ts'].join(
+      '\n'
+    )
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('rejects marker plus bullet line as raw fragment', () => {
+    const text = ['*** Update File: src/a.ts', '- bullet point'].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('rejects marker plus junk @@ line as raw fragment', () => {
+    const text = ['*** Update File: src/a.ts', '@@ not a hunk @@'].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('rejects marker plus loose diff --git line as raw fragment', () => {
+    const text = ['*** Update File: src/a.ts', 'diff --git foo bar'].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('rejects marker plus stray End Patch without Begin', () => {
+    const text = ['*** Update File: src/a.ts', '*** End Patch'].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('does not re-enter on a second unterminated Begin envelope', () => {
+    const text = [
+      '*** Begin Patch',
+      '*** Update File: src/a.ts',
+      '*** End Patch',
+      '*** Begin Patch',
+      '*** Update File: src/b.ts'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: text }), ['src/a.ts'])
+  })
+  it('rejects ---/+++ pair anchored only by a lone Begin', () => {
+    const text = [
+      '*** Begin Patch',
+      '--- a/evil.ts',
+      '+++ b/evil.ts',
+      '+x'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('positive controls: real git header/mode/similarity/rename anchors', () => {
+    const anchors = [
+      ['diff --git a/src/g.ts b/src/g.ts', 'src/g.ts'],
+      ['old mode 100644', 'src/m.ts'],
+      ['similarity index 90%', 'src/s.ts'],
+      ['rename from src/r.ts', 'src/r.ts']
+    ]
+    for (const [anchor, path] of anchors) {
+      const diff = [anchor, `--- a/${path}`, `+++ b/${path}`, '+x'].join('\n')
+      assert.deepEqual(extractFilePaths({ diff }), [path], anchor)
+    }
+  })
+  it('positive controls: valid hunk/index/envelope anchor real paths', () => {
+    const hunk = [
+      '--- a/src/x.ts',
+      '+++ b/src/x.ts',
+      '@@ -1,1 +1,1 @@',
+      '-a',
+      '+b'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ diff: hunk }), ['src/x.ts'])
+    const idx = [
+      'index abcdef1..abcdef2 100644',
+      '--- a/src/y.ts',
+      '+++ b/src/y.ts',
+      '+x'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ diff: idx }), ['src/y.ts'])
+    const env = [
+      '*** Begin Patch',
+      '*** Update File: src/z.ts',
+      '*** End Patch'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: env }), ['src/z.ts'])
+  })
+  it('strips git header timestamps and prefixes from diff paths', () => {
+    const diff = [
+      '--- a/src/x.ts\t2026-01-01 00:00:00.000000000 +0000',
+      '+++ b/src/x.ts\t2026-01-01 00:00:00.000000000 +0000',
+      '@@ -1 +1 @@',
+      '-a',
+      '+b'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ diff }), ['src/x.ts'])
+  })
+  it('keeps a/ and b/ on literal patch-marker paths', () => {
+    // `*** Update File:` names a real path: a file may be `a/src/x.ts`.
+    for (const prefix of ['a/', 'b/']) {
+      assert.deepEqual(
+        extractFilePaths({
+          command: patch([`*** Update File: ${prefix}src/x.ts`])
+        }),
+        [`${prefix}src/x.ts`]
+      )
+      assert.deepEqual(
+        extractFilePaths({
+          command: patch([`*** Add File: ${prefix}src/y.ts`])
+        }),
+        [`${prefix}src/y.ts`]
+      )
+    }
+    assert.deepEqual(
+      extractFilePaths({
+        command: patch([
+          '*** Update File: a/src/from.ts\n*** Move to: b/src/to.ts'
+        ])
+      }),
+      ['a/src/from.ts', 'b/src/to.ts']
+    )
+  })
+  it('parses adversarial padding in linear time (ReDoS regression)', () => {
+    const n = 200_000
+    for (const text of [
+      '\t'.repeat(n),
+      `*** Move to:${' '.repeat(n)}`,
+      `--- ${' '.repeat(n)}`,
+      `+++ ${' '.repeat(n)}`,
+      `*** Update${' '.repeat(n)}File:`
+    ]) {
+      const started = Date.now()
+      const found = extractFilePaths({ diff: text })
+      const elapsed = Date.now() - started
+      assert.deepEqual(found, [], JSON.stringify(text.slice(0, 14)))
+      assert.ok(elapsed < 2_000, `${text.slice(0, 14)} took ${elapsed}ms`)
+    }
+    const padded = `--- ${' '.repeat(n)}src/a.ts\n+++ ${' '.repeat(n)}src/a.ts\n@@ -1 +1 @@`
+    assert.deepEqual(extractFilePaths({ diff: padded }), ['src/a.ts'])
+  })
   it('prefers a named path over patch text, and finds nothing in a shell command', () => {
     assert.deepEqual(
       extractFilePaths({
@@ -2743,6 +3135,70 @@ describe('OpenCode handlers join a relative tool path onto the ctx folder', () =
       await h['execute.before']({ tool: 'read', input: { path: 'lib.rs' } })
       await h['execute.after'](afterRead('lib.rs'))
       assert.equal(counters.contextPlanArgs.length, 1)
+    } finally {
+      server.close()
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('sends the canonical session and the subagent as agent_id (before/after paths)', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    const root = mkdtempSync(join(tmpdir(), 'ns-oc-agent-'))
+    try {
+      const h = await startOpenCode(url, root, { v2: true })
+      // An OpenCode subagent runs as a child session: the daemon reads the
+      // pair (top-level session + subagent) from one file-touch call.
+      recordSessionParent('ses-child', 'ses-parent')
+      await h['execute.before']({
+        tool: 'read',
+        input: { path: 'lib.rs' },
+        sessionID: 'ses-child'
+      })
+      const before = counters.contextPlanArgs.at(-1)
+      assert.equal(before.session_id, 'ses-parent')
+      assert.equal(before.agent_id, 'ses-child')
+      // The after hook canonicalizes the session the same way.
+      recordSessionParent('ses-child2', 'ses-parent2')
+      await h['execute.after']({
+        ...afterRead('other.rs'),
+        sessionID: 'ses-child2'
+      })
+      const after = counters.contextPlanArgs.at(-1)
+      assert.equal(after.session_id, 'ses-parent2')
+      assert.equal(after.agent_id, 'ses-child2')
+    } finally {
+      server.close()
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('awaits the settle before the before-handler returns', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    const root = mkdtempSync(join(tmpdir(), 'ns-oc-settle-'))
+    try {
+      const h = await startOpenCode(url, root, { v2: true, strict: true })
+      const out = await h['execute.before']({
+        tool: 'write',
+        input: { path: 'lib.rs', content: 'x' },
+        sessionID: 'ses-settle'
+      })
+      const settle = counters.contextPlanArgs.find(
+        (args) => Array.isArray(args.settled) && args.settled.length > 0
+      )
+      assert.ok(
+        settle,
+        'the settle call must reach the daemon before the handler returns'
+      )
+      assert.deepEqual(settle.files, [])
+      assert.equal(settle.session_id, 'ses-settle')
+      assert.equal(
+        counters.contextPlanArgs.indexOf(settle),
+        counters.contextPlanArgs.length - 1,
+        'settle is the last daemon call of the touch'
+      )
+      assert.ok(out?.additionalContext, 'the recall block is still returned')
     } finally {
       server.close()
       rmSync(root, { recursive: true, force: true })
@@ -5615,7 +6071,7 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
           }
         }
       })
-      const patch = '*** Update File: src/codex.rs\n@@\n-a\n+b\n'
+      const patch = '*** Update File: src/codex.rs\n@@ -1 +1 @@\n-a\n+b\n'
       const result = await beforeExecFn({ tool: 'apply_patch', input: patch })
       assert.ok(
         counters.memoriesForFile >= 1,
@@ -5655,7 +6111,7 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
       const result = await handleHookEvent({
         hook_event_name: 'PreToolUse',
         tool_name: 'apply_patch',
-        input: '*** Add File: src/new.rs\n+hello\n'
+        input: '*** Add File: src/new.rs\n@@ -0,0 +1 @@\n+hello\n'
       })
       assert.ok(
         counters.memoriesForFile >= 1,
@@ -5692,7 +6148,7 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
         tool: { hook: async () => {} },
         hooks: {}
       })
-      const patch = '*** Update File: src/codex.rs\n@@\n-a\n+b\n'
+      const patch = '*** Update File: src/codex.rs\n@@ -1 +1 @@\n-a\n+b\n'
       await handleHookEvent({
         hook_event_name: 'PreToolUse',
         tool_name: 'apply_patch',
@@ -5771,7 +6227,7 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
           }
         }
       })
-      const patch = '*** Update File: src/codex.rs\n@@\n-a\n+b\n'
+      const patch = '*** Update File: src/codex.rs\n@@ -1 +1 @@\n-a\n+b\n'
       await beforeExecFn({ tool: 'apply_patch', input: patch })
       assert.equal(counters.guardValidate, 1)
       const payload = counters.guardArgs[0].payload
@@ -6423,6 +6879,7 @@ export function resolveHookProjectDir(harness, event) {
 }
 export const readHarnessConfig = () => ({});
 export const usableNamespace = () => undefined;
+export function isSubagentEvent() { return false; }
 export async function initialize() {}
 export async function onTurnEnd() {}
 export async function handleHookEvent() {
@@ -6613,6 +7070,7 @@ export async function runWorkingSetToolCycle(args) {
 export function resolveHookProjectDir(_harness, event) { return event.cwd ?? process.cwd() }
 export function readHarnessConfig() { return {} }
 export function usableNamespace() { return undefined }
+export function isSubagentEvent() { return false }
 export async function initialize() {}
 export async function onTurnEnd() {}
 export default {}
@@ -6670,7 +7128,9 @@ export default {}
 
       // J-22: all-empty text parts are not successful text output either.
       rmSync(capture, { force: true })
-      await runPost({ tool_response: { content: [{ type: 'text', text: '' }] } })
+      await runPost({
+        tool_response: { content: [{ type: 'text', text: '' }] }
+      })
       ;[call] = calls()
       assert.equal(call.rawText, null)
       assert.equal(call.outputIsText, false)
@@ -6825,6 +7285,32 @@ describe('Task 1.1: sessionContextHandler / sessionCompactionHandler epoch behav
     } finally {
       rmSync(tmpDir, { recursive: true, force: true })
       resetClientForTesting()
+    }
+  })
+})
+
+describe('sessionContextHandler golden mark', () => {
+  it('records the Golden Rule mark for a non-V2 context event (#670 P2-6)', async () => {
+    const root = canonicalTempDir('ns-core-ctx-mark-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(root, wsState(scope))
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: true, injectReminder: true }
+      }
+      const ev = { sessionID: scope.sessionId }
+      await sessionContextHandler(ev, config)
+      assert.match(ev.additionalContext, /always claim first/)
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.match(saved.golden_injected_fingerprint, /^[0-9a-f]{64}$/)
+      assert.notEqual(saved.golden_injected_fingerprint, '0'.repeat(64))
+      const mod = await import('./dist/index.js')
+      const next = await mod.workingSetInjection(scope, { changed: true })
+      assert.ok(!next.includes('always claim first'))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
     }
   })
 })
@@ -7507,6 +7993,45 @@ describe('resolveActiveTaskFromDaemon session/worktree scoping', () => {
         res.taskId,
         'same-session',
         'session specificity outranks worktree specificity'
+      )
+    })
+  })
+
+  it('matches redacted session rows via opaque session_token (no raw session_id leak)', async () => {
+    const { createHash } = await import('node:crypto')
+    const tokenFor = (sid) =>
+      `sid:${createHash('sha256').update(`neurostrata:session:v1:${sid}`).digest('hex').slice(0, 16)}`
+    const tasks = [
+      {
+        id: 'foreign-same-worktree',
+        session_id: null,
+        session_token: tokenFor('ses-other'),
+        worktree: root,
+        status: 'in_progress',
+        subagent_prompt_injection: 'FOREIGN'
+      },
+      {
+        id: 'mine-redacted',
+        session_id: null,
+        session_token: tokenFor('ses-mine'),
+        worktree: '/tmp/other-wt',
+        status: 'in_progress',
+        subagent_prompt_injection: 'MINE'
+      }
+    ]
+    await withDaemon(tasks, async () => {
+      await seedSession('ses-mine')
+      const res = await resolveActiveTaskFromDaemon('scope-ns')
+      assert.equal(
+        res.taskId,
+        'mine-redacted',
+        'opaque session_token must preserve session-aware selection'
+      )
+      assert.equal(res.promptInjection, 'MINE')
+      assert.equal(
+        getTrackingState().activeSessionId,
+        'ses-mine',
+        'raw active session id must not be replaced by token'
       )
     })
   })
@@ -10226,6 +10751,275 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     }
   })
 
+  it('V2 manifest-only tier-0 (over-cap) does not persist golden mark', async () => {
+    const root = canonicalTempDir('ns-core-ws-v2-manifest-golden-')
+    try {
+      const scope = wsScope(root)
+      const bigRules = Array.from(
+        { length: 40 },
+        (_, i) => `RULE-${i}: ${'x'.repeat(200)}`
+      )
+      const parentPath = wsParent(root, wsState(scope), {
+        golden_rules: bigRules
+      })
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const ev = {
+        sessionID: scope.sessionId,
+        system: [{ type: 'text', text: 'host system' }],
+        messages: [OpenCodeMessage.user('hello')]
+      }
+      await sessionContextHandler(ev, config)
+      const after = await loadWorkingSet(scope)
+      assert.equal(
+        after.golden_injected_fingerprint,
+        '0'.repeat(64),
+        'manifest-only tier-0 must not persist full golden mark'
+      )
+      // but delivery did happen (tier0 was inserted)
+      assert.ok(
+        ev.system.some((p) =>
+          String(p.text || '').includes('[NeuroStrata Golden Rule Manifest]')
+        )
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('V2 reload-divergence: delivers reloaded B tier0, persists B golden, remembers B frame', async () => {
+    const root = canonicalTempDir('ns-core-ws-v2-diverge-')
+    try {
+      const scope = wsScope(root)
+      const stateA = wsState(scope, {
+        roots: [wsNode('rule-a', 'golden_rule', { summary: 'RULE A: cycle' })]
+      })
+      const stateB = wsState(scope, {
+        roots: [
+          wsNode('rule-b', 'golden_rule', { summary: 'RULE B: reloaded' })
+        ]
+      })
+      const parentPath = wsParent(root, stateA)
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      // Precompute B's finalized state and comparator fingerprint with the
+      // divergent parent field that the mid-write will introduce.
+      const handoffB = 'HANDOFF B: reloaded parent'
+      wsParent(root, stateB, { handoff_note: handoffB })
+      await runWorkingSetContextCycle(scope)
+      const stateBFinal = await loadWorkingSet(scope)
+      wsParent(root, stateA)
+      const activeA = JSON.parse(readFileSync(parentPath, 'utf8'))
+
+      const ev = {
+        sessionID: scope.sessionId,
+        system: [{ type: 'text', text: 'host system' }],
+        messages: [OpenCodeMessage.user('hello')]
+      }
+      const pending = sessionContextHandler(ev, config)
+      // Deterministic seam: one microtask lets the cycle persist and suspend;
+      // rewrite the on-disk state before the handler's reload.
+      await Promise.resolve()
+      const mid = JSON.parse(readFileSync(parentPath, 'utf8'))
+      mid.handoff_note = handoffB
+      mid.working_set = {
+        ...stateBFinal,
+        last_injected_fingerprint: '0'.repeat(64)
+      }
+      writeFileSync(parentPath, JSON.stringify(mid, null, 2))
+      await pending
+
+      assert.ok(
+        ev.system.some((p) => String(p.text || '').includes('RULE B')),
+        'V2 must deliver reloaded B tier0'
+      )
+      assert.ok(
+        ev.system.some((p) => String(p.text || '').includes(handoffB)),
+        'V2 must render tier0 from the reloaded parent B, not the stale capture'
+      )
+      const after = await loadWorkingSet(scope)
+      const tier0B = renderWorkingSetTier0Prefix(after, activeA)
+      assert.equal(
+        after.golden_injected_fingerprint,
+        tier0B.goldenFingerprint,
+        'V2 must persist reloaded B tier0 golden fingerprint, not cycle A'
+      )
+      assert.equal(
+        after.golden_injected_fingerprint,
+        renderWorkingSetFrame(stateBFinal, activeA).goldenFingerprint,
+        'B tier0 golden fingerprint is B frame golden fingerprint'
+      )
+      // Next unchanged context cycle must not resend (remembered B frame).
+      const beforeSecond = readFileSync(parentPath, 'utf8')
+      const ev2 = {
+        sessionID: scope.sessionId,
+        system: [{ type: 'text', text: 'host system' }],
+        messages: [OpenCodeMessage.user('hello')]
+      }
+      await sessionContextHandler(ev2, config)
+      assert.equal(
+        readFileSync(parentPath, 'utf8'),
+        beforeSecond,
+        'V2 in-memory mark must be B frame fingerprint so next cycle is unchanged'
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('non-V2 reload-divergence: delivers cycle A frame, persists A golden, next call delivers B', async () => {
+    const root = canonicalTempDir('ns-core-ws-nonv2-diverge-')
+    try {
+      const scope = wsScope(root)
+      const stateA = wsState(scope, {
+        roots: [wsNode('rule-a', 'golden_rule', { summary: 'RULE A: cycle' })]
+      })
+      const stateB = wsState(scope, {
+        roots: [
+          wsNode('rule-b', 'golden_rule', { summary: 'RULE B: reloaded' })
+        ]
+      })
+      const parentPath = wsParent(root, stateA)
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const parentA = JSON.parse(readFileSync(parentPath, 'utf8'))
+      const frameA = renderWorkingSetFrame(stateA, parentA)
+      wsParent(root, stateB)
+      await runWorkingSetContextCycle(scope)
+      const stateBFinal = await loadWorkingSet(scope)
+      wsParent(root, stateA)
+
+      const ev = { sessionID: scope.sessionId }
+      const pending = sessionContextHandler(ev, config)
+      await Promise.resolve()
+      const mid = JSON.parse(readFileSync(parentPath, 'utf8'))
+      mid.working_set = {
+        ...stateBFinal,
+        last_injected_fingerprint: '0'.repeat(64)
+      }
+      writeFileSync(parentPath, JSON.stringify(mid, null, 2))
+      await pending
+
+      assert.ok(
+        String(ev.additionalContext || '').includes('RULE A'),
+        'non-V2 must deliver the cycle A frame'
+      )
+      const after = await loadWorkingSet(scope)
+      assert.equal(
+        after.golden_injected_fingerprint,
+        frameA.goldenFingerprint,
+        'non-V2 must persist delivered cycle A golden fingerprint, not reloaded B render'
+      )
+      assert.notEqual(
+        after.golden_injected_fingerprint,
+        renderWorkingSetFrame(stateBFinal, parentA).goldenFingerprint,
+        'persisted mark must not be the reloaded B render'
+      )
+      // Next call must deliver B (the divergent on-disk state).
+      const ev2 = { sessionID: scope.sessionId }
+      await sessionContextHandler(ev2, config)
+      assert.ok(
+        String(ev2.additionalContext || '').includes('RULE B'),
+        'next call must deliver the divergent B frame'
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('V2 no-op tier-0 insertion does not persist the golden mark', async () => {
+    const root = canonicalTempDir('ns-core-ws-v2-noop-golden-')
+    try {
+      const scope = wsScope(root)
+      const parentPath = wsParent(root, wsState(scope))
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const first = {
+        sessionID: scope.sessionId,
+        system: [{ type: 'text', text: 'host system' }],
+        messages: [OpenCodeMessage.user('hello')]
+      }
+      await sessionContextHandler(first, config)
+      const afterFirst = await loadWorkingSet(scope)
+      assert.notEqual(afterFirst.golden_injected_fingerprint, '0'.repeat(64))
+
+      // Force a re-evaluation (cycle.changed=true) while keeping the event
+      // content identical, so the V2 upserts are no-ops.
+      resetModuleState()
+      const parent = JSON.parse(readFileSync(parentPath, 'utf8'))
+      parent.working_set.golden_injected_fingerprint = '0'.repeat(64)
+      parent.working_set.last_injected_fingerprint = '0'.repeat(64)
+      writeFileSync(parentPath, JSON.stringify(parent, null, 2))
+
+      const noop = {
+        sessionID: scope.sessionId,
+        system: [...first.system],
+        messages: [...first.messages]
+      }
+      await sessionContextHandler(noop, config)
+      const afterNoop = await loadWorkingSet(scope)
+      assert.equal(
+        afterNoop.golden_injected_fingerprint,
+        '0'.repeat(64),
+        'no-op V2 tier-0 insertion must not persist the golden mark'
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('reports lock/state failure (not validation) when persistInjectionMarks cannot run', async () => {
+    const root = canonicalTempDir('ns-core-ws-mark-lock-fail-')
+    try {
+      mkdirSync(join(root, '.git'), { recursive: true })
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      // Make the state dir unsafe (symlink outside project root) so
+      // mutateSessionFileLocked refuses before running the mutator.
+      rmSync(join(root, '.NeuroStrata'), { recursive: true, force: true })
+      symlinkSync('/tmp', join(root, '.NeuroStrata'))
+      const warnings = []
+      const origError = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await persistInjectionMarks(scope, 'f'.repeat(64), null, wsState(scope))
+      } finally {
+        console.error = origError
+      }
+      assert.ok(
+        warnings.some((w) =>
+          w.includes(
+            'could not be persisted because the session state could not be locked/read'
+          )
+        ),
+        `expected lock/read wording, got: ${warnings.join('\n')}`
+      )
+      assert.ok(
+        !warnings.some((w) => w.includes('rejected by working-set validation')),
+        `must not mislabel as validation rejection: ${warnings.join('\n')}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
   it('folds old OpenCode v2 messages into messages of the same shape', async () => {
     const root = canonicalTempDir('ns-core-ws-opencode-fold-')
     try {
@@ -11661,7 +12455,10 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     const roots = Array.from({ length: 120 }, (_, i) =>
       wsNode(`rule:${i}`, 'golden_rule', { summary: 'x'.repeat(200) })
     )
-    const tier0 = core.renderWorkingSetTier0Prefix(wsState(scope, { roots }), null)
+    const tier0 = core.renderWorkingSetTier0Prefix(
+      wsState(scope, { roots }),
+      null
+    )
     assert.match(tier0.text, /\[NeuroStrata Golden Rule Manifest\]/)
     assert.ok(
       tier0.usedBytes <= core.WORKING_SET_TIER0_MAX_BYTES,
@@ -11750,7 +12547,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     const path = wsParent(root, wsState(scope, { roots }))
     return { root, scope, path }
   }
-  const toolCycle = (scope, eventId) =>
+  const toolCycle = (scope, eventId, subagent = false) =>
     runWorkingSetToolCycle({
       scope,
       eventId,
@@ -11759,7 +12556,8 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       rawText: 'ok\n',
       outputIsText: true,
       isError: false,
-      advanceTurn: false
+      advanceTurn: false,
+      subagent
     })
 
   it('golden: sends the rules once, then frames without them', async () => {
@@ -11898,6 +12696,78 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       assert.equal(saved.golden_injected_fingerprint, 'b'.repeat(64))
       const next = await mod.workingSetInjection(scope, { changed: false })
       assert.match(next, /never skip the gate/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('subagent tool cycles never mark the frame injected (#670 P2-2)', async () => {
+    const { root, scope, path } = setup('ns-gr-submark-')
+    try {
+      const before = JSON.parse(readFileSync(path, 'utf8')).working_set
+      const sub = await toolCycle(scope, 'sub-1', true)
+      assert.equal(sub.changed, true)
+      const after = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(
+        after.last_injected_fingerprint,
+        before.last_injected_fingerprint
+      )
+      const main = await toolCycle(scope, 'main-1')
+      const final = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(final.last_injected_fingerprint, main.fingerprint)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a cycle with non-HEX64 fingerprints is re-rendered, never marked (#670 P3-1)', async () => {
+    const { root, scope, path } = setup('ns-gr-badfp-')
+    try {
+      const mod = await import('./dist/index.js')
+      const before = JSON.parse(readFileSync(path, 'utf8')).working_set
+      const text = await mod.workingSetInjection(scope, {
+        changed: true,
+        frame: 'FORGED FRAME',
+        fingerprint: 'not-a-hash',
+        goldenFingerprint: 'also-not-a-hash'
+      })
+      assert.ok(!text.includes('FORGED FRAME'))
+      assert.match(text, /always claim first/)
+      const after = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.match(after.golden_injected_fingerprint, /^[0-9a-f]{64}$/)
+      assert.notEqual(
+        after.golden_injected_fingerprint,
+        before.golden_injected_fingerprint
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a rejected mark write warns instead of failing silently (#670 P2-1)', async () => {
+    const { root, scope, path } = setup('ns-gr-loud-')
+    try {
+      const mod = await import('./dist/index.js')
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.working_set.epoch = 999
+      writeFileSync(path, JSON.stringify(parent))
+      const errors = []
+      const original = console.error
+      console.error = (...args) => {
+        errors.push(args.map((a) => String(a)).join(' '))
+      }
+      try {
+        const text = await mod.workingSetInjection(scope, { changed: true })
+        assert.match(text, /always claim first/)
+      } finally {
+        console.error = original
+      }
+      assert.ok(
+        errors.some((line) =>
+          line.includes('rejected by working-set validation')
+        ),
+        errors.join('\n')
+      )
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -12574,6 +13444,7 @@ describe("task claims carry the harness's own session id", () => {
       )
       for (const stamped of [
         'mcp__neurostrata__neurostrata_task_complete',
+        'mcp__neurostrata__neurostrata_task_get',
         'mcp__neurostrata__neurostrata_memories_for_file',
         'mcp__neurostrata__neurostrata_search_memory',
         'mcp__neurostrata__neurostrata_sparql_query'
@@ -12594,7 +13465,10 @@ describe("task claims carry the harness's own session id", () => {
         { namespace: 'NeuroStrata', title: 't' },
         'claude-ses-1'
       )
-      assert.equal(create.hookSpecificOutput.updatedInput.session_id, undefined)
+      assert.equal(
+        create.hookSpecificOutput.updatedInput.session_id,
+        'claude-ses-1'
+      )
       const noSession = await preToolUse(
         'mcp__neurostrata__neurostrata_task_claim',
         claimArgs()
@@ -12638,13 +13512,22 @@ describe("task claims carry the harness's own session id", () => {
           tool
         )
       }
-      // A tool that is not stamped keeps its arguments as they are.
       const create = await subagent(
         'mcp__neurostrata__neurostrata_task_create',
         { namespace: 'NeuroStrata', title: 't' },
         'agent-x'
       )
-      assert.equal(create.hookSpecificOutput.updatedInput.agent_id, undefined)
+      assert.equal(create.hookSpecificOutput.updatedInput.agent_id, 'agent-x')
+      // A tool that is not stamped keeps its arguments as they are.
+      const unstamped = await subagent(
+        'mcp__neurostrata__neurostrata_add_memory',
+        { namespace: 'NeuroStrata', content: 't' },
+        'agent-x'
+      )
+      assert.equal(
+        unstamped.hookSpecificOutput.updatedInput?.agent_id,
+        undefined
+      )
     } finally {
       resetClientForTesting()
     }

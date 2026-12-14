@@ -1912,9 +1912,28 @@ fn certified_closure(
     triples: &[oxrdf::Triple],
     namespace: &str,
 ) -> Result<MaterializationCertificate, OntologyPlanError> {
-    ReasoningAdapter::new()
-        .materialize_owl2_rl_with_proofs(triples, namespace, 50_000, ReasoningProfile::OwlRl)
-        .map_err(|e| OntologyPlanError::Reasoning(e.to_string()))
+    certified_closure_with_limit(triples, namespace, 50_000)
+}
+
+fn certified_closure_with_limit(
+    triples: &[oxrdf::Triple],
+    namespace: &str,
+    max_inferred_triples: usize,
+) -> Result<MaterializationCertificate, OntologyPlanError> {
+    let cert = ReasoningAdapter::new()
+        .materialize_owl2_rl_with_proofs(
+            triples,
+            namespace,
+            max_inferred_triples,
+            ReasoningProfile::OwlRl,
+        )
+        .map_err(|e| OntologyPlanError::Reasoning(e.to_string()))?;
+    if cert.truncated {
+        return Err(OntologyPlanError::Reasoning(
+            "OWL-RL materialization truncated: closure incomplete".to_string(),
+        ));
+    }
+    Ok(cert)
 }
 
 fn shacl_summaries(
@@ -2273,6 +2292,33 @@ impl OntologyIndex {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn certified_closure_rejects_truncated_materialization() {
+        // A functional-property group of 5,000 values would drive ~12.5M
+        // prp-fp sameAs pairs inside the upstream reasoner. certified_closure
+        // must reject the cross product before that materialization runs.
+        let mut base: Vec<oxrdf::Triple> = Vec::new();
+        base.push(oxrdf::Triple::new(
+            oxrdf::NamedNode::new_unchecked("http://ex.org/p"),
+            oxrdf::NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
+            oxrdf::NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#FunctionalProperty"),
+        ));
+        for i in 0..5_000usize {
+            base.push(oxrdf::Triple::new(
+                oxrdf::NamedNode::new_unchecked("http://ex.org/x"),
+                oxrdf::NamedNode::new_unchecked("http://ex.org/p"),
+                oxrdf::NamedNode::new_unchecked(format!("http://ex.org/v{i}")),
+            ));
+        }
+        let err = certified_closure_with_limit(&base, "test/ns", 50_000).unwrap_err();
+        match err {
+            OntologyPlanError::Reasoning(msg) => {
+                assert!(msg.contains("inferred triple count"), "{msg}")
+            }
+            other => panic!("expected Reasoning cross-product rejection, got {other:?}"),
+        }
+    }
 
     // --- Capability F review fixes: RED regressions -----------------------
 
@@ -2869,10 +2915,14 @@ mod plan_tests {
             !report.new_shacl_violations.is_empty(),
             "new SHACL violation expected"
         );
-        assert!(report
-            .new_shacl_violations
-            .iter()
-            .any(|v| v.focus.contains("x")));
+        assert!(
+            report
+                .new_shacl_violations
+                .iter()
+                .any(|v| v.focus == format!("{EX}x")),
+            "violation must name the exact focus node, got {:?}",
+            report.new_shacl_violations
+        );
     }
 
     #[test]
@@ -3175,5 +3225,56 @@ ns:CustomRuleDomainShape a sh:NodeShape ;
                 .any(|x| x.why.contains("source is required for a rule")),
             "legacy source check must not fire for this payload: {v:?}"
         );
+    }
+
+    #[test]
+    fn shacl_validate_custom_shape_e2e_dedups_same_field_different_reason() {
+        let mut idx = OntologyIndex::from_entries(Vec::new());
+        idx.load_shacl_shapes(
+            r#"
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ns: <https://neurostrata.org/vocab#> .
+ns:CustomRuleDomainShape a sh:NodeShape ;
+    sh:targetClass ns:Rule ;
+    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "custom domain required" ] ;
+    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "custom domain required (second)" ] .
+"#,
+        )
+        .expect("shapes load");
+        let payload = MemoryPayload {
+            content: "rule body".to_string(),
+            user_id: "u1".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: "".to_string(),
+            location_lines: "".to_string(),
+            metadata: serde_json::json!({"source": "owner", "enforcement": "ENFORCED"}),
+        };
+        let v = idx.shacl_validate(&payload);
+        // W3C results for a custom metadata path carry the normalized
+        // `metadata.<key>` field, not the bare local name.
+        let domain_reasons: Vec<&str> = v
+            .iter()
+            .filter(|x| x.field == "metadata.domain")
+            .map(|x| x.why.as_str())
+            .collect();
+        // distinct same-field+different-why retained (AND-merge, not OR-collapse)
+        assert!(
+            domain_reasons
+                .iter()
+                .any(|w| *w == "custom domain required"),
+            "first reason missing: {domain_reasons:?}"
+        );
+        assert!(
+            domain_reasons
+                .iter()
+                .any(|w| *w == "custom domain required (second)"),
+            "second distinct reason missing: {domain_reasons:?}"
+        );
+        // no exact duplicate (same field+same why) doubled
+        let mut seen = std::collections::BTreeSet::new();
+        for r in &domain_reasons {
+            assert!(seen.insert((*r).to_string()), "duplicate field+why: {r}");
+        }
     }
 }
