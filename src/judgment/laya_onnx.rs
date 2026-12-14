@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use ort::session::Session;
+use ort::value::TensorElementType;
 use tokenizers::Tokenizer;
 
 use crate::judgment::{DuplicateJudgment, JudgmentProvider};
@@ -433,7 +434,7 @@ impl LayaOnnxProvider {
                 }
                 Ok(mut b) => match b.commit_from_file(&model_path) {
                     Ok(s) => {
-                        let declared = laya_declared_input_width(&s);
+                        let declared = laya_declared_input_shape(&s);
                         if let Err(reason) = validate_laya_model_shape(s.inputs().len(), declared) {
                             return Err(anyhow!(
                                 "Laya bundle model.onnx at {} has unsupported input shape: {}",
@@ -976,7 +977,7 @@ impl JudgmentProvider for LayaOnnxProvider {
         // normalize a concrete unsupported width to the default path.
         if let Some(session_arc_check) = &session_arc {
             let session = session_arc_check.lock().unwrap_or_else(|e| e.into_inner());
-            let declared = laya_declared_input_width(&session);
+            let declared = laya_declared_input_shape(&session);
             validate_laya_model_shape(session.inputs().len(), declared)
                 .map_err(|reason| anyhow!("Laya model input shape is unsupported: {reason}"))?;
         }
@@ -2353,6 +2354,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A session whose declared width is unsupported must fail the judge
+    /// closed: no normalization to the default width, no silent fallback to
+    /// calibration. load() rejects such a bundle, so inject the session to
+    /// exercise the judge-level defense-in-depth guard.
+    #[tokio::test]
+    async fn judge_duplicates_refuses_an_unsupported_model_width() {
+        let dir =
+            std::env::temp_dir().join(format!("ns-laya-judge-width-{}", uuid::Uuid::new_v4()));
+        let model = crate::learning::trainer::build_calibrated_linear_onnx(
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            0.0,
+        );
+        test_bundle(
+            &dir,
+            serde_json::json!({"embedder_id": "laya", "model_version": "width"}),
+            &model,
+            None,
+        );
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let mut p = LayaOnnxProvider::load(&dir, sem).expect("6-feature bundle loads");
+        let bad_model = crate::learning::trainer::build_linear_onnx(&[1.0, 2.0, 3.0], 0.0);
+        let env = crate::embed::shared_ort_environment().unwrap();
+        let mut builder = Session::builder(env).unwrap();
+        let bad_session = builder.commit_from_memory(&bad_model).unwrap();
+        p.inference_session = Some(std::sync::Arc::new(std::sync::Mutex::new(bad_session)));
+        let new = payload("alpha beta", "fact", None);
+        let cand = payload("alpha beta", "fact", None);
+        let err = p
+            .judge_duplicates(&new, &[result("c1", 0.5, &cand)])
+            .await
+            .expect_err("width-3 session must be refused at the judge");
+        let message = format!("{err}");
+        assert!(
+            message.contains("unsupported") && message.contains("input width 3"),
+            "judge must name the unsupported width, got {message}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn judge_duplicates_supports_6_feature_onnx_input() {
         let dir = std::env::temp_dir().join(format!("ns-laya-judge-six-{}", uuid::Uuid::new_v4()));
@@ -2509,11 +2549,31 @@ fn ensure_ready_probe_count(path: &Path) -> usize {
     counts.get(path).copied().unwrap_or(0)
 }
 
-/// Declared input width classification for the session's first input.
+/// Declared shape of the session's first input.
 ///
 /// Distinguishes a dynamic/symbolic tensor dimension (usable by inference via
 /// its default width) from a missing or non-tensor shape (not a usable Laya
-/// pair-feature input and must not be reported Ready).
+/// pair-feature input and must not be reported Ready). Rank and element type
+/// travel with it: a rank-3 or integer graph is as unusable as a wrong width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeclaredInputShape {
+    /// Tensor rank, when a tensor shape is declared.
+    rank: Option<usize>,
+    /// Last-dimension width classification.
+    width: DeclaredInputWidth,
+    /// Declared element type, when the input is a tensor.
+    element_type: Option<TensorElementType>,
+}
+
+impl DeclaredInputShape {
+    const MISSING: Self = Self {
+        rank: None,
+        width: DeclaredInputWidth::Missing,
+        element_type: None,
+    };
+}
+
+/// Declared input width classification for the session's first input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeclaredInputWidth {
     /// Tensor-shaped input whose last dimension is dynamic/unknown.
@@ -2524,21 +2584,39 @@ enum DeclaredInputWidth {
     Missing,
 }
 
-/// A model artifact is usable only when it declares exactly one tensor input of a
-/// supported Laya feature width: "some valid ONNX graph" is not enough.
-/// A symbolic/unknown dimension is accepted (inference defaults to width 6); a
-/// concrete unsupported width (e.g. 3) or a missing/non-tensor shape must fail
-/// rather than be normalized/defaulted and misreported as Ready.
+/// A model artifact is usable only when it declares exactly one rank-2 f32
+/// tensor input of a supported Laya feature width: "some valid ONNX graph" is
+/// not enough. A symbolic/unknown dimension is accepted (inference defaults to
+/// width 6); a concrete unsupported width (e.g. 3), a rank other than
+/// `[batch, features]`, a non-f32 element type, or a missing/non-tensor shape
+/// must fail rather than be normalized/defaulted and misreported as Ready.
 fn validate_laya_model_shape(
     input_count: usize,
-    declared_width: DeclaredInputWidth,
+    declared: DeclaredInputShape,
 ) -> Result<(), String> {
     if input_count != 1 {
         return Err(format!(
             "expected exactly one model input, found {input_count}"
         ));
     }
-    match declared_width {
+    let Some(rank) = declared.rank else {
+        return Err(
+            "model input is missing a usable tensor shape (non-tensor, empty, or rank-0)"
+                .to_string(),
+        );
+    };
+    if rank != 2 {
+        return Err(format!(
+            "model input must be rank 2 [batch, features], found rank {rank}"
+        ));
+    }
+    if declared.element_type != Some(TensorElementType::Float32) {
+        return Err(format!(
+            "model input element type {:?} is not f32",
+            declared.element_type
+        ));
+    }
+    match declared.width {
         DeclaredInputWidth::Symbolic => Ok(()),
         DeclaredInputWidth::Concrete(width) if width == 2 || width == 6 => Ok(()),
         DeclaredInputWidth::Concrete(width) => Err(format!(
@@ -2551,26 +2629,49 @@ fn validate_laya_model_shape(
     }
 }
 
-/// Declared last-dimension width of the session's first input, including
-/// widths the inference path cannot use. Symbolic dynamic dims are reported as
+/// Declared shape of the session's first input, including shapes and element
+/// types the inference path cannot use. Symbolic dynamic dims are reported as
 /// `Symbolic`; missing/non-tensor/empty shapes as `Missing`.
-fn laya_declared_input_width(session: &Session) -> DeclaredInputWidth {
+fn laya_declared_input_shape(session: &Session) -> DeclaredInputShape {
     let Some(input) = session.inputs().first() else {
-        return DeclaredInputWidth::Missing;
+        return DeclaredInputShape::MISSING;
     };
+    let element_type = input.dtype().tensor_type();
     let Some(shape) = input.dtype().tensor_shape() else {
-        return DeclaredInputWidth::Missing;
+        return DeclaredInputShape {
+            rank: None,
+            width: DeclaredInputWidth::Missing,
+            element_type,
+        };
     };
-    let Some(last) = shape.last().copied() else {
-        return DeclaredInputWidth::Missing;
-    };
-    if last < 0 {
-        DeclaredInputWidth::Symbolic
-    } else {
-        match usize::try_from(last) {
+    let width = match shape.last().copied() {
+        None => DeclaredInputWidth::Missing,
+        Some(last) if last < 0 => DeclaredInputWidth::Symbolic,
+        Some(last) => match usize::try_from(last) {
             Ok(width) => DeclaredInputWidth::Concrete(width),
             Err(_) => DeclaredInputWidth::Missing,
-        }
+        },
+    };
+    DeclaredInputShape {
+        rank: Some(shape.len()),
+        width,
+        element_type,
+    }
+}
+
+/// One in-flight probe for an artifact, shared by concurrent callers so a
+/// burst of readiness checks opens one ORT session instead of one per caller.
+struct InflightProbe {
+    identity: String,
+    /// `None` until the leader publishes its outcome; waiters subscribe and
+    /// take that outcome instead of repeating the load.
+    result: tokio::sync::watch::Sender<Option<Result<(), String>>>,
+}
+
+impl InflightProbe {
+    fn new(identity: String) -> Self {
+        let (result, _) = tokio::sync::watch::channel(None);
+        Self { identity, result }
     }
 }
 
@@ -2582,7 +2683,11 @@ fn laya_declared_input_width(session: &Session) -> DeclaredInputWidth {
 /// verdict until the artifact content actually changes.
 #[derive(Default)]
 struct ArtifactProbeCache {
-    entries: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, String>>,
+    /// Successfully probed artifacts, with the content identity validated.
+    validated: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, String>>,
+    /// Probes currently running, keyed by path, so concurrent callers join
+    /// rather than start a second load.
+    inflight: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Arc<InflightProbe>>>,
 }
 
 impl ArtifactProbeCache {
@@ -2591,23 +2696,81 @@ impl ArtifactProbeCache {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(), String>>,
     {
-        let cached = {
-            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            entries
-                .get(path)
-                .is_some_and(|cached_id| cached_id == &identity)
-        };
-        if cached {
-            return Ok(());
+        let mut probe = Some(probe);
+        loop {
+            enum Role {
+                Cached,
+                Leader(Arc<InflightProbe>),
+                Waiter(Arc<InflightProbe>, bool),
+            }
+            let role = {
+                let validated = self.validated.lock().unwrap_or_else(|e| e.into_inner());
+                if validated.get(path).is_some_and(|id| id == &identity) {
+                    Role::Cached
+                } else {
+                    drop(validated);
+                    let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                    match inflight.get(path).cloned() {
+                        Some(existing) => {
+                            Role::Waiter(existing.clone(), existing.identity == identity)
+                        }
+                        None => {
+                            let flight = Arc::new(InflightProbe::new(identity.clone()));
+                            inflight.insert(path.to_path_buf(), flight.clone());
+                            Role::Leader(flight)
+                        }
+                    }
+                }
+            };
+            match role {
+                Role::Cached => return Ok(()),
+                Role::Leader(flight) => {
+                    let result = probe
+                        .take()
+                        .expect("the leader runs the probe exactly once")(
+                    )
+                    .await;
+                    flight.result.send_replace(Some(result.clone()));
+                    {
+                        let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                        if inflight
+                            .get(path)
+                            .is_some_and(|current| Arc::ptr_eq(current, &flight))
+                        {
+                            inflight.remove(path);
+                        }
+                    }
+                    if result.is_ok() {
+                        self.validated
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(path.to_path_buf(), identity);
+                    }
+                    return result;
+                }
+                Role::Waiter(flight, same_identity) => {
+                    // The leader always publishes a result; a waiter then
+                    // takes it instead of repeating the load. A failure is
+                    // returned to the waiters but never cached, so the next
+                    // call retries.
+                    let mut receiver = flight.result.subscribe();
+                    let outcome = loop {
+                        let current = receiver.borrow().clone();
+                        if current.is_some() {
+                            break current;
+                        }
+                        if receiver.changed().await.is_err() {
+                            break None;
+                        }
+                    };
+                    if same_identity {
+                        if let Some(outcome) = outcome {
+                            return outcome;
+                        }
+                    }
+                }
+            }
         }
-        let result = probe().await;
-        if result.is_ok() {
-            self.entries
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(path.to_path_buf(), identity);
-        }
-        result
     }
 }
 
@@ -2667,6 +2830,7 @@ impl LearningRuntimeManager {
                         hasher.update(&bytes);
                         hex::encode(hasher.finalize())
                     };
+                    let probe_bytes = bytes;
                     let probe = artifact_probe_cache()
                         .probe(&model_artifact, identity, || {
                             let artifact = model_artifact.clone();
@@ -2678,12 +2842,16 @@ impl LearningRuntimeManager {
                                         .map_err(|e| e.to_string())?;
                                     let mut builder =
                                         Session::builder(env).map_err(|e| e.to_string())?;
+                                    // Load exactly the bytes whose identity was
+                                    // hashed: reopening the path here would let
+                                    // a replacement between read and probe be
+                                    // validated under the old identity.
                                     let session = builder
-                                        .commit_from_file(&artifact)
+                                        .commit_from_memory(&probe_bytes)
                                         .map_err(|e| e.to_string())?;
                                     validate_laya_model_shape(
                                         session.inputs().len(),
-                                        laya_declared_input_width(&session),
+                                        laya_declared_input_shape(&session),
                                     )
                                 })
                                 .await
@@ -2748,20 +2916,70 @@ mod ensure_ready_tests {
     use super::*;
     use LayaReadiness::{Degraded, Ready};
 
+    fn shape(
+        rank: Option<usize>,
+        width: DeclaredInputWidth,
+        element_type: Option<TensorElementType>,
+    ) -> DeclaredInputShape {
+        DeclaredInputShape {
+            rank,
+            width,
+            element_type,
+        }
+    }
+
+    fn f32_shape(rank: usize, width: DeclaredInputWidth) -> DeclaredInputShape {
+        shape(Some(rank), width, Some(TensorElementType::Float32))
+    }
+
     #[test]
     fn validate_laya_model_shape_requires_one_supported_input() {
-        assert!(validate_laya_model_shape(1, DeclaredInputWidth::Concrete(2)).is_ok());
-        assert!(validate_laya_model_shape(1, DeclaredInputWidth::Concrete(6)).is_ok());
-        let err = validate_laya_model_shape(2, DeclaredInputWidth::Concrete(6)).unwrap_err();
+        assert!(
+            validate_laya_model_shape(1, f32_shape(2, DeclaredInputWidth::Concrete(2))).is_ok()
+        );
+        assert!(
+            validate_laya_model_shape(1, f32_shape(2, DeclaredInputWidth::Concrete(6))).is_ok()
+        );
+        let err = validate_laya_model_shape(2, f32_shape(2, DeclaredInputWidth::Concrete(6)))
+            .unwrap_err();
         assert!(err.contains("exactly one model input"), "{err}");
-        let err = validate_laya_model_shape(1, DeclaredInputWidth::Concrete(3)).unwrap_err();
+        let err = validate_laya_model_shape(1, f32_shape(2, DeclaredInputWidth::Concrete(3)))
+            .unwrap_err();
         assert!(err.contains("input width 3"), "{err}");
         // A symbolic/dynamic width is inferred at 6; readiness must not
         // reject a graph it can actually run.
-        assert!(validate_laya_model_shape(1, DeclaredInputWidth::Symbolic).is_ok());
+        assert!(validate_laya_model_shape(1, f32_shape(2, DeclaredInputWidth::Symbolic)).is_ok());
         // Missing/non-tensor shape is not a usable Laya input.
-        let err = validate_laya_model_shape(1, DeclaredInputWidth::Missing).unwrap_err();
+        let err =
+            validate_laya_model_shape(1, f32_shape(2, DeclaredInputWidth::Missing)).unwrap_err();
         assert!(err.contains("missing a usable tensor shape"), "{err}");
+    }
+
+    #[test]
+    fn validate_laya_model_shape_rejects_rank_and_dtype_mismatches() {
+        // Inference feeds a rank-2 [batch, features] f32 tensor; a graph that
+        // declares anything else is not runnable and must not report Ready.
+        let err = validate_laya_model_shape(1, f32_shape(3, DeclaredInputWidth::Concrete(6)))
+            .unwrap_err();
+        assert!(err.contains("rank 2"), "{err}");
+        assert!(err.contains("found rank 3"), "{err}");
+        let err = validate_laya_model_shape(1, f32_shape(1, DeclaredInputWidth::Concrete(6)))
+            .unwrap_err();
+        assert!(err.contains("found rank 1"), "{err}");
+        let err = validate_laya_model_shape(
+            1,
+            shape(
+                Some(2),
+                DeclaredInputWidth::Concrete(6),
+                Some(TensorElementType::Int64),
+            ),
+        )
+        .unwrap_err();
+        assert!(err.contains("is not f32"), "{err}");
+        let err =
+            validate_laya_model_shape(1, shape(Some(2), DeclaredInputWidth::Concrete(6), None))
+                .unwrap_err();
+        assert!(err.contains("is not f32"), "{err}");
     }
 
     #[tokio::test]
@@ -2843,6 +3061,76 @@ mod ensure_ready_tests {
             ensure_ready_probe_count(&artifact),
             1,
             "an unchanged model artifact must be probed only once"
+        );
+    }
+
+    /// A failed probe is a transient verdict, never cached: the next readiness
+    /// check must try again rather than believe the old failure forever.
+    #[tokio::test]
+    async fn learning_runtime_manager_ensure_ready_retries_an_unloadable_artifact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join(".cache").join("laya");
+        std::fs::create_dir_all(&cache).unwrap();
+        let artifact = cache.join("model.onnx");
+        std::fs::write(&artifact, vec![0xABu8; 512]).unwrap();
+        let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
+        assert!(matches!(mgr.ensure_ready().await, Degraded { .. }));
+        assert!(matches!(mgr.ensure_ready().await, Degraded { .. }));
+        assert_eq!(
+            ensure_ready_probe_count(&artifact),
+            2,
+            "a failed probe must not become a permanent verdict"
+        );
+    }
+
+    /// Concurrent readiness checks of one artifact join the running probe:
+    /// one ORT session is opened, not one per caller.
+    #[tokio::test]
+    async fn artifact_probe_cache_single_flights_concurrent_probes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = ArtifactProbeCache::default();
+        let path = std::path::PathBuf::from("/nonexistent/laya-single-flight.onnx");
+        let runs = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let counted = |runs: Arc<AtomicUsize>,
+                       in_flight: Arc<AtomicUsize>,
+                       max_in_flight: Arc<AtomicUsize>| async move {
+            runs.fetch_add(1, Ordering::SeqCst);
+            let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            max_in_flight.fetch_max(now, Ordering::SeqCst);
+            // Yield so the second caller runs while this probe is unresolved;
+            // on the single-threaded test runtime it must become a waiter.
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok::<(), String>(())
+        };
+        let (first, second) = tokio::join!(
+            cache.probe(&path, "identity".to_string(), || counted(
+                runs.clone(),
+                in_flight.clone(),
+                max_in_flight.clone()
+            )),
+            cache.probe(&path, "identity".to_string(), || counted(
+                runs.clone(),
+                in_flight.clone(),
+                max_in_flight.clone()
+            )),
+        );
+        assert_eq!(first, Ok(()));
+        assert_eq!(second, Ok(()));
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "concurrent probes of one artifact must share one load"
+        );
+        assert_eq!(
+            max_in_flight.load(Ordering::SeqCst),
+            1,
+            "the probe must never run concurrently with itself"
         );
     }
 

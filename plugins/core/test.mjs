@@ -168,6 +168,10 @@ import {
   prefetchMemoriesForFiles,
   formatFileTouchRecallBlocks,
   pendingPrefetchCountForTesting,
+  pendingPrefetchCountForSessionForTesting,
+  pendingPrefetchRefusalCountForTesting,
+  pendingPrefetchLimitsForTesting,
+  seedOversizePendingPrefetchForTesting,
   extractFilePaths,
   cachedTaskInjection,
   cachedSubagentPromptByTask,
@@ -1940,16 +1944,21 @@ describe('file touch through context_plan', () => {
 
   it('bounds the pending pool across sessions without emptying any session', async () => {
     // No ledger: the mock would dedup the same delivery_key within a session
-    // and never produce the 9x64 entries needed to cross the aggregate cap.
+    // and never produce the entries needed to cross the aggregate cap.
     const { server, counters } = await touchDaemon()
-    const sessions = Array.from({ length: 9 }, (_, i) => `flood-${i}`)
+    const { perSession, total } = pendingPrefetchLimitsForTesting()
+    const sessionCount = Math.ceil(total / perSession) + 1
+    const sessions = Array.from(
+      { length: sessionCount },
+      (_, i) => `flood-${i}`
+    )
     try {
-      // 9 sessions x 64 (per-session cap) = 576 > 512 aggregate cap: the
-      // global bound must shed 64 entries without draining a whole session.
+      // Enough sessions at the per-session cap to cross the aggregate cap:
+      // the global bound must shed entries without draining a whole session.
       const lastRecalls = []
       for (const sid of sessions) {
         let recall
-        for (let i = 0; i < 65; i++) {
+        for (let i = 0; i < perSession + 1; i++) {
           ;[recall] = await prefetchMemoriesForFiles(
             'pref-ns',
             [`src/${sid}-${i}.ts`],
@@ -1960,8 +1969,8 @@ describe('file touch through context_plan', () => {
       }
       assert.equal(
         pendingPrefetchCountForTesting(),
-        512,
-        'aggregate bound is 512 across all sessions'
+        total,
+        `aggregate bound is ${total} across all sessions`
       )
       // Each session keeps its most recent undelivered recall: eviction
       // takes from the largest holder, so a flood cannot steal another
@@ -1981,6 +1990,8 @@ describe('file touch through context_plan', () => {
 
   it('keeps a quiet session single recall when a flood hits the aggregate cap', async () => {
     const { server, counters } = await touchDaemon()
+    const { perSession, total } = pendingPrefetchLimitsForTesting()
+    const floodSessions = Math.ceil(total / perSession)
     try {
       // Quiet session records one recall first; then other sessions flood the
       // aggregate cap. Eviction must take from the largest holder and never a
@@ -1991,8 +2002,8 @@ describe('file touch through context_plan', () => {
         { sessionId: 'quiet' }
       )
       assert.ok(quietRecall)
-      for (let s = 0; s < 8; s++) {
-        for (let i = 0; i < 64; i++) {
+      for (let s = 0; s < floodSessions; s++) {
+        for (let i = 0; i < perSession; i++) {
           await prefetchMemoriesForFiles('pref-ns', [`src/f-${s}-${i}.ts`], {
             sessionId: `flood-${s}`,
           })
@@ -2000,8 +2011,8 @@ describe('file touch through context_plan', () => {
       }
       assert.equal(
         pendingPrefetchCountForTesting(),
-        512,
-        'aggregate bound is 512 across all sessions'
+        total,
+        `aggregate bound is ${total} across all sessions`
       )
       await restorePrefetchDelivery('pref-ns', [quietRecall])
       const back = counters.contextPlanArgs.at(-1)
@@ -2021,7 +2032,8 @@ describe('file touch through context_plan', () => {
 
   it('refuses an incoming insert when every session holds only its last entry', async () => {
     const { server, counters } = await touchDaemon()
-    const sessions = Array.from({ length: 513 }, (_, i) => `solo-${i}`)
+    const { total } = pendingPrefetchLimitsForTesting()
+    const sessions = Array.from({ length: total + 1 }, (_, i) => `solo-${i}`)
     try {
       const recalls = []
       for (const sid of sessions) {
@@ -2034,10 +2046,16 @@ describe('file touch through context_plan', () => {
       }
       assert.equal(
         pendingPrefetchCountForTesting(),
-        512,
+        total,
         'aggregate bound holds without evicting any last entry'
       )
-      // Exact survivor identity: first 512 singletons remain; incoming 513th is refused.
+      assert.equal(
+        pendingPrefetchRefusalCountForTesting(),
+        1,
+        'the refused insert is counted, not silently dropped'
+      )
+      // Exact survivor identity: first `total` singletons remain; incoming
+      // one is refused.
       const restoredSessions = new Set()
       for (const [sid, recall] of recalls) {
         const before = counters.contextPlanArgs.length
@@ -2050,13 +2068,17 @@ describe('file touch through context_plan', () => {
           restoredSessions.add(sid)
         }
       }
-      const expectedSurvivors = new Set(sessions.slice(0, 512))
+      const expectedSurvivors = new Set(sessions.slice(0, total))
       assert.deepEqual(
         [...restoredSessions].sort(),
         [...expectedSurvivors].sort(),
-        'exact survivor identity must be the first 512 singleton sessions'
+        'exact survivor identity must be the first singleton sessions'
       )
-      assert.equal(restoredSessions.has('solo-512'), false, 'solo-512 must never deliver')
+      assert.equal(
+        restoredSessions.has(`solo-${total}`),
+        false,
+        'the refused session must never deliver'
+      )
       // Pop semantics: all survivors consumed; refused entry was never stored.
       assert.equal(pendingPrefetchCountForTesting(), 0, 'all survivors popped')
       const before = counters.contextPlanArgs.length
@@ -2070,6 +2092,47 @@ describe('file touch through context_plan', () => {
       assert.equal(pendingPrefetchCountForTesting(), 0, 'refused singleton remains absent')
     } finally {
       for (const sid of sessions) incrementSessionEpoch(sid)
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('keeps a real __default__ session out of the sessionless reset bucket', async () => {
+    const { server } = await touchDaemon()
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/default-session.ts'], {
+        sessionId: '__default__',
+      })
+      assert.equal(pendingPrefetchCountForSessionForTesting('__default__'), 1)
+      incrementSessionEpoch(undefined)
+      assert.equal(
+        pendingPrefetchCountForSessionForTesting('__default__'),
+        1,
+        'a sessionless reset must not clear a real __default__ session'
+      )
+    } finally {
+      incrementSessionEpoch('__default__')
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('restores the per-session bound from an oversize prestate in one insert', async () => {
+    const { server } = await touchDaemon()
+    const { perSession } = pendingPrefetchLimitsForTesting()
+    try {
+      seedOversizePendingPrefetchForTesting('oversize', perSession + 5)
+      await prefetchMemoriesForFiles('pref-ns', ['src/oversize.ts'], {
+        sessionId: 'oversize',
+      })
+      assert.equal(
+        pendingPrefetchCountForSessionForTesting('oversize'),
+        perSession,
+        'an oversize prestate must be corrected to the bound, not by one'
+      )
+      assert.ok(pendingPrefetchCountForTesting() <= perSession)
+    } finally {
+      incrementSessionEpoch('oversize')
       server.close()
       resetModuleState()
     }

@@ -409,6 +409,82 @@ pub fn unknown_taxonomy_request_fields(value: &Value) -> Vec<String> {
 /// Typed response wrapper for `neurostrata_taxonomy`.
 pub type TaxonomyResponse = Value;
 
+/// Why a taxonomy operation failed, split by whether a write landed.
+///
+/// A retry layer must not treat these alike: `NotCommitted` is safe to retry
+/// once the cause is fixed, while `Committed` means the mutation already
+/// succeeded and a retry would write a second version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaxonomyError {
+    /// Nothing was written: validation, authorization, CAS, or storage
+    /// refused the batch before it committed.
+    NotCommitted(String),
+    /// The mutation committed, but its reply could not be hydrated. The write
+    /// is durable; report it as such instead of as a plain failure.
+    Committed {
+        /// Taxonomy operation that committed (`upsert_concept`).
+        operation: &'static str,
+        /// Row id of the committed row.
+        row_id: String,
+        /// Concept slug, when the operation addresses one.
+        slug: Option<String>,
+        /// Why the post-commit reply could not be built.
+        detail: String,
+    },
+}
+
+impl TaxonomyError {
+    /// Whether a write already landed and must not be retried blindly.
+    pub fn is_committed(&self) -> bool {
+        matches!(self, Self::Committed { .. })
+    }
+
+    /// The committed row id, when a write landed.
+    pub fn committed_row_id(&self) -> Option<&str> {
+        match self {
+            Self::Committed { row_id, .. } => Some(row_id),
+            Self::NotCommitted(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for TaxonomyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotCommitted(message) => f.write_str(message),
+            Self::Committed {
+                operation,
+                row_id,
+                slug,
+                detail,
+            } => {
+                write!(f, "{operation} committed (row_id={row_id}")?;
+                if let Some(slug) = slug {
+                    write!(f, ", slug={slug}")?;
+                }
+                write!(
+                    f,
+                    ") but its reply could not be hydrated: {detail}; the write already succeeded - do not retry blindly"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for TaxonomyError {}
+
+impl From<String> for TaxonomyError {
+    fn from(message: String) -> Self {
+        Self::NotCommitted(message)
+    }
+}
+
+impl From<&str> for TaxonomyError {
+    fn from(message: &str) -> Self {
+        Self::NotCommitted(message.to_string())
+    }
+}
+
 /// Hard caps for `compare`: caller-controlled collections must not drive
 /// pairwise/ancestor work without a bound (#334/C1).
 pub const MAX_COMPARE_SLUGS: usize = 64;
@@ -1237,10 +1313,12 @@ pub async fn execute_taxonomy(
     embedder: &dyn Embedder,
     req: TaxonomyRequest,
     security: &ActionSecurityContext,
-) -> Result<TaxonomyResponse, String> {
+) -> Result<TaxonomyResponse, TaxonomyError> {
     let namespace = req.namespace.trim().to_string();
     if namespace.is_empty() {
-        return Err("namespace is required".to_string());
+        return Err(TaxonomyError::NotCommitted(
+            "namespace is required".to_string(),
+        ));
     }
     let op = req.operation.trim().to_lowercase().replace('-', "_");
     let effective_principal = crate::rebac::resolve_principal(
@@ -1252,21 +1330,41 @@ pub async fn execute_taxonomy(
 
     let mut res = match op.as_str() {
         "set_thesis" => {
-            execute_set_thesis(store, embedder, &namespace, &req, &effective_principal).await
+            execute_set_thesis(store, embedder, &namespace, &req, &effective_principal)
+                .await
+                .map_err(TaxonomyError::from)
         }
         "upsert_concept" => {
             execute_upsert_concept(store, embedder, &namespace, &req, &effective_principal).await
         }
-        "tree" => execute_tree(store, &namespace, &req, &effective_principal).await,
-        "briefing" => {
-            execute_briefing(store, embedder, &namespace, &req, &effective_principal).await
+        "tree" => {
+            execute_tree(store, &namespace, &req, &effective_principal)
+                .await
+                .map_err(TaxonomyError::from)
         }
-        "compare" => execute_compare(store, &namespace, &req, &effective_principal).await,
-        "gaps" => execute_gaps(store, &namespace, &req, &effective_principal).await,
-        "advise" => execute_advise(store, &namespace, &req, &effective_principal).await,
-        other => Err(format!(
+        "briefing" => {
+            execute_briefing(store, embedder, &namespace, &req, &effective_principal)
+                .await
+                .map_err(TaxonomyError::from)
+        }
+        "compare" => {
+            execute_compare(store, &namespace, &req, &effective_principal)
+                .await
+                .map_err(TaxonomyError::from)
+        }
+        "gaps" => {
+            execute_gaps(store, &namespace, &req, &effective_principal)
+                .await
+                .map_err(TaxonomyError::from)
+        }
+        "advise" => {
+            execute_advise(store, &namespace, &req, &effective_principal)
+                .await
+                .map_err(TaxonomyError::from)
+        }
+        other => Err(TaxonomyError::NotCommitted(format!(
             "unknown taxonomy operation '{other}': expected set_thesis|upsert_concept|tree|briefing|compare|gaps|advise"
-        )),
+        ))),
     }?;
     if let Some(obj) = res.as_object_mut() {
         obj.insert("ok".to_string(), json!(true));
@@ -1687,7 +1785,7 @@ async fn execute_upsert_concept(
     namespace: &str,
     req: &TaxonomyRequest,
     principal: &str,
-) -> Result<Value, String> {
+) -> Result<Value, TaxonomyError> {
     let raw_slug = req
         .slug
         .as_deref()
@@ -1748,36 +1846,36 @@ async fn execute_upsert_concept(
         realization_status.as_str(),
         "unknown" | "unimplemented" | "partial" | "implemented" | "external_only"
     ) {
-        return Err(format!(
+        return Err(TaxonomyError::NotCommitted(format!(
             "invalid realization_status '{realization_status}': expected unknown|unimplemented|partial|implemented|external_only"
-        ));
+        )));
     }
 
     let comparable_implementations = req.comparable_implementations.clone().unwrap_or_default();
     for (idx, comp) in comparable_implementations.iter().enumerate() {
         if comp.name.trim().is_empty() {
-            return Err(format!(
+            return Err(TaxonomyError::NotCommitted(format!(
                 "comparable_implementations[{idx}].name must be non-empty"
-            ));
+            )));
         }
         if !matches!(
             comp.kind.as_str(),
             "library" | "standard" | "reference_system"
         ) {
-            return Err(format!(
+            return Err(TaxonomyError::NotCommitted(format!(
                 "comparable_implementations[{idx}].kind '{}' must be library|standard|reference_system",
                 comp.kind
-            ));
+            )));
         }
         if comp.license.trim().is_empty() {
-            return Err(format!(
+            return Err(TaxonomyError::NotCommitted(format!(
                 "comparable_implementations[{idx}].license (SPDX identifier) must be non-empty"
-            ));
+            )));
         }
         if comp.reference.trim().is_empty() {
-            return Err(format!(
+            return Err(TaxonomyError::NotCommitted(format!(
                 "comparable_implementations[{idx}].reference must be non-empty"
-            ));
+            )));
         }
     }
 
@@ -1787,9 +1885,9 @@ async fn execute_upsert_concept(
             let norm_axis = domain::normalize_domain_slug(axis)
                 .ok_or_else(|| format!("invalid evaluation_scores axis slug '{axis}'"))?;
             if val > 10000 {
-                return Err(format!(
+                return Err(TaxonomyError::NotCommitted(format!(
                     "evaluation_scores['{axis}'] = {val} exceeds maximum 10000 bps"
-                ));
+                )));
             }
             evaluation_scores.insert(norm_axis, val);
         }
@@ -1816,9 +1914,9 @@ async fn execute_upsert_concept(
         let known_ifaces = collect_active_interface_names(&active_rows);
         for iface in &implemented_interfaces {
             if !known_ifaces.contains(iface.trim()) {
-                return Err(format!(
+                return Err(TaxonomyError::NotCommitted(format!(
                     "referential integrity error: implemented_interface '{iface}' does not match any active interface in namespace '{namespace}'"
-                ));
+                )));
             }
         }
     }
@@ -1828,9 +1926,9 @@ async fn execute_upsert_concept(
         let known_actions = collect_active_action_slugs(&active_rows);
         for act in &linked_action_types {
             if !known_actions.contains(act.trim()) {
-                return Err(format!(
+                return Err(TaxonomyError::NotCommitted(format!(
                     "referential integrity error: linked_action_type '{act}' does not match any active action_type in namespace '{namespace}'"
-                ));
+                )));
             }
         }
     }
@@ -1986,9 +2084,9 @@ async fn execute_upsert_concept(
             "editor",
             &old_payload.metadata,
         ) {
-            return Err(format!(
+            return Err(TaxonomyError::NotCommitted(format!(
                 "permission denied: principal '{principal}' cannot supersede existing concept '{old_id}' ('{slug}')"
-            ));
+            )));
         }
         let expected_fp = crate::rdf::scenario::fingerprint_live_row(Some(&old_payload), now_ts);
         expected_heads.push(ExpectedHead::RowFingerprint {
@@ -2181,27 +2279,24 @@ async fn execute_upsert_concept(
             ActionError::ConflictWithNewerVersion {
                 receipt_id,
                 superseded_by,
-            } => format!(
+            } => TaxonomyError::NotCommitted(format!(
                 "CAS conflict while upserting concept '{slug}' on '{receipt_id}' ({superseded_by})"
-            ),
-            other => other.to_string(),
+            )),
+            other => TaxonomyError::NotCommitted(other.to_string()),
         })?;
 
     store.refresh_ontology(namespace).await;
 
     let (post_rows, post_edges) = load_active_rows_and_edges(store, namespace, now_ts)
         .await
-        .map_err(|e| {
-            format!(
-                "concept '{slug}' committed (concept_id={new_id}) but post-commit hydration failed: {e}; write already succeeded — do not retry blindly"
-            )
+        .map_err(|e| TaxonomyError::Committed {
+            operation: "upsert_concept",
+            row_id: new_id.clone(),
+            slug: Some(slug.clone()),
+            detail: format!("post-commit read failed: {e}"),
         })?;
     let view = build_principal_taxonomy_view(&post_rows, &post_edges, principal);
-    let hydrated = view.concepts.get(&slug).cloned().ok_or_else(|| {
-        format!(
-            "concept '{slug}' was written but could not be hydrated for principal '{principal}'"
-        )
-    })?;
+    let hydrated = hydrate_committed_concept(&view, &slug, principal, &new_id)?;
 
     Ok(json!({
         "status": "ok",
@@ -2215,6 +2310,28 @@ async fn execute_upsert_concept(
         "frontier_leverage_bps": hydrated.frontier_leverage_bps,
         "concept": hydrated,
     }))
+}
+
+/// Hydrate the row a committed upsert just wrote.
+///
+/// Failing to find it in the principal's view is still a committed write: the
+/// error carries the row id and says so, so it can never look like a write
+/// that did not happen and is safe to retry.
+fn hydrate_committed_concept(
+    view: &PrincipalTaxonomyView,
+    slug: &str,
+    principal: &str,
+    concept_id: &str,
+) -> Result<HydratedConcept, TaxonomyError> {
+    view.concepts
+        .get(slug)
+        .cloned()
+        .ok_or_else(|| TaxonomyError::Committed {
+            operation: "upsert_concept",
+            row_id: concept_id.to_string(),
+            slug: Some(slug.to_string()),
+            detail: format!("the committed row is not visible to principal '{principal}'"),
+        })
 }
 
 fn build_tree_node(
@@ -3629,9 +3746,20 @@ async fn load_autobriefing_taxonomy_view(
             build_principal_taxonomy_view(&thesis_rows, &[], "admin")
         }
         TaxonomyProbeOutcome::NeedsFullRead => {
-            let (active_rows, active_edges) = load_active_rows_and_edges(store, namespace, now_ts)
-                .await
-                .ok()?;
+            let (active_rows, active_edges) =
+                match load_active_rows_and_edges(store, namespace, now_ts).await {
+                    Ok(loaded) => loaded,
+                    Err(e) => {
+                        // Fail-soft surface, but not silent: the caller gets no
+                        // taxonomy section, and the operator gets the reason.
+                        tracing::warn!(
+                            namespace,
+                            error = %e,
+                            "auto-briefing taxonomy read failed; omitting the taxonomy section"
+                        );
+                        return None;
+                    }
+                };
             let unrestricted_rows: Vec<(String, MemoryPayload)> = active_rows
                 .into_iter()
                 .filter(|(_id, pl)| is_public_access_policy(&pl.metadata))
@@ -6833,7 +6961,7 @@ mod tests {
         .await
         .expect_err("must reject DAG cycle");
         assert!(
-            cycle_err.contains("DAG cycle"),
+            cycle_err.to_string().contains("DAG cycle"),
             "unexpected error: {cycle_err}"
         );
 
@@ -6855,7 +6983,10 @@ mod tests {
         )
         .await
         .expect_err("must reject transitive S27 related violation");
-        assert!(s27_err.contains("SKOS S27"), "unexpected error: {s27_err}");
+        assert!(
+            s27_err.to_string().contains("SKOS S27"),
+            "unexpected error: {s27_err}"
+        );
 
         // 3. Reject transitive contrast violation between grand-child and root-concept
         let contrast_err = execute_taxonomy(
@@ -6876,7 +7007,7 @@ mod tests {
         .await
         .expect_err("must reject transitive contrast violation");
         assert!(
-            contrast_err.contains("disjointness"),
+            contrast_err.to_string().contains("disjointness"),
             "unexpected error: {contrast_err}"
         );
     }
@@ -8566,7 +8697,7 @@ mod tests {
         .await
         .expect_err("65 slugs must be rejected");
         assert!(
-            err.contains("at most 64"),
+            err.to_string().contains("at most 64"),
             "expected the slug cap error, got: {err}"
         );
     }
@@ -8615,7 +8746,7 @@ mod tests {
         .await
         .expect_err("33 axes must be rejected");
         assert!(
-            err.contains("at most 32"),
+            err.to_string().contains("at most 32"),
             "expected the axis cap error, got: {err}"
         );
     }
@@ -9936,18 +10067,24 @@ mod tests {
         )
         .await
         .expect_err("post-commit hydration failure must surface");
-        assert!(
-            err.contains("committed") && err.contains("post-commit hydration failed"),
-            "error must distinguish committed write from hydration failure: {err}"
-        );
-        assert!(
-            err.contains("do not retry blindly"),
-            "error must warn against blind retry: {err}"
-        );
         let expected_id = concept_row_id(ns, "committed-but-unhydrated", 1);
         assert!(
-            err.contains(&format!("concept_id={expected_id}")),
-            "error must include committed concept id: {err}"
+            err.is_committed(),
+            "post-commit failure must be typed as a committed write: {err}"
+        );
+        assert_eq!(err.committed_row_id(), Some(expected_id.as_str()));
+        let message = err.to_string();
+        assert!(
+            message.contains("committed") && message.contains("post-commit read failed"),
+            "error must distinguish committed write from hydration failure: {message}"
+        );
+        assert!(
+            message.contains("do not retry blindly"),
+            "error must warn against blind retry: {message}"
+        );
+        assert!(
+            message.contains(&expected_id),
+            "error must include committed concept id: {message}"
         );
 
         let rows = load_active_rows(&store, ns, chrono::Utc::now().timestamp())
@@ -9958,6 +10095,25 @@ mod tests {
             "concept row must exist despite hydration failure: {:?}",
             rows.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>()
         );
+    }
+
+    /// #746 P2: a committed row that the principal's post-commit view cannot
+    /// see is still a committed write, not a failed one.
+    #[test]
+    fn committed_concept_view_miss_is_typed_as_committed() {
+        let view = build_principal_taxonomy_view(&[], &[], "alice");
+        let concept_id = concept_row_id("tax-view-miss-ns", "gone", 1);
+        let err = hydrate_committed_concept(&view, "gone", "alice", &concept_id)
+            .expect_err("an empty view cannot hydrate the committed row");
+        assert!(err.is_committed(), "{err}");
+        assert_eq!(err.committed_row_id(), Some(concept_id.as_str()));
+        let message = err.to_string();
+        assert!(message.contains(&concept_id), "{message}");
+        assert!(
+            message.contains("not visible to principal 'alice'"),
+            "{message}"
+        );
+        assert!(message.contains("do not retry blindly"), "{message}");
     }
 
     /// #672 P2-1: an incoming edge owned by an absent pre-namespace thesis

@@ -6034,6 +6034,12 @@ let openCodeSessionStream = false;
  * retry gets the rules.
  */
 const pendingPrefetchDeliveries = new Map();
+/** A sessionless touch groups under a symbol, so a real session named
+ *  `__default__` can never share (and evict) its entries. */
+const SESSIONLESS_PENDING_KEY = Symbol('sessionless');
+/** Insertion order of each session's pending keys: per-insert cost is
+ *  O(evicted), never a rescan of the whole pool. */
+const pendingPrefetchKeysBySession = new Map();
 /** Bound like its neighbours: a dropped confirm must not grow it forever. */
 const PENDING_PREFETCH_MAX = 64;
 /** Aggregate ceiling: a process that lives through many session IDs must
@@ -6041,78 +6047,89 @@ const PENDING_PREFETCH_MAX = 64;
  *  from the session holding the most entries, so a quiet session's single
  *  undelivered recall survives a busy session's flood. */
 const PENDING_PREFETCH_TOTAL_MAX = 512;
+/** New touches refused because every session held only its last entry. */
+let pendingPrefetchRefusals = 0;
 /** The session a pending touch belongs to; a sessionless touch is its own. */
 function pendingSessionId(session) {
-    return session.session_id ?? '__default__';
+    return session.session_id ?? SESSIONLESS_PENDING_KEY;
+}
+/** Indexes one already-stored pending key under its session. */
+function indexPendingKey(key, sid) {
+    let keys = pendingPrefetchKeysBySession.get(sid);
+    if (keys === undefined) {
+        keys = new Set();
+        pendingPrefetchKeysBySession.set(sid, keys);
+    }
+    keys.add(key);
+}
+/** Drops one pending touch, keeping the per-session index exact. */
+function deletePendingPrefetch(key) {
+    const entry = pendingPrefetchDeliveries.get(key);
+    if (entry === undefined)
+        return;
+    pendingPrefetchDeliveries.delete(key);
+    const keys = pendingPrefetchKeysBySession.get(pendingSessionId(entry.session));
+    if (keys === undefined)
+        return;
+    keys.delete(key);
+    if (keys.size === 0)
+        pendingPrefetchKeysBySession.delete(pendingSessionId(entry.session));
+}
+function clearPendingPrefetch() {
+    pendingPrefetchDeliveries.clear();
+    pendingPrefetchKeysBySession.clear();
 }
 /** Drops the pending touches recorded by one session; another session's
  *  entries belong to its own context and must survive this reset. */
 function clearPendingPrefetchForSession(sessionId) {
-    const sid = sessionId ?? '__default__';
-    for (const [key, entry] of pendingPrefetchDeliveries) {
-        if (pendingSessionId(entry.session) === sid)
-            pendingPrefetchDeliveries.delete(key);
-    }
+    const keys = pendingPrefetchKeysBySession.get(sessionId ?? SESSIONLESS_PENDING_KEY);
+    if (keys === undefined)
+        return;
+    for (const key of [...keys])
+        deletePendingPrefetch(key);
 }
 function setPendingPrefetch(key, entry) {
-    // Re-insert so the entry is the newest, then evict the oldest insertions
-    // of this session only. A global bound would let one busy session drop
-    // another session's undelivered recall (and the rules its denied edit
-    // would give back). Each session stays bounded at PENDING_PREFETCH_MAX.
-    pendingPrefetchDeliveries.delete(key);
+    // Re-insert so the entry is the newest. The per-session index keeps both
+    // bounds O(evicted): nothing here rescans the pool.
+    deletePendingPrefetch(key);
     pendingPrefetchDeliveries.set(key, entry);
     const sid = pendingSessionId(entry.session);
-    let own = 0;
-    for (const other of pendingPrefetchDeliveries.values()) {
-        if (pendingSessionId(other.session) === sid)
-            own++;
-    }
-    while (own > PENDING_PREFETCH_MAX) {
-        for (const [otherKey, other] of pendingPrefetchDeliveries) {
-            if (otherKey === key)
-                continue;
-            if (pendingSessionId(other.session) === sid) {
-                pendingPrefetchDeliveries.delete(otherKey);
-                own--;
-                break;
-            }
-        }
-        if (own > PENDING_PREFETCH_MAX)
+    indexPendingKey(key, sid);
+    // Per-session bound: evict this session's oldest until the invariant
+    // holds; a single pass would leave an oversize prestate oversize.
+    const own = pendingPrefetchKeysBySession.get(sid);
+    while (own !== undefined && own.size > PENDING_PREFETCH_MAX) {
+        const oldest = own.values().next().value;
+        if (oldest === undefined || oldest === key)
             break;
+        deletePendingPrefetch(oldest);
     }
+    // Aggregate ceiling: evict from the session holding the most entries so a
+    // quiet session's single undelivered recall survives a busy session's
+    // flood. Never evict any session's last remaining entry; if every other
+    // session is already at its last entry, refuse the incoming insert.
     while (pendingPrefetchDeliveries.size > PENDING_PREFETCH_TOTAL_MAX) {
-        // Evict from the session holding the most entries so a quiet session's
-        // single undelivered recall survives a busy session's flood. Never evict
-        // any session's last remaining entry. If every other session is already
-        // at its last entry, refuse the incoming insert instead of stealing one.
-        const oldestBySession = new Map();
-        const countBySession = new Map();
-        for (const [candidateKey, candidate] of pendingPrefetchDeliveries) {
-            const entrySid = pendingSessionId(candidate.session);
-            countBySession.set(entrySid, (countBySession.get(entrySid) ?? 0) + 1);
-            if (!oldestBySession.has(entrySid))
-                oldestBySession.set(entrySid, candidateKey);
-        }
-        let victimKey;
+        let victimSid;
         let victimCount = 1;
-        for (const [entrySid, oldestKey] of oldestBySession) {
-            if (oldestKey === key)
+        for (const [entrySid, keys] of pendingPrefetchKeysBySession) {
+            if (keys.size <= 1)
                 continue;
-            const count = countBySession.get(entrySid) ?? 0;
-            if (count <= 1)
-                continue;
-            if (count > victimCount) {
-                victimKey = oldestKey;
-                victimCount = count;
+            if (keys.size > victimCount) {
+                victimSid = entrySid;
+                victimCount = keys.size;
             }
         }
-        if (!victimKey) {
+        const victimKey = victimSid === undefined
+            ? undefined
+            : pendingPrefetchKeysBySession.get(victimSid)?.values().next().value;
+        if (victimKey === undefined) {
             // No session holds a spare entry: drop the just-inserted key so the
             // aggregate bound holds without evicting any session's last recall.
-            pendingPrefetchDeliveries.delete(key);
+            deletePendingPrefetch(key);
+            pendingPrefetchRefusals++;
             break;
         }
-        pendingPrefetchDeliveries.delete(victimKey);
+        deletePendingPrefetch(victimKey);
     }
 }
 /**
@@ -6559,7 +6576,7 @@ function takePending(namespace, recalls) {
         const entry = pendingPrefetchDeliveries.get(key);
         if (entry === undefined || request === undefined)
             continue;
-        pendingPrefetchDeliveries.delete(key);
+        deletePendingPrefetch(key);
         taken.push({ ...entry, request });
     }
     return taken;
@@ -7038,7 +7055,7 @@ function trackNativeTaskToolCall(toolName, payloadArgs, outerInput, worktreeHint
     if (MEMORY_MUTATION_TOOLS.has(toolName)) {
         cachedTaskInjection.clear();
         // The memories a pending touch would re-deliver may be gone: start over.
-        pendingPrefetchDeliveries.clear();
+        clearPendingPrefetch();
         return;
     }
     if (toolName === 'neurostrata_task_complete') {
@@ -7118,7 +7135,8 @@ export function resetState() {
     mutationsSinceNote = 0;
     mutationsByScope.clear();
     cachedTaskInjection.clear();
-    pendingPrefetchDeliveries.clear();
+    clearPendingPrefetch();
+    pendingPrefetchRefusals = 0;
     beforeHandledTouches.clear();
     openCodeSessionStream = false;
     sessionParents.clear();
@@ -7153,6 +7171,30 @@ let advisoryLastShown = 0;
 /** Undelivered file-touch entries the plugin still holds. */
 export function pendingPrefetchCountForTesting() {
     return pendingPrefetchDeliveries.size;
+}
+/** Undelivered entries held for one session (symbol bucket for sessionless). */
+export function pendingPrefetchCountForSessionForTesting(sessionId) {
+    return (pendingPrefetchKeysBySession.get(sessionId ?? SESSIONLESS_PENDING_KEY)
+        ?.size ?? 0);
+}
+/** New touches refused because every session held only its last entry. */
+export function pendingPrefetchRefusalCountForTesting() {
+    return pendingPrefetchRefusals;
+}
+/** The pool's bounds, so tests derive from them instead of hardcoding. */
+export function pendingPrefetchLimitsForTesting() {
+    return { perSession: PENDING_PREFETCH_MAX, total: PENDING_PREFETCH_TOTAL_MAX };
+}
+/** Test-only: seeds an oversize prestate through the same index the live
+ *  pool uses, so the next insert must restore the invariant. */
+export function seedOversizePendingPrefetchForTesting(sessionId, count) {
+    for (let i = 0; i < count; i++) {
+        const key = `seed:${sessionId}:${i}`;
+        const entry = { session: { session_id: sessionId } };
+        deletePendingPrefetch(key);
+        pendingPrefetchDeliveries.set(key, entry);
+        indexPendingKey(key, pendingSessionId(entry.session));
+    }
 }
 export function resetAdvisoryStateForTesting() {
     advisoryLastShown = 0;
