@@ -65,8 +65,10 @@ diverge.
 
 The core plugin reads the named sections. `wsHandoffLine` renders
 `[NeuroStrata Handoff] ...` immediately after the frame header and before the
-Golden Rules heading, in both the full working-set frame and the tier-0
-prefix. Golden rules remain immortal nodes; the frame keeps as many as fit.
+Golden Rules heading in the full working-set frame. On OpenCode it goes into
+the tier-2 delta frame, with its own 512-byte limit. The tier-0 prefix holds
+Golden Rules only, so a handoff never pushes a rule out of it. Golden rules
+remain immortal nodes; the frame keeps as many as fit.
 
 ## 3. Item 8: session start on every harness
 
