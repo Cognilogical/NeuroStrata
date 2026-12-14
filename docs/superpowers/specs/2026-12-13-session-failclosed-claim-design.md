@@ -85,7 +85,8 @@ Test call sites discard it explicitly (`let _ =`) or assert it.
 | No fabricated end without a clock | `read_claim_fabricates_no_end_without_a_readable_clock` |
 | No fabricated archived end | `read_claim_archives_no_end_without_a_readable_clock` |
 | Persist-on-suppression representation | `end_object_keeps_the_reconciled_release_when_the_explicit_end_is_suppressed` |
-| Backward-clock handoff still ends the lease | `end_session_dates_the_end_at_the_anchor_when_the_clock_rolled_back` |
+| Future-dated claim handoff ends at the anchor | `end_session_dates_the_end_at_the_anchor_when_the_clock_rolled_back` |
+| True backward wall clock still ends the lease | `end_session_dates_the_end_at_the_anchor_when_the_wall_clock_went_back` |
 | Handoff reports only a recorded end | `handoff_action_reports_only_a_recorded_end` |
 | Non-string top-level status fails closed | `view_of_fails_closed_when_top_level_status_is_not_a_string` |
 | Bogus-string top-level status fails closed | `view_of_fails_closed_when_top_level_status_is_a_bogus_string` |
@@ -105,3 +106,12 @@ fallback.
 - A bad `claimed_at` beside a stored end makes `end_claim` suppress while that
   state persists. Repair is via holder replacement or the revive path; this is
   a deliberate fail-closed choice, not a lock without escape.
+- The anchor-retried handoff end is future-dated until the wall clock catches
+  up. For that window the holder's revive path is suspended (`revive_due`
+  refuses a future-dated end); this is the accepted cost of clearing the lease
+  truthfully instead of reporting `ended` over a live claim.
+- The retry re-stamps what could look like a previous-cycle end as
+  current-cycle. It rests on call-site predicates the code comment names: the
+  claim is held by this session and is live and unended. The guard's
+  previous-cycle protection targets an incoming end that may belong to an
+  older cycle, not a session ending its own current lease.

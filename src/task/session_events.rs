@@ -857,8 +857,9 @@ async fn in_progress_tasks(
 }
 
 /// What a handoff reports: `ended` only when the session's end was actually
-/// recorded. A suppressed end leaves the lease in place, so reporting
-/// `ended` for it would claim a release that did not happen.
+/// recorded. A suppressed end that cannot be re-dated leaves the lease in
+/// place, so reporting `ended` for it would claim a release that did not
+/// happen.
 fn handoff_action(end: bool, ended: bool) -> &'static str {
     if end && ended {
         "ended"
@@ -968,34 +969,39 @@ async fn note_session_tasks(
             if outcome == claim::EndOutcome::Suppressed {
                 // The event stamp predates the claim's cycle (a backward
                 // clock or a future-dated claim), so the guard refuses it.
-                // The lease must still end: date the end at the claim's own
-                // readable anchor, the cycle start, rather than leave a live
-                // lease behind an "ended" report.
-                match held.claimed_at.clone() {
-                    Some(anchor) => {
-                        let retry = claim::end_claim(
-                            &mut held,
-                            EndReason::SessionEnded,
-                            &anchor,
-                            None,
-                            None,
-                        );
-                        tracing::warn!(
+                // This claim is live and unended (held_claim and liveness
+                // above) and the event is its session's own end, so the end
+                // is deliberately re-stamped at the cycle anchor: the
+                // guard's "a previous-cycle incoming end never supersedes"
+                // protects an end that may belong to an older cycle, not
+                // this session's end of its own current lease. Until the
+                // clock catches up the recorded end is future-dated, which
+                // suspends the holder's revive window (revive_due); that is
+                // an accepted, documented consequence.
+                if let Some(anchor) = held.claimed_at.clone() {
+                    match claim::end_claim(&mut held, EndReason::SessionEnded, &anchor, None, None)
+                    {
+                        claim::EndOutcome::Recorded => tracing::warn!(
                             session,
                             task = %task.id,
                             stamp = %at,
                             anchor = %anchor,
-                            ?retry,
-                            "handoff end stamp predates the claim cycle; dated at the anchor"
-                        );
+                            "handoff end stamp predates the claim cycle; end dated at the anchor"
+                        ),
+                        claim::EndOutcome::Suppressed => tracing::warn!(
+                            session,
+                            task = %task.id,
+                            stamp = %at,
+                            anchor = %anchor,
+                            "handoff end stamp predates the claim cycle; anchor retry also suppressed, no end recorded"
+                        ),
                     }
-                    None => tracing::warn!(
-                        session,
-                        task = %task.id,
-                        stamp = %at,
-                        "handoff end suppressed with no anchor; lease kept"
-                    ),
                 }
+                // No else branch: with no stored end and a parseable event
+                // stamp, end_claim suppresses only when claimed_at parses
+                // and is later than the stamp, so an anchor exists. If it
+                // ever did not, no end would be recorded and the report
+                // below says "handoff" rather than claiming a release.
             }
             claim::write_claim(task_obj_mut(&mut noted.payload), &held, None);
         }
@@ -1491,6 +1497,27 @@ mod tests {
 
     async fn claim_of(store: &Arc<dyn VectorStore>, id: &str) -> claim::Claim {
         claim::read_claim(&task_of(store, id).await).expect("claim")
+    }
+
+    /// Rewrites the stored claim's clocks, so a test can tell the cycle
+    /// anchor (`claimed_at`) from the last sighting (`seen_at`).
+    async fn set_claim_clock(
+        store: &Arc<dyn VectorStore>,
+        id: &str,
+        claimed_at: &str,
+        seen_at: &str,
+    ) {
+        let (vector, mut payload) = store.get(NS, id).await.unwrap().expect("task row");
+        let mut task = payload.metadata["task"]
+            .as_object()
+            .cloned()
+            .expect("task object");
+        let mut c = claim::read_claim(&Value::Object(task.clone())).expect("claim");
+        c.claimed_at = Some(claimed_at.to_string());
+        c.seen_at = Some(seen_at.to_string());
+        claim::write_claim(&mut task, &c, Some("agent"));
+        payload.metadata = json!({ "task": Value::Object(task) });
+        store.upsert(NS, id, vector, payload).await.unwrap();
     }
 
     fn notes(task: &Value) -> Vec<String> {
@@ -2731,14 +2758,18 @@ mod tests {
         assert!(claim_of(&f.store, "t-admin").await.ended.is_some());
     }
 
-    /// A backward clock (or a future-dated claim) makes the event stamp
-    /// predate the claim's cycle, and the cycle guard refuses it. The lease
-    /// must still end: the end is dated at the claim's own cycle anchor
-    /// instead of leaving a live lease behind an "ended" report.
+    /// A future-dated claim makes the event stamp predate the claim's
+    /// cycle, and the cycle guard refuses it. The lease must still end: the
+    /// end is dated at the claim's own cycle anchor (`claimed_at`), not the
+    /// later sighting, instead of leaving a live lease behind an "ended"
+    /// report.
     #[tokio::test]
     async fn end_session_dates_the_end_at_the_anchor_when_the_clock_rolled_back() {
         let f = fixture().await;
         seed(&f.store, "t-skew", ("ses-a", None), &f.root(), NOW + 100).await;
+        // The anchor is the cycle start; the sighting is later. Only
+        // claimed_at can produce the asserted end stamp.
+        set_claim_clock(&f.store, "t-skew", &utc(NOW + 100), &utc(NOW + 200)).await;
         let body = event("end", "ses-a", &f.root());
         let reply = handle_session_event_at(
             SessionEvent::from_json(&body),
@@ -2752,12 +2783,38 @@ mod tests {
         let c = claim_of(&f.store, "t-skew").await;
         let ended = c.ended.clone().expect("the lease must not stay live");
         assert_eq!(ended.reason, EndReason::SessionEnded);
-        assert_eq!(ended.at, utc(NOW + 100), "dated at the cycle anchor");
+        assert_eq!(
+            ended.at,
+            utc(NOW + 100),
+            "dated at the cycle anchor, not the sighting"
+        );
         let task = task_of(&f.store, "t-skew").await;
         assert!(
             task.get("session_id").is_none(),
             "the lease fields must clear: {task}"
         );
+    }
+
+    /// A true backward wall clock: the daemon clock is behind the claim it
+    /// just read, so the event stamp predates the whole cycle. The end is
+    /// still recorded, dated at the anchor, and reported as ended.
+    #[tokio::test]
+    async fn end_session_dates_the_end_at_the_anchor_when_the_wall_clock_went_back() {
+        let f = fixture().await;
+        seed(&f.store, "t-back", ("ses-b", None), &f.root(), NOW).await;
+        let body = event("end", "ses-b", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "ses-b",
+            NOW - 500,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["did"][0]["action"], json!("ended"), "{reply}");
+        let c = claim_of(&f.store, "t-back").await;
+        let ended = c.ended.clone().expect("the lease must not stay live");
+        assert_eq!(ended.at, utc(NOW), "dated at the cycle anchor");
     }
 
     /// The report selector is guarded: only a recorded end may be reported
