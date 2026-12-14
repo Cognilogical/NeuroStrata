@@ -3391,6 +3391,33 @@ fn persist_session_file_classified(
 /// never do, so they can take the block past it.
 const SUBAGENT_PROMPT_TARGET_CHARS: usize = 3500;
 
+/// The block's one line naming what was left out to meet its target; `None`
+/// when nothing was. Only the rows have a tool that finds them again.
+fn left_out_line(rows: usize, bridges: bool, background: bool) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if rows > 0 {
+        parts.push(format!("code or document rows ({rows})"));
+    }
+    if bridges {
+        parts.push("cross-domain bridges".to_string());
+    }
+    if background {
+        parts.push("project background".to_string());
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let finds = if rows > 0 {
+        "; neurostrata_search_memory finds the rows"
+    } else {
+        ""
+    };
+    Some(format!(
+        "  - (left out for length: {}{finds})",
+        parts.join(", ")
+    ))
+}
+
 /// Render the subagent block; `entries` are its memory lines.
 fn render_subagent_prompt(
     namespace: &str,
@@ -5878,44 +5905,54 @@ pub async fn build_task_graph_context_with_delivery(
 
     // One renderer for both measuring and output. Cut the Goal line, then shed
     // in R2.4 order until the block meets its target or only Golden Rules and
-    // the at most five other memory rows are left.
+    // the at most five other memory rows are left. The line that says what was
+    // left out is added last and not measured, so it never costs more content.
     let goal: String = payload.content.chars().take(240).collect();
-    let mut dropped_rows = 0usize;
+    let (mut rows_out, mut bridges_out, mut background_out) = (0usize, false, false);
     let subagent_prompt = loop {
         let mut entries = golden_lines.clone();
         entries.extend(kept_hits.iter().map(|(_, line)| line.clone()));
-        if dropped_rows > 0 {
-            entries.push(format!(
-                "  - (code or document rows left out for length: {dropped_rows}; neurostrata_search_memory finds them)"
-            ));
-        }
-        let candidate = render_subagent_prompt(
-            namespace,
-            task_id,
-            &goal,
-            &entries,
-            &bridges_prompt,
-            &taxonomy_prompt,
-        );
+        let render = |entries: &[String]| {
+            render_subagent_prompt(
+                namespace,
+                task_id,
+                &goal,
+                entries,
+                &bridges_prompt,
+                &taxonomy_prompt,
+            )
+        };
+        let candidate = render(&entries);
         let chars = candidate.chars().count();
-        if chars <= SUBAGENT_PROMPT_TARGET_CHARS {
-            break candidate;
-        }
-        if let Some(last) = kept_hits.iter().rposition(|(structural, _)| *structural) {
-            kept_hits.remove(last);
-            dropped_rows += 1;
-        } else if !bridges_prompt.is_empty() {
-            bridges_prompt = String::new();
-        } else if !taxonomy_prompt.is_empty() {
-            taxonomy_prompt = String::new();
-        } else {
+        if chars > SUBAGENT_PROMPT_TARGET_CHARS {
+            if let Some(last) = kept_hits.iter().rposition(|(structural, _)| *structural) {
+                kept_hits.remove(last);
+                rows_out += 1;
+                continue;
+            }
+            if !bridges_prompt.is_empty() {
+                bridges_prompt = String::new();
+                bridges_out = true;
+                continue;
+            }
+            if !taxonomy_prompt.is_empty() {
+                taxonomy_prompt = String::new();
+                background_out = true;
+                continue;
+            }
             tracing::warn!(
                 task_id,
                 chars,
                 golden_rules = golden_lines.len(),
                 "subagent prompt block is over its {SUBAGENT_PROMPT_TARGET_CHARS}-character target"
             );
-            break candidate;
+        }
+        match left_out_line(rows_out, bridges_out, background_out) {
+            Some(line) => {
+                entries.push(line);
+                break render(&entries);
+            }
+            None => break candidate,
         }
     };
     (auto_retrieved_context, subagent_prompt)
@@ -33038,24 +33075,26 @@ exit 0
             .sum();
 
         let rows = prompt.lines().filter(|l| l.starts_with(code_row)).count();
-        let note = format!(
-            "  - (code or document rows left out for length: {rows}; neurostrata_search_memory finds them)"
-        );
         assert!(!prompt.contains("left out for length"), "{prompt}");
 
         // The rule length at which the block without code rows just fits.
-        let fits = 10 + 3500 - (size - code + note.chars().count() + 1);
+        let fits = 10 + 3500 - (size - code);
         let mut ctx = Value::Null;
         for (len, bridges_stay, background_stays) in [
             (fits, true, true),
             (fits + 1, false, true),
             (4000, false, false),
         ] {
+            let note = left_out_line(rows, !bridges_stay, !background_stays).unwrap();
             seed("golden", "rule", "g".repeat(len), pinned.clone()).await;
             let (built, prompt) =
                 build_task_graph_context(&store, "probe", "task-1", &[0.0f32; 4], &payload).await;
             assert!(!prompt.contains(code_row), "{prompt}");
-            assert!(prompt.lines().any(|line| line == note), "{prompt}");
+            let notes: Vec<&str> = prompt
+                .lines()
+                .filter(|line| line.contains("left out for length"))
+                .collect();
+            assert_eq!(notes, [note.as_str()], "{prompt}");
             assert_eq!(
                 (
                     prompt.contains(TASK_BLOCK_BRIDGES_HEADER),
@@ -35141,6 +35180,33 @@ exit 0
         assert!(prompt.contains("a fact that stays"), "{prompt}");
     }
 
+    #[test]
+    fn left_out_line_names_each_part_and_a_tool_only_for_rows() {
+        for (rows, bridges, background, expected) in [
+            (0, false, false, None),
+            (
+                2,
+                false,
+                false,
+                Some("code or document rows (2); neurostrata_search_memory finds the rows"),
+            ),
+            (0, true, false, Some("cross-domain bridges")),
+            (0, false, true, Some("project background")),
+            (0, true, true, Some("cross-domain bridges, project background")),
+            (
+                1,
+                true,
+                true,
+                Some("code or document rows (1), cross-domain bridges, project background; neurostrata_search_memory finds the rows"),
+            ),
+        ] {
+            assert_eq!(
+                left_out_line(rows, bridges, background),
+                expected.map(|what| format!("  - (left out for length: {what})"))
+            );
+        }
+    }
+
     /// Over the target, code and doc rows go one at a time, last-ranked first;
     /// rule and fact rows stay whatever their rank.
     #[tokio::test]
@@ -35153,9 +35219,7 @@ exit 0
             ("row-3", "doc_section"),
             ("row-4", "rule"),
         ] {
-            // Longer than the line that reports left-out rows.
-            let text = format!("text of {id} {}", "x".repeat(110));
-            seed_once(&store, id, kind, &text, json!({})).await;
+            seed_once(&store, id, kind, &format!("text of {id}"), json!({})).await;
         }
         let task = MemoryPayload {
             content: "once fixture work".to_string(),
@@ -35197,12 +35261,21 @@ exit 0
             assert!(prompt.contains(&format!("text of {id}")), "{prompt}");
         }
 
-        // One char over the target: one row goes, the last-ranked one.
+        // One char over the target: one row goes, the last-ranked one. It is
+        // shorter than the line that reports it, which takes the block past
+        // the target and still costs no other row and no warning.
+        let logs = crate::util::CapturedLogs::default();
+        let guard = tracing::dispatcher::set_default(&logs.warn_dispatch());
         let (ranked, prompt) = build(10 + 3501 - size).await;
+        drop(guard);
+        assert!(!logs.text().contains("over its 3500"), "{}", logs.text());
         assert!(prompt.contains(&format!("text of {}", ranked[0])));
         assert!(!prompt.contains(&format!("text of {}", ranked[1])));
-        assert!(prompt.contains("left out for length: 1;"), "{prompt}");
-        assert!(prompt.chars().count() <= 3500, "{prompt}");
+        let note = left_out_line(1, false, false).unwrap();
+        assert!(prompt.lines().any(|line| line == note), "{prompt}");
+        let total = prompt.chars().count();
+        assert!(total > 3500, "{prompt}");
+        assert!(total - (note.chars().count() + 1) <= 3500, "{prompt}");
 
         // Far over it, both go and the rule and fact rows still stay.
         let (ranked, prompt) = build(4000).await;
