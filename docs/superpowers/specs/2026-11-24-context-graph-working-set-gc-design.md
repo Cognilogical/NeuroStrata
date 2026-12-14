@@ -201,6 +201,9 @@ clears in-memory state before reuse.
 | `WORKING_SET_MAX_ACTIVE_SESSION_BYTES` |               `1048576` |
 | `WORKING_SET_STRIDE_MESSAGES`          |                     `8` |
 | `WORKING_SET_HOT_TAIL_MESSAGES`        |                    `12` |
+| `TOOL_GC_INLINE_THRESHOLD_BYTES`       |                  `3072` |
+| `TOOL_GC_HEAD_BYTES`                   |                   `512` |
+| `TOOL_GC_TAIL_BYTES`                   |                   `512` |
 | `TOOL_GC_STUB_MAX_BYTES`               |                   `512` |
 | `WORKING_SET_SUMMARY_MAX_BYTES`        |                   `512` |
 
@@ -1479,11 +1482,11 @@ The core suite verifies:
 
 Adapter suites verify:
 
-- OpenCode replaces eligible result text and mutable context exactly once.
+- OpenCode preserves eligible result text and replaces mutable context exactly once.
 - Claude emits shape-correct `PostToolUse` output and event-aware no-op catches.
 - Codex emits additional context but never `updatedMCPToolOutput` or
   `suppressOutput`; raw `tool_response` remains acknowledged.
-- GitHub CLI emits `modifiedResult` only for successful text replacement.
+- GitHub CLI preserves raw tool results; no adapter requests a replacement.
 - OpenClaw and Hermes retain host-specific registration and intent behavior.
 - Every generated JS and declaration map is valid JSON, names exactly the core
   and adapter sources in §12.4, embeds exact source text, and contains non-empty
