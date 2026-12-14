@@ -144,21 +144,36 @@ impl GuardValidator {
         cwd: &str,
         use_sandbox: bool,
     ) -> (ValidateVerdict, Vec<String>) {
+        let retry = crate::store::ladybug::BusyRetry::start();
+        self.validate_within(action_type, payload, cwd, use_sandbox, retry)
+            .await
+    }
+
+    /// [`Self::validate`] for a caller that already read the store in this
+    /// call: its rule reads share the caller's busy-retry window.
+    pub(crate) async fn validate_within(
+        &self,
+        action_type: &str,
+        payload: &str,
+        cwd: &str,
+        use_sandbox: bool,
+        retry: crate::store::ladybug::BusyRetry,
+    ) -> (ValidateVerdict, Vec<String>) {
         info!(
             "Validating action: {} in namespace: {}",
             action_type, self.namespace
         );
 
         // Step 1: Semantic evaluation - find matching behavioral rules
-        // `candidate_rules` retries a busy store turn itself; a store still
-        // busy after its tries rejects below, as any rule-listing error does.
-        let matching_rules = match self.semantic.candidate_rules().await {
+        // Busy reads are retried within `retry`; a store still busy after that
+        // rejects below, as any rule-listing error does.
+        let matching_rules = match self.semantic.candidate_rules_within(retry).await {
             Ok(rules) => rules,
             Err(e) => {
-                tracing::error!("Semantic evaluation failed: {}", e);
+                tracing::error!("Semantic evaluation failed: {e:#}");
                 return (
                     ValidateVerdict::DeterministicReject {
-                        reasons: vec![format!("Semantic evaluation error: {}", e)],
+                        reasons: vec![format!("Semantic evaluation error: {e:#}")],
                         constraints: vec![],
                     },
                     vec![],
@@ -1141,7 +1156,7 @@ impl GuardValidator {
         self.semantic
             .candidate_rules()
             .await
-            .map_err(|e| format!("Failed to list rules: {}", e))
+            .map_err(|e| format!("Failed to list rules: {e:#}"))
     }
 }
 

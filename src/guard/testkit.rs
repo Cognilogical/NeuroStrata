@@ -26,6 +26,15 @@ struct Row {
     payload: MemoryPayload,
 }
 
+/// How [`MockStore::fail_list`] makes a listing fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListFailure {
+    /// The store's busy error, with nothing dispatched.
+    Busy,
+    /// Any other store error.
+    Other,
+}
+
 /// An in-memory `VectorStore` for the guard's tests.
 ///
 /// `search` ignores the query vector and returns the namespace's rows in
@@ -37,8 +46,8 @@ pub struct MockStore {
     search_fails: Mutex<bool>,
     /// Toggle to make `get` return an error.
     get_fails: Mutex<bool>,
-    /// A namespace whose `list` answers the store's busy error.
-    list_busy_in: Mutex<Option<String>>,
+    /// The listing that fails, how, and how many more times.
+    list_failure: Mutex<Option<(String, String, ListFailure, usize)>>,
     /// Track which (namespace, id) pairs have had increment_access_count called.
     incremented_ids: Mutex<Vec<(String, String)>>,
     /// How many times `list_namespaces` was called. Handlers that must reject
@@ -72,7 +81,7 @@ impl MockStore {
             rows: Mutex::new(Vec::new()),
             search_fails: Mutex::new(false),
             get_fails: Mutex::new(false),
-            list_busy_in: Mutex::new(None),
+            list_failure: Mutex::new(None),
             incremented_ids: Mutex::new(Vec::new()),
             list_namespaces_calls: AtomicUsize::new(0),
             upsert_calls: AtomicUsize::new(0),
@@ -164,13 +173,24 @@ impl MockStore {
             .clone()
     }
 
-    /// Configure whether `search` and `search_with_domain` should fail.
-    /// Used by tests to exercise error paths.
-    /// Make `list` in `namespace` fail as a busy store turn would.
-    pub(crate) fn set_list_busy_in(&self, namespace: &str) {
-        *self.list_busy_in.lock().expect("mock store lock") = Some(namespace.to_string());
+    /// Make the next `times` listings of `memory_type` in `namespace` fail.
+    pub(crate) fn fail_list(
+        &self,
+        namespace: &str,
+        memory_type: &str,
+        failure: ListFailure,
+        times: usize,
+    ) {
+        *self.list_failure.lock().expect("mock store lock") = Some((
+            namespace.to_string(),
+            memory_type.to_string(),
+            failure,
+            times,
+        ));
     }
 
+    /// Configure whether `search` and `search_with_domain` should fail.
+    /// Used by tests to exercise error paths.
     pub(crate) fn set_search_fails(&self, fails: bool) {
         *self.search_fails.lock().expect("mock store lock") = fails;
     }
@@ -424,17 +444,18 @@ impl VectorStore for MockStore {
         memory_type: Option<&str>,
     ) -> Result<Vec<SearchResult>> {
         self.list_calls.fetch_add(1, Ordering::SeqCst);
-        if self
-            .list_busy_in
-            .lock()
-            .expect("mock store lock")
-            .as_deref()
-            == Some(namespace)
+        if let Some((ns, listed_type, failure, left)) =
+            self.list_failure.lock().expect("mock store lock").as_mut()
         {
-            return Err(crate::store::ladybug::StoreBusy::for_tests(
-                "listing rows",
-                false,
-            ));
+            if ns == namespace && Some(listed_type.as_str()) == memory_type && *left > 0 {
+                *left -= 1;
+                return Err(match failure {
+                    ListFailure::Busy => {
+                        crate::store::ladybug::StoreBusy::for_tests("listing rows", false)
+                    }
+                    ListFailure::Other => anyhow::anyhow!("mock list failure"),
+                });
+            }
         }
         let rows = self.rows.lock().expect("mock store lock");
         Ok(rows

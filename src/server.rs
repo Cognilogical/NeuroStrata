@@ -15069,6 +15069,19 @@ async fn handle_guard_validate(
     embedder: Arc<dyn Embedder>,
     bus: Arc<ThalamicBus>,
 ) -> String {
+    let retry = crate::store::ladybug::BusyRetry::start();
+    handle_guard_validate_within(arguments, store, embedder, bus, retry).await
+}
+
+/// [`handle_guard_validate`] with `retry` as the one window for every busy
+/// read of the call, the task list and the rules.
+async fn handle_guard_validate_within(
+    arguments: Value,
+    store: Arc<dyn VectorStore>,
+    embedder: Arc<dyn Embedder>,
+    bus: Arc<ThalamicBus>,
+    retry: crate::store::ladybug::BusyRetry,
+) -> String {
     let action_type = match arguments.get("action_type").and_then(|v| v.as_str()) {
         Some(s) if !s.is_empty() => s,
         _ => return "ERROR: 'action_type' is required for guard_validate.".to_string(),
@@ -15115,10 +15128,11 @@ async fn handle_guard_validate(
         // on each mutating call grew the daemon by hundreds of MB and made
         // the pre-edit hook time out. A busy turn that dispatched nothing is
         // retried a few times first, so a short wait is not a refusal.
-        let listed = crate::store::ladybug::retry_undispatched_busy("guard task list", || {
-            store.list(&namespace, None, Some("task"))
-        })
-        .await;
+        let listed = retry
+            .read("guard task list", || {
+                store.list(&namespace, None, Some("task"))
+            })
+            .await;
         let memories = match listed {
             Ok(memories) => memories,
             Err(e) => {
@@ -15317,7 +15331,7 @@ async fn handle_guard_validate(
         chrono::Utc::now().timestamp_millis()
     );
     let (verdict, rule_ids_triggered) = validator
-        .validate(action_type, payload, cwd, use_sandbox)
+        .validate_within(action_type, payload, cwd, use_sandbox, retry)
         .await;
 
     let response = ValidateResponse {
@@ -16594,6 +16608,45 @@ mod tests {
         );
         assert!(!reply.contains("busy"), "{reply}");
         assert_eq!(guard_bucket(&reply), idle_bucket, "{reply}");
+    }
+
+    /// The rule reads use the call's window, not one of their own: with the
+    /// window over, a rule listing that is busy once rejects, and with time
+    /// left the same listing is retried and the call is allowed.
+    #[tokio::test]
+    async fn guard_validate_gives_its_retry_window_to_the_rule_reads() {
+        use crate::guard::testkit::{ListFailure, MockStore};
+        for (window_secs, rejected) in [(0, true), (3600, false)] {
+            let mock = Arc::new(MockStore::new());
+            let mut rule = payload("never use docker");
+            rule.memory_type = "guard_rule".to_string();
+            rule.metadata = serde_json::json!({
+                "id": "rule-1", "version": 1, "rule_class": "blocking",
+                "trigger_pattern": "docker", "hit_count": 0, "status": "active"
+            });
+            mock.upsert("probe", "rule-1", vec![0.0; 4], rule)
+                .await
+                .expect("seed the rule");
+            mock.fail_list("global", "guard_rule", ListFailure::Busy, 1);
+            let args = serde_json::json!({
+                "namespace": "probe", "action_type": "read", "payload": "/tmp/scratch.txt"
+            });
+            let window = std::time::Duration::from_secs(window_secs);
+            let reply = handle_guard_validate_within(
+                args,
+                mock,
+                Arc::new(StubEmbedder),
+                recording_bus().0,
+                crate::store::ladybug::BusyRetry::with_window(window),
+            )
+            .await;
+            assert_eq!(
+                guard_bucket(&reply) == "DeterministicReject",
+                rejected,
+                "{window:?}: {reply}"
+            );
+            assert_eq!(reply.contains("busy"), rejected, "{window:?}: {reply}");
+        }
     }
 
     /// A store that stays busy past the retries still rejects the mutating
