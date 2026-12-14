@@ -46,6 +46,11 @@ config path, or dependency is added.
   fail verification until the next claim or Start re-writes them. Rotating
   `operator.token` invalidates prior attestations by design; the next claim or
   Start refreshes them.
+- Coupling note (panel #766 P3): `operator.token` now single-sources both
+  destructive-route authorization and the attestation subkey. That is the
+  owner-approved design (reuse the one existing daemon-only secret, add no new
+  file); domain separation keeps the attestation key from being the bearer
+  itself, and rotating the secret invalidates both by design.
 - Message: `b"ns.session_attestation.v2\0" || folded_namespace || "\0" ||
   session_id || "\0" || canonical_root || "\0" || issued_at`, where
   `folded_namespace` is the resolved namespace, `canonical_root` is the
@@ -123,14 +128,20 @@ at that point; do not add it in this PR.
    tests: after persist, `session_evidenced_in_root` accepts the file.
 8. `daemon_token_forged_session_file_cannot_authorize_end_or_compact` (Argon,
    #766): with distinct `daemon.token` and `operator.token`, a victim session
-   file whose attestation is computed from `daemon.token` verifies false, reads
-   as `NamedButUnattested`, and anonymous End and Compact refuse while the
-   victim claim stays `in_progress`.
+   file is forged two ways and both must fail: (a) the v2 message signed
+   directly with the raw `daemon.token` bytes (the pre-delta verifier's key,
+   so this leg is the one that fails on the vulnerable code), and (b) the
+   message signed with a subkey mistakenly derived from `daemon.token`. Both
+   verify false, read as `NamedButUnattested`, and anonymous End and Compact
+   refuse while the victim claim stays `in_progress`. A positive control shows
+   the operator-derived attestation verifies and authorizes End.
 9. `in_process_session_persist_creates_operator_token_when_absent`: persisting a
    session file with no `operator.token` creates it at mode 0600 and the
    written attestation verifies.
 10. `verify_fails_closed_without_creating_operator_token`: missing, empty, and
-    unreadable `operator.token` verify nothing and none is replaced.
+    unreadable `operator.token` verify nothing and none is replaced, while a
+    readable `daemon.token` is present throughout (so a daemon-token fallback
+    would otherwise pass every assertion).
 
 Attested-session test helpers provision BOTH `daemon.token` and
 `operator.token` under the shared credential-file test lock.

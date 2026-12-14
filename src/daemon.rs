@@ -21,6 +21,15 @@ use tokio::sync::oneshot;
 /// process-scoped temp directory, so a test binary never reads, creates, or
 /// deletes the operator's real `~/.config/neurostrata/daemon.token`.
 fn token_config_dir() -> PathBuf {
+    // The per-thread test override must win over the process-wide env var:
+    // otherwise a developer shell (or CI) that exports NEUROSTRATA_TOKEN_DIR
+    // silently defeats the isolation that tests relying on it assume.
+    #[cfg(test)]
+    {
+        if let Some(dir) = TEST_TOKEN_DIR_OVERRIDE.with(|dir| dir.borrow().clone()) {
+            return dir;
+        }
+    }
     if let Ok(val) = std::env::var("NEUROSTRATA_TOKEN_DIR") {
         if !val.trim().is_empty() {
             return PathBuf::from(val);
@@ -28,9 +37,6 @@ fn token_config_dir() -> PathBuf {
     }
     #[cfg(test)]
     {
-        if let Some(dir) = TEST_TOKEN_DIR_OVERRIDE.with(|dir| dir.borrow().clone()) {
-            return dir;
-        }
         TEST_TOKEN_DIR
             .get_or_init(|| {
                 std::env::temp_dir().join(format!("neurostrata-test-token-{}", std::process::id()))

@@ -3049,39 +3049,115 @@ mod tests {
             "the two credentials must be distinct"
         );
         let canonical_root = super::super::session_attestation_canonical_root(Path::new(&f.root()));
-        // Forge exactly as an attacker holding daemon.token would: same domain
-        // separation and message, but the key comes from daemon.token.
-        let forged_key = super::super::hmac_sha256(
-            daemon_token.as_bytes(),
-            super::super::SESSION_ATTESTATION_KEY_DOMAIN,
-        );
         let msg = super::super::session_attestation_message(NS, "ses-victim", &canonical_root, now);
-        let forged = format!(
-            "{now}.{}",
-            hex::encode(super::super::hmac_sha256(&forged_key, &msg))
-        );
         let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
         std::fs::create_dir_all(&ns_dir).unwrap();
+
+        // Leg A: two forges an attacker holding the bearer could try. The
+        // first is exactly the pre-delta verifier's key (raw daemon.token), so
+        // it is the one that proves the original exploit is closed; the second
+        // is the narrower "subkey mistakenly derived from daemon.token" case.
+        let forges = [
+            (
+                "raw daemon bearer",
+                hex::encode(super::super::hmac_sha256(daemon_token.as_bytes(), &msg)),
+            ),
+            (
+                "daemon-derived subkey",
+                hex::encode(super::super::hmac_sha256(
+                    &super::super::hmac_sha256(
+                        daemon_token.as_bytes(),
+                        super::super::SESSION_ATTESTATION_KEY_DOMAIN,
+                    ),
+                    &msg,
+                )),
+            ),
+        ];
+        for (label, tag) in &forges {
+            let forged = format!("{now}.{tag}");
+            std::fs::write(
+                ns_dir.join("active_session.json"),
+                json!({
+                    "namespace": NS,
+                    "session_id": "ses-victim",
+                    "session_attestation": forged,
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            assert!(
+                !super::super::verify_session_attestation(
+                    NS,
+                    "ses-victim",
+                    &canonical_root,
+                    &forged
+                ),
+                "{label}: a daemon.token-keyed MAC must not verify"
+            );
+            assert_eq!(
+                super::session_file_evidence(Path::new(&f.root()), NS, "ses-victim"),
+                super::SessionFileEvidence::NamedButUnattested,
+                "{label}"
+            );
+
+            let end = handle_session_event_at(
+                SessionEvent::from_json(&event("end", "ses-victim", &f.root())),
+                f.store.clone(),
+                "anonymous",
+                now,
+            )
+            .await;
+            assert_eq!(
+                end["skipped"],
+                json!("session not evidenced in reporting folder"),
+                "{label}: {end}"
+            );
+
+            let mut compact_body = event("compact", "ses-victim", &f.root());
+            compact_body["reason"] = json!("compacted");
+            let compact = handle_session_event_at(
+                SessionEvent::from_json(&compact_body),
+                f.store.clone(),
+                "anonymous",
+                now,
+            )
+            .await;
+            assert_eq!(
+                compact["skipped"],
+                json!("session not evidenced in reporting folder"),
+                "{label}: {compact}"
+            );
+
+            let c = claim_of(&f.store, "t-victim").await;
+            assert!(
+                c.ended.is_none(),
+                "{label}: victim claim must stay live: {c:?}"
+            );
+            assert_eq!(c.holder.session_id, "ses-victim");
+        }
+
+        // Positive control: the operator-derived key does verify and does
+        // authorize End, so the negative legs above cannot pass by the
+        // attestation path being broken for everyone.
+        let genuine = super::super::session_attestation_at(NS, "ses-victim", &canonical_root, now)
+            .expect("operator token is present");
         std::fs::write(
             ns_dir.join("active_session.json"),
             json!({
                 "namespace": NS,
                 "session_id": "ses-victim",
-                "session_attestation": forged,
+                "session_attestation": genuine,
             })
             .to_string(),
         )
         .unwrap();
-
-        assert!(
-            !super::super::verify_session_attestation(NS, "ses-victim", &canonical_root, &forged),
-            "a daemon.token-keyed MAC must not verify"
-        );
-        assert_eq!(
-            super::session_file_evidence(Path::new(&f.root()), NS, "ses-victim"),
-            super::SessionFileEvidence::NamedButUnattested,
-        );
-
+        assert!(super::super::verify_session_attestation(
+            NS,
+            "ses-victim",
+            &canonical_root,
+            &genuine
+        ));
         let end = handle_session_event_at(
             SessionEvent::from_json(&event("end", "ses-victim", &f.root())),
             f.store.clone(),
@@ -3089,30 +3165,8 @@ mod tests {
             now,
         )
         .await;
-        assert_eq!(
-            end["skipped"],
-            json!("session not evidenced in reporting folder"),
-            "{end}"
-        );
-
-        let mut compact_body = event("compact", "ses-victim", &f.root());
-        compact_body["reason"] = json!("compacted");
-        let compact = handle_session_event_at(
-            SessionEvent::from_json(&compact_body),
-            f.store.clone(),
-            "anonymous",
-            now,
-        )
-        .await;
-        assert_eq!(
-            compact["skipped"],
-            json!("session not evidenced in reporting folder"),
-            "{compact}"
-        );
-
-        let c = claim_of(&f.store, "t-victim").await;
-        assert!(c.ended.is_none(), "victim claim must stay live: {c:?}");
-        assert_eq!(c.holder.session_id, "ses-victim");
+        assert_eq!(end["skipped"], json!(null), "{end}");
+        assert!(claim_of(&f.store, "t-victim").await.ended.is_some());
     }
 
     /// #746 A2: admin/owner paths with attestation and held-claim fallback.

@@ -2695,7 +2695,14 @@ fn session_attestation_subkey(operator_secret: &str) -> Option<[u8; 32]> {
 /// read-only verifier could never reproduce.
 fn session_attestation_key_write() -> Option<[u8; 32]> {
     let created = crate::daemon::load_or_create_operator_token();
-    let on_disk = crate::daemon::read_operator_token()?;
+    session_attestation_key_from_disk(&created, crate::daemon::read_operator_token())
+}
+
+/// The read-back half of the write key, split out so the divergence branch is
+/// directly testable: a secret that could not be persisted byte-for-byte must
+/// yield no MAC the read-only verifier could ever reproduce.
+fn session_attestation_key_from_disk(created: &str, on_disk: Option<String>) -> Option<[u8; 32]> {
+    let on_disk = on_disk?;
     if on_disk != created.trim() {
         return None;
     }
@@ -25948,6 +25955,11 @@ exit 0
     fn verify_fails_closed_without_creating_operator_token() {
         crate::daemon::with_isolated_token_dir(|dir| {
             let operator_path = dir.join("operator.token");
+            let daemon_path = dir.join("daemon.token");
+            // The ordinary bearer is present and readable the whole time: a
+            // future verifier that fell back to daemon.token would have a key
+            // here and would pass every other assertion in this test.
+            std::fs::write(&daemon_path, b"readable-daemon-bearer").unwrap();
             let root = "/tmp/ns-attest-root";
             let now = chrono::Utc::now().timestamp();
             let presented = format!("{now}.{}", "0".repeat(64));
@@ -25978,7 +25990,43 @@ exit 0
                 operator_path.is_dir(),
                 "verify must not replace an unreadable token"
             );
+            assert_eq!(
+                std::fs::read(&daemon_path).unwrap(),
+                b"readable-daemon-bearer",
+                "the daemon bearer must stay untouched"
+            );
         });
+    }
+
+    /// #766 P3: pin the domain-separated subkey to a known answer, so a silent
+    /// change of domain string or hash cannot pass the behavioural tests.
+    #[test]
+    fn session_attestation_subkey_known_answer() {
+        let got = super::session_attestation_subkey("test-operator-secret-766a").unwrap();
+        assert_eq!(
+            hex::encode(got),
+            "30b6b2d02159a9edb11e54649e884c6759e0c9f13978ef84e3a349d8808bc9e6"
+        );
+        assert_eq!(super::session_attestation_subkey("   "), None);
+    }
+
+    /// #766 P3: the write path refuses to sign when the secret it created is
+    /// not the secret on disk (a lost write or a concurrent replacement): the
+    /// read-only verifier could never reproduce such a MAC.
+    #[test]
+    fn session_attestation_write_key_requires_read_back_equality() {
+        assert_eq!(
+            super::session_attestation_key_from_disk("secret-a", Some("secret-b".into())),
+            None
+        );
+        assert_eq!(
+            super::session_attestation_key_from_disk("secret-a", None),
+            None
+        );
+        assert_eq!(
+            super::session_attestation_key_from_disk(" secret-a ", Some("secret-a".into())),
+            super::session_attestation_subkey("secret-a")
+        );
     }
 
     /// #766: an in-process write (CLI `task claim` before the daemon ran) must

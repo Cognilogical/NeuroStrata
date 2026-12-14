@@ -136,5 +136,9 @@ exists. New discriminating tests:
 `daemon_token_forged_session_file_cannot_authorize_end_or_compact`,
 `in_process_session_persist_creates_operator_token_when_absent`, and
 `verify_fails_closed_without_creating_operator_token`; attested-session helpers
-provision both credentials. The v2 message domain, TTL, future-skew bound, and
-held-claim liveness are unchanged.
+provision both credentials. The forge test signs one leg with the raw
+`daemon.token` bytes (the pre-delta key, so it fails on the vulnerable code) and
+one with a daemon-derived subkey, plus a positive control with the
+operator-derived key; the fail-closed test keeps a readable `daemon.token`
+present while `operator.token` is missing, empty, or unreadable. The v2 message
+domain, TTL, future-skew bound, and held-claim liveness are unchanged.
