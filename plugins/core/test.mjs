@@ -1541,6 +1541,108 @@ describe('resolveActiveTaskFromDaemon', () => {
       resetModuleState()
     }
   })
+
+  // The daemon reads an in_progress listing without this argument as a call
+  // from an older plugin, so every caller has to send true or false.
+  it('every caller sends include_prompt_injection as true or false', async () => {
+    const callers = [
+      [
+        'PreToolUse, editing tool',
+        false,
+        () =>
+          handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'Bash',
+            tool_input: { command: 'cargo build' }
+          })
+      ],
+      [
+        'PreToolUse, subagent tool',
+        true,
+        () =>
+          handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'Task',
+            tool_input: { prompt: 'do the work' }
+          })
+      ],
+      [
+        'before-tool hook, editing tool',
+        false,
+        (before) => before({ tool: 'bash', input: { command: 'cargo build' } })
+      ],
+      [
+        'before-tool hook, subagent tool',
+        true,
+        (before) => before({ tool: 'task', input: { prompt: 'do the work' } })
+      ],
+      [
+        'subagent prompt, task unknown',
+        true,
+        () => enrichAndInjectSubagentPrompt({ prompt: 'do the work' }, 'ns')
+      ],
+      [
+        'subagent prompt, task known',
+        true,
+        () =>
+          enrichAndInjectSubagentPrompt(
+            { prompt: 'do the work' },
+            'ns',
+            'task-d1'
+          )
+      ]
+    ]
+    for (const [label, expected, call] of callers) {
+      const { server, url, counters } = await createMockDaemonServer()
+      try {
+        let before = null
+        await initialize({
+          config: {
+            namespace: 'ns',
+            endpoint: url,
+            bearerToken: 'tok',
+            strictMode: true,
+            requestTimeoutMs: 2000
+          },
+          hooks: {
+            beforeToolExec: async (fn) => {
+              before = fn
+            }
+          }
+        })
+        await call(before)
+        assert.ok(counters.taskListArgs.length > 0, `${label}: no listing sent`)
+        for (const args of counters.taskListArgs) {
+          assert.strictEqual(args.include_prompt_injection, expected, label)
+        }
+      } finally {
+        server.close()
+        resetModuleState()
+      }
+    }
+
+    // All of them go through one call site; a new one needs a case above.
+    const sites = readdirSync(join(REPO_ROOT, 'plugins'))
+      .flatMap((dir) =>
+        ['index.ts', 'cli-hook.mjs'].map((f) =>
+          join(REPO_ROOT, 'plugins', dir, f)
+        )
+      )
+      .filter((file) => existsSync(file))
+      .flatMap(
+        (file) =>
+          readFileSync(file, 'utf8').match(
+            /['"`]neurostrata_task_list['"`]/g
+          ) ?? []
+      )
+    assert.equal(sites.length, 1)
+    const source = readFileSync(
+      join(REPO_ROOT, 'plugins', 'core', 'index.ts'),
+      'utf8'
+    )
+    const lookups = source.match(/await resolveActiveTaskFromDaemon\(/g) ?? []
+    assert.equal(lookups.length, 4)
+  })
 })
 
 // ──────────────────────────────────────────────────────────────────────
