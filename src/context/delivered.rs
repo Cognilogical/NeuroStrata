@@ -412,10 +412,11 @@ impl DeliveredLedger {
     ///
     /// A client may name its principal on only one of its two routes; the
     /// other then runs as the base principal. So an emptied context also
-    /// resets the same session id across those two: a base report resets
-    /// every principal's scopes, a named one the base's. That can only send
-    /// memories again. Two named principals stay apart, and no other
-    /// principal's session becomes reported.
+    /// resets the same session id across those two. A named report resets the
+    /// base's scopes. A base report resets every named principal's, because
+    /// it does not say which name its client uses on the other route. That
+    /// can only send memories again. Two named principals never reset each
+    /// other, and no other principal's session becomes reported.
     pub fn begin_session_epoch(&self, scope: &SessionScope, start: EpochStart) -> u64 {
         // What a request without a principal header runs as.
         let base = Some(crate::rebac::current_authenticated_principal());
@@ -425,11 +426,13 @@ impl DeliveredLedger {
             .scopes
             .keys()
             .filter(|s| {
-                *s != scope
-                    && s.namespace == scope.namespace
+                s.namespace == scope.namespace
                     && s.session_id == scope.session_id
-                    && (s.principal == scope.principal
-                        || (emptied && (s.principal == base || scope.principal == base)))
+                    && if s.principal == scope.principal {
+                        s.agent_id.is_some()
+                    } else {
+                        emptied && (s.principal == base || scope.principal == base)
+                    }
             })
             .cloned()
             .collect();
@@ -758,6 +761,31 @@ mod tests {
             l.record(&of(calls, None), Some(epoch), None, false, &keys("m1#a"));
             l.record(&of(calls, None), None, Some("r1"), false, &keys("m1#a"));
             assert!(!l.is_delivered(&of(calls, None), "m1#a"));
+        }
+    }
+
+    /// A base report does not say which name its client uses on the other
+    /// route, so its clear resets the id for every named principal. Within
+    /// one principal a resume keeps the session and its subagents, and a
+    /// clear resets both.
+    #[test]
+    fn a_base_clear_resets_every_named_principal() {
+        use crate::server::as_principal;
+        let _base = crate::test_support::base_principal("admin");
+        let l = DeliveredLedger::new(8);
+        let of = |who: &str, agent: Option<&str>| as_principal(who, || scope("s1", agent));
+        let all = ["admin", "alice", "bob"].map(|who| [of(who, None), of(who, Some("a1"))]);
+        for s in all.iter().flatten() {
+            l.begin_epoch(s, EpochStart::Resume);
+            l.mark_delivered(s, &keys("m1#a"));
+        }
+        l.begin_session_epoch(&of("admin", None), EpochStart::Resume);
+        for s in all.iter().flatten() {
+            assert!(l.is_delivered(s, "m1#a"), "a resume keeps {s:?}");
+        }
+        l.begin_session_epoch(&of("admin", None), EpochStart::Clear);
+        for s in all.iter().flatten() {
+            assert!(!l.is_delivered(s, "m1#a"), "a clear resets {s:?}");
         }
     }
 
