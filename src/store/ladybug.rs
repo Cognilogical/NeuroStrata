@@ -60606,6 +60606,97 @@ mod store_migration {
         drop(_faults);
     }
 
+    /// A successful abort that RESTORES the pointer to the previously active
+    /// generation is a pointer move, so it must bump the row-pinned publication
+    /// stamp. Paired with `recovery_reconcile_without_a_pointer_move_keeps_the_publication_version`,
+    /// this discriminates "every pointer move bumps" from "only publish bumps":
+    /// the reconcile leg moves no pointer and keeps the stamp, this one moves it.
+    #[tokio::test]
+    async fn abort_pointer_restore_bumps_the_publication_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("generations.lbug");
+        let store = LadybugStore::for_testing(&db, DIMS).unwrap();
+        store.init("alpha").await.unwrap();
+        let source = "source-a";
+        let first = store.begin_generation("alpha", source).await.unwrap();
+        let first_row = crate::parser::ingest::generation_scoped_id("alpha", first, "src/a.rs");
+        store
+            .upsert(
+                "alpha",
+                &first_row,
+                vec![0.0; DIMS],
+                row_payload("first generation"),
+            )
+            .await
+            .unwrap();
+        store
+            .publish_generation("alpha", source, first)
+            .await
+            .unwrap();
+        let second = store.begin_generation("alpha", source).await.unwrap();
+        let second_row = crate::parser::ingest::generation_scoped_id("alpha", second, "src/b.rs");
+        store
+            .upsert(
+                "alpha",
+                &second_row,
+                vec![0.0; DIMS],
+                row_payload("second generation"),
+            )
+            .await
+            .unwrap();
+        let pointer =
+            escape_ladybug_string(&crate::parser::ingest::generation_key("alpha", source));
+        // Simulate the failed-publication flip: the pointer names the aborted
+        // generation and remembers the one it replaced.
+        let setup_pointer = pointer.clone();
+        store
+            .with_conn(move |conn| {
+                conn.query(&format!(
+                    "MATCH (g:IngestGeneration {{id: '{setup_pointer}'}}) SET g.active_generation = {second}, g.previous_generation = {first}"
+                ))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let version_before = stored_int(
+            &store,
+            format!("MATCH (g:IngestGeneration {{id: '{pointer}'}}) RETURN g.publication_version"),
+            0,
+        )
+        .await
+        .expect("the pointer carries a stamp");
+
+        store
+            .abort_generation("alpha", source, second)
+            .await
+            .expect("the abort restores the pointer");
+
+        assert_eq!(
+            stored_int(
+                &store,
+                format!(
+                    "MATCH (g:IngestGeneration {{id: '{pointer}'}}) RETURN g.active_generation"
+                ),
+                0
+            )
+            .await,
+            Some(first as i64),
+            "the abort restored the previously active generation"
+        );
+        let version_after = stored_int(
+            &store,
+            format!("MATCH (g:IngestGeneration {{id: '{pointer}'}}) RETURN g.publication_version"),
+            0,
+        )
+        .await
+        .expect("the restored pointer carries a stamp");
+        assert_eq!(
+            version_after,
+            version_before + 1,
+            "a pointer-restoring abort is a pointer move and bumps the stamp exactly once: {version_before} -> {version_after}"
+        );
+    }
+
     /// The row-pinned snapshot fails closed on a corrupt publication stamp: a
     /// missing or nonpositive version must error, never read as zero (zero
     /// would disable the A→B→A check). The schema migration explicitly
