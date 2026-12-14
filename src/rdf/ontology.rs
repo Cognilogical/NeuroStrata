@@ -2345,11 +2345,21 @@ mod tests {
 
         match certify_closure(cert_with_flags(true, false)) {
             Err(OntologyPlanError::Reasoning(msg)) => assert_eq!(msg, EXACT),
-            other => panic!("truncated=true must fail closed, got {other:?}"),
+            Err(other) => panic!("truncated=true must return a Reasoning error, got {other:?}"),
+            Ok(cert) => panic!(
+                "truncated=true must fail closed, got Ok(truncated={}, audit={})",
+                cert.truncated, cert.audit_work_budget_exhausted
+            ),
         }
         match certify_closure(cert_with_flags(false, true)) {
             Err(OntologyPlanError::Reasoning(msg)) => assert_eq!(msg, EXACT),
-            other => panic!("audit_work_budget_exhausted=true must fail closed, got {other:?}"),
+            Err(other) => panic!(
+                "audit_work_budget_exhausted=true must return a Reasoning error, got {other:?}"
+            ),
+            Ok(cert) => panic!(
+                "audit_work_budget_exhausted=true must fail closed, got Ok(truncated={}, audit={})",
+                cert.truncated, cert.audit_work_budget_exhausted
+            ),
         }
         let complete = certify_closure(cert_with_flags(false, false))
             .expect("a complete closure must pass the guard");
@@ -2357,7 +2367,11 @@ mod tests {
         // Dual flag: still exactly one Reasoning error.
         match certify_closure(cert_with_flags(true, true)) {
             Err(OntologyPlanError::Reasoning(msg)) => assert_eq!(msg, EXACT),
-            other => panic!("dual flag must fail closed, got {other:?}"),
+            Err(other) => panic!("dual flag must return a Reasoning error, got {other:?}"),
+            Ok(cert) => panic!(
+                "dual flag must fail closed, got Ok(truncated={}, audit={})",
+                cert.truncated, cert.audit_work_budget_exhausted
+            ),
         }
     }
 
