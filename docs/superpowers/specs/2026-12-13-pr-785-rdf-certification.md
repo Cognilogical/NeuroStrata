@@ -97,8 +97,8 @@ has a dedicated projection, so adding one would be speculative. No change.
 
 ### #718 P1-1 residual - truncation guard (MOSTLY MOOT, test added)
 
-`certified_closure_with_limit` (`src/rdf/ontology.rs:1925-1939`) fail-closes
-through `closure_truncation_error`, which checks
+`certified_closure_with_limit` fail-closes through `closure_truncation_error`
+(`src/rdf/ontology.rs:1945-1958`), which checks
 `cert.truncated || cert.audit_work_budget_exhausted`; `#782` currently folds an
 exhausted audit-work budget into `truncated`
 (`src/rdf/reasoning.rs:3658-3660`), and the dual-flag check keeps the guard if

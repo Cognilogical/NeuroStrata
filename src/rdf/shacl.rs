@@ -98,7 +98,7 @@ pub fn validate_rdf_with_ontobug(
 /// Validate RDF data against a ShExC schema using ontobug/rudof.
 ///
 /// `shape_map` is a compact shape-map string such as `<http://ex/a>@<http://ex/Shape>`.
-#[allow(dead_code)] // Public ShEx surface consumed by external fixture harnesses.
+#[allow(dead_code)] // No in-tree caller: tests exercise ontobug::validate::shex directly.
 pub fn validate_shex_with_ontobug(
     data: &str,
     shexc: &str,

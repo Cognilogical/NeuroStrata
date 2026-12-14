@@ -81,7 +81,7 @@ only the real ones, and pin each with a discriminating test.
 
 - [x] Step 1: Verify - `certified_closure_with_limit` fail-closes on
       `cert.truncated || cert.audit_work_budget_exhausted`
-      (`src/rdf/ontology.rs:1925-1939`); `#782` sets `truncated` on audit-budget
+      (`src/rdf/ontology.rs:1945-1958`); `#782` sets `truncated` on audit-budget
       exhaustion (`src/rdf/reasoning.rs:3658-3660`).
 - [x] Step 2: GREEN - `closure_truncation_error` checks both explicit flags;
       `truncation_guard_fails_closed_on_each_explicit_flag` constructs

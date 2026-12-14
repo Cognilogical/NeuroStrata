@@ -127,8 +127,9 @@ pub enum VocabularySelectionError {
         max_nodes: usize,
     },
     EmptyVocabulary(String),
-    // No in-tree producer constructs these two; `map_vocab_error` in
-    // src/rdf/ingest.rs is their only consumer.
+    // Never constructed in-tree (rustc dead_code confirms); kept for an
+    // exhaustive public error surface, and `map_vocab_error` in
+    // src/rdf/ingest.rs maps them. The attribute suppresses that warning.
     #[allow(dead_code)]
     MalformedIri(String),
     #[allow(dead_code)]
@@ -2384,6 +2385,35 @@ mod tests {
                 assert!(msg.contains("inferred triple count"), "{msg}")
             }
             other => panic!("expected Reasoning cross-product rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn certified_closure_with_limit_rejects_truncated_closure_with_exact_message() {
+        // A symmetric property over 120 edges infers 120 triples. With a cap of
+        // 32 the bounded selector returns a flag-truncated certificate instead
+        // of an error, so this drives the real consumer rather than the guard
+        // helper. The consumer must convert it into the exact rejection.
+        let p = oxrdf::NamedNode::new_unchecked("http://ex.org/p");
+        let rdf_type =
+            oxrdf::NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+        let owl_symmetric =
+            oxrdf::NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#SymmetricProperty");
+        let mut base = vec![oxrdf::Triple::new(p.clone(), rdf_type, owl_symmetric)];
+        for i in 0..120usize {
+            base.push(oxrdf::Triple::new(
+                oxrdf::NamedNode::new_unchecked(format!("http://ex.org/s{i}")),
+                p.clone(),
+                oxrdf::NamedNode::new_unchecked(format!("http://ex.org/o{i}")),
+            ));
+        }
+        let err = certified_closure_with_limit(&base, "test/consumer-truncation", 32)
+            .expect_err("a flag-truncated certificate must never escape as success");
+        match err {
+            OntologyPlanError::Reasoning(msg) => {
+                assert_eq!(msg, "OWL-RL materialization truncated: closure incomplete")
+            }
+            other => panic!("expected exact truncation rejection, got {other:?}"),
         }
     }
 
