@@ -5664,7 +5664,6 @@ mod tests {
             claimed_at: Some(at.clone()),
             last_claimed_at: None,
             earlier_claims: vec![],
-            revived_at: None,
             seen_at: Some(at.clone()),
             ended: None,
             history: vec![],

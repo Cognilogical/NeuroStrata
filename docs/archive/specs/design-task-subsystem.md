@@ -515,12 +515,20 @@ them `handed_over`.
 end and compaction to `POST /session/event` (`src/task/session_events.rs`).
 End writes a handoff (status, an excerpt of the last assistant message, the
 paths the session looked up) on the task the session was working on, the held
-task it last claimed or wrote a note on, and then ends all its claims; compaction
-writes the handoff and keeps the claims. The handoff is the task's
+task it last claimed or wrote a note on, and then ends all its live claims, also
+those on blocked and open tasks, which get no handoff; compaction writes the
+handoff and keeps the claims. The handoff is the task's
 `last_handoff` field, one slot that the next one overwrites, so `history` stays
 append-only and does not grow with every compaction. A report without a last
-message, or older than the stored one, does not overwrite it. The looked-up paths
-are whitespace-free and path-shaped only: a spaced path is omitted on purpose
+message, or older than the stored one, does not overwrite it. A client sends a
+report again when it got no answer. Each task a report acts on lists the
+report's id (kind, `occurred_at` as sent, session) in `session_reports`, the last
+16, saved with the change; task replies do not show the field. The task picked for
+the handoff is saved first, and if that fails nothing else is. So when any task of
+the namespace lists the id, the handoff is done, and an end only ends the claims
+on tasks that do not list it. An end from before the session's latest `seen_at` or
+`claimed_at` ends no claims. One report of a session is handled at a time.
+The looked-up paths are whitespace-free and path-shaped only: a spaced path is omitted on purpose
 so the single-line label cannot carry planted prose, and stays available in
 the originating tool result and the raw session record. A start that names
 the session it replaces (`replaces`; on `/clear` the plugin can tell) moves

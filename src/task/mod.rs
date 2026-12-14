@@ -3525,9 +3525,10 @@ fn seed_expand_next_hops(namespace: &str, seeds: &[String], edges: &[Value]) -> 
 /// clear the fields a concurrent claim has just written. One daemon process
 /// runs all of them (see [`claim_lock`]), so a process lock covers it.
 ///
-/// Lock order, outer to inner: `claim_lock(task_id)` -> [`SESSION_FILE_LOCK`]
-/// -> [`SessionFileLock`] (the `<session file>.lock` protocol) ->
-/// `CONFIG_WRITE_LOCK` (the atomic writer). A holder never
+/// Lock order, outer to inner: [`session_claim_lock`] -> `claim_lock(task_id)`
+/// -> [`SESSION_FILE_LOCK`] -> [`SessionFileLock`] (the `<session file>.lock`
+/// protocol) -> `CONFIG_WRITE_LOCK` (the atomic writer). Nothing takes a
+/// session's lock while it holds a `claim_lock`. A holder never
 /// takes a second task's `claim_lock`, and [`refresh_active_session_file`] /
 /// [`clear_finished_task_from_session_file`] never take one at all: they run
 /// under a claim-holder's guard (or a snapshot) and only reach for the session
@@ -7471,8 +7472,25 @@ pub async fn task_create_with_delivery(
 /// sequence. Weak entries so a lock is dropped once no claim holds it; dead
 /// entries are pruned on each call, so the map tracks live claims, not every
 /// task ever claimed.
-static CLAIM_LOCKS: OnceLock<StdMutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
-    OnceLock::new();
+static CLAIM_LOCKS: LockRegistry<String> = OnceLock::new();
+
+type LockRegistry<K> = OnceLock<StdMutex<HashMap<K, Weak<tokio::sync::Mutex<()>>>>>;
+
+/// The lock registered for `key`, or a new one.
+fn registered_lock<K: Eq + std::hash::Hash>(
+    registry: &LockRegistry<K>,
+    key: K,
+) -> Arc<tokio::sync::Mutex<()>> {
+    let registry = registry.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = map.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(key, Arc::downgrade(&lock));
+    lock
+}
 
 /// The lock `handle_task_claim` holds across its whole load -> decide ->
 /// upsert sequence. Claim's only production caller runs inside the daemon's
@@ -7482,15 +7500,20 @@ static CLAIM_LOCKS: OnceLock<StdMutex<HashMap<String, Weak<tokio::sync::Mutex<()
 /// conditional write to build a CAS on, so the process lock is the smallest
 /// honest atomicity mechanism.
 pub(crate) fn claim_lock(task_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let registry = CLAIM_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
-    let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
-    map.retain(|_, lock| lock.strong_count() > 0);
-    if let Some(lock) = map.get(task_id).and_then(Weak::upgrade) {
-        return lock;
-    }
-    let lock = Arc::new(tokio::sync::Mutex::new(()));
-    map.insert(task_id.to_string(), Arc::downgrade(&lock));
-    lock
+    registered_lock(&CLAIM_LOCKS, task_id.to_string())
+}
+
+/// Namespace and session id -> the lock serializing that session's claims.
+static SESSION_CLAIM_LOCKS: LockRegistry<(String, String)> = OnceLock::new();
+
+/// Held by a session report from listing the tasks to its last save, so two
+/// copies of one report cannot both find it new.
+/// Taken before any `claim_lock`; see [`SESSION_FILE_LOCK`] for the order.
+pub(crate) fn session_claim_lock(namespace: &str, session: &str) -> Arc<tokio::sync::Mutex<()>> {
+    registered_lock(
+        &SESSION_CLAIM_LOCKS,
+        (namespace.to_string(), session.to_string()),
+    )
 }
 
 /// Stable id for the durable record of a completion's Superseded pulse.
@@ -8207,7 +8230,6 @@ pub(crate) async fn claim_into(
             earlier_claims: vec![],
             seen_at: Some(at),
             ended: None,
-            revived_at: None,
             history: prior_history,
             legacy: false,
             corrupt_downgraded: false,
