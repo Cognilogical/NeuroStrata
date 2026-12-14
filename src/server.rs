@@ -35244,13 +35244,27 @@ mod snapshot_narrow_read_tests {
         let store = wrap_counting(inner);
         store.fail_full_lists.store(true, Ordering::SeqCst);
         let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let min_backoff_ms: u64 = (1..=8)
+            .map(|attempt| {
+                crate::diagnostic::bracket::row_read_retry_delay(attempt).as_millis() as u64
+            })
+            .sum();
+        // Lower bound only: proves the production retry path actually waited.
+        // Removing the sleep makes this complete in ~0ms.
+        let min_backoff = std::time::Duration::from_millis(min_backoff_ms.saturating_sub(100));
+        let started = std::time::Instant::now();
         let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
             .await
             .expect("the snapshot answers although the doctor read failed");
+        let elapsed = started.elapsed();
         assert_eq!(
             store.full_lists.load(Ordering::SeqCst),
             8,
             "the doctor retried the whole-namespace read inside the bounded bracket"
+        );
+        assert!(
+            elapsed >= min_backoff,
+            "persistent row-read retries must back off (elapsed {elapsed:?}, expected >= {min_backoff:?}); removing the production sleep would hot-loop"
         );
         assert!(reply.contains("DOCTOR REPORT:"), "{reply}");
         assert!(
