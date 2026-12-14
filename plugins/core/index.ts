@@ -2357,8 +2357,9 @@ export interface SessionEventBody {
   replaces?: string
   replaced_ended?: boolean
   excerpt?: string
-  /** When the event happened (ISO), stamped when the report is queued:
-   *  the daemon's handover grace runs from it, not from a late flush. */
+  /** When the event happened (ISO), stamped once, before the report is first
+   *  sent or queued, and never changed: the daemon's handover grace runs from
+   *  it, and it tells a report sent again from a new one. */
   occurred_at?: string
   /** Only the daemon's recall epoch starts over; nothing else is applied. */
   recall_only?: boolean
@@ -2822,9 +2823,8 @@ export class NeuroStrataMCPClient {
     projectRoot: string,
     transcriptPath?: string
   ): Promise<SessionEventResult> {
-    // Every report carries its event time, direct or queued: the daemon
-    // tells a replay (stamped when the event happened) from a later real
-    // end (stamped after a revival) by it, and the grace runs from it.
+    // Stamped before the first send and kept for every later one: the daemon
+    // knows a report it has handled by its session, kind and this exact value.
     const body = rawBody.occurred_at
       ? rawBody
       : { ...rawBody, occurred_at: new Date().toISOString() }
@@ -2853,8 +2853,8 @@ export class NeuroStrataMCPClient {
    * Sends the reports pending for `projectRoot`, oldest first, removing each
    * from the file once the daemon answers it. Returns false when the daemon
    * is away; that report and the later ones stay. Two runners may send the
-   * same report: the daemon applies a replay as a no-op (an end finds the
-   * claim already ended, a start finds it already moved).
+   * same report: the tasks list the reports applied to them, so the daemon
+   * does only what the first delivery did not get to.
    */
   async flushSessionEvents(projectRoot: string): Promise<boolean> {
     const now = Date.now()

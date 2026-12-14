@@ -2383,9 +2383,8 @@ export class NeuroStrataMCPClient {
      * a second request, so a hook waits for one timeout at most.
      */
     async sendSessionEvent(rawBody, projectRoot, transcriptPath) {
-        // Every report carries its event time, direct or queued: the daemon
-        // tells a replay (stamped when the event happened) from a later real
-        // end (stamped after a revival) by it, and the grace runs from it.
+        // Stamped before the first send and kept for every later one: the daemon
+        // knows a report it has handled by its session, kind and this exact value.
         const body = rawBody.occurred_at
             ? rawBody
             : { ...rawBody, occurred_at: new Date().toISOString() };
@@ -2406,8 +2405,8 @@ export class NeuroStrataMCPClient {
      * Sends the reports pending for `projectRoot`, oldest first, removing each
      * from the file once the daemon answers it. Returns false when the daemon
      * is away; that report and the later ones stay. Two runners may send the
-     * same report: the daemon applies a replay as a no-op (an end finds the
-     * claim already ended, a start finds it already moved).
+     * same report: the tasks list the reports applied to them, so the daemon
+     * does only what the first delivery did not get to.
      */
     async flushSessionEvents(projectRoot) {
         const now = Date.now();

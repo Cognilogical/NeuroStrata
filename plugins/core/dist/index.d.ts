@@ -278,8 +278,9 @@ export interface SessionEventBody {
     replaces?: string;
     replaced_ended?: boolean;
     excerpt?: string;
-    /** When the event happened (ISO), stamped when the report is queued:
-     *  the daemon's handover grace runs from it, not from a late flush. */
+    /** When the event happened (ISO), stamped once, before the report is first
+     *  sent or queued, and never changed: the daemon's handover grace runs from
+     *  it, and it tells a report sent again from a new one. */
     occurred_at?: string;
     /** Only the daemon's recall epoch starts over; nothing else is applied. */
     recall_only?: boolean;
@@ -372,8 +373,8 @@ export declare class NeuroStrataMCPClient {
      * Sends the reports pending for `projectRoot`, oldest first, removing each
      * from the file once the daemon answers it. Returns false when the daemon
      * is away; that report and the later ones stay. Two runners may send the
-     * same report: the daemon applies a replay as a no-op (an end finds the
-     * claim already ended, a start finds it already moved).
+     * same report: the tasks list the reports applied to them, so the daemon
+     * does only what the first delivery did not get to.
      */
     flushSessionEvents(projectRoot: string): Promise<boolean>;
     /** Bind the folder whose pending reports go out before the next call. */
