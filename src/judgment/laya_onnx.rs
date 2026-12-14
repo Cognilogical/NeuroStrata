@@ -1918,9 +1918,21 @@ mod tests {
         hex::encode(Sha256::digest(bytes))
     }
 
+    /// Attach an explicit calibration hash to a fixture manifest. Nothing
+    /// injects it implicitly: a fixture that forgets to declare the hash must
+    /// behave exactly like a producer that forgot it (F-P2-4).
+    fn manifest_with_calibration(
+        mut manifest: serde_json::Value,
+        calibration: &serde_json::Value,
+    ) -> serde_json::Value {
+        let cal_bytes = serde_json::to_vec(calibration).unwrap();
+        manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(&cal_bytes));
+        manifest
+    }
+
     fn test_bundle(
         dir: &Path,
-        mut manifest: serde_json::Value,
+        manifest: serde_json::Value,
         model: &[u8],
         calibration: Option<serde_json::Value>,
     ) {
@@ -1928,9 +1940,6 @@ mod tests {
         std::fs::write(dir.join("model.onnx"), model).unwrap();
         if let Some(c) = calibration {
             let cal_bytes = serde_json::to_vec(&c).unwrap();
-            if manifest.get("calibration_sha256").is_none() {
-                manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(&cal_bytes));
-            }
             std::fs::write(dir.join("calibration.json"), cal_bytes).unwrap();
         }
         std::fs::write(
@@ -2152,15 +2161,19 @@ mod tests {
     #[tokio::test]
     async fn load_uses_calibration_when_stub_model_present() {
         let dir = std::env::temp_dir().join(format!("ns-laya-cal-{}", uuid::Uuid::new_v4()));
+        let calibration = serde_json::json!({
+            "weights": [1.0, 0.5, 0.25, 0.25, 0.1, 0.1],
+            "bias": -0.2,
+            "temperature": 1.5
+        });
         test_bundle(
             &dir,
-            serde_json::json!({"embedder_id": "laya", "model_version": "v1"}),
+            manifest_with_calibration(
+                serde_json::json!({"embedder_id": "laya", "model_version": "v1"}),
+                &calibration,
+            ),
             b"stub",
-            Some(serde_json::json!({
-                "weights": [1.0, 0.5, 0.25, 0.25, 0.1, 0.1],
-                "bias": -0.2,
-                "temperature": 1.5
-            })),
+            Some(calibration),
         );
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let p = LayaOnnxProvider::load(&dir, sem).expect("calibrated stub bundle loads");
@@ -2181,19 +2194,23 @@ mod tests {
     #[tokio::test]
     async fn calibration_only_bundle_scores_but_never_gates() {
         let dir = std::env::temp_dir().join(format!("ns-laya-cal-only-{}", uuid::Uuid::new_v4()));
+        let calibration = serde_json::json!({
+            "weights": [1.0, 0.5, 0.25, 0.25, 0.1, 0.1],
+            "bias": -0.2,
+            "temperature": 1.0
+        });
         test_bundle(
             &dir,
-            serde_json::json!({
-                "embedder_id": "laya",
-                "model_version": "v1",
-                "calibration_tier": "GoldShipped"
-            }),
+            manifest_with_calibration(
+                serde_json::json!({
+                    "embedder_id": "laya",
+                    "model_version": "v1",
+                    "calibration_tier": "GoldShipped"
+                }),
+                &calibration,
+            ),
             &[0x7fu8; 300],
-            Some(serde_json::json!({
-                "weights": [1.0, 0.5, 0.25, 0.25, 0.1, 0.1],
-                "bias": -0.2,
-                "temperature": 1.0
-            })),
+            Some(calibration),
         );
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let p = LayaOnnxProvider::load(&dir, sem).expect("calibrated bundle loads");
@@ -2216,19 +2233,23 @@ mod tests {
     #[tokio::test]
     async fn calibrated_stub_bundle_remains_shadow_and_never_blocks_writes() {
         let dir = std::env::temp_dir().join(format!("ns-laya-stub-gold-{}", uuid::Uuid::new_v4()));
+        let calibration = serde_json::json!({
+            "weights": [1.0, 0.5, 0.25, 0.25, 0.1, 0.1],
+            "bias": -0.2,
+            "temperature": 1.0
+        });
         test_bundle(
             &dir,
-            serde_json::json!({
-                "embedder_id": "laya",
-                "model_version": "v1",
-                "calibration_tier": "GoldShipped"
-            }),
+            manifest_with_calibration(
+                serde_json::json!({
+                    "embedder_id": "laya",
+                    "model_version": "v1",
+                    "calibration_tier": "GoldShipped"
+                }),
+                &calibration,
+            ),
             b"stub",
-            Some(serde_json::json!({
-                "weights": [1.0, 0.5, 0.25, 0.25, 0.1, 0.1],
-                "bias": -0.2,
-                "temperature": 1.0
-            })),
+            Some(calibration),
         );
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let p = LayaOnnxProvider::load(&dir, sem).expect("calibrated stub bundle loads");
@@ -2351,15 +2372,19 @@ mod tests {
     #[tokio::test]
     async fn judge_duplicates_uses_linear_calibration_for_stub_bundle() {
         let dir = std::env::temp_dir().join(format!("ns-laya-judge-cal-{}", uuid::Uuid::new_v4()));
+        let calibration = serde_json::json!({
+            "weights": [2.0, 2.0, 1.0, 1.0, 0.5, 0.5],
+            "bias": -1.0,
+            "temperature": 1.0
+        });
         test_bundle(
             &dir,
-            serde_json::json!({"embedder_id": "laya", "model_version": "v1"}),
+            manifest_with_calibration(
+                serde_json::json!({"embedder_id": "laya", "model_version": "v1"}),
+                &calibration,
+            ),
             b"stub",
-            Some(serde_json::json!({
-                "weights": [2.0, 2.0, 1.0, 1.0, 0.5, 0.5],
-                "bias": -1.0,
-                "temperature": 1.0
-            })),
+            Some(calibration),
         );
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let p = LayaOnnxProvider::load(&dir, sem).unwrap();
