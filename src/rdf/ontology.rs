@@ -2377,9 +2377,10 @@ mod tests {
 
     #[test]
     fn certified_closure_rejects_truncated_materialization() {
-        // A functional-property group of 5,000 values would drive ~12.5M
-        // prp-fp sameAs pairs inside the upstream reasoner. certified_closure
-        // must reject the cross product before that materialization runs.
+        // A functional-property group of 5,000 values would drive 25,000,000
+        // prp-fp sameAs pairs (n^2, reflexive pairs included) inside the
+        // upstream reasoner. certified_closure must reject the cross product
+        // before that materialization runs.
         let mut base: Vec<oxrdf::Triple> = Vec::new();
         base.push(oxrdf::Triple::new(
             oxrdf::NamedNode::new_unchecked("http://ex.org/p"),

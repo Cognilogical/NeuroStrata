@@ -4387,9 +4387,10 @@ mod tests {
 
     #[test]
     fn materialize_owl2_rl_rejects_functional_cross_product_before_reasoning() {
-        // prp-fp emits sameAs for every value pair on one subject. A 5,000-value
-        // group would allocate ~12.5M triples inside reason_full() before the
-        // inferred cap was consulted. The pre-flight guard must reject first.
+        // prp-fp emits sameAs for every ordered value pair on one subject
+        // (reflexive pairs included, so n^2). A 5,000-value group would
+        // allocate 25,000,000 triples inside reason_full() before the inferred
+        // cap was consulted. The pre-flight guard must reject first.
         let mut base = vec![ex_tb(
             "http://ex.org/p",
             RDF_TYPE,
