@@ -1,7 +1,7 @@
 import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   readFileSync,
   mkdirSync,
@@ -11119,7 +11119,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     }
   })
 
-  it('V2 manifest-only tier-0 (over-cap) does not persist golden mark', async () => {
+  it('V2 tier-0 that names some rules instead of showing them does not persist golden mark', async () => {
     const root = canonicalTempDir('ns-core-ws-v2-manifest-golden-')
     try {
       const scope = wsScope(root)
@@ -11145,16 +11145,14 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       assert.equal(
         after.golden_injected_fingerprint,
         '0'.repeat(64),
-        'manifest-only tier-0 must not persist full golden mark'
+        'a tier-0 that left rules out must not persist the full golden mark'
       )
       // but delivery did happen (tier0 was inserted)
-      assert.ok(
-        ev.system.some((p) =>
-          String(p.text || '').includes('[NeuroStrata Golden Rule Manifest]')
-        )
-      )
-      // The next call changed nothing: it gets the manifest again and folds no
-      // messages.
+      const sent = ev.system[1].text
+      assert.ok(sent.includes('RULE-0: '), sent)
+      assert.ok(sent.includes('[NeuroStrata Golden Rules Not Shown] count='), sent)
+      // The next call changed nothing: it gets the same rules block again and
+      // folds no messages.
       const history = Array.from({ length: 30 }, (_, i) => `message ${i}`)
       const next = {
         sessionID: scope.sessionId,
@@ -11162,9 +11160,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         messages: history.map((text) => OpenCodeMessage.user(text))
       }
       await sessionContextHandler(next, config)
-      assert.ok(
-        next.system[1].text.includes('[NeuroStrata Golden Rule Manifest]')
-      )
+      assert.equal(next.system[1].text, sent)
       assert.deepEqual(
         next.messages.slice(0, -1).map((message) => message.content[0].text),
         history
@@ -12456,7 +12452,7 @@ describe('PR #435 regression tests', () => {
 describe('Task 5: three-tier KV-cache decision mirrors', () => {
   it('exports the four fixed 3-tier budgets', async () => {
     const core = await import('./dist/index.js')
-    assert.equal(core.WORKING_SET_TIER0_MAX_BYTES, 2048)
+    assert.equal(core.WORKING_SET_TIER0_MAX_BYTES, 3072)
     assert.equal(core.WORKING_SET_MAX_EDGES, 128)
     assert.equal(core.WORKING_SET_STRIDE_MESSAGES, 8)
     assert.equal(core.WORKING_SET_HOT_TAIL_MESSAGES, 12)
@@ -12854,21 +12850,98 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
       Buffer.from(multibyte.text, 'utf8').toString('utf8'),
       multibyte.text
     )
-    assert.ok(multibyte.usedBytes <= 2048)
+    assert.ok(multibyte.usedBytes <= core.WORKING_SET_TIER0_MAX_BYTES)
     rmSync(scope.projectRoot, { recursive: true, force: true })
   })
 
-  it('keeps the tier-0 manifest inside the cap when rules overflow the prefix', async () => {
+  it('shows eleven ordinary Golden Rules whole, with room for the task and a long handoff', () => {
+    const state = wsState(wsScope(REPO_ROOT))
+    const rules = Array.from(
+      { length: 11 },
+      (_, i) => `[rule] ${randomUUID()}: rule ${i} `.padEnd(185, 'w') + `end-${i}`
+    )
+    const parent = {
+      golden_rules: rules,
+      task_id: 'neurostrata-test',
+      status: 'in_progress',
+      handoff_note: 'h'.repeat(2000)
+    }
+    const tier0 = renderWorkingSetTier0Prefix(state, parent)
+    for (let i = 0; i < 11; i++) assert.ok(tier0.text.includes(`end-${i}\n`), tier0.text)
+    assert.ok(!tier0.text.includes('Not Shown'))
+    const delta = renderWorkingSetDeltaFrame(state, parent, { omitImmortalRules: true })
+    assert.ok(delta.text.includes('Active Task: neurostrata-test'))
+    assert.ok(delta.text.includes('h'.repeat(WORKING_SET_SUMMARY_MAX_BYTES)))
+    assert.ok(tier0.usedBytes + delta.usedBytes <= 4096)
+  })
+
+  it('names the Golden Rules that do not fit and shows the same whole rules every time', () => {
+    const state = wsState(wsScope(REPO_ROOT))
+    const ids = Array.from({ length: 16 }, () => randomUUID())
+    const golden_rules = ids.map((id, i) => `[rule] ${id}: `.padEnd(280, 'w') + `end-${i}`)
+    const tier0 = renderWorkingSetTier0Prefix(state, { golden_rules })
+    const shown = ids.filter((_, i) => tier0.text.includes(`end-${i}\n`))
+    assert.ok(shown.length >= 5, `only ${shown.length} shown`)
+    assert.deepEqual(shown, ids.slice(0, shown.length))
+    const left = ids.slice(shown.length)
+    assert.ok(
+      tier0.text.includes(
+        `[NeuroStrata Golden Rules Not Shown] count=${left.length} | ids:${left.join(',')} | expand:neurostrata_get_memory (namespace NeuroStrata, else global)\n`
+      ),
+      tier0.text
+    )
+    // No rule is cut: every rule line is one of the whole ones.
+    assert.equal(tier0.text.split('\n').filter((l) => l.startsWith('  - ')).length, shown.length)
+    assert.ok(tier0.usedBytes <= 3072)
+    // With the rules block near its cap, the task and a long handoff still fit.
+    assert.ok(tier0.usedBytes > 2600, `${tier0.usedBytes}`)
+    const parent = {
+      golden_rules,
+      task_id: 'neurostrata-test',
+      status: 'in_progress',
+      handoff_note: 'h'.repeat(2000)
+    }
+    const delta = renderWorkingSetDeltaFrame(state, parent, { omitImmortalRules: true })
+    assert.ok(delta.text.includes('Active Task: neurostrata-test'))
+    assert.ok(delta.text.includes('h'.repeat(WORKING_SET_SUMMARY_MAX_BYTES)))
+    assert.ok(tier0.usedBytes + delta.usedBytes <= 4096)
+    const later = { ...state, turn_seq: state.turn_seq + 5, rule_window_seq: 9 }
+    assert.equal(renderWorkingSetTier0Prefix(later, { golden_rules }).text, tier0.text)
+  })
+
+  it('shows a Golden Rule over 512 bytes whole, and names one that cannot fit without dropping the others', () => {
+    const state = wsState(wsScope(REPO_ROOT))
+    const [long, huge, short] = [randomUUID(), randomUUID(), randomUUID()]
+    const { text, usedBytes } = renderWorkingSetTier0Prefix(state, {
+      golden_rules: [
+        `[rule] ${huge}: `.padEnd(5000, 'w') + 'end-huge',
+        `[rule] ${long}: `.padEnd(800, 'w') + 'end-long',
+        `[rule] ${short}: end-short`
+      ]
+    })
+    assert.ok(text.includes('end-long\n'), text)
+    assert.ok(text.includes('end-short\n'))
+    assert.ok(!text.includes('end-huge'))
+    assert.ok(text.includes(`Not Shown] count=1 | ids:${huge} |`), text)
+    assert.ok(usedBytes <= 3072)
+  })
+
+  it('counts every left-out rule when their names do not all fit', async () => {
     const core = await import('./dist/index.js')
     const scope = wsScope(mkdtempSync(join(tmpdir(), 'ns-ws5-tier0-cap-')))
     const roots = Array.from({ length: 120 }, (_, i) =>
       wsNode(`rule:${i}`, 'golden_rule', { summary: 'x'.repeat(200) })
     )
-    const tier0 = core.renderWorkingSetTier0Prefix(
-      wsState(scope, { roots }),
-      null
+    const tier0 = core.renderWorkingSetTier0Prefix(wsState(scope, { roots }), null)
+    const shown = tier0.text.split('\n').filter((l) => l.startsWith('  - ')).length
+    assert.ok(shown > 0)
+    assert.ok(
+      tier0.text.includes(
+        `[NeuroStrata Golden Rules Not Shown] count=${120 - shown} | ids:`
+      ),
+      tier0.text
     )
-    assert.match(tier0.text, /\[NeuroStrata Golden Rule Manifest\]/)
+    assert.ok(tier0.text.includes(',... | expand:neurostrata_get_snapshot\n'))
     assert.ok(
       tier0.usedBytes <= core.WORKING_SET_TIER0_MAX_BYTES,
       `tier0 is ${tier0.usedBytes} bytes`

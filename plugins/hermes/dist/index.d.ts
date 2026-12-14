@@ -494,7 +494,9 @@ export declare const TOOL_GC_STUB_MAX_BYTES = 512;
 export declare const WORKING_SET_SUMMARY_MAX_BYTES = 512;
 export declare const WORKING_SET_FRAME_OPEN = "[NeuroStrata Active Context]";
 export declare const WORKING_SET_FRAME_CLOSE = "[NeuroStrata End Active Context]";
-export declare const WORKING_SET_TIER0_MAX_BYTES = 2048;
+/** What the frame limit leaves once 1,024 bytes are kept for the task header
+ *  and the handoff line. */
+export declare const WORKING_SET_TIER0_MAX_BYTES = 3072;
 export declare const WORKING_SET_MAX_EDGES = 128;
 export declare const WORKING_SET_STRIDE_MESSAGES = 8;
 export declare const WORKING_SET_HOT_TAIL_MESSAGES = 12;
@@ -704,7 +706,8 @@ export declare function renderWorkingSetTier0Prefix(state: WorkingSetState, acti
     usedBytes: number;
     fingerprint: string;
     goldenFingerprint: string;
-    manifestOnly: boolean;
+    /** Some rules are only named, so the full set was not delivered. */
+    rulesLeftOut: boolean;
 };
 /** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0. */
 export declare function renderWorkingSetDeltaFrame(state: WorkingSetState, activeSession?: ActiveSessionState | null, options?: {

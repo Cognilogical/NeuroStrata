@@ -3340,7 +3340,9 @@ export const TOOL_GC_STUB_MAX_BYTES = 512
 export const WORKING_SET_SUMMARY_MAX_BYTES = 512
 export const WORKING_SET_FRAME_OPEN = '[NeuroStrata Active Context]'
 export const WORKING_SET_FRAME_CLOSE = '[NeuroStrata End Active Context]'
-export const WORKING_SET_TIER0_MAX_BYTES = 2048
+/** What the frame limit leaves once 1,024 bytes are kept for the task header
+ *  and the handoff line. */
+export const WORKING_SET_TIER0_MAX_BYTES = 3072
 export const WORKING_SET_MAX_EDGES = 128
 export const WORKING_SET_STRIDE_MESSAGES = 8
 export const WORKING_SET_HOT_TAIL_MESSAGES = 12
@@ -5699,6 +5701,34 @@ function wsGoldenRules(
   return rules
 }
 
+/** Names the Golden Rules the OpenCode prefix has no room for. */
+function wsRulesNotShownLine(
+  rules: Array<{ id: string; summary: string }>,
+  namespace: string
+): string {
+  const ids: string[] = []
+  let fetchable = true
+  for (const rule of rules) {
+    // The session file writes a rule as `[<type>] <memory id>: <text>`.
+    const memoryId = /^\[[a-z_]+\] ([0-9a-f-]{36}): /.exec(rule.summary)?.[1]
+    const id = memoryId ?? wsEscapeFrameToken(rule.id)
+    if (
+      Buffer.byteLength([...ids, id].join(',')) > WORKING_SET_SUMMARY_MAX_BYTES
+    ) {
+      ids.push('...')
+      fetchable = false
+      break
+    }
+    if (!memoryId) fetchable = false
+    ids.push(id)
+  }
+  // A Golden Rule is in the project's namespace or in global.
+  const tool = fetchable
+    ? `neurostrata_get_memory (namespace ${wsHeaderValue(namespace, 128)}, else global)`
+    : 'neurostrata_get_snapshot'
+  return `[NeuroStrata Golden Rules Not Shown] count=${rules.length} | ids:${ids.join(',')} | expand:${tool}\n`
+}
+
 /** Tier 0: immortal Golden Rules only; zero volatile counters or task fields. */
 export function renderWorkingSetTier0Prefix(
   state: WorkingSetState,
@@ -5708,42 +5738,35 @@ export function renderWorkingSetTier0Prefix(
   usedBytes: number
   fingerprint: string
   goldenFingerprint: string
-  manifestOnly: boolean
+  /** Some rules are only named, so the full set was not delivered. */
+  rulesLeftOut: boolean
 } {
   const parent = wsRecord(activeSession) ?? {}
   const open = `${WORKING_SET_TIER0_OPEN}\n`
   const close = `${WORKING_SET_TIER0_CLOSE}\n`
   const rules = wsGoldenRules(state, parent)
-  const goldenFingerprint = wsSha(
-    rules
-      .map((rule) =>
-        wsGoldenProjection({ id: rule.id } as WorkingSetNode, rule.summary)
-      )
-      .join('')
+  const lines = rules.map((rule) =>
+    wsGoldenProjection({ id: rule.id } as WorkingSetNode, rule.summary)
   )
-  const projections = rules.map((rule) =>
-    wsGoldenProjection(
-      { id: rule.id } as WorkingSetNode,
-      wsTruncateUtf8(rule.summary, WORKING_SET_SUMMARY_MAX_BYTES)
-    )
-  )
-  let body = projections.join('')
-  let manifestOnly = false
-  if (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES) {
-    manifestOnly = true
-    const idsHash = wsSha(
-      rules
-        .map((rule) => rule.id)
-        .sort()
-        .join('\n')
-    )
-    const manifest = `[NeuroStrata Golden Rule Manifest] count=${rules.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
-    // J-19: the manifest is the last resort, not an exemption -- an
-    // over-cap prefix is worse than a truncated manifest line.
-    body = wsTruncateUtf8(
-      manifest,
-      Math.max(0, WORKING_SET_TIER0_MAX_BYTES - Buffer.byteLength(open + close))
-    )
+  const goldenFingerprint = wsSha(lines.join(''))
+  const fits = (body: string): boolean =>
+    Buffer.byteLength(open + body + close) <= WORKING_SET_TIER0_MAX_BYTES
+  let body = lines.join('')
+  const rulesLeftOut = !fits(body)
+  if (rulesLeftOut) {
+    // Whole rules, in list order, so the text is the same on every call and
+    // stays in the provider's prompt cache. The rest are named.
+    const namespace = asString(parent.namespace) ?? state.namespace
+    const left: typeof rules = []
+    let shown = ''
+    rules.forEach((rule, i) => {
+      const rest = [...left, ...rules.slice(i + 1)]
+      const named =
+        rest.length > 0 ? wsRulesNotShownLine(rest, namespace) : ''
+      if (fits(shown + lines[i] + named)) shown += lines[i]
+      else left.push(rule)
+    })
+    body = shown + wsRulesNotShownLine(left, namespace)
   }
   const text = open + body + close
   return {
@@ -5751,7 +5774,7 @@ export function renderWorkingSetTier0Prefix(
     usedBytes: Buffer.byteLength(text),
     fingerprint: wsSha(text),
     goldenFingerprint,
-    manifestOnly
+    rulesLeftOut
   }
 }
 
@@ -9191,10 +9214,10 @@ export async function sessionContextHandler(
       // Persist the golden mark only when this call demonstrably delivered the
       // tier-0 text that carries the golden rules. A no-op tier-0 insertion must
       // not record delivery that did not happen (V2 never delivers the full
-      // frame; only tier0 carries golden rules). A manifest-only tier-0 (over
-      // cap) omits rule text, so do not persist a full golden mark for it. An
+      // frame; only tier0 carries golden rules). The mark covers every rule,
+      // so a tier-0 that only names some of them (over cap) does not set it. An
       // unchanged frame was recorded by the call that sent it first.
-      if (cycle.changed && tier0Changed && !tier0.manifestOnly) {
+      if (cycle.changed && tier0Changed && !tier0.rulesLeftOut) {
         deliveredState = state
         // Bind to the exact delivered tier-0 text (not full-frame/reloaded).
         deliveredGoldenFingerprint = tier0.goldenFingerprint

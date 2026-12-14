@@ -187,7 +187,7 @@ clears in-memory state before reuse.
 | Constant                               |                   Value |
 | -------------------------------------- | ----------------------: |
 | `WORKING_SET_MAX_FRAME_BYTES`          |                  `4096` |
-| `WORKING_SET_TIER0_MAX_BYTES`          |                  `2048` |
+| `WORKING_SET_TIER0_MAX_BYTES`          |                  `3072` |
 | `WORKING_SET_MAX_IDLE_TURNS`           |                     `3` |
 | `WORKING_SET_STUB_MAX_BYTES`           |                   `192` |
 | `WORKING_SET_MAX_ROOTS`                | `32` non-immortal roots |
@@ -1061,8 +1061,13 @@ state (`task_header`, `PinnedRoot`, `YoungGen`, `edges`, `EvictedStub`,
 - Contains zero turn counters, zero epoch counters, and zero task headers so
   its UTF-8 bytes and SHA-256 `fingerprint` are invariant across turns unless
   the Golden Rule set itself changes.
-- Bounded to `WORKING_SET_TIER0_MAX_BYTES = 2048` UTF-8 bytes, falling back
-  to `[NeuroStrata Golden Rule Manifest]` on overflow.
+- Bounded to `WORKING_SET_TIER0_MAX_BYTES = 3072` UTF-8 bytes. The other 1,024
+  bytes of the frame limit are kept for the task header and the handoff line.
+  Roots, young gen, edges and stubs get what is left, which can be nothing.
+- Each rule is shown whole, in list order. One line names those that do not fit:
+  `[NeuroStrata Golden Rules Not Shown] count=<N> | ids:<id>,... |
+  expand:neurostrata_get_memory (namespace <ns>, else global)`. The choice does
+  not rotate, so the text stays identical between calls.
 
 2. **`renderWorkingSetDeltaFrame(state, activeSession, options)`**:
    - Canonical layout when `omitImmortalRules: true`:
