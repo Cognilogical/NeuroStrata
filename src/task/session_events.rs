@@ -2891,7 +2891,7 @@ mod tests {
         seed(&f.store, "t-dead", ("ses-old", None), &f.root(), NOW).await;
         seed(&f.store, "t-dead", ("ses-new", None), &f.root(), NOW + 1).await;
         write_attested_session_file(&f.root(), NS, "ses-old");
-        for principal in ["admin", "ses-old"] {
+        for principal in ["admin", "owner", "ses-old"] {
             for kind in ["end", "compact"] {
                 let body = event(kind, "ses-old", &f.root());
                 let reply = handle_session_event_at(
