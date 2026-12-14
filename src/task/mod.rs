@@ -10043,6 +10043,19 @@ pub async fn handle_task_complete(
     // landed while building the completion batch cannot bypass AC4.
     let precheck_at_commit =
         precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
+    // The reply reports this census; log it too so a log-only operator is not
+    // left with only the earlier pass's number.
+    tracing::debug!(
+        "AC4 commit-time precheck pinned {} source pointer(s)",
+        precheck_at_commit.pinned_sources
+    );
+    if precheck_before.pinned_sources != precheck_at_commit.pinned_sources {
+        tracing::warn!(
+            "AC4 precheck census changed before commit: early={} commit={}",
+            precheck_before.pinned_sources,
+            precheck_at_commit.pinned_sources
+        );
+    }
 
     // P2-1: AC4 recheck immediately before the atomic commit. No write lock
     // is taken here: existence/activity of every referenced own-namespace
@@ -26191,6 +26204,92 @@ exit 0
         assert_eq!(status_of(&real, "MyProj", &id).await, Status::Done);
     }
 
+    /// The reply must report the commit-time census, not the earlier one: the
+    /// first precheck sees no sources and the second sees two, so a reply wired
+    /// to the early pass would report 0 and fail.
+    #[tokio::test]
+    async fn task_complete_reply_reports_the_commit_time_census_not_the_early_one() {
+        let real = store_with_namespace("MyProj").await;
+        let id = create_task(&real, "MyProj", "the work", 2).await;
+        claim(&real, &id).await;
+        seed_extraction_edge(&real, "MyProj", &id).await;
+
+        let pinned = vec![
+            ("src/a.rs".to_string(), 3, 7),
+            ("src/b.rs".to_string(), 4, 9),
+        ];
+        let store: Arc<dyn VectorStore> = Arc::new(SnapshotScriptStore::sequence(
+            real.clone(),
+            vec![
+                SnapshotAnswer::Fixed(Vec::new()),
+                SnapshotAnswer::Fixed(Vec::new()),
+                SnapshotAnswer::Fixed(pinned.clone()),
+                SnapshotAnswer::Fixed(pinned),
+            ],
+        ));
+        let reply = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "reason": "lesson extracted" }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("both stable snapshot pairs pass");
+
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(
+            parsed["ac4_precheck"]["pinned_sources"],
+            json!(2),
+            "the reply reports the commit-time census, not the early 0"
+        );
+        assert_eq!(
+            parsed["ac4_precheck"]["generation_pinning"],
+            json!("pinned")
+        );
+        assert_eq!(status_of(&real, "MyProj", &id).await, Status::Done);
+    }
+
+    /// A failure that only the commit-time precheck sees must still block the
+    /// completion: the early pass succeeded, so this exercises the second leg.
+    #[tokio::test]
+    async fn task_complete_blocks_when_only_the_commit_time_snapshot_fails() {
+        let real = store_with_namespace("MyProj").await;
+        let id = create_task(&real, "MyProj", "the work", 2).await;
+        claim(&real, &id).await;
+        seed_extraction_edge(&real, "MyProj", &id).await;
+
+        let store: Arc<dyn VectorStore> = Arc::new(SnapshotScriptStore::sequence(
+            real.clone(),
+            vec![
+                SnapshotAnswer::Fixed(Vec::new()),
+                SnapshotAnswer::Fixed(Vec::new()),
+                SnapshotAnswer::Fail("commit-time snapshot unavailable".to_string()),
+            ],
+        ));
+        let err = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "reason": "lesson extracted" }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect_err("the commit-time precheck must block on its snapshot error");
+
+        assert!(
+            err.contains("commit-time snapshot unavailable"),
+            "the block names the commit-time snapshot error: {err}"
+        );
+        assert_eq!(
+            status_of(&real, "MyProj", &id).await,
+            Status::InProgress,
+            "a blocked completion changes nothing"
+        );
+    }
+
     /// A store that cannot answer the snapshot still blocks completion, and
     /// the error names the cause instead of being swallowed.
     #[tokio::test]
@@ -27454,9 +27553,10 @@ exit 0
         }
     }
 
-    /// What a [`SnapshotScriptStore`] answers for every active-generation
-    /// snapshot read: a fixed row-pinned set, or the error a store that cannot
+    /// What a [`SnapshotScriptStore`] answers for one active-generation
+    /// snapshot read: a row-pinned set, or the error a store that cannot
     /// answer the contract returns.
+    #[derive(Clone)]
     enum SnapshotAnswer {
         Fixed(Vec<(String, u64, u64)>),
         Fail(String),
@@ -27465,17 +27565,29 @@ exit 0
     /// Wraps a real store and scripts `active_generation_snapshot`, so a
     /// completion test can tell an explicit empty snapshot (inapplicable)
     /// from a non-empty one and from a store that cannot answer at all.
-    /// Everything else delegates, keeping the task machinery real.
+    /// A per-call sequence distinguishes the early precheck from the
+    /// commit-time one; a fixed answer serves every call. Everything else
+    /// delegates, keeping the task machinery real.
     struct SnapshotScriptStore {
         inner: Arc<dyn VectorStore>,
-        answer: std::sync::Mutex<SnapshotAnswer>,
+        fixed: Option<SnapshotAnswer>,
+        sequence: std::sync::Mutex<std::collections::VecDeque<SnapshotAnswer>>,
     }
 
     impl SnapshotScriptStore {
         fn new(inner: Arc<dyn VectorStore>, answer: SnapshotAnswer) -> Self {
             Self {
                 inner,
-                answer: std::sync::Mutex::new(answer),
+                fixed: Some(answer),
+                sequence: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            }
+        }
+
+        fn sequence(inner: Arc<dyn VectorStore>, answers: Vec<SnapshotAnswer>) -> Self {
+            Self {
+                inner,
+                fixed: None,
+                sequence: std::sync::Mutex::new(answers.into()),
             }
         }
     }
@@ -27489,9 +27601,17 @@ exit 0
             &self,
             _namespace: &str,
         ) -> anyhow::Result<Vec<(String, u64, u64)>> {
-            match &*self.answer.lock().expect("snapshot answer lock") {
-                SnapshotAnswer::Fixed(rows) => Ok(rows.clone()),
-                SnapshotAnswer::Fail(message) => Err(anyhow::anyhow!("{message}")),
+            let scripted = {
+                let mut sequence = self
+                    .sequence
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                sequence.pop_front()
+            };
+            match scripted.or_else(|| self.fixed.clone()) {
+                Some(SnapshotAnswer::Fixed(rows)) => Ok(rows),
+                Some(SnapshotAnswer::Fail(message)) => Err(anyhow::anyhow!("{message}")),
+                None => panic!("SnapshotScriptStore ran out of scripted snapshot answers"),
             }
         }
         async fn upsert(

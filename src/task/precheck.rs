@@ -279,6 +279,47 @@ mod tests {
         );
     }
 
+    /// The empty answer is a census, not a vacuous pass over an empty world:
+    /// rows exist, yet the store reports no active source pointers, and the
+    /// precheck says "inapplicable" (0) instead of silently skipping.
+    #[tokio::test]
+    async fn precheck_labels_an_empty_snapshot_over_existing_rows_as_inapplicable() {
+        let mock = crate::guard::testkit::MockStore::new();
+        crate::traits::VectorStore::upsert(
+            &mock,
+            "ns",
+            "ns::3::src/hello.rs",
+            vec![0.0; 4],
+            crate::traits::MemoryPayload {
+                content: "ingested row".into(),
+                user_id: "auto-ingestor".into(),
+                memory_type: "code_ast".into(),
+                agent_name: None,
+                location: "src/hello.rs".into(),
+                location_lines: String::new(),
+                metadata: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !crate::traits::VectorStore::list(&mock, "ns", None, None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the namespace really has rows, so the bracket is not empty on the row side"
+        );
+        mock.set_active_generation_snapshot_seq(vec![Vec::new(), Vec::new()]);
+        let store: &dyn crate::traits::VectorStore = &mock;
+        let summary = normalize_and_precheck_namespace(store, "ns")
+            .await
+            .expect("an explicit empty snapshot is inapplicable, not a skip");
+        assert_eq!(
+            summary.pinned_sources, 0,
+            "the caller sees the census, not a hidden skip"
+        );
+    }
+
     /// The other side of the same distinction: a store that cannot report the
     /// snapshot blocks the precheck with its error. It must never degrade to
     /// an empty set, which would pass the bracket vacuously.
@@ -321,6 +362,53 @@ mod tests {
             mock.active_generation_snapshot_seq_remaining(),
             0,
             "ABA pair must be rejected then retried (all 4 snapshots consumed)"
+        );
+    }
+
+    /// The unscripted MockStore fallback must detect what its version claims:
+    /// an A→B→A flip and a same-set source swap both leave the endpoint tuple
+    /// looking identical, so only a publication-write stamp can expose them.
+    #[tokio::test]
+    async fn mock_snapshot_fallback_detects_endpoint_invisible_aba_and_source_swap() {
+        use std::collections::HashSet;
+        let mock = crate::guard::testkit::MockStore::new();
+        let generations =
+            |rows: &[(String, u64, u64)]| rows.iter().map(|row| row.1).collect::<Vec<_>>();
+
+        mock.set_active_generations(HashSet::from([1]));
+        let first = crate::traits::VectorStore::active_generation_snapshot(&mock, "ns")
+            .await
+            .unwrap();
+        mock.set_active_generations(HashSet::from([2]));
+        mock.set_active_generations(HashSet::from([1]));
+        let after_aba = crate::traits::VectorStore::active_generation_snapshot(&mock, "ns")
+            .await
+            .unwrap();
+        assert_eq!(
+            generations(&first),
+            generations(&after_aba),
+            "the endpoints look identical, which is what makes the version necessary"
+        );
+        assert_ne!(
+            first, after_aba,
+            "an A→B→A flip must change the fallback's publication version"
+        );
+
+        let before_swap = crate::traits::VectorStore::active_generation_snapshot(&mock, "ns")
+            .await
+            .unwrap();
+        mock.set_active_generations(HashSet::from([1]));
+        let after_swap = crate::traits::VectorStore::active_generation_snapshot(&mock, "ns")
+            .await
+            .unwrap();
+        assert_eq!(
+            generations(&before_swap),
+            generations(&after_swap),
+            "a source swap can leave the generation set unchanged"
+        );
+        assert_ne!(
+            before_swap, after_swap,
+            "a same-set publication write must still change the version"
         );
     }
 }
