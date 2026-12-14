@@ -63,10 +63,33 @@ pub struct DeliveryItem {
     pub content: String,
 }
 
-/// The result of planning once-only delivery.
-pub struct OnceOnlyPlan<'a> {
-    pub show: Vec<&'a DeliveryItem>,
-    pub omitted: Vec<&'a DeliveryItem>,
+/// Random access to the ranked rows a reply may deliver, without
+/// materializing them all: the snapshot maps a store row to its displayed id
+/// and decorated content only when the planner examines it.
+pub trait DeliveryItems {
+    fn len(&self) -> usize;
+    fn item(&self, index: usize) -> DeliveryItem;
+}
+
+impl DeliveryItems for [DeliveryItem] {
+    fn len(&self) -> usize {
+        <[DeliveryItem]>::len(self)
+    }
+
+    fn item(&self, index: usize) -> DeliveryItem {
+        DeliveryItem {
+            id: self[index].id.clone(),
+            content: self[index].content.clone(),
+        }
+    }
+}
+
+/// The result of planning once-only delivery. `show` and `omitted` are
+/// indices into the `items` the planner read, so a caller can render the
+/// exact row it planned even when two rows share an id.
+pub struct OnceOnlyPlan {
+    pub show: Vec<usize>,
+    pub omitted: Vec<usize>,
     pub keys: Vec<String>,
 }
 
@@ -84,36 +107,60 @@ pub struct ReplyContext {
 /// Pure: no ledger writes. Preserves input order, dedupes by id, and
 /// backfills delivered rows from later unseen rows up to `limit`.
 /// `scope: None` is stateless (no ledger reads, no omitted/keys).
-pub fn plan_once<'a>(
+///
+/// A scoped plan reads every row, not just the first `limit`: a delivered row
+/// ranked past the fill point is still named in `omitted` so the caller can
+/// keep it out of the domain strap and name it in `Already delivered`.
+pub fn plan_once<S: DeliveryItems + ?Sized>(
     ledger: &DeliveredLedger,
     scope: Option<&SessionScope>,
-    items: &'a [DeliveryItem],
+    items: &S,
     limit: usize,
-) -> OnceOnlyPlan<'a> {
-    let mut show: Vec<&'a DeliveryItem> = Vec::new();
-    let mut omitted: Vec<&'a DeliveryItem> = Vec::new();
+) -> OnceOnlyPlan {
+    let mut show: Vec<usize> = Vec::new();
+    let mut omitted: Vec<usize> = Vec::new();
     let mut keys: Vec<String> = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut shown_ids: HashSet<String> = HashSet::new();
+    let mut omitted_ids: HashSet<String> = HashSet::new();
 
-    for item in items {
-        if show.len() >= limit {
-            break;
-        }
-        if !seen_ids.insert(item.id.clone()) {
-            continue;
-        }
-        if let Some(scope) = scope {
-            let key = delivery_key(&item.id, &item.content);
-            if ledger.is_delivered(scope, &key) {
-                omitted.push(item);
+    for index in 0..items.len() {
+        let item = items.item(index);
+        let Some(scope) = scope else {
+            // Stateless: the first `limit` unique ids, in rank order.
+            if shown_ids.contains(&item.id) {
                 continue;
             }
-            keys.push(key);
-            show.push(item);
-        } else {
-            show.push(item);
+            if show.len() >= limit {
+                break;
+            }
+            shown_ids.insert(item.id.clone());
+            show.push(index);
+            continue;
+        };
+        let key = delivery_key(&item.id, &item.content);
+        if ledger.is_delivered(scope, &key) {
+            // Name a delivered id once, and never when the body carries it.
+            if !shown_ids.contains(&item.id) && omitted_ids.insert(item.id.clone()) {
+                omitted.push(index);
+            }
+            continue;
         }
+        // The key is evaluated before dedupe: an edited second copy of a
+        // delivered id is a new delivery, not a silent no-op.
+        if shown_ids.contains(&item.id) {
+            continue;
+        }
+        if show.len() >= limit {
+            continue;
+        }
+        shown_ids.insert(item.id.clone());
+        keys.push(key);
+        show.push(index);
     }
+
+    // A delivered copy before a later, undelivered copy of the same id must
+    // not name an id the body carries.
+    omitted.retain(|&index| !shown_ids.contains(&items.item(index).id));
 
     OnceOnlyPlan {
         show,
@@ -460,6 +507,13 @@ impl DeliveredLedger {
         }
         if args.get("stateless").and_then(serde_json::Value::as_bool) == Some(true) {
             return Ok(None);
+        }
+        if let Some(agent) = args.get("agent_id") {
+            if !agent.is_null() && !agent.is_string() {
+                return Err(
+                    "agent_id must be a string: a subagent's id names its own context".to_string(),
+                );
+            }
         }
         let Some(session) = caller_session_id(arg_str(args, "session_id")) else {
             return Ok(None);
@@ -1002,21 +1056,21 @@ mod tests {
             },
         ];
         l.mark_delivered(&s, &[delivery_key("a", "ca"), delivery_key("b", "cb")]);
-        let plan = plan_once(&l, Some(&s), &items, 3);
-        let show_ids: Vec<&str> = plan.show.iter().map(|i| i.id.as_str()).collect();
-        let omitted_ids: Vec<&str> = plan.omitted.iter().map(|i| i.id.as_str()).collect();
+        let plan = plan_once(&l, Some(&s), &items[..], 3);
+        let show_ids = shown_ids(&items, &plan);
+        let omitted_ids = omitted_ids_of(&items, &plan);
         assert_eq!(show_ids, ["c", "d"]);
         assert_eq!(omitted_ids, ["a", "b"]);
         let expected_keys: Vec<String> = plan
             .show
             .iter()
-            .map(|i| delivery_key(&i.id, &i.content))
+            .map(|&i| delivery_key(&items[i].id, &items[i].content))
             .collect();
         assert_eq!(plan.keys, expected_keys);
         // fourth item beyond limit is neither shown nor omitted
-        let plan2 = plan_once(&l, Some(&s), &items, 1);
-        let show2: Vec<&str> = plan2.show.iter().map(|i| i.id.as_str()).collect();
-        let omitted2: Vec<&str> = plan2.omitted.iter().map(|i| i.id.as_str()).collect();
+        let plan2 = plan_once(&l, Some(&s), &items[..], 1);
+        let show2 = shown_ids(&items, &plan2);
+        let omitted2 = omitted_ids_of(&items, &plan2);
         assert_eq!(show2, ["c"]);
         assert_eq!(omitted2, ["a", "b"]);
         assert!(!show2.contains(&"d"));
@@ -1036,8 +1090,8 @@ mod tests {
                 content: "ca".into(),
             },
         ];
-        let plan = plan_once(&l, Some(&s), &items, 5);
-        let show_ids: Vec<&str> = plan.show.iter().map(|i| i.id.as_str()).collect();
+        let plan = plan_once(&l, Some(&s), &items[..], 5);
+        let show_ids = shown_ids(&items, &plan);
         assert_eq!(show_ids, ["a"]);
     }
 
@@ -1058,8 +1112,8 @@ mod tests {
                 content: "cc".into(),
             },
         ];
-        let plan = plan_once(&l, None, &items, 2);
-        let show_ids: Vec<&str> = plan.show.iter().map(|i| i.id.as_str()).collect();
+        let plan = plan_once(&l, None, &items[..], 2);
+        let show_ids = shown_ids(&items, &plan);
         assert_eq!(show_ids, ["a", "b"]);
         assert!(plan.omitted.is_empty());
         assert!(plan.keys.is_empty());
@@ -1076,29 +1130,109 @@ mod tests {
             content: "ca".into(),
         }];
         l.mark_delivered(&s, &[delivery_key("a", "ca")]);
-        let plan_same = plan_once(&l, Some(&s), &items, 5);
+        let plan_same = plan_once(&l, Some(&s), &items[..], 5);
         assert!(plan_same.show.is_empty());
         assert_eq!(plan_same.omitted.len(), 1);
 
-        let plan_sibling_session = plan_once(&l, Some(&scope("s2", None)), &items, 5);
-        let show_sibling: Vec<&str> = plan_sibling_session
-            .show
-            .iter()
-            .map(|i| i.id.as_str())
-            .collect();
+        let plan_sibling_session = plan_once(&l, Some(&scope("s2", None)), &items[..], 5);
+        let show_sibling = shown_ids(&items, &plan_sibling_session);
         assert_eq!(show_sibling, ["a"]);
 
-        let plan_sibling_agent = plan_once(&l, Some(&scope("s1", Some("agent2"))), &items, 5);
-        let show_agent: Vec<&str> = plan_sibling_agent
-            .show
-            .iter()
-            .map(|i| i.id.as_str())
-            .collect();
+        let plan_sibling_agent = plan_once(&l, Some(&scope("s1", Some("agent2"))), &items[..], 5);
+        let show_agent = shown_ids(&items, &plan_sibling_agent);
         assert_eq!(show_agent, ["a"]);
 
         let other_ns = SessionScope::new("other", "s1", None);
-        let plan_other_ns = plan_once(&l, Some(&other_ns), &items, 5);
-        let show_ns: Vec<&str> = plan_other_ns.show.iter().map(|i| i.id.as_str()).collect();
+        let plan_other_ns = plan_once(&l, Some(&other_ns), &items[..], 5);
+        let show_ns = shown_ids(&items, &plan_other_ns);
         assert_eq!(show_ns, ["a"]);
+    }
+
+    fn di(id: &str, content: &str) -> DeliveryItem {
+        DeliveryItem {
+            id: id.into(),
+            content: content.into(),
+        }
+    }
+
+    fn shown_ids<'a>(items: &'a [DeliveryItem], plan: &OnceOnlyPlan) -> Vec<&'a str> {
+        plan.show.iter().map(|&i| items[i].id.as_str()).collect()
+    }
+
+    fn omitted_ids_of<'a>(items: &'a [DeliveryItem], plan: &OnceOnlyPlan) -> Vec<&'a str> {
+        plan.omitted.iter().map(|&i| items[i].id.as_str()).collect()
+    }
+
+    #[test]
+    fn plan_once_names_delivered_rows_past_the_fill_point_without_writing() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let items = vec![
+            di("a", "ca"),
+            di("b", "cb"),
+            di("c", "cc"),
+            di("d", "cd"),
+            di("e", "ce"),
+            di("f", "cf"),
+        ];
+        l.mark_delivered(&s, &[delivery_key("f", "cf")]);
+        let plan = plan_once(&l, Some(&s), &items[..], 5);
+        let show = shown_ids(&items, &plan);
+        let omitted = omitted_ids_of(&items, &plan);
+        assert_eq!(show, ["a", "b", "c", "d", "e"]);
+        assert_eq!(
+            omitted,
+            ["f"],
+            "a delivered row past the fill point is named"
+        );
+        // Planning never marks: every shown key is still undelivered.
+        for &i in &plan.show {
+            assert!(!l.is_delivered(&s, &delivery_key(&items[i].id, &items[i].content)));
+        }
+        assert!(l.is_delivered(&s, &delivery_key("f", "cf")));
+    }
+
+    #[test]
+    fn plan_once_keeps_a_later_duplicate_when_the_earlier_one_was_delivered() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let items = vec![di("a", "old"), di("a", "new")];
+        l.mark_delivered(&s, &[delivery_key("a", "old")]);
+        let plan = plan_once(&l, Some(&s), &items[..], 5);
+        let show: Vec<(&str, &str)> = plan
+            .show
+            .iter()
+            .map(|&i| (items[i].id.as_str(), items[i].content.as_str()))
+            .collect();
+        let omitted = omitted_ids_of(&items, &plan);
+        assert_eq!(show, [("a", "new")], "edited content is a new delivery");
+        assert!(
+            omitted.is_empty(),
+            "a shown id is not also named delivered: {omitted:?}"
+        );
+    }
+
+    #[test]
+    fn plan_once_dedupes_a_changed_content_duplicate_by_id() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let items = vec![di("a", "old"), di("a", "new")];
+        let plan = plan_once(&l, Some(&s), &items[..], 5);
+        let show: Vec<(&str, &str)> = plan
+            .show
+            .iter()
+            .map(|&i| (items[i].id.as_str(), items[i].content.as_str()))
+            .collect();
+        assert_eq!(show, [("a", "old")], "one row per id per reply");
+        assert_eq!(plan.keys, vec![delivery_key("a", "old")]);
+    }
+
+    #[test]
+    fn open_reply_refuses_a_non_string_agent_id() {
+        let l = DeliveredLedger::new(2);
+        let err = l
+            .open_reply(
+                &serde_json::json!({"session_id": "s1", "agent_id": 7}),
+                "ns",
+            )
+            .unwrap_err();
+        assert!(err.contains("agent_id"), "{err}");
     }
 }

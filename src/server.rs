@@ -7191,8 +7191,23 @@ fn select_domain_strap<'a>(
     mode: &str,
     requested_slugs: &[String],
 ) -> Vec<&'a SearchResult> {
+    select_domain_strap_from(rows.iter(), top5_ids, mode, requested_slugs)
+}
+
+/// The strap over any row iterator: the snapshot feeds it the body rows plus
+/// the community summaries the body read removed, so the strap sees the same
+/// candidates it did before send-once moved that removal earlier.
+fn select_domain_strap_from<'a, I>(
+    rows: I,
+    top5_ids: &[String],
+    mode: &str,
+    requested_slugs: &[String],
+) -> Vec<&'a SearchResult>
+where
+    I: IntoIterator<Item = &'a SearchResult>,
+{
     let mut candidates: Vec<&SearchResult> = rows
-        .iter()
+        .into_iter()
         .filter(|r| !top5_ids.contains(&r.id))
         .filter(|r| {
             !matches!(
@@ -7242,6 +7257,59 @@ fn select_domain_strap<'a>(
         selected_domains.push(slug);
     }
     selected
+}
+
+/// Lazy delivery source over snapshot rows: content is decorated only for
+/// the rows the planner examines, and nothing is cloned into a parallel list.
+struct SnapshotDeliveryItems<'a> {
+    rows: &'a [SearchResult],
+}
+
+impl crate::context::delivered::DeliveryItems for SnapshotDeliveryItems<'_> {
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn item(&self, index: usize) -> crate::context::delivered::DeliveryItem {
+        let row = &self.rows[index];
+        crate::context::delivered::DeliveryItem {
+            id: row.id.clone(),
+            content: crate::rdf::provenance::decorate_content(
+                &row.payload.content,
+                &row.payload.metadata,
+            ),
+        }
+    }
+}
+
+/// The `Already delivered` line is a recovery hint, not a second copy of the
+/// epoch: cap it so a long context cannot recreate the repeat-token problem.
+const ALREADY_DELIVERED_MAX_IDS: usize = 50;
+const ALREADY_DELIVERED_MAX_BYTES: usize = 2000;
+
+fn already_delivered_line(ids: &[String]) -> String {
+    let mut shown: Vec<&str> = Vec::new();
+    let mut bytes = 0usize;
+    for id in ids {
+        let added = id.len() + 2;
+        if shown.len() == ALREADY_DELIVERED_MAX_IDS || bytes + added > ALREADY_DELIVERED_MAX_BYTES {
+            break;
+        }
+        bytes += added;
+        shown.push(id.as_str());
+    }
+    let mut line = format!(
+        "### Already delivered ({}): {}",
+        ids.len(),
+        shown.join(", ")
+    );
+    if shown.len() < ids.len() {
+        line.push_str(&format!(
+            " … (+{} more; neurostrata_get_memory <id> reads one whole)",
+            ids.len() - shown.len()
+        ));
+    }
+    line
 }
 
 /// Whether rows read with `SNAPSHOT_BULK_TYPES` left out (apart from rows
@@ -7707,19 +7775,6 @@ async fn get_snapshot_reading_with_delivery(
     sort_snapshot_by_access_count(&mut all_memories);
     // Remove community summaries from all_memories so they don't compete for top-5.
     all_memories.retain(|r| r.payload.memory_type != "community_summary");
-
-    let delivery_items: Vec<crate::context::delivered::DeliveryItem> = all_memories
-        .iter()
-        .map(|r| crate::context::delivered::DeliveryItem {
-            id: r.id.clone(),
-            // As the body shows it: a new deprecation or boundary banner
-            // makes it a different text, so the row is sent again.
-            content: crate::rdf::provenance::decorate_content(
-                &r.payload.content,
-                &r.payload.metadata,
-            ),
-        })
-        .collect();
 
     let registered_domains_line = if registered_domains.is_empty() {
         "Registered domains (0): none".to_string()
@@ -8290,10 +8345,13 @@ async fn get_snapshot_reading_with_delivery(
         .as_ref()
         .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
     let _turn = delivered.reply_turn();
+    let delivery_source = SnapshotDeliveryItems {
+        rows: &all_memories,
+    };
     let delivery_plan = crate::context::delivered::plan_once(
         &delivered,
         reply_lease.as_ref().map(|c| &c.scope),
-        &delivery_items,
+        &delivery_source,
         5,
     );
     #[cfg(test)]
@@ -8309,7 +8367,7 @@ async fn get_snapshot_reading_with_delivery(
             .as_ref()
             .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
     let delivery_plan = if stale_epoch {
-        crate::context::delivered::plan_once(&delivered, None, &delivery_items, 5)
+        crate::context::delivered::plan_once(&delivered, None, &delivery_source, 5)
     } else {
         delivery_plan
     };
@@ -8319,10 +8377,23 @@ async fn get_snapshot_reading_with_delivery(
     let mut strap_exclude_ids: Vec<String> = delivery_plan
         .show
         .iter()
-        .map(|item| item.id.clone())
+        .map(|&i| all_memories[i].id.clone())
         .collect();
-    strap_exclude_ids.extend(delivery_plan.omitted.iter().map(|item| item.id.clone()));
-    let selected = select_domain_strap(&all_memories, &strap_exclude_ids, mode, &requested_slugs);
+    strap_exclude_ids.extend(
+        delivery_plan
+            .omitted
+            .iter()
+            .map(|&i| all_memories[i].id.clone()),
+    );
+    // Community summaries were removed from `all_memories` above for the
+    // body; the strap saw them before send-once moved that removal earlier,
+    // so put them back for this one selection.
+    let selected = select_domain_strap_from(
+        all_memories.iter().chain(communities_rows.iter()),
+        &strap_exclude_ids,
+        mode,
+        &requested_slugs,
+    );
     let strap_entries: Vec<Value> = selected
         .iter()
         .map(|r| {
@@ -8377,18 +8448,22 @@ async fn get_snapshot_reading_with_delivery(
         }
     };
 
-    let show_ids: std::collections::HashSet<String> = delivery_plan
+    // Positional, not by id: two store rows sharing an id must not both
+    // render just because the planner showed one of them.
+    let shown_memories: Vec<_> = delivery_plan
         .show
         .iter()
-        .map(|item| item.id.clone())
-        .collect();
-    let shown_memories: Vec<_> = all_memories
-        .iter()
-        .filter(|r| show_ids.contains(&r.id))
-        .cloned()
+        .map(|&i| all_memories[i].clone())
         .collect();
     let body = if shown_memories.is_empty() {
-        format!("No active memories found for namespace: {}", namespace)
+        if delivery_plan.omitted.is_empty() {
+            format!("No active memories found for namespace: {}", namespace)
+        } else {
+            format!(
+                "All active memories are already delivered in this context ({}); neurostrata_get_memory with an id returns one whole.",
+                delivery_plan.omitted.len()
+            )
+        }
     } else {
         // Capability C: snapshot rows carry the same structured presentation
         // and prepended banner as search/file/related rows.
@@ -8445,13 +8520,9 @@ async fn get_snapshot_reading_with_delivery(
         let ids: Vec<String> = delivery_plan
             .omitted
             .iter()
-            .map(|item| item.id.clone())
+            .map(|&i| all_memories[i].id.clone())
             .collect();
-        parts.push(format!(
-            "### Already delivered ({}): {}",
-            ids.len(),
-            ids.join(", ")
-        ));
+        parts.push(already_delivered_line(&ids));
     }
     parts.push(body.to_string());
     let snapshot = parts.join("\n");
@@ -25655,13 +25726,15 @@ mod tests {
             !body.contains(&format!("\"id\": \"1\"")),
             "golden row not in top body: {second}"
         );
-        assert!(
-            second.contains("### Golden Rules"),
-            "golden rules section present: {second}"
+        assert_eq!(
+            second.matches("### Golden Rules").count(),
+            1,
+            "one golden rules section: {second}"
         );
-        assert!(
-            second.contains("row-1"),
-            "golden rule content still present: {second}"
+        assert_eq!(
+            second.matches("row-1").count(),
+            1,
+            "the golden rule is delivered exactly once, in its own section: {second}"
         );
     }
 
@@ -25725,6 +25798,106 @@ mod tests {
             second.matches("\"id\": \"1\"").count(),
             0,
             "delivered row 1 must be absent from body and strap: {second}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_excludes_a_delivered_row_past_the_fill_point_from_the_strap() {
+        let (store, _ids) = store_with_six_ranked_rows("probe", false).await;
+        let delivered = reported_ledger();
+        let scope = crate::context::delivered::SessionScope::new("probe", "sess-a", None);
+        let (_, row6) = store.get("probe", "6").await.unwrap().unwrap();
+        let key = crate::context::delivered::delivery_key(
+            "6",
+            &crate::rdf::provenance::decorate_content(&row6.content, &row6.metadata),
+        );
+        delivered.mark_delivered(&scope, &[key]);
+        let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        let text = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("snapshot");
+        let (_, strap) = text.split_once("Domain strap").expect("strap");
+        assert!(
+            !strap.contains("\"id\": \"6\""),
+            "a delivered row past the fill point stays out of the strap: {text}"
+        );
+        assert!(
+            text.contains("### Already delivered (1): 6"),
+            "it is still named: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_all_delivered_body_says_so_instead_of_no_memories() {
+        let (store, _ids) = store_with_six_ranked_rows("probe", false).await;
+        let delivered = reported_ledger();
+        let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        for _ in 0..2 {
+            get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
+                .await
+                .expect("snapshot");
+        }
+        let third = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("third snapshot");
+        assert!(
+            !third.contains("No active memories found"),
+            "delivered is not empty: {third}"
+        );
+        assert!(
+            third.contains("All active memories are already delivered in this context (6)"),
+            "{third}"
+        );
+        assert!(third.contains("### Already delivered (6):"), "{third}");
+    }
+
+    #[tokio::test]
+    async fn snapshot_strap_still_considers_community_summaries() {
+        let (store, _ids) = store_with_six_ranked_rows("probe", false).await;
+        let mut p = payload("community-row");
+        p.memory_type = "community_summary".to_string();
+        p.metadata = serde_json::json!({ "access_count": 100, "domain": "demo", "valid_from": 9_999_999_999i64 });
+        let vector = StubEmbedder.embed(&p.content).await.unwrap();
+        store
+            .upsert("probe", "community-1", vector, p)
+            .await
+            .expect("seed community row");
+
+        let delivered = reported_ledger();
+        let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        let text = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("snapshot");
+        let (_, strap) = text.split_once("Domain strap").expect("strap");
+        assert!(
+            strap.contains("\"id\": \"community-1\""),
+            "a community summary stays a strap candidate: {text}"
+        );
+    }
+
+    #[test]
+    fn already_delivered_line_is_bounded_and_says_how_many_more() {
+        let ids: Vec<String> = (0..200).map(|i| format!("memory-{i:04}")).collect();
+        let line = already_delivered_line(&ids);
+        assert!(
+            line.starts_with("### Already delivered (200): memory-0000"),
+            "{line}"
+        );
+        assert!(
+            line.len() <= ALREADY_DELIVERED_MAX_BYTES + 128,
+            "line is {} bytes",
+            line.len()
+        );
+        assert!(
+            line.contains(&format!(
+                "… (+{} more; neurostrata_get_memory <id> reads one whole)",
+                200 - ALREADY_DELIVERED_MAX_IDS
+            )),
+            "{line}"
+        );
+        assert_eq!(
+            already_delivered_line(&ids[..3]),
+            "### Already delivered (3): memory-0000, memory-0001, memory-0002"
         );
     }
 

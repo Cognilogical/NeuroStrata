@@ -2416,9 +2416,9 @@ fn leave_out_delivered_rulings(
             }
         })
         .collect();
-    let plan = plan_once(ledger, Some(scope), &items, usize::MAX);
+    let plan = plan_once(ledger, Some(scope), &items[..], usize::MAX);
     if !plan.omitted.is_empty() {
-        let held: HashSet<&str> = plan.omitted.iter().map(|item| item.id.as_str()).collect();
+        let held: HashSet<&str> = plan.omitted.iter().map(|&i| items[i].id.as_str()).collect();
         let (left_out, sent): (Vec<_>, Vec<_>) = rulings
             .iter()
             .zip(&items)
@@ -6117,8 +6117,8 @@ fn leave_out_delivered(
             content: metadata_fingerprint(row),
         })
         .collect();
-    let plan = plan_once(ledger, Some(scope), &items, usize::MAX);
-    let held: Vec<&str> = plan.omitted.iter().map(|item| item.id.as_str()).collect();
+    let plan = plan_once(ledger, Some(scope), &items[..], usize::MAX);
+    let held: Vec<&str> = plan.omitted.iter().map(|&i| items[i].id.as_str()).collect();
     let mut keys = plan.keys;
     for list in CONTEXT_MEMORY_LISTS {
         if let Some(rows) = context[list].as_array_mut() {
