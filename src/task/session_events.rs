@@ -421,6 +421,9 @@ pub(crate) async fn handle_session_event_at(
         .occurred_at
         .filter(|t| *t <= now && now - *t <= OCCURRED_AT_MAX_AGE_SECS);
     let now = timed_at.unwrap_or(now);
+    // An end with such a stamp counts from its receipt. One with no stamp at
+    // all cannot be told from a repeat (see `claim::is_replayed_end`).
+    let ended_at = ev.occurred_at.map(|_| now);
     let reason_raw = ev.reason.as_deref().unwrap_or(kind.as_str());
     let reason: String = reason_raw
         .chars()
@@ -509,7 +512,7 @@ pub(crate) async fn handle_session_event_at(
                 timed: timed_at.is_some(),
             };
             end_session(
-                &store, &namespace, session, &handoff, &root, now, timed_at, &mut did,
+                &store, &namespace, session, &handoff, &root, now, ended_at, &mut did,
             )
             .await;
         }
@@ -3642,6 +3645,38 @@ mod tests {
         let c = claim_of(&f.store, "t-1").await;
         assert!(c.ended.is_none(), "still live after the replayed end");
         assert_eq!(handoff_count(&task_of(&f.store, "t-1").await), 1);
+    }
+
+    /// A clock ahead of the daemon's sends event times the daemon cannot use.
+    /// Such an end counts from when it arrived, so it still ends a claim that
+    /// was revived since the last one.
+    #[tokio::test]
+    async fn an_end_with_an_unusable_time_ends_a_revived_claim() {
+        for occurred_at in [NOW + 3600, NOW - OCCURRED_AT_MAX_AGE_SECS - 3600] {
+            let f = fixture().await;
+            seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+            let root = f.root();
+            send(&f, event("end", "ses-a", &root), NOW + 5).await;
+            let folder = Some(root.as_str());
+            assert!(
+                crate::task::resolve::renew_seen_at(
+                    &f.store,
+                    NS,
+                    "t-1",
+                    "ses-a",
+                    NOW + 30,
+                    folder,
+                    true
+                )
+                .await,
+                "the holder's call revives"
+            );
+            let mut end = event("end", "ses-a", &root);
+            end["occurred_at"] = json!(utc(occurred_at));
+            send(&f, end, NOW + 40).await;
+            let ended = claim_of(&f.store, "t-1").await.ended.expect("ended");
+            assert_eq!(ended.at, utc(NOW + 40));
+        }
     }
 
     /// A timed end stamped after the revival is a real second end, even
