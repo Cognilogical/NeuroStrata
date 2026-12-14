@@ -7890,8 +7890,14 @@ async fn get_snapshot_reading_with_delivery(
                 let mut rows = match rows_res {
                     Ok(r) => r,
                     Err(e) => {
+                        // A row-read error may be transient: stay inside the
+                        // bounded bracket and retry. If it persists the report
+                        // names it below instead of losing the section silently.
+                        tracing::debug!(
+                            "doctor bracket attempt {bracket_attempts}/{MAX_DOCTOR_GEN_ATTEMPTS} for '{namespace}': row read failed: {e}"
+                        );
                         last_err = Some(e.to_string());
-                        break;
+                        continue;
                     }
                 };
                 let mut gen_after = match store.active_generation_snapshot(namespace).await {
@@ -7914,6 +7920,9 @@ async fn get_snapshot_reading_with_delivery(
                     ));
                     break;
                 }
+                tracing::debug!(
+                    "doctor bracket attempt {bracket_attempts}/{MAX_DOCTOR_GEN_ATTEMPTS} for '{namespace}': generation state moved during the row read; retrying"
+                );
             }
             match bracketed {
                 Some((rows, gens)) => {
@@ -7929,25 +7938,24 @@ async fn get_snapshot_reading_with_delivery(
                         // section is gone until it is fixed, so say so.
                         tracing::warn!("doctor pass skipped for '{namespace}': {reason}");
                         bracket_skip = Some(format!(
-                            "active-generation snapshot failed ({reason}) after {bracket_attempts} attempt(s); doctor state not advanced"
+                            "active-generation snapshot failed ({reason}) after {bracket_attempts} attempt(s) and {bracket_row_reads} row read(s); doctor state not advanced"
+                        ));
+                    } else if let Some(reason) = last_err {
+                        // A row read that never recovered inside the bracket:
+                        // name it too, so a persistent failure is not a silent
+                        // loss of the target section.
+                        tracing::warn!("doctor pass skipped for '{namespace}': {reason}");
+                        bracket_skip = Some(format!(
+                            "row read failed ({reason}) after {bracket_attempts} attempt(s); doctor state not advanced"
                         ));
                     } else {
-                        match last_err {
-                            // A row-read error stays silent as before: it can be
-                            // transient, and the state is not advanced either way.
-                            Some(reason) => {
-                                tracing::warn!("doctor pass skipped for '{namespace}': {reason}");
-                            }
-                            None => {
-                                let reason = format!(
-                                    "generation set unstable after {MAX_DOCTOR_GEN_ATTEMPTS} attempts"
-                                );
-                                tracing::warn!("doctor pass skipped for '{namespace}': {reason}");
-                                bracket_skip = Some(format!(
-                                    "active-generation bracket did not settle ({reason}) after {bracket_attempts} attempt(s) and {bracket_row_reads} row read(s); doctor state not advanced"
-                                ));
-                            }
-                        }
+                        let reason = format!(
+                            "generation set unstable after {MAX_DOCTOR_GEN_ATTEMPTS} attempts"
+                        );
+                        tracing::warn!("doctor pass skipped for '{namespace}': {reason}");
+                        bracket_skip = Some(format!(
+                            "active-generation bracket did not settle ({reason}) after {bracket_attempts} attempt(s) and {bracket_row_reads} row read(s); doctor state not advanced"
+                        ));
                     }
                     doctor_ran = false;
                     doctor_read_failed = true;
@@ -35230,8 +35238,8 @@ mod snapshot_narrow_read_tests {
         wrap_counting(inner)
     }
 
-    /// When the doctor's whole-namespace read fails after a narrow read, the
-    /// snapshot still answers, without a doctor report, and writes no doctor
+    /// When the doctor's whole-namespace read keeps failing, the snapshot
+    /// still answers, names the skipped target section, and writes no doctor
     /// state: the stored state stays as it was (so it cannot overwrite a run
     /// another snapshot recorded). The next snapshot, reads working again,
     /// meets the same 20th-session trigger and runs the doctor.
@@ -35250,10 +35258,22 @@ mod snapshot_narrow_read_tests {
             .expect("the snapshot answers although the doctor read failed");
         assert_eq!(
             store.full_lists.load(Ordering::SeqCst),
-            1,
-            "the doctor tried"
+            8,
+            "the doctor retried the whole-namespace read inside the bounded bracket"
         );
-        assert!(!reply.contains("DOCTOR REPORT:"), "{reply}");
+        assert!(reply.contains("DOCTOR REPORT:"), "{reply}");
+        assert!(
+            reply.contains("target section skipped: row read failed"),
+            "a persistent row-read failure is visible, not a silent skip: {reply}"
+        );
+        assert!(
+            reply.contains("after 8 attempt(s)"),
+            "the report names the bounded attempts: {reply}"
+        );
+        assert!(
+            reply.contains("doctor state not advanced"),
+            "and that the state did not advance: {reply}"
+        );
         assert!(
             reply.contains("probe::src/hot.rs#functions:hot@cc"),
             "{reply}"
@@ -35285,7 +35305,7 @@ mod snapshot_narrow_read_tests {
         );
         assert_eq!(
             store.full_lists.load(Ordering::SeqCst),
-            2,
+            9,
             "the next snapshot meets the same trigger and the doctor reads again"
         );
         let (_, registry) = dyn_store

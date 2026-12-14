@@ -77,10 +77,23 @@ pub struct GuardEventLog {
     /// row is the durable half; the counter is the countable half, so an
     /// operator can see a drop happened even before scanning the store.
     namespace_mismatch_drops: AtomicU64,
-    /// Evidence ids already counted by this instance. A retry on the counting
-    /// instance must not count twice, while a fresh instance replaying a
-    /// crash-after-append delivery must count the durable row it finds.
-    counted_drops: Mutex<HashSet<String>>,
+    /// Evidence ids already counted by this instance, in insertion order so
+    /// the oldest can be evicted. A retry on the counting instance must not
+    /// count twice, while a fresh instance replaying a crash-after-append
+    /// delivery must count the durable row it finds. Bounded: the counter is
+    /// a diagnostic, and an unbounded set would grow for the daemon's life.
+    counted_drops: Mutex<CountedDrops>,
+}
+
+/// How many evidence ids one instance remembers. Eviction can only let an id
+/// far older than the window be counted again, which inflates the diagnostic
+/// by one; it never hides a drop.
+const MAX_COUNTED_DROPS: usize = 4096;
+
+#[derive(Default)]
+struct CountedDrops {
+    seen: HashSet<String>,
+    order: std::collections::VecDeque<String>,
 }
 
 impl GuardEventLog {
@@ -90,15 +103,27 @@ impl GuardEventLog {
         Self {
             dimensions,
             namespace_mismatch_drops: AtomicU64::new(0),
-            counted_drops: Mutex::new(HashSet::new()),
+            counted_drops: Mutex::new(CountedDrops::default()),
         }
     }
 
-    /// Count one durable drop evidence row at most once per instance.
+    /// Count one durable drop evidence row at most once per instance (within
+    /// the bounded window).
     fn count_drop(&self, id: &str) {
-        let mut counted = self.counted_drops.lock().expect("counted drops lock");
-        if counted.insert(id.to_string()) {
+        // A poisoned lock means another thread panicked, not that the counter
+        // is wrong: keep counting through it.
+        let mut counted = self
+            .counted_drops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if counted.seen.insert(id.to_string()) {
             self.namespace_mismatch_drops.fetch_add(1, Ordering::SeqCst);
+            counted.order.push_back(id.to_string());
+            if counted.order.len() > MAX_COUNTED_DROPS {
+                if let Some(oldest) = counted.order.pop_front() {
+                    counted.seen.remove(&oldest);
+                }
+            }
         }
     }
 
@@ -344,6 +369,18 @@ fn same_payload(found: &MemoryPayload, expected: &MemoryPayload, memory_type: &s
     let mut expected_metadata = expected.metadata.clone();
     crate::domain::materialize_facets_bitemporal(memory_type, &mut found_metadata, 0);
     crate::domain::materialize_facets_bitemporal(memory_type, &mut expected_metadata, 0);
+    // `ts` is when the drop was observed, not part of its identity: a
+    // redelivery of the same durable entry can carry a new stamp, and
+    // treating that as a different row would keep committed evidence pending
+    // forever. Every identity field is still compared.
+    if memory_type == GUARD_EVENT_DROP_TYPE {
+        if let Some(metadata) = found_metadata.as_object_mut() {
+            metadata.remove("ts");
+        }
+        if let Some(metadata) = expected_metadata.as_object_mut() {
+            metadata.remove("ts");
+        }
+    }
     found.content == expected.content
         && found.user_id == expected.user_id
         && found.memory_type == expected.memory_type
@@ -1626,6 +1663,56 @@ mod tests {
             1,
             "the durable evidence row proves the drop happened, even though this append failed"
         );
+    }
+
+    /// A redelivery can carry a new observation stamp for the same durable
+    /// entry. The stamp is not identity: the committed evidence row must still
+    /// be recognized, counted once, and acked -- otherwise the entry retries
+    /// forever on a row it already wrote.
+    #[tokio::test]
+    async fn a_replayed_drop_evidence_with_a_new_stamp_counts_once() {
+        let store = crate::guard::testkit::MockStore::new();
+        let delivery = audit_delivery(78, 45);
+        let pulse = guarded("pulse-ns", "trace-stamp");
+        let token = RecursionToken::root();
+
+        let first = GuardEventLog::new(TEST_DIMENSIONS);
+        let ctx = SubscriberContext::new(&store, "context-ns", 1_700_000_000);
+        crate::events::with_delivery(Some(delivery), first.handle(&pulse, &token, &ctx))
+            .await
+            .expect("the first delivery records the evidence");
+        assert_eq!(first.namespace_mismatch_drops(), 1);
+
+        let replay = GuardEventLog::new(TEST_DIMENSIONS);
+        let later = SubscriberContext::new(&store, "context-ns", 1_700_000_123);
+        crate::events::with_delivery(Some(delivery), replay.handle(&pulse, &token, &later))
+            .await
+            .expect("the replay with a new stamp is acked, not retried forever");
+        assert_eq!(
+            replay.namespace_mismatch_drops(),
+            1,
+            "the row is the same drop, so it is counted once"
+        );
+    }
+
+    /// The counted-id set is a diagnostic window, not a ledger: it must not
+    /// grow without bound for the daemon's life, and eviction must not stop
+    /// counting.
+    #[test]
+    fn the_counted_drop_window_is_bounded() {
+        let sub = GuardEventLog::new(TEST_DIMENSIONS);
+        let total = MAX_COUNTED_DROPS + 16;
+        for i in 0..total {
+            sub.count_drop(&format!("ctx-ns::guard_event_drop::1::{i}"));
+        }
+        assert_eq!(sub.namespace_mismatch_drops(), total as u64);
+        let counted = sub.counted_drops.lock().unwrap();
+        assert_eq!(counted.seen.len(), MAX_COUNTED_DROPS);
+        assert_eq!(counted.order.len(), MAX_COUNTED_DROPS);
+        assert!(!counted.seen.contains("ctx-ns::guard_event_drop::1::0"));
+        assert!(counted
+            .seen
+            .contains(&format!("ctx-ns::guard_event_drop::1::{}", total - 1)));
     }
 
     /// The evidence is the ack's precondition: when the store cannot take it,

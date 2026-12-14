@@ -9778,7 +9778,7 @@ fn active_generation_snapshot_of(
             .filter(|version| *version > 0)
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "active-generation snapshot has an unreadable or nonpositive publication_version for source '{source_key}' generation {generation} in namespace '{namespace}': {:?}",
+                    "active-generation snapshot has an unreadable or nonpositive publication_version for source '{source_key}' generation {generation} in namespace '{namespace}': {:?} (the store-open migration repairs a nonpositive stamp at the next open)",
                     row[2]
                 )
             })?;
