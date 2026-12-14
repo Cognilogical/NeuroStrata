@@ -28,7 +28,7 @@ use crate::traits::{SearchResult, VectorStore};
 const ROW_READ_RETRY_BASE_MS: u64 = 25;
 const ROW_READ_RETRY_MAX_MS: u64 = 200;
 
-fn row_read_retry_delay(attempt: usize) -> Duration {
+pub(crate) fn row_read_retry_delay(attempt: usize) -> Duration {
     let shift = attempt.saturating_sub(1).min(4) as u32;
     let delay_ms = ROW_READ_RETRY_BASE_MS
         .saturating_mul(1u64 << shift)
@@ -204,4 +204,26 @@ where
         row_reads,
         max_attempts,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::row_read_retry_delay;
+    use std::time::Duration;
+
+    /// The backoff is bounded and deterministic: 25, 50, 100, 200, then capped.
+    /// A removal or constant change that hot-loops persistent row-read failures
+    /// must fail this test.
+    #[test]
+    fn row_read_retry_delay_sequence_is_bounded_and_exponential() {
+        let expected = [25, 50, 100, 200, 200, 200, 200, 200];
+        let actual: Vec<u64> = (1..=8)
+            .map(|attempt| row_read_retry_delay(attempt).as_millis() as u64)
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "retry backoff must stay bounded at 200ms after the ramp"
+        );
+        assert_eq!(row_read_retry_delay(usize::MAX), Duration::from_millis(200));
+    }
 }
