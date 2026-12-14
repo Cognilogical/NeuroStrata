@@ -9732,6 +9732,17 @@ fn active_generations_checked(
 
 /// Row-pinned active-generation snapshot for ABA-safe bracketing.
 ///
+/// Parse one snapshot generation, failing closed on anything that is not a
+/// plain integer: a non-numeric string, a typed NULL, or a value wider than
+/// i64. Never defaults to zero, which would disable the ABA check.
+fn snapshot_generation_of(value: &lbug::Value, namespace: &str) -> Result<i64> {
+    format!("{value}").parse::<i64>().map_err(|_| {
+        anyhow::anyhow!(
+            "active-generation snapshot has an unreadable active_generation in namespace '{namespace}': {value:?}"
+        )
+    })
+}
+
 /// Returns sorted `(source_key, active_generation, publication_version)` rows.
 /// `publication_version` changes on every write that moves the IngestGeneration
 /// active pointer (publish, advance CAS, rollback/abort restore, and a recovery
@@ -9765,22 +9776,19 @@ fn active_generation_snapshot_of(
         // A corrupt or missing value must fail the bracket, never be skipped
         // or read as zero: skipping hides a source, and zero disables the
         // publication-version ABA check.
-        let generation = format!("{}", row[1])
-            .parse::<i64>()
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "active-generation snapshot has an unreadable active_generation in namespace '{namespace}': {:?}",
-                    row[1]
-                )
-            })?;
+        let generation = snapshot_generation_of(&row[1], namespace)?;
         if generation == 0 {
             // No active pointer for this row: an explicit "none", not a
             // corrupt value. The namespace counter row legitimately carries an
             // empty source key and no stamp, so nothing else is validated.
             continue;
         }
+        // Typed first: a NULL column is NULL regardless of how it formats. The
+        // string checks remain as defense for a literal key named "null" (no
+        // real source is) and for a store that renders NULL as text.
+        let source_is_null = matches!(&row[0], lbug::Value::Null(_));
         let source_key = format!("{}", row[0]);
-        if source_key.is_empty() || source_key == "NULL" || source_key == "null" {
+        if source_is_null || source_key.is_empty() || source_key.eq_ignore_ascii_case("null") {
             anyhow::bail!(
                 "active-generation snapshot has a missing source_key for generation {generation} in namespace '{namespace}': {:?}",
                 row[0]
@@ -60827,6 +60835,30 @@ mod store_migration {
         );
     }
 
+    /// The generation parser fails closed on every non-integer shape, including
+    /// the ones the engine will not store in an INT64 column: a non-numeric
+    /// string and a value wider than i64 (overflow). A default of zero would
+    /// disable the ABA check.
+    #[test]
+    fn snapshot_generation_rejects_non_numeric_and_overflowing_values() {
+        assert_eq!(
+            snapshot_generation_of(&lbug::Value::Int64(3), "ns").unwrap(),
+            3
+        );
+        assert!(
+            snapshot_generation_of(&lbug::Value::String("abc".into()), "ns").is_err(),
+            "a non-numeric generation is unreadable, not zero"
+        );
+        assert!(
+            snapshot_generation_of(&lbug::Value::Int128(i64::MAX as i128 + 1), "ns").is_err(),
+            "an overflowing generation is unreadable, not truncated"
+        );
+        assert!(
+            snapshot_generation_of(&lbug::Value::Null(lbug::LogicalType::Any), "ns").is_err(),
+            "a typed NULL generation is unreadable, not zero"
+        );
+    }
+
     /// A positive generation with a missing source key is corrupt, not a
     /// no-pointer row: fail closed and name the source_key.
     #[tokio::test]
@@ -60844,7 +60876,13 @@ mod store_migration {
         let pointer =
             escape_ladybug_string(&crate::parser::ingest::generation_key("alpha", source));
 
-        for corrupt in ["''", "NULL"] {
+        let healthy = store.active_generation_snapshot("alpha").await.unwrap();
+        assert_eq!(healthy.len(), 1);
+        assert_eq!(healthy[0].0, source);
+        assert_eq!(healthy[0].1, first);
+        // NULL exercises the typed check; '' is how a NULL formats; 'null' and
+        // 'NULL' are the literal string forms the stringly check claimed.
+        for corrupt in ["NULL", "''", "'null'", "'NULL'"] {
             let p = pointer.clone();
             store
                 .with_conn(move |conn| {
@@ -60861,10 +60899,10 @@ mod store_migration {
                 .expect_err("a positive generation with a missing source_key must fail closed");
             assert!(
                 error.to_string().contains("missing source_key"),
-                "the error names the corrupt column: {error}"
+                "the error names the corrupt column for {corrupt}: {error}"
             );
 
-            // Restore for the next iteration.
+            // Restore and prove the snapshot is healthy again, not stuck.
             let p = pointer.clone();
             store
                 .with_conn(move |conn| {
@@ -60875,6 +60913,11 @@ mod store_migration {
                 })
                 .await
                 .unwrap();
+            assert_eq!(
+                store.active_generation_snapshot("alpha").await.unwrap(),
+                healthy,
+                "restoring the source_key makes the snapshot healthy again ({corrupt})"
+            );
         }
     }
 
