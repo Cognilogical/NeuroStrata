@@ -47,10 +47,11 @@ const REASON_MAX_CHARS: usize = 64;
 /// note}`. One slot, overwritten: the history is append-only, and a copy there
 /// per compaction made every fresh claim larger.
 pub const LAST_HANDOFF: &str = "last_handoff";
-/// The task field that lists the ids ([`SessionEvent::report_id`]) of the
-/// latest reports applied to it, oldest first. No task reply shows it.
+/// The task field that lists the latest reports applied to it, oldest first:
+/// `{id, at}`, the [`SessionEvent::report_id`] and the time the daemon used
+/// for the event. No task reply shows it.
 const SESSION_REPORTS: &str = "session_reports";
-/// How many ids [`SESSION_REPORTS`] keeps.
+/// How many reports [`SESSION_REPORTS`] keeps.
 const SESSION_REPORTS_MAX: usize = 16;
 /// The `skipped` reason of a report whose folder the namespace does not own;
 /// the route answers it with HTTP 403.
@@ -508,7 +509,7 @@ pub(crate) async fn handle_session_event_at(
         },
     };
     if kind != SessionEventKind::Start {
-        note_session_tasks(&store, &namespace, &root, &report, &mut did).await;
+        note_session_tasks(&store, &namespace, &root, report, &mut did).await;
         return did.into_reply();
     }
     if let Some(old) = replaced {
@@ -517,7 +518,7 @@ pub(crate) async fn handle_session_event_at(
         // Without an excerpt nothing is written: the start's word alone never
         // touches a live claim (P1-1).
         if ev.replaced_ended && excerpt.is_some() {
-            note_session_tasks(&store, &namespace, &root, &report, &mut did).await;
+            note_session_tasks(&store, &namespace, &root, report, &mut did).await;
         }
         replace_session(
             &store, &namespace, &root, old, session, &reason, &ev, now, &mut did,
@@ -649,38 +650,44 @@ impl Handoff<'_> {
 
 /// A report as [`note_session_tasks`] applies it. A client sends a report
 /// again when it got no answer, so each task a report acts on lists the
-/// report's id, saved with the change: what is listed was done.
+/// report, saved with the change: what is listed was done.
 struct Report<'a> {
     /// The session it is about; for a start, the one that start replaces.
     session: &'a str,
     /// [`SessionEvent::report_id`].
     id: Option<String>,
     end: bool,
-    /// When the event happened, or `received` when the report has no usable time.
+    /// When the event happened, or `received` when the report has no usable
+    /// time. A report sent again keeps the time its first delivery used.
     at: i64,
+    /// When this delivery arrived.
     received: i64,
     handoff: Handoff<'a>,
 }
 
 impl Report<'_> {
-    fn is_listed(&self, task: &Task) -> bool {
-        let listed = task.task_field(SESSION_REPORTS).and_then(Value::as_array);
-        self.id.as_deref().is_some_and(|id| {
-            listed.is_some_and(|ids| ids.iter().any(|listed| listed.as_str() == Some(id)))
-        })
+    /// The time this report was applied with, when the task lists it.
+    fn listed_at(&self, payload: &crate::traits::MemoryPayload) -> Option<i64> {
+        let id = self.id.as_deref()?;
+        let listed = payload.metadata.get("task")?.get(SESSION_REPORTS)?;
+        let entry = listed
+            .as_array()?
+            .iter()
+            .find(|entry| entry.get("id").and_then(Value::as_str) == Some(id))?;
+        stamp_epoch(entry.get("at")?.as_str()?)
     }
 
     fn list_on(&self, task: &mut Map<String, Value>) {
         let Some(id) = &self.id else {
             return;
         };
-        let mut ids = match task.remove(SESSION_REPORTS) {
-            Some(Value::Array(ids)) => ids,
+        let mut listed = match task.remove(SESSION_REPORTS) {
+            Some(Value::Array(listed)) => listed,
             _ => Vec::new(),
         };
-        ids.push(json!(id));
-        ids.drain(..ids.len().saturating_sub(SESSION_REPORTS_MAX));
-        task.insert(SESSION_REPORTS.into(), Value::Array(ids));
+        listed.push(json!({ "id": id, "at": utc(self.at) }));
+        listed.drain(..listed.len().saturating_sub(SESSION_REPORTS_MAX));
+        task.insert(SESSION_REPORTS.into(), Value::Array(listed));
     }
 
     /// Whether the holder of `c` worked after the event. A stamp from after
@@ -697,7 +704,10 @@ impl Report<'_> {
     /// a claim transferable to the session that replaces this one, and a claim
     /// already stale must never move (the kernel's handover rule).
     fn claim_to_end(&self, task: &Task) -> Option<claim::Claim> {
-        if !self.end || gate::is_retired(&task.payload.metadata, self.at) || self.is_listed(task) {
+        if !self.end
+            || gate::is_retired(&task.payload.metadata, self.at)
+            || self.listed_at(&task.payload).is_some()
+        {
             return None;
         }
         live_claim(task, self.session, self.at).filter(|c| !self.is_before_work_on(c))
@@ -1015,13 +1025,13 @@ fn worked_on(rows: &[SearchResult], session: &str, at: &str) -> Option<String> {
 ///
 /// This is the one place that decides what a report still changes. A report
 /// some task already lists has its handoff; an end then only closes the claims
-/// on tasks that do not list it. An end from before the session's latest work
-/// closes none.
+/// on tasks that do not list it, as of the time listed with it. An end from
+/// before the session's latest work closes none.
 async fn note_session_tasks(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     root: &Path,
-    report: &Report<'_>,
+    mut report: Report<'_>,
     did: &mut Outcome,
 ) {
     let session = report.session;
@@ -1031,13 +1041,15 @@ async fn note_session_tasks(
         Ok(rows) => rows,
         Err(e) => return did.failed.push(e),
     };
+    let first_at = rows.iter().find_map(|row| report.listed_at(&row.payload));
+    let handled = first_at.is_some();
+    report.at = first_at.unwrap_or(report.at);
     let at = utc(report.at);
     let (working, others): (Vec<_>, Vec<_>) = rows
         .into_iter()
         .partition(|row| in_progress(row, report.at));
     let picked = worked_on(&working, session, &at);
     let mut tasks: Vec<Task> = working.into_iter().chain(others).map(into_task).collect();
-    let handled = tasks.iter().any(|task| report.is_listed(task));
     let worked_since = report.end
         && tasks.iter().any(|task| {
             task.payload
@@ -4282,23 +4294,115 @@ mod tests {
         }
     }
 
-    /// The two copies would pick different tasks: t-2 was claimed between
-    /// their receipts, and their time is of no use.
+    /// Times the daemon cannot use when an end arrives at `NOW + 5`. The last
+    /// one is usable by the time the end is sent again.
+    fn times_unusable_at_first() -> [Value; 3] {
+        let [future, old] = unusable_times();
+        [future, old, json!(utc(NOW + 8))]
+    }
+
     #[tokio::test]
-    async fn two_copies_of_a_report_at_once_write_one_handoff() {
-        for kind in ["compact", "end"] {
+    async fn a_resent_end_with_an_unusable_time_spares_claims_made_since() {
+        for sent in times_unusable_at_first() {
             let f = fixture().await;
             seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
-            seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW + 7).await;
+            let end = report_sent_as(&f, "end", "Wrote the parser", sent.clone());
+            send(&f, end.clone(), NOW + 5).await;
+            let ended = claim_of(&f.store, "t-1").await.ended.expect("ended");
+            assert_eq!(ended.at, utc(NOW + 5), "{sent}");
+            work(&f, "t-1", NOW + 30).await;
+            seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW + 31).await;
+            let before = [
+                task_of(&f.store, "t-1").await,
+                task_of(&f.store, "t-2").await,
+            ];
+            let again = send(&f, end, NOW + 40).await;
+            assert_eq!(again["did"], json!([]), "{sent}: {again}");
+            let after = [
+                task_of(&f.store, "t-1").await,
+                task_of(&f.store, "t-2").await,
+            ];
+            assert_eq!(after, before, "{sent}");
+            for task in &after {
+                assert!(claim::read_claim(task).unwrap().ended.is_none(), "{task}");
+            }
+        }
+    }
+
+    /// The end's first delivery did not get to t-1. The resend ends it as of
+    /// that delivery, unless its claim was renewed since.
+    #[tokio::test]
+    async fn a_resent_end_with_an_unusable_time_counts_from_its_first_delivery() {
+        for sent in times_unusable_at_first() {
+            for renewed in [false, true] {
+                let f = fixture().await;
+                for id in ["t-1", "t-2"] {
+                    seed(&f.store, id, ("ses-a", None), &f.root(), NOW - 400).await;
+                }
+                let store = failing(&f, "t-1");
+                let end = report_sent_as(&f, "end", "Wrote the parser", sent.clone());
+                let reply = send_to(&store, &end, NOW + 5).await;
+                assert_eq!(http_status(&reply), 503, "{reply}");
+                let written = task_of(&f.store, "t-2").await;
+                if renewed {
+                    work(&f, "t-1", NOW + 30).await;
+                }
+
+                *store.fail_write_id.lock().unwrap() = None;
+                let reply = send_to(&store, &end, NOW + 40).await;
+                assert_eq!(http_status(&reply), 200, "{reply}");
+                let rest = task_of(&f.store, "t-1").await;
+                let ended = claim::read_claim(&rest).unwrap().ended;
+                let ended_at = (!renewed).then(|| utc(NOW + 5));
+                assert_eq!(ended.map(|e| e.at), ended_at, "{sent}: {rest}");
+                if !renewed {
+                    assert_eq!(rest[SESSION_REPORTS], written[SESSION_REPORTS]);
+                }
+                assert_eq!(task_of(&f.store, "t-2").await, written, "{sent}");
+            }
+        }
+    }
+
+    /// The second copy arrives while the first is at work, and the session
+    /// claims `t-between` before it: on its own it would pick that task.
+    #[tokio::test]
+    async fn two_copies_of_a_report_at_once_count_as_one() {
+        for kind in ["compact", "end"] {
+            let f = fixture().await;
+            seed(&f.store, "t-first", ("ses-a", None), &f.root(), NOW).await;
             let [future, _] = unusable_times();
             let body = report_sent_as(&f, kind, "Wrote the parser", future);
-            tokio::join!(
-                send(&f, body.clone(), NOW + 5),
-                send(&f, body.clone(), NOW + 10)
-            );
-            let written = handoff_count(&task_of(&f.store, "t-1").await)
-                + handoff_count(&task_of(&f.store, "t-2").await);
-            assert_eq!(written, 1, "{kind}");
+            // Holding the task's lock stops the first copy before its save.
+            let lock = claim_lock("t-first");
+            let held = lock.clone().lock_owned().await;
+            let second = async {
+                let mut waits = 0;
+                while Arc::strong_count(&lock) < 3 {
+                    waits += 1;
+                    assert!(waits < 2000, "the first copy never reached the task");
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                let between = ("ses-a", None);
+                seed(&f.store, "t-between", between, &f.root(), NOW + 7).await;
+                let release = async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    drop(held);
+                };
+                tokio::join!(send(&f, body.clone(), NOW + 10), release).0
+            };
+            let (_, reply) = tokio::join!(send(&f, body.clone(), NOW + 5), second);
+            assert_eq!(reply["did"], json!([]), "{kind}: {reply}");
+
+            let first = task_of(&f.store, "t-first").await;
+            assert_eq!(first[LAST_HANDOFF]["at"], json!(utc(NOW + 5)), "{first}");
+            assert_eq!(first[SESSION_REPORTS].as_array().unwrap().len(), 1);
+            let ended = claim::read_claim(&first).unwrap().ended;
+            let ended_at = (kind == "end").then(|| utc(NOW + 5));
+            assert_eq!(ended.map(|e| e.at), ended_at, "{first}");
+            let between = task_of(&f.store, "t-between").await;
+            assert_eq!(handoff(&between), "", "{kind}");
+            assert!(between.get(SESSION_REPORTS).is_none(), "{between}");
+            assert!(claim::read_claim(&between).unwrap().ended.is_none());
         }
     }
 
@@ -4512,8 +4616,9 @@ mod tests {
             send(&f, report(&f, "compact", "ses-a", "", NOW + n), NOW + n).await;
         }
         let listed = task_of(&f.store, "t-1").await[SESSION_REPORTS].clone();
-        let expected: Vec<String> = (3..=18)
-            .map(|n| format!("compact \"{}\" ses-a", utc(NOW + n)))
+        let expected: Vec<Value> = (3..=18)
+            .map(|n| utc(NOW + n))
+            .map(|at| json!({ "id": format!("compact \"{at}\" ses-a"), "at": at }))
             .collect();
         assert_eq!(listed, json!(expected));
         let (task, _) = load_task(&f.store, NS, "t-1").await.unwrap();
