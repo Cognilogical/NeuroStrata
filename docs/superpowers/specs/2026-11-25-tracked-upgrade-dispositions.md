@@ -16,7 +16,7 @@ decision and a check that fails when the surrounding state moves:
 
 | Item              | Current state                                                         | Disposition                      | Owner surface                                   |
 | ----------------- | --------------------------------------------------------------------- | -------------------------------- | ----------------------------------------------- |
-| `oxiri`           | root pin `0.2`, `spareval 0.2.9` edge `0.2.11`                        | **Blocked** by `spareval 0.2.9`  | `Cargo.toml`, `Cargo.lock`                      |
+| `oxiri`           | root pin `0.2`, `spareval 0.2.10` edge `0.2.11`                       | **Blocked** by `spareval 0.2.10` | `Cargo.toml`, `Cargo.lock`                      |
 | `Dockerfile.base` | `ubuntu:24.04` + `libicu74`                                           | **Deferred** to Ubuntu 26.04 LTS | `Dockerfile.base`                               |
 | `TypeScript`      | `~6.0.3` in all 8 manifests                                           | **Deferred** to TypeScript 7.1   | `plugins/*/package.json`, `web-ui/package.json` |
 | artifact actions  | upload `v7.0.2`, download `v8.0.2`, checkout `v7.0.1`, all SHA-pinned | **Landed** in #340               | `.github/workflows/*.yml`                       |
@@ -27,10 +27,10 @@ in CI and in an air-gapped worktree.
 
 ---
 
-## 2. `oxiri 0.3` — blocked by `spareval 0.2.9`
+## 2. `oxiri 0.3` — blocked by `spareval 0.2.10`
 
 `Cargo.toml` pins the root `oxiri` edge at `0.2`, which resolves to
-`oxiri 0.2.11`. `spareval 0.2.9` — the SPARQL evaluator on the same SPARQL 1.2
+`oxiri 0.2.11`. `spareval 0.2.10` — the SPARQL evaluator on the same SPARQL 1.2
 feature set — declares its own `oxiri 0.2.11` edge in `Cargo.lock`. Moving the
 root pin to `oxiri 0.3` without a matching `spareval` release would put two
 incompatible `oxiri` bands in one graph and force a duplicate-version split

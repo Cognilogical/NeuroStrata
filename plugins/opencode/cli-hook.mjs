@@ -5,6 +5,7 @@ import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import plugin, {
   initialize,
+  isSubagentEvent,
   onTurnEnd,
   readHarnessConfig,
   resolveHookProjectDir,
@@ -54,7 +55,7 @@ function asString(value) {
 // Subagent hooks share the parent's session id; core keeps them from taking
 // the only copy of a changed Golden Rule.
 function isSubagent(event) {
-  return !!(asString(event?.agent_id) ?? asString(event?.agentId))
+  return isSubagentEvent(event)
 }
 
 function workingSetScope(projectDir, event) {
@@ -195,7 +196,8 @@ async function postToolUseReply(projectDir, event) {
       event.isError === true ||
       event.tool_response?.is_error === true ||
       event.tool_response?.isError === true,
-    advanceTurn: false
+    advanceTurn: false,
+    subagent: isSubagent(event)
   })
   if (cycle.replacementText !== null) {
     output.hookSpecificOutput.updatedToolOutput = cycle.replacementText

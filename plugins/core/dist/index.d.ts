@@ -703,6 +703,8 @@ export declare function renderWorkingSetTier0Prefix(state: WorkingSetState, acti
     text: string;
     usedBytes: number;
     fingerprint: string;
+    goldenFingerprint: string;
+    manifestOnly: boolean;
 };
 /** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0. */
 export declare function renderWorkingSetDeltaFrame(state: WorkingSetState, activeSession?: ActiveSessionState | null, options?: {
@@ -782,6 +784,7 @@ export declare function runWorkingSetToolCycle(input: {
     outputIsText: boolean;
     isError: boolean;
     advanceTurn: boolean;
+    subagent?: boolean;
 }): Promise<{
     replacementText: string | null;
     frame: string;
@@ -813,8 +816,21 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
     sessionStart?: boolean;
     subagent?: boolean;
 }): Promise<string>;
+/**
+ * Write only the injection fingerprints inside the session file lock, so a
+ * parallel hook's roots and touches survive.
+ */
+export declare function persistInjectionMarks(scope: WorkingSetScope, golden: string, last: string | null, fallback: WorkingSetState): Promise<void>;
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;
+/**
+ * Whether a hook event comes from a subagent. A subagent shares its parent's
+ * session id, so a missed signal lets it take the only copy of a changed rule
+ * and the main agent never sees it. Every field the hosts are known to send is
+ * consulted; a false positive only costs the main agent one resend, while a
+ * false negative loses a rule.
+ */
+export declare function isSubagentEvent(event: any): boolean;
 export declare function isCodeExecTool(name: string): boolean;
 /**
  * True only for shell tools whose payload is provably read-only/verification.
@@ -847,6 +863,12 @@ export declare function inspectCodeModeExecution(code: string): CodeModeInspecti
  * 2,770 characters in the recall baseline.
  */
 export declare const PREFETCH_MAX_CHARS = 6500;
+/**
+ * The daemon answers at most 6 files per file_touch (FILE_TOUCH_MAX_FILES).
+ * An older daemon's per-file fallback keeps the same cap and names the rest,
+ * so no file disappears silently.
+ */
+export declare const LEGACY_FILE_TOUCH_MAX_FILES = 6;
 export interface FileMemoryHit {
     id: string;
     valid_from: string;
@@ -898,10 +920,10 @@ type RecallRef = Pick<FileRecall, 'path' | 'request'>;
 /**
  * Mark recalls as delivered: their memories were handed to the caller, so
  * the dedup state stays and a later touch of the same file does not
- * re-inject them. A pending touch the guard allowed is settled with the
- * session's next touch.
+ * re-inject them. A pending touch the guard allowed is settled on daemon
+ * (local map only as fallback when daemon call fails).
  */
-export declare function confirmPrefetchDelivery(namespace: string, recalls: RecallRef[]): void;
+export declare function confirmPrefetchDelivery(namespace: string, recalls: RecallRef[]): Promise<void>;
 /**
  * Give back what recalls recorded as sent when they were never delivered
  * (the guard denied the edit), so the allowed retry still sees the

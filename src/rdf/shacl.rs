@@ -1755,6 +1755,16 @@ ns:CriticalityShape a sh:NodeShape ;
         assert!(out.contains("\\u009F"));
     }
 
+    /// P3-2: the test above pins absence only; a regression that escaped every
+    /// control but mangled the named escapes or a non-control character would
+    /// still pass it. Pin the exact output instead.
+    #[test]
+    fn ttl_string_emits_the_exact_escaped_form() {
+        let input = "a\"b\\c\n\r\t\u{0}\u{1F}\u{7F}\u{80}\u{9F}é𝄞";
+        let expected = "\"a\\\"b\\\\c\\n\\r\\t\\u0000\\u001F\\u007F\\u0080\\u009Fé𝄞\"";
+        assert_eq!(super::ttl_string(input), expected);
+    }
+
     #[test]
     fn validate_memory_w3c_catches_invalid_enforcement_enum() {
         let mut payload = payload_with_metadata(json!({"source": "owner", "enforcement": "MAYBE"}));

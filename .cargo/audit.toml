@@ -14,8 +14,10 @@
 # proc-macro-error2 2.0.1) that are deliberately NOT ignored so they keep
 # being visible in the report.
 #
-# Reachability of quick-xml in the CURRENT dependency graph (verified with
-# `cargo tree -i quick-xml` on 2026-11-16):
+# Reachability of quick-xml in the dependency graph as verified with
+# `cargo tree -i quick-xml` on 2026-11-16 (HISTORICAL — superseded by the
+# 2026-12-11 closure below: the current graph resolves quick-xml only at
+# 0.42.0, via sparesults 0.3.6 and spareval 0.2.10):
 #
 #   neurostrata-mcp -> sparesults 0.3.5 -> quick-xml 0.37.5
 #   neurostrata-mcp -> spareval 0.2.9  -> sparesults 0.3.5 -> quick-xml
@@ -42,26 +44,24 @@
 #   no confidentiality or integrity impact; a crafted XML document can burn
 #   CPU or memory.
 #
-#   Why the patched version is not taken: both advisories name quick-xml
-#   >= 0.41.0 as the fix, and that version cannot be selected in this
-#   dependency graph. sparesults 0.3.5 requires quick-xml "0.37"; every
-#   published sparesults release (0.3.3, 0.3.4, 0.3.5 in the crates.io
-#   index) requires ^0.37; and spareval 0.2.9 pins sparesults "=0.3.5". The
-#   fix therefore needs an upstream sparesults release that widens its
-#   quick-xml requirement, or the removal of the direct dependency -- neither
-#   of which this repository controls.
-#
-#   Review criteria (not a calendar-only reminder): re-check when sparesults
-#   publishes a release whose quick-xml requirement admits >= 0.41, then
-#   delete these two entries. Verify with:
+#   Closure (2026-12-11): the exception's review criterion was met, so
+#   the two ignore entries that stood here are deleted. sparesults 0.3.6
+#   requires quick-xml ^0.42, and the oxigraph 0.5.14 release train
+#   selects it end to end: oxigraph 0.5.14 pins sparesults =0.3.6,
+#   spareval =0.2.10, and oxrdfio =0.2.8, and oxrdfxml 0.2.6 also
+#   requires quick-xml ^0.42. The lockfile now resolves quick-xml only
+#   at 0.42.0; 0.37.5 is gone from the graph. Verified with:
 #     cargo tree -i quick-xml
 #     cargo audit --json
-#   If quick-xml still resolves to 0.37.5 through sparesults, the exception
-#   stands and this comment is updated with the new evidence.
+#   The advisories no longer fire because the vulnerable version is no
+#   longer resolved, not because anything is suppressed.
 #
-#   Exception reviewed on: 2026-11-16. Next review: on the next sparesults
-#   release, or by 2026-12-16, whichever comes first.
-ignore = [
-  "RUSTSEC-2026-0194",
-  "RUSTSEC-2026-0195",
-]
+#   Historical record of the exception (written 2026-11-16): both
+#   advisories name quick-xml >= 0.41.0 as the fix, and that version
+#   could not be selected in the dependency graph at the time.
+#   sparesults 0.3.5 required quick-xml "0.37"; every published
+#   sparesults release (0.3.3, 0.3.4, 0.3.5 in the crates.io index)
+#   required ^0.37; and spareval 0.2.9 pinned sparesults "=0.3.5". The
+#   review criterion was: re-check when sparesults publishes a release
+#   whose quick-xml requirement admits >= 0.41, then delete these two
+#   entries. Exception reviewed on: 2026-11-16.

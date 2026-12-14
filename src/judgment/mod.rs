@@ -360,20 +360,14 @@ impl DeduplicationChecker {
             .clone()
     }
 
-    /// The tokenizer the active (or, failing that, shadow) provider uses for
-    /// pair features. Recording calls this so its features are computed the
-    /// same way the scorer computed them.
+    /// Tokenizer the active provider uses for pair features. Recording calls this
+    /// so features match scoring. Returns None when active is absent or has no
+    /// tokenizer (no shadow fallback; avoids record/score skew).
     pub fn pair_feature_tokenizer(&self) -> Option<Arc<tokenizers::Tokenizer>> {
         self.provider_set
             .active
             .as_ref()
             .and_then(|p| p.pair_feature_tokenizer())
-            .or_else(|| {
-                self.provider_set
-                    .shadow
-                    .as_ref()
-                    .and_then(|p| p.pair_feature_tokenizer())
-            })
     }
 
     /// Test-only constructor injecting both an active and a shadow provider.
@@ -411,6 +405,23 @@ mod tests {
         name: &'static str,
         confidence: f32,
         fail: bool,
+        tokenizer: Option<Arc<tokenizers::Tokenizer>>,
+    }
+
+    impl FakeJudgmentProvider {
+        fn new(name: &'static str, confidence: f32, fail: bool) -> Self {
+            Self {
+                name,
+                confidence,
+                fail,
+                tokenizer: None,
+            }
+        }
+
+        fn with_tokenizer(mut self, tok: Arc<tokenizers::Tokenizer>) -> Self {
+            self.tokenizer = Some(tok);
+            self
+        }
     }
 
     #[async_trait::async_trait]
@@ -439,6 +450,10 @@ mod tests {
 
         fn name(&self) -> &str {
             self.name
+        }
+
+        fn pair_feature_tokenizer(&self) -> Option<Arc<tokenizers::Tokenizer>> {
+            self.tokenizer.clone()
         }
     }
 
@@ -472,11 +487,13 @@ mod tests {
                 name: "active",
                 confidence: 0.9,
                 fail: false,
+                tokenizer: None,
             }),
             Arc::new(FakeJudgmentProvider {
                 name: "shadow-test",
                 confidence: 0.95,
                 fail: false,
+                tokenizer: None,
             }),
         );
         let mem = dummy_memory();
@@ -500,11 +517,13 @@ mod tests {
                 name: "active",
                 confidence: 0.9,
                 fail: false,
+                tokenizer: None,
             }),
             Arc::new(FakeJudgmentProvider {
                 name: "shadow-test",
                 confidence: 0.95,
                 fail: true,
+                tokenizer: None,
             }),
         );
         let mem = dummy_memory();
@@ -514,5 +533,48 @@ mod tests {
             checker.last_shadow_verdict().is_none(),
             "failed shadow must not fabricate a verdict"
         );
+    }
+
+    fn dummy_tokenizer() -> Arc<tokenizers::Tokenizer> {
+        let tok = tokenizers::Tokenizer::from_bytes(
+            br#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":0,"content":"[UNK]","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"a":1},"unk_token":"[UNK]"}}"#,
+        )
+        .expect("tokenizer");
+        Arc::new(tok)
+    }
+
+    #[test]
+    fn pair_feature_tokenizer_does_not_fallback_to_shadow() {
+        let config = DeduplicationConfig::default();
+        let shadow =
+            FakeJudgmentProvider::new("shadow", 0.9, false).with_tokenizer(dummy_tokenizer());
+        let active = FakeJudgmentProvider::new("active", 0.9, false); // no tokenizer
+        let checker = DeduplicationChecker::new_with_active_and_shadow(
+            config,
+            Arc::new(active),
+            Arc::new(shadow),
+        );
+        assert!(
+            checker.pair_feature_tokenizer().is_none(),
+            "active has no tokenizer; shadow must not be used (record/score skew)"
+        );
+    }
+
+    #[test]
+    fn pair_feature_tokenizer_uses_active_when_present() {
+        let config = DeduplicationConfig::default();
+        let active_tok = dummy_tokenizer();
+        let active =
+            FakeJudgmentProvider::new("active", 0.9, false).with_tokenizer(active_tok.clone());
+        let shadow =
+            FakeJudgmentProvider::new("shadow", 0.9, false).with_tokenizer(dummy_tokenizer());
+        let checker = DeduplicationChecker::new_with_active_and_shadow(
+            config,
+            Arc::new(active),
+            Arc::new(shadow),
+        );
+        let got = checker.pair_feature_tokenizer().expect("active tokenizer");
+        // same Arc identity
+        assert!(Arc::ptr_eq(&got, &active_tok));
     }
 }

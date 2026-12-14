@@ -5,7 +5,7 @@ use serde_yaml::Value as YamlValue;
 const OXIRI_BAND: (u64, u64) = (0, 2);
 /// Exact locked releases, not just bands: a patch bump still changes what CI
 /// resolves, so the decision record pins these specific versions (#339).
-const SPAREVAL_VERSION: &str = "0.2.9";
+const SPAREVAL_VERSION: &str = "0.2.10";
 const OXIRI_VERSION: &str = "0.2.11";
 const BASE_IMAGE: &str = "ubuntu:24.04";
 const ICU_PACKAGE: &str = "libicu74";

@@ -734,9 +734,7 @@ const SESSION_LOCK_TIMEOUT_MS = 2500;
  *  valid ones are clamped to what setTimeout can represent (above 2^31-1 ms
  *  Node fires almost immediately, which is the opposite of a long wait). */
 export function wsEffectiveTimeoutMs(requested, fallback) {
-    const value = typeof requested === 'number' &&
-        Number.isFinite(requested) &&
-        requested > 0
+    const value = typeof requested === 'number' && Number.isFinite(requested) && requested > 0
         ? requested
         : fallback;
     return Math.min(value, MAX_TIMER_DELAY_MS);
@@ -1732,8 +1730,10 @@ const SESSION_SCOPED_TOOLS = [
  */
 const SESSION_STAMPED_TOOLS = [
     'neurostrata_task_claim',
+    'neurostrata_task_create',
     'neurostrata_task_update',
     'neurostrata_task_complete',
+    'neurostrata_task_get',
     'neurostrata_get_snapshot',
     'neurostrata_memories_for_file',
     'neurostrata_related',
@@ -4623,9 +4623,14 @@ export function renderWorkingSetTier0Prefix(state, activeSession) {
     const close = `${WORKING_SET_TIER0_CLOSE}\n`;
     const rules = wsGoldenRules(state, parent);
     const handoff = wsHandoffLine(parent);
+    const goldenFingerprint = wsSha(rules
+        .map((rule) => wsGoldenProjection({ id: rule.id }, rule.summary))
+        .join(''));
     const projections = rules.map((rule) => wsGoldenProjection({ id: rule.id }, wsTruncateUtf8(rule.summary, WORKING_SET_SUMMARY_MAX_BYTES)));
     let body = handoff + projections.join('');
+    let manifestOnly = false;
     if (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES) {
+        manifestOnly = true;
         // J-5/J-14/J-18(b): keep manifest ahead of/with a truncated handoff.
         const idsHash = wsSha(rules
             .map((rule) => rule.id)
@@ -4647,7 +4652,13 @@ export function renderWorkingSetTier0Prefix(state, activeSession) {
         }
     }
     const text = open + body + close;
-    return { text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text) };
+    return {
+        text,
+        usedBytes: Buffer.byteLength(text),
+        fingerprint: wsSha(text),
+        goldenFingerprint,
+        manifestOnly
+    };
 }
 /** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0. */
 export function renderWorkingSetDeltaFrame(state, activeSession, options) {
@@ -5496,7 +5507,9 @@ export async function runWorkingSetToolCycle(input) {
             final.fingerprint !== beforeInjected
         : final.fingerprint !== beforeInjected ||
             final.fingerprint !== beforeFingerprint;
-    if (changed && !input.advanceTurn) {
+    // A subagent shares its parent's session file: recording the mark here
+    // would tell the main agent that its still-owed rule was already sent.
+    if (changed && !input.advanceTurn && !input.subagent) {
         final.state.last_injected_fingerprint = final.fingerprint;
         rememberWorkingSetInjection(scope, final.fingerprint);
     }
@@ -5546,10 +5559,16 @@ async function workingSetInjectionInner(scope, cycle, options) {
     const full = renderWorkingSetFrame(state, parent);
     // Send the cycle's own frame only with the rules fingerprint of that very
     // text, so what is marked sent is always what was sent.
+    // A cycle's fingerprints are caller-supplied: accept only the HEX64 shape
+    // the persisted marks use, so an arbitrary string can never be marked sent.
+    // (A crafted HEX64 mark is still trusted: the session file is the caller's
+    // own storage and carries no integrity secret.)
     const useCycle = typeof cycle.frame === 'string' &&
         cycle.frame !== '' &&
         typeof cycle.fingerprint === 'string' &&
-        typeof cycle.goldenFingerprint === 'string';
+        HEX64.test(cycle.fingerprint) &&
+        typeof cycle.goldenFingerprint === 'string' &&
+        HEX64.test(cycle.goldenFingerprint);
     const fullText = useCycle ? cycle.frame : full.text;
     const fullFingerprint = useCycle ? cycle.fingerprint : full.fingerprint;
     const golden = useCycle ? cycle.goldenFingerprint : full.goldenFingerprint;
@@ -5570,15 +5589,25 @@ async function workingSetInjectionInner(scope, cycle, options) {
  * Write only the injection fingerprints inside the session file lock, so a
  * parallel hook's roots and touches survive.
  */
-async function persistInjectionMarks(scope, golden, last, fallback) {
+export async function persistInjectionMarks(scope, golden, last, fallback) {
     const active = wsScope(scope);
-    if (active === null || isHomeWithoutGit(active.projectRoot))
+    if (active === null)
         return;
+    if (isHomeWithoutGit(active.projectRoot)) {
+        // `~/.NeuroStrata` belongs to SynapticMesh: nothing is written there, so
+        // the mark is lost and the rules will be resent. Say so instead of
+        // letting the frame go out as if it had been recorded (#670 P2-1).
+        warnSessionFile(`persistInjectionMarks:home:${active.projectRoot}`, `${active.projectRoot} is the home folder without a project marker; Golden Rule injection marks were not persisted and the rules may be sent again.`);
+        return;
+    }
     // Synchronous: the write is done before this returns. A false result
     // (lock not acquired, state dir refused, or an invalid state) leaves a
     // sent frame unmarked, so it is named instead of silently retried: the
     // failure mode is a duplicate resend, never a lost rule (#706 F2).
+    let ran = false;
+    let validated = false;
     const persisted = mutateSessionFileLocked(active.projectRoot, join(active.projectRoot, '.NeuroStrata', 'active_session.json'), (current) => {
+        ran = true;
         const parent = current ?? {};
         const base = (parent.working_set ?? fallback);
         const next = wsValidateState({
@@ -5588,10 +5617,15 @@ async function persistInjectionMarks(scope, golden, last, fallback) {
         }, active);
         if (next === null)
             return parent;
+        validated = true;
         parent.working_set = next;
         return parent;
     }, WORKING_SET_MAX_ACTIVE_SESSION_BYTES);
-    if (!persisted)
+    if (!ran)
+        warnSessionFile(`persistInjectionMarks:unavailable:${active.projectRoot}`, 'Golden Rule injection marks could not be persisted because the session state could not be locked/read; the rules may be sent again.');
+    else if (!validated)
+        warnSessionFile(`persistInjectionMarks:invalid:${active.projectRoot}`, 'Golden Rule injection marks were rejected by working-set validation; the rules may be sent again.');
+    else if (!persisted)
         warnSessionFile(`persistInjectionMarks:${active.projectRoot}`, 'Golden Rule injection marks were not persisted; the rules may be sent again.');
 }
 // Tool output (stdout / file contents) is not user or assistant speech: intent
@@ -5621,6 +5655,24 @@ export function isReadOnlyInspectionTool(name) {
 }
 export function isSubagentTool(name) {
     return SUBAGENT_TOOLS.has(name);
+}
+/**
+ * Whether a hook event comes from a subagent. A subagent shares its parent's
+ * session id, so a missed signal lets it take the only copy of a changed rule
+ * and the main agent never sees it. Every field the hosts are known to send is
+ * consulted; a false positive only costs the main agent one resend, while a
+ * false negative loses a rule.
+ */
+export function isSubagentEvent(event) {
+    if (!event || typeof event !== 'object')
+        return false;
+    if (asString(event.agent_id) ?? asString(event.agentId))
+        return true;
+    if (event.subagent === true || event.is_subagent === true)
+        return true;
+    if (asString(event.parent_tool_use_id) ?? asString(event.parentToolUseId))
+        return true;
+    return !!(asString(event.subagent_type) ?? asString(event.subagentType));
 }
 export function isCodeExecTool(name) {
     return CODE_EXEC_TOOLS.has(name);
@@ -5948,6 +6000,12 @@ export function inspectCodeModeExecution(code) {
  * 2,770 characters in the recall baseline.
  */
 export const PREFETCH_MAX_CHARS = 6500;
+/**
+ * The daemon answers at most 6 files per file_touch (FILE_TOUCH_MAX_FILES).
+ * An older daemon's per-file fallback keeps the same cap and names the rest,
+ * so no file disappears silently.
+ */
+export const LEGACY_FILE_TOUCH_MAX_FILES = 6;
 /** One file's governing memories as a plain memories_for_file lookup. */
 function memoriesForFileText(namespace, path, maxChars = PREFETCH_MAX_CHARS, projectRoot) {
     if (!mcpClient)
@@ -6030,6 +6088,23 @@ async function giveBackRequests(namespace, session, requests) {
     }
     catch {
         appendBounded(failedGiveBacks, giveBackKey(namespace, session), requests);
+    }
+}
+/** Settles `requests` on daemon; on failure queues for next touch. */
+async function settleRequests(namespace, session, requests) {
+    if (!mcpClient || requests.length === 0 || !session.session_id)
+        return;
+    try {
+        await mcpClient.callTool('neurostrata_context_plan', {
+            namespace,
+            trigger: 'file_touch',
+            files: [],
+            ...session,
+            settled: requests
+        });
+    }
+    catch {
+        appendBounded(settledPending, giveBackKey(namespace, session), requests);
     }
 }
 /**
@@ -6302,31 +6377,37 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
             failedGiveBacks.delete(retryKey);
         if (settled.length > 0)
             settledPending.delete(retryKey);
-        // A daemon older than file_touch answers as the old planner: the first
-        // file is looked up as a plain memories_for_file call, as before.
+        // A daemon older than file_touch answers as the old planner: each file
+        // is looked up as a plain memories_for_file call, as before.
         if (!Array.isArray(body.files)) {
-            const path = files[0];
-            let entry = { path };
-            try {
-                const text = await memoriesForFileText(namespace, path, PREFETCH_MAX_CHARS, projectRoot);
-                entry = { ...asRecord(JSON.parse(text)), path };
+            const entries = [];
+            for (const path of files.slice(0, LEGACY_FILE_TOUCH_MAX_FILES)) {
+                let entry = { path };
+                try {
+                    const text = await memoriesForFileText(namespace, path, PREFETCH_MAX_CHARS, projectRoot);
+                    entry = { ...asRecord(JSON.parse(text)), path };
+                }
+                catch {
+                    // Shown as a file with nothing found.
+                }
+                entries.push(entry);
             }
-            catch {
-                // Shown as a file with nothing found.
+            for (const path of files.slice(LEGACY_FILE_TOUCH_MAX_FILES)) {
+                entries.push({
+                    path,
+                    not_looked_up: `the daemon answers at most ${LEGACY_FILE_TOUCH_MAX_FILES} files per touch`
+                });
             }
-            body.files = [entry];
+            body.files = entries;
         }
     }
     catch {
         // A stateless call recorded nothing to give back.
         if (!sessionId || !mcpClient)
             return [];
-        // Awaited, briefly: a CLI hook process may exit right after. One that
-        // fails is kept and resent with this session's next file touch.
-        await Promise.race([
-            giveBackRequests(namespace, session, [...retry, requestId]),
-            new Promise((resolve) => setTimeout(resolve, 1000).unref())
-        ]);
+        // Give back directly (daemon owns pending state). On failure it is
+        // queued and resent with this session's next file touch.
+        await giveBackRequests(namespace, session, [...retry, requestId]);
         return [];
     }
     const out = [];
@@ -6362,9 +6443,13 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
                 ...(pending ? { pending: true } : {})
             });
         const snippets = parseRawFileRecallEntries(JSON.stringify(entry), path).map((e) => e.snippet);
-        // A lookup that failed is named: it is not a file with nothing found.
+        // A lookup that failed or was skipped is named: it is not a file with
+        // nothing found.
+        const notLookedUp = asString(entry.not_looked_up);
         const error = asString(entry.error);
-        if (error)
+        if (notLookedUp)
+            snippets.push(`[NeuroStrata] Not looked up for ${path}: ${notLookedUp}. Call neurostrata_memories_for_file for it.`);
+        else if (error)
             snippets.push(`[NeuroStrata] Governing-memory lookup failed for ${path}: ${error.slice(0, 200)}. Call neurostrata_memories_for_file for it.`);
         out.push({
             path,
@@ -6388,7 +6473,7 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
 export async function prefetchMemoriesForFile(namespace, filePath, opts) {
     const [recall] = await prefetchMemoriesForFiles(namespace, [filePath], opts);
     if (recall)
-        confirmPrefetchDelivery(namespace, [recall]);
+        await confirmPrefetchDelivery(namespace, [recall]);
     if (recall && opts?.resolved && recall.label !== recall.path)
         opts.resolved.path = recall.label;
     return recall?.snippets ?? [];
@@ -6418,15 +6503,20 @@ function takePending(namespace, recalls) {
 /**
  * Mark recalls as delivered: their memories were handed to the caller, so
  * the dedup state stays and a later touch of the same file does not
- * re-inject them. A pending touch the guard allowed is settled with the
- * session's next touch.
+ * re-inject them. A pending touch the guard allowed is settled on daemon
+ * (local map only as fallback when daemon call fails).
  */
-export function confirmPrefetchDelivery(namespace, recalls) {
-    for (const t of takePending(namespace, recalls))
-        if (t.pending)
-            appendBounded(settledPending, giveBackKey(namespace, t.session), [
-                t.request
-            ]);
+export async function confirmPrefetchDelivery(namespace, recalls) {
+    const bySession = new Map();
+    for (const t of takePending(namespace, recalls)) {
+        if (!t.pending)
+            continue;
+        const k = giveBackKey(namespace, t.session);
+        const entry = bySession.get(k) ?? [t.session, []];
+        entry[1].push(t.request);
+        bySession.set(k, entry);
+    }
+    await Promise.all([...bySession.values()].map(([session, requests]) => settleRequests(namespace, session, [...new Set(requests)])));
 }
 /**
  * Give back what recalls recorded as sent when they were never delivered
@@ -6645,6 +6735,19 @@ export function extractRepoFilePaths(promptText) {
 // Cached daemon subagent prompt injections keyed by active task id.
 export const cachedTaskInjection = new Map();
 export const cachedSubagentPromptByTask = cachedTaskInjection;
+function opaqueSessionToken(sessionId) {
+    return `sid:${createHash('sha256').update(`neurostrata:session:v1:${sessionId}`).digest('hex').slice(0, 16)}`;
+}
+function sessionMatches(recSession, recSessionToken, activeSessionId) {
+    if (!activeSessionId)
+        return false;
+    if (recSession && recSession === activeSessionId)
+        return true;
+    if (recSessionToken &&
+        recSessionToken === opaqueSessionToken(activeSessionId))
+        return true;
+    return false;
+}
 /**
  * Resolve the active task from the daemon (fail-soft). Caches activeTaskId,
  * activeSessionId and cachedTaskInjection.
@@ -6702,7 +6805,9 @@ withPromptInjection = true) {
                 firstInProgress = rec;
             const claim = asRecord(rec.claim);
             const recSession = asString(rec.session_id) ?? asString(claim.session_id) ?? null;
+            const recSessionToken = asString(rec.session_token) ?? asString(claim.session_token) ?? null;
             const recWorktree = asString(rec.worktree) ?? asString(claim.worktree) ?? null;
+            const sameSession = sessionMatches(recSession, recSessionToken, activeSessionId);
             // Strict specificity: an explicit preference wins, then the current
             // session+worktree, then session, then worktree, then any in_progress.
             // A task owned by another session must never hijack this session.
@@ -6710,11 +6815,11 @@ withPromptInjection = true) {
             if (preferredTaskId && recId === preferredTaskId)
                 rank = 5;
             else if (activeSessionId &&
-                recSession === activeSessionId &&
+                sameSession &&
                 recWorktree &&
                 recWorktree === projectRoot)
                 rank = 4;
-            else if (activeSessionId && recSession === activeSessionId)
+            else if (activeSessionId && sameSession)
                 rank = 3;
             else if (recWorktree && recWorktree === projectRoot)
                 rank = 2;
@@ -6735,15 +6840,22 @@ withPromptInjection = true) {
             const taskId = asString(target.id);
             const claim = asRecord(target.claim);
             const sessionId = asString(target.session_id) ?? asString(claim.session_id) ?? null;
+            const sessionToken = asString(target.session_token) ?? asString(claim.session_token) ?? null;
             const promptInjection = asString(target.subagent_prompt_injection) ?? null;
             if (taskId) {
                 if (!preferredTaskId || taskId === preferredTaskId) {
                     activeTaskId = taskId;
-                    if (!activeSessionId ||
-                        sessionId === activeSessionId ||
-                        preferredTaskId) {
+                    // Never store an opaque token as the active session id; keep the real
+                    // session id for MCP calls. Adopt a raw id only when present
+                    // (non-redacted); preferredTaskId may intentionally switch sessions.
+                    if (sessionId &&
+                        (!activeSessionId ||
+                            sessionId === activeSessionId ||
+                            preferredTaskId)) {
                         activeSessionId = sessionId;
                     }
+                    // When server redacts session_id (null) but provides a matching
+                    // session_token, keep existing activeSessionId unchanged.
                 }
                 cacheInjection(taskId, promptInjection);
             }
@@ -7224,15 +7336,38 @@ export async function sessionContextHandler(event, config) {
         const cycle = await runWorkingSetContextCycle(scope);
         if (!cycle.changed)
             return;
+        let deliveredState = null;
+        let deliveredGoldenFingerprint = null;
+        let deliveredFrameFingerprint = null;
         if (Array.isArray(event.system) && Array.isArray(event.messages)) {
             const state = await loadWorkingSet(scope);
-            const tier0 = renderWorkingSetTier0Prefix(state, active);
-            const delta = renderWorkingSetDeltaFrame(state, active, {
+            // The cycle reloads the parent after loading state; a parent field that
+            // changed in between must not leave us rendering from the stale capture.
+            const reloaded = wsReadParent(scope);
+            const deliveredParent = reloaded.status === 'valid' && reloaded.parent
+                ? sessionOwnParent(reloaded.parent, scope.sessionId)
+                : active;
+            const tier0 = renderWorkingSetTier0Prefix(state, deliveredParent);
+            const delta = renderWorkingSetDeltaFrame(state, deliveredParent, {
                 omitImmortalRules: true
             });
-            upsertWorkingSetSystemPrefix(event.system, tier0.text);
+            const tier0Changed = upsertWorkingSetSystemPrefix(event.system, tier0.text);
             event.messages = projectWorkingSetMessages(event.messages, state).messages;
             upsertWorkingSetMessageTailDelta(event.messages, delta.text);
+            // Persist the golden mark only when this call demonstrably delivered the
+            // tier-0 text that carries the golden rules. A no-op tier-0 insertion must
+            // not record delivery that did not happen (V2 never delivers the full
+            // frame; only tier0 carries golden rules). A manifest-only tier-0 (over
+            // cap) omits rule text, so do not persist a full golden mark for it.
+            if (tier0Changed && !tier0.manifestOnly) {
+                deliveredState = state;
+                // Bind to the exact delivered tier-0 text (not full-frame/reloaded).
+                deliveredGoldenFingerprint = tier0.goldenFingerprint;
+                // The in-memory resend mark must name the frame the cycle comparator
+                // will re-derive from this same reloaded state, not the pre-reload
+                // cycle fingerprint.
+                deliveredFrameFingerprint = renderWorkingSetFrame(state, deliveredParent).fingerprint;
+            }
         }
         else {
             if (!Array.isArray(event.context) &&
@@ -7242,9 +7377,25 @@ export async function sessionContextHandler(event, config) {
             }
             if (!upsertWorkingSetFrame(event, cycle.frame))
                 return;
+            // Bind the persisted mark to the frame actually delivered (cycle.frame).
+            deliveredState = await loadWorkingSet(scope);
+            deliveredGoldenFingerprint =
+                typeof cycle.goldenFingerprint === 'string'
+                    ? cycle.goldenFingerprint
+                    : null;
+            deliveredFrameFingerprint =
+                typeof cycle.fingerprint === 'string' ? cycle.fingerprint : null;
         }
-        sessionEpochState(sessionId).baselineInjectedEpoch = scope.epoch;
-        rememberWorkingSetInjection(scope, cycle.fingerprint);
+        // Record in-memory delivery marks only when this call demonstrably
+        // delivered (a no-op V2 insertion must not claim delivery).
+        if (deliveredState && typeof deliveredFrameFingerprint === 'string') {
+            sessionEpochState(sessionId).baselineInjectedEpoch = scope.epoch;
+            rememberWorkingSetInjection(scope, deliveredFrameFingerprint);
+        }
+        // The frame was delivered: record which rules it carried, or the next
+        // call sends the Golden Rules all over again (#670 P2-6).
+        if (deliveredState && typeof deliveredGoldenFingerprint === 'string')
+            await persistInjectionMarks(scope, deliveredGoldenFingerprint, null, deliveredState);
     }
     catch {
         // Working-set injection is advisory; never block the host context hook.
@@ -7398,14 +7549,212 @@ function consumePendingRecall(meta, target) {
     }
     return shifted;
 }
+/** Strip a git header's quoting and tab-separated timestamp. */
+function cleanPatchPath(value) {
+    const tab = value.indexOf('\t');
+    let path = (tab === -1 ? value : value.slice(0, tab)).trim();
+    if (path.length >= 2 && path.startsWith('"') && path.endsWith('"'))
+        path = path.slice(1, -1);
+    return path;
+}
+/** Strip a unified-diff header path's `a/`/`b/` prefix. Only `---`/`+++`
+ *  header paths carry it: a `*** Update File:` path is literal, so a file
+ *  genuinely named `a/src/x.ts` must keep its prefix. */
+function stripDiffHeaderPrefix(path) {
+    return path.startsWith('a/') || path.startsWith('b/') ? path.slice(2) : path;
+}
+function isPatchSpace(ch) {
+    return ch !== undefined && /\s/u.test(ch);
+}
+/** Index of the first non-space at or after `start`. A per-character scan,
+ *  so adversarial padding costs one step per character, never backtracking. */
+function skipPatchSpaces(value, start) {
+    let i = start;
+    while (i < value.length && isPatchSpace(value[i]))
+        i++;
+    return i;
+}
+/** The path of a `*** Update/Add/Delete File:` or `*** Move to:` line, or
+ *  null when the line is not one. */
+function patchMarkerPath(line) {
+    if (!line.startsWith('***'))
+        return null;
+    let i = skipPatchSpaces(line, 3);
+    if (i === 3)
+        return null;
+    const wordStart = i;
+    while (i < line.length && !isPatchSpace(line[i]))
+        i++;
+    const word = line.slice(wordStart, i);
+    if (word !== 'Update' &&
+        word !== 'Add' &&
+        word !== 'Delete' &&
+        word !== 'Move')
+        return null;
+    const secondStart = skipPatchSpaces(line, i);
+    i = secondStart;
+    while (i < line.length && !isPatchSpace(line[i]) && line[i] !== ':')
+        i++;
+    const second = line.slice(secondStart, i);
+    if (word === 'Move' ? second !== 'to' : second !== 'File')
+        return null;
+    if (line[i] !== ':')
+        return null;
+    i = skipPatchSpaces(line, i + 1);
+    return i < line.length ? line.slice(i) : null;
+}
+/** The path of a `--- ` or `+++ ` diff header line, or null. */
+function diffHeaderPath(line, marker) {
+    if (!line.startsWith(marker))
+        return null;
+    const i = skipPatchSpaces(line, 3);
+    if (i === 3)
+        return null;
+    return i < line.length ? line.slice(i) : null;
+}
+function isUnifiedHunkHeader(line) {
+    return /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?: .*)?$/.test(line);
+}
+function isDiffIndexLine(line) {
+    return /^index [0-9a-f]{4,}\.\.[0-9a-f]{4,}(?: [0-7]{6})?$/.test(line);
+}
+function isDiffGitHeader(line) {
+    if (!line.startsWith('diff --git '))
+        return false;
+    const rest = line.slice('diff --git '.length);
+    const tokens = [];
+    let i = 0;
+    while (i < rest.length) {
+        if (rest[i] === '"') {
+            let j = i + 1;
+            while (j < rest.length && rest[j] !== '"')
+                j++;
+            if (j >= rest.length)
+                return false;
+            tokens.push(rest.slice(i, j + 1));
+            i = j + 1;
+            if (i < rest.length && rest[i] !== ' ')
+                return false;
+        }
+        else {
+            let j = i;
+            while (j < rest.length && rest[j] !== ' ')
+                j++;
+            if (j === i)
+                return false;
+            tokens.push(rest.slice(i, j));
+            i = j;
+        }
+        if (i < rest.length) {
+            if (rest[i] !== ' ')
+                return false;
+            i++;
+            if (i >= rest.length)
+                return false;
+        }
+    }
+    if (tokens.length !== 2)
+        return false;
+    return tokens.every((t) => {
+        const v = t.startsWith('"') && t.endsWith('"') ? t.slice(1, -1) : t;
+        return (v.startsWith('a/') || v.startsWith('b/')) && v.length > 2;
+    });
+}
+function isDiffModeLine(line) {
+    return /^(?:(?:old|new) mode [0-7]{6,}|(?:new|deleted) file mode [0-7]{6,})$/.test(line);
+}
+function isDiffSimilarityLine(line) {
+    return /^(?:similarity|dissimilarity) index (?:100|[1-9]?\d)%$/.test(line);
+}
+function isDiffNameStatusLine(line) {
+    return /^(?:(?:rename|copy) (?:from|to) \S.+)$/.test(line);
+}
+function hasPatchStructure(lines) {
+    return lines.some((line) => isUnifiedHunkHeader(line) ||
+        isDiffGitHeader(line) ||
+        isDiffIndexLine(line) ||
+        isDiffModeLine(line) ||
+        isDiffSimilarityLine(line) ||
+        isDiffNameStatusLine(line));
+}
+/** Lines strictly inside a matched `*** Begin Patch`/`*** End Patch`
+ *  envelope. A Begin while one is already open is ignored, so a second
+ *  unterminated Begin never re-enters the first envelope. Spans are
+ *  disjoint, so marking costs one step per line. */
+function matchedEnvelopeLines(lines) {
+    const inside = new Array(lines.length).fill(false);
+    let open = -1;
+    for (let i = 0; i < lines.length; i++) {
+        if (lines[i] === '*** Begin Patch') {
+            if (open < 0)
+                open = i;
+        }
+        else if (lines[i] === '*** End Patch' && open >= 0) {
+            for (let j = open + 1; j < i; j++)
+                inside[j] = true;
+            open = -1;
+        }
+    }
+    return inside;
+}
 /** Every file a patch names: each `*** Update/Add/Delete File:` header and
- *  `*** Move to:` target, or a unified diff's `--- a/` / `+++ b/` headers. */
+ *  `*** Move to:` target inside a real `*** Begin Patch`/`*** End Patch`
+ *  envelope (exact lines), or a raw patch fragment whose first non-empty line
+ *  is a patch marker and that contains patch structure; or a unified diff's
+ *  paired `--- a/` / `+++ b/` headers anchored by a real `@@` hunk header or
+ *  real diff metadata. Decoys/prose are not mistaken for files. */
 function extractPatchPaths(raw) {
     if (typeof raw !== 'string')
         return [];
-    const paths = [
-        ...raw.matchAll(/^(?:\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to):\s*|---\s+a\/|\+\+\+\s+b\/)([^\r\n]+)/gm)
-    ].map((m) => m[1].trim());
+    const lines = raw.split(/\r?\n/u);
+    const paths = [];
+    const firstNonEmpty = lines.findIndex((l) => l.trim() !== '');
+    const begin = lines.indexOf('*** Begin Patch');
+    const inPatchEnvelope = matchedEnvelopeLines(lines);
+    const rawFragment = begin < 0 &&
+        firstNonEmpty >= 0 &&
+        patchMarkerPath(lines[firstNonEmpty]) !== null &&
+        hasPatchStructure(lines);
+    for (let i = 0; i < lines.length; i++) {
+        if (lines[i] === '*** Begin Patch' || lines[i] === '*** End Patch')
+            continue;
+        const marker = patchMarkerPath(lines[i]);
+        if (marker !== null) {
+            if (inPatchEnvelope[i] || rawFragment) {
+                const path = cleanPatchPath(marker);
+                if (path)
+                    paths.push(path);
+            }
+            continue;
+        }
+        const from = diffHeaderPath(lines[i], '---');
+        const to = i + 1 < lines.length ? diffHeaderPath(lines[i + 1], '+++') : null;
+        if (from === null || to === null)
+            continue;
+        const prev = i > 0 ? lines[i - 1] : '';
+        const next = i + 2 < lines.length ? lines[i + 2] : '';
+        const anchored = isUnifiedHunkHeader(next) ||
+            isDiffGitHeader(prev) ||
+            isDiffIndexLine(prev) ||
+            isDiffModeLine(prev) ||
+            isDiffSimilarityLine(prev) ||
+            isDiffNameStatusLine(prev);
+        if (!anchored)
+            continue;
+        const fromRaw = cleanPatchPath(from);
+        const toRaw = cleanPatchPath(to);
+        // Paired-prefix law: old side carries a/ (or /dev/null), new side b/ (or /dev/null).
+        if (fromRaw.startsWith('b/') || toRaw.startsWith('a/'))
+            continue;
+        const fromPath = stripDiffHeaderPrefix(fromRaw);
+        const toPath = stripDiffHeaderPrefix(toRaw);
+        // `/dev/null` is the absence of a side (an add or a delete), not a file.
+        if (fromPath && fromPath !== '/dev/null')
+            paths.push(fromPath);
+        if (toPath && toPath !== '/dev/null')
+            paths.push(toPath);
+        i++;
+    }
     return [...new Set(paths)].filter(Boolean);
 }
 /** The files a tool call touches: its one path field, else every file its
@@ -7630,10 +7979,19 @@ const executeAfterHandler = async (output, secondArg) => {
             else if (!seen.has(dedupKey)) {
                 let snippets = [];
                 try {
+                    const agentId = asString(event?.agent_id) ??
+                        asString(event?.agentId) ??
+                        (sessionId ? callerSession(sessionId).agentId : undefined);
+                    // The daemon scopes a subagent's context by (top-level session,
+                    // agent): a parent lifecycle reset must clear its child's ledger.
+                    const prefetchSessionId = sessionId
+                        ? callerSession(sessionId).sessionId
+                        : sessionId;
                     snippets = await prefetchMemoriesForFile(config.namespace, fp, {
                         recordLedgerDir: config.projectRoot,
                         resolved,
-                        sessionId
+                        sessionId: prefetchSessionId,
+                        ...(agentId ? { agentId } : {})
                     });
                     // Only mark the path as seen once the prefetch has actually run;
                     // a failed/empty prefetch leaves the path unmarked so a retry
@@ -7816,22 +8174,30 @@ const executeBeforeHandler = async (input) => {
     let recalls = [];
     if (isFileTouchTool(toolName)) {
         const files = extractFilePaths(args, altArgs, input?.input).map((f) => absoluteToolPath(f, agentDirFromCtx(pluginCtx)));
+        const sessionId = hostSessionId ?? activeSessionId;
+        const agentId = sessionId ? callerSession(sessionId).agentId : undefined;
+        // The daemon scopes a subagent's context by (top-level session, agent): a
+        // parent lifecycle reset must clear its child's ledger.
+        const prefetchSessionId = sessionId
+            ? callerSession(sessionId).sessionId
+            : sessionId;
         recalls = await prefetchMemoriesForFiles(config.namespace, files, {
             recordLedgerDir: config.projectRoot,
             projectRoot: config.projectRoot,
             // The guard may yet deny a mutating call.
             pending: isMutatingTool(toolName),
-            sessionId: hostSessionId ?? activeSessionId
+            sessionId: prefetchSessionId,
+            ...(agentId ? { agentId } : {})
         });
     }
     const snippets = recalls.flatMap((r) => r.snippets);
     const block = formatFileTouchRecallBlocks(recalls) || undefined;
     // The call runs: its recall is delivered, and the after-handler need not
     // look these files up again.
-    const delivered = () => {
+    const delivered = async () => {
         if (beforeHandledTouches.size > 256)
             beforeHandledTouches.clear();
-        confirmPrefetchDelivery(config.namespace, recalls);
+        await confirmPrefetchDelivery(config.namespace, recalls);
         for (const r of recalls)
             if (r.path)
                 beforeHandledTouches.add(`${config.namespace}:${r.path}`);
@@ -7843,7 +8209,7 @@ const executeBeforeHandler = async (input) => {
     // Non-mutating file-touch with recalled snippets -> return the recall block.
     if (block && !isMutatingTool(toolName)) {
         enqueuePendingRecall(block, asRecord(input), args);
-        delivered();
+        await delivered();
         return { additionalContext: block, neurostrataContext: block, snippets };
     }
     // Mutating tool guard (fail closed). A provably read-only / verification
@@ -7919,7 +8285,7 @@ const executeBeforeHandler = async (input) => {
         if (!shellExempt)
             bumpMutationsSinceNote(session_id, active_task_id, worktree);
     }
-    delivered();
+    await delivered();
     if (block) {
         enqueuePendingRecall(block, asRecord(input), args);
         return { additionalContext: block, neurostrataContext: block, snippets };
@@ -8136,9 +8502,17 @@ export async function handleHookEvent(event) {
         // lookup, so nothing is recorded as sent.
         if (isFileTouchTool(toolNameRaw) && event.recall_dropped !== true) {
             const files = extractFilePaths(toolInput, undefined, toolInputRaw).map((f) => absoluteToolPath(f, asString(event.cwd) ?? process.cwd()));
+            // The daemon scopes a subagent's context by (top-level session, agent):
+            // a parent lifecycle reset must clear its child's ledger. Canonicalize
+            // only the prefetch args; touchSession stays raw for session-event
+            // stamping/guard paths that must keep raw ids.
+            const canonicalTouch = eventSessionId
+                ? callerSession(eventSessionId, touchSession.agentId)
+                : { sessionId: undefined, agentId: touchSession.agentId };
             // The guard may yet deny a mutating call.
             recalls = await prefetchMemoriesForFiles(config.namespace, files, {
-                ...touchSession,
+                sessionId: canonicalTouch.sessionId,
+                ...(canonicalTouch.agentId ? { agentId: canonicalTouch.agentId } : {}),
                 pending: isMutatingTool(toolNameRaw)
             });
         }
@@ -8237,7 +8611,7 @@ export async function handleHookEvent(event) {
             if (!shellExempt)
                 bumpMutationsSinceNote(session_id, active_task_id, worktree);
         }
-        confirmPrefetchDelivery(config.namespace, recalls);
+        await confirmPrefetchDelivery(config.namespace, recalls);
         return {
             ...(recallBlock ? { systemMessage: recallBlock } : {}),
             hookSpecificOutput: {
@@ -8639,7 +9013,7 @@ export async function watchOpenCodeSessions(stream, folder) {
                 rememberStartHandoffs(body, result);
             })
                 .catch((err) => {
-                console.error("neurostrata: session event report failed:", err);
+                console.error('neurostrata: session event report failed:', err);
             });
         }
     }
