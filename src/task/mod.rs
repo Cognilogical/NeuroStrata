@@ -9598,15 +9598,16 @@ impl OldPluginWarnings {
     /// True the first time a namespace gets the call an older plugin sends
     /// when it wants the prompt block: `status: "in_progress"` with
     /// `include_prompt_injection` left out, answered with at least one row.
-    /// Current plugins always send the argument.
+    /// Current plugins always send the argument. An explicit null is not
+    /// "left out": a client that sends it knows the argument.
     fn due(
         &self,
-        prompt_injection_arg: Option<bool>,
+        prompt_injection_left_out: bool,
         namespace: &str,
         status: Option<Status>,
         rows: usize,
     ) -> bool {
-        prompt_injection_arg.is_none()
+        prompt_injection_left_out
             && status == Some(Status::InProgress)
             && rows > 0
             && self
@@ -9690,11 +9691,11 @@ async fn task_list_with_warnings(
     // that needs the brief (a plugin building a subagent's prompt) asks for
     // it. With many tasks in progress, building it outlasts a hook's time
     // limit.
-    let prompt_injection_arg = match optional_bool(&args, "include_prompt_injection") {
-        Ok(v) => v,
+    let include_prompt_injection = match optional_bool(&args, "include_prompt_injection") {
+        Ok(v) => v.unwrap_or(false),
         Err(e) => return e,
     };
-    let include_prompt_injection = prompt_injection_arg.unwrap_or(false);
+    let prompt_injection_left_out = args.get("include_prompt_injection").is_none();
 
     // Task rows only: the listing and the blocker statuses both read tasks and
     // nothing else, and listing the whole namespace grew the daemon ~100 MB per
@@ -9754,9 +9755,14 @@ async fn task_list_with_warnings(
         });
     }
 
-    if warnings.due(prompt_injection_arg, &namespace, status_filter, tasks.len()) {
+    if warnings.due(
+        prompt_injection_left_out,
+        &namespace,
+        status_filter,
+        tasks.len(),
+    ) {
         tracing::warn!(
-            namespace = %namespace,
+            namespace = ?namespace,
             "{}",
             OLD_PLUGIN_WARNING
         );
@@ -31516,9 +31522,15 @@ exit 0
         explicit_false["include_prompt_injection"] = json!(false);
         let mut explicit_true = old_call.clone();
         explicit_true["include_prompt_injection"] = json!(true);
+        let mut explicit_null = old_call.clone();
+        explicit_null["include_prompt_injection"] = Value::Null;
+        let mut wrong_type = old_call.clone();
+        wrong_type["include_prompt_injection"] = json!("true");
         let quiet = task_list_with_warnings(explicit_false, store.clone(), &warnings).await;
         for args in [
             explicit_true,
+            explicit_null,
+            wrong_type,
             json!({ "namespace": "MyProj" }),
             json!({ "namespace": "MyProj", "status": "open" }),
             json!({ "namespace": "MyProj", "status": "in_progress", "query": "no such task" }),
@@ -31529,6 +31541,11 @@ exit 0
 
         let warned = task_list_with_warnings(old_call.clone(), store.clone(), &warnings).await;
         assert_eq!(logged(), 1, "{}", logs.text());
+        assert!(
+            logs.text().contains(r#"namespace="MyProj""#),
+            "{}",
+            logs.text()
+        );
         assert_eq!(warned, quiet, "the reply does not change");
         task_list_with_warnings(old_call, store.clone(), &warnings).await;
         assert_eq!(logged(), 1, "once per namespace: {}", logs.text());
@@ -31680,7 +31697,8 @@ exit 0
         let padded = listed(&store, json!({ "namespace": "MyProj", "query": " comma " })).await;
         assert_eq!(listed_ids(&padded), vec!["MyProj-bbbb"]);
 
-        // A blocker the query does not match still blocks.
+        // A blocker the query does not match still blocks: the same query
+        // found MyProj-bbbb just above, without `ready`.
         let blocked = listed(
             &store,
             json!({ "namespace": "MyProj", "query": "comma", "ready": true }),
