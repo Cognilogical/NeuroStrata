@@ -5673,6 +5673,141 @@ mod tests {
         assert!(!state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
     }
 
+    /// One client's two routes into the ledger, over a real store with one
+    /// rule on `src/a.rs`, in a daemon whose base principal is `admin`, which
+    /// accepts the principal the header names. `who: None` sends no header.
+    struct LedgerRoutes {
+        state: AppState,
+        _base: crate::test_support::BasePrincipal,
+    }
+
+    impl LedgerRoutes {
+        async fn new(tag: &str) -> Self {
+            let root = scratch_root(tag);
+            std::fs::create_dir_all(&root).unwrap();
+            let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+                crate::store::LadybugStore::for_testing(root.join("db"), 8)
+                    .expect("open the store"),
+            );
+            store.init("ns").await.expect("init the namespace");
+            let rule = crate::traits::MemoryPayload {
+                content: "rule a".to_string(),
+                user_id: "test".to_string(),
+                memory_type: "rule".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: serde_json::json!({"governs": ["src/a.rs"]}),
+            };
+            store
+                .upsert("ns", "rule:a", vec![0.1; 8], rule)
+                .await
+                .expect("seed the rule");
+            let state = state_with_store(&root, vec![], store).await;
+            Self {
+                state,
+                _base: crate::test_support::base_principal("admin"),
+            }
+        }
+
+        fn headers(who: Option<&'static str>) -> axum::http::HeaderMap {
+            let mut headers = axum::http::HeaderMap::new();
+            if let Some(who) = who {
+                headers.insert(
+                    "x-neurostrata-principal",
+                    axum::http::HeaderValue::from_static(who),
+                );
+            }
+            headers
+        }
+
+        /// A start of session `s1` for `reason`, over POST /session/event.
+        async fn report(&self, who: Option<&'static str>, reason: &str) {
+            let event = serde_json::json!({
+                "namespace": "ns", "session_id": "s1", "folder": "/elsewhere",
+                "kind": "start", "reason": reason, "recall_only": true
+            });
+            let _ = handle_http_session_event(
+                State(self.state.clone()),
+                Self::headers(who),
+                Json(event),
+            )
+            .await;
+        }
+
+        /// The ids one file touch of session `s1` sends, over POST /mcp.
+        async fn touch(&self, who: Option<&'static str>) -> Vec<String> {
+            let call = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": "neurostrata_context_plan", "arguments": {
+                        "namespace": "ns", "trigger": "file_touch",
+                        "files": ["src/a.rs"], "session_id": "s1"
+                    }
+                }
+            });
+            let reply = handle_mcp(State(self.state.clone()), Self::headers(who), Json(call)).await;
+            let body = axum::body::to_bytes(reply.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let text = reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("a tool reply: {reply}"));
+            let plan: serde_json::Value = serde_json::from_str(text).unwrap();
+            plan["files"][0]["memories"]
+                .as_array()
+                .unwrap_or_else(|| panic!("the file's memories: {plan}"))
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().to_string())
+                .collect()
+        }
+    }
+
+    /// One principal's calls and reports share what a session received, and
+    /// another named principal's calls with the same session id neither use
+    /// it nor change it.
+    #[tokio::test]
+    async fn a_session_id_is_shared_by_both_routes_of_one_principal_only() {
+        let routes = LedgerRoutes::new("ledger-per-principal").await;
+        let (alice, bob) = (Some("alice"), Some("bob"));
+        routes.report(alice, "startup").await;
+        assert_eq!(routes.touch(alice).await, ["rule:a"], "first touch");
+        assert!(routes.touch(alice).await.is_empty(), "alice has it");
+        assert_eq!(routes.touch(bob).await, ["rule:a"], "bob never got it");
+        assert!(routes.touch(bob).await.is_empty(), "bob has it");
+
+        routes.report(bob, "clear").await;
+        assert!(routes.touch(alice).await.is_empty(), "alice did not clear");
+        assert_eq!(routes.touch(bob).await, ["rule:a"], "bob's clear was used");
+
+        routes.report(alice, "clear").await;
+        assert_eq!(
+            routes.touch(alice).await,
+            ["rule:a"],
+            "alice's clear was used"
+        );
+    }
+
+    /// A client that sends the principal header on only one of its two
+    /// routes still gets its memories again after a clear; a resume keeps
+    /// them.
+    #[tokio::test]
+    async fn a_clear_reaches_file_touch_when_only_one_route_names_a_principal() {
+        let alice = Some("alice");
+        for (tag, calls, reports) in [
+            ("ledger-header-on-calls", alice, None),
+            ("ledger-header-on-reports", None, alice),
+        ] {
+            let routes = LedgerRoutes::new(tag).await;
+            routes.report(reports, "startup").await;
+            assert_eq!(routes.touch(calls).await, ["rule:a"], "{tag}: first touch");
+            routes.report(reports, "resume").await;
+            assert!(routes.touch(calls).await.is_empty(), "{tag}: a resume");
+            routes.report(reports, "clear").await;
+            assert_eq!(routes.touch(calls).await, ["rule:a"], "{tag}: a clear");
+        }
+    }
+
     /// #766 P2-2: the route derives the principal from the transport only.
     /// The body names a session that holds a live claim, but the caller is
     /// anonymous with no session-file evidence: if the handler read the
