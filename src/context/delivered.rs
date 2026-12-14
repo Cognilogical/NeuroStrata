@@ -70,6 +70,15 @@ pub struct OnceOnlyPlan<'a> {
     pub keys: Vec<String>,
 }
 
+/// The planned reply scope and give-back bookkeeping for a context reply.
+#[derive(Debug)]
+pub struct ReplyContext {
+    pub scope: SessionScope,
+    pub epoch: u64,
+    pub request: Option<String>,
+    pub pending: bool,
+}
+
 /// Plans which items to show once per context epoch.
 ///
 /// Pure: no ledger writes. Preserves input order, dedupes by id, and
@@ -436,24 +445,62 @@ impl DeliveredLedger {
         &self,
         args: &serde_json::Value,
         namespace: &str,
-    ) -> Option<(SessionScope, u64)> {
+    ) -> Result<Option<ReplyContext>, String> {
         use crate::task::{arg_str, caller_session_id};
-        if args.get("stateless").and_then(serde_json::Value::as_bool) == Some(true) {
-            return None;
+        let pending = args.get("pending").and_then(serde_json::Value::as_bool) == Some(true);
+        let request = arg_str(args, "request_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if pending && request.is_none() {
+            return Err(
+                "pending requires request_id: a pending touch holds its memories back, and only a request id lets them be settled or given back"
+                    .to_string(),
+            );
         }
-        let session = caller_session_id(arg_str(args, "session_id"))?;
+        if args.get("stateless").and_then(serde_json::Value::as_bool) == Some(true) {
+            return Ok(None);
+        }
+        let Some(session) = caller_session_id(arg_str(args, "session_id")) else {
+            return Ok(None);
+        };
         if caller_session_id(arg_str(args, "agent_id")).is_some() {
-            return None;
+            return Ok(None);
         }
         let scope = SessionScope::new(namespace, &session, None);
         // One lock for both: a clear between the check and the epoch would
-        // hand this reply the new context's epoch.
-        let mut inner = self.lock();
-        if !inner.scopes.get(&scope).is_some_and(|s| s.reported) {
-            return None;
+        // hand this reply the new context's epoch. (#758)
+        let epoch = {
+            let mut inner = self.lock();
+            if !inner.scopes.get(&scope).is_some_and(|s| s.reported) {
+                return Ok(None);
+            }
+            inner.begin(&scope, EpochStart::Resume)
+        };
+        match args.get("forget_request") {
+            Some(serde_json::Value::String(r)) if !r.is_empty() => self.forget_request(&scope, r),
+            Some(serde_json::Value::Array(rs)) => {
+                for r in rs
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .filter(|r| !r.is_empty())
+                {
+                    self.forget_request(&scope, r);
+                }
+            }
+            _ => {}
         }
-        let epoch = inner.begin(&scope, EpochStart::Resume);
-        Some((scope, epoch))
+        if let Some(serde_json::Value::Array(settled)) = args.get("settled") {
+            for r in settled.iter().filter_map(serde_json::Value::as_str) {
+                self.settle(&scope, r);
+            }
+        }
+        Ok(Some(ReplyContext {
+            scope,
+            epoch,
+            request,
+            pending,
+        }))
     }
 
     pub fn epoch(&self, scope: &SessionScope) -> u64 {
@@ -631,7 +678,7 @@ mod tests {
     #[test]
     fn open_reply_needs_a_reported_main_session() {
         let l = DeliveredLedger::new(2);
-        let open = |args: serde_json::Value| l.open_reply(&args, "ns");
+        let open = |args: serde_json::Value| l.open_reply(&args, "ns").unwrap();
         // A file touch or a snapshot opens a scope but reports nothing.
         l.begin_epoch(&scope("s1", None), EpochStart::Resume);
         assert!(open(serde_json::json!({"session_id": "s1"})).is_none());
@@ -644,14 +691,53 @@ mod tests {
         ] {
             assert!(open(args).is_none());
         }
-        let (main, epoch) = open(serde_json::json!({"session_id": " s1 "})).unwrap();
-        assert_eq!((&main, epoch), (&scope("s1", None), 1));
+        let lease = open(serde_json::json!({"session_id": " s1 "})).unwrap();
+        assert_eq!(&lease.scope, &scope("s1", None));
+        assert_eq!(lease.epoch, 1);
         // A clear keeps the report; an evicted scope loses it.
-        l.begin_epoch(&main, EpochStart::Clear);
+        l.begin_epoch(&lease.scope, EpochStart::Clear);
         assert!(open(serde_json::json!({"session_id": "s1"})).is_some());
         l.begin_epoch(&scope("s2", None), EpochStart::Resume);
         l.begin_epoch(&scope("s3", None), EpochStart::Resume);
         assert!(open(serde_json::json!({"session_id": "s1"})).is_none());
+    }
+
+    #[test]
+    fn open_reply_pending_without_request_id_is_refused() {
+        let l = DeliveredLedger::new(2);
+        let s = scope("s1", None);
+        l.begin_session_epoch(&s, EpochStart::Resume);
+        let err = l
+            .open_reply(&serde_json::json!({"session_id":"s1","pending":true}), "ns")
+            .unwrap_err();
+        assert!(err.contains("pending requires request_id"));
+    }
+
+    #[test]
+    fn open_reply_applies_forget_and_settle_before_planning() {
+        let l = DeliveredLedger::new(8);
+        let sc = scope("s1", None);
+        l.begin_session_epoch(&sc, EpochStart::Resume);
+        l.record(&sc, Some(l.epoch(&sc)), Some("r1"), true, &keys("m1#a"));
+        assert!(!l.is_delivered(&sc, "m1#a")); // pending
+        let lease = l
+            .open_reply(
+                &serde_json::json!({"session_id":"s1","settled":["r1"]}),
+                "ns",
+            )
+            .unwrap()
+            .expect("lease");
+        assert!(l.is_delivered(&sc, "m1#a"));
+        l.record(&sc, Some(lease.epoch), Some("r2"), false, &keys("m2#b"));
+        let lease2 = l
+            .open_reply(
+                &serde_json::json!({"session_id":"s1","forget_request":"r2"}),
+                "ns",
+            )
+            .unwrap()
+            .expect("lease");
+        assert!(!l.is_delivered(&sc, "m2#b"));
+        let _ = lease2;
     }
 
     #[test]
