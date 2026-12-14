@@ -443,9 +443,9 @@ fn end_object(task: &mut Map<String, Value>, reason: EndReason, at: &str, by: Op
 
 /// Takes the holder off the row: a live `claim` object is ended with
 /// `reason` (and `by`, the caller taking over), and `assignee` and
-/// `session_id` go. `branch` and `worktree` go too when `drop_scope`; the
-/// machine's releasing edges keep them, as on main, and the release
-/// handlers drop them. A row without a `claim` object only loses the fields.
+/// `session_id` go. `branch` and `worktree` go too when `drop_scope`; the ended
+/// claim keeps its own record of them ([`scope_of`]). A row without a `claim`
+/// object only loses the fields.
 pub fn clear_holder(
     task: &mut Map<String, Value>,
     reason: EndReason,

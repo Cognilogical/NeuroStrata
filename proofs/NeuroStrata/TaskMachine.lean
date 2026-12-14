@@ -44,6 +44,8 @@ structure Ctx where
 structure TaskState where
   status : Status
   hasAssignee : Bool
+  /-- A session holds a claim that has not ended. Rust reads this from the stored
+  row (`claim::is_unheld`), which this model does not cover. -/
   hasSession : Bool
   deriving DecidableEq, Repr
 

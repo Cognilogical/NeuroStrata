@@ -244,7 +244,7 @@ pub fn apply(task: &Task, to: Status, ctx: &Ctx) -> Result<Task, TransitionError
             super::claim::EndReason::Released,
             &at,
             None,
-            false,
+            true,
         );
     }
 
