@@ -1111,7 +1111,8 @@ and epoch. `last_injected_fingerprint` persists the same fact across processes.
 
 When `event` carries `Array.isArray(event.system)` and
 `Array.isArray(event.messages)` (OpenCode V2 `SessionContextHook`), the host has
-built both lists anew for this model call. Steps 1 and 3 therefore run on every
+built both lists anew for this model call. A host that stores the edited lists
+and returns copies of them is not supported. Steps 1 and 3 therefore run on every
 call; step 2 runs only when the frame fingerprint changed:
 
 1. **Tier 0 System Prefix**: `upsertWorkingSetSystemPrefix(event.system, tier0.text)`

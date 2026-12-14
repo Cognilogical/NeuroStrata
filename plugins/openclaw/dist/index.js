@@ -4807,7 +4807,10 @@ export function projectWorkingSetMessages(messages, state, options) {
 /**
  * The system parts and messages this plugin added. Only these are ever
  * replaced: text alone cannot tell a block from one that a user pasted or an
- * AGENTS.md quotes.
+ * AGENTS.md quotes. The host must build both lists from its own history for
+ * each model call, as OpenCode does, or hand the same objects back. One that
+ * stores the edited lists and returns copies is not supported: copies are not
+ * recognized, so blocks would pile up.
  */
 const wsOwnBlocks = new WeakSet();
 function wsOwnBlock(block) {
