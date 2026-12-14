@@ -3459,11 +3459,26 @@ pub const MAX_PRP_SPO2_CHAIN_DEPTH: usize = 256;
 /// Pre-flight bound on the upstream reasoner's functional-property joins.
 ///
 /// `Reasoner::reason_full()` implements prp-fp/prp-ifp: it emits `owl:sameAs`
-/// for every pair of values on one functional-property subject, and for every
-/// pair of subjects sharing an inverse-functional-property value. Those cross
-/// products are materialized in full before any inferred cap is consulted, so
-/// a small base can drive O(n^2) allocation. Count the cross products first and
-/// fail closed before constructing the reasoner.
+/// for every ordered pair (reflexive pairs included, so `n^2` for a group of
+/// `n` values) of values on one functional-property subject, and likewise for
+/// every pair of subjects sharing an inverse-functional-property value. Those
+/// cross products are materialized in full before any inferred cap is
+/// consulted, so a small base can drive O(n^2) allocation. Count the cross
+/// products first and fail closed before constructing the reasoner.
+///
+/// Scope of this bound: it counts functional/inverse-functional axioms declared
+/// literally in the base, and gathers each group from explicit base triples whose
+/// predicate entails that property through the base `rdfs:subPropertyOf` /
+/// `owl:equivalentProperty` closure. Not counted here: functional typing the
+/// reasoner derives from other axioms, and `owl:sameAs`-merged values; the
+/// post-materialization inferred cap remains the backstop for those. `n^2` is
+/// exact for the join above, so the boundary check rejects only groups the
+/// reasoner would actually overrun the cap with.
+fn functional_pair_count(n: usize) -> usize {
+    // Saturating: an overflowing group must still compare greater than any cap.
+    n.saturating_mul(n)
+}
+
 fn preflight_functional_cross_product(
     base_triples: &[oxrdf::Triple],
     max_inferred_triples: usize,
@@ -3486,31 +3501,77 @@ fn preflight_functional_cross_product(
 
     // prp-fp joins on (property, subject) and prp-ifp on (property, value).
     // Keying by subject alone would merge distinct properties and over-count.
+    // The reasoner applies prp-spo1/prp-eqp first, so a value asserted on a
+    // sub-property of a functional property joins that property's group:
+    // close the base over rdfs:subPropertyOf / owl:equivalentProperty.
+    let mut supers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut link = |p: &str, q: &str, supers: &mut BTreeMap<String, BTreeSet<String>>| {
+        supers.entry(p.to_owned()).or_default().insert(q.to_owned());
+    };
+    for t in base_triples {
+        let subject = nb_iri(&t.subject);
+        let object = term_named(&t.object).map(|n| n.as_str()).unwrap_or("");
+        // Only IRI property terms participate in the closure; blank nodes and
+        // literals cannot be properties.
+        if subject.is_empty() || object.is_empty() {
+            continue;
+        }
+        match t.predicate.as_str() {
+            RDFS_SUBPROP_OF => link(subject, object, &mut supers),
+            OWL_EQUIV_PROP => {
+                link(subject, object, &mut supers);
+                link(object, subject, &mut supers);
+            }
+            _ => {}
+        }
+    }
+    // Transitive closure; the seen-set bounds each walk by the property count.
+    let props: Vec<String> = supers.keys().cloned().collect();
+    for p in props {
+        let mut stack: Vec<String> = supers
+            .get(&p)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default();
+        let mut seen: BTreeSet<String> = stack.iter().cloned().collect();
+        while let Some(q) = stack.pop() {
+            if let Some(next) = supers.get(&q) {
+                for r in next {
+                    if seen.insert(r.clone()) {
+                        stack.push(r.clone());
+                    }
+                }
+            }
+        }
+        supers.entry(p).or_default().extend(seen);
+    }
+    let entails = |p: &str, q: &str| p == q || supers.get(p).is_some_and(|s| s.contains(q));
+
     let mut values_by_subject: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     let mut subjects_by_value: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     for t in base_triples {
         let p = t.predicate.as_str();
-        if functional.contains(p) {
-            values_by_subject
-                .entry((p.to_owned(), nt_subject(&t.subject)))
-                .or_default()
-                .insert(nt_term(&t.object));
+        for q in &functional {
+            if entails(p, q) {
+                values_by_subject
+                    .entry((q.clone(), nt_subject(&t.subject)))
+                    .or_default()
+                    .insert(nt_term(&t.object));
+            }
         }
-        if inverse_functional.contains(p) {
-            subjects_by_value
-                .entry((p.to_owned(), nt_term(&t.object)))
-                .or_default()
-                .insert(nt_subject(&t.subject));
+        for q in &inverse_functional {
+            if entails(p, q) {
+                subjects_by_value
+                    .entry((q.clone(), nt_term(&t.object)))
+                    .or_default()
+                    .insert(nt_subject(&t.subject));
+            }
         }
     }
 
     let mut total_pairs: usize = 0;
     for groups in [&values_by_subject, &subjects_by_value] {
         for values in groups.values() {
-            let n = values.len();
-            // reasonable's from_join emits ordered (y1,y2) and (y2,y1) plus
-            // reflexive pairs, so the emitted count is n^2, not n*(n-1)/2.
-            total_pairs = total_pairs.saturating_add(n.saturating_mul(n));
+            total_pairs = total_pairs.saturating_add(functional_pair_count(values.len()));
             if total_pairs > max_inferred_triples {
                 return Err(ReasoningMaterializeError::InferredLimitExceeded {
                     max: max_inferred_triples,
