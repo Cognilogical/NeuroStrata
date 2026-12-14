@@ -9666,18 +9666,21 @@ async fn task_list_with_warnings(
         Ok(v) => v.unwrap_or(false),
         Err(e) => return e,
     };
-    let include_done = args
-        .get("include_done")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let ready_only = args.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
+    let include_done = match optional_bool(&args, "include_done") {
+        Ok(v) => v.unwrap_or(false),
+        Err(e) => return e,
+    };
+    let ready_only = match optional_bool(&args, "ready") {
+        Ok(v) => v.unwrap_or(false),
+        Err(e) => return e,
+    };
     // Retired rows are history, and history is not work: the gate does not
     // judge them and the snapshot does not offer them, so the listing does
     // not either. The opt-in shows them, labelled, for the audit.
-    let include_retired = args
-        .get("include_retired")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let include_retired = match optional_bool(&args, "include_retired") {
+        Ok(v) => v.unwrap_or(false),
+        Err(e) => return e,
+    };
     let include_history = match optional_bool(&args, "include_history") {
         Ok(v) => v.unwrap_or(false),
         Err(e) => return e,
@@ -31416,7 +31419,12 @@ exit 0
         assert_eq!(row["status"], "in_progress");
         assert_eq!(row["priority"], json!(1));
         assert_eq!(row["assignee"], "agent-a");
-        assert_eq!(row["session_id"], Value::Null, "redacted: {short}");
+        // `row["session_id"]` would read a missing field as null too.
+        assert_eq!(
+            row.get("session_id"),
+            Some(&Value::Null),
+            "present and redacted: {short}"
+        );
         assert_eq!(row["labels"], json!(["burn"]));
         assert_eq!(row["ready"], json!(false));
         for field in [
@@ -31546,6 +31554,9 @@ exit 0
             ("include_prompt_injection", json!("true"), "true or false"),
             ("include_description", json!("true"), "true or false"),
             ("include_history", json!(1), "true or false"),
+            ("include_done", json!("true"), "true or false"),
+            ("include_retired", json!(1), "true or false"),
+            ("ready", json!("true"), "true or false"),
         ] {
             let mut args = json!({ "namespace": "MyProj" });
             args[key] = value;
@@ -31555,7 +31566,8 @@ exit 0
             );
         }
         let unset = json!({ "namespace": "MyProj", "query": null, "include_history": null,
-            "include_description": null, "include_prompt_injection": null });
+            "include_description": null, "include_prompt_injection": null,
+            "include_done": null, "include_retired": null, "ready": null });
         assert_eq!(
             handle_task_list(unset, store.clone()).await,
             handle_task_list(json!({ "namespace": "MyProj" }), store.clone()).await
@@ -31675,6 +31687,39 @@ exit 0
         )
         .await;
         assert_eq!(blocked["count"], json!(0), "{blocked}");
+    }
+
+    /// Rows from before claims were recorded have the four holder fields and
+    /// no `claim` object, or no task object at all. `query` finds both, and
+    /// matches the description the row would show.
+    #[tokio::test]
+    async fn task_list_query_reads_legacy_rows() {
+        let store = store_with_namespace("MyProj").await;
+        let task = json!({ "status": "in_progress", "assignee": "agent-a",
+            "session_id": "ses_old", "branch": "main", "worktree": "/wt/old",
+            "description": "Drops a trailing comma." });
+        upsert_task_row(&store, "MyProj", "MyProj-aaaa", "old work", task, json!({})).await;
+        upsert_task_row(
+            &store,
+            "MyProj",
+            "MyProj-bbbb",
+            "bare row",
+            Value::Null,
+            json!({}),
+        )
+        .await;
+
+        let hits = listed(
+            &store,
+            json!({ "namespace": "MyProj", "query": "COMMA", "assignee": "agent-a",
+                "include_description": true }),
+        )
+        .await;
+        assert_eq!(listed_ids(&hits), vec!["MyProj-aaaa"]);
+        assert_eq!(hits["tasks"][0]["description"], "Drops a trailing comma.");
+
+        let bare = listed(&store, json!({ "namespace": "MyProj", "query": "bare" })).await;
+        assert_eq!(listed_ids(&bare), vec!["MyProj-bbbb"]);
     }
 
     /// Writes a task row with hand-set top-level metadata, so a test can
