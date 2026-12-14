@@ -179,6 +179,13 @@ fn removed_file_for(kind: WatchEventKind, native: &EventKind, new_path: Option<&
 
 type PendingRenameMap = HashMap<(PathBuf, usize), (PathBuf, tokio::time::Instant)>;
 
+/// Normalize a watched root for identity/comparison. Canonicalize when the
+/// path exists (real watch roots do); fall back to the raw path for synthetic
+/// or already-deleted paths so matching stays best-effort.
+fn normalize_watch_path(path: &Path) -> PathBuf {
+    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Resolve the watched root that contains `path` (choosing the longest
 /// matching root if nested), or `PathBuf::from("/")` when no watched root
 /// contains it -- including when the set is empty (unit tests that construct
@@ -191,9 +198,11 @@ fn containing_watched_root(path: &Path, watched_roots: &Mutex<HashSet<PathBuf>>)
     let roots = watched_roots
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let normalized = normalize_watch_path(path);
     let mut best: Option<PathBuf> = None;
     for root in roots.iter() {
-        if path.starts_with(root)
+        let matches = normalized.starts_with(root) || path.starts_with(root);
+        if matches
             && best
                 .as_ref()
                 .is_none_or(|b| root.as_os_str().len() > b.as_os_str().len())
@@ -210,6 +219,43 @@ fn containing_watched_root(path: &Path, watched_roots: &Mutex<HashSet<PathBuf>>)
 /// is allowed only across overlapping roots, never between unrelated ones.
 fn roots_overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
+}
+
+/// Choose which pending rename a reused tracker id consumes when its exact
+/// `(root, cookie)` key missed. Only candidates whose root overlaps the
+/// destination's root are eligible, and both roots must be registered: the
+/// no-match sentinel from [`containing_watched_root`] is `/`, which prefixes
+/// everything and must not make root scoping vacuous (NF2).
+///
+/// The choice is deterministic (NF1): the most specific (longest) root wins,
+/// then the most recent insertion, then the lexicographically smallest key.
+/// Iteration order of the pending map never decides.
+fn most_specific_overlapping_pending<'a, I>(
+    candidates: I,
+    cookie: usize,
+    watch_root: &Path,
+    registered: &HashSet<PathBuf>,
+) -> Option<(PathBuf, usize)>
+where
+    I: IntoIterator<Item = (&'a (PathBuf, usize), &'a (PathBuf, tokio::time::Instant))>,
+{
+    candidates
+        .into_iter()
+        .filter(|((root, pending_cookie), _)| {
+            *pending_cookie == cookie
+                && roots_overlap(root, watch_root)
+                && registered.contains(root)
+                && registered.contains(watch_root)
+        })
+        .max_by(|((root_a, _), (_, at_a)), ((root_b, _), (_, at_b))| {
+            root_a
+                .as_os_str()
+                .len()
+                .cmp(&root_b.as_os_str().len())
+                .then_with(|| at_a.cmp(at_b))
+                .then_with(|| root_b.cmp(root_a))
+        })
+        .map(|(key, _)| key.clone())
 }
 
 /// Translate one native notification into the normalized core event. Returns
@@ -260,6 +306,12 @@ fn translate_native_event(
         }
         EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
             let resolved_new = path.clone();
+            // Snapshot the registered roots before taking the pending lock:
+            // the fallback root (below) is a sentinel, not a watched root.
+            let registered: HashSet<PathBuf> = watched_roots
+                .lock()
+                .map(|roots| roots.clone())
+                .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
             let paired = match pending_renames.lock() {
                 Ok(mut pending) => event.tracker().and_then(|cookie| {
                     if let Some(pair) = pending.remove(&(watch_root.clone(), cookie)) {
@@ -269,12 +321,23 @@ fn translate_native_event(
                     // is one rename whose two sides land in different
                     // containing roots. Pair a reused tracker id only when the
                     // roots overlap; unrelated roots must never exchange one.
-                    let related = pending
-                        .keys()
-                        .find(|(root, pending_cookie)| {
-                            *pending_cookie == cookie && roots_overlap(root, &watch_root)
-                        })
-                        .cloned();
+                    //
+                    // The choice is deterministic (NF1): HashMap iteration
+                    // order must not decide which pending rename a reused
+                    // cookie consumes. Prefer the most specific (longest)
+                    // overlapping root, then the most recent insertion, then
+                    // the lexicographically smallest key.
+                    //
+                    // Both sides must name a registered root (NF2):
+                    // `containing_watched_root` returns "/" as the no-match
+                    // sentinel, and "/" prefixes everything, so treating it
+                    // as a real root would make root scoping vacuous.
+                    let related = most_specific_overlapping_pending(
+                        pending.iter(),
+                        cookie,
+                        &watch_root,
+                        &registered,
+                    );
                     related.and_then(|key| pending.remove(&key))
                 }),
                 Err(_) => None,
@@ -619,17 +682,18 @@ impl WatchEventSource for NotifyEventSource {
             .watched_roots
             .lock()
             .map_err(|_| "watch roots mutex poisoned".to_string())?;
-        roots.insert(root.to_path_buf());
+        roots.insert(normalize_watch_path(root));
         Ok(())
     }
 
     fn unwatch_root(&self, root: &Path) -> Result<(), String> {
+        let normalized = normalize_watch_path(root);
         let watched = {
             let roots = self
                 .watched_roots
                 .lock()
                 .map_err(|_| "watch roots mutex poisoned".to_string())?;
-            roots.contains(root)
+            roots.contains(&normalized) || roots.contains(root)
         };
         if !watched {
             return Ok(());
@@ -647,6 +711,7 @@ impl WatchEventSource for NotifyEventSource {
             .watched_roots
             .lock()
             .map_err(|_| "watch roots mutex poisoned".to_string())?;
+        roots.remove(&normalized);
         roots.remove(root);
         Ok(())
     }
@@ -2013,18 +2078,28 @@ mod tests {
     /// A symlink destination is an entry, not a folder and not a hole: the
     /// classification reads `symlink_metadata`, so a link to a directory or a
     /// dangling link still marks the rename's old path as a file.
+    ///
+    /// Both unified call sites are covered (C18): `RenameMode::Both` (the
+    /// destination is known) and the paired `From`/`To` path (the destination
+    /// may be absent). The fixture creates the old path, as a real rename
+    /// moves an existing entry, and registers a real watched root instead of
+    /// passing an empty set (N-Q1).
     #[cfg(unix)]
     #[test]
     fn translate_native_rename_classifies_a_symlink_destination_as_an_entry() {
         let dir = tempfile::tempdir().unwrap();
-        let old = dir.path().join("scripts").join("build");
-        let target_dir = dir.path().join("target");
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let old_dir = root.join("scripts");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let old = old_dir.join("build");
+        std::fs::write(&old, "#!/bin/sh\n").unwrap();
+        let target_dir = root.join("target");
         std::fs::create_dir_all(&target_dir).unwrap();
         let link_to_dir = target_dir.join("link-dir");
         std::os::unix::fs::symlink(&target_dir, &link_to_dir).unwrap();
         let dangling = target_dir.join("dangling");
-        std::os::unix::fs::symlink(dir.path().join("missing"), &dangling).unwrap();
-        let roots = Mutex::new(HashSet::new());
+        std::os::unix::fs::symlink(root.join("missing"), &dangling).unwrap();
+        let roots = Mutex::new(HashSet::from([root.clone()]));
         for dest in [&link_to_dir, &dangling] {
             let both = Event {
                 kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
@@ -2033,9 +2108,25 @@ mod tests {
             };
             let pending = Mutex::new(HashMap::new());
             let translated = translate_native_event(&both, &pending, &roots).unwrap();
+            assert_eq!(translated.kind, WatchEventKind::Rename);
             assert!(
                 translated.removed_file,
-                "a symlink destination is an entry: {dest:?}"
+                "a symlink destination is an entry (Both): {dest:?}"
+            );
+
+            let from = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+                .add_path(old.clone())
+                .set_tracker(3);
+            let to = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+                .add_path(dest.clone())
+                .set_tracker(3);
+            assert!(translate_native_event(&from, &pending, &roots).is_some());
+            let paired = translate_native_event(&to, &pending, &roots).unwrap();
+            assert_eq!(paired.kind, WatchEventKind::Rename);
+            assert_eq!(paired.path, old);
+            assert!(
+                paired.removed_file,
+                "a symlink destination is an entry (paired): {dest:?}"
             );
         }
     }
@@ -2096,10 +2187,78 @@ mod tests {
                 .set_tracker(11);
             assert!(translate_native_event(&from, &pending, &roots).is_some());
             let paired = translate_native_event(&to, &pending, &roots).unwrap();
+            let expected_root = containing_watched_root(&new, &roots);
             assert_eq!(paired.kind, WatchEventKind::Rename, "{old:?} -> {new:?}");
             assert_eq!(paired.path, old);
-            assert_eq!(paired.new_path, Some(new));
+            assert_eq!(paired.new_path, Some(new.clone()));
+            assert_eq!(paired.root, expected_root, "{old:?} -> {new:?}");
         }
+    }
+
+    /// NF1: a reused tracker id with candidates in several overlapping roots
+    /// must resolve deterministically to the most specific root, never to
+    /// whichever candidate happens to be visited first.
+    #[test]
+    fn cross_root_pending_selection_prefers_the_most_specific_root_in_any_order() {
+        let outer = PathBuf::from("/tmp/watch-outer");
+        let inner = outer.join("nested");
+        let deeper = inner.join("deep");
+        let registered = HashSet::from([outer.clone(), inner.clone(), deeper.clone()]);
+        let at = tokio::time::Instant::now();
+        let candidates = vec![
+            ((outer.clone(), 7), (outer.join("old-outer.rs"), at)),
+            ((inner.clone(), 7), (inner.join("old-inner.rs"), at)),
+            ((deeper.clone(), 7), (deeper.join("old-deep.rs"), at)),
+        ];
+        let expected = Some((deeper, 7));
+        // Every visitation order must agree; least-specific-first is the one a
+        // first-match implementation would fail.
+        for order in [[0usize, 1, 2], [2, 1, 0], [1, 0, 2], [0, 2, 1]] {
+            let view: Vec<_> = order
+                .iter()
+                .map(|&i| (&candidates[i].0, &candidates[i].1))
+                .collect();
+            assert_eq!(
+                most_specific_overlapping_pending(view, 7, &outer, &registered),
+                expected.clone(),
+                "order {order:?}"
+            );
+        }
+    }
+
+    /// NF2: "/" is the no-match sentinel from `containing_watched_root`, not a
+    /// root that contains every path. A side outside all watched roots must
+    /// not pair with a side inside one.
+    #[test]
+    fn translate_native_rename_does_not_pair_across_the_unmatched_root_sentinel() {
+        let root = PathBuf::from("/tmp/watch-real");
+        let outside = PathBuf::from("/elsewhere/outside");
+        let roots = Mutex::new(HashSet::from([root.clone()]));
+
+        // From outside, To inside: the To event is a create, not a rename.
+        let pending = Mutex::new(HashMap::new());
+        let from_outside = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+            .add_path(outside.join("old.rs"))
+            .set_tracker(31);
+        assert!(translate_native_event(&from_outside, &pending, &roots).is_some());
+        let to_inside = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+            .add_path(root.join("new.rs"))
+            .set_tracker(31);
+        let translated = translate_native_event(&to_inside, &pending, &roots).unwrap();
+        assert_eq!(translated.kind, WatchEventKind::Create);
+        assert!(translated.new_path.is_none());
+
+        // From inside, To outside: likewise a create at the outside path.
+        let pending = Mutex::new(HashMap::new());
+        let from_inside = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+            .add_path(root.join("old.rs"))
+            .set_tracker(32);
+        assert!(translate_native_event(&from_inside, &pending, &roots).is_some());
+        let to_outside = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+            .add_path(outside.join("new.rs"))
+            .set_tracker(32);
+        let translated = translate_native_event(&to_outside, &pending, &roots).unwrap();
+        assert_eq!(translated.kind, WatchEventKind::Create);
     }
 
     /// F4: a translated cross-root rename must reach the core with both roots

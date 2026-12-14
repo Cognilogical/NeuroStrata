@@ -332,7 +332,7 @@ jobs:
         with:
           # .nvmrc pins one exact Node release so the dist drift check always
           # runs on the same toolchain; every plugin package declares
-          # engines >=22.0.0.
+          # engines >=22.13.0 (the floor the locked toolchain needs).
           node-version-file: '.nvmrc'
           cache: 'npm'
           cache-dependency-path: plugins/*/package-lock.json

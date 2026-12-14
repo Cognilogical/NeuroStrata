@@ -513,7 +513,10 @@ them `handed_over`.
 end and compaction to `POST /session/event` (`src/task/session_events.rs`).
 End writes a handoff note on each task the session holds (status, an excerpt
 of the last assistant message, the paths the session looked up) and ends its
-claims; compaction writes the note and keeps the claims. A start that names
+claims; compaction writes the note and keeps the claims. The looked-up paths
+are whitespace-free and path-shaped only: a spaced path is omitted on purpose
+so the single-line label cannot carry planted prose, and stays available in
+the originating tool result and the raw session record. A start that names
 the session it replaces (`replaces`; on `/clear` the plugin can tell) moves
 that session's claims in the folder to the new session, keeping the agent id.
 A claim the old session's own end closed moves only within

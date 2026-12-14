@@ -148,24 +148,19 @@ const RULING_MARKERS: &[&str] = &[
 /// ("no need to rerun", not "no need to worry").
 const RULING_MARKERS_NEEDING_ACTION: &[&str] = &["no need to"];
 
-/// Markers that attribute a ruling to an owner or an explicit decision, as
-/// opposed to markers that only record the absence of work ("skip the",
-/// "don't bother"). The ruling nudge cites an owner only when one is named.
+/// Markers that attribute a ruling to an owner, as opposed to markers that
+/// record a decision without saying who made it ("decided", "out of scope",
+/// "won't fix") or only the absence of work ("skip the", "don't bother"). The
+/// ruling nudge cites an owner only when one is actually named (#712 P2-1).
 const RULING_OWNER_MARKERS: &[&str] = &[
-    "decided",
-    "out of scope",
-    "reply only",
-    "won't fix",
-    "filed #",
     "owner ok",
     "owner:",
-    "deferred until",
     "owner said",
     "owner ruled",
     "owner wants",
 ];
 
-/// Whether the text attributes its ruling to an owner (or an explicit decision).
+/// Whether the text attributes its ruling to an owner.
 pub fn names_an_owner(text: &str) -> bool {
     let text = plain_apostrophes(text);
     RULING_OWNER_MARKERS
@@ -330,9 +325,37 @@ mod tests {
     #[test]
     fn owner_markers_are_attributed_but_skip_markers_are_not() {
         assert!(names_an_owner("Owner: skip the rerun"));
-        assert!(names_an_owner("we decided to drop it"));
         assert!(!names_an_owner("skip the rerun"));
         assert!(!names_an_owner("don't bother"));
+    }
+
+    /// #712 P2-1: a decision marker that names no owner must not attribute the
+    /// ruling to one -- the nudge would invent an owner to supersede.
+    #[test]
+    fn decision_markers_without_an_owner_do_not_attribute_one() {
+        for note in [
+            "we decided to drop it",
+            "out of scope for now",
+            "reply only",
+            "won't fix",
+            "filed #123",
+            "deferred until Friday",
+        ] {
+            assert!(!names_an_owner(note), "{note:?} names no owner");
+        }
+    }
+
+    /// #712 P2-5: the positive branch is the half the negative cases cannot pin.
+    #[test]
+    fn owner_markers_attribute_the_ruling_to_the_owner() {
+        for note in [
+            "the owner ruled: drop it",
+            "owner ok with the change",
+            "owner wants it gone",
+            "owner said to skip",
+        ] {
+            assert!(names_an_owner(note), "{note:?} names the owner");
+        }
     }
 
     #[test]
