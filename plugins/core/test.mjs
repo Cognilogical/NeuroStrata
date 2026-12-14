@@ -14618,6 +14618,34 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
     }
   })
 
+  it('a report keeps its occurred_at when it is sent, queued and sent again', async () => {
+    const d = await daemon(503)
+    const root = folder()
+    try {
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      await client.sendSessionEvent(report('end', 'ses-a'), root)
+      const [queued] = pendingOf(root)
+      assert.equal(await client.flushSessionEvents(root), false)
+      assert.deepEqual(pendingOf(root), [queued])
+      d.state.status = 200
+      assert.equal(await client.flushSessionEvents(root), true)
+      const first = d.reports[0].occurred_at
+      assert.equal(typeof first, 'string')
+      assert.equal(queued.body.occurred_at, first)
+      assert.deepEqual(
+        d.reports.map((r) => r.occurred_at),
+        [first, first, first]
+      )
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('a report the daemon failed stays, the ones it took leave', async () => {
     const d = await daemon(200)
     const root = folder()
