@@ -1676,18 +1676,30 @@ fn build_task_payload(
     (payload, redactions)
 }
 
-async fn write_task_row(
-    store: &Arc<dyn VectorStore>,
-    emb: &Arc<dyn Embedder>,
-    namespace: &str,
-    id: &str,
-    content: &str,
-    user_id: &str,
-    agent_name: Option<&str>,
+struct TaskWrite<'a> {
+    store: &'a Arc<dyn VectorStore>,
+    emb: &'a Arc<dyn Embedder>,
+    namespace: &'a str,
+    content: &'a str,
+    user_id: &'a str,
+    agent_name: Option<&'a str>,
     task_meta: Map<String, Value>,
     top_level: Map<String, Value>,
-    surface: &str,
-) -> Result<(MemoryPayload, usize), String> {
+    surface: &'a str,
+}
+
+async fn write_task_row(write: TaskWrite<'_>, id: &str) -> Result<(MemoryPayload, usize), String> {
+    let TaskWrite {
+        store,
+        emb,
+        namespace,
+        content,
+        user_id,
+        agent_name,
+        task_meta,
+        top_level,
+        surface,
+    } = write;
     if let Some(rejection) = scan_task_row_payload(
         content, user_id, agent_name, &task_meta, &top_level, surface,
     ) {
@@ -1712,18 +1724,18 @@ async fn write_task_row(
 }
 
 /// Allocates a collision-free id and writes the task.
-#[allow(clippy::too_many_arguments)]
-async fn store_new_task(
-    store: &Arc<dyn VectorStore>,
-    emb: &Arc<dyn Embedder>,
-    namespace: &str,
-    content: &str,
-    user_id: &str,
-    agent_name: Option<&str>,
-    task_meta: Map<String, Value>,
-    top_level: Map<String, Value>,
-    surface: &str,
-) -> Result<(String, MemoryPayload), String> {
+async fn store_new_task(write: TaskWrite<'_>) -> Result<(String, MemoryPayload), String> {
+    let TaskWrite {
+        store,
+        emb,
+        namespace,
+        content,
+        user_id,
+        agent_name,
+        task_meta,
+        top_level,
+        surface,
+    } = write;
     // Judge the assembled payload before the schema init below: a refused
     // creation must not leave a freshly initialized namespace behind.
     if let Some(rejection) = scan_task_row_payload(
@@ -1745,7 +1757,18 @@ async fn store_new_task(
         )
     })?;
     let (payload, _redactions) = write_task_row(
-        store, emb, namespace, &id, content, user_id, agent_name, task_meta, top_level, surface,
+        TaskWrite {
+            store,
+            emb,
+            namespace,
+            content,
+            user_id,
+            agent_name,
+            task_meta,
+            top_level,
+            surface,
+        },
+        &id,
     )
     .await?;
     Ok((id, payload))
@@ -7242,17 +7265,17 @@ pub async fn task_create_with_delivery(
         top_level.insert("contained_by".to_string(), json!([parent]));
     }
 
-    match store_new_task(
-        &store,
-        &emb,
-        &namespace,
-        &title,
-        &user_id,
-        agent_name.as_deref(),
+    match store_new_task(TaskWrite {
+        store: &store,
+        emb: &emb,
+        namespace: &namespace,
+        content: &title,
+        user_id: &user_id,
+        agent_name: agent_name.as_deref(),
         task_meta,
         top_level,
-        "task_create",
-    )
+        surface: "task_create",
+    })
     .await
     {
         Ok((id, mut payload)) => {
@@ -11972,17 +11995,17 @@ pub async fn handle_bootstrap(
     if let Some(desc) = &project_description {
         task_meta.insert("description".to_string(), json!(desc));
     }
-    let (task_id, _) = match store_new_task(
-        &store,
-        &emb,
-        &namespace,
-        title,
-        "unknown",
-        Some("neurostrata-bootstrap"),
+    let (task_id, _) = match store_new_task(TaskWrite {
+        store: &store,
+        emb: &emb,
+        namespace: &namespace,
+        content: title,
+        user_id: "unknown",
+        agent_name: Some("neurostrata-bootstrap"),
         task_meta,
-        Map::new(),
-        "task_bootstrap",
-    )
+        top_level: Map::new(),
+        surface: "task_bootstrap",
+    })
     .await
     {
         Ok(found) => found,
@@ -12026,17 +12049,17 @@ pub async fn handle_bootstrap(
             "description".to_string(),
             json!("No git detected. Find the ONE step every unit of work must pass to leave this project (CMS publish, render submission, publish script, review approval), wire `neurostrata-mcp task gate <ns> --strict` into it, and record the choice with neurostrata_add_memory (memory_type: rule)."),
         );
-        match store_new_task(
-            &store,
-            &emb,
-            &namespace,
-            gp_title,
-            "unknown",
-            Some("neurostrata-bootstrap"),
-            gp_meta,
-            Map::new(),
-            "task_bootstrap",
-        )
+        match store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb,
+            namespace: &namespace,
+            content: gp_title,
+            user_id: "unknown",
+            agent_name: Some("neurostrata-bootstrap"),
+            task_meta: gp_meta,
+            top_level: Map::new(),
+            surface: "task_bootstrap",
+        })
         .await
         {
             Ok((id, _)) => tasks_created.push(json!({ "id": id, "title": gp_title })),
@@ -13798,17 +13821,17 @@ async fn new_setup_task(
     if let Some(d) = description {
         task_meta.insert("description".to_string(), json!(d));
     }
-    store_new_task(
+    store_new_task(TaskWrite {
         store,
         emb,
         namespace,
-        title,
-        "unknown",
-        None,
+        content: title,
+        user_id: "unknown",
+        agent_name: None,
         task_meta,
-        Map::new(),
-        "task_setup",
-    )
+        top_level: Map::new(),
+        surface: "task_setup",
+    })
     .await
 }
 
@@ -14382,16 +14405,18 @@ pub async fn import_beads(
             continue;
         };
         let (_, redactions) = write_task_row(
-            &store,
-            &emb,
-            namespace,
+            TaskWrite {
+                store: &store,
+                emb: &emb,
+                namespace,
+                content: &p.title,
+                user_id: p.created_by.as_deref().unwrap_or("unknown"),
+                agent_name: Some("beads-import"),
+                task_meta,
+                top_level: Map::new(),
+                surface: "task_import",
+            },
             id,
-            &p.title,
-            p.created_by.as_deref().unwrap_or("unknown"),
-            Some("beads-import"),
-            task_meta,
-            Map::new(),
-            "task_import",
         )
         .await?;
         summary.redactions += redactions;
@@ -30942,17 +30967,17 @@ exit 0
         task_meta.insert("spawned_from".to_string(), json!(parent));
         task_meta.insert("follow_up_staged".to_string(), json!(true));
         task_meta.insert("status".to_string(), json!("done"));
-        let (child, _) = store_new_task(
-            &store,
-            &emb(),
-            "MyProj",
-            "legacy parked child",
-            "unknown",
-            None,
+        let (child, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "legacy parked child",
+            user_id: "unknown",
+            agent_name: None,
             task_meta,
-            Map::new(),
-            "test_follow_up",
-        )
+            top_level: Map::new(),
+            surface: "test_follow_up",
+        })
         .await
         .expect("a legacy parked child");
         assert_eq!(status_of(&store, "MyProj", &child).await, Status::Done);
@@ -30988,17 +31013,17 @@ exit 0
         task_meta.insert("spawned_from".to_string(), json!(parent2));
         task_meta.insert("follow_up_staged".to_string(), json!(true));
         task_meta.insert("status".to_string(), json!("done"));
-        let (child2, _) = store_new_task(
-            &store,
-            &emb(),
-            "MyProj",
-            "still owned child",
-            "unknown",
-            None,
+        let (child2, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "still owned child",
+            user_id: "unknown",
+            agent_name: None,
             task_meta,
-            Map::new(),
-            "test_follow_up",
-        )
+            top_level: Map::new(),
+            surface: "test_follow_up",
+        })
         .await
         .expect("a still owned child");
         let pass = activate_legacy_staged_follow_ups(&store).await;
@@ -31016,17 +31041,17 @@ exit 0
         task_meta.insert("follow_up_staged".to_string(), json!(true));
         let mut top_level = Map::new();
         top_level.insert("related_to".to_string(), json!([parent]));
-        let (child, _) = store_new_task(
-            &store,
-            &emb(),
-            "MyProj",
-            "uncommitted child",
-            "unknown",
-            None,
+        let (child, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "uncommitted child",
+            user_id: "unknown",
+            agent_name: None,
             task_meta,
             top_level,
-            "test_follow_up",
-        )
+            surface: "test_follow_up",
+        })
         .await
         .expect("a follow-up row can be staged");
 
@@ -31084,17 +31109,17 @@ exit 0
         let mut task_meta = Map::new();
         task_meta.insert("spawned_from".to_string(), json!(parent));
         task_meta.insert("follow_up_staged".to_string(), json!(true));
-        let (child, _) = store_new_task(
-            &store,
-            &emb(),
-            "MyProj",
-            "staged child",
-            "unknown",
-            None,
+        let (child, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "staged child",
+            user_id: "unknown",
+            agent_name: None,
             task_meta,
-            Map::new(),
-            "test_follow_up",
-        )
+            top_level: Map::new(),
+            surface: "test_follow_up",
+        })
         .await
         .expect("staged child");
         let before = store
@@ -35634,17 +35659,17 @@ exit 0
         meta.insert("spawned_from".to_string(), json!(parent));
         meta.insert("follow_up_staged".to_string(), json!(true));
         meta.insert("status".to_string(), json!("done"));
-        let (child, _) = store_new_task(
-            &store,
-            &emb(),
-            "MyProj",
-            "staged child",
-            "unknown",
-            None,
-            meta,
-            Map::new(),
-            "task_follow_up",
-        )
+        let (child, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "staged child",
+            user_id: "unknown",
+            agent_name: None,
+            task_meta: meta,
+            top_level: Map::new(),
+            surface: "task_follow_up",
+        })
         .await
         .expect("staged child");
         let before = payload_rows(&store, "MyProj").await;
@@ -35674,17 +35699,17 @@ exit 0
         let parent = create_task(&store, "MyProj", "parent", 2).await;
         let mut meta = Map::new();
         meta.insert("spawned_from".to_string(), json!(parent));
-        let (child, _) = store_new_task(
-            &store,
-            &emb(),
-            "MyProj",
-            "legacy child",
-            "unknown",
-            None,
-            meta,
-            Map::new(),
-            "task_follow_up",
-        )
+        let (child, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "legacy child",
+            user_id: "unknown",
+            agent_name: None,
+            task_meta: meta,
+            top_level: Map::new(),
+            surface: "task_follow_up",
+        })
         .await
         .expect("legacy child");
         let (_, payload) = store.get("MyProj", &child).await.unwrap().unwrap();
