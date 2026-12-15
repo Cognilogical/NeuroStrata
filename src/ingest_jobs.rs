@@ -219,7 +219,7 @@ impl IngestJobs {
                 // Detached deliberately. tokio::spawn keeps running when its
                 // JoinHandle is dropped, which is what makes a disconnect stop
                 // mattering: the request goes, the walk does not.
-                tokio::spawn(async move {
+                tokio::spawn(crate::store::ladybug::as_current_caller(async move {
                     let reporter: Arc<dyn IngestObserver> =
                         Arc::new(ProgressReporter { tx: tx.clone() });
 
@@ -244,7 +244,7 @@ impl IngestJobs {
                             }
                         }
                     });
-                });
+                }));
 
                 rx
             }

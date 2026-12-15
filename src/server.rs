@@ -245,7 +245,95 @@ pub async fn process_mcp_request(
     .await
 }
 
+/// Names the store caller for a held turn or a busy error: the MCP method,
+/// and for tools/call the tool name, plus the namespace argument if any.
+fn mcp_store_caller(request: &JsonRpcRequest) -> (String, Option<String>) {
+    if request.method != "tools/call" {
+        return (format!("mcp:{}", request.method), None);
+    }
+    let params = request.params.as_ref();
+    let tool = params
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("?");
+    let namespace = params
+        .and_then(|p| p.get("arguments"))
+        .and_then(|a| a.get("namespace"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    (format!("mcp:{tool}"), namespace)
+}
+
+#[cfg(test)]
+mod store_caller_tests {
+    use super::*;
+
+    fn caller_of(request: Value) -> (String, Option<String>) {
+        let request: JsonRpcRequest = serde_json::from_value(request).expect("a request");
+        mcp_store_caller(&request)
+    }
+
+    #[test]
+    fn a_tool_call_is_tagged_with_its_tool_and_namespace_argument() {
+        let (label, namespace) = caller_of(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "neurostrata_search_memory",
+                        "arguments": { "namespace": "alpha", "query": "x" } }
+        }));
+        assert_eq!(label, "mcp:neurostrata_search_memory");
+        assert_eq!(namespace.as_deref(), Some("alpha"));
+    }
+
+    #[test]
+    fn a_tool_call_without_a_namespace_argument_has_none() {
+        let (label, namespace) = caller_of(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "neurostrata_get_snapshot", "arguments": {} }
+        }));
+        assert_eq!(label, "mcp:neurostrata_get_snapshot");
+        assert_eq!(namespace, None);
+    }
+
+    #[test]
+    fn another_method_is_tagged_with_the_method() {
+        let (label, namespace) = caller_of(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list"
+        }));
+        assert_eq!(label, "mcp:tools/list");
+        assert_eq!(namespace, None);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn _with_watch(
+    request: JsonRpcRequest,
+    emb: Arc<dyn Embedder>,
+    store: Arc<dyn VectorStore>,
+    ingests: Arc<crate::ingest_jobs::IngestJobs>,
+    deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
+    bus: Arc<crate::events::ThalamicBus>,
+    watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
+    delivered: crate::context::delivered::DeliveredLedger,
+) -> Value {
+    let (label, namespace) = mcp_store_caller(&request);
+    crate::store::ladybug::with_store_caller(
+        label,
+        namespace,
+        _with_watch_inner(
+            request,
+            emb,
+            store,
+            ingests,
+            deduplication_checker,
+            bus,
+            watch,
+            delivered,
+        ),
+    )
+    .await
+}
+
+async fn _with_watch_inner(
     request: JsonRpcRequest,
     emb: Arc<dyn Embedder>,
     store: Arc<dyn VectorStore>,
@@ -14054,7 +14142,7 @@ async fn handle_search_memory(
                 let store_clone = store.clone();
                 let ns_clone = namespace.to_string();
                 let id_clone = res.id.clone();
-                tokio::spawn(async move {
+                tokio::spawn(crate::store::ladybug::as_current_caller(async move {
                     if let Err(e) = store_clone
                         .increment_access_count(&ns_clone, &id_clone)
                         .await
@@ -14063,7 +14151,7 @@ async fn handle_search_memory(
                             "increment_access_count failed for '{ns_clone}:{id_clone}': {e}"
                         );
                     }
-                });
+                }));
             }
         }
 
@@ -14397,7 +14485,7 @@ async fn handle_search_memory(
                     let store_clone = store.clone();
                     let ns_clone = namespace.to_string();
                     let id_clone = res.id.clone();
-                    tokio::spawn(async move {
+                    tokio::spawn(crate::store::ladybug::as_current_caller(async move {
                         if let Err(e) = store_clone
                             .increment_access_count(&ns_clone, &id_clone)
                             .await
@@ -14406,7 +14494,7 @@ async fn handle_search_memory(
                                 "increment_access_count failed for '{ns_clone}:{id_clone}': {e}"
                             );
                         }
-                    });
+                    }));
                 }
             }
 
