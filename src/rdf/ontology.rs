@@ -1915,13 +1915,6 @@ fn triples_to_dataset(triples: &[oxrdf::Triple]) -> oxrdf::Dataset {
     ds
 }
 
-fn certified_closure(
-    triples: &[oxrdf::Triple],
-    namespace: &str,
-) -> Result<MaterializationCertificate, OntologyPlanError> {
-    certified_closure_with_limit(triples, namespace, 50_000)
-}
-
 fn certified_closure_with_limit(
     triples: &[oxrdf::Triple],
     namespace: &str,
@@ -2184,6 +2177,15 @@ impl OntologyIndex {
         request: &OntologyPlanRequest,
         input: &OntologyPlanInput,
     ) -> Result<OntologyPlanReport, OntologyPlanError> {
+        self.plan_mutation_diff_with_closure_limit(request, input, 50_000)
+    }
+
+    fn plan_mutation_diff_with_closure_limit(
+        &self,
+        request: &OntologyPlanRequest,
+        input: &OntologyPlanInput,
+        max_inferred_triples: usize,
+    ) -> Result<OntologyPlanReport, OntologyPlanError> {
         let base = parse_turtle_triples(&input.base_turtle)?;
         let adds = parse_add_triples(request.add_turtle.as_deref())?;
         let rets = parse_retract_triples(&request.retract_triples)?;
@@ -2196,8 +2198,10 @@ impl OntologyIndex {
         let pre_turtle = triples_to_turtle(&base)?;
         let post_turtle = triples_to_turtle(&post)?;
 
-        let pre_closure = certified_closure(&base, &request.namespace)?;
-        let post_closure = certified_closure(&post, &request.namespace)?;
+        let pre_closure =
+            certified_closure_with_limit(&base, &request.namespace, max_inferred_triples)?;
+        let post_closure =
+            certified_closure_with_limit(&post, &request.namespace, max_inferred_triples)?;
 
         let pre_conclusions: HashSet<String> = pre_closure
             .certificate
@@ -2423,6 +2427,45 @@ mod tests {
             ));
         }
         let err = certified_closure_with_limit(&base, "test/consumer-truncation", 32)
+            .expect_err("a flag-truncated certificate must never escape as success");
+        match err {
+            OntologyPlanError::Reasoning(msg) => {
+                assert_eq!(msg, "OWL-RL materialization truncated: closure incomplete")
+            }
+            other => panic!("expected exact truncation rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_mutation_diff_rejects_truncated_closure() {
+        // F-P2-3: the fail-closed truncation rejection must be reachable from
+        // the real consumer, not only from a direct certificate call. The same
+        // symmetric-property fixture that flag-truncates at a cap of 32 must
+        // make the plan fail instead of returning a partial report.
+        let mut base = String::from(
+            "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+             @prefix ex: <http://ex.org/> .\n\
+             ex:p a owl:SymmetricProperty .\n",
+        );
+        for i in 0..120usize {
+            base.push_str(&format!("ex:s{i} ex:p ex:o{i} .\n"));
+        }
+        let request = OntologyPlanRequest {
+            namespace: "test/ns".to_string(),
+            scenario_id: None,
+            add_turtle: None,
+            retract_triples: Vec::new(),
+            candidate_shacl_turtle: None,
+        };
+        let plan_input = OntologyPlanInput {
+            base_turtle: base,
+            shapes_turtle: None,
+            visible_memory_ids: Vec::new(),
+            visible_file_paths: Vec::new(),
+            visible_action_asks: Vec::new(),
+        };
+        let err = OntologyIndex::empty()
+            .plan_mutation_diff_with_closure_limit(&request, &plan_input, 32)
             .expect_err("a flag-truncated certificate must never escape as success");
         match err {
             OntologyPlanError::Reasoning(msg) => {
