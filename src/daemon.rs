@@ -5822,14 +5822,16 @@ mod tests {
         }
     }
 
-    /// Ending through either route stops suppression on the other, while a
-    /// different named principal's session remains live.
+    /// Ending through either route stops suppression on the other. Resume
+    /// revives only its reporting route, so a mixed-header client safely gets
+    /// the memories again until it reports Resume on the other route too.
     #[tokio::test]
-    async fn an_end_reaches_file_touch_when_only_one_route_names_a_principal() {
+    async fn a_resume_revives_only_its_reporting_route_after_an_end() {
         let alice = Some("alice");
         for (tag, calls, reports) in [
             ("ledger-end-header-on-calls", alice, None),
             ("ledger-end-header-on-reports", None, alice),
+            ("ledger-resume-same-route", alice, alice),
         ] {
             let routes = LedgerRoutes::new(tag).await;
             routes.report(reports, "startup").await;
@@ -5837,7 +5839,20 @@ mod tests {
             routes.end(reports).await;
             assert_eq!(routes.touch(calls).await, ["rule:a"], "{tag}: after end");
             routes.report(reports, "resume").await;
-            assert!(routes.touch(calls).await.is_empty(), "{tag}: resumed set");
+            if calls == reports {
+                assert!(routes.touch(calls).await.is_empty(), "{tag}: resumed set");
+            } else {
+                assert_eq!(
+                    routes.touch(calls).await,
+                    ["rule:a"],
+                    "{tag}: the unreported route stayed ended"
+                );
+                routes.report(calls, "resume").await;
+                assert!(
+                    routes.touch(calls).await.is_empty(),
+                    "{tag}: both routes resumed"
+                );
+            }
         }
 
         let routes = LedgerRoutes::new("ledger-end-named-isolation").await;

@@ -87,13 +87,13 @@ Rules:
    `keys` are empty. The ledger is never read or written.
 7. The helper does not write to the ledger. The caller marks the shown keys
    only after it has built the reply, using `ledger.mark_delivered(scope,
-   &plan.keys)`. This keeps planning testable and prevents a later reply
+&plan.keys)`. This keeps planning testable and prevents a later reply
    construction failure from consuming a delivery.
 
 ### 3.2 Snapshot wiring (`src/server.rs`)
 
 - Add a new entry point `get_snapshot_with_delivery(arguments, store,
-  delivered)` that takes the daemon's `DeliveredLedger`. Keep
+delivered)` that takes the daemon's `DeliveredLedger`. Keep
   `handle_get_snapshot(arguments, store)` as a stateless compatibility wrapper
   that delegates with a fresh default ledger and no scope. The dispatcher
   (`src/server.rs:1772`) passes `state.delivered` to the new entry point; the
@@ -139,6 +139,17 @@ line refers only to body rows.
   are marked because marking follows successful assembly.
 - Ledger is memory-only; a daemon restart resends a context, which is safe and
   matches `src/context/delivered.rs:1-3`.
+
+### 3.4 Lifecycle reach
+
+`Resume` keeps the context and its delivered set. It revives only the
+reporting principal's main and subagent scopes. If a client sends its principal
+header on only one route, the other route stays ended after an `end` and safely
+receives its delivered memories again until that route also reports `resume`.
+`Startup`, `Clear` and `Compact` still reach both base/named routes; two
+different named principals remain isolated. Characterization tests pin those
+unchanged kinds, and a named-principal-stays-ended test pins the Resume
+exception.
 
 ## 4. Testing
 

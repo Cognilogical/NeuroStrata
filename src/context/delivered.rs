@@ -444,9 +444,10 @@ impl DeliveredLedger {
     pub fn begin_session_epoch(&self, scope: &SessionScope, start: EpochStart) -> u64 {
         let emptied = start != EpochStart::Resume;
         let mut inner = self.lock();
-        // A resume keeps delivered sets, but it does revive every scope an
-        // end report could have stopped across the mixed-header routes.
-        for s in inner.session_scopes(scope, true) {
+        // Resume keeps delivered sets and revives only the reporting
+        // principal's subagents. The mixed-header client's other route stays
+        // ended until it reports Resume itself.
+        for s in inner.session_scopes(scope, emptied) {
             if let Some(state) = inner.scopes.get_mut(&s) {
                 state.ended = false;
             }
@@ -807,6 +808,43 @@ mod tests {
         }
     }
 
+    /// Start, Clear and Compact still reach the mixed-header pair; only
+    /// Resume is principal-local after this remediation.
+    #[test]
+    fn start_clear_and_compact_keep_their_cross_route_reach() {
+        use crate::server::as_principal;
+        let _base = crate::test_support::base_principal("admin");
+        let of = |who: &str, agent: Option<&str>| as_principal(who, || scope("s1", agent));
+        for start in [EpochStart::Startup, EpochStart::Clear, EpochStart::Compact] {
+            for reports in ["admin", "alice"] {
+                let l = DeliveredLedger::new(8);
+                for who in ["admin", "alice", "bob"] {
+                    l.begin_session_epoch(&of(who, None), EpochStart::Startup);
+                    for agent in [None, Some("a1")] {
+                        l.begin_epoch(&of(who, agent), EpochStart::Resume);
+                        l.mark_delivered(&of(who, agent), &keys("m1#a"));
+                    }
+                }
+                l.begin_session_epoch(&of(reports, None), start);
+                for who in ["admin", "alice"] {
+                    for agent in [None, Some("a1")] {
+                        assert!(
+                            !l.is_delivered(&of(who, agent), "m1#a"),
+                            "{start:?} from {reports} resets {who} {agent:?}"
+                        );
+                    }
+                }
+                for agent in [None, Some("a1")] {
+                    assert_eq!(
+                        l.is_delivered(&of("bob", agent), "m1#a"),
+                        reports != "admin",
+                        "{start:?} from {reports}: a base report reaches every name"
+                    );
+                }
+            }
+        }
+    }
+
     /// A base report does not say which name its client uses on the other
     /// route, so its clear resets the id for every named principal. Within
     /// one principal a resume keeps the session and its subagents, and a
@@ -878,13 +916,25 @@ mod tests {
         }
 
         l.begin_session_epoch(&of("alice", None), EpochStart::Resume);
-        for who in ["alice", "admin"] {
-            for agent in [None, Some("a1")] {
-                assert!(
-                    l.suppresses_delivery(&of(who, agent), "m1#a"),
-                    "resume revives {who} {agent:?}"
-                );
-            }
+        for agent in [None, Some("a1")] {
+            assert!(
+                l.suppresses_delivery(&of("alice", agent), "m1#a"),
+                "resume revives the reporting principal {agent:?}"
+            );
+            assert!(
+                !l.suppresses_delivery(&of("admin", agent), "m1#a"),
+                "the headerless route stays ended {agent:?}"
+            );
+        }
+        assert!(opens("alice").is_some(), "alice resumed");
+        assert!(opens("admin").is_none(), "admin stayed ended");
+
+        l.begin_session_epoch(&of("admin", None), EpochStart::Resume);
+        for agent in [None, Some("a1")] {
+            assert!(
+                l.suppresses_delivery(&of("admin", agent), "m1#a"),
+                "the headerless route resumes separately {agent:?}"
+            );
         }
 
         for who in ["admin", "alice", "bob"] {
