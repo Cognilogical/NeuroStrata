@@ -226,34 +226,100 @@ run_fixer() {
     FIXER_EXIT=$rc
 }
 
-# A fix-mode line: tool invoked with the target file and without a mode flag.
-log_has_fix() {
-    local tool="$1" no_flag="$2" file="$3"
+# Build a PATH containing only fixture-controlled wrappers plus ordinary system
+# utilities, with every executable named prettier removed. This keeps the
+# missing-prettier fixture honest on hosts that have a global prettier: a fixer
+# that resolves prettier through PATH cannot silently find a fallback tool.
+setup_isolated_path() {
+    local iso="$T_TMPDIR/isolated-bin"
+    local old_ifs="$IFS"
+    local dir cmd base
+    mkdir -p "$iso"
+    IFS=:
+    for dir in $PATH; do
+        [ -d "$dir" ] || continue
+        for cmd in "$dir"/*; do
+            [ -x "$cmd" ] || continue
+            base=${cmd##*/}
+            [ "$base" = prettier ] && continue
+            [ -e "$iso/$base" ] || ln -s "$cmd" "$iso/$base" 2>/dev/null || true
+        done
+    done
+    IFS="$old_ifs"
+    for cmd in "$T_BINDIR"/*; do
+        [ -e "$cmd" ] || continue
+        base=${cmd##*/}
+        ln -sf "$cmd" "$iso/$base"
+    done
+    printf '%s\n' "$iso"
+}
+
+run_fixer_isolated() {
+    local iso rc=0
+    iso=$(setup_isolated_path)
+    PATH="$iso" bash "$FIXER_PATH" > "$T_TMPDIR/out.log" 2>&1 || rc=$?
+    FIXER_EXIT=$rc
+}
+
+# Log predicates use substring matching, never token positions: fake-tool
+# lines join "$*" with spaces, so a filename such as "a file.ts" is not one
+# token and $2/$3 parsing would silently misclassify it.
+#
+# log_match <tool> <reject-or-empty> <need> [need ...]
+# Require one line for <tool> holding every <need> substring and no <reject>.
+# Needs go one-per-line through a temp file so a spaced filename stays single.
+log_match() {
+    local tool="$1" reject="$2" rc=0
+    shift 2
     [ -f "$FAKE_TOOL_LOG" ] || return 1
-    awk -v tool="$tool" -v no_flag="$no_flag" -v file="$file" '
-        index($0, tool " ") == 1 && index($0, file) > 0 && index($0, no_flag) == 0 { found = 1 }
+    local needs_file="$T_TMPDIR/needs.$$"
+    printf '%s\n' "$@" > "$needs_file"
+    awk -v tool="$tool " -v reject="$reject" -v needs_file="$needs_file" '
+        BEGIN {
+            while ((getline req < needs_file) > 0) need[++n] = req
+            close(needs_file)
+        }
+        index($0, tool) == 1 {
+            if (reject != "" && index($0, reject) > 0) next
+            ok = 1
+            for (i = 1; i <= n; i++)
+                if (need[i] != "" && index($0, need[i]) == 0) { ok = 0; break }
+            if (ok) found = 1
+        }
         END { exit(found ? 0 : 1) }
-    ' "$FAKE_TOOL_LOG"
+    ' "$FAKE_TOOL_LOG" || rc=$?
+    rm -f "$needs_file"
+    return "$rc"
 }
 
 log_has_flag() {
-    local tool="$1" flag="$2"
+    local tool="$1" flag="$2" rc=0
     [ -f "$FAKE_TOOL_LOG" ] || return 1
-    awk -v tool="$tool" -v flag="$flag" '
-        index($0, tool " ") == 1 && index($0, flag) > 0 { found = 1 }
+    awk -v tool="$tool " -v flag="$flag" '
+        index($0, tool) == 1 && index($0, flag) > 0 { found = 1 }
         END { exit(found ? 0 : 1) }
-    ' "$FAKE_TOOL_LOG"
+    ' "$FAKE_TOOL_LOG" || rc=$?
+    return "$rc"
 }
 
-# Final check-mode rustfmt must run after every fix-mode rustfmt invocation.
-check_after_fix() {
+# A check-mode line for <tool> must follow its fix-mode line.
+# <check_marker> marks check mode; <fix_marker> marks fix mode. An empty
+# <fix_marker> makes any line without <check_marker> a fix line; an empty
+# <check_marker> makes any line without <fix_marker> a check line. Fix wins
+# when both markers share a line (some clippy fixers also log json format).
+ordering_after_fix() {
+    local tool="$1" check_marker="$2" fix_marker="$3" rc=0
     [ -f "$FAKE_TOOL_LOG" ] || return 1
-    awk '
-        index($0, "rustfmt ") == 1 {
-            if (index($0, "--check") > 0) check = NR; else fix = NR
+    awk -v tool="$tool " -v check_marker="$check_marker" -v fix_marker="$fix_marker" '
+        index($0, tool) == 1 {
+            if (fix_marker != "" && index($0, fix_marker) > 0) fix = NR
+            else if (check_marker != "" && index($0, check_marker) > 0) check = NR
+            else if (fix_marker == "") fix = NR
+            else check = NR
         }
         END { exit(fix > 0 && check > fix ? 0 : 1) }
-    ' "$FAKE_TOOL_LOG"
+    ' "$FAKE_TOOL_LOG" || rc=$?
+    return "$rc"
 }
 
 TESTS_RUN=0
@@ -294,15 +360,15 @@ test_fix_modes_and_final_gate() {
         return 1
     fi
 
-    log_has_fix rustfmt --check src/main.rs || {
+    log_match rustfmt "--check" src/main.rs || {
         echo "rustfmt fix mode did not run on the staged Rust file" >&2
         cat "$FAKE_TOOL_LOG" >&2; cleanup_repo; return 1;
     }
-    log_has_fix prettier --check config.json || {
+    log_match prettier "--check" --write config.json || {
         echo "prettier --write did not run on the staged JSON file" >&2
         cat "$FAKE_TOOL_LOG" >&2; cleanup_repo; return 1;
     }
-    log_has_fix eslint --fix 'a file.ts' || {
+    log_match eslint "" --fix 'a file.ts' || {
         echo "eslint --fix did not run on the staged web-ui TS file" >&2
         cat "$FAKE_TOOL_LOG" >&2; cleanup_repo; return 1;
     }
@@ -314,8 +380,20 @@ test_fix_modes_and_final_gate() {
         echo "final gate did not rerun the Clippy check" >&2
         cat "$FAKE_TOOL_LOG" >&2; cleanup_repo; return 1;
     }
-    check_after_fix || {
-        echo "final check mode did not run after the fix mode" >&2
+    ordering_after_fix rustfmt "--check" "" || {
+        echo "final rustfmt check did not run after its fix invocation" >&2
+        cat "$FAKE_TOOL_LOG" >&2; cleanup_repo; return 1;
+    }
+    ordering_after_fix prettier "--check" --write || {
+        echo "final prettier check did not run after its fix invocation" >&2
+        cat "$FAKE_TOOL_LOG" >&2; cleanup_repo; return 1;
+    }
+    ordering_after_fix eslint "" --fix || {
+        echo "final eslint check did not run after its fix invocation" >&2
+        cat "$FAKE_TOOL_LOG" >&2; cleanup_repo; return 1;
+    }
+    ordering_after_fix cargo --message-format=json --fix || {
+        echo "final clippy check did not run after its fix invocation" >&2
         cat "$FAKE_TOOL_LOG" >&2; cleanup_repo; return 1;
     }
 
@@ -360,8 +438,8 @@ test_clippy_copies_only_staged_paths() {
         cleanup_repo
         return 1
     fi
-    log_has_flag cargo --fix || {
-        echo "cargo clippy --fix did not run" >&2
+    log_match cargo "" clippy --fix --allow-no-vcs || {
+        echo "cargo clippy --fix --allow-no-vcs did not run" >&2
         cat "$FAKE_TOOL_LOG" >&2; cleanup_repo; return 1;
     }
     grep -q 'clippy-fixed' "$T_REPO/src/main.rs" || {
@@ -441,7 +519,9 @@ test_missing_tool_fails_before_copyback() {
 
     local before after
     before=$(snapshot_hashes)
-    run_fixer
+    # Isolated PATH hides any globally installed prettier, so this fixture
+    # fails on the absent local tool rather than on host tool availability.
+    run_fixer_isolated
     after=$(snapshot_hashes)
 
     [ "$FIXER_EXIT" -ne 0 ] || {
@@ -482,7 +562,7 @@ test_formatter_failure_leaves_tree_unchanged() {
         echo "Formatter failure was swallowed" >&2
         cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1;
     }
-    log_has_fix rustfmt --check src/main.rs || {
+    log_match rustfmt "--check" src/main.rs || {
         echo "Failing formatter was never invoked" >&2
         cat "$FAKE_TOOL_LOG" >&2; cleanup_repo; return 1;
     }
