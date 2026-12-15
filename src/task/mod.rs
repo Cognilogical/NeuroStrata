@@ -23390,6 +23390,42 @@ exit 0
         }
     }
 
+    /// Only an action's task step changes a task: an action whose other
+    /// effect reaches a task row (here a supersede) is refused, whoever
+    /// runs it, the holder included, and the task stays as it was.
+    #[tokio::test]
+    async fn only_a_task_step_changes_a_task() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "define", "definition": {
+                "slug": "rewrite", "title": "rewrite", "description": "rewrite",
+                "required_role": "editor",
+                "parameters": { "task_id": { "param_type": "memory_id",
+                    "required": true, "target_memory_type": "task" } },
+                "submission_criteria": [],
+                "effects": [{ "op": "supersede_memory", "target_param": "task_id",
+                    "new_content_template": "rewritten",
+                    "metadata_patch": { "task": { "status": "open" } } }]
+            } }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "define: {out}");
+        let before = stored_task(&store, &id).await;
+        for session in [Some("ses_a"), Some("ses_b"), None] {
+            let mut args = json!({ "namespace": "MyProj", "action": "apply",
+                                   "slug": "rewrite", "params": { "task_id": id } });
+            if let Some(s) = session {
+                args["session_id"] = json!(s);
+            }
+            let out = run_action(&store, args).await;
+            assert_eq!(out["ok"], false, "{session:?}: {out}");
+            assert_eq!(stored_task(&store, &id).await, before, "{session:?}");
+        }
+    }
+
     /// Undoing an action that only added the task's first note is a note
     /// too: a session that does not hold the task may do it, also when the
     /// row had no history at all before the action.

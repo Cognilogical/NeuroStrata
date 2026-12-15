@@ -1913,6 +1913,37 @@ fn stage_payload(
     staged_rows.insert(row_id, payload);
 }
 
+/// Every staged row that is a task, or is written over a stored task, must
+/// be this action's own task step (`task_deltas`): the one part that runs
+/// the holder check. Any other effect reaching a task (an upsert, a
+/// supersede, a twin step, a forged receipt's row change), forced or not, is
+/// refused, in apply and in undo alike.
+async fn refuse_task_rows_outside_task_step(
+    store: &crate::store::ladybug::LadybugStore,
+    namespace: &str,
+    staged_rows: &BTreeMap<String, MemoryPayload>,
+    task_deltas: &[TaskDelta],
+) -> Result<(), ActionError> {
+    use crate::traits::VectorStore;
+    for (row_id, payload) in staged_rows {
+        if task_deltas.iter().any(|d| &d.task_id == row_id) {
+            continue;
+        }
+        let is_task = payload.memory_type == "task"
+            || store
+                .get(namespace, row_id)
+                .await
+                .map_err(|e| ActionError::Storage(e.to_string()))?
+                .is_some_and(|(_v, stored)| stored.memory_type == "task");
+        if is_task {
+            return Err(ActionError::PermissionDenied(format!(
+                "row {row_id} is a task: only a TransitionTask step changes a task"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub async fn stage_action(
     store: &crate::store::ladybug::LadybugStore,
     eval: ActionEvaluation,
@@ -2515,7 +2546,7 @@ pub async fn stage_action(
         twin_deltas,
         edge_deltas: edge_deltas.clone(),
         row_deltas,
-        task_deltas,
+        task_deltas: task_deltas.clone(),
         reverted_at: None,
         reverted_by_receipt_id: None,
         reverts_receipt_id: None,
@@ -2545,6 +2576,8 @@ pub async fn stage_action(
         receipt_id.clone(),
         receipt_payload,
     );
+
+    refuse_task_rows_outside_task_step(store, &eval.namespace, &staged_rows, &task_deltas).await?;
 
     // Run strict SHACL + custom shapes + reasoning validation on every staged active post-image and receipt.
     let ont = store.get_ontology(&eval.namespace);
@@ -3865,7 +3898,7 @@ pub async fn revert_action(
         twin_deltas: revert_twin_deltas,
         edge_deltas: revert_edge_deltas.clone(),
         row_deltas: revert_row_deltas,
-        task_deltas: revert_task_deltas,
+        task_deltas: revert_task_deltas.clone(),
         reverted_at: None,
         reverted_by_receipt_id: None,
         reverts_receipt_id: Some(active_receipt.receipt_id.clone()),
@@ -3912,6 +3945,14 @@ pub async fn revert_action(
         revert_receipt_id.clone(),
         revert_receipt_payload,
     );
+
+    refuse_task_rows_outside_task_step(
+        store,
+        &invocation.namespace,
+        &staged_rows,
+        &revert_task_deltas,
+    )
+    .await?;
 
     // 6. Strict SHACL post-image validation on all active staged rows in the revert batch.
     let mut shacl_failures = Vec::new();
