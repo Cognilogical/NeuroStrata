@@ -3682,34 +3682,33 @@ pub async fn revert_action(
                     .unwrap_or("open")
                     .to_string();
 
-                // An undo moves the task back to its earlier status and keeps
-                // everything else as it is now: the claim, the notes and the
-                // other fields. Only the status rule that also applies to a
-                // normal transition (moving in progress -> open releases the
-                // claim) can end the claim. So an undo never gives a claim
-                // back or takes one away from its holder by itself.
+                // An undo restores the task as it was before the action, except
+                // who holds it: the claim and its compatibility fields stay as
+                // they are now. Only the status rule that also applies to a
+                // normal transition (in progress -> open releases the claim)
+                // can end the claim, so an undo never gives a claim back or
+                // takes one away from its holder by itself.
                 let at = chrono::DateTime::from_timestamp(now_ts, 0)
                     .unwrap_or_default()
                     .format("%Y-%m-%dT%H:%M:%SZ")
                     .to_string();
-                let mut restored_task = current_task.clone();
                 let current_row = current_task
                     .metadata
                     .get("task")
                     .cloned()
                     .unwrap_or_default();
-                let mut task = current_row.as_object().cloned().unwrap_or_default();
-                task.insert("status".to_string(), serde_json::json!(before_status));
-                // The earlier `updated_at` comes back as before, so the next
-                // delta of a chained undo still matches this staged row.
-                match before_payload
+                let mut task = before_payload
                     .metadata
                     .get("task")
-                    .and_then(|t| t.get("updated_at"))
-                {
-                    Some(v) => task.insert("updated_at".to_string(), v.clone()),
-                    None => task.remove("updated_at"),
-                };
+                    .and_then(|t| t.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                for key in ["claim", "assignee", "session_id", "branch", "worktree"] {
+                    match current_row.get(key) {
+                        Some(v) => task.insert(key.to_string(), v.clone()),
+                        None => task.remove(key),
+                    };
+                }
                 let releases = match (
                     crate::task::machine::Status::parse(actual_status),
                     crate::task::machine::Status::parse(&before_status),
@@ -3732,22 +3731,24 @@ pub async fn revert_action(
                         false,
                     );
                 }
-                let mut history = task
-                    .get("history")
-                    .and_then(|h| h.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                history.push(serde_json::json!({
-                    "from": actual_status,
-                    "to": before_status,
-                    "at": now_ts,
-                    "by": effective_principal,
-                    "session": format!("revert:{}", active_receipt.receipt_id),
-                    "note": format!("undo of action receipt {}", active_receipt.receipt_id),
-                }));
-                task.insert("history".to_string(), serde_json::Value::Array(history));
                 let restored_row = serde_json::Value::Object(task);
-                if crate::task::claim::needs_holder(&current_row, &restored_row) {
+                // Taking out only the history entries this action added counts
+                // as a note, as adding them did; taking out any newer entry
+                // needs the holder.
+                let mut compared = current_row.clone();
+                let after_history = delta
+                    .after_payload
+                    .metadata
+                    .get("task")
+                    .and_then(|t| t.get("history"));
+                if compared.get("history") == after_history {
+                    if let (Some(obj), Some(h)) =
+                        (compared.as_object_mut(), restored_row.get("history"))
+                    {
+                        obj.insert("history".to_string(), h.clone());
+                    }
+                }
+                if crate::task::claim::needs_holder(&compared, &restored_row) {
                     if let Some(why) = crate::task::claim::refuse_non_holder(
                         &current_row,
                         invocation.security.session_id.as_deref(),
@@ -3759,6 +3760,7 @@ pub async fn revert_action(
                         )));
                     }
                 }
+                let mut restored_task = before_payload.clone();
                 if !restored_task.metadata.is_object() {
                     restored_task.metadata = serde_json::json!({});
                 }

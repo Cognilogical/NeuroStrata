@@ -23370,8 +23370,8 @@ exit 0
     }
 
     /// An undo never gives a released claim back, whoever makes it: the task
-    /// returns to in progress with the claim still ended, and the release
-    /// note stays in the history beside the undo entry.
+    /// returns to in progress with its earlier history, and the claim stays
+    /// ended.
     #[tokio::test]
     async fn an_undo_never_gives_a_released_claim_back() {
         for undo_session in [Some("ses_a"), Some("ses_b"), None] {
@@ -23379,6 +23379,7 @@ exit 0
             define_task_actions(&store).await;
             let id = create_task(&store, "MyProj", "the work", 2).await;
             claim_as(&store, &id, "ses_a").await;
+            let held = stored_task(&store, &id).await;
             let out = run_action(
                 &store,
                 json!({ "namespace": "MyProj", "action": "apply", "slug": "release",
@@ -23400,16 +23401,13 @@ exit 0
             assert_eq!(task["claim"], released["claim"], "{undo_session:?}: {task}");
             assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
             assert!(task.get("session_id").is_none(), "{task}");
-            let history = task["history"].as_array().unwrap();
-            let before = released["history"].as_array().unwrap();
-            assert_eq!(&history[..before.len()], &before[..], "{task}");
-            assert_eq!(history.len(), before.len() + 1, "{task}");
-            assert_eq!(history.last().unwrap()["to"], "in_progress", "{task}");
+            assert_eq!(task["history"], held["history"], "{task}");
         }
     }
 
-    /// Undoing another session's action keeps the claim of the session that
-    /// holds the task now, the holder's own undo included.
+    /// The current holder's undo of another session's action keeps the
+    /// holder's claim. A forced undo that would also take out notes added
+    /// since is refused for every other session.
     #[tokio::test]
     async fn undoing_another_sessions_action_keeps_the_current_holders_claim() {
         for session in [Some("ses_c"), Some("ses_a"), Some("ses_b"), None] {
@@ -23445,8 +23443,17 @@ exit 0
                 undo["session_id"] = json!(s);
             }
             let out = run_action(&store, undo).await;
-            assert_eq!(out["ok"], true, "{session:?}: {out}");
             let task = stored_task(&store, &id).await;
+            if session == Some("ses_c") {
+                assert_eq!(out["ok"], true, "{out}");
+            } else {
+                assert_eq!(out["ok"], false, "{session:?}: {out}");
+                assert!(
+                    out["error"].as_str().unwrap().contains("is held by"),
+                    "{out}"
+                );
+                assert_eq!(task, held, "{session:?}");
+            }
             assert_eq!(task["status"], "in_progress", "{task}");
             assert_eq!(task["claim"], held["claim"], "{session:?}: {task}");
             for key in ["assignee", "session_id", "branch", "worktree"] {
