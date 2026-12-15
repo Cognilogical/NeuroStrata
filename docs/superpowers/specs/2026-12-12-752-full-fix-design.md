@@ -71,6 +71,7 @@ Close the three remaining PR #752 review gaps so once-per-context delivery for `
 **Concrete code changes:**
 
 1. `src/task/mod.rs` `handle_task_create` (around lines 6387-6405):
+
    - Capture `let full_context_snapshot = hits_json.clone();` immediately before the existing `leave_out_delivered(...)` call.
    - Keep existing `leave_out_delivered` mutation + key collection.
    - Compute `let stale_epoch = reply_scope.as_ref().is_some_and(|(scope, epoch)| delivered.epoch(scope) != *epoch);`.
@@ -85,6 +86,7 @@ Close the three remaining PR #752 review gaps so once-per-context delivery for `
 **Rejected alternative:** holding the ledger lock across reply assembly (deadlocks lifecycle reports) — rejected.
 
 **Data flow:**
+
 - plan: `open_reply` -> `(scope, epoch)` / `ReplyContext`
 - prune: clone full context -> `leave_out_delivered` mutates context, returns keys
 - finalize: if `delivered.epoch(scope) != planned_epoch` => restored full context, no record; else => pruned context, record keys.
@@ -98,6 +100,7 @@ Close the three remaining PR #752 review gaps so once-per-context delivery for `
 **Concrete code changes:**
 
 1. `src/context/delivered.rs`:
+
    - Add a small public struct (name: `ReplyContext` or equivalent, concrete) carrying:
      - `pub scope: SessionScope`
      - `pub epoch: u64`
@@ -118,12 +121,14 @@ Close the three remaining PR #752 review gaps so once-per-context delivery for `
    - Signature change breaks 3 existing `open_reply` callers, all tests: `src/context/delivered.rs:612` (closure), `src/task/session_events.rs:1179` (`let opened = fresh.open_reply(...); assert_eq!(opened.is_some(), reported)`), and `src/task/mod.rs:6242`/`:7340` (the two handlers). Adapt each: tests unwrap the `Result` (`.expect("...")`) before the `Option` assertion. No semantic change to what those tests assert.
 
 2. `src/task/mod.rs` `handle_task_create` / `handle_task_claim`:
+
    - Replace `delivered.open_reply(&args, &namespace)` handling with `match delivered.open_reply(&args, &namespace) { Ok(v) => v, Err(msg) => return serde_json::json!({"error":{"type":"invalid_request","message":msg},"content":[]}).to_string() }`.
    - Use `reply_scope.as_ref().map(|rc| (&rc.scope, rc.epoch))` / direct `rc` fields for planning/restore checks.
    - On finalize record call pass `rc.request.as_deref()` and `rc.pending` (instead of `None, false`).
    - Behavior when no new args are present is identical: `request=None`, `pending=false`, no give-backs/settles, same epoch/resume.
 
 3. `src/server.rs` tool schemas (`neurostrata_task_create` around line ~636-675, `neurostrata_task_claim` around ~676-720):
+
    - Add optional properties with accurate descriptions:
      - `request_id` (string): "Optional caller-chosen request id for this reply. Pair with `pending: true` to hold delivery keys until `settled`, or send the same id again after a lost reply; use `forget_request` to give keys back after a lost reply. Without it, behavior matches the default once-per-context delivery."
      - `pending` (boolean): "When true, record delivery keys as pending for `request_id` so a lost reply can be given back with `forget_request` or finalized with `settled`. Requires non-blank `request_id`."
@@ -134,6 +139,7 @@ Close the three remaining PR #752 review gaps so once-per-context delivery for `
 4. `docs/features-api/mcp-and-http-api.md` (doc gate co-change because `src/server.rs` is touched): document the four new optional args for `neurostrata_task_create` and `neurostrata_task_claim`, including refusal when `pending` is true without `request_id`, and that omitting them preserves existing behavior.
 
 **Error/edge cases:**
+
 - `pending: true` with missing/blank `request_id` => refusal error, no ledger mutation, no record.
 - `forget_request` / `settled` unknown ids are harmless (existing ledger methods already tolerate missing entries).
 - `stateless: true` keeps existing behavior (no scope, no record) even if request args are present; request bookkeeping only applies when a scope is active (same as file_touch, where scope gates ledger work).
@@ -148,6 +154,7 @@ Close the three remaining PR #752 review gaps so once-per-context delivery for `
 **Concrete code changes:**
 
 1. `src/task/mod.rs`:
+
    - Add `const TASK_GOLDEN_RULE_MAX_BYTES: usize = 6500;` near `build_task_graph_context` (or reuse a clearly named shared constant; decision: define a local const named `TASK_GOLDEN_RULE_MAX_BYTES` with value 6500 and a comment pointing at file_touch's same default, avoiding cross-module coupling).
    - In `build_task_graph_context` (lines ~4849-4870), while iterating `golden_rules` in rank order:
      - Compute the rendered rule text that would be shown: `presented = decorate_content(&r.payload.content, &r.payload.metadata)` (existing).
@@ -155,7 +162,7 @@ Close the three remaining PR #752 review gaps so once-per-context delivery for `
      - If a rule would exceed remaining budget: skip adding it to `golden_json`, skip adding to prompt lines, do NOT add it to `seen_ids`? **Decision:** do not add skipped rules to `golden_json` / prompt / delivered keys. Do add its id to a local `deferred_golden_ids` debug list only if needed for tests (not required). Do not mark it as seen in a way that prevents later delivery; only rules actually emitted are "seen"/delivered.
      - Fail-open: if no rule has been included yet (`golden_json.is_empty()`) and this rule exceeds budget, include it whole anyway (single oversized rule case), then continue to next rules which will not fit.
      - Otherwise include as today.
-   - The budget applies to Golden Rule content rendered for the reply (`golden_json` / prompt). It does not truncate any rule.
+   - The budget applies to Golden Rule content rendered for the reply (`golden_json`). It does not truncate any rule. Amended by #760: it does not apply to the subagent prompt, which carries every rule, including skipped ones.
 
 2. Delivery key interaction (Fix A/B path): `leave_out_delivered` computes keys from `golden_rules` / `items` present in context. Because left-out rules are not inserted into `golden_json`, they will not be present in the context and therefore will not be recorded as delivered — satisfying "DO NOT record keys for the left-out rules so a later call still delivers them". This requires no change in `leave_out_delivered`.
 
@@ -164,6 +171,7 @@ Close the three remaining PR #752 review gaps so once-per-context delivery for `
 4. `docs/features-api/mcp-and-http-api.md`: document the Golden Rule per-reply whole-rule byte budget (6,500 bytes of rendered rule text), rank-order selection, no truncation of shown rules, fail-open for a single oversized rule, and that omitted rules are not recorded as delivered.
 
 **Edge cases:**
+
 - Zero Golden Rules: unchanged.
 - All rules fit: unchanged.
 - First rule oversized (> 6500 bytes): include it whole (fail-open), include no subsequent rules that would exceed budget.
@@ -172,13 +180,13 @@ Close the three remaining PR #752 review gaps so once-per-context delivery for `
 
 ## Files/components to touch (exact)
 
-| File | Change |
-|---|---|
-| `src/context/delivered.rs` | Extend `open_reply` to parse/validate request args, apply give-backs/settles, return `Result<Option<ReplyContext>, String>`; add `ReplyContext` struct; add/adjust tests. |
-| `src/task/mod.rs` | Fix A snapshot/restore in `handle_task_create` and `handle_task_claim`; Fix B request-aware open_reply handling and record args in both handlers; Fix C Golden Rule byte budget in `build_task_graph_context`; add discriminating tests. |
-| `src/task/session_events.rs` | Adapt the `open_reply` test caller at line ~1179 to the new `Result<Option<ReplyContext>, String>` signature (unwrap before `.is_some()`); assertion unchanged. |
-| `src/server.rs` | Update `neurostrata_task_create` and `neurostrata_task_claim` input schema properties/descriptions for `request_id`, `pending`, `settled`, `forget_request`, and Golden Rule budget note. |
-| `docs/features-api/mcp-and-http-api.md` | Doc-gate co-change: document new request args and Golden Rule budget semantics for task create/claim. |
+| File                                    | Change                                                                                                                                                                                                                                   |
+| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/context/delivered.rs`              | Extend `open_reply` to parse/validate request args, apply give-backs/settles, return `Result<Option<ReplyContext>, String>`; add `ReplyContext` struct; add/adjust tests.                                                                |
+| `src/task/mod.rs`                       | Fix A snapshot/restore in `handle_task_create` and `handle_task_claim`; Fix B request-aware open_reply handling and record args in both handlers; Fix C Golden Rule byte budget in `build_task_graph_context`; add discriminating tests. |
+| `src/task/session_events.rs`            | Adapt the `open_reply` test caller at line ~1179 to the new `Result<Option<ReplyContext>, String>` signature (unwrap before `.is_some()`); assertion unchanged.                                                                          |
+| `src/server.rs`                         | Update `neurostrata_task_create` and `neurostrata_task_claim` input schema properties/descriptions for `request_id`, `pending`, `settled`, `forget_request`, and Golden Rule budget note.                                                |
+| `docs/features-api/mcp-and-http-api.md` | Doc-gate co-change: document new request args and Golden Rule budget semantics for task create/claim.                                                                                                                                    |
 
 **Not touched:** `src/main.rs` (avoids `docs/features-api/cli-reference.md` co-change), `src/daemon.rs`, formal kernel/Lean files.
 
@@ -203,6 +211,7 @@ pub fn open_reply(
 ```
 
 Task handler usage (both handlers):
+
 ```rust
 let reply_scope = match delivered.open_reply(&args, &namespace) {
     Ok(v) => v,
@@ -213,6 +222,7 @@ let reply_scope = match delivered.open_reply(&args, &namespace) {
 (If the handler already uses a local refusal helper for invalid args, implementer uses that same helper; the refusal must carry the message and prevent recording. Test pins message substring `pending requires request_id` and absence of side effects.)
 
 Golden rule budget:
+
 ```rust
 const TASK_GOLDEN_RULE_MAX_BYTES: usize = 6500;
 ```
@@ -241,11 +251,13 @@ No `formal_kernel` / Lean decision changes. The change is delivery-ledger contro
 ## Acceptance criteria / focused verification
 
 ### Ra_F (`neurostrata-andu`)
+
 - Discriminating test: `#[cfg(test)]` hook/fixture fires `ledger.begin_epoch(scope, EpochStart::Compact)` (or equivalent epoch bump) between planning and finalization for task create/claim path; assert omitted rows are back in `auto_retrieved_context`, no `already_delivered`, no `already_delivered_note`, and no keys recorded for that stale epoch.
 - Discriminating test: normal reply (no epoch change) still omits previously delivered keys and records as before.
 - Existing once-per-context task create/claim tests remain green.
 
 ### Ra_M (`neurostrata-2bm7`)
+
 - Test: pending reply's keys are invisible to a second reply until `settled`.
 - Test: `forget_request` after a lost reply makes the next reply resend the same memories.
 - Test: `pending` without `request_id` is refused (message contains `pending requires request_id`), no record/give-back side effects.
@@ -253,16 +265,18 @@ No `formal_kernel` / Lean decision changes. The change is delivery-ledger contro
 - Schema/docs updated for both task tools.
 
 ### Ra_R (`neurostrata-0dlw`)
+
 - Test: seed >6,500 bytes worth of large Golden Rules; assert reply Golden Rule text bytes <= 6,500 (except fail-open case), each shown rule byte-complete (equals full decorated content), remainder appears on a later call, and left-out rules were not recorded.
 - Test: a single rule larger than 6,500 bytes is still shown whole (fail-open) — pinned choice.
 - Normal small-rule cases unchanged.
 
 ### Commands (focused)
+
 - `CARGO_BUILD_JOBS=1 TMPDIR=<tmpdir> CARGO_TARGET_DIR=<disk-backed-dir> cargo test --bin neurostrata-mcp delivered -- --nocapture`
 - `CARGO_BUILD_JOBS=1 TMPDIR=<tmpdir> CARGO_TARGET_DIR=<disk-backed-dir> cargo test --bin neurostrata-mcp task_create -- --nocapture`
 - `CARGO_BUILD_JOBS=1 TMPDIR=<tmpdir> CARGO_TARGET_DIR=<disk-backed-dir> cargo test --bin neurostrata-mcp task_claim -- --nocapture`
 - `CARGO_BUILD_JOBS=1 TMPDIR=<tmpdir> CARGO_TARGET_DIR=<disk-backed-dir> cargo test --bin neurostrata-mcp golden -- --nocapture`
-(one cargo at a time; exact filters selected by implementation to cover new tests.)
+  (one cargo at a time; exact filters selected by implementation to cover new tests.)
 
 ## Exit criteria
 

@@ -42,6 +42,13 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch, Notify};
 
+/// Durable delivery key: `(generation, sequence)`.
+type DeliveryKey = (u64, u64);
+/// Oneshot acknowledgements owed to checked mesh emits, by delivery key.
+type CheckedAcks = Arc<Mutex<HashMap<DeliveryKey, oneshot::Sender<bool>>>>;
+/// Consecutive failures per durable delivery, driving bounded backoff.
+type RetryBackoff = Arc<Mutex<HashMap<DeliveryKey, u32>>>;
+
 /// Identifies a registered subscriber: its index in the registry. Stable for
 /// the life of the bus (subscribers are never unregistered in v1).
 pub type SubscriberId = usize;
@@ -120,6 +127,12 @@ impl StoreNotAttached {
 #[async_trait]
 impl VectorStore for StoreNotAttached {
     async fn init(&self, _namespace: &str) -> anyhow::Result<()> {
+        Err(Self::err())
+    }
+    async fn active_generation_snapshot(
+        &self,
+        _namespace: &str,
+    ) -> anyhow::Result<Vec<(String, u64, u64)>> {
         Err(Self::err())
     }
     async fn upsert(
@@ -339,26 +352,6 @@ impl Queue {
         }
     }
 
-    /// Put a popped pulse back at the front, with no trimming and no drop
-    /// accounting. This is the missing-subscriber hold: the pulse was already
-    /// counted, its durable record still exists, and pushing it back where it
-    /// came from preserves the class's sequence order without evicting any
-    /// lossy pulse behind it. A poisoned queue drops the pulse instead of
-    /// panicking; its durable record replays on the next start.
-    fn push_front(&self, pulse: QueuedPulse) {
-        match lock_or_err(&self.items) {
-            Ok(mut items) => {
-                items.push_front(pulse);
-                self.last_healthy_len.store(items.len(), Ordering::Relaxed);
-            }
-            Err(error) => {
-                self.note_poison("events::bus::Queue::push_front: dropping pulse", error);
-                return;
-            }
-        }
-        self.notify.notify_one();
-    }
-
     /// Hold a durable pulse whose class has no subscriber without parking it
     /// at the head of the queue. Other classes must keep draining; only this
     /// class waits. The pulse goes after the last queued pulse of its own
@@ -500,10 +493,10 @@ pub struct ThalamicBus {
     /// Oneshot acknowledgements owed to checked mesh emits. The dispatcher
     /// resolves them when the delivery's class subscribers finish, so
     /// `emit_checked` reports success only after the sync record landed.
-    checked_acks: Arc<Mutex<HashMap<(u64, u64), oneshot::Sender<bool>>>>,
+    checked_acks: CheckedAcks,
     /// Consecutive failures per durable delivery, driving bounded exponential
     /// backoff. A successful ack clears the entry.
-    retry_backoff: Arc<Mutex<HashMap<(u64, u64), u32>>>,
+    retry_backoff: RetryBackoff,
 }
 
 /// Log a poisoned subscriber-registry acquisition once per bus (#470).
@@ -609,20 +602,23 @@ impl ThalamicBus {
     fn start_dispatcher(&self) {
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
-                handle.spawn(dispatch(
-                    self.queue.clone(),
-                    self.subs.clone(),
-                    self.subs_poison_reported.clone(),
-                    self.metrics.clone(),
-                    self.bp_tx.clone(),
-                    self.store.clone(),
-                    self.outbox.clone(),
-                    self.subs_notify.clone(),
-                    self.inflight.clone(),
-                    self.publish_lock.clone(),
-                    self.checked_acks.clone(),
-                    self.retry_backoff.clone(),
-                    self.capacity,
+                handle.spawn(crate::store::ladybug::in_background(
+                    "event-bus",
+                    dispatch(DispatchContext {
+                        queue: self.queue.clone(),
+                        subs: self.subs.clone(),
+                        subs_poison_reported: self.subs_poison_reported.clone(),
+                        metrics: self.metrics.clone(),
+                        bp_tx: self.bp_tx.clone(),
+                        store: self.store.clone(),
+                        outbox: self.outbox.clone(),
+                        subs_notify: self.subs_notify.clone(),
+                        inflight: self.inflight.clone(),
+                        publish_lock: self.publish_lock.clone(),
+                        checked_acks: self.checked_acks.clone(),
+                        retry_backoff: self.retry_backoff.clone(),
+                        capacity: self.capacity,
+                    }),
                 ));
             }
             Err(_) => tracing::warn!(
@@ -1278,8 +1274,8 @@ struct DeliveryCompletion {
 struct DeliveryDeps {
     outbox: Option<Arc<EventOutbox>>,
     inflight: Arc<Mutex<HashSet<(u64, u64)>>>,
-    checked_acks: Arc<Mutex<HashMap<(u64, u64), oneshot::Sender<bool>>>>,
-    retry_backoff: Arc<Mutex<HashMap<(u64, u64), u32>>>,
+    checked_acks: CheckedAcks,
+    retry_backoff: RetryBackoff,
     notify: Arc<Notify>,
 }
 
@@ -1358,7 +1354,8 @@ fn note_delivery(
     }
 }
 
-async fn dispatch(
+/// The bus handles one dispatcher task owns for its whole life.
+struct DispatchContext {
     queue: Arc<Queue>,
     subs: Arc<Mutex<Vec<Arc<dyn MemorySubscriber>>>>,
     subs_poison_reported: Arc<AtomicBool>,
@@ -1369,10 +1366,27 @@ async fn dispatch(
     subs_notify: Arc<Notify>,
     inflight: Arc<Mutex<HashSet<(u64, u64)>>>,
     publish_lock: Arc<Mutex<()>>,
-    checked_acks: Arc<Mutex<HashMap<(u64, u64), oneshot::Sender<bool>>>>,
-    retry_backoff: Arc<Mutex<HashMap<(u64, u64), u32>>>,
+    checked_acks: CheckedAcks,
+    retry_backoff: RetryBackoff,
     capacity: usize,
-) {
+}
+
+async fn dispatch(context: DispatchContext) {
+    let DispatchContext {
+        queue,
+        subs,
+        subs_poison_reported,
+        metrics,
+        bp_tx,
+        store,
+        outbox,
+        subs_notify,
+        inflight,
+        publish_lock,
+        checked_acks,
+        retry_backoff,
+        capacity,
+    } = context;
     let deps = DeliveryDeps {
         outbox: outbox.clone(),
         inflight: inflight.clone(),
@@ -1499,11 +1513,15 @@ async fn dispatch(
             // catch_unwind inside the timeout: a panicking subscriber is a
             // result to count, not an error to propagate -- the dispatcher
             // outlives every subscriber it runs.
-            let invocation = with_delivery(delivery, async {
-                AssertUnwindSafe(sub.handle(&event, &token, &ctx))
-                    .catch_unwind()
-                    .await
-            });
+            let invocation = crate::store::ladybug::with_store_caller(
+                format!("subscriber:{}", sub.name()),
+                Some(namespace.to_string()),
+                with_delivery(delivery, async {
+                    AssertUnwindSafe(sub.handle(&event, &token, &ctx))
+                        .catch_unwind()
+                        .await
+                }),
+            );
             let outcome = tokio::time::timeout(SUBSCRIBER_TIMEOUT, invocation).await;
             match outcome {
                 Ok(Ok(Ok(()))) => note_delivery(&completion, true, counts, delivery, &deps, false),
@@ -1552,17 +1570,25 @@ async fn dispatch(
                         let retry_completion = completion.clone();
                         let ns = namespace.to_string();
                         let name = name.clone();
-                        tokio::spawn(async move {
+                        tokio::spawn(crate::store::ladybug::as_current_caller(async move {
                             let ctx = SubscriberContext {
                                 store: store.as_ref(),
                                 namespace: &ns,
                                 ts,
                             };
-                            let invocation = with_delivery(delivery, async {
-                                AssertUnwindSafe(sub.handle(&event, &RecursionToken::new(), &ctx))
+                            let invocation = crate::store::ladybug::with_store_caller(
+                                format!("subscriber:{name} retry"),
+                                Some(ns.clone()),
+                                with_delivery(delivery, async {
+                                    AssertUnwindSafe(sub.handle(
+                                        &event,
+                                        &RecursionToken::new(),
+                                        &ctx,
+                                    ))
                                     .catch_unwind()
                                     .await
-                            });
+                                }),
+                            );
                             let retry =
                                 tokio::time::timeout(SUBSCRIBER_TIMEOUT * 4, invocation).await;
                             match retry {
@@ -1627,7 +1653,7 @@ async fn dispatch(
                                     );
                                 }
                             }
-                        });
+                        }));
                     } else {
                         note_delivery(&completion, false, counts, delivery, &deps, false);
                     }
@@ -1726,6 +1752,53 @@ mod tests {
             self.log.lock().expect("slow log poisoned").push(id);
             Ok(())
         }
+    }
+
+    /// Records the store caller its handler runs under.
+    struct CallerProbe {
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl MemorySubscriber for CallerProbe {
+        fn name(&self) -> &'static str {
+            "caller_probe"
+        }
+
+        async fn handle(
+            &self,
+            _event: &ThalamicPulse,
+            _token: &RecursionToken,
+            _ctx: &SubscriberContext<'_>,
+        ) -> Result<(), SubscriberError> {
+            let tag = crate::store::ladybug::current_store_caller()
+                .map_or_else(|| "untagged".to_string(), |c| c.full());
+            self.seen.lock().expect("probe log poisoned").push(tag);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_subscriber_runs_as_a_store_caller_in_the_pulse_namespace() {
+        let bus = ThalamicBus::new(4);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        bus.register(Box::new(CallerProbe { seen: seen.clone() }));
+        bus.emit(
+            ThalamicPulse::Archived {
+                id: "m1".into(),
+                namespace: "alpha".into(),
+            },
+            &RecursionToken::root(),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while seen.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "never dispatched");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["subscriber:caller_probe ns=alpha".to_string()]
+        );
     }
 
     #[tokio::test]
@@ -2122,6 +2195,12 @@ mod tests {
         async fn init(&self, _namespace: &str) -> anyhow::Result<()> {
             Err(anyhow!("recording store: unused by this test"))
         }
+        async fn active_generation_snapshot(
+            &self,
+            _namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            Err(anyhow!("recording store: unused by this test"))
+        }
         async fn upsert(
             &self,
             _namespace: &str,
@@ -2464,7 +2543,7 @@ mod tests {
             &self,
             event: &ThalamicPulse,
             _token: &RecursionToken,
-            ctx: &SubscriberContext<'_>,
+            _ctx: &SubscriberContext<'_>,
         ) -> Result<(), SubscriberError> {
             // Model the named consumer: a class subscriber acts only on the
             // variants its class is interested in (the real `GuardEventLog`
@@ -3008,7 +3087,7 @@ mod tests {
             &self,
             event: &ThalamicPulse,
             _token: &RecursionToken,
-            ctx: &SubscriberContext<'_>,
+            _ctx: &SubscriberContext<'_>,
         ) -> Result<(), SubscriberError> {
             if !EventClass::Mesh.interested_in(event) {
                 return Ok(());
@@ -3259,7 +3338,7 @@ mod tests {
             &self,
             _event: &ThalamicPulse,
             _token: &RecursionToken,
-            ctx: &SubscriberContext<'_>,
+            _ctx: &SubscriberContext<'_>,
         ) -> Result<(), SubscriberError> {
             let first = {
                 let mut seen = self.seen.lock().expect("delivery log poisoned");

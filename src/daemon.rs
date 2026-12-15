@@ -336,6 +336,48 @@ fn unauthorized() -> axum::response::Response {
         .unwrap()
 }
 
+/// Tags store work done by an HTTP route with the route's pattern, so a held
+/// store turn names the route that holds it. The raw path stays out: the tag
+/// is shown to other callers, and a path may carry ids. /mcp re-tags per tool.
+async fn store_caller_middleware(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let route = req.extensions().get::<axum::extract::MatchedPath>();
+    let tag = format!("http:{}", route.map_or("(no route)", |r| r.as_str()));
+    crate::store::ladybug::with_store_caller(tag, None, next.run(req)).await
+}
+
+#[cfg(test)]
+mod store_caller_middleware_tests {
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn a_routed_request_is_tagged_with_its_route_pattern() {
+        let app = axum::Router::new()
+            .route(
+                "/probe/{id}",
+                axum::routing::get(|| async {
+                    crate::store::ladybug::current_store_caller()
+                        .map_or_else(|| "untagged".to_string(), |c| c.full())
+                }),
+            )
+            .layer(axum::middleware::from_fn(super::store_caller_middleware));
+        let response = app
+            .oneshot(
+                axum::http::Request::get("/probe/7")
+                    .body(axum::body::Body::empty())
+                    .expect("a request"),
+            )
+            .await
+            .expect("a response");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("a body");
+        assert_eq!(String::from_utf8_lossy(&body), "http:/probe/{id}");
+    }
+}
+
 /// Axum middleware that decides whether a caller may use the daemon at
 /// all -- the one place caller trust is decided (Task 1). Rules, in
 /// order:
@@ -665,7 +707,7 @@ fn register_default_subscribers(
     let replay_store = vector_store.clone();
     let replay_bus = Arc::clone(bus);
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(async move {
+        handle.spawn(crate::store::ladybug::in_background("completion-replay", async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -698,7 +740,7 @@ fn register_default_subscribers(
                     activation.pending
                 );
             }
-        });
+        }));
     } else {
         tracing::warn!(
             "no current tokio runtime; skipping startup recovery loop (pending completion events will not be replayed in this process)"
@@ -1134,30 +1176,25 @@ fn wire_mesh_publish(
         }
     }
     let store_for_drain = vector_store.clone();
-    tokio::spawn(mesh_drain_loop(
-        project_root.clone(),
-        wake,
-        store_for_drain,
-        bus.clone(),
+    tokio::spawn(crate::store::ladybug::in_background(
+        "mesh-drain",
+        mesh_drain_loop(project_root.clone(), wake, store_for_drain, bus.clone()),
     ));
 
     // Session start (spec §Triggers): ONE best-effort pull + validation,
     // never blocking startup beyond a 5s timeout and never crashing it.
-    tokio::spawn(session_start_mesh_pull(
-        project_root.clone(),
-        vector_store.clone(),
-        embedder.clone(),
+    tokio::spawn(crate::store::ladybug::in_background(
+        "mesh-pull",
+        session_start_mesh_pull(project_root.clone(), vector_store.clone(), embedder.clone()),
     ));
 
     // Consented periodic fetch (spec §Triggers: "optionally consented
     // periodic fetch"): only runs when the mesh manifest's policy opts in
     // (`policy.auto_pull_interval_secs`), never on a bare timer otherwise.
     if let Some(interval) = auto_pull_interval(&mesh_dir) {
-        tokio::spawn(periodic_mesh_pull(
-            project_root,
-            interval,
-            vector_store,
-            embedder,
+        tokio::spawn(crate::store::ladybug::in_background(
+            "mesh-pull",
+            periodic_mesh_pull(project_root, interval, vector_store, embedder),
         ));
     } else {
         tracing::debug!("mesh policy has no auto_pull_interval_secs — no periodic pull scheduled");
@@ -1530,7 +1567,10 @@ pub(crate) async fn start_daemon_on(
 
     // Spawn the watch event loop with its own shutdown channel
     let (watch_shutdown_tx, watch_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let watch_handle = tokio::spawn(watch_service.run(watch_shutdown_rx));
+    let watch_handle = tokio::spawn(crate::store::ladybug::in_background(
+        "watch",
+        watch_service.run(watch_shutdown_rx),
+    ));
 
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
@@ -1574,7 +1614,8 @@ pub(crate) async fn start_daemon_on(
         .route("/ingest/watch/status", get(handle_ingest_watch_status))
         .route("/ingest/watch/unwatch", post(handle_ingest_watch_unwatch))
         .with_state(state.clone())
-        .layer(axum::middleware::from_fn_with_state(state, auth_middleware));
+        .layer(axum::middleware::from_fn_with_state(state, auth_middleware))
+        .layer(axum::middleware::from_fn(store_caller_middleware));
 
     // Bound the loss window for anything that kills us without warning.
     //
@@ -1603,7 +1644,14 @@ pub(crate) async fn start_daemon_on(
     // The memory time series stops on the same signal (see procmem).
     crate::procmem::mark_daemon_process();
     let memory_sampler = crate::procmem::spawn_sampler(periodic_stopped.clone());
-    let periodic = tokio::spawn(async move {
+    // Dropped, and so stopped, when the daemon returns.
+    let mut turn_watch = tokio::task::JoinSet::new();
+    if let Some(store) = crate::traits::VectorStore::as_any(vector_store.as_ref())
+        .downcast_ref::<crate::store::LadybugStore>()
+    {
+        turn_watch.spawn(store.watch_held_turn());
+    }
+    let periodic = async move {
         let mut wait = CHECKPOINT_INTERVAL;
         let mut failures: u32 = 0;
         let mut wal_warned = false;
@@ -1666,7 +1714,8 @@ pub(crate) async fn start_daemon_on(
                 }
             }
         }
-    });
+    };
+    let periodic = tokio::spawn(crate::store::ladybug::in_background("checkpoint", periodic));
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     eprintln!("NeuroStrata Daemon listening on {bind_addr}");
@@ -2543,14 +2592,16 @@ async fn handle_mcp(
         let is_notification = rpc_req.id.is_none();
         let principal = request_authenticated_principal(&headers);
         let response = crate::server::process_mcp_request_with_watch_and_principal(
-            rpc_req,
-            state.embedder.clone(),
-            state.vector_store.clone(),
-            state.ingests.clone(),
-            state.deduplication_checker.clone(),
-            state.bus.clone(),
-            Some(state.watch.clone()),
-            state.delivered.clone(),
+            crate::server::McpCall {
+                request: rpc_req,
+                emb: state.embedder.clone(),
+                store: state.vector_store.clone(),
+                ingests: state.ingests.clone(),
+                deduplication_checker: state.deduplication_checker.clone(),
+                bus: state.bus.clone(),
+                watch: Some(state.watch.clone()),
+                delivered: state.delivered.clone(),
+            },
             principal,
         )
         .await;
@@ -3712,6 +3763,15 @@ mod tests {
     impl crate::traits::VectorStore for RecordingStore {
         async fn init(&self, _namespace: &str) -> anyhow::Result<()> {
             Ok(())
+        }
+        async fn active_generation_snapshot(
+            &self,
+            _namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            // This double models no ingestion generations at all, so the
+            // applicable answer is an explicit empty snapshot ("checked,
+            // none") -- not a synthesized version-0 row.
+            Ok(Vec::new())
         }
         async fn upsert(
             &self,

@@ -119,7 +119,8 @@ delivered)` that takes the daemon's `DeliveredLedger`. Keep
   ~20 existing direct tests keep calling the wrapper unchanged.
 - Add optional `agent_id` to the `neurostrata_get_snapshot` input schema, with
   wording matching `file_touch`: a subagent has its own context. A non-string
-  `agent_id` is refused, like every other typed argument.
+  `agent_id` is refused, like every other typed argument -- except under
+  `stateless: true`, which returns the stateless reply before that check.
 - Resolve `session_id` with the existing `crate::task::caller_session_id`
   helper (`:7314`). Build `SessionScope::new(namespace, session_id, agent_id)`
   only for a non-empty session id; otherwise the call is stateless.
@@ -162,7 +163,8 @@ line refers only to body rows.
 
 - Missing, blank or non-string `session_id`: stateless, exactly today's reply.
   A non-string `agent_id` is an error instead: accepting it would silently
-  widen the scope to the main session.
+  widen the scope to the main session. `stateless: true` is exempt because it
+  returns the stateless reply before the `agent_id` check.
 - Empty, missing or failed store lookups: unchanged fail-soft behavior; no
   keys are marked.
 - Serialization failure: unchanged `Internal serialization error`; no keys

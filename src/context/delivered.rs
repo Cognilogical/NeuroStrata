@@ -573,6 +573,7 @@ impl DeliveredLedger {
             .is_some_and(|s| s.is_delivered(key, settle))
     }
 
+    #[cfg(test)]
     pub fn mark_delivered(&self, scope: &SessionScope, keys: &[String]) {
         self.record(scope, None, None, false, keys);
     }
@@ -1213,7 +1214,7 @@ mod tests {
     #[test]
     fn plan_once_dedupes_a_changed_content_duplicate_by_id() {
         let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
-        let items = vec![di("a", "old"), di("a", "new")];
+        let items = [di("a", "old"), di("a", "new")];
         let plan = plan_once(&l, Some(&s), &items[..], 5);
         let show: Vec<(&str, &str)> = plan
             .show
@@ -1234,5 +1235,14 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("agent_id"), "{err}");
+        // stateless: true returns before the check: a non-string agent_id is
+        // not an error there, because the reply is planned in no scope at all.
+        let reply = l
+            .open_reply(
+                &serde_json::json!({"session_id": "s1", "agent_id": 7, "stateless": true}),
+                "ns",
+            )
+            .expect("stateless reply is planned before the agent_id check");
+        assert!(reply.is_none(), "stateless plans no scope: {reply:?}");
     }
 }
