@@ -23373,8 +23373,8 @@ exit 0
     }
 
     /// An undo never gives a released claim back, whoever makes it: the task
-    /// returns to in progress with its earlier history, and the claim stays
-    /// ended.
+    /// returns to in progress with its earlier history, the claim stays ended,
+    /// and any session can claim the task at once.
     #[tokio::test]
     async fn an_undo_never_gives_a_released_claim_back() {
         for undo_session in [Some("ses_a"), Some("ses_b"), None] {
@@ -23405,6 +23405,11 @@ exit 0
             assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
             assert!(task.get("session_id").is_none(), "{task}");
             assert_eq!(task["history"], held["history"], "{task}");
+            // No one holds it, so another session claims it at once.
+            claim_as(&store, &id, "ses_b").await;
+            let task = stored_task(&store, &id).await;
+            assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
+            assert!(task["claim"]["ended"].is_null(), "{task}");
         }
     }
 
