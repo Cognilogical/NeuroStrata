@@ -33,7 +33,8 @@ The command:
 3. Materializes the full index with `git checkout-index`.
 4. Runs `rustfmt`, Prettier `--write`, ESLint `--fix`, and
    `cargo clippy --fix --workspace --all-targets --locked --allow-dirty
---allow-staged` in that temporary checkout.
+--allow-staged --allow-no-vcs` in that temporary checkout. The temporary
+   checkout has no VCS metadata, so Cargo requires `--allow-no-vcs`.
 5. Copies fixed staged paths back with metadata preserved and restages exactly
    those paths.
 6. Runs `scripts/check-staged-quality.sh`.

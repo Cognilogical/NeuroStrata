@@ -216,7 +216,7 @@ cleanup_repo() {
 snapshot_hashes() {
     local idx tree
     idx=$(git diff --cached --binary | sha256sum | cut -d' ' -f1)
-    tree=$(find . -path ./.git -prune -o -type f -print0 | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+    tree=$(find . -path ./.git -prune -o -type f -exec sha256sum {} + | sha256sum | cut -d' ' -f1)
     printf '%s\n%s\n' "$idx" "$tree"
 }
 
@@ -394,6 +394,10 @@ test_fix_modes_and_final_gate() {
     }
     ordering_after_fix cargo --message-format=json --fix || {
         echo "final clippy check did not run after its fix invocation" >&2
+        cat "$FAKE_TOOL_LOG" >&2; cleanup_repo; return 1;
+    }
+    log_match cargo "" clippy --fix --allow-no-vcs || {
+        echo "cargo clippy --fix --allow-no-vcs did not run" >&2
         cat "$FAKE_TOOL_LOG" >&2; cleanup_repo; return 1;
     }
 
