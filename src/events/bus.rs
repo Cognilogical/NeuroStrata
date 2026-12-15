@@ -609,7 +609,7 @@ impl ThalamicBus {
     fn start_dispatcher(&self) {
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
-                handle.spawn(dispatch(
+                handle.spawn(crate::store::ladybug::in_background("event-bus", dispatch(
                     self.queue.clone(),
                     self.subs.clone(),
                     self.subs_poison_reported.clone(),
@@ -623,7 +623,7 @@ impl ThalamicBus {
                     self.checked_acks.clone(),
                     self.retry_backoff.clone(),
                     self.capacity,
-                ));
+                )));
             }
             Err(_) => tracing::warn!(
                 "ThalamicBus constructed outside a Tokio runtime; no dispatcher started, emitted pulses will queue and then drop oldest at capacity"
@@ -1499,11 +1499,15 @@ async fn dispatch(
             // catch_unwind inside the timeout: a panicking subscriber is a
             // result to count, not an error to propagate -- the dispatcher
             // outlives every subscriber it runs.
-            let invocation = with_delivery(delivery, async {
-                AssertUnwindSafe(sub.handle(&event, &token, &ctx))
-                    .catch_unwind()
-                    .await
-            });
+            let invocation = crate::store::ladybug::with_store_caller(
+                format!("subscriber:{}", sub.name()),
+                Some(namespace.to_string()),
+                with_delivery(delivery, async {
+                    AssertUnwindSafe(sub.handle(&event, &token, &ctx))
+                        .catch_unwind()
+                        .await
+                }),
+            );
             let outcome = tokio::time::timeout(SUBSCRIBER_TIMEOUT, invocation).await;
             match outcome {
                 Ok(Ok(Ok(()))) => note_delivery(&completion, true, counts, delivery, &deps, false),
@@ -1552,17 +1556,25 @@ async fn dispatch(
                         let retry_completion = completion.clone();
                         let ns = namespace.to_string();
                         let name = name.clone();
-                        tokio::spawn(async move {
+                        tokio::spawn(crate::store::ladybug::as_current_caller(async move {
                             let ctx = SubscriberContext {
                                 store: store.as_ref(),
                                 namespace: &ns,
                                 ts,
                             };
-                            let invocation = with_delivery(delivery, async {
-                                AssertUnwindSafe(sub.handle(&event, &RecursionToken::new(), &ctx))
+                            let invocation = crate::store::ladybug::with_store_caller(
+                                format!("subscriber:{name} retry"),
+                                Some(ns.clone()),
+                                with_delivery(delivery, async {
+                                    AssertUnwindSafe(sub.handle(
+                                        &event,
+                                        &RecursionToken::new(),
+                                        &ctx,
+                                    ))
                                     .catch_unwind()
                                     .await
-                            });
+                                }),
+                            );
                             let retry =
                                 tokio::time::timeout(SUBSCRIBER_TIMEOUT * 4, invocation).await;
                             match retry {
@@ -1627,7 +1639,7 @@ async fn dispatch(
                                     );
                                 }
                             }
-                        });
+                        }));
                     } else {
                         note_delivery(&completion, false, counts, delivery, &deps, false);
                     }
@@ -1726,6 +1738,53 @@ mod tests {
             self.log.lock().expect("slow log poisoned").push(id);
             Ok(())
         }
+    }
+
+    /// Records the store caller its handler runs under.
+    struct CallerProbe {
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl MemorySubscriber for CallerProbe {
+        fn name(&self) -> &'static str {
+            "caller_probe"
+        }
+
+        async fn handle(
+            &self,
+            _event: &ThalamicPulse,
+            _token: &RecursionToken,
+            _ctx: &SubscriberContext<'_>,
+        ) -> Result<(), SubscriberError> {
+            let tag = crate::store::ladybug::current_store_caller()
+                .map_or_else(|| "untagged".to_string(), |c| c.full());
+            self.seen.lock().expect("probe log poisoned").push(tag);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_subscriber_runs_as_a_store_caller_in_the_pulse_namespace() {
+        let bus = ThalamicBus::new(4);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        bus.register(Box::new(CallerProbe { seen: seen.clone() }));
+        bus.emit(
+            ThalamicPulse::Archived {
+                id: "m1".into(),
+                namespace: "alpha".into(),
+            },
+            &RecursionToken::root(),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while seen.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "never dispatched");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["subscriber:caller_probe ns=alpha".to_string()]
+        );
     }
 
     #[tokio::test]
