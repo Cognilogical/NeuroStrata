@@ -530,6 +530,33 @@ pub fn needs_holder(now: &Value, next: &Value) -> bool {
     rest(now) != rest(next) || !history(next).starts_with(&history(now))
 }
 
+/// The fields that say who holds a task: the claim object and its
+/// compatibility copies.
+pub const HOLDER_FIELDS: [&str; 5] = ["claim", "assignee", "session_id", "branch", "worktree"];
+
+/// Makes a task row about to be written over `current` keep who holds the
+/// task now: an undo or a scenario commit never gives a claim back or takes
+/// one away by itself. The holder fields are copied from `current`; then the
+/// status rule every transition follows applies (in progress -> open releases
+/// the claim, as [`crate::formal_kernel::task_step`] says).
+pub fn keep_current_holder(task: &mut Map<String, Value>, current: &Value, at: &str) {
+    for key in HOLDER_FIELDS {
+        match current.get(key) {
+            Some(v) => task.insert(key.to_string(), v.clone()),
+            None => task.remove(key),
+        };
+    }
+    let status = |t: Option<&Value>| t.and_then(Value::as_str).and_then(Status::parse);
+    if let (Some(from), Some(to)) = (status(current.get("status")), status(task.get("status"))) {
+        let releases =
+            crate::formal_kernel::task_step(from.to_kernel(), to.to_kernel(), true, true)
+                .is_ok_and(|o| o.clear_claim);
+        if releases {
+            clear_holder(task, EndReason::Released, at, None, false);
+        }
+    }
+}
+
 /// The only writer: stores `claim` and keeps the four old fields (compatibility
 /// copies of `claim`) in step. An ended claim removes `session_id`, `branch`
 /// and `worktree`. `assignee: None` leaves any existing assignee untouched.
