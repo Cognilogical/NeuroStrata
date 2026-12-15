@@ -39,10 +39,14 @@ Goals:
 
 Non-goals:
 
-- Changing the Golden Rules section, the domain strap, the task header, the
-  stale warnings, the communities section or the conflict warnings. All are
-  computed from the unfiltered list and stay byte-identical for a given
-  namespace state.
+- Changing the Golden Rules section, the task header, the stale warnings, the
+  communities section or the conflict warnings. All are computed from the
+  unfiltered list and stay byte-identical for a given namespace state. Shipped
+  deviation: the domain strap is still built from that list, but delivered ids
+  (shown and omitted) are excluded from it per §3.2 step 3, so its output is not
+  byte-identical; community summaries remain its candidates. The body also
+  resends a delivered row whose text or deprecation/boundary banner changed, or
+  whose later copy has new content.
 - Hooking the plugins or the `file_touch` request/settle protocol into the
   snapshot. Snapshots are plain reads: no `request_id`, no `pending`, no
   `forget_request`.
@@ -126,7 +130,8 @@ delivered)` that takes the daemon's `DeliveredLedger`. Keep
 Move the community-summary removal (currently at `:8047`) to just after the
 `access_count` sort (`:7629`), before the domain strap is built; the strap is
 still given those community rows as candidates (it filters and sorts them
-itself), so its output stays byte-identical. Then:
+itself), so community summaries remain strap candidates; its output is not
+byte-identical, because delivered ids are excluded from it (§3.2 step 3). Then:
 
 1. Feed `plan_once` a lazy `DeliveryItems` source over the remaining rows: `id`
    and the same decorated content the body shows (`decorate_content`), computed
@@ -222,10 +227,12 @@ disk-backed `CARGO_TARGET_DIR`, one cargo at a time). Independent
 - Backfill surfaces the next unseen rows; omitted ids are named, and the
   `Already delivered` line is bounded and says how many more.
 - A fully delivered context says so instead of `No active memories found`.
-- Golden Rules, strap, task header, warnings and communities are unchanged;
-  community summaries remain strap candidates.
+- Golden Rules, task header, warnings and communities are unchanged;
+  community summaries remain strap candidates. Shipped deviation: the domain
+  strap excludes delivered ids, so it is not unchanged.
 - Subagent and sibling-session contexts are independent; epochs reset them.
-- Stateless callers see byte-identical replies to today's behavior.
+- Stateless callers see today's reply (the wrapper passes a fresh ledger),
+  except that a duplicate id is shown once.
 - Tests above pass with assertions intact; no stub, TODO, ignored test or
   skipped verification is introduced.
 - Checker PASS, all required CI checks green, doc and tool description agree
