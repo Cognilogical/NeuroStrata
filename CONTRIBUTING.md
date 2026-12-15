@@ -84,9 +84,10 @@ run `git add -- <repaired paths>`, and verify with
 `bash scripts/check-staged-quality.sh`.
 
 Partial staging is refused before any fixer runs. Staged symlinks are also
-refused because dereferencing them could rewrite their targets. Copy-back is
-rolled back if a file cannot be copied. Unstaged files are never imported from
-the temporary checkout. The command does not install dependencies.
+refused because dereferencing them could rewrite their targets. Copy-back
+atomically replaces staged destinations, preserving any unstaged hard-link
+siblings, and rolls back if a file cannot be copied. Unstaged files are never
+imported from the temporary checkout. The command does not install dependencies.
 
 For manual diagnosis, use the same local tools as the gate:
 

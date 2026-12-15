@@ -259,6 +259,22 @@ fi
 # symlink, and staged symlinks were refused above.
 BACKUP_ROOT="$tmpdir/backup"
 mkdir -p "$BACKUP_ROOT"
+
+# Replace the destination inode instead of truncating it in place. An unstaged
+# hard-link sibling must retain its original bytes when a staged path changes.
+atomic_copy() {
+    local src="$1" dest="$2" tmp
+    tmp="$(mktemp "$(dirname "$dest")/.$(basename "$dest").fix-staged.XXXXXX")" || return 1
+    if ! cp -pP "$src" "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    if ! mv -f "$tmp" "$dest"; then
+        rm -f "$tmp"
+        return 1
+    fi
+}
+
 BackupExists=()
 idx=0
 for file in "${StagedFiles[@]}"; do
@@ -281,7 +297,7 @@ rollback_copyback() {
     while [ "$j" -ge 0 ]; do
         dest="$ROOT/${StagedFiles[$j]}"
         if [ "${BackupExists[$j]}" = "1" ]; then
-            cp -pP "$BACKUP_ROOT/$j" "$dest" 2>/dev/null || true
+            atomic_copy "$BACKUP_ROOT/$j" "$dest" || true
         else
             rm -f "$dest" 2>/dev/null || true
         fi
@@ -320,7 +336,7 @@ for file in "${StagedFiles[@]}"; do
                 CreatedDirs+=("${NewDirsHere[$k]}")
             done
         fi
-        if ! cp -pP "$src" "$dest"; then
+        if ! atomic_copy "$src" "$dest"; then
             echo "error: copy-back failed for staged path: $file" >&2
             echo "  Rolled back copied paths; index and worktree are unchanged." >&2
             rollback_copyback "$idx"

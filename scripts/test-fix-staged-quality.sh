@@ -246,7 +246,7 @@ cleanup_repo() {
 snapshot_hashes() {
     local idx tree
     idx=$(git diff --cached --binary | sha256sum | cut -d' ' -f1)
-    tree=$(find . -path ./.git -prune -o -type f -exec sha256sum {} + | sha256sum | cut -d' ' -f1)
+    tree=$(find . -path ./.git -prune -o -type f -exec sha256sum {} + | LC_ALL=C sort | sha256sum | cut -d' ' -f1)
     printf '%s\n%s\n' "$idx" "$tree"
 }
 
@@ -672,6 +672,37 @@ test_staged_symlink_refused() {
     cleanup_repo
 }
 
+test_copy_back_preserves_unstaged_hardlinks() {
+    new_repo
+    mkdir -p "$T_REPO/src"
+    printf 'fn one() { /* FIXME_RUSTFMT */ }\n' > "$T_REPO/src/one.rs"
+    git add -- src/one.rs
+    ln "$T_REPO/src/one.rs" "$T_REPO/src/unstaged.rs"
+
+    run_fixer
+    [ "$FIXER_EXIT" -eq 0 ] || {
+        echo "Fixer rejected hard-link fixture"
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    grep -q 'FIXED_RUSTFMT' "$T_REPO/src/one.rs" || {
+        echo "Staged hard-link destination was not fixed"
+        cleanup_repo; return 1
+    }
+    grep -q 'FIXME_RUSTFMT' "$T_REPO/src/unstaged.rs" || {
+        echo "Copy-back mutated an unstaged hard-link sibling"
+        cleanup_repo; return 1
+    }
+    [ ! -e "$T_REPO/src/unstaged.rs" ] || [ ! -L "$T_REPO/src/unstaged.rs" ] || {
+        echo "Hard-link sibling unexpectedly became a symlink"
+        cleanup_repo; return 1
+    }
+    git show :src/one.rs | grep -q 'FIXED_RUSTFMT' || {
+        echo "Fixed hard-link destination was not staged"
+        cleanup_repo; return 1
+    }
+    cleanup_repo
+}
+
 test_copy_failure_rolls_back() {
     new_repo
     mkdir -p "$T_REPO/src"
@@ -712,6 +743,7 @@ run_test "Missing tool fails before copy-back" test_missing_tool_fails_before_co
 run_test "Formatter failure leaves tree unchanged" test_formatter_failure_leaves_tree_unchanged
 run_test "Final gate failure keeps applied fixes staged" test_final_gate_failure_keeps_applied_fixes
 run_test "Staged symlink refused before mutation" test_staged_symlink_refused
+run_test "Copy-back preserves unstaged hard links" test_copy_back_preserves_unstaged_hardlinks
 run_test "Copy-back failure rolls back worktree" test_copy_failure_rolls_back
 
 echo ""
