@@ -33136,6 +33136,90 @@ exit 0
         assert!(!ctx["project_thesis"].is_null(), "{ctx}");
     }
 
+    #[test]
+    fn legacy_global_rule_prefixes_keep_facts_eligible() {
+        for (id, content) in [
+            ("colon", "RULE: colon rule survives"),
+            ("parenthesized", "RULE (parenthesized) survives"),
+            ("project", "Project Rule: project rule survives"),
+            ("ordinary", "an ordinary global fact is not a rule"),
+        ] {
+            let row = MemoryPayload {
+                content: content.to_string(),
+                user_id: "owner".to_string(),
+                memory_type: "fact".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({"access_count": 0}),
+            };
+            let eligible = golden_rules_among(
+                vec![SearchResult {
+                    id: id.to_string(),
+                    score: 0.1,
+                    payload: row,
+                    evidence: None,
+                }],
+                Vec::new(),
+            );
+            assert_eq!(
+                eligible
+                    .iter()
+                    .map(|row| row.id.as_str())
+                    .collect::<Vec<_>>(),
+                if id == "ordinary" { vec![] } else { vec![id] },
+                "legacy prefix classification: {content}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_claim_renders_rules_past_the_delivery_budget() {
+        let store = temp_store().await;
+        store.init("OnceNs").await.expect("init OnceNs");
+        let huge = format!("huge: {}:end", "H".repeat(7000));
+        seed_once(&store, "rule-huge", "rule", &huge, json!({"pinned": true})).await;
+        seed_once(
+            &store,
+            "rule-later",
+            "rule",
+            "later rule survives the oversized predecessor",
+            json!({"pinned": true}),
+        )
+        .await;
+        let created = once_call(&store, &started_ledger(), None, json!({"session_id": "s1"})).await;
+        let id = created["id"].as_str().expect("created task id");
+        assert!(created["auto_retrieved_context"]["golden_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|rule| rule["id"] != "rule-later"));
+
+        let claimed = once_call(
+            &store,
+            &started_ledger(),
+            Some(id),
+            json!({"session_id": "s1", "agent_id": "sub-oversized"}),
+        )
+        .await;
+        let prompt = claimed["subagent_prompt_injection"]
+            .as_str()
+            .expect("subagent prompt");
+        assert!(
+            prompt.contains(&huge),
+            "oversized rule arrives whole: {prompt}"
+        );
+        assert!(
+            prompt.contains("later rule survives the oversized predecessor"),
+            "a deferred later rule cannot be starved by an oversized rule: {prompt}"
+        );
+        assert!(claimed["auto_retrieved_context"]["golden_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|rule| rule["id"] != "rule-later"));
+    }
+
     #[tokio::test]
     async fn build_task_graph_context_surfaces_global_and_pinned_golden_rules() {
         let store = temp_store().await;
