@@ -1384,8 +1384,8 @@ enum ScenarioCommands {
         /// Optional requested principal
         #[arg(long)]
         principal: Option<String>,
-        /// The caller's session: a task with a live claim changes only for
-        /// the session holding it, as with `neurostrata_task_update`
+        /// The caller's session. Kept for compatibility: a commit never
+        /// writes task rows, so it does not change what is committed
         #[arg(long)]
         session_id: Option<String>,
     },
@@ -4309,6 +4309,28 @@ mod tests {
     #[test]
     fn the_cli_reference_action_and_scenario_examples_parse() {
         let doc = include_str!("../docs/features-api/cli-reference.md");
+        // One word (`1`) per `<placeholder>`; optional `[...]` parts left out, or
+        // kept so a renamed flag fails too.
+        let argv = |line: &str, optional: bool| {
+            let (mut out, mut depth, mut placeholder) = (String::new(), 0, false);
+            for c in line.chars() {
+                match c {
+                    '[' => depth += 1,
+                    ']' => depth -= 1,
+                    _ if depth > 0 && !optional => {}
+                    '<' => {
+                        placeholder = true;
+                        // A digit reads as a number and as text.
+                        out.push('1');
+                    }
+                    '>' => placeholder = false,
+                    '\'' => {}
+                    _ if placeholder => {}
+                    _ => out.push(c),
+                }
+            }
+            out
+        };
         let mut checked = 0;
         for line in doc.lines() {
             let line = line.split("  #").next().unwrap_or_default().trim();
@@ -4317,25 +4339,12 @@ mod tests {
             if !ours || line.ends_with('\\') {
                 continue;
             }
-            let (mut argv, mut depth, mut placeholder) = (String::new(), 0, false);
-            for c in line.chars() {
-                match c {
-                    '[' => depth += 1,
-                    ']' => depth -= 1,
-                    _ if depth > 0 => {}
-                    '<' => {
-                        placeholder = true;
-                        argv.push('x');
-                    }
-                    '>' => placeholder = false,
-                    '\'' => {}
-                    _ if placeholder => {}
-                    _ => argv.push(c),
+            for optional in [false, true] {
+                let words = argv(line, optional);
+                let words: Vec<&str> = words.split_whitespace().collect();
+                if let Err(e) = Cli::try_parse_from(&words) {
+                    panic!("{line} (optional parts: {optional})\n{e}");
                 }
-            }
-            let argv: Vec<&str> = argv.split_whitespace().collect();
-            if let Err(e) = Cli::try_parse_from(&argv) {
-                panic!("{line}\n{e}");
             }
             checked += 1;
         }

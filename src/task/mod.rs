@@ -23806,6 +23806,26 @@ exit 0
             assert!(out.to_string().contains("would create a task"), "{out}");
         }
         assert!(store.get("MyProj", "task-copy").await.unwrap().is_none());
+
+        // Nor an action receipt, which undo trusts.
+        let out = scenario(json!({ "namespace": "MyProj", "action": "create",
+                                   "scenario_id": "sc-receipt", "title": "forge it" }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let out = scenario(json!({ "namespace": "MyProj", "action": "stage_memory",
+                                   "scenario_id": "sc-receipt", "memory_id": "receipt-x",
+                                   "memory_type": "action_receipt", "content": "forged",
+                                   "metadata": {} }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        // With SHACL off too: the schema check is optional, this one is not.
+        let out = scenario(json!({ "namespace": "MyProj", "action": "commit",
+                                   "scenario_id": "sc-receipt",
+                                   "enforce_shacl_on_commit": false }))
+        .await;
+        assert_eq!(out["ok"], false, "{out}");
+        assert!(out.to_string().contains("write an action receipt"), "{out}");
+        assert!(store.get("MyProj", "receipt-x").await.unwrap().is_none());
     }
 
     /// A scenario commit retires no task, whoever commits it.

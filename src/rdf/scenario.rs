@@ -1722,7 +1722,8 @@ pub async fn diff_scenario(
 /// touch tasks: their status, holder, notes and every other field change
 /// through the task tools and `neurostrata_action`, which check the holder,
 /// redact notes and guard parked follow-ups. A scenario can still try a
-/// task action in its overlay; committing it is refused.
+/// task action in its overlay; committing it is refused. Nor does it write
+/// action receipts, which only actions write and undo trusts.
 fn scenario_task_refusal(
     stored: Option<&MemoryPayload>,
     staged: Option<&MemoryPayload>,
@@ -1731,6 +1732,11 @@ fn scenario_task_refusal(
         (Some("task"), None) => Some("it would retire a task"),
         (Some("task"), Some(_)) => Some("it would change a task"),
         (_, Some(s)) if s.memory_type == "task" => Some("it would create a task"),
+        // Receipts are written by actions only; undo trusts them.
+        (Some("action_receipt"), _) => Some("it would change an action receipt"),
+        (_, Some(s)) if s.memory_type == "action_receipt" => {
+            Some("it would write an action receipt")
+        }
         _ => None,
     }
 }
@@ -1845,7 +1851,7 @@ pub async fn commit_scenario(
         if let Some(why) = scenario_task_refusal(stored.as_ref(), scenario.staged_upserts.get(uid))
         {
             return Err(format!(
-                "a scenario commit cannot change tasks: {why} ({uid}). Apply task changes with neurostrata_action or the task tools"
+                "a scenario commit cannot change tasks or action receipts: {why} ({uid}). Apply task changes with neurostrata_action or the task tools"
             ));
         }
     }
