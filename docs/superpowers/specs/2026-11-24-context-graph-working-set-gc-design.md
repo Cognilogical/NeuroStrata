@@ -361,9 +361,9 @@ upsertWorkingSetFrame(sink: unknown, frame: string) -> boolean
 `ToolOutputDigest` mirror the exact JSON shapes in §8. A null expansion result
 means denied, unavailable, or unchanged; the stub remains resident.
 
-`runWorkingSetToolCycle` returns replacement text only for eligible text output.
-The adapter decides whether its host can apply that replacement. GC decisions,
-digest creation, sweeping, rendering, and persistence remain in core.
+`runWorkingSetToolCycle` records read metadata and returns the current frame. It
+never returns replacement text. GC decisions, digest creation, sweeping,
+rendering, and persistence remain in core.
 
 ## 7. Formal Kernel Decision Domain
 
@@ -932,11 +932,25 @@ The frame's `[ToolStub]` lines name the reads of the session. This helper
 records a digest and a tool stub for each successful text result of a read-only
 tool in `READ_FILE_TOOLS`. Mutating results, errors, unknown shapes, and output
 containing non-text content parts are not recorded. Search output uses `path=-`.
+Hashing and pointer construction happen before the session-file lock. The
+load-record-sweep-validate-write sequence then runs in one locked mutation so
+parallel reads retain both records. `persistWorkingSet` also preserves the
+file's current read records when an older snapshot is persisted.
 
 A digest is committed only with a valid tool stub. `read_count` increments on an
-identical retained digest and saturates at `u32::MAX`.
+identical retained digest and saturates at `u32::MAX`. `read_count` is frame
+metadata only and never authorizes shortening output.
 
-### 10.3 Recall Blocks
+### 10.3 One-release compatibility surface
+
+`dehydrateToolOutput`, `dehydrateRepeatedReadOutput`, `TOOL_GC_HEAD_BYTES`,
+`TOOL_GC_TAIL_BYTES`, and `TOOL_GC_INLINE_THRESHOLD_BYTES` remain exported for
+one deprecation release. The first returns its input unchanged with
+`dehydrated: false`; the second records metadata and returns the input unchanged.
+The tool-cycle result retains `replacementText: null` and `dehydrated: false` for
+existing consumers. None of these compatibility fields may shorten output.
+
+### 10.4 Recall Blocks
 
 A pending recall or file-context block is never cut for size: the daemon sends
 each memory whole or as a pointer (`memories_for_file` `max_chars`). The block is
@@ -1471,6 +1485,7 @@ The core suite verifies:
 - unchanged fingerprints cause no event mutation or hook context;
 - changed fingerprints replace exactly one mutable prior frame;
 - every read result stays whole, repeats included;
+- two processes recording reads while touching files retain every read record;
 - mutating output, errors, unknown shapes, and non-text parts are not recorded;
 - corrupt state, scope mismatch, missing session ID, and write failure never
   block tool execution;
