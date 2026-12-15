@@ -42,6 +42,10 @@ if [ "$mode" = check ]; then
             echo "unformatted staged Rust: $file" >&2
             exit 1
         fi
+        if [ -f "$file" ] && grep -q 'FIXME_UNFIXABLE' "$file"; then
+            echo "unfixable staged Rust: $file" >&2
+            exit 1
+        fi
     done
     exit 0
 fi
@@ -110,6 +114,32 @@ echo "shellcheck $*" >> "$FAKE_TOOL_LOG"
 exit 0
 SH_EOF
     chmod +x "$bindir/shellcheck"
+
+    # Copy wrapper for the rollback fixture. It delegates to the real cp but
+    # fails on the copy-back of a chosen staged file (source under the index
+    # snapshot's .../tree/), leaving backup and rollback copies untouched.
+    cat > "$bindir/cp" <<'CP_EOF'
+#!/usr/bin/env bash
+echo "cp $*" >> "$FAKE_TOOL_LOG"
+fail=0
+if [ -n "${FAKE_CP_FAIL_BASENAME:-}" ]; then
+    for arg in "$@"; do
+        case "$arg" in
+            *tree/*)
+                case "$arg" in
+                    *"$FAKE_CP_FAIL_BASENAME"*) fail=1 ;;
+                esac
+                ;;
+        esac
+    done
+fi
+if [ "$fail" -eq 1 ]; then
+    echo "fake cp failure: $*" >&2
+    exit 1
+fi
+exec /bin/cp "$@"
+CP_EOF
+    chmod +x "$bindir/cp"
 
     cat > "$repo/node_modules/.bin/prettier" <<'PRETTIER_EOF'
 #!/usr/bin/env bash
@@ -577,6 +607,102 @@ test_formatter_failure_leaves_tree_unchanged() {
     cleanup_repo
 }
 
+test_final_gate_failure_keeps_applied_fixes() {
+    new_repo
+    mkdir -p "$T_REPO/src"
+    printf 'fn main() { /* FIXME_RUSTFMT FIXME_UNFIXABLE */ }\n' > "$T_REPO/src/main.rs"
+    git add -- src/main.rs
+
+    run_fixer
+    if [ "$FIXER_EXIT" -eq 0 ]; then
+        echo "Final gate failure was swallowed" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    fi
+    grep -Eqi 'manual repair|manually repair' "$T_TMPDIR/out.log" || {
+        echo "Missing manual-repair guidance" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    grep -q 'FIXED_RUSTFMT' "$T_REPO/src/main.rs" || {
+        echo "Applied fix missing from worktree" >&2; cleanup_repo; return 1
+    }
+    git show :src/main.rs | grep -q 'FIXED_RUSTFMT' || {
+        echo "Applied fix was not left staged" >&2; cleanup_repo; return 1
+    }
+    grep -q 'FIXME_UNFIXABLE' "$T_REPO/src/main.rs" || {
+        echo "Unfixable marker changed unexpectedly" >&2; cleanup_repo; return 1
+    }
+    log_has_flag rustfmt --check || {
+        echo "Final rustfmt check did not run" >&2; cleanup_repo; return 1
+    }
+    ordering_after_fix rustfmt "--check" "" || {
+        echo "Final gate check did not follow fix" >&2; cleanup_repo; return 1
+    }
+    cleanup_repo
+}
+
+test_staged_symlink_refused() {
+    new_repo
+    mkdir -p "$T_REPO/src"
+    printf 'fn main() {}\n' > "$T_REPO/src/real.rs"
+    ln -s real.rs "$T_REPO/src/link.rs"
+    git add -- src/real.rs src/link.rs
+
+    local before after
+    before=$(snapshot_hashes)
+    run_fixer
+    after=$(snapshot_hashes)
+
+    [ "$FIXER_EXIT" -ne 0 ] || {
+        echo "Staged symlink was accepted" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    grep -Eqi 'symlink' "$T_TMPDIR/out.log" || {
+        echo "Missing symlink refusal diagnostic" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    [ "$before" = "$after" ] || {
+        echo "Index/worktree changed on symlink refusal" >&2; cleanup_repo; return 1
+    }
+    [ -L "$T_REPO/src/link.rs" ] || {
+        echo "Staged symlink was dereferenced" >&2; cleanup_repo; return 1
+    }
+    [ ! -s "$FAKE_TOOL_LOG" ] || {
+        echo "Tools ran before symlink refusal" >&2; cleanup_repo; return 1
+    }
+    cleanup_repo
+}
+
+test_copy_failure_rolls_back() {
+    new_repo
+    mkdir -p "$T_REPO/src"
+    printf 'fn one() { /* FIXME_RUSTFMT */ }\n' > "$T_REPO/src/one.rs"
+    printf 'fn two() {}\n' > "$T_REPO/src/two.rs"
+    git add -- src/one.rs src/two.rs
+
+    local before after
+    before=$(snapshot_hashes)
+    export FAKE_CP_FAIL_BASENAME="two.rs"
+    run_fixer
+    unset FAKE_CP_FAIL_BASENAME
+    after=$(snapshot_hashes)
+
+    [ "$FIXER_EXIT" -ne 0 ] || {
+        echo "Copy-back failure was swallowed" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    log_match cp "" 'tree/src/two.rs' || {
+        echo "Failing copy-back was not attempted" >&2
+        cat "$FAKE_TOOL_LOG" >&2; cleanup_repo; return 1
+    }
+    if grep -q 'FIXED_RUSTFMT' "$T_REPO/src/one.rs"; then
+        echo "First staged file was not rolled back" >&2; cleanup_repo; return 1
+    fi
+    [ "$before" = "$after" ] || {
+        echo "Index/worktree changed after copy-back failure" >&2; cleanup_repo; return 1
+    }
+    cleanup_repo
+}
+
 run_test "Fixer script present" test_fixer_present
 run_test "Fix modes run and final gate reruns" test_fix_modes_and_final_gate
 run_test "Clippy copy-back is staged-path only" test_clippy_copies_only_staged_paths
@@ -584,6 +710,9 @@ run_test "Partially staged path refused before mutation" test_partial_stage_refu
 run_test "Empty stage is a no-op" test_empty_stage_is_noop
 run_test "Missing tool fails before copy-back" test_missing_tool_fails_before_copyback
 run_test "Formatter failure leaves tree unchanged" test_formatter_failure_leaves_tree_unchanged
+run_test "Final gate failure keeps applied fixes staged" test_final_gate_failure_keeps_applied_fixes
+run_test "Staged symlink refused before mutation" test_staged_symlink_refused
+run_test "Copy-back failure rolls back worktree" test_copy_failure_rolls_back
 
 echo ""
 echo "=== Summary ==="

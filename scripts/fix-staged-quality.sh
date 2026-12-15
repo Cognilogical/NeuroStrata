@@ -43,9 +43,10 @@ classify_shebang() {
 # ── Staged paths (NUL-delimited; exclude .NeuroStrata/, deleted, empty) ──────
 STAGED_LIST="$(mktemp "${TMPDIR:-/tmp}/fix-staged-list.XXXXXX")"
 STAGED_ERR="$STAGED_LIST.err"
+INDEX_LIST="$(mktemp "${TMPDIR:-/tmp}/fix-staged-index.XXXXXX")"
 tmpdir=""
 # shellcheck disable=SC2154  # rc is assigned inside the trap itself
-trap 'rc=$?; trap - EXIT; rm -f "$STAGED_LIST" "$STAGED_ERR"; if [ -n "$tmpdir" ]; then rm -rf "$tmpdir"; fi; exit "$rc"' EXIT
+trap 'rc=$?; trap - EXIT; rm -f "$STAGED_LIST" "$STAGED_ERR" "$INDEX_LIST"; if [ -n "$tmpdir" ]; then rm -rf "$tmpdir"; fi; exit "$rc"' EXIT
 
 if ! git diff --cached --name-only --diff-filter=ACMRT -z >"$STAGED_LIST" 2>"$STAGED_ERR"; then
     echo "error: could not enumerate staged files" >&2
@@ -75,6 +76,33 @@ for file in "${StagedFiles[@]}"; do
         echo "  (git add -- \"$file\" / git restore -- \"$file\"), then rerun." >&2
         exit 1
     fi
+done
+
+# ── Refuse staged symlinks before any checkout or tool mutation ─────────────
+# A copy-back would dereference the link and rewrite its target, so symlink
+# paths are rejected up front. Enumerate index entries NUL-safe; mode 120000
+# is Git's symlink entry.
+if ! git ls-files --stage -z >"$INDEX_LIST"; then
+    echo "error: could not inspect staged index entries" >&2
+    exit 1
+fi
+SymlinkStaged=()
+while IFS= read -r -d '' entry; do
+    case "${entry%% *}" in
+        120000) SymlinkStaged+=("${entry#*$'\t'}") ;;
+    esac
+done < "$INDEX_LIST"
+
+for file in "${StagedFiles[@]}"; do
+    for sym in ${SymlinkStaged[@]+"${SymlinkStaged[@]}"}; do
+        if [ "$file" = "$sym" ]; then
+            echo "error: staged symlink refused: $file" >&2
+            echo "  Symlinked staged paths are refused before any copy-back:" >&2
+            echo "  dereferencing would rewrite the link target. Replace the" >&2
+            echo "  symlink with a regular file or unstage it, then rerun." >&2
+            exit 1
+        fi
+    done
 done
 
 # ── Materialize the full index in an isolated, non-VCS tree ──────────────────
@@ -226,11 +254,80 @@ if [ ${#WEB_UI_FILES[@]} -gt 0 ]; then
 fi
 
 # ── Copy back and restage ONLY the paths the user staged ─────────────────────
+# Back up every staged destination before the first worktree mutation so a
+# failed copy can restore the exact prior worktree. -P never dereferences a
+# symlink, and staged symlinks were refused above.
+BACKUP_ROOT="$tmpdir/backup"
+mkdir -p "$BACKUP_ROOT"
+BackupExists=()
+idx=0
 for file in "${StagedFiles[@]}"; do
-    if [ -f "$CHECK_ROOT/$file" ]; then
-        mkdir -p "$(dirname "$ROOT/$file")"
-        cp -p "$CHECK_ROOT/$file" "$ROOT/$file"
+    dest="$ROOT/$file"
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        if ! cp -pP "$dest" "$BACKUP_ROOT/$idx"; then
+            echo "error: could not back up staged destination: $file" >&2
+            exit 1
+        fi
+        BackupExists[idx]=1
+    else
+        BackupExists[idx]=0
     fi
+    idx=$((idx + 1))
+done
+
+rollback_copyback() {
+    local last="$1" j dest probe k
+    j=$last
+    while [ "$j" -ge 0 ]; do
+        dest="$ROOT/${StagedFiles[$j]}"
+        if [ "${BackupExists[$j]}" = "1" ]; then
+            cp -pP "$BACKUP_ROOT/$j" "$dest" 2>/dev/null || true
+        else
+            rm -f "$dest" 2>/dev/null || true
+        fi
+        j=$((j - 1))
+    done
+    # CreatedDirs is shallow-to-deep; remove deepest first.
+    j=${#CreatedDirs[@]}
+    while [ "$j" -gt 0 ]; do
+        j=$((j - 1))
+        rmdir "${CreatedDirs[$j]}" 2>/dev/null || true
+    done
+}
+
+CreatedDirs=()
+idx=0
+for file in "${StagedFiles[@]}"; do
+    src="$CHECK_ROOT/$file"
+    if [ -f "$src" ] || [ -L "$src" ]; then
+        dest="$ROOT/$file"
+        destdir="$(dirname "$dest")"
+        if [ ! -d "$destdir" ]; then
+            NewDirsHere=()
+            probe="$destdir"
+            while [ "$probe" != "$ROOT" ] && [ "$probe" != "/" ] && [ -n "$probe" ] && [ ! -d "$probe" ]; do
+                NewDirsHere+=("$probe")
+                probe="$(dirname "$probe")"
+            done
+            if ! mkdir -p "$destdir"; then
+                echo "error: could not prepare destination directory for $file" >&2
+                rollback_copyback "$idx"
+                exit 1
+            fi
+            k=${#NewDirsHere[@]}
+            while [ "$k" -gt 0 ]; do
+                k=$((k - 1))
+                CreatedDirs+=("${NewDirsHere[$k]}")
+            done
+        fi
+        if ! cp -pP "$src" "$dest"; then
+            echo "error: copy-back failed for staged path: $file" >&2
+            echo "  Rolled back copied paths; index and worktree are unchanged." >&2
+            rollback_copyback "$idx"
+            exit 1
+        fi
+    fi
+    idx=$((idx + 1))
 done
 git add -- "${StagedFiles[@]}"
 
@@ -238,8 +335,8 @@ git add -- "${StagedFiles[@]}"
 if ! bash "$GATE"; then
     echo "" >&2
     echo "error: staged quality gate still fails after auto-fix." >&2
-    echo "  Fixes that could be applied are staged. Repair the remaining" >&2
-    echo "  diagnostics by hand, then restage and verify:" >&2
+    echo "  Fixes that could be applied are staged. Manual repair is required" >&2
+    echo "  for the remaining diagnostics; repair by hand, then restage:" >&2
     echo "    git diff --cached" >&2
     echo "    cargo fmt / cargo clippy --fix, npm run format, npm --prefix web-ui run lint -- --fix" >&2
     echo "    git add -- <repaired paths>" >&2
