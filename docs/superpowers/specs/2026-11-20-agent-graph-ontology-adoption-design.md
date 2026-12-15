@@ -65,7 +65,9 @@ This spec defines the remediation. It is implemented by `docs/superpowers/plans/
 1. `build_task_graph_context` must use the hybrid search path rather than raw vector `store.search` for seed selection.
 2. Populate `related_edges` with at most 15 one-hop `GOVERNS`/`DEPENDS_ON`/`CONTAINS`/`RELATES_TO`/AST `calls`/`imports` edges from at most five seed items.
 3. Emit `next_hop_calls: next_action[]` (≤3) with copy-pasteable `related`/`object_view` arguments derived from returned IDs.
-4. Golden Rules remain first and complete. Prompt growth is bounded: ≤3,500 chars for `subagent_prompt_injection`; truncate lowest-priority structural items first, never golden rules.
+4. Golden Rules remain first and complete: `subagent_prompt_injection` carries every one whole, with no size limit. 3,500 chars is a target: other memory rows are shortened, and above the target structural rows are dropped first, then bridges, then project background. The session's own reply (`auto_retrieved_context`) keeps its limit of 6,500 bytes of Golden Rules; rules over it wait for a later reply.
+   - **Session file:** owner/maintainer acceptance (owner-authored decision `c8b4ad0c`) explicitly accepts the trade-off that the copy of this block in `.NeuroStrata/active_session.json` is unbounded. This choice is independent of the reply block and of the separate 4,096-byte session-start `golden_rules` field; a producer-side bound could refuse the copy without truncating either. The 1 MiB guard applies only to the two plugin working-set paths that pass `WORKING_SET_MAX_ACTIVE_SESSION_BYTES`; above that bound those paths stop loading and saving their context-frame data. Other plugin session-file readers and writers remain uncapped.
+   - **Trust model:** whoever can write to the `global` namespace is trusted to set rules for every project. Global facts starting with `RULE:`, `RULE (` or `Project Rule:` stay eligible as Golden Rules. Requiring the type `rule` or a pin would add no security boundary, because the same writer can create those rows.
 5. On graph expansion failure/timeout, return context with `expansion_error` and empty edges; never block task creation/claim.
 
 ### R3 — Conditional escalation from `memories_for_file`
@@ -171,7 +173,7 @@ No `web-ui/` or `src-tauri/` files are touched.
 
 | Risk                                      | Detection                                                     |
 | ----------------------------------------- | ------------------------------------------------------------- |
-| Prompt bloat crowds out Golden Rules      | prompt char budget test; `d104c715` assertion                 |
+| Prompt bloat crowds out Golden Rules      | tests that every rule arrives whole; `d104c715` assertion     |
 | Cargo-cult tool calls satisfy metrics     | measure follow-through and blind lift, not call volume        |
 | Ontology over-triggering on routine edits | routing precision + ≤5% false-trigger metric                  |
 | Empty graph read treated as "safe"        | explicit `empty`/`unsupported` status; never infer governance |

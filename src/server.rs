@@ -7887,124 +7887,102 @@ async fn get_snapshot_reading_with_delivery(
     let mut doctor_rows_vec: Option<Vec<SearchResult>> = None;
     let mut doctor_active_generations: Option<std::collections::HashSet<u64>> = None;
     if trigger {
-        // Bracket rows with active_generations before/after list() and retry on
-        // pointer flip, same as AC4 precheck, so classification never pairs a
-        // row snapshot with a mismatched generation set.
-        const MAX_DOCTOR_GEN_ATTEMPTS: usize = 8;
-        let mut last_err: Option<String> = None;
-        if full_read {
-            // The snapshot already loaded the whole namespace; bracket the
-            // active_generations around those rows without an extra full list.
-            let mut stable_gens: Option<std::collections::HashSet<u64>> = None;
-            for _ in 0..MAX_DOCTOR_GEN_ATTEMPTS {
-                let gen_before = match store.active_generations(namespace).await {
-                    Ok(g) => g,
-                    Err(e) => {
-                        last_err = Some(e.to_string());
-                        break;
+        // Bracket rows with a row-pinned active-generation snapshot
+        // (source_key, active_generation, publication_version) before/after the
+        // row read. The publication version detects an A→B→A flip that restores
+        // the same active generation number, which a plain generation-number
+        // set would miss.
+        // Set when the bracket never settled, so the report says the target
+        // section was skipped instead of omitting it silently.
+        let mut bracket_skip: Option<String> = None;
+        {
+            // Always reload rows inside a before/after snapshot bracket. Even in
+            // full_read mode the snapshot rows were loaded earlier, so a single
+            // post-read snapshot cannot prove those rows match the generation
+            // state (an ingest can publish between row read and snapshot).
+            let read_store = Arc::clone(&store);
+            let bracket = crate::diagnostic::bracket::bracket_generation_rows(
+                store.as_ref(),
+                namespace,
+                crate::diagnostic::bracket::DEFAULT_MAX_ATTEMPTS,
+                crate::diagnostic::bracket::RowReadRetry::Retry,
+                "doctor",
+                || {
+                    let store = Arc::clone(&read_store);
+                    async move {
+                        snapshot_full_rows(&store, namespace, include_archived)
+                            .await
+                            .map(|(mut rows, _)| {
+                                rows.retain(|r| snapshot_row_live(r, now));
+                                rows
+                            })
                     }
-                };
-                let gen_after = match store.active_generations(namespace).await {
-                    Ok(g) => g,
-                    Err(e) => {
-                        last_err = Some(e.to_string());
-                        break;
-                    }
-                };
-                if gen_before == gen_after {
-                    stable_gens = Some(gen_after);
-                    break;
-                }
-            }
-            match stable_gens {
-                Some(gens) => {
-                    doctor_active_generations = Some(gens);
-                    doctor_ran = true;
-                    doctor_read_failed = false;
-                }
-                None => {
-                    tracing::warn!(
-                        "doctor pass skipped for '{namespace}': {}",
-                        last_err.unwrap_or_else(|| {
-                            format!(
-                                "generation set unstable after {MAX_DOCTOR_GEN_ATTEMPTS} attempts"
-                            )
-                        })
-                    );
-                    doctor_ran = false;
-                    doctor_read_failed = true;
-                }
-            }
-        } else {
-            let mut bracketed: Option<(Vec<SearchResult>, std::collections::HashSet<u64>)> = None;
-            for _ in 0..MAX_DOCTOR_GEN_ATTEMPTS {
-                let gen_before = match store.active_generations(namespace).await {
-                    Ok(g) => g,
-                    Err(e) => {
-                        last_err = Some(e.to_string());
-                        break;
-                    }
-                };
-                // Always read a full row set inside the generation bracket so the
-                // rows and active_generations are consistent (same as precheck).
-                let rows_res = snapshot_full_rows(&store, namespace, include_archived)
-                    .await
-                    .map(|(mut rows, _)| {
-                        rows.retain(|r| snapshot_row_live(r, now));
-                        rows
-                    });
-                let mut rows = match rows_res {
-                    Ok(r) => r,
-                    Err(e) => {
-                        last_err = Some(e.to_string());
-                        break;
-                    }
-                };
-                let gen_after = match store.active_generations(namespace).await {
-                    Ok(g) => g,
-                    Err(e) => {
-                        last_err = Some(e.to_string());
-                        break;
-                    }
-                };
-                if gen_before == gen_after {
+                },
+            )
+            .await;
+            match bracket {
+                Ok(bracketed) => {
+                    let mut rows = bracketed.rows;
                     rows.sort_by(|a, b| a.id.cmp(&b.id));
-                    bracketed = Some((rows, gen_after));
-                    break;
-                }
-            }
-            match bracketed {
-                Some((rows, gens)) => {
                     doctor_rows_vec = Some(rows);
-                    doctor_active_generations = Some(gens);
+                    doctor_active_generations = Some(bracketed.active_generations);
                     doctor_ran = true;
                     doctor_read_failed = false;
                 }
-                None => {
-                    tracing::warn!(
-                        "doctor pass skipped for '{namespace}': {}",
-                        last_err.unwrap_or_else(|| {
-                            format!(
-                                "generation set unstable after {MAX_DOCTOR_GEN_ATTEMPTS} attempts"
-                            )
-                        })
-                    );
+                Err(failure) => {
+                    use crate::diagnostic::bracket::BracketFailure;
+                    match &failure {
+                        BracketFailure::Snapshot {
+                            error,
+                            attempts,
+                            row_reads,
+                        } => {
+                            // A store that cannot answer the snapshot is a
+                            // contract failure, not a transient read: the
+                            // target section is gone until it is fixed.
+                            tracing::warn!("doctor pass skipped for '{namespace}': {error}");
+                            bracket_skip = Some(format!(
+                                "active-generation snapshot failed ({error}) after {attempts} attempt(s) and {row_reads} row read(s); doctor state not advanced"
+                            ));
+                        }
+                        BracketFailure::RowRead {
+                            error, attempts, ..
+                        } => {
+                            // A row read that never recovered inside the
+                            // bracket: name it too, so a persistent failure is
+                            // not a silent loss of the target section.
+                            tracing::warn!("doctor pass skipped for '{namespace}': {error}");
+                            bracket_skip = Some(format!(
+                                "row read failed ({error}) after {attempts} attempt(s); doctor state not advanced"
+                            ));
+                        }
+                        BracketFailure::Unstable {
+                            attempts,
+                            row_reads,
+                            max_attempts,
+                        } => {
+                            let reason =
+                                format!("generation set unstable after {max_attempts} attempts");
+                            tracing::warn!("doctor pass skipped for '{namespace}': {reason}");
+                            bracket_skip = Some(format!(
+                                "active-generation bracket did not settle ({reason}) after {attempts} attempt(s) and {row_reads} row read(s); doctor state not advanced"
+                            ));
+                        }
+                    }
                     doctor_ran = false;
                     doctor_read_failed = true;
                 }
             }
         }
-    }
-    // Only the target section needs the generation-bracketed rows. The rest
-    // of the doctor (hygiene upgrade, ontology/enrichment warnings, lifecycle
-    // delta) does not depend on generation classification, so an unstable
-    // bracket must skip its own section rather than the whole report (#714).
-    if trigger {
-        let rows: Option<&[SearchResult]> = if full_read {
-            Some(all_memories.as_slice())
-        } else {
-            doctor_rows_vec.as_deref()
-        };
+        // The target section needs the generation-bracketed rows. The rest of
+        // the doctor (hygiene upgrade, ontology/enrichment warnings, lifecycle
+        // delta) does not depend on generation classification, so an unstable
+        // bracket must skip its own section rather than the whole report (#714).
+        // Only a bracketed row set may drive classification: after an exhausted
+        // bracket the preloaded rows are stale relative to the generation state,
+        // and classifying them would advance doctor state from an inconsistent
+        // pair. There is deliberately no preloaded-row fallback.
+        let rows: Option<&[SearchResult]> = doctor_rows_vec.as_deref();
         let targets = match (rows, doctor_active_generations.as_ref()) {
             (Some(rows), Some(active_generations)) => {
                 crate::diagnostic::classify::classify_namespace_targets(
@@ -8031,6 +8009,9 @@ async fn get_snapshot_reading_with_delivery(
         // declared spellings are graph-internal spellings and stay out of
         // caller-facing output (the local `doctor` CLI names them).
         let mut findings: Vec<String> = Vec::new();
+        if let Some(reason) = bracket_skip {
+            findings.push(format!("  target section skipped: {reason}"));
+        }
         // If version changed, auto-upgrade namespace hygiene.
         if !last_run_version.is_empty() && last_run_version != current_version {
             if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
@@ -16683,6 +16664,12 @@ mod tests {
         impl VectorStore for ErrRegistryStore {
             async fn init(&self, ns: &str) -> anyhow::Result<()> {
                 self.inner.init(ns).await
+            }
+            async fn active_generation_snapshot(
+                &self,
+                ns: &str,
+            ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+                self.inner.active_generation_snapshot(ns).await
             }
             async fn upsert(
                 &self,
@@ -33867,13 +33854,14 @@ mod context_plan_tests {
                 corrupt_downgraded: false,
             };
             if *ended {
-                crate::task::claim::end_claim(
+                let outcome = crate::task::claim::end_claim(
                     &mut c,
                     crate::task::claim::EndReason::SessionEnded,
                     &now,
                     None,
                     None,
                 );
+                assert_eq!(outcome, crate::task::claim::EndOutcome::Recorded);
             }
             crate::task::claim::write_claim(&mut task, &c, Some("agent"));
             store
@@ -35184,6 +35172,15 @@ mod snapshot_narrow_read_tests {
     /// reply without the whole-namespace read. Each mode reads its own,
     /// identically seeded store, so neither call changes the other's doctor
     /// state.
+    ///
+    /// Whole-namespace list counts: a fresh registry does not trigger the
+    /// doctor, so Full does its one initial list and Narrow does its fallback
+    /// list (or none). A stale registry triggers it, and the doctor reads rows
+    /// inside a before/after generation bracket: Full does its initial list
+    /// plus the bracketed reload (2). Narrow adds the bracketed reload to
+    /// whatever it read first: at zero accessed rows it falls back (2), while
+    /// six accessed rows already decide the top five and the strap, so its
+    /// single whole-namespace list IS the bracketed reload (1).
     #[tokio::test]
     async fn every_fallback_gives_the_whole_namespace_reply() {
         for (accessed, fresh_registry, args, narrow_full_lists) in [
@@ -35198,6 +35195,7 @@ mod snapshot_narrow_read_tests {
             ),
             (6, true, json!({ "namespace": NS, "domain": "" }), 0),
             (6, false, json!({ "namespace": NS }), 1),
+            (0, false, json!({ "namespace": NS }), 2),
         ] {
             let mut replies = Vec::new();
             for read in [SnapshotRead::Full, SnapshotRead::Narrow] {
@@ -35208,7 +35206,11 @@ mod snapshot_narrow_read_tests {
                     .unwrap_or_else(|e| panic!("{read:?} snapshot, args {args}: {e}"));
                 let lists = store.full_lists.load(Ordering::SeqCst);
                 let expected = if read == SnapshotRead::Full {
-                    1
+                    if fresh_registry {
+                        1
+                    } else {
+                        2
+                    }
                 } else {
                     narrow_full_lists
                 };
@@ -35220,6 +35222,14 @@ mod snapshot_narrow_read_tests {
                     assert!(
                         reply.contains("DOCTOR REPORT:"),
                         "the doctor ran in the {read:?} call: {reply}"
+                    );
+                    // The generation bracket reads rows BETWEEN its two
+                    // snapshots, so a publish racing the row read cannot pair
+                    // stale rows with a newer snapshot.
+                    let events = store.bracket_events.lock().expect("bracket events");
+                    assert!(
+                        events.windows(3).any(|w| w == ["snap", "row", "snap"]),
+                        "the {read:?} call reads rows inside the bracket: {events:?}"
                     );
                 }
                 replies.push(reply);
@@ -35257,11 +35267,22 @@ mod snapshot_narrow_read_tests {
         inner: LadybugStore,
         full_lists: AtomicUsize,
         fail_full_lists: std::sync::atomic::AtomicBool,
+        /// The next N whole-namespace listings fail, then succeed. Lets a test
+        /// script a transient row-read failure followed by recovery.
+        fail_full_lists_remaining: AtomicUsize,
         fail_unqualified: std::sync::atomic::AtomicBool,
         /// When set, every `active_generations` read alternates between two
         /// sets, so the doctor's generation bracket never settles.
         flip_generations: std::sync::atomic::AtomicBool,
+        /// When set, `active_generation_snapshot` fails as a broken snapshot
+        /// contract would (corrupt stamp, unsupported store).
+        fail_snapshots: std::sync::atomic::AtomicBool,
         generation_reads: AtomicUsize,
+        /// Optional scripted row-pinned snapshot answers (consumed in order).
+        snapshot_script: std::sync::Mutex<std::collections::VecDeque<Vec<(String, u64, u64)>>>,
+        /// The bracket's calls in order: `"snap"` for a snapshot read,
+        /// `"row"` for the whole-namespace row read between them.
+        bracket_events: std::sync::Mutex<Vec<&'static str>>,
         /// Clears this session's context at the next namespace listing.
         clear_on_namespaces: std::sync::Mutex<
             Option<(
@@ -35316,8 +35337,28 @@ mod snapshot_narrow_read_tests {
         ) -> anyhow::Result<Vec<SearchResult>> {
             if ns == NS && u.is_none() && mt.is_none() {
                 self.full_lists.fetch_add(1, Ordering::SeqCst);
+                self.bracket_events
+                    .lock()
+                    .expect("counting store events")
+                    .push("row");
                 if self.fail_full_lists.load(Ordering::SeqCst) {
                     anyhow::bail!("injected whole-namespace list failure");
+                }
+                // Decrement only when > 0 so a scripted transient failure
+                // does not wrap the counter into a permanent failure.
+                let mut remaining = self.fail_full_lists_remaining.load(Ordering::SeqCst);
+                while remaining > 0 {
+                    match self.fail_full_lists_remaining.compare_exchange(
+                        remaining,
+                        remaining - 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => {
+                            anyhow::bail!("injected transient whole-namespace list failure");
+                        }
+                        Err(observed) => remaining = observed,
+                    }
                 }
             }
             self.inner.list(ns, u, mt).await
@@ -35348,6 +35389,36 @@ mod snapshot_narrow_read_tests {
                 return Ok(std::iter::once((read % 2) as u64).collect());
             }
             self.inner.active_generations(ns).await
+        }
+        async fn active_generation_snapshot(
+            &self,
+            ns: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.generation_reads.fetch_add(1, Ordering::SeqCst);
+            self.bracket_events
+                .lock()
+                .expect("counting store events")
+                .push("snap");
+            if self.fail_snapshots.load(Ordering::SeqCst) {
+                anyhow::bail!("injected snapshot contract failure: unreadable publication_version");
+            }
+            if let Some(scripted) = self
+                .snapshot_script
+                .lock()
+                .expect("counting store script lock")
+                .pop_front()
+            {
+                return Ok(scripted);
+            }
+            if self.flip_generations.load(Ordering::SeqCst) {
+                let read = self.generation_reads.load(Ordering::SeqCst);
+                return Ok(vec![(
+                    String::new(),
+                    (read % 2) as u64 + 1,
+                    read as u64 + 1,
+                )]);
+            }
+            self.inner.active_generation_snapshot(ns).await
         }
         async fn get(
             &self,
@@ -35406,9 +35477,13 @@ mod snapshot_narrow_read_tests {
             inner,
             full_lists: AtomicUsize::new(0),
             fail_full_lists: std::sync::atomic::AtomicBool::new(false),
+            fail_full_lists_remaining: AtomicUsize::new(0),
             fail_unqualified: std::sync::atomic::AtomicBool::new(false),
             flip_generations: std::sync::atomic::AtomicBool::new(false),
+            fail_snapshots: std::sync::atomic::AtomicBool::new(false),
             generation_reads: AtomicUsize::new(0),
+            snapshot_script: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            bracket_events: std::sync::Mutex::new(Vec::new()),
             clear_on_namespaces: std::sync::Mutex::new(None),
         })
     }
@@ -35422,8 +35497,8 @@ mod snapshot_narrow_read_tests {
         wrap_counting(inner)
     }
 
-    /// When the doctor's whole-namespace read fails after a narrow read, the
-    /// snapshot still answers, without a doctor report, and writes no doctor
+    /// When the doctor's whole-namespace read keeps failing, the snapshot
+    /// still answers, names the skipped target section, and writes no doctor
     /// state: the stored state stays as it was (so it cannot overwrite a run
     /// another snapshot recorded). The next snapshot, reads working again,
     /// meets the same 20th-session trigger and runs the doctor.
@@ -35437,15 +35512,43 @@ mod snapshot_narrow_read_tests {
         let store = wrap_counting(inner);
         store.fail_full_lists.store(true, Ordering::SeqCst);
         let dyn_store: Arc<dyn VectorStore> = store.clone();
+        // Only attempts followed by another retry sleep: 1..=7 (the 8th fails
+        // and returns immediately). Sum = 25+50+100+200+200+200+200 = 975ms.
+        let min_backoff_ms: u64 = (1..=7)
+            .map(|attempt| {
+                crate::diagnostic::bracket::row_read_retry_delay(attempt).as_millis() as u64
+            })
+            .sum();
+        // Lower bound only: proves the production retry path actually waited.
+        // Removing the sleep makes this complete in ~0ms.
+        let min_backoff = std::time::Duration::from_millis(min_backoff_ms.saturating_sub(100));
+        let started = std::time::Instant::now();
         let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
             .await
             .expect("the snapshot answers although the doctor read failed");
+        let elapsed = started.elapsed();
         assert_eq!(
             store.full_lists.load(Ordering::SeqCst),
-            1,
-            "the doctor tried"
+            8,
+            "the doctor retried the whole-namespace read inside the bounded bracket"
         );
-        assert!(!reply.contains("DOCTOR REPORT:"), "{reply}");
+        assert!(
+            elapsed >= min_backoff,
+            "persistent row-read retries must back off (elapsed {elapsed:?}, expected >= {min_backoff:?}); removing the production sleep would hot-loop"
+        );
+        assert!(reply.contains("DOCTOR REPORT:"), "{reply}");
+        assert!(
+            reply.contains("target section skipped: row read failed"),
+            "a persistent row-read failure is visible, not a silent skip: {reply}"
+        );
+        assert!(
+            reply.contains("after 8 attempt(s)"),
+            "the report names the bounded attempts: {reply}"
+        );
+        assert!(
+            reply.contains("doctor state not advanced"),
+            "and that the state did not advance: {reply}"
+        );
         assert!(
             reply.contains("probe::src/hot.rs#functions:hot@cc"),
             "{reply}"
@@ -35477,7 +35580,7 @@ mod snapshot_narrow_read_tests {
         );
         assert_eq!(
             store.full_lists.load(Ordering::SeqCst),
-            2,
+            9,
             "the next snapshot meets the same trigger and the doctor reads again"
         );
         let (_, registry) = dyn_store
@@ -35530,6 +35633,14 @@ mod snapshot_narrow_read_tests {
             !reply.contains("declared targets matching nothing"),
             "only the generation-dependent target section is skipped: {reply}"
         );
+        assert!(
+            reply.contains("target section skipped: active-generation bracket did not settle"),
+            "the skip is visible in the report, not silent: {reply}"
+        );
+        assert!(
+            reply.contains("after 8 attempt(s) and 8 row read(s); doctor state not advanced"),
+            "the report names the bounded attempts and that state did not advance: {reply}"
+        );
         assert_eq!(
             store.generation_reads.load(Ordering::SeqCst),
             16,
@@ -35557,6 +35668,289 @@ mod snapshot_narrow_read_tests {
             json!("0.0.1"),
             "the version is not advanced either"
         );
+    }
+
+    /// A transient row-read failure followed by generation churn must report
+    /// the terminal cause (the bracket never settled), not the earlier row-read
+    /// error that recovered. The safety outcome is the same either way; the
+    /// diagnosis is not.
+    #[tokio::test]
+    async fn a_recovered_row_read_then_unstable_bracket_reports_instability_not_row_read() {
+        let inner = test_store().await;
+        let last_run_ts = chrono::Utc::now().timestamp() - 3_600;
+        put_registry(&inner, 19, last_run_ts).await; // 20th session triggers doctor
+        let rid = crate::registry::registry_row_id(NS);
+        let (_, mut registry) = inner.get(NS, &rid).await.unwrap().expect("the registry");
+        registry.metadata["doctor_state"]["last_run_version"] = json!("0.0.1");
+        put(&inner, &rid, registry).await;
+        seed_mixed(&inner, 6).await;
+
+        let store = wrap_counting(inner);
+        // First attempt: row read fails (transient). Later attempts: row reads
+        // succeed but the generation set keeps moving, so the bracket never
+        // settles. The terminal cause is instability, not the recovered read.
+        store.fail_full_lists_remaining.store(1, Ordering::SeqCst);
+        store.flip_generations.store(true, Ordering::SeqCst);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
+            .await
+            .expect("the snapshot answers although the bracket never settled");
+
+        assert!(reply.contains("DOCTOR REPORT:"), "{reply}");
+        assert!(
+            reply.contains("target section skipped: active-generation bracket did not settle"),
+            "the terminal cause is instability: {reply}"
+        );
+        assert!(
+            !reply.contains("target section skipped: row read failed"),
+            "a recovered row-read error must not be reported as the terminal cause: {reply}"
+        );
+        assert!(
+            reply.contains("after 8 attempt(s) and 8 row read(s); doctor state not advanced"),
+            "the report names the bounded attempts and that state did not advance: {reply}"
+        );
+
+        let (_, registry) = dyn_store
+            .get(NS, &rid)
+            .await
+            .unwrap()
+            .expect("the registry row");
+        let state = &registry.metadata["doctor_state"];
+        assert_eq!(state["session_counter"], json!(19), "state unadvanced");
+        assert_eq!(
+            state["last_run_ts"],
+            json!(last_run_ts),
+            "not recorded as run"
+        );
+    }
+
+    /// A transient row-read failure recovers inside the bounded bracket: the
+    /// next attempt reads successfully, the generation pair is stable, and the
+    /// doctor runs instead of skipping the target section.
+    #[tokio::test]
+    async fn a_transient_row_read_failure_recovers_inside_the_doctor_bracket() {
+        let inner = test_store().await;
+        let last_run_ts = chrono::Utc::now().timestamp() - 3_600;
+        put_registry(&inner, 19, last_run_ts).await; // 20th session triggers doctor
+        let rid = crate::registry::registry_row_id(NS);
+        let (_, mut registry) = inner.get(NS, &rid).await.unwrap().expect("the registry");
+        registry.metadata["doctor_state"]["last_run_version"] = json!("0.0.1");
+        put(&inner, &rid, registry).await;
+        seed_mixed(&inner, 6).await;
+
+        let store = wrap_counting(inner);
+        store.fail_full_lists_remaining.store(1, Ordering::SeqCst);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
+            .await
+            .expect("the snapshot answers after a transient row-read failure");
+
+        assert!(reply.contains("DOCTOR REPORT:"), "{reply}");
+        assert!(
+            !reply.contains("target section skipped"),
+            "a recovered transient row-read failure must not skip the target section: {reply}"
+        );
+        assert!(
+            reply.contains("probe::src/hot.rs#functions:hot@cc"),
+            "the doctor classified the rows after recovery: {reply}"
+        );
+        assert_eq!(
+            store.full_lists.load(Ordering::SeqCst),
+            2,
+            "one failed read, then one successful bracketed read"
+        );
+
+        let (_, registry) = dyn_store
+            .get(NS, &rid)
+            .await
+            .unwrap()
+            .expect("the registry row");
+        let state = &registry.metadata["doctor_state"];
+        assert_eq!(state["session_counter"], json!(20), "doctor ran");
+        assert_ne!(state["last_run_ts"], json!(last_run_ts), "recorded as run");
+    }
+
+    /// A publish between the full-read row load and the post-read generation
+    /// snapshot must not be accepted: the doctor retries the bracketed row read
+    /// and only advances state after a stable before/after snapshot pair.
+    #[tokio::test]
+    async fn full_read_doctor_retries_when_generation_changes_after_row_read() {
+        let inner = test_store().await;
+        let last_run_ts = chrono::Utc::now().timestamp() - 3_600;
+        put_registry(&inner, 19, last_run_ts).await; // 20th session triggers doctor
+        let rid = crate::registry::registry_row_id(NS);
+        let (_, mut registry) = inner.get(NS, &rid).await.unwrap().expect("the registry");
+        registry.metadata["doctor_state"]["last_run_version"] = json!("0.0.1");
+        put(&inner, &rid, registry).await;
+        seed_mixed(&inner, 6).await;
+
+        let store = wrap_counting(inner);
+        // First attempt: snapshot before, row read, snapshot after with the
+        // SAME generation number but a bumped publication version (a publish
+        // that raced the row read). Second attempt: a stable pair. A one-shot
+        // post-read snapshot, or a version-blind bracket, would accept the
+        // first pair and never retry.
+        *store.snapshot_script.lock().unwrap() = std::collections::VecDeque::from([
+            vec![("src".to_string(), 1_u64, 1_u64)],
+            vec![("src".to_string(), 1_u64, 3_u64)],
+            vec![("src".to_string(), 1_u64, 3_u64)],
+            vec![("src".to_string(), 1_u64, 3_u64)],
+        ]);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let reply = handle_get_snapshot(
+            json!({ "namespace": NS, "read": "full" }),
+            dyn_store.clone(),
+        )
+        .await
+        .expect("snapshot answers");
+
+        assert!(reply.contains("DOCTOR REPORT:"), "{reply}");
+        assert!(
+            !reply.contains("generation set unstable"),
+            "mismatch must be retried, not reported as unstable: {reply}"
+        );
+        assert_eq!(
+            store.generation_reads.load(Ordering::SeqCst),
+            4,
+            "unstable first pair must be rejected and bracket retried"
+        );
+        // The rows are read BETWEEN the two snapshots of each attempt, so a
+        // publish racing the row read can never pair stale rows with a newer
+        // snapshot.
+        assert_eq!(
+            &store.bracket_events.lock().unwrap()[..6],
+            ["snap", "row", "snap", "snap", "row", "snap"],
+            "each attempt reads rows inside its own before/after snapshots"
+        );
+
+        let (_, registry) = dyn_store
+            .get(NS, &crate::registry::registry_row_id(NS))
+            .await
+            .unwrap()
+            .expect("the registry row");
+        let state = &registry.metadata["doctor_state"];
+        assert_ne!(
+            state["last_run_ts"],
+            json!(last_run_ts),
+            "doctor advanced only after stable bracket"
+        );
+        assert_eq!(state["session_counter"], json!(20));
+    }
+
+    /// A broken snapshot contract (a corrupt stamp, or a store that cannot
+    /// report the snapshot) must not lose the target section silently the way
+    /// a transient row-read error does: the report names it, the rest of the
+    /// doctor still runs, and the state does not advance.
+    #[tokio::test]
+    async fn a_snapshot_contract_error_is_visible_in_the_doctor_report() {
+        let inner = test_store().await;
+        let last_run_ts = chrono::Utc::now().timestamp() - 3_600;
+        put_registry(&inner, 19, last_run_ts).await;
+        let rid = crate::registry::registry_row_id(NS);
+        let (_, mut registry) = inner.get(NS, &rid).await.unwrap().expect("the registry");
+        registry.metadata["doctor_state"]["last_run_version"] = json!("0.0.1");
+        registry.metadata["enrichment_state"] = json!({ "state": "failed" });
+        put(&inner, &rid, registry).await;
+        seed_mixed(&inner, 6).await;
+
+        let store = wrap_counting(inner);
+        store.fail_snapshots.store(true, Ordering::SeqCst);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
+            .await
+            .expect("the snapshot answers although the snapshot contract is broken");
+
+        assert!(reply.contains("DOCTOR REPORT:"), "{reply}");
+        assert!(
+            reply.contains("target section skipped: active-generation snapshot failed"),
+            "the contract error is visible, not a silent skip: {reply}"
+        );
+        assert!(
+            reply.contains("injected snapshot contract failure"),
+            "the report names the cause: {reply}"
+        );
+        assert!(
+            reply.contains("doctor state not advanced"),
+            "and that the state did not advance: {reply}"
+        );
+        assert!(
+            reply.contains("enrichment state: failed"),
+            "the generation-independent diagnostics still report: {reply}"
+        );
+
+        let (_, registry) = dyn_store
+            .get(NS, &rid)
+            .await
+            .unwrap()
+            .expect("the registry row");
+        let state = &registry.metadata["doctor_state"];
+        assert_eq!(
+            state["session_counter"],
+            json!(19),
+            "the state is unadvanced"
+        );
+        assert_eq!(
+            state["last_run_ts"],
+            json!(last_run_ts),
+            "not recorded as run"
+        );
+    }
+
+    /// A pointer move is visible to the bracket in every shape it takes, not
+    /// only a generation-number change: a source swap keeps the generation
+    /// number and changes the source, and a rollback restore keeps both and
+    /// bumps the publication version. A set-only or version-blind bracket
+    /// would accept the first pair and never retry.
+    #[tokio::test]
+    async fn full_read_doctor_retries_on_a_source_swap_and_on_a_rollback_restore() {
+        for (label, before, after) in [
+            (
+                "source swap",
+                vec![("src-a".to_string(), 1_u64, 1_u64)],
+                vec![("src-b".to_string(), 1_u64, 1_u64)],
+            ),
+            (
+                "rollback restore",
+                vec![("src-a".to_string(), 1_u64, 2_u64)],
+                vec![("src-a".to_string(), 1_u64, 5_u64)],
+            ),
+        ] {
+            let inner = test_store().await;
+            let last_run_ts = chrono::Utc::now().timestamp() - 3_600;
+            put_registry(&inner, 19, last_run_ts).await; // 20th session triggers the doctor
+            seed_mixed(&inner, 6).await;
+            let store = wrap_counting(inner);
+            *store.snapshot_script.lock().unwrap() = std::collections::VecDeque::from([
+                before.clone(),
+                after.clone(),
+                after.clone(),
+                after.clone(),
+            ]);
+            let dyn_store: Arc<dyn VectorStore> = store.clone();
+            let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
+                .await
+                .expect("snapshot answers");
+            assert!(reply.contains("DOCTOR REPORT:"), "{label}: {reply}");
+            assert!(
+                !reply.contains("generation set unstable"),
+                "{label}: the mismatch is retried, not reported as unstable: {reply}"
+            );
+            assert_eq!(
+                store.generation_reads.load(Ordering::SeqCst),
+                4,
+                "{label}: the unstable first pair is rejected and the bracket retried"
+            );
+            let (_, registry) = dyn_store
+                .get(NS, &crate::registry::registry_row_id(NS))
+                .await
+                .unwrap()
+                .expect("the registry row");
+            assert_eq!(
+                registry.metadata["doctor_state"]["session_counter"],
+                json!(20),
+                "{label}: the doctor advances only after a stable bracket"
+            );
+        }
     }
 
     /// Two worktrees keep one active generation each and share a bare id; the

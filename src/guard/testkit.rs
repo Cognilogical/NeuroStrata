@@ -14,7 +14,7 @@ use crate::traits::{
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// One stored row: the namespace it belongs to, its id, its vector, its payload.
@@ -58,10 +58,28 @@ pub struct MockStore {
     /// global/other fixture and assert the route's own namespace filter.
     export_graph: Mutex<serde_json::Value>,
     /// The pinned generation set `active_generations` reports by default.
+    /// Also the publication lock: a setter and the snapshot fallback hold it
+    /// while they change or read the `(generation set, publication version)`
+    /// pair, so a concurrent writer cannot tear the pair.
     active_generations: Mutex<HashSet<u64>>,
+    /// The pinned source rows `active_generation_snapshot` reports by default.
+    /// `None` derives rows from `active_generations` with an empty source key;
+    /// `Some` models real sources, so a source swap is a swap of source keys.
+    active_sources: Mutex<Option<Vec<(String, u64)>>>,
     /// Optional scripted answers consumed one per `active_generations` call,
     /// so tests can model an ingest publication racing a pinned read.
     active_generations_sequence: Mutex<std::collections::VecDeque<HashSet<u64>>>,
+    /// Optional scripted row-pinned snapshots consumed one per
+    /// `active_generation_snapshot` call (ABA-safe bracket tests).
+    active_generation_snapshot_sequence: Mutex<std::collections::VecDeque<Vec<(String, u64, u64)>>>,
+    /// Counts publication-modeling writes (generation setter calls). The
+    /// unscripted snapshot fallback uses this monotonic stamp as its
+    /// publication version, so an A→B→A flip or a same-set source swap is
+    /// detected even though the endpoint tuple looks unchanged.
+    publication_writes: AtomicU64,
+    /// Toggle to make `active_generation_snapshot` fail as an unsupported or
+    /// corrupt store does.
+    snapshot_fails: Mutex<bool>,
 }
 
 impl MockStore {
@@ -78,13 +96,33 @@ impl MockStore {
             delete_calls: AtomicUsize::new(0),
             export_graph: Mutex::new(serde_json::json!({"nodes": [], "links": []})),
             active_generations: Mutex::new(HashSet::new()),
+            active_sources: Mutex::new(None),
             active_generations_sequence: Mutex::new(std::collections::VecDeque::new()),
+            active_generation_snapshot_sequence: Mutex::new(std::collections::VecDeque::new()),
+            publication_writes: AtomicU64::new(0),
+            snapshot_fails: Mutex::new(false),
         }
     }
 
-    /// Pin the generation set `active_generations` reports.
+    /// Pin the generation set `active_generations` reports. This models a
+    /// publication write, so it advances the snapshot fallback's version even
+    /// when the set ends up unchanged (a source swap or an A→B→A restore).
     pub fn set_active_generations(&self, active: HashSet<u64>) {
-        *self.active_generations.lock().expect("mock store lock") = active;
+        // The set and the version are one publication: hold the publication
+        // lock across both so the fallback never reads a torn pair.
+        let mut generations = self.active_generations.lock().expect("mock store lock");
+        *generations = active;
+        self.publication_writes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Pin the source rows `active_generation_snapshot` reports. This models a
+    /// publication write on real sources: swapping `src/a.rs` for `src/b.rs`
+    /// at the same generation is still a new publication, so it advances the
+    /// fallback's version under the same publication lock.
+    pub fn set_active_sources(&self, sources: Vec<(String, u64)>) {
+        let _publication = self.active_generations.lock().expect("mock store lock");
+        *self.active_sources.lock().expect("mock store lock") = Some(sources);
+        self.publication_writes.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Script successive `active_generations` answers; the pinned set answers
@@ -104,6 +142,29 @@ impl MockStore {
             self.set_active_generations(last);
         }
         self.set_active_generations_sequence(seq);
+    }
+
+    /// Script successive `active_generation_snapshot` answers (row-pinned).
+    pub fn set_active_generation_snapshot_seq(&self, seq: Vec<Vec<(String, u64, u64)>>) {
+        *self
+            .active_generation_snapshot_sequence
+            .lock()
+            .expect("mock store lock") = seq.into();
+    }
+
+    /// Make `active_generation_snapshot` fail, as a store that cannot report
+    /// the row-pinned snapshot (or one with a corrupt stamp) does.
+    pub fn set_active_generation_snapshot_fails(&self, fails: bool) {
+        *self.snapshot_fails.lock().expect("mock store lock") = fails;
+    }
+
+    /// Remaining scripted snapshot answers (0 means the full scripted ABA
+    /// sequence was consumed).
+    pub fn active_generation_snapshot_seq_remaining(&self) -> usize {
+        self.active_generation_snapshot_sequence
+            .lock()
+            .expect("mock store lock")
+            .len()
     }
 
     /// The number of `list_namespaces` calls this store has served.
@@ -465,6 +526,57 @@ impl VectorStore for MockStore {
             .lock()
             .expect("mock store lock")
             .clone())
+    }
+
+    async fn active_generation_snapshot(
+        &self,
+        _namespace: &str,
+    ) -> Result<Vec<(String, u64, u64)>> {
+        if *self.snapshot_fails.lock().expect("mock store lock") {
+            return Err(anyhow::anyhow!(
+                "MockStore active_generation_snapshot configured to fail"
+            ));
+        }
+        if let Some(scripted) = self
+            .active_generation_snapshot_sequence
+            .lock()
+            .expect("mock store lock")
+            .pop_front()
+        {
+            return Ok(scripted);
+        }
+        // Fallback for tests that only script the generation set: the
+        // publication version is the monotonic publication-write counter, not
+        // the generation value or the observed set. A constant set with no
+        // writes stays stable (the bracket passes); an A→B→A flip, a same-set
+        // rewrite, or a source swap advances the counter and is caught.
+        // `set_active_generations` and `set_active_sources` are the only
+        // stamped doors; a publish that bypasses them must script exact
+        // snapshot rows.
+        let scripted = self
+            .active_generations_sequence
+            .lock()
+            .expect("mock store lock")
+            .pop_front();
+        // Hold the publication lock while reading the set, the sources, and
+        // the version, matching the setters: the three are one publication.
+        let publication = self.active_generations.lock().expect("mock store lock");
+        let gens = scripted.unwrap_or_else(|| publication.clone());
+        let sources = self.active_sources.lock().expect("mock store lock").clone();
+        let version = self.publication_writes.load(Ordering::SeqCst) + 1;
+        drop(publication);
+        let mut out: Vec<(String, u64, u64)> = match sources {
+            Some(sources) => sources
+                .into_iter()
+                .map(|(source_key, generation)| (source_key, generation, version))
+                .collect(),
+            None => gens
+                .into_iter()
+                .map(|generation| (String::new(), generation, version))
+                .collect(),
+        };
+        out.sort();
+        Ok(out)
     }
 
     async fn list_namespaces(&self) -> Result<Vec<String>> {
