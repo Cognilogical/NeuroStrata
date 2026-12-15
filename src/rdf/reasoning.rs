@@ -5917,22 +5917,48 @@ mod tests {
     #[test]
     fn same_as_dedup_scan_charges_work_budget() {
         // #707 P1-2: dedup membership scans must charge global work budget.
-        let base = vec![
+        // One unique value repeated only: no pair generation. The delta between
+        // one row and four duplicate rows is exactly the duplicate comparisons.
+        let unique = vec![
             ex_tb("http://ex.org/p", RDF_TYPE, OWL_FUNCTIONAL_PROPERTY),
             ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a"),
-            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/b"),
-            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a"),
-            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/b"),
         ];
-        let graph = AuditGraph::new_with_base(base.clone(), base.clone());
-        let existing: HashSet<String> = base.iter().map(nt_triple).collect();
-        // Leave almost no budget: per-triple charges + dedup comparisons must exceed it.
-        let mut work = MAX_SAME_AS_WORK_OPS - 5;
+        let duplicates = vec![
+            ex_tb("http://ex.org/p", RDF_TYPE, OWL_FUNCTIONAL_PROPERTY),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a"),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a"),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a"),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a"),
+        ];
+        let run = |base: &[oxrdf::Triple]| -> usize {
+            let graph = AuditGraph::new_with_base(base.to_vec(), base.to_vec());
+            let existing: HashSet<String> = base.iter().map(nt_triple).collect();
+            let mut work = 0usize;
+            same_as_post_pass(&graph, &existing, 500_000, 500_000, 0, &mut work)
+                .expect("small graph is in budget");
+            work
+        };
+        let base_work = run(&unique);
+        let duplicate_work = run(&duplicates);
+        // Three extra rows means three extra predicate scans; anything beyond
+        // that can only be the duplicate comparisons.
+        let extra_scans = duplicates.len() - unique.len();
+        assert!(
+            duplicate_work > base_work + extra_scans,
+            "duplicate comparisons must be charged: base {base_work}, duplicates {duplicate_work}"
+        );
+
+        // Leave exactly the non-dedup work of budget: only the dedup charges
+        // can push it over, so an uncharged dedup scan would return Ok here.
+        let graph = AuditGraph::new_with_base(duplicates.clone(), duplicates.clone());
+        let existing: HashSet<String> = duplicates.iter().map(nt_triple).collect();
+        let mut work = MAX_SAME_AS_WORK_OPS - (base_work + extra_scans);
         let err = same_as_post_pass(&graph, &existing, 500_000, 500_000, 0, &mut work)
             .expect_err("dedup scan work must be charged and fail closed at budget");
         match err {
-            ReasoningMaterializeError::InferredLimitExceeded { max, .. } => {
+            ReasoningMaterializeError::InferredLimitExceeded { max, actual } => {
                 assert_eq!(max, MAX_SAME_AS_WORK_OPS);
+                assert_eq!(actual, MAX_SAME_AS_WORK_OPS + 1);
             }
             other => panic!("expected InferredLimitExceeded, got {other:?}"),
         }
