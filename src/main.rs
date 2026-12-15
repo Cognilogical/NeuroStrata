@@ -5001,6 +5001,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_reclaims_a_retained_same_process_stage() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-reclaim-self-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join(format!(".restored.restore-{}-deadbeef", std::process::id()));
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), std::process::id().to_string()).unwrap();
+
+        assert!(
+            reclaim_dead_stage_dir(&stage).expect("reclaim should not error"),
+            "a stage this process retained (not live) must be reclaimable"
+        );
+        assert!(!stage.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_refuses_a_live_same_process_stage() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-self-live-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join(format!(".restored.restore-{}-cafebabe", std::process::id()));
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), std::process::id().to_string()).unwrap();
+        register_live_stage(&stage);
+
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        forget_live_stage(&stage);
+        assert!(
+            !reclaimed,
+            "a live same-process stage must not be reclaimed"
+        );
+        assert!(stage.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retained_stage_warning_names_the_stage_dir() {
+        let stage = std::env::temp_dir().join("mcp-restore-warning-visible");
+        let warning = retained_stage_warning(&stage);
+        assert!(
+            warning.contains(&stage.display().to_string()),
+            "the warning must name the retained stage: {warning}"
+        );
+        assert!(warning.contains("manual recovery"));
+    }
+
     #[test]
     fn restore_commit_rollback_preserves_a_swapped_foreign_dest() {
         let root =
@@ -9517,6 +9571,45 @@ fn process_is_alive(pid: u32) -> bool {
     }
 }
 
+/// Stage directories this process currently owns. A stage that this process
+/// retained after a failed restore is removed from the set, so a later sweep
+/// may reclaim it; a stage still held by an in-flight restore is not.
+fn live_stages() -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
+    static LIVE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+    > = std::sync::OnceLock::new();
+    LIVE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn register_live_stage(stage_dir: &std::path::Path) {
+    live_stages()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(stage_dir.to_path_buf());
+}
+
+fn forget_live_stage(stage_dir: &std::path::Path) {
+    live_stages()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(stage_dir);
+}
+
+fn live_stage_is_registered(stage_dir: &std::path::Path) -> bool {
+    live_stages()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(stage_dir)
+}
+
+/// A loud, testable sentence for a stage kept for manual recovery.
+fn retained_stage_warning(stage_dir: &std::path::Path) -> String {
+    format!(
+        "warning: could not fully restore the stashed companions; keeping {} for manual recovery",
+        stage_dir.display()
+    )
+}
+
 /// One validated entry of a dead stage, with the identity captured at scan
 /// time so cleanup can prove it unlinks the same entry it validated.
 struct StageEntry {
@@ -9579,7 +9672,12 @@ fn scan_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<Option<St
     let Ok(pid) = marker.trim().parse::<u32>() else {
         return Ok(None);
     };
-    if pid == std::process::id() || process_is_alive(pid) {
+    if pid == std::process::id() {
+        // A stage this process retained is dead; one still in flight is not.
+        if live_stage_is_registered(stage_dir) {
+            return Ok(None);
+        }
+    } else if process_is_alive(pid) {
         return Ok(None);
     }
 
@@ -9716,6 +9814,7 @@ fn reclaim_scanned_stage(stage_dir: &std::path::Path, scan: &StageScan) -> std::
         std::fs::remove_file(&path)?;
     }
     std::fs::remove_dir(stage_dir)?;
+    forget_live_stage(stage_dir);
     Ok(true)
 }
 
@@ -9797,7 +9896,10 @@ fn create_restore_stage_dir(
         #[cfg(not(unix))]
         let created = std::fs::DirBuilder::new().create(&candidate);
         match created {
-            Ok(()) => return Ok(candidate),
+            Ok(()) => {
+                register_live_stage(&candidate);
+                return Ok(candidate);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
@@ -10070,7 +10172,10 @@ fn restore_stashed_companions(
     if all_restored && stage_is_safe_to_drop(stage_dir) {
         let _ = std::fs::remove_dir_all(stage_dir);
     }
-    all_restored
+    // Whether dropped or retained, this stage is no longer in flight: a later
+    // sweep in this process may reclaim it.
+    forget_live_stage(stage_dir);
+    all_restored && !stage_dir.exists()
 }
 
 /// Copy a snapshot's files into place for a restore: the store file, its
@@ -10266,6 +10371,7 @@ fn copy_snapshot_into_place_verified(
     // directory is indistinguishable from a planted one.
     if let Err(e) = std::fs::write(stage_dir.join(RESTORE_STAGE_MARKER), pid.to_string()) {
         let _ = std::fs::remove_dir_all(&stage_dir);
+        forget_live_stage(&stage_dir);
         return Err(e.into());
     }
 
@@ -10291,6 +10397,7 @@ fn copy_snapshot_into_place_verified(
             // Remove only our own directory. The member that was refused is
             // left untouched: nothing at a stage path is ever unlinked.
             let _ = std::fs::remove_dir_all(&stage_dir);
+            forget_live_stage(&stage_dir);
             return Err(e.into());
         }
         staged.push(StagedMember {
@@ -10344,6 +10451,7 @@ fn copy_snapshot_into_place_verified(
     })();
     if let Err(e) = staged_check {
         let _ = std::fs::remove_dir_all(&stage_dir);
+        forget_live_stage(&stage_dir);
         return Err(e);
     }
 
@@ -10365,7 +10473,9 @@ fn copy_snapshot_into_place_verified(
         #[cfg(test)]
         restore_commit_hook::hit(stage_parent, "before_stash", index, &prev);
         if let Err(e) = std::fs::rename(&path, &prev) {
-            restore_stashed_companions(&stashed, &stage_dir);
+            if !restore_stashed_companions(&stashed, &stage_dir) {
+                eprintln!("{}", retained_stage_warning(&stage_dir));
+            }
             return Err(anyhow::anyhow!(
                 "could not move the existing {} out of the way: {}",
                 suffix,
@@ -10389,7 +10499,9 @@ fn copy_snapshot_into_place_verified(
         }
         // Restore stashed companions, if any. A foreign replacement at a
         // companion path wins: keep its stash and the stage dir that holds it.
-        restore_stashed_companions(&stashed, &stage_dir);
+        if !restore_stashed_companions(&stashed, &stage_dir) {
+            eprintln!("{}", retained_stage_warning(&stage_dir));
+        }
     };
 
     for (index, member) in staged.iter().enumerate() {
@@ -10453,6 +10565,7 @@ fn copy_snapshot_into_place_verified(
     }
     // The staging directory is empty once every member is renamed into place.
     let _ = std::fs::remove_dir_all(&stage_dir);
+    forget_live_stage(&stage_dir);
     Ok(())
 }
 
