@@ -37,6 +37,12 @@ impl VectorStore for WriteRecordingStore {
     async fn init(&self, _namespace: &str) -> anyhow::Result<()> {
         unused()
     }
+    async fn active_generation_snapshot(
+        &self,
+        _namespace: &str,
+    ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+        unused()
+    }
     async fn upsert(
         &self,
         _namespace: &str,

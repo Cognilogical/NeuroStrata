@@ -751,8 +751,13 @@ pub trait VectorStore: Send + Sync + AsAny {
     /// version. `expected_version` of `0` means "no version constraint" for
     /// callers that only know the generation. Returns the displaced generation
     /// and the stamp of this publication, so a rollback can bind to this exact
-    /// transition. The default routes stores without a versioned CAS through
-    /// the generation-only method; their single-writer fallback stays intact.
+    /// transition.
+    ///
+    /// The default routes stores without a versioned CAS through the
+    /// generation-only method only when there is no version constraint. A
+    /// non-zero `expected_version` fails closed instead of being silently
+    /// dropped: accepting it would claim ABA protection the store cannot
+    /// provide. A store that wants versioned callers must override this.
     async fn publish_generation_cas_versioned(
         &self,
         namespace: &str,
@@ -762,6 +767,12 @@ pub trait VectorStore: Send + Sync + AsAny {
         target: u64,
         pending: bool,
     ) -> Result<Option<(u64, u64)>> {
+        if expected_version != 0 {
+            anyhow::bail!(
+                "VectorStore cannot honor publication version {expected_version} for \
+                 '{namespace}:{source_key}': this store has no versioned publication CAS"
+            );
+        }
         let displaced = self
             .publish_generation_cas(namespace, source_key, expected, target, pending)
             .await?;
@@ -821,6 +832,22 @@ pub trait VectorStore: Send + Sync + AsAny {
     async fn active_generations(&self, _namespace: &str) -> Result<std::collections::HashSet<u64>> {
         Ok(std::collections::HashSet::new())
     }
+
+    /// Row-pinned active-generation snapshot for ABA-safe bracketing.
+    ///
+    /// Returns one sorted entry per published source
+    /// `(source_key, active_generation, publication_version)`. Unlike
+    /// [`active_generations`], the publication version distinguishes an
+    /// A→B→A pointer flip that restores the same active generation number.
+    ///
+    /// Required, so every `VectorStore` implementor is a census entry the
+    /// compiler checks: a store cannot silently inherit a bracket-disabling
+    /// default. A store that cannot report a row-pinned snapshot must fail
+    /// closed with an error, never synthesize version-0 rows. A store with no
+    /// staged ingestion that genuinely has no generations returns an empty
+    /// snapshot explicitly -- that is an applicable answer ("checked, none"),
+    /// distinct from a store that cannot answer at all.
+    async fn active_generation_snapshot(&self, namespace: &str) -> Result<Vec<(String, u64, u64)>>;
 
     /// The ids of every node in `generation`. A storage-level primitive for
     /// generation-scoped filtering and tests; the default returns nothing.
@@ -1179,6 +1206,226 @@ pub trait IntakeStore: Send + Sync {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The snapshot method is required, so every implementor states its answer:
+    /// a store that cannot report the row-pinned snapshot must fail the bracket
+    /// closed explicitly. Synthesizing version-0 rows would silently disable
+    /// the A→B→A detection.
+    #[tokio::test]
+    async fn an_unsupported_store_fails_the_generation_bracket_closed() {
+        struct SnapshotlessStore;
+        impl AsAny for SnapshotlessStore {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        #[async_trait::async_trait]
+        impl VectorStore for SnapshotlessStore {
+            async fn active_generation_snapshot(
+                &self,
+                _namespace: &str,
+            ) -> Result<Vec<(String, u64, u64)>> {
+                Err(anyhow::anyhow!(
+                    "active_generation_snapshot is not supported by this store: a \
+                     generation-bracketed read fails closed instead of synthesizing version-0 rows"
+                ))
+            }
+            async fn delete(&self, _namespace: &str, _id: &str) -> Result<()> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn clear_ingested(&self, _namespace: &str) -> Result<()> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn relink_edges(&self, _namespace: &str, _source_key: &str) -> Result<usize> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn get(
+                &self,
+                _namespace: &str,
+                _id: &str,
+            ) -> Result<Option<(Vec<f32>, MemoryPayload)>> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn relocate(&self, _id: &str, _from: &str, _to: &str) -> Result<RelocateOutcome> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn list_namespaces(&self) -> Result<Vec<String>> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn increment_access_count(&self, _namespace: &str, _id: &str) -> Result<()> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn export_database(&self, _dir: &str) -> Result<()> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn checkpoint(&self) -> Result<()> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn init(&self, _namespace: &str) -> Result<()> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn upsert(
+                &self,
+                _namespace: &str,
+                _id: &str,
+                _vector: Vec<f32>,
+                _payload: MemoryPayload,
+            ) -> Result<UpsertReport> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn search(
+                &self,
+                _namespace: &str,
+                _vector: Vec<f32>,
+                _limit: usize,
+                _include_tasks: bool,
+                _include_archived: bool,
+            ) -> Result<Vec<SearchResult>> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn list(
+                &self,
+                _namespace: &str,
+                _user_id: Option<&str>,
+                _memory_type: Option<&str>,
+            ) -> Result<Vec<SearchResult>> {
+                unreachable!("the snapshot must not touch the store")
+            }
+            async fn export_graph(
+                &self,
+                _include_retired: bool,
+                _include_archived: bool,
+                _project_contexts: &HashMap<String, PathBuf>,
+                _anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+            ) -> Result<serde_json::Value> {
+                unreachable!("the snapshot must not touch the store")
+            }
+        }
+
+        let error = SnapshotlessStore
+            .active_generation_snapshot("ns")
+            .await
+            .expect_err("a store without a row-pinned snapshot must fail the bracket");
+        assert!(
+            error
+                .to_string()
+                .contains("active_generation_snapshot is not supported"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// A store that inherits the versioned-CAS default must not silently
+    /// ignore a version constraint: that would claim ABA protection it does
+    /// not have. It fails closed before touching the store.
+    #[tokio::test]
+    async fn the_versioned_cas_default_refuses_a_version_constraint() {
+        struct UnversionedStore;
+        impl AsAny for UnversionedStore {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        #[async_trait::async_trait]
+        impl VectorStore for UnversionedStore {
+            async fn active_generation_snapshot(
+                &self,
+                _namespace: &str,
+            ) -> Result<Vec<(String, u64, u64)>> {
+                Ok(Vec::new())
+            }
+            async fn publish_generation_cas(
+                &self,
+                _namespace: &str,
+                _source_key: &str,
+                _expected: u64,
+                _target: u64,
+                _pending: bool,
+            ) -> Result<Option<u64>> {
+                unreachable!("a version constraint must fail before the generation-only CAS")
+            }
+            async fn delete(&self, _namespace: &str, _id: &str) -> Result<()> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn clear_ingested(&self, _namespace: &str) -> Result<()> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn relink_edges(&self, _namespace: &str, _source_key: &str) -> Result<usize> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn get(
+                &self,
+                _namespace: &str,
+                _id: &str,
+            ) -> Result<Option<(Vec<f32>, MemoryPayload)>> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn relocate(&self, _id: &str, _from: &str, _to: &str) -> Result<RelocateOutcome> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn list_namespaces(&self) -> Result<Vec<String>> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn increment_access_count(&self, _namespace: &str, _id: &str) -> Result<()> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn export_database(&self, _dir: &str) -> Result<()> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn checkpoint(&self) -> Result<()> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn init(&self, _namespace: &str) -> Result<()> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn upsert(
+                &self,
+                _namespace: &str,
+                _id: &str,
+                _vector: Vec<f32>,
+                _payload: MemoryPayload,
+            ) -> Result<UpsertReport> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn search(
+                &self,
+                _namespace: &str,
+                _vector: Vec<f32>,
+                _limit: usize,
+                _include_tasks: bool,
+                _include_archived: bool,
+            ) -> Result<Vec<SearchResult>> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn list(
+                &self,
+                _namespace: &str,
+                _user_id: Option<&str>,
+                _memory_type: Option<&str>,
+            ) -> Result<Vec<SearchResult>> {
+                unreachable!("the CAS must not touch the store")
+            }
+            async fn export_graph(
+                &self,
+                _include_retired: bool,
+                _include_archived: bool,
+                _project_contexts: &HashMap<String, PathBuf>,
+                _anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+            ) -> Result<serde_json::Value> {
+                unreachable!("the CAS must not touch the store")
+            }
+        }
+
+        let error = UnversionedStore
+            .publish_generation_cas_versioned("ns", "src", 0, 7, 1, false)
+            .await
+            .expect_err("a versioned CAS on an unversioned store must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot honor publication version 7"),
+            "unexpected error: {error}"
+        );
+    }
 
     /// The relation-count assertion moved here from the v1 test: v2 declares
     /// exactly four relations, the fourth being the extraction edge. v3 keeps
