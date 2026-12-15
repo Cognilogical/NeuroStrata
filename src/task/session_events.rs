@@ -4703,6 +4703,27 @@ mod tests {
         handle_session_event_at(ev, f.store.clone(), "anonymous", now).await
     }
 
+    /// Writes `status`, the moves that led there and the time of the last
+    /// straight to the row of `ses-a`'s task, and leaves its claim live: an
+    /// older version blocked and reopened tasks that way. Since #796
+    /// `task_update` releases the claim when it blocks, so it cannot make
+    /// such a row.
+    async fn put_moves(f: &Fixture, id: &str, status: &str, moves: &[(&str, &str)], at: i64) {
+        let history: Vec<Value> = moves
+            .iter()
+            .map(|(from, to)| {
+                json!({ "at": utc(at), "by": "agent", "session": "ses-a",
+                        "from": from, "to": to, "note": "waits for the review" })
+            })
+            .collect();
+        put_field(f, id, "status", json!(status)).await;
+        put_field(f, id, "history", Value::Array(history)).await;
+        put_field(f, id, "updated_at", json!(utc(at))).await;
+    }
+
+    /// Older rows: the session kept live claims on tasks it blocked or
+    /// reopened. With nothing else held, the end's message goes on the one
+    /// it let go of last, `t-blocked`.
     #[tokio::test]
     async fn an_end_frees_open_and_blocked_tasks() {
         let ids = ["t-blocked", "t-open", "t-reopened"];
@@ -4711,10 +4732,15 @@ mod tests {
             for id in ids {
                 seed(&f.store, id, ("ses-a", None), &f.root(), NOW).await;
             }
-            put_field(&f, "t-open", "status", json!("open")).await;
-            move_to(&f, "t-blocked", Status::Blocked).await;
-            move_to(&f, "t-reopened", Status::Blocked).await;
-            move_to(&f, "t-reopened", Status::Open).await;
+            put_moves(&f, "t-open", "open", &[], NOW + 1).await;
+            let reopened = [("in_progress", "blocked"), ("blocked", "open")];
+            put_moves(&f, "t-reopened", "open", &reopened, NOW + 2).await;
+            let blocked = [("in_progress", "blocked")];
+            put_moves(&f, "t-blocked", "blocked", &blocked, NOW + 3).await;
+            for id in ids {
+                let c = claim_of(&f.store, id).await;
+                assert!(c.ended.is_none(), "{id}: the claim stays live");
+            }
             if holds_more {
                 seed(&f.store, "t-work", ("ses-a", None), &f.root(), NOW).await;
             }
@@ -4736,7 +4762,13 @@ mod tests {
             for (id, status) in ids.into_iter().zip(["blocked", "open", "open"]) {
                 let task = task_of(&f.store, id).await;
                 assert_eq!(task["status"], json!(status), "{id}");
-                assert_eq!(handoff(&task), "", "{id}");
+                if !holds_more && id == "t-blocked" {
+                    let note = handoff(&task);
+                    assert!(note.contains("status blocked."), "{note}");
+                    assert!(note.contains("Last message: Wrote the parser."), "{note}");
+                } else {
+                    assert_eq!(handoff(&task), "", "{id}");
+                }
                 assert!(task.get("session_id").is_none(), "{id}: {task}");
                 let ended = claim::read_claim(&task).unwrap().ended.expect("ended");
                 assert_eq!(ended.reason, EndReason::SessionEnded, "{id}");
@@ -4758,6 +4790,115 @@ mod tests {
                 assert!(c.ended.is_none(), "{id}: {reply}");
             }
         }
+    }
+
+    /// Lets go of `id` at `at` as #796 blocks a task: the claim ends as
+    /// released, and the row keeps neither `session_id` nor `assignee`. Only
+    /// the claim object still names the session.
+    async fn put_released(f: &Fixture, id: &str, status: &str, at: i64) {
+        let (mut task, vector) = load_task(&f.store, NS, id).await.unwrap();
+        let obj = task_obj_mut(&mut task.payload);
+        claim::clear_holder(obj, EndReason::Released, &utc(at), None, true);
+        obj.insert("status".into(), json!(status));
+        obj.insert("updated_at".into(), json!(utc(at)));
+        save_task(&f.store, NS, id, vector, task.payload)
+            .await
+            .unwrap();
+    }
+
+    /// The session asked the owner a question, blocked its last task and
+    /// ended. The message goes on that task: not on one it let go of
+    /// earlier, and not on one another session let go of later.
+    #[tokio::test]
+    async fn an_end_without_a_held_task_keeps_its_message_on_the_task_let_go_of_last() {
+        let f = fixture().await;
+        for (id, holder) in [
+            ("t-older", "ses-a"),
+            ("t-last", "ses-a"),
+            ("t-other", "ses-b"),
+        ] {
+            seed(&f.store, id, (holder, None), &f.root(), NOW - 60).await;
+        }
+        put_released(&f, "t-older", "open", NOW - 30).await;
+        put_released(&f, "t-last", "blocked", NOW - 20).await;
+        put_released(&f, "t-other", "blocked", NOW - 10).await;
+        let last = task_of(&f.store, "t-last").await;
+        assert!(last.get("session_id").is_none(), "{last}");
+        assert!(last.get("assignee").is_none(), "{last}");
+        assert_eq!(
+            claim_of(&f.store, "t-last").await.holder.session_id,
+            "ses-a"
+        );
+
+        let end = report(&f, "end", "ses-a", "Shall I merge the fix first?", NOW);
+        let reply = send(&f, end, NOW).await;
+        assert_eq!(
+            reply["did"],
+            json!([{ "task_id": "t-last", "action": "handoff" }]),
+            "{reply}"
+        );
+        let written = task_of(&f.store, "t-last").await;
+        let note = handoff(&written);
+        assert!(note.contains("status blocked."), "{note}");
+        assert!(
+            note.contains("Last message: Shall I merge the fix first?"),
+            "{note}"
+        );
+        assert_eq!(written["status"], json!("blocked"));
+        for id in ["t-older", "t-other"] {
+            assert_eq!(handoff(&task_of(&f.store, id).await), "", "{id}");
+        }
+
+        // The same end sent again, with another message, changes nothing.
+        let others = [
+            task_of(&f.store, "t-older").await,
+            task_of(&f.store, "t-other").await,
+        ];
+        let again = report(&f, "end", "ses-a", "Merged it", NOW);
+        let reply = send(&f, again, NOW + 9).await;
+        assert_eq!(reply["did"], json!([]), "{reply}");
+        assert_eq!(task_of(&f.store, "t-last").await, written);
+        let after = [
+            task_of(&f.store, "t-older").await,
+            task_of(&f.store, "t-other").await,
+        ];
+        assert_eq!(after, others);
+    }
+
+    #[tokio::test]
+    async fn an_end_of_a_session_that_never_held_a_task_writes_nothing() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW - 60).await;
+        put_released(&f, "t-1", "blocked", NOW - 20).await;
+        let before = task_of(&f.store, "t-1").await;
+        let end = report(&f, "end", "ses-z", "Wrote the parser", NOW);
+        let reply = send(&f, end, NOW).await;
+        assert_eq!(reply["did"], json!([]), "{reply}");
+        assert_eq!(task_of(&f.store, "t-1").await, before);
+    }
+
+    /// "Worked since" reads the claim object too: the session worked on
+    /// `t-last` after its end and then let go of it, so the late end ends no
+    /// claim, though the row names no session.
+    #[tokio::test]
+    async fn a_task_let_go_of_after_the_end_shows_the_session_worked_since() {
+        let f = fixture().await;
+        seed(&f.store, "t-held", ("ses-a", None), &f.root(), NOW - 400).await;
+        seed(&f.store, "t-last", ("ses-a", None), &f.root(), NOW + 2).await;
+        put_released(&f, "t-last", "blocked", NOW + 3).await;
+        assert!(task_of(&f.store, "t-last")
+            .await
+            .get("session_id")
+            .is_none());
+        let end = report(&f, "end", "ses-a", "Wrote the parser", NOW);
+        let reply = send(&f, end, NOW + 5).await;
+        assert_eq!(
+            reply["did"],
+            json!([{ "task_id": "t-held", "action": "handoff" }]),
+            "{reply}"
+        );
+        assert!(claim_of(&f.store, "t-held").await.ended.is_none());
+        assert_eq!(handoff(&task_of(&f.store, "t-last").await), "");
     }
 
     #[tokio::test]
