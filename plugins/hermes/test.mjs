@@ -90,10 +90,10 @@ function makeMockRpcResponse(id, resultObj, errorObj = null) {
   })
 }
 
-function createMockDaemonServer(port = 0) {
+function createMockDaemonServer(port = 0, { taskListMode = 'error' } = {}) {
   // Cross-test call counter, surfaced so tests can assert a deduped touch
   // did not re-query the daemon.
-  const counters = { memoriesForFile: 0 }
+  const counters = { memoriesForFile: 0, taskList: 0 }
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
       if (req.method !== 'POST') {
@@ -119,7 +119,8 @@ function createMockDaemonServer(port = 0) {
                   { name: 'neurostrata_append_log' },
                   { name: 'neurostrata_search_memory' },
                   { name: 'neurostrata_context_plan' },
-                  { name: 'neurostrata_memories_for_file' }
+                  { name: 'neurostrata_memories_for_file' },
+                  { name: 'neurostrata_task_list' }
                 ]
               })
             )
@@ -233,6 +234,40 @@ function createMockDaemonServer(port = 0) {
                   ]
                 })
               )
+              return
+            }
+            if (name === 'neurostrata_task_list') {
+              counters.taskList++
+              res.writeHead(200, { 'Content-Type': 'application/json' })
+              if (taskListMode === 'ok') {
+                res.end(
+                  makeMockRpcResponse(id, {
+                    content: [
+                      {
+                        type: 'text',
+                        text: JSON.stringify({
+                          tasks: [
+                            {
+                              id: 'task-h1',
+                              session_id: 'ses-h1',
+                              status: 'in_progress',
+                              subagent_prompt_injection:
+                                '### Hermes daemon injection'
+                            }
+                          ]
+                        })
+                      }
+                    ]
+                  })
+                )
+              } else {
+                res.end(
+                  makeMockRpcResponse(id, null, {
+                    code: -32000,
+                    message: 'task_list exploded'
+                  })
+                )
+              }
               return
             }
             // Unknown tool → error response
@@ -524,6 +559,153 @@ test('buildSubagentContextHeader includes required fields', () => {
   assert.ok(
     headerNull.includes('Active Task ID: \`unclaimed (claim a task first)\`')
   )
+})
+
+test('subagent launch fails closed when task_list errors (beforeToolCall)', async () => {
+  const { server, url } = await createMockDaemonServer()
+  const mod = await import('./dist/index.js')
+  try {
+    mod.resetState()
+    const hooks = {}
+    await mod.default.setup({
+      config: {
+        namespace: 'hermes-fc',
+        endpoint: url,
+        bearerToken: 'tok',
+        requestTimeoutMs: 500,
+        strictMode: false
+      },
+      hooks: {
+        beforeToolCall: (fn) => {
+          hooks.beforeToolCall = fn
+        }
+      },
+      logger: { info() {}, warn() {}, error() {} }
+    })
+    const target = { prompt: 'do the work' }
+    await assert.rejects(
+      () => hooks.beforeToolCall({ tool: 'subagent', input: target }),
+      /Subagent launch blocked/
+    )
+    assert.equal(target.prompt.includes(SUBAGENT_CONTEXT_MARKER), false)
+  } finally {
+    mod.resetState()
+    server.close()
+  }
+})
+
+test('subagent hook denies on task_list error and allows with the daemon block', async () => {
+  for (const [taskListMode, decision] of [
+    ['error', 'deny'],
+    ['ok', 'allow']
+  ]) {
+    const { server, url } = await createMockDaemonServer(0, { taskListMode })
+    const mod = await import('./dist/index.js')
+    try {
+      mod.resetState()
+      await mod.default.setup({
+        config: {
+          namespace: 'hermes-hook-fc',
+          endpoint: url,
+          bearerToken: 'tok',
+          requestTimeoutMs: 500,
+          strictMode: false
+        },
+        logger: { info() {}, warn() {}, error() {} }
+      })
+      const target = { prompt: 'do the work' }
+      const out = await mod.default.handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Task',
+        tool_input: target
+      })
+      assert.equal(out.hookSpecificOutput.permissionDecision, decision)
+      if (decision === 'deny') {
+        assert.match(
+          out.hookSpecificOutput.permissionDecisionReason,
+          /Subagent launch blocked/
+        )
+        assert.equal(target.prompt.includes(SUBAGENT_CONTEXT_MARKER), false)
+      } else {
+        assert.ok(target.prompt.includes('### Hermes daemon injection'))
+      }
+    } finally {
+      mod.resetState()
+      server.close()
+    }
+  }
+})
+
+test('subagent launch fails closed for every core subagent tool name', async () => {
+  // The Hermes list must not drift from core's SUBAGENT_TOOLS: spawn_agent
+  // and agent are subagent launches too.
+  for (const name of ['spawn_agent', 'agent']) {
+    const { server, url } = await createMockDaemonServer()
+    const mod = await import('./dist/index.js')
+    try {
+      mod.resetState()
+      const hooks = {}
+      await mod.default.setup({
+        config: {
+          namespace: 'hermes-names',
+          endpoint: url,
+          bearerToken: 'tok',
+          requestTimeoutMs: 500,
+          strictMode: false
+        },
+        hooks: {
+          beforeToolCall: (fn) => {
+            hooks.beforeToolCall = fn
+          }
+        },
+        logger: { info() {}, warn() {}, error() {} }
+      })
+      await assert.rejects(
+        () =>
+          hooks.beforeToolCall({
+            tool: name,
+            input: { prompt: 'do the work' }
+          }),
+        /Subagent launch blocked/,
+        `${name} must be treated as a subagent launch`
+      )
+    } finally {
+      mod.resetState()
+      server.close()
+    }
+  }
+})
+
+test('spawn_agent allows with the daemon block', async () => {
+  const { server, url } = await createMockDaemonServer(0, {
+    taskListMode: 'ok'
+  })
+  const mod = await import('./dist/index.js')
+  try {
+    mod.resetState()
+    const hooks = {}
+    await mod.default.setup({
+      config: {
+        namespace: 'hermes-spawn-ok',
+        endpoint: url,
+        bearerToken: 'tok',
+        requestTimeoutMs: 500,
+        strictMode: false
+      },
+      hooks: {
+        beforeToolCall: (fn) => {
+          hooks.beforeToolCall = fn
+        }
+      },
+      logger: { info() {}, warn() {}, error() {} }
+    })
+    const target = { prompt: 'do the work' }
+    await hooks.beforeToolCall({ tool: 'spawn_agent', input: target })
+    assert.ok(target.prompt.includes('### Hermes daemon injection'))
+  } finally {
+    mod.resetState()
+    server.close()
+  }
 })
 
 test('audit W4: hermes header namespace sanitization (#316): hostile namespace cannot break out', () => {

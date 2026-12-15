@@ -6829,8 +6829,10 @@ function sessionMatches(recSession, recSessionToken, activeSessionId) {
     return false;
 }
 /**
- * Resolve the active task from the daemon (fail-soft). Caches activeTaskId,
- * activeSessionId and cachedTaskInjection.
+ * Resolve the active task from the daemon (fail-soft for task identity).
+ * Caches activeTaskId, activeSessionId and cachedTaskInjection. The
+ * promptInjectionState tells a caller that asked for the block whether it is
+ * safe to launch a subagent.
  */
 export async function resolveActiveTaskFromDaemon(namespace, preferredTaskId, 
 // false: the caller needs the active task id only. The daemon builds each
@@ -6842,7 +6844,10 @@ withPromptInjection = true) {
         return {
             taskId: activeTaskId,
             sessionId: activeSessionId,
-            promptInjection: null
+            promptInjection: null,
+            promptInjectionState: withPromptInjection
+                ? 'unavailable'
+                : 'not_requested'
         };
     }
     const cacheInjection = (id, block) => {
@@ -6856,18 +6861,35 @@ withPromptInjection = true) {
             // The daemon builds the block only when asked.
             include_prompt_injection: withPromptInjection
         });
-        let body = {};
+        let body;
         try {
             body = asRecord(JSON.parse(text));
         }
         catch {
-            body = {};
+            return {
+                taskId: activeTaskId,
+                sessionId: activeSessionId,
+                promptInjection: null,
+                promptInjectionState: withPromptInjection
+                    ? 'malformed'
+                    : 'not_requested'
+            };
         }
         const tasks = Array.isArray(body.tasks)
             ? body.tasks
             : Array.isArray(body.items)
                 ? body.items
-                : [];
+                : null;
+        if (tasks === null) {
+            return {
+                taskId: activeTaskId,
+                sessionId: activeSessionId,
+                promptInjection: null,
+                promptInjectionState: withPromptInjection
+                    ? 'malformed'
+                    : 'not_requested'
+            };
+        }
         const projectRoot = effectiveProjectRoot(config);
         let target = null;
         let targetRank = -1;
@@ -6943,26 +6965,63 @@ withPromptInjection = true) {
             if (preferredTaskId && !cachedTaskInjection.has(preferredTaskId)) {
                 cacheInjection(preferredTaskId, promptInjection);
             }
+            const effectiveInjection = preferredTaskId
+                ? (cachedTaskInjection.get(preferredTaskId) ?? promptInjection)
+                : promptInjection;
             return {
                 taskId: preferredTaskId ?? taskId ?? null,
                 sessionId: sessionId ?? activeSessionId,
-                promptInjection: preferredTaskId
-                    ? (cachedTaskInjection.get(preferredTaskId) ?? promptInjection)
-                    : promptInjection
+                promptInjection: effectiveInjection,
+                promptInjectionState: withPromptInjection
+                    ? effectiveInjection
+                        ? 'available'
+                        : 'missing'
+                    : 'not_requested'
             };
         }
         if (preferredTaskId && !cachedTaskInjection.has(preferredTaskId)) {
             cacheInjection(preferredTaskId, null);
         }
+        return {
+            taskId: activeTaskId,
+            sessionId: activeSessionId,
+            promptInjection: null,
+            promptInjectionState: withPromptInjection ? 'missing' : 'not_requested'
+        };
     }
     catch {
         // fail-soft: daemon unreachable or "Unknown tool"
+        return {
+            taskId: activeTaskId,
+            sessionId: activeSessionId,
+            promptInjection: null,
+            promptInjectionState: withPromptInjection
+                ? 'unavailable'
+                : 'not_requested'
+        };
     }
-    return {
-        taskId: activeTaskId,
-        sessionId: activeSessionId,
-        promptInjection: null
-    };
+}
+/**
+ * The daemon's Golden Rules block plus the governing memories of repo file
+ * paths named in the prompt. Shared by the fail-soft enrichment and the
+ * fail-closed launch guard so both carry the same context.
+ */
+async function collectSubagentExtraContext(prompt, namespace, injection) {
+    const extraLines = [];
+    if (injection)
+        extraLines.push(injection);
+    const files = extractRepoFilePaths(prompt).slice(0, 5);
+    const seenInPrompt = new Set();
+    for (const fp of files) {
+        try {
+            const snippets = await recallMemoriesForSubagentFile(namespace, fp, seenInPrompt);
+            extraLines.push(...snippets);
+        }
+        catch {
+            // prefetch failures never block subagent injection
+        }
+    }
+    return extraLines.join('\n');
 }
 /**
  * Prefetch governing memories for repo file paths mentioned in a subagent prompt and
@@ -6995,21 +7054,89 @@ export async function enrichAndInjectSubagentPrompt(target, namespace, taskId) {
         agentId: resolveSubagentAgentId(target),
         codeMode: detectCodeMode(pluginCtx, config)
     };
-    const extraLines = [];
-    if (injection)
-        extraLines.push(injection);
-    const files = extractRepoFilePaths(target.prompt).slice(0, 5);
-    const seenInPrompt = new Set();
-    for (const fp of files) {
-        try {
-            const snippets = await recallMemoriesForSubagentFile(namespace, fp, seenInPrompt);
-            extraLines.push(...snippets);
-        }
-        catch {
-            // prefetch failures never block subagent injection
-        }
+    return injectSubagentPrompt(target, namespace, effectiveTaskId, await collectSubagentExtraContext(target.prompt, namespace, injection), headerOptions);
+}
+export async function resolveSubagentPromptInjection(namespace, preferredTaskId) {
+    const resolved = await resolveActiveTaskFromDaemon(namespace, preferredTaskId ?? null, true);
+    if (resolved.promptInjection && resolved.promptInjection.trim()) {
+        return {
+            ok: true,
+            taskId: resolved.taskId,
+            injection: resolved.promptInjection
+        };
     }
-    return injectSubagentPrompt(target, namespace, effectiveTaskId, extraLines.join('\n'), headerOptions);
+    const task = resolved.taskId ? ` for task \`${resolved.taskId}\`` : '';
+    if (resolved.promptInjectionState === 'malformed') {
+        return {
+            ok: false,
+            reason: `neurostrata_task_list returned a malformed response${task}; refusing to launch a subagent without the Golden Rules`
+        };
+    }
+    if (resolved.promptInjectionState === 'unavailable') {
+        return {
+            ok: false,
+            reason: `neurostrata_task_list was unavailable${task}; refusing to launch a subagent without the Golden Rules`
+        };
+    }
+    return {
+        ok: false,
+        reason: `no subagent prompt injection (Golden Rules) is available${task}; refresh the task context before launching a subagent`
+    };
+}
+/**
+ * Every prompt-carrying object a subagent call may hand us: the call itself
+ * plus its nested `input`/`args` payloads, once each by identity. Shared by
+ * the PreToolUse reply and the execute.before hook so both paths inject and
+ * deny identically.
+ */
+function collectSubagentPromptTargets(value) {
+    const targets = [];
+    const seen = new Set();
+    const add = (candidate) => {
+        if (!candidate ||
+            typeof candidate !== 'object' ||
+            Array.isArray(candidate) ||
+            seen.has(candidate)) {
+            return;
+        }
+        seen.add(candidate);
+        targets.push(candidate);
+    };
+    add(value);
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+        const record = value;
+        add(record.input);
+        add(record.args);
+    }
+    return targets;
+}
+/**
+ * Inject the Golden Rules into every prompt target or refuse the launch. Used
+ * by every subagent launch path (core hooks and the harness shims), so a
+ * daemon error, a malformed listing or a missing block can never degrade into
+ * "allow with the generic header".
+ */
+export async function guardSubagentPromptInjection(targets, namespace, taskId) {
+    const promptTargets = targets.filter((target) => typeof target.prompt === 'string');
+    if (promptTargets.length === 0) {
+        return {
+            ok: false,
+            reason: 'the subagent call carries no prompt; the Golden Rules cannot be injected'
+        };
+    }
+    const unmarked = promptTargets.filter((target) => !target.prompt.includes(SUBAGENT_CONTEXT_MARKER));
+    // Validate the Golden Rules on every launch, even when every prompt is
+    // already marked: a spoofed or carried-over marker must not skip the daemon.
+    const resolved = await resolveSubagentPromptInjection(namespace, taskId);
+    if (!resolved.ok)
+        return resolved;
+    for (const target of unmarked) {
+        injectSubagentPrompt(target, namespace, resolved.taskId, await collectSubagentExtraContext(target.prompt, namespace, resolved.injection), {
+            agentId: resolveSubagentAgentId(target),
+            codeMode: detectCodeMode(pluginCtx, config)
+        });
+    }
+    return { ok: true };
 }
 // ──────────────────────────────────────────────────────────────────────
 // Session / task tracking state
@@ -8248,37 +8375,22 @@ const executeBeforeHandler = async (input) => {
     if (MEMORY_MUTATION_TOOLS.has(toolName)) {
         cachedTaskInjection.clear();
     }
-    // Enhancement 1: resolve active task from daemon before subagent injection & mutating guard.
-    if (!activeTaskId && (isSubagentTool(toolName) || isMutatingTool(toolName))) {
+    // Enhancement 1: resolve active task from daemon before the mutating guard.
+    // A subagent launch resolves strictly in its own branch below: it needs the
+    // Golden Rules block, not just the task id.
+    if (!activeTaskId && isMutatingTool(toolName)) {
         try {
-            await resolveActiveTaskFromDaemon(config.namespace, null, isSubagentTool(toolName));
+            await resolveActiveTaskFromDaemon(config.namespace, null, false);
         }
         catch {
             // fail-soft
         }
     }
-    // Enhancement 2 & 3: subagent tool prompt enrichment.
+    // Enhancement 2 & 3: subagent tool prompt enrichment, fail closed.
     if (isSubagentTool(toolName)) {
-        const targets = [];
-        if (input?.input && typeof input.input === 'object') {
-            targets.push(input.input);
-        }
-        if (input?.args && typeof input.args === 'object') {
-            targets.push(input.args);
-        }
-        if (targets.length === 0 && input && typeof input === 'object') {
-            targets.push(input);
-        }
-        for (const target of targets) {
-            try {
-                await enrichAndInjectSubagentPrompt(target, config.namespace, activeTaskId);
-            }
-            catch {
-                injectSubagentPrompt(target, config.namespace, activeTaskId, undefined, {
-                    agentId: resolveSubagentAgentId(target),
-                    codeMode: detectCodeMode(pluginCtx, config)
-                });
-            }
+        const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, activeTaskId);
+        if (!injection.ok) {
+            throw new Error(`Subagent launch blocked: ${injection.reason}`);
         }
     }
     // Bug 5: file-touch recall, for every file the call touches.
@@ -8594,9 +8706,20 @@ export async function handleHookEvent(event) {
                 cachedTaskInjection.clear();
             }
         }
-        // Subagent tools: enrich & inject subagent prompt, return allow + updatedInput.
+        // Subagent tools: inject the Golden Rules or deny the launch. A daemon
+        // error, a malformed listing or a missing block never becomes an allow
+        // with the generic header.
         if (isSubagentTool(toolNameRaw)) {
-            await enrichAndInjectSubagentPrompt(toolInput, config.namespace, activeTaskId);
+            const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, activeTaskId);
+            if (!injection.ok) {
+                return {
+                    hookSpecificOutput: {
+                        hookEventName: 'PreToolUse',
+                        permissionDecision: 'deny',
+                        permissionDecisionReason: `Subagent launch blocked: ${injection.reason}`
+                    }
+                };
+            }
             // Codex rejects `continue` on PreToolUse replies; the allow decision
             // alone is the contract. `continue` stays on Stop replies below.
             return {
@@ -9237,13 +9360,6 @@ function createHermesShim() {
         'patch_file',
         'edit'
     ];
-    const HERMES_SUBAGENT_TOOLS = [
-        'delegate_task',
-        'subagent',
-        'Task',
-        'task',
-        'dispatch_agent'
-    ];
     const HERMES_MUTATING_TOOLS = [
         'write_file',
         'write',
@@ -9372,14 +9488,17 @@ function createHermesShim() {
     }
     async function injectSubagent(input) {
         const name = toolName(input);
-        if (!HERMES_SUBAGENT_TOOLS.includes(name))
-            return;
+        if (!isSubagentTool(name))
+            return { ok: true };
+        const targets = [];
         for (const key of ['input', 'args']) {
             const target = asRecord(input?.[key]);
-            if (Object.keys(target).length > 0) {
-                injectSubagentPrompt(target, config.namespace, activeTaskId);
-            }
+            if (Object.keys(target).length > 0)
+                targets.push(target);
         }
+        if (targets.length === 0)
+            targets.push(asRecord(input));
+        return guardSubagentPromptInjection(targets, config.namespace, activeTaskId);
     }
     async function hermesInitialize(ctx) {
         resetHermesState();
@@ -9406,7 +9525,10 @@ function createHermesShim() {
         await ctx?.hooks?.beforeToolCall?.(async (input) => {
             if (executeRegistered) {
                 await markTool(input);
-                await injectSubagent(input);
+                const injection = await injectSubagent(input);
+                if (!injection.ok) {
+                    throw new Error(`Subagent launch blocked: ${injection.reason}`);
+                }
                 return;
             }
             await beforeTool(input);
@@ -9504,7 +9626,10 @@ function createHermesShim() {
         // working-set scope (#517).
         const hostSession = asString(input?.session_id) ?? asString(input?.sessionID);
         await markTool(input);
-        await injectSubagent(input);
+        const injection = await injectSubagent(input);
+        if (!injection.ok) {
+            throw new Error(`Subagent launch blocked: ${injection.reason}`);
+        }
         if (HERMES_FILE_TOOLS.includes(name)) {
             const filePath = asString(args.filePath) ??
                 asString(args.path) ??
@@ -9619,6 +9744,18 @@ function createHermesShim() {
             session_id: event.session_id,
             tool_use_id: event.tool_use_id
         });
+        if (isSubagentTool(name)) {
+            const injection = await injectSubagent({ tool: name, input: toolInput });
+            if (!injection.ok) {
+                return {
+                    hookSpecificOutput: {
+                        hookEventName: 'PreToolUse',
+                        permissionDecision: 'deny',
+                        permissionDecisionReason: `Subagent launch blocked: ${injection.reason}`
+                    }
+                };
+            }
+        }
         if (HERMES_MUTATING_TOOLS.includes(name)) {
             const guard = await runMutatingToolGuard({
                 name,

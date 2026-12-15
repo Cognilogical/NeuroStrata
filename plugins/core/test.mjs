@@ -266,7 +266,8 @@ function createMockDaemonServer({
   guardReject = false,
   root = process.cwd(),
   ledger = null,
-  oldPlanner = false
+  oldPlanner = false,
+  taskListMode = 'ok'
 } = {}) {
   const counters = {
     memoriesForFile: 0,
@@ -366,23 +367,38 @@ function createMockDaemonServer({
           if (name === 'neurostrata_task_list') {
             counters.taskList++
             counters.taskListArgs.push(params.arguments ?? {})
-            respond({
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify({
-                    tasks: returnTask ?? [
-                      {
-                        id: 'task-d1',
-                        session_id: 'sess-d1',
-                        status: 'in_progress',
-                        subagent_prompt_injection: '### Injected daemon context'
-                      }
-                    ]
-                  })
-                }
-              ]
-            })
+            if (taskListMode === 'rpc-error') {
+              respond(null, { code: -32000, message: 'task_list exploded' })
+              return
+            }
+            const text =
+              taskListMode === 'malformed'
+                ? 'not-json'
+                : taskListMode === 'malformed-shape'
+                  ? JSON.stringify({ unexpected: true })
+                  : JSON.stringify({
+                      tasks:
+                        taskListMode === 'missing-injection'
+                          ? [
+                              {
+                                id: 'task-d1',
+                                session_id: 'sess-d1',
+                                status: 'in_progress'
+                              }
+                            ]
+                          : taskListMode === 'empty'
+                            ? []
+                            : (returnTask ?? [
+                                {
+                                  id: 'task-d1',
+                                  session_id: 'sess-d1',
+                                  status: 'in_progress',
+                                  subagent_prompt_injection:
+                                    '### Injected daemon context'
+                                }
+                              ])
+                    })
+            respond({ content: [{ type: 'text', text }] })
             return
           }
           if (name === 'neurostrata_task_candidates') {
@@ -1270,7 +1286,7 @@ describe('handleHookEvent / handleClaudeHookEvent alias', () => {
     assert.equal(handleClaudeHookEvent, handleHookEvent)
   })
 
-  it('PreToolUse subagent tool returns allow + enriches prompt (no daemon)', async () => {
+  it('PreToolUse subagent tool without a daemon is denied (fail closed)', async () => {
     const target = { prompt: 'Help me refactor this.' }
     const out = await runWithoutDaemon(async () => {
       return await handleHookEvent({
@@ -1280,8 +1296,16 @@ describe('handleHookEvent / handleClaudeHookEvent alias', () => {
       })
     })
     assert.equal(out.continue, undefined) // #368 F3: no continue on PreToolUse
-    assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
-    assert.ok(target.prompt.includes('### NeuroStrata Task & Graph Context'))
+    assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+    assert.match(
+      out.hookSpecificOutput.permissionDecisionReason,
+      /Subagent launch blocked/
+    )
+    // A denial never ships the generic header in place of the Golden Rules.
+    assert.equal(
+      target.prompt.includes('### NeuroStrata Task & Graph Context'),
+      false
+    )
   })
 
   it('PreToolUse file-touch returns recall block when daemon healthy', async () => {
@@ -1622,7 +1646,8 @@ describe('resolveActiveTaskFromDaemon', () => {
       }
     }
 
-    // All of them go through one call site; a new one needs a case above.
+    // Every explicit caller is listed above; the strict resolver adds one more
+    // call site (it always requests the block). A new one needs a case above.
     const sites = readdirSync(join(REPO_ROOT, 'plugins'))
       .flatMap((dir) =>
         ['index.ts', 'cli-hook.mjs'].map((f) =>
@@ -1642,7 +1667,267 @@ describe('resolveActiveTaskFromDaemon', () => {
       'utf8'
     )
     const lookups = source.match(/await resolveActiveTaskFromDaemon\(/g) ?? []
-    assert.equal(lookups.length, 4)
+    assert.equal(lookups.length, 5)
+  })
+})
+
+// ──────────────────────────────────────────────────────────────────────
+// Subagent launch is fail closed: no Golden Rules, no subagent.
+// ──────────────────────────────────────────────────────────────────────
+
+describe('subagent launch fails closed without the Golden Rules', () => {
+  const start = async (url) =>
+    initialize({
+      config: {
+        namespace: 'ns',
+        endpoint: url,
+        bearerToken: 'tok',
+        strictMode: false,
+        requestTimeoutMs: 2000
+      },
+      tool: { hook: async () => {} },
+      hooks: {}
+    })
+
+  const denialCases = [
+    ['task_list RPC error', 'rpc-error', /unavailable|task_list/i],
+    ['malformed JSON', 'malformed', /malformed/i],
+    ['malformed shape', 'malformed-shape', /malformed/i],
+    [
+      'missing subagent_prompt_injection',
+      'missing-injection',
+      /no subagent prompt injection/i
+    ],
+    ['no in-progress task', 'empty', /no subagent prompt injection/i]
+  ]
+
+  for (const [label, taskListMode, reason] of denialCases) {
+    it(`PreToolUse subagent denies on ${label}`, async () => {
+      const { server, url } = await createMockDaemonServer({ taskListMode })
+      try {
+        await start(url)
+        const target = { prompt: 'do the work' }
+        const out = await handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Task',
+          tool_input: target
+        })
+        assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+        assert.match(out.hookSpecificOutput.permissionDecisionReason, reason)
+        assert.equal(
+          target.prompt.includes('### NeuroStrata Task & Graph Context'),
+          false,
+          'a denial must not leave the generic header behind'
+        )
+      } finally {
+        server.close()
+        resetModuleState()
+      }
+    })
+  }
+
+  it('PreToolUse subagent allows when the daemon returns the block', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    try {
+      await start(url)
+      const target = { prompt: 'do the work' }
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Task',
+        tool_input: target
+      })
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
+      assert.ok(target.prompt.includes('### Injected daemon context'))
+      assert.equal(counters.taskListArgs[0].include_prompt_injection, true)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  // A prompt that already carries the marker can be spoofed or carried over
+  // from a previous launch; the Golden Rules are validated on every launch.
+  const markedPrompt = () =>
+    '### NeuroStrata Task & Graph Context\ncarried block'
+
+  for (const [label, taskListMode] of [
+    ['task_list errors', 'rpc-error'],
+    ['the block is missing', 'missing-injection']
+  ]) {
+    it(`PreToolUse subagent denies a marked prompt when ${label}`, async () => {
+      const { server, url } = await createMockDaemonServer({ taskListMode })
+      try {
+        await start(url)
+        const target = { prompt: markedPrompt() }
+        const out = await handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Task',
+          tool_input: target
+        })
+        assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+        assert.match(
+          out.hookSpecificOutput.permissionDecisionReason,
+          /Subagent launch blocked/
+        )
+      } finally {
+        server.close()
+        resetModuleState()
+      }
+    })
+  }
+
+  it('PreToolUse subagent validates a marked prompt and does not inject twice', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    try {
+      await start(url)
+      const target = { prompt: markedPrompt() }
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Task',
+        tool_input: target
+      })
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
+      assert.equal(counters.taskListArgs[0].include_prompt_injection, true)
+      assert.equal(
+        target.prompt.split('### NeuroStrata Task & Graph Context').length - 1,
+        1,
+        'an already marked prompt must not get a second block'
+      )
+      assert.equal(target.prompt.includes('### Injected daemon context'), false)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('PreToolUse subagent injects a nested prompt', async () => {
+    const { server, url } = await createMockDaemonServer()
+    try {
+      await start(url)
+      const inner = { prompt: 'do the work' }
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Task',
+        tool_input: { input: inner }
+      })
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
+      assert.ok(inner.prompt.includes('### Injected daemon context'))
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('PreToolUse subagent injects each target once when outer and nested are passed', async () => {
+    const { server, url } = await createMockDaemonServer()
+    try {
+      await start(url)
+      const inner = { prompt: 'do the work' }
+      const target = { prompt: 'do the work', input: inner, args: inner }
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Task',
+        tool_input: target
+      })
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
+      const count = (prompt) =>
+        prompt.split('### NeuroStrata Task & Graph Context').length - 1
+      assert.equal(count(inner.prompt), 1)
+      assert.equal(count(target.prompt), 1)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('execute.before subagent rejects on task_list error', async () => {
+    const { server, url } = await createMockDaemonServer({
+      taskListMode: 'rpc-error'
+    })
+    try {
+      let beforeExecFn = null
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        hooks: {
+          beforeToolExec: async (fn) => {
+            beforeExecFn = fn
+          }
+        }
+      })
+      const target = { prompt: 'do the work' }
+      await assert.rejects(
+        () => beforeExecFn({ tool: 'task', input: target }),
+        /Subagent launch blocked/
+      )
+      assert.equal(
+        target.prompt.includes('### NeuroStrata Task & Graph Context'),
+        false
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('execute.before subagent injects when the daemon returns the block', async () => {
+    const { server, url } = await createMockDaemonServer()
+    try {
+      let beforeExecFn = null
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        hooks: {
+          beforeToolExec: async (fn) => {
+            beforeExecFn = fn
+          }
+        }
+      })
+      const target = { prompt: 'do the work' }
+      await beforeExecFn({ tool: 'task', input: target })
+      assert.ok(target.prompt.includes('### Injected daemon context'))
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('a non-subagent listing failure stays fail-soft and asks for no block', async () => {
+    const { server, url, counters } = await createMockDaemonServer({
+      taskListMode: 'rpc-error'
+    })
+    try {
+      let beforeExecFn = null
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        hooks: {
+          beforeToolExec: async (fn) => {
+            beforeExecFn = fn
+          }
+        }
+      })
+      await beforeExecFn({ tool: 'bash', input: { command: 'cargo build' } })
+      assert.equal(counters.taskListArgs[0].include_prompt_injection, false)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
   })
 })
 
@@ -2108,7 +2393,7 @@ describe('file touch through context_plan', () => {
       for (let s = 0; s < floodSessions; s++) {
         for (let i = 0; i < perSession; i++) {
           await prefetchMemoriesForFiles('pref-ns', [`src/f-${s}-${i}.ts`], {
-            sessionId: `flood-${s}`,
+            sessionId: `flood-${s}`
           })
         }
       }
@@ -2166,7 +2451,11 @@ describe('file touch through context_plan', () => {
         const after = counters.contextPlanArgs.length
         if (after > before) {
           const back = counters.contextPlanArgs.at(-1)
-          assert.equal(back.session_id, sid, `wrong session restored for ${sid}`)
+          assert.equal(
+            back.session_id,
+            sid,
+            `wrong session restored for ${sid}`
+          )
           assert.deepEqual(back.forget_request, [recall.request])
           restoredSessions.add(sid)
         }
@@ -2192,7 +2481,11 @@ describe('file touch through context_plan', () => {
         'refused incoming singleton must not deliver on restore (pop)'
       )
       // Count/peek semantics: still absent after failed restore attempt.
-      assert.equal(pendingPrefetchCountForTesting(), 0, 'refused singleton remains absent')
+      assert.equal(
+        pendingPrefetchCountForTesting(),
+        0,
+        'refused singleton remains absent'
+      )
     } finally {
       for (const sid of sessions) incrementSessionEpoch(sid)
       server.close()
@@ -2204,7 +2497,7 @@ describe('file touch through context_plan', () => {
     const { server } = await touchDaemon()
     try {
       await prefetchMemoriesForFiles('pref-ns', ['src/default-session.ts'], {
-        sessionId: '__default__',
+        sessionId: '__default__'
       })
       assert.equal(pendingPrefetchCountForSessionForTesting('__default__'), 1)
       incrementSessionEpoch(undefined)
@@ -2226,7 +2519,7 @@ describe('file touch through context_plan', () => {
     try {
       seedOversizePendingPrefetchForTesting('oversize', perSession + 5)
       await prefetchMemoriesForFiles('pref-ns', ['src/oversize.ts'], {
-        sessionId: 'oversize',
+        sessionId: 'oversize'
       })
       assert.equal(
         pendingPrefetchCountForSessionForTesting('oversize'),
@@ -5415,13 +5708,27 @@ describe('native task tool tracking + hook registration + pre-commit awk fallbac
     assert.equal(typeof beforeCommandFn, 'function')
     assert.equal(typeof onTurnEndFn, 'function')
 
+    // No daemon: a subagent launch has no Golden Rules, so every registered
+    // launch path fails closed instead of shipping the generic header.
     const callPayload = { tool: 'subagent', input: { prompt: 'Check status' } }
-    await beforeToolCallFn(callPayload)
-    assert.ok(callPayload.input.prompt.includes(SUBAGENT_CONTEXT_MARKER))
+    await assert.rejects(
+      () => beforeToolCallFn(callPayload),
+      /Subagent launch blocked/
+    )
+    assert.equal(
+      callPayload.input.prompt.includes(SUBAGENT_CONTEXT_MARKER),
+      false
+    )
 
     const cmdPayload = { command: 'Task', args: { prompt: 'Run worker' } }
-    await beforeCommandFn(cmdPayload)
-    assert.ok(cmdPayload.args.prompt.includes(SUBAGENT_CONTEXT_MARKER))
+    await assert.rejects(
+      () => beforeCommandFn(cmdPayload),
+      /Subagent launch blocked/
+    )
+    assert.equal(
+      cmdPayload.args.prompt.includes(SUBAGENT_CONTEXT_MARKER),
+      false
+    )
     resetClientForTesting()
   })
 
@@ -10600,7 +10907,9 @@ describe('working-set GC cycles, sweep, and rendering', () => {
 
   it('a long handoff never pushes a Golden Rule out of the OpenCode prefix', () => {
     const state = wsState(wsScope(REPO_ROOT))
-    const rules = Array.from({ length: 7 }, (_, i) => `rule ${i} `.padEnd(180, 'w'))
+    const rules = Array.from({ length: 7 }, (_, i) =>
+      `rule ${i} `.padEnd(180, 'w')
+    )
     const parent = { golden_rules: rules, handoff_note: 'h'.repeat(2000) }
     const tier0 = renderWorkingSetTier0Prefix(state, parent)
     for (const rule of rules) assert.ok(tier0.text.includes(rule), tier0.text)
@@ -13633,7 +13942,10 @@ describe('Task 5: quantized stride window projection', () => {
     const delta = (note) =>
       `${WORKING_SET_FRAME_OPEN} ${note}\n${WORKING_SET_FRAME_CLOSE}\n`
     const part = (text) => ({ type: 'text', text })
-    const ownPart = (text) => ({ ...part(text), metadata: { neurostrata: true } })
+    const ownPart = (text) => ({
+      ...part(text),
+      metadata: { neurostrata: true }
+    })
     const hostSystem = [
       part(`AGENTS.md says: ${tier0('old')}`),
       part(`${tier0('old')}Host instructions after the block.`),
@@ -13647,7 +13959,10 @@ describe('Task 5: quantized stride window projection', () => {
     assert.deepEqual(system, [...hostSystem, ownPart(tier0('two'))])
 
     const user = (content) => ({ role: 'user', content })
-    const ownFrame = (content) => ({ ...user(content), id: 'neurostrata-frame' })
+    const ownFrame = (content) => ({
+      ...user(content),
+      id: 'neurostrata-frame'
+    })
     const hostMessages = [
       // A pasted frame that is the whole message, early and as the newest one.
       user(delta('pasted')),

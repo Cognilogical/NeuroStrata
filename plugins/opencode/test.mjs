@@ -163,21 +163,23 @@ function createMockDaemonServer(port = 0) {
                       type: 'text',
                       text: JSON.stringify({
                         files: (params.arguments?.files ?? []).map((path) => ({
-                        path,
-                        memories: [
-                          {
-                            id: 'mem-rule-1',
-                            valid_from: '2026-01-01T00:00:00Z',
-                            memory_type: 'rule',
-                            content: 'Always claim a task before editing files.'
-                          },
-                          {
-                            id: 'mem-fact-2',
-                            valid_from: '2026-01-02T00:00:00Z',
-                            memory_type: 'fact',
-                            content: 'The daemon serves MCP on 127.0.0.1:34343.'
-                          }
-                        ]
+                          path,
+                          memories: [
+                            {
+                              id: 'mem-rule-1',
+                              valid_from: '2026-01-01T00:00:00Z',
+                              memory_type: 'rule',
+                              content:
+                                'Always claim a task before editing files.'
+                            },
+                            {
+                              id: 'mem-fact-2',
+                              valid_from: '2026-01-02T00:00:00Z',
+                              memory_type: 'fact',
+                              content:
+                                'The daemon serves MCP on 127.0.0.1:34343.'
+                            }
+                          ]
                         }))
                       })
                     }
@@ -573,6 +575,8 @@ test('opencode thin wrapper re-exports core surface and builds its own plugin', 
 })
 
 test('opencode default export handleHookEvent and handleClaudeHookEvent are aliased', async () => {
+  // No daemon: a subagent launch has no Golden Rules, so both aliases fail
+  // closed instead of shipping the generic header.
   const target = { prompt: 'refactor this file' }
   const out = await plugin.handleHookEvent({
     hook_event_name: 'PreToolUse',
@@ -580,8 +584,11 @@ test('opencode default export handleHookEvent and handleClaudeHookEvent are alia
     tool_input: target
   })
   assert.equal(out.continue, undefined) // #368 F3: no continue on PreToolUse
-  assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
-  assert.ok(target.prompt.includes('### NeuroStrata Task & Graph Context'))
+  assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+  assert.equal(
+    target.prompt.includes('### NeuroStrata Task & Graph Context'),
+    false
+  )
 
   const target2 = { prompt: 'refactor this file too' }
   const out2 = await plugin.handleClaudeHookEvent({
@@ -590,8 +597,11 @@ test('opencode default export handleHookEvent and handleClaudeHookEvent are alia
     tool_input: target2
   })
   assert.equal(out2.continue, undefined) // #368 F3: no continue on PreToolUse
-  assert.equal(out2.hookSpecificOutput.permissionDecision, 'allow')
-  assert.ok(target2.prompt.includes('### NeuroStrata Task & Graph Context'))
+  assert.equal(out2.hookSpecificOutput.permissionDecision, 'deny')
+  assert.equal(
+    target2.prompt.includes('### NeuroStrata Task & Graph Context'),
+    false
+  )
 })
 
 test('OpenCode V2 execute.after mutates event.result.content and registers session.hook context/compaction', async () => {
