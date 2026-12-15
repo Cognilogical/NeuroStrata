@@ -5735,6 +5735,20 @@ mod tests {
             .await;
         }
 
+        /// An end of session `s1`, over POST /session/event.
+        async fn end(&self, who: Option<&'static str>) {
+            let event = serde_json::json!({
+                "namespace": "ns", "session_id": "s1", "folder": "/elsewhere",
+                "kind": "end", "recall_only": true
+            });
+            let _ = handle_http_session_event(
+                State(self.state.clone()),
+                Self::headers(who),
+                Json(event),
+            )
+            .await;
+        }
+
         /// The ids one file touch of session `s1` sends, over POST /mcp.
         async fn touch(&self, who: Option<&'static str>) -> Vec<String> {
             let call = serde_json::json!({
@@ -5806,6 +5820,37 @@ mod tests {
             routes.report(reports, "clear").await;
             assert_eq!(routes.touch(calls).await, ["rule:a"], "{tag}: a clear");
         }
+    }
+
+    /// Ending through either route stops suppression on the other, while a
+    /// different named principal's session remains live.
+    #[tokio::test]
+    async fn an_end_reaches_file_touch_when_only_one_route_names_a_principal() {
+        let alice = Some("alice");
+        for (tag, calls, reports) in [
+            ("ledger-end-header-on-calls", alice, None),
+            ("ledger-end-header-on-reports", None, alice),
+        ] {
+            let routes = LedgerRoutes::new(tag).await;
+            routes.report(reports, "startup").await;
+            assert_eq!(routes.touch(calls).await, ["rule:a"], "{tag}: first touch");
+            routes.end(reports).await;
+            assert_eq!(routes.touch(calls).await, ["rule:a"], "{tag}: after end");
+            routes.report(reports, "resume").await;
+            assert!(routes.touch(calls).await.is_empty(), "{tag}: resumed set");
+        }
+
+        let routes = LedgerRoutes::new("ledger-end-named-isolation").await;
+        let bob = Some("bob");
+        routes.report(alice, "startup").await;
+        routes.report(bob, "startup").await;
+        assert_eq!(routes.touch(alice).await, ["rule:a"], "alice's first touch");
+        assert_eq!(routes.touch(bob).await, ["rule:a"], "bob's first touch");
+        assert!(routes.touch(alice).await.is_empty(), "alice has it");
+        assert!(routes.touch(bob).await.is_empty(), "bob has it");
+        routes.end(alice).await;
+        assert_eq!(routes.touch(alice).await, ["rule:a"], "alice ended");
+        assert!(routes.touch(bob).await.is_empty(), "bob stays live");
     }
 
     /// #766 P2-2: the route derives the principal from the transport only.
@@ -5913,94 +5958,6 @@ mod tests {
             stored.ended.is_none(),
             "the body's session_id must not have selected the principal: {stored:?}"
         );
-    }
-
-    /// Over both routes and a real store: one principal's calls and reports
-    /// share what a session received, and another principal's calls with the
-    /// same session id neither use it nor change it.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // current-thread runtime; no task here re-takes it
-    async fn a_session_id_is_shared_by_both_routes_of_one_principal_only() {
-        let root = scratch_root("ledger-per-principal");
-        std::fs::create_dir_all(&root).unwrap();
-        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
-            crate::store::LadybugStore::for_testing(root.join("db"), 8).expect("open the store"),
-        );
-        store.init("ns").await.expect("init the namespace");
-        let rule = crate::traits::MemoryPayload {
-            content: "rule a".to_string(),
-            user_id: "test".to_string(),
-            memory_type: "rule".to_string(),
-            agent_name: None,
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: serde_json::json!({"governs": ["src/a.rs"]}),
-        };
-        store
-            .upsert("ns", "rule:a", vec![0.1; 8], rule)
-            .await
-            .expect("seed the rule");
-        let state = state_with_store(&root, vec![], store).await;
-        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // An admin daemon accepts the principal the header names.
-        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
-        let _admin = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
-        let headers = |who: &'static str| {
-            let mut headers = axum::http::HeaderMap::new();
-            headers.insert(
-                "x-neurostrata-principal",
-                axum::http::HeaderValue::from_static(who),
-            );
-            headers
-        };
-        let report = |who: &'static str, reason: &str| {
-            let event = serde_json::json!({
-                "namespace": "ns", "session_id": "s1", "folder": "/elsewhere",
-                "kind": "start", "reason": reason, "recall_only": true
-            });
-            handle_http_session_event(State(state.clone()), headers(who), Json(event))
-        };
-        // The ids one file touch sends, over POST /mcp.
-        let touch = |who: &'static str| {
-            let call = serde_json::json!({
-                "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                    "name": "neurostrata_context_plan", "arguments": {
-                        "namespace": "ns", "trigger": "file_touch",
-                        "files": ["src/a.rs"], "session_id": "s1"
-                    }
-                }
-            });
-            let reply = handle_mcp(State(state.clone()), headers(who), Json(call));
-            async move {
-                let body = axum::body::to_bytes(reply.await.into_body(), usize::MAX)
-                    .await
-                    .unwrap();
-                let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                let text = reply["result"]["content"][0]["text"]
-                    .as_str()
-                    .unwrap_or_else(|| panic!("a tool reply: {reply}"));
-                let plan: serde_json::Value = serde_json::from_str(text).unwrap();
-                plan["files"][0]["memories"]
-                    .as_array()
-                    .unwrap_or_else(|| panic!("the file's memories: {plan}"))
-                    .iter()
-                    .map(|m| m["id"].as_str().unwrap().to_string())
-                    .collect::<Vec<_>>()
-            }
-        };
-
-        let _ = report("alice", "startup").await;
-        assert_eq!(touch("alice").await, ["rule:a"], "first touch");
-        assert!(touch("alice").await.is_empty(), "alice has it");
-        assert_eq!(touch("bob").await, ["rule:a"], "bob never got it");
-        assert!(touch("bob").await.is_empty(), "bob has it");
-
-        let _ = report("bob", "clear").await;
-        assert!(touch("alice").await.is_empty(), "alice did not clear");
-        assert_eq!(touch("bob").await, ["rule:a"], "bob's clear was used");
-
-        let _ = report("alice", "clear").await;
-        assert_eq!(touch("alice").await, ["rule:a"], "alice's clear was used");
     }
 
     /// F-10 wiring pin: `auth_middleware` creates the memory guard for

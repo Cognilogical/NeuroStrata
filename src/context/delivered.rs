@@ -164,6 +164,9 @@ struct ScopeState {
     /// context is emptied. Kept across epochs, dropped with the scope and
     /// when the session ends.
     reported: bool,
+    /// An end stopped suppression until the next lifecycle report. The
+    /// delivered set stays, so a resume takes the session up where it was.
+    ended: bool,
 }
 
 impl ScopeState {
@@ -327,6 +330,27 @@ impl Inner {
         }
         self.touch(scope).epoch
     }
+
+    /// The other scopes a lifecycle report for `scope` reaches. A report
+    /// names no agent, so it reaches its principal's subagents. A client may
+    /// name its principal on only one route, so an emptied or ended context
+    /// also reaches the base/named pair; two other named principals do not.
+    fn session_scopes(&self, scope: &SessionScope, emptied: bool) -> Vec<SessionScope> {
+        let base = Some(crate::rebac::current_authenticated_principal());
+        self.scopes
+            .keys()
+            .filter(|s| {
+                s.namespace == scope.namespace
+                    && s.session_id == scope.session_id
+                    && if s.principal == scope.principal {
+                        s.agent_id.is_some()
+                    } else {
+                        emptied && (s.principal == base || scope.principal == base)
+                    }
+            })
+            .cloned()
+            .collect()
+    }
 }
 
 /// How many session scopes the daemon's ledger keeps; the least recently
@@ -418,39 +442,42 @@ impl DeliveredLedger {
     /// can only send memories again. Two named principals never reset each
     /// other, and no other principal's session becomes reported.
     pub fn begin_session_epoch(&self, scope: &SessionScope, start: EpochStart) -> u64 {
-        // What a request without a principal header runs as.
-        let base = Some(crate::rebac::current_authenticated_principal());
         let emptied = start != EpochStart::Resume;
         let mut inner = self.lock();
-        let siblings: Vec<SessionScope> = inner
-            .scopes
-            .keys()
-            .filter(|s| {
-                s.namespace == scope.namespace
-                    && s.session_id == scope.session_id
-                    && if s.principal == scope.principal {
-                        s.agent_id.is_some()
-                    } else {
-                        emptied && (s.principal == base || scope.principal == base)
-                    }
-            })
-            .cloned()
-            .collect();
-        for s in &siblings {
-            inner.begin(s, start);
+        // A resume keeps delivered sets, but it does revive every scope an
+        // end report could have stopped across the mixed-header routes.
+        for s in inner.session_scopes(scope, true) {
+            if let Some(state) = inner.scopes.get_mut(&s) {
+                state.ended = false;
+            }
+        }
+        for s in inner.session_scopes(scope, emptied) {
+            inner.begin(&s, start);
         }
         let epoch = inner.begin(scope, start);
-        inner.touch(scope).reported = true;
+        let state = inner.touch(scope);
+        state.ended = false;
+        state.reported = true;
         epoch
     }
 
     /// The session ended: until its next start or compaction report,
     /// [`Self::open_reply`] leaves nothing out for it. A later session that
     /// passes this id by mistake (a handoff note named it) then still gets
-    /// everything. The set is kept: a resumed session holds it.
+    /// everything. The set is kept: a resumed session holds it. As with an
+    /// emptied context, the end reaches the base/named pair when a client
+    /// names its principal on only one route, but not another named one.
     pub fn end_session(&self, scope: &SessionScope) {
-        if let Some(state) = self.lock().scopes.get_mut(scope) {
+        let mut inner = self.lock();
+        for s in inner.session_scopes(scope, true) {
+            if let Some(state) = inner.scopes.get_mut(&s) {
+                state.reported = false;
+                state.ended = true;
+            }
+        }
+        if let Some(state) = inner.scopes.get_mut(scope) {
             state.reported = false;
+            state.ended = true;
         }
     }
 
@@ -540,6 +567,19 @@ impl DeliveredLedger {
             .is_some_and(|s| s.is_delivered(key, settle))
     }
 
+    /// Whether an active session already holds `key`, so a file touch should
+    /// leave it out. An ended session keeps its set for a resume but
+    /// suppresses nothing until a lifecycle report revives it.
+    pub fn suppresses_delivery(&self, scope: &SessionScope, key: &str) -> bool {
+        let inner = self.lock();
+        let settle = inner.settle;
+        inner
+            .scopes
+            .get(scope)
+            .is_some_and(|s| !s.ended && s.is_delivered(key, settle))
+    }
+
+    #[cfg(test)]
     pub fn mark_delivered(&self, scope: &SessionScope, keys: &[String]) {
         self.record(scope, None, None, false, keys);
     }
@@ -709,9 +749,12 @@ mod tests {
             as_principal(who, || l.open_reply(&args, "ns"))
         };
         l.begin_session_epoch(&of("alice", None), EpochStart::Startup);
-        assert!(opens("bob").is_none(), "only alice's start was reported");
-        let (opened, _) = opens("alice").unwrap();
-        assert_eq!(opened, of("alice", None));
+        assert!(
+            opens("bob").unwrap().is_none(),
+            "only alice's start was reported"
+        );
+        let opened = opens("alice").unwrap().expect("alice's start was reported");
+        assert_eq!(opened.scope, of("alice", None));
 
         l.begin_session_epoch(&of("bob", None), EpochStart::Startup);
         l.mark_delivered(&of("bob", None), &keys("m1#a"));
@@ -725,7 +768,7 @@ mod tests {
         for agent in [None, Some("a1")] {
             assert!(l.is_delivered(&of("alice", agent), "m1#a"), "{agent:?}");
         }
-        assert!(opens("alice").is_some());
+        assert!(opens("alice").unwrap().is_some());
     }
 
     /// One client can reach the ledger as the base principal on one route
@@ -786,6 +829,86 @@ mod tests {
         l.begin_session_epoch(&of("admin", None), EpochStart::Clear);
         for s in all.iter().flatten() {
             assert!(!l.is_delivered(s, "m1#a"), "a clear resets {s:?}");
+        }
+    }
+
+    /// An end report stops suppression across the same mixed-header pair as
+    /// a clear, including same-principal subagents, but one named principal
+    /// never ends another named principal.
+    #[test]
+    fn an_end_reaches_the_other_route_without_crossing_named_principals() {
+        use crate::server::as_principal;
+        let _base = crate::test_support::base_principal("admin");
+        let l = DeliveredLedger::new(8);
+        let of = |who: &str, agent: Option<&str>| as_principal(who, || scope("s1", agent));
+        let opens = |who: &str| {
+            let args = serde_json::json!({"session_id": "s1"});
+            as_principal(who, || l.open_reply(&args, "ns").unwrap())
+        };
+        for who in ["admin", "alice", "bob"] {
+            l.begin_session_epoch(&of(who, None), EpochStart::Startup);
+        }
+        for who in ["admin", "alice", "bob"] {
+            for agent in [None, Some("a1")] {
+                l.begin_epoch(&of(who, agent), EpochStart::Resume);
+                l.mark_delivered(&of(who, agent), &keys("m1#a"));
+            }
+        }
+        l.end_session(&of("alice", None));
+        assert!(opens("alice").is_none(), "the reporting session ended");
+        assert!(opens("admin").is_none(), "the headerless route ended");
+        assert!(opens("bob").is_some(), "another named principal stays live");
+        for who in ["alice", "admin"] {
+            for agent in [None, Some("a1")] {
+                assert!(
+                    l.is_delivered(&of(who, agent), "m1#a"),
+                    "end keeps {who} {agent:?}"
+                );
+                assert!(
+                    !l.suppresses_delivery(&of(who, agent), "m1#a"),
+                    "{who} {agent:?} ended"
+                );
+            }
+        }
+        for agent in [None, Some("a1")] {
+            assert!(
+                l.suppresses_delivery(&of("bob", agent), "m1#a"),
+                "bob {agent:?} stays live"
+            );
+        }
+
+        l.begin_session_epoch(&of("alice", None), EpochStart::Resume);
+        for who in ["alice", "admin"] {
+            for agent in [None, Some("a1")] {
+                assert!(
+                    l.suppresses_delivery(&of(who, agent), "m1#a"),
+                    "resume revives {who} {agent:?}"
+                );
+            }
+        }
+
+        for who in ["admin", "alice", "bob"] {
+            l.begin_session_epoch(&of(who, None), EpochStart::Startup);
+        }
+        for who in ["admin", "alice", "bob"] {
+            for agent in [None, Some("a1")] {
+                l.begin_epoch(&of(who, agent), EpochStart::Resume);
+                l.mark_delivered(&of(who, agent), &keys("m1#a"));
+            }
+        }
+        l.end_session(&of("admin", None));
+        for who in ["admin", "alice", "bob"] {
+            assert!(opens(who).is_none(), "a base end reaches {who}");
+            for agent in [None, Some("a1")] {
+                assert!(
+                    l.is_delivered(&of(who, agent), "m1#a"),
+                    "base end keeps {who} {agent:?}"
+                );
+                assert!(
+                    !l.suppresses_delivery(&of(who, agent), "m1#a"),
+                    "base end stops {who} {agent:?}"
+                );
+            }
         }
     }
 
