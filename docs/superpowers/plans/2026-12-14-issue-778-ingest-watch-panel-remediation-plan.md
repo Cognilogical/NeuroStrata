@@ -1,6 +1,6 @@
 # Ingest-watch panel remediation plan (#778)
 
-Base: `origin/main` `311a0957`. Worktree: `/var/tmp/opencode/ns-778-ingest`.
+Base: `origin/main`. Worktree: the `fix/issue-778-ingest-iwlx` checkout.
 Branch: `fix/issue-778-ingest-iwlx`. Lane owns `src/ingest_watch.rs`.
 
 ## Step 0 - Verify before editing
