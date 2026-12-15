@@ -23138,7 +23138,15 @@ exit 0
         .await;
         assert_eq!(out["ok"], true, "{out}");
         let receipt = out["applied"]["receipt_id"].as_str().unwrap().to_string();
-        // Resuming the blocked task makes ses_c its holder.
+        // ses_c reopens the blocked task and claims it.
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "status": "open",
+                    "note": "unblocked", "session_id": "ses_c" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
         let reply = claim_as(&store, &id, "ses_c").await;
         let task = stored_task(&store, &id).await;
         assert_eq!(task["claim"]["holder"]["session_id"], "ses_c", "{reply}");
