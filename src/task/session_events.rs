@@ -345,7 +345,8 @@ pub(super) fn session_evidenced_in_root(
 
 /// A session may end/compact only when the reporting folder evidences it or
 /// the session actually holds an in-progress claim in this namespace; for an
-/// `end`, a live claim on an open or blocked task will do. The
+/// `end`, a live claim on an open or blocked task will do, and so will a claim
+/// object that still names the session after it let go of the task. The
 /// folder-authorization gate already proved the caller owns a namespace
 /// folder; requiring a real held claim prevents ending an arbitrary unrelated
 /// session id with no claims (#672 P1-2) while preserving cross-worktree
@@ -394,10 +395,16 @@ async fn session_authorized_for_mutation(
     // archived session's old file would authorize End/Compact forever. The
     // attestation's issue time and TTL bound the bytes; this check binds them
     // to current claim state (#746 P1/P2).
+    //
+    // An end may also name a session that let go of every task it held: its
+    // handoff goes on the task it let go of last ([`released_at`]), whose
+    // claim object still names it.
     Ok(rows.into_iter().map(into_task).any(|task| {
         !gate::is_retired(&task.payload.metadata, now)
             && (held_claim(&task, session).is_some()
-                || (end && live_claim(&task, session, now).is_some()))
+                || (end
+                    && (live_claim(&task, session, now).is_some()
+                        || released_at(&task, session, now).is_some())))
     }))
 }
 
@@ -917,6 +924,44 @@ fn live_claim(task: &Task, session: &str, now: i64) -> Option<claim::Claim> {
     })
 }
 
+/// When `session` let go of `task`, a task whose claim object still names it
+/// but that it does not hold in progress: the claim's end, or, for a claim an
+/// older version left live on a blocked or open task, when the row last
+/// changed. Read from the claim object, so a row without `session_id` and
+/// `assignee` (a blocked one after #796, or any ended claim) is found too. A
+/// done task, a retired one and one another session took have none.
+fn released_at(task: &Task, session: &str, now: i64) -> Option<i64> {
+    if task.status() == Status::Done || gate::is_retired(&task.payload.metadata, now) {
+        return None;
+    }
+    let value = task.payload.metadata.get("task")?;
+    let c = claim::read_claim(value).filter(|c| c.holder.session_id == session)?;
+    match &c.ended {
+        Some(ended) => stamp_epoch(&ended.at),
+        None if task.status() != Status::InProgress => claim::updated_at_of(Some(value), now),
+        None => None,
+    }
+}
+
+/// The task `session` let go of last ([`released_at`]). On a tie its own
+/// claim comes before its subagents', then the id.
+fn let_go_last(tasks: &[Task], session: &str, now: i64) -> Option<String> {
+    tasks
+        .iter()
+        .filter_map(|task| {
+            let at = released_at(task, session, now)?;
+            let own = task
+                .payload
+                .metadata
+                .get("task")
+                .and_then(claim::read_claim)
+                .is_some_and(|c| c.holder.agent_id.is_none());
+            Some((at, own, &task.id))
+        })
+        .max()
+        .map(|(_, _, id)| id.clone())
+}
+
 fn row_task(row: &SearchResult) -> Task {
     Task {
         id: row.id.clone(),
@@ -1047,8 +1092,10 @@ fn worked_on(rows: &[SearchResult], session: &str, at: &str) -> Option<String> {
 }
 
 /// Writes the handoff on the task the report's session was working on
-/// ([`worked_on`]) and, for an end, ends every live claim the session holds,
-/// in any folder of the namespace and whichever of its agents holds it. The
+/// ([`worked_on`]), or, for an end of a session that holds none, on the task
+/// it let go of last ([`let_go_last`]); and, for an end, ends every live
+/// claim the session holds, in any folder of the namespace and whichever of
+/// its agents holds it. The
 /// status of a task stays; releasing it remains an explicit act. One locked
 /// write per task. The looked-up paths are the reporting folder's (`root`): a
 /// task whose claim records another folder gets the note without them (P3-3)
@@ -1079,8 +1126,17 @@ async fn note_session_tasks(
     let (working, others): (Vec<_>, Vec<_>) = rows
         .into_iter()
         .partition(|row| in_progress(row, report.at));
-    let picked = worked_on(&working, session, &at);
+    let held = worked_on(&working, session, &at);
     let mut tasks: Vec<Task> = working.into_iter().chain(others).map(into_task).collect();
+    // An end of a session that holds no task keeps its last message on the
+    // task it let go of last: often it asked the owner a question and then
+    // blocked that task.
+    let let_go = held.is_none() && report.end;
+    let picked = if let_go {
+        let_go_last(&tasks, session, report.at)
+    } else {
+        held
+    };
     let worked_since = report.end
         && tasks.iter().any(|task| {
             task.payload
@@ -1116,8 +1172,11 @@ async fn note_session_tasks(
             }
         };
         // Finished, blocked, released or taken since the listing: there is no
-        // handoff to write any more.
-        if is_target && held_claim(&task, session).is_none() {
+        // handoff to write any more. A task let go of before stays the
+        // session's last unless it was finished or taken since.
+        let still_chosen = held_claim(&task, session).is_some()
+            || (let_go && released_at(&task, session, report.at).is_some());
+        if is_target && !still_chosen {
             continue;
         }
         let ending = claim_to_end(&task);
