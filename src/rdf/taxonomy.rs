@@ -3727,6 +3727,7 @@ async fn probe_autobriefing_taxonomy_rows(
 /// (or conservatively `true` when the narrow typed probe fails). Reading by type keeps
 /// `get_snapshot` and every task block from listing the whole namespace (code rows included)
 /// and all its edges when no visible taxonomy rows exist.
+#[cfg(test)]
 async fn namespace_has_taxonomy_rows(store: &LadybugStore, namespace: &str) -> bool {
     let now_ts = chrono::Utc::now().timestamp();
     !matches!(
@@ -3776,6 +3777,7 @@ async fn load_autobriefing_taxonomy_view(
 
 /// Render the context-budgeted `### Project Thesis & Domain Expertise:` section (`<= 800` chars)
 /// for `neurostrata_get_snapshot`. Only includes unrestricted (`is_public_access_policy`) rows.
+#[allow(dead_code)] // public snapshot helper, exercised by the taxonomy tests
 pub async fn render_snapshot_taxonomy_section(store: &LadybugStore, namespace: &str) -> String {
     match load_autobriefing_taxonomy_view(store, namespace).await {
         Some(view) => render_taxonomy_section_from_view(&view),
