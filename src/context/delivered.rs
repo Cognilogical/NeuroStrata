@@ -349,8 +349,10 @@ impl Inner {
     /// The other scopes a lifecycle report for `scope` reaches. A report
     /// names no agent, so it reaches its principal's subagents. A client may
     /// name its principal on only one route, so an emptied or ended context
-    /// also reaches across: a named report reaches the base principal, and a
-    /// base report reaches every named one; two named principals do not.
+    /// also reaches across, among this namespace and session id's existing
+    /// scopes: a named report reaches the base principal's, and a base report
+    /// (a header naming the base counts as base) every named principal's,
+    /// subagents included; two named principals do not.
     fn session_scopes(&self, scope: &SessionScope, emptied: bool) -> Vec<SessionScope> {
         let base = Some(crate::rebac::current_authenticated_principal());
         self.scopes
@@ -453,10 +455,11 @@ impl DeliveredLedger {
     /// A client may name its principal on only one of its two routes; the
     /// other then runs as the base principal. So an emptied context also
     /// resets the same session id across those two. A named report resets the
-    /// base's scopes. A base report resets every named principal's, because
-    /// it does not say which name its client uses on the other route. That
-    /// can only send memories again. Two named principals never reset each
-    /// other, and no other principal's session becomes reported.
+    /// base's scopes. A base report resets every named principal's existing
+    /// scopes, because it does not say which name its client uses on the
+    /// other route. That can only send memories again. Two named principals
+    /// never reset each other, and no other principal's session becomes
+    /// reported.
     pub fn begin_session_epoch(&self, scope: &SessionScope, start: EpochStart) -> u64 {
         let emptied = start != EpochStart::Resume;
         let mut inner = self.lock();
@@ -484,8 +487,9 @@ impl DeliveredLedger {
     /// everything. End advances each reached epoch without clearing its set or
     /// request bookkeeping, so a resumed session keeps what it held and a
     /// reply leased before End records nothing. It reaches the same scopes
-    /// as an emptied context: a named end reaches the base principal, and a
-    /// base end reaches every named one.
+    /// as an emptied context: a named end reaches the base principal's
+    /// existing scopes, and a base end every named principal's, subagents
+    /// included.
     pub fn end_session(&self, scope: &SessionScope) {
         let mut inner = self.lock();
         for s in inner.session_scopes(scope, true) {
