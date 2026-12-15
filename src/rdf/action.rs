@@ -467,6 +467,12 @@ pub struct ActionSecurityContext {
     pub authenticated_principal: String,
     #[serde(default)]
     pub requested_principal: Option<String>,
+    /// The caller's session, as the harness plugin stamps it on the call. A
+    /// `TransitionTask` effect and its undo use it for the same holder check
+    /// as `neurostrata_task_update`; without one, a task with a live claim is
+    /// refused.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 impl ActionSecurityContext {
@@ -511,6 +517,8 @@ pub struct ActionEvaluation {
     pub rdf_bindings: Vec<(oxrdf::Variable, oxrdf::Term)>,
     pub targets: BTreeMap<String, ActionTargetRecord>,
     pub submission_failures: Vec<ActionSubmissionFailure>,
+    /// The caller's session, for the holder check on `TransitionTask`.
+    pub caller_session: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1597,6 +1605,7 @@ pub async fn evaluate_action(
         rdf_bindings,
         targets,
         submission_failures,
+        caller_session: invocation.security.session_id.clone(),
     })
 }
 
@@ -2423,6 +2432,7 @@ pub async fn stage_action(
                         &note,
                         &eval.effective_principal,
                         &session_tag,
+                        eval.caller_session.as_deref(),
                         now_ts,
                     ) {
                         Ok(res) => res,
@@ -3615,6 +3625,34 @@ pub async fn revert_action(
                 if let Some(ref before_p) = delta.before_payload {
                     check_target_auth(before_p, &delta.after_id)?;
                 }
+                // An undo changes the task's status like the action did, so it
+                // runs the same holder check as `neurostrata_task_update`.
+                let restores_status = delta
+                    .before_payload
+                    .as_ref()
+                    .and_then(|p| p.metadata.get("task"))
+                    .and_then(|t| t.get("status"))
+                    != current_task
+                        .metadata
+                        .get("task")
+                        .and_then(|t| t.get("status"));
+                if restores_status {
+                    let row = current_task
+                        .metadata
+                        .get("task")
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(why) = crate::task::claim::refuse_non_holder(
+                        &row,
+                        invocation.security.session_id.as_deref(),
+                        now_ts,
+                    ) {
+                        return Err(ActionError::PermissionDenied(format!(
+                            "task {} {why}",
+                            delta.after_id
+                        )));
+                    }
+                }
 
                 let expected_status = delta
                     .after_payload
@@ -3673,7 +3711,18 @@ pub async fn revert_action(
                     .unwrap_or("open")
                     .to_string();
 
-                let restored_task = before_payload.clone();
+                let mut restored_task = before_payload.clone();
+                if let Some(task) = restored_task
+                    .metadata
+                    .get_mut("task")
+                    .and_then(|t| t.as_object_mut())
+                {
+                    crate::task::claim::keep_restored_claim_only_for(
+                        task,
+                        invocation.security.session_id.as_deref(),
+                        &crate::task::machine::timestamp(),
+                    );
+                }
                 stage_payload(
                     &mut staged_rows,
                     &mut staged_order,
@@ -4435,6 +4484,7 @@ mod tests {
             namespace: "ns-params".to_string(),
             slug: "tune-pump".to_string(),
             security: ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "owner-1".to_string(),
                 requested_principal: None,
             },
@@ -4487,6 +4537,7 @@ mod tests {
             namespace: "ns-params".to_string(),
             slug: "tune-pump".to_string(),
             security: ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "owner-1".to_string(),
                 requested_principal: None,
             },
@@ -4558,6 +4609,7 @@ mod tests {
                 namespace: ns.to_string(),
                 slug: "connector-write-back".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -4723,6 +4775,7 @@ mod tests {
                 namespace: "ns-a".to_string(),
                 slug: "inspect-targets".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "owner-1".to_string(),
                     requested_principal: None,
                 },
@@ -4757,6 +4810,7 @@ mod tests {
                 namespace: "ns-a".to_string(),
                 slug: "inspect-targets".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "bob".to_string(),
                     requested_principal: None,
                 },
@@ -4862,6 +4916,7 @@ mod tests {
                 namespace: "ns-sec".to_string(),
                 slug: "update-rule".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "bob-viewer".to_string(),
                     requested_principal: Some("admin".to_string()),
                 },
@@ -4886,6 +4941,7 @@ mod tests {
                 namespace: "ns-sec".to_string(),
                 slug: "update-rule".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "bob-viewer".to_string(),
                     requested_principal: None,
                 },
@@ -4903,6 +4959,7 @@ mod tests {
                 namespace: "ns-sec".to_string(),
                 slug: "update-rule".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "carol-editor".to_string(),
                     requested_principal: None,
                 },
@@ -4920,6 +4977,7 @@ mod tests {
                 namespace: "ns-sec".to_string(),
                 slug: "update-rule".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "admin".to_string(),
                     requested_principal: Some("carol-editor".to_string()),
                 },
@@ -5198,6 +5256,7 @@ mod tests {
                     namespace: "ns-twin".to_string(),
                     slug: "adjust-valve".to_string(),
                     security: ActionSecurityContext {
+                        session_id: None,
                         authenticated_principal: "alice".to_string(),
                         requested_principal: None,
                     },
@@ -5325,6 +5384,7 @@ mod tests {
                 namespace: "ns-stage-twin".to_string(),
                 slug: "recalibrate-cooling-loop".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -5457,6 +5517,7 @@ mod tests {
                 namespace: ns.to_string(),
                 slug: "set-temp".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -5499,6 +5560,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id: receipt.receipt_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -5619,6 +5681,7 @@ mod tests {
                 namespace: "ns-stage-sup".to_string(),
                 slug: "supersede-and-log".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -5695,6 +5758,7 @@ mod tests {
                 namespace: "ns-stage-sup".to_string(),
                 slug: "supersede-and-log".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -5902,6 +5966,7 @@ mod tests {
                 namespace: "ns-stage-edge".to_string(),
                 slug: "link-and-transition".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -6049,6 +6114,7 @@ mod tests {
                 namespace: ns.to_string(),
                 slug: "link-legacy-file".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -6178,6 +6244,7 @@ mod tests {
                 namespace: ns.to_string(),
                 slug: "supersede-legacy-file".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -6307,6 +6374,7 @@ mod tests {
                 namespace: ns.to_string(),
                 slug: "transition-legacy-task".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -6459,6 +6527,7 @@ mod tests {
                 namespace: "ns-stage-shacl".to_string(),
                 slug: "upsert-sourceless-rule".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -6618,6 +6687,7 @@ mod tests {
                 namespace: "ns-batch-commit".to_string(),
                 slug: "combo-commit".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -6765,6 +6835,7 @@ mod tests {
                 namespace: "ns-batch-rb".to_string(),
                 slug: "rb-action".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -6896,6 +6967,7 @@ mod tests {
                 namespace: "ns-batch-cas".to_string(),
                 slug: "cas-action".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7006,6 +7078,7 @@ mod tests {
                 namespace: "ns-batch-idx".to_string(),
                 slug: "idx-action".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7328,6 +7401,7 @@ mod tests {
                 namespace: "ns-all-five".to_string(),
                 slug: "all-five-op".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7369,6 +7443,7 @@ mod tests {
                 namespace: "ns-all-five".to_string(),
                 receipt_id: receipt_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7554,6 +7629,7 @@ mod tests {
                 namespace: "ns-rev-stale".to_string(),
                 slug: "set-temp".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7575,6 +7651,7 @@ mod tests {
                 namespace: "ns-rev-stale".to_string(),
                 slug: "set-temp".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7597,6 +7674,7 @@ mod tests {
                 namespace: "ns-rev-stale".to_string(),
                 receipt_id: receipt1_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7622,6 +7700,7 @@ mod tests {
                 namespace: "ns-rev-stale".to_string(),
                 receipt_id: receipt2_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7640,6 +7719,7 @@ mod tests {
                 namespace: "ns-rev-stale".to_string(),
                 receipt_id: receipt2_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7742,6 +7822,7 @@ mod tests {
                 namespace: "ns-force".to_string(),
                 slug: "set-temp".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "bob".to_string(),
                     requested_principal: None,
                 },
@@ -7763,6 +7844,7 @@ mod tests {
                 namespace: "ns-force".to_string(),
                 slug: "set-temp".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "bob".to_string(),
                     requested_principal: None,
                 },
@@ -7787,6 +7869,7 @@ mod tests {
                 namespace: "ns-force".to_string(),
                 receipt_id: receipt1_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "bob".to_string(),
                     requested_principal: Some("admin".to_string()),
                 },
@@ -7809,6 +7892,7 @@ mod tests {
                 namespace: "ns-force".to_string(),
                 receipt_id: receipt1_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7901,6 +7985,7 @@ mod tests {
                 namespace: "ns-log".to_string(),
                 slug: "log-secret".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7924,6 +8009,7 @@ mod tests {
                 namespace: "ns-log".to_string(),
                 receipt_id: r1_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7953,6 +8039,7 @@ mod tests {
                 namespace: "ns-log".to_string(),
                 slug: "log-secret".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7969,6 +8056,7 @@ mod tests {
 
         // Query action_log with limit=2 and limit=10
         let sec = ActionSecurityContext {
+            session_id: None,
             authenticated_principal: "alice".to_string(),
             requested_principal: None,
         };
@@ -8097,6 +8185,7 @@ mod tests {
                 namespace: "ns-rej-val".to_string(),
                 slug: "guarded-temp".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8123,6 +8212,7 @@ mod tests {
                 namespace: "ns-rej-val".to_string(),
                 slug: "guarded-temp".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8180,6 +8270,7 @@ mod tests {
             ]
         });
         let sec = ActionSecurityContext {
+            session_id: None,
             authenticated_principal: "alice".to_string(),
             requested_principal: None,
         };
@@ -8263,6 +8354,7 @@ mod tests {
             &store,
             "ns-bounded-slug",
             &ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "alice".to_string(),
                 requested_principal: None,
             },
@@ -8386,6 +8478,7 @@ mod tests {
                 namespace: ns.to_string(),
                 slug: "two-step-twin".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8421,6 +8514,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id,
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8542,6 +8636,7 @@ mod tests {
                 namespace: ns.to_string(),
                 slug: "two-step-task".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8577,6 +8672,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id: receipt_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8610,6 +8706,7 @@ mod tests {
                 namespace: ns.to_string(),
                 slug: "two-step-task".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8662,6 +8759,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id: stale_receipt_id,
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8739,6 +8837,7 @@ mod tests {
             namespace: ns.to_string(),
             slug: "upsert-same".to_string(),
             security: ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "alice".to_string(),
                 requested_principal: None,
             },
@@ -8769,6 +8868,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id: r1_id,
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8803,6 +8903,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id: r2_id,
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8887,6 +8988,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id: r3_id,
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8962,6 +9064,7 @@ mod tests {
             namespace: ns.to_string(),
             slug: "legacy-topology".to_string(),
             security: ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "alice".to_string(),
                 requested_principal: None,
             },
@@ -9019,6 +9122,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id,
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -9098,6 +9202,7 @@ mod tests {
             namespace: ns.to_string(),
             slug: "legacy-raw-both".to_string(),
             security: ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "alice".to_string(),
                 requested_principal: None,
             },
@@ -9160,6 +9265,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id,
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -9255,6 +9361,7 @@ mod tests {
             namespace: ns.to_string(),
             slug: "lock-transition".to_string(),
             security: ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "alice".to_string(),
                 requested_principal: None,
             },

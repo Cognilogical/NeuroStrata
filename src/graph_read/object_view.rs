@@ -1416,6 +1416,7 @@ mod tests {
             &store,
             ns,
             &ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "admin".to_string(),
                 requested_principal: Some("alice".to_string()),
             },
@@ -1498,6 +1499,7 @@ mod tests {
         store.init(ns).await.expect("init");
 
         let sec = ActionSecurityContext {
+            session_id: None,
             authenticated_principal: "alice".to_string(),
             requested_principal: Some("alice".to_string()),
         };

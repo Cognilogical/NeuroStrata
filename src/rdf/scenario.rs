@@ -1446,6 +1446,7 @@ pub async fn apply_action_in_scenario(
                     &note,
                     &effective_principal,
                     &session_tag,
+                    security.session_id.as_deref(),
                     now_ts,
                 )
                 .map_err(|e| {
@@ -1794,6 +1795,37 @@ pub async fn commit_scenario(
         });
     }
 
+    // A staged task row that changes the live task's status or claim is a
+    // task change like `neurostrata_task_update`: it needs the same holder
+    // check, against the session committing the scenario.
+    for (uid, payload) in &scenario.staged_upserts {
+        if payload.memory_type != "task" {
+            continue;
+        }
+        let Some((_vec, live)) = store
+            .get(namespace, uid)
+            .await
+            .map_err(|e| format!("failed to read task '{uid}' during scenario commit: {e}"))?
+        else {
+            continue;
+        };
+        let live_task = live.metadata.get("task").cloned().unwrap_or_default();
+        let staged_task = payload.metadata.get("task");
+        let changes = ["status", "claim"]
+            .iter()
+            .any(|k| staged_task.and_then(|t| t.get(*k)) != live_task.get(*k));
+        if !changes {
+            continue;
+        }
+        if let Some(why) = crate::task::claim::refuse_non_holder(
+            &live_task,
+            security.session_id.as_deref(),
+            now_ts,
+        ) {
+            return Err(format!("task {uid} {why}"));
+        }
+    }
+
     let mut writes: Vec<crate::rdf::action::StagedMemoryWrite> = Vec::new();
     let mut committed_retirements = Vec::new();
     for rid in &scenario.staged_retirements {
@@ -2068,6 +2100,7 @@ mod tests {
 
     fn admin_sec() -> ActionSecurityContext {
         ActionSecurityContext {
+            session_id: None,
             authenticated_principal: "admin".to_string(),
             requested_principal: Some("bosun".to_string()),
         }
