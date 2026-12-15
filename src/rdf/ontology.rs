@@ -3423,7 +3423,8 @@ ns:CustomRuleDomainShape a sh:NodeShape ;
 ns:CustomRuleDomainShape a sh:NodeShape ;
     sh:targetClass ns:Rule ;
     sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "custom domain required" ] ;
-    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "custom domain required (second)" ] .
+    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "custom domain required (second)" ] ;
+    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "custom domain required" ] .
 "#,
         )
         .expect("shapes load");
@@ -3453,10 +3454,15 @@ ns:CustomRuleDomainShape a sh:NodeShape ;
             domain_reasons.contains(&"custom domain required (second)"),
             "second distinct reason missing: {domain_reasons:?}"
         );
-        // no exact duplicate (same field+same why) doubled
-        let mut seen = std::collections::BTreeSet::new();
-        for r in &domain_reasons {
-            assert!(seen.insert((*r).to_string()), "duplicate field+why: {r}");
-        }
+        // exact duplicate (same field+same why) is collapsed to one, while the
+        // distinct reason survives: the third constraint repeats the first.
+        assert_eq!(
+            domain_reasons
+                .iter()
+                .filter(|r| **r == "custom domain required")
+                .count(),
+            1,
+            "exact duplicate must be deduped: {domain_reasons:?}"
+        );
     }
 }
