@@ -4830,13 +4830,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
         let dest = root.join("dest");
         std::fs::write(&dest, b"ours").unwrap();
         let meta = std::fs::symlink_metadata(&dest).unwrap();
-        remove_installed_member_if_ours(&dest, Some(&meta));
+        assert!(
+            remove_installed_member_if_ours(&dest, Some(&meta), None, &stage, 0),
+            "an unchanged installed member is ours to remove"
+        );
         assert!(
             !dest.exists(),
             "unchanged installed member must be removed on rollback"
+        );
+        assert!(
+            !stage.join("discard-0").exists(),
+            "a verified member must not be left in quarantine"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4854,6 +4863,8 @@ mod tests {
         std::fs::write(&installed, b"installed").unwrap();
         let meta = std::fs::symlink_metadata(&installed).unwrap();
 
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
         let dest = root.join("dest");
         std::fs::write(&dest, b"foreign").unwrap();
         // ensure dest is a different inode than the installed identity
@@ -4863,7 +4874,10 @@ mod tests {
             "test setup must produce a different inode for the foreign replacement"
         );
 
-        remove_installed_member_if_ours(&dest, Some(&meta));
+        assert!(
+            !remove_installed_member_if_ours(&dest, Some(&meta), None, &stage, 0),
+            "a foreign replacement is not ours to remove"
+        );
         assert_eq!(
             std::fs::read(&dest).unwrap(),
             b"foreign",
@@ -4906,6 +4920,41 @@ mod tests {
                 "the installed hook must fire for member {index}: {seen:?}"
             );
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_commit_rollback_preserves_a_swapped_foreign_dest() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-commit-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+        std::fs::write(snapshot.join("ladybug.store.wal"), b"wal-bytes").unwrap();
+        let target = root.join("restored");
+
+        restore_commit_hook::arm(&root, move |phase, index, path| {
+            if phase == "installed" && index == 0 {
+                // A same-account actor swaps the just-installed member.
+                std::fs::remove_file(path).unwrap();
+                std::fs::write(path, b"foreign").unwrap();
+            }
+            if phase == "before_install" && index == 1 {
+                // Block the second install so the first one is rolled back.
+                std::fs::create_dir_all(path).unwrap();
+            }
+        });
+        let result = copy_snapshot_into_place(&snapshot, &target);
+        restore_commit_hook::disarm(&root);
+
+        assert!(result.is_err(), "the blocked second install must roll back");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"foreign",
+            "the foreign replacement must survive the real rollback path"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -9625,20 +9674,94 @@ fn same_staged_identity(before: &std::fs::Metadata, after: &std::fs::Metadata) -
     }
 }
 
+/// Whether two metadata reads name the same entry after a rename moved it.
+/// A rename updates ctime, so ctime cannot be compared across one; mtime and
+/// length survive, and dev/ino pin the inode.
+fn same_moved_identity(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        before.dev() == after.dev()
+            && before.ino() == after.ino()
+            && before.len() == after.len()
+            && before.mtime() == after.mtime()
+            && before.mtime_nsec() == after.mtime_nsec()
+    }
+    #[cfg(not(unix))]
+    {
+        before.len() == after.len() && before.modified().ok() == after.modified().ok()
+    }
+}
+
+/// Whether path metadata still names the inode pinned by an open handle.
+/// While the handle is open its inode cannot be reused, so dev/ino is decisive
+/// even after a rename changed ctime.
+fn same_pinned_identity(pinned: &std::fs::Metadata, now: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        pinned.dev() == now.dev() && pinned.ino() == now.ino() && pinned.len() == now.len()
+    }
+    #[cfg(not(unix))]
+    {
+        same_moved_identity(pinned, now)
+    }
+}
+
 /// Remove a committed member during rollback only when the dest still has the
-/// same inode identity as the staged file this restore installed. A foreign or
-/// replaced file is left untouched.
-fn remove_installed_member_if_ours(dest: &std::path::Path, identity: Option<&std::fs::Metadata>) {
-    let ours = identity
-        .map(|id| {
-            std::fs::symlink_metadata(dest)
-                .map(|now| same_staged_identity(id, &now))
-                .unwrap_or(false)
+/// same inode identity as the staged file this restore installed.
+///
+/// The entry at `dest` is first moved into this restore's private stage
+/// directory and only then inspected. A foreign or replaced file is never
+/// unlinked: it is put back with a no-replace rename (and, if that slot was
+/// re-occupied, kept in the stage for manual recovery). Returns true when the
+/// destination no longer holds an installed member of ours.
+fn remove_installed_member_if_ours(
+    dest: &std::path::Path,
+    identity: Option<&std::fs::Metadata>,
+    pinned: Option<&std::fs::File>,
+    stage_dir: &std::path::Path,
+    slot: usize,
+) -> bool {
+    let Some(identity) = identity else {
+        return true;
+    };
+    let quarantine = stage_dir.join(format!("discard-{slot}"));
+    // Never replace an earlier quarantined entry: a plain rename would.
+    if rename_noreplace(dest, &quarantine).is_err() {
+        return false;
+    }
+    let ours = std::fs::symlink_metadata(&quarantine)
+        .map(|now| match pinned {
+            Some(pinned) => pinned
+                .metadata()
+                .map(|pinned| same_pinned_identity(&pinned, &now))
+                .unwrap_or(false),
+            None => same_moved_identity(identity, &now),
         })
         .unwrap_or(false);
     if ours {
-        let _ = std::fs::remove_file(dest);
+        let _ = std::fs::remove_file(&quarantine);
+        true
+    } else {
+        let _ = rename_noreplace(&quarantine, dest);
+        false
     }
+}
+
+/// Whether the stage directory can be dropped without deleting an entry the
+/// restore did not create. `discard-*` holds a foreign entry that could not be
+/// put back; it must survive for manual recovery.
+fn stage_is_safe_to_drop(stage_dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(stage_dir) else {
+        return true;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with("discard-") {
+            return false;
+        }
+    }
+    true
 }
 
 /// Rename `src` to `dest` without replacing an existing `dest`.
@@ -9741,7 +9864,7 @@ fn restore_stashed_companions(
             all_restored = false;
         }
     }
-    if all_restored {
+    if all_restored && stage_is_safe_to_drop(stage_dir) {
         let _ = std::fs::remove_dir_all(stage_dir);
     }
     all_restored
@@ -10052,8 +10175,14 @@ fn copy_snapshot_into_place_verified(
     // Step B: commit the staged set with full rollback on error.
     let rollback = |committed: usize| {
         // Remove any target files created by a partial commit.
-        for member in staged.iter().take(committed) {
-            remove_installed_member_if_ours(&member.dest, member.verified.as_ref().map(|(_, m)| m));
+        for (index, member) in staged.iter().take(committed).enumerate() {
+            remove_installed_member_if_ours(
+                &member.dest,
+                member.verified.as_ref().map(|(_, m)| m),
+                member.verified.as_ref().map(|(h, _)| h),
+                &stage_dir,
+                index,
+            );
         }
         // Restore stashed companions, if any. A foreign replacement at a
         // companion path wins: keep its stash and the stage dir that holds it.
@@ -10074,9 +10203,18 @@ fn copy_snapshot_into_place_verified(
         // The rename installs whatever the path named at that instant. Prove
         // it is the inode that was hashed (and checksum-verified) before
         // declaring it installed; a swap rolls the whole set back (J-1).
-        if let Some((_, identity)) = &member.verified {
-            let installed_matches = std::fs::symlink_metadata(&member.dest)
-                .map(|installed| same_staged_identity(identity, &installed))
+        if let Some((handle, _)) = &member.verified {
+            // Compare the path against the inode pinned by the open handle:
+            // the handle keeps that inode alive, so a reused inode number
+            // cannot masquerade as the one we hashed.
+            let installed_matches = handle
+                .metadata()
+                .ok()
+                .and_then(|pinned| {
+                    std::fs::symlink_metadata(&member.dest)
+                        .ok()
+                        .map(|installed| same_pinned_identity(&pinned, &installed))
+                })
                 .unwrap_or(false);
             if !installed_matches {
                 rollback(index + 1);
