@@ -4923,6 +4923,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_multi_stash_is_all_or_nothing() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-reclaim-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"zero-only-copy").unwrap();
+        std::fs::write(stage.join("stash-1"), b"one-only-copy").unwrap();
+
+        let wal0 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+        let wal1 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[1]);
+            std::path::PathBuf::from(os)
+        };
+        std::fs::write(&wal1, b"foreign").unwrap();
+
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        assert!(!reclaimed, "a blocked stash must refuse the whole reclaim");
+        assert_eq!(
+            std::fs::read(stage.join("stash-0")).unwrap(),
+            b"zero-only-copy",
+            "an earlier stash must stay in the stage when a later one is blocked"
+        );
+        assert_eq!(
+            std::fs::read(stage.join("stash-1")).unwrap(),
+            b"one-only-copy"
+        );
+        assert!(
+            !wal0.exists(),
+            "the undo of an earlier reservation must leave the dest empty"
+        );
+        assert_eq!(std::fs::read(&wal1).unwrap(), b"foreign");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn restore_commit_rollback_preserves_a_swapped_foreign_dest() {
         let root =
@@ -9510,6 +9555,7 @@ fn reclaim_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<bool> 
         return Ok(false);
     }
 
+    let mut reserved: Vec<(std::path::PathBuf, std::path::PathBuf, usize)> = Vec::new();
     if !stash_indices.is_empty() {
         let Some(target_name) = restore_stage_target_name(stage_dir) else {
             return Ok(false);
@@ -9524,17 +9570,41 @@ fn reclaim_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<bool> 
             dest_os.push(RESTORE_COMPANION_SUFFIXES[*index]);
             let dest = std::path::PathBuf::from(dest_os);
             let stash = stage_dir.join(format!("stash-{index}"));
-            // Atomic no-replace: closes TOCTOU between existence check and rename (#746).
-            match rename_noreplace(&stash, &dest) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
-                Err(_) => return Ok(false),
+            // A hard link reserves the destination without moving the sole
+            // copy: a later refusal can undo every earlier reservation.
+            match std::fs::hard_link(&stash, &dest) {
+                Ok(()) => reserved.push((dest, stash, *index)),
+                Err(_) => {
+                    undo_reserved_stash_links(&reserved, stage_dir);
+                    return Ok(false);
+                }
             }
         }
     }
 
     std::fs::remove_dir_all(stage_dir)?;
     Ok(true)
+}
+
+/// Undo stash reservations: each destination is quarantined and inspected
+/// before it is unlinked, so a foreign entry swapped in is preserved.
+fn undo_reserved_stash_links(
+    reserved: &[(std::path::PathBuf, std::path::PathBuf, usize)],
+    stage_dir: &std::path::Path,
+) {
+    for (dest, stash, index) in reserved.iter().rev() {
+        let Ok(stash_meta) = std::fs::symlink_metadata(stash) else {
+            continue;
+        };
+        let pinned = std::fs::File::open(stash).ok();
+        let _ = remove_installed_member_if_ours(
+            dest,
+            Some(&stash_meta),
+            pinned.as_ref(),
+            stage_dir,
+            1000 + index,
+        );
+    }
 }
 
 /// Remove every reclaimable dead-restore staging directory for a target.
