@@ -487,6 +487,12 @@ export declare const WORKING_SET_MAX_TOOL_DIGESTS = 128;
 export declare const WORKING_SET_MAX_EVENT_IDS = 128;
 export declare const WORKING_SET_MAX_INJECTION_KEYS = 128;
 export declare const WORKING_SET_MAX_ACTIVE_SESSION_BYTES = 1048576;
+/** @deprecated Whole read results are never shortened; retained for compatibility. */
+export declare const TOOL_GC_INLINE_THRESHOLD_BYTES = 3072;
+/** @deprecated Whole read results are never shortened; retained for compatibility. */
+export declare const TOOL_GC_HEAD_BYTES = 512;
+/** @deprecated Whole read results are never shortened; retained for compatibility. */
+export declare const TOOL_GC_TAIL_BYTES = 512;
 export declare const TOOL_GC_STUB_MAX_BYTES = 512;
 export declare const WORKING_SET_SUMMARY_MAX_BYTES = 512;
 export declare const WORKING_SET_FRAME_OPEN = "[NeuroStrata Active Context]";
@@ -675,6 +681,21 @@ export declare function recordWorkingSetEdges(stateInput: WorkingSetState, edges
 /** Advance one deterministic turn, mark touches, and retry fitting page faults. */
 export declare function advanceWorkingSetTurn(stateInput: WorkingSetState, namespace: string, sessionId: string, projectRoot: string, touched: WorkingSetTouch[], expand: WorkingSetExpansion): Promise<WorkingSetState>;
 /**
+ * @deprecated Read results always reach the agent whole. Retained for one
+ * compatibility release; callers should use runWorkingSetToolCycle.
+ */
+export declare function dehydrateToolOutput(rawText: string, _toolName: string, _filePath: string | null, _governingIds: string[]): {
+    text: string;
+    dehydrated: boolean;
+    digest?: ToolOutputDigest;
+};
+/** @deprecated Use recordReadOutput; this compatibility wrapper never cuts text. */
+export declare function dehydrateRepeatedReadOutput(scopeInput: WorkingSetScope, rawText: string, toolName: string, filePath: string | null, governingIds: string[]): Promise<{
+    text: string;
+    dehydrated: boolean;
+    digest?: ToolOutputDigest;
+}>;
+/**
  * Record a read result's digest and stub for the working-set frame. The
  * result itself always reaches the agent whole.
  */
@@ -780,6 +801,10 @@ export declare function runWorkingSetToolCycle(input: {
     fingerprint: string;
     goldenFingerprint?: string;
     changed: boolean;
+    /** @deprecated Results are never replaced; always null. */
+    replacementText: null;
+    /** @deprecated Results are never shortened; always false. */
+    dehydrated: false;
 }>;
 /**
  * Decide what a hook appends for the working-set frame. Golden Rule text is

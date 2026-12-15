@@ -10546,6 +10546,47 @@ describe('working-set GC cycles, sweep, and rendering', () => {
 })
 
 describe('working-set read record and recall dehydration', () => {
+  it('keeps deprecated whole-read APIs and cycle result fields compatible', async () => {
+    const core = await import('./dist/index.js')
+    assert.equal(typeof core.dehydrateToolOutput, 'function')
+    assert.equal(typeof core.dehydrateRepeatedReadOutput, 'function')
+    assert.equal(core.TOOL_GC_INLINE_THRESHOLD_BYTES, 3072)
+    assert.equal(core.TOOL_GC_HEAD_BYTES, 512)
+    assert.equal(core.TOOL_GC_TAIL_BYTES, 512)
+    const raw = `HEAD${'x'.repeat(4000)}TAIL`
+    assert.deepEqual(core.dehydrateToolOutput(raw, 'read', 'src/a.ts', []), {
+      text: raw,
+      dehydrated: false
+    })
+    const root = canonicalTempDir('ns-core-ws-compat-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      const repeated = await core.dehydrateRepeatedReadOutput(
+        scope,
+        raw,
+        'read',
+        'src/a.ts',
+        []
+      )
+      assert.deepEqual(repeated, { text: raw, dehydrated: false })
+      assert.equal((await loadWorkingSet(scope)).tool_output_digests.length, 1)
+      const cycle = await runWorkingSetToolCycle({
+        scope,
+        toolName: 'read',
+        toolInput: { path: 'src/b.ts' },
+        rawText: raw,
+        outputIsText: true,
+        isError: false,
+        advanceTurn: true
+      })
+      assert.equal(cycle.replacementText, null)
+      assert.equal(cycle.dehydrated, false)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('records each read once and counts repeats, without its text', async () => {
     const root = canonicalTempDir('ns-core-ws-tool-')
     try {

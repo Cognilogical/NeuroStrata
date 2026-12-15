@@ -3333,6 +3333,12 @@ export const WORKING_SET_MAX_TOOL_DIGESTS = 128
 export const WORKING_SET_MAX_EVENT_IDS = 128
 export const WORKING_SET_MAX_INJECTION_KEYS = 128
 export const WORKING_SET_MAX_ACTIVE_SESSION_BYTES = 1048576
+/** @deprecated Whole read results are never shortened; retained for compatibility. */
+export const TOOL_GC_INLINE_THRESHOLD_BYTES = 3072
+/** @deprecated Whole read results are never shortened; retained for compatibility. */
+export const TOOL_GC_HEAD_BYTES = 512
+/** @deprecated Whole read results are never shortened; retained for compatibility. */
+export const TOOL_GC_TAIL_BYTES = 512
 export const TOOL_GC_STUB_MAX_BYTES = 512
 export const WORKING_SET_SUMMARY_MAX_BYTES = 512
 export const WORKING_SET_FRAME_OPEN = '[NeuroStrata Active Context]'
@@ -5232,6 +5238,31 @@ function wsRecordToolOutput(
 }
 
 /**
+ * @deprecated Read results always reach the agent whole. Retained for one
+ * compatibility release; callers should use runWorkingSetToolCycle.
+ */
+export function dehydrateToolOutput(
+  rawText: string,
+  _toolName: string,
+  _filePath: string | null,
+  _governingIds: string[]
+): { text: string; dehydrated: boolean; digest?: ToolOutputDigest } {
+  return { text: rawText, dehydrated: false }
+}
+
+/** @deprecated Use recordReadOutput; this compatibility wrapper never cuts text. */
+export async function dehydrateRepeatedReadOutput(
+  scopeInput: WorkingSetScope,
+  rawText: string,
+  toolName: string,
+  filePath: string | null,
+  governingIds: string[]
+): Promise<{ text: string; dehydrated: boolean; digest?: ToolOutputDigest }> {
+  await recordReadOutput(scopeInput, rawText, toolName, filePath, governingIds)
+  return { text: rawText, dehydrated: false }
+}
+
+/**
  * Record a read result's digest and stub for the working-set frame. The
  * result itself always reaches the agent whole.
  */
@@ -6692,13 +6723,19 @@ export async function runWorkingSetToolCycle(input: {
   fingerprint: string
   goldenFingerprint?: string
   changed: boolean
+  /** @deprecated Results are never replaced; always null. */
+  replacementText: null
+  /** @deprecated Results are never shortened; always false. */
+  dehydrated: false
 }> {
   const scope = wsScope(input.scope)
   if (!scope)
     return {
       frame: '',
       fingerprint: wsEmptyFingerprint(),
-      changed: false
+      changed: false,
+      replacementText: null,
+      dehydrated: false
     }
   const current = await loadWorkingSet(scope)
   const beforeFingerprint = current.frame_fingerprint
@@ -6714,7 +6751,9 @@ export async function runWorkingSetToolCycle(input: {
       frame: rendered.text,
       fingerprint: rendered.fingerprint,
       goldenFingerprint: rendered.goldenFingerprint,
-      changed: false
+      changed: false,
+      replacementText: null,
+      dehydrated: false
     }
   }
   const args = asRecord(input.toolInput) ?? {}
@@ -6779,7 +6818,9 @@ export async function runWorkingSetToolCycle(input: {
     frame: final.frame,
     fingerprint: final.fingerprint,
     goldenFingerprint: final.goldenFingerprint,
-    changed
+    changed,
+    replacementText: null,
+    dehydrated: false
   }
 }
 
