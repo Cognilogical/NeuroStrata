@@ -516,8 +516,13 @@ end and compaction to `POST /session/event` (`src/task/session_events.rs`).
 End writes a handoff (status, an excerpt of the last assistant message, the
 paths the session looked up) on the task the session was working on, the held
 task it last claimed or wrote a note on, and then ends all its live claims, also
-those on blocked and open tasks, which get no handoff; compaction writes the
-handoff and keeps the claims. The handoff is the task's
+those on blocked and open tasks: blocking keeps the claim live here, and once
+blocking releases it, only rows from older versions have them. An end of a session that
+holds no task in progress writes the handoff on the task it let go of last:
+the one, not done, whose claim object still names the session, with the newest
+end. The claim object is read, not the row's `session_id` or `assignee`, which
+a released claim no longer has. A session that never held a task gets no
+handoff. Compaction writes the handoff and keeps the claims. The handoff is the task's
 `last_handoff` field, one slot that the next one overwrites, so `history` stays
 append-only and does not grow with every compaction. A report older than the
 stored one does not overwrite it. A newer one without a last message does, and
