@@ -726,9 +726,9 @@ export declare function projectWorkingSetMessages(messages: unknown[], state: Wo
     quantizedFrontier: number;
     foldedCount: number;
 };
-/** Replace or append the immutable-prefix system part in place. */
+/** Append the immutable-prefix system part, or replace the one added before. */
 export declare function upsertWorkingSetSystemPrefix(system: unknown[], tier0Text: string, marker?: string): boolean;
-/** Attach or update the volatile delta on the tail without touching prefix. */
+/** Put the one volatile delta last, without touching the host's messages. */
 export declare function upsertWorkingSetMessageTailDelta(messages: unknown[], deltaText: string): boolean;
 /** Upsert one mutable frame using context[], content, then additionalContext. */
 export declare function upsertWorkingSetFrame(sink: unknown, frame: string): boolean;
@@ -997,6 +997,18 @@ export declare function getTrackingState(worktree?: string | null): {
 export declare const DAEMON_MEMORY_ADVICE_MARKER = "NEUROSTRATA_ADVICE[daemon_memory]";
 /** Undelivered file-touch entries the plugin still holds. */
 export declare function pendingPrefetchCountForTesting(): number;
+/** Undelivered entries held for one session (symbol bucket for sessionless). */
+export declare function pendingPrefetchCountForSessionForTesting(sessionId: string | null): number;
+/** New touches refused because every session held only its last entry. */
+export declare function pendingPrefetchRefusalCountForTesting(): number;
+/** The pool's bounds, so tests derive from them instead of hardcoding. */
+export declare function pendingPrefetchLimitsForTesting(): {
+    perSession: number;
+    total: number;
+};
+/** Test-only: seeds an oversize prestate through the same index the live
+ *  pool uses, so the next insert must restore the invariant. */
+export declare function seedOversizePendingPrefetchForTesting(sessionId: string, count: number): void;
 export declare function resetAdvisoryStateForTesting(): void;
 /** Drain the live client's pending advisory (if any). Returns-and-clears. */
 export declare function flushPendingDaemonAdvisory(): string | null;
@@ -1022,9 +1034,10 @@ export declare function resetSessionEpoch(sessionId: string | null | undefined):
 export declare function resetAllSessionEpochs(): void;
 /**
  * `session.hook("context")` handler. Reads `.NeuroStrata/active_session.json`
- * from the project root; when an active task exists and its baseline has not
- * been injected this epoch, injects `[NeuroStrata Active Context] ...` once.
- * Same-epoch repeat calls leave the event untouched.
+ * from the project root. An event with `system` and `messages` lists (OpenCode)
+ * gets the Golden Rules and the `[NeuroStrata Active Context]` frame on every
+ * call, because the host rebuilds both lists for each model call. Any other
+ * event gets the frame only when it changed.
  */
 export declare function sessionContextHandler(event: any, config: ResolvedConfig): Promise<void>;
 /** `session.hook("prompt")` handler: activate anchors before the model call. */

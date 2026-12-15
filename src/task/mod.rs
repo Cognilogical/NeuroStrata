@@ -341,10 +341,9 @@ async fn rules_a_ruling_may_change(
         let ns = namespace.to_string();
         let note2 = note.to_string();
         let vector2 = vector.clone();
-        let search_handle =
-            tokio::spawn(
-                async move { ruling_search_round(&store2, &ns, vector2, &note2, fetch).await },
-            );
+        let search_handle = tokio::spawn(crate::store::ladybug::as_current_caller(async move {
+            ruling_search_round(&store2, &ns, vector2, &note2, fetch).await
+        }));
         let round = tokio::time::timeout_at(deadline, search_handle).await;
         let hits = match round {
             Ok(Ok(Ok(result))) => result,
@@ -436,7 +435,9 @@ async fn ruling_candidates_still_nameable(
     let store2 = Arc::clone(store);
     let ns = namespace.to_string();
     let ids2 = ids.clone();
-    let read_handle = tokio::spawn(async move { store2.get_many(&[ns.as_str()], &ids2).await });
+    let read_handle = tokio::spawn(crate::store::ladybug::as_current_caller(async move {
+        store2.get_many(&[ns.as_str()], &ids2).await
+    }));
     let fresh: HashMap<String, MemoryPayload> = match tokio::time::timeout_at(deadline, read_handle)
         .await
     {
@@ -572,7 +573,9 @@ fn first_sentence(content: &str) -> String {
 
 /// Byte budget for the session-start memory sections: the handoff note and
 /// the Golden Rules block. Whole rules are kept while they fit; the rest fall
-/// back to their first sentence, so the block never ends mid-sentence.
+/// back to their first sentence, so the block never ends mid-sentence. The
+/// subagent block ([`SUBAGENT_PROMPT_TARGET_CHARS`]) has no such limit: this
+/// session can fetch the rest, a blank subagent has only the block.
 pub const SESSION_START_SECTION_MAX_BYTES: usize = 4096;
 
 /// The handoff note is the context an agent needs first, but it shares the
@@ -1674,18 +1677,30 @@ fn build_task_payload(
     (payload, redactions)
 }
 
-async fn write_task_row(
-    store: &Arc<dyn VectorStore>,
-    emb: &Arc<dyn Embedder>,
-    namespace: &str,
-    id: &str,
-    content: &str,
-    user_id: &str,
-    agent_name: Option<&str>,
+struct TaskWrite<'a> {
+    store: &'a Arc<dyn VectorStore>,
+    emb: &'a Arc<dyn Embedder>,
+    namespace: &'a str,
+    content: &'a str,
+    user_id: &'a str,
+    agent_name: Option<&'a str>,
     task_meta: Map<String, Value>,
     top_level: Map<String, Value>,
-    surface: &str,
-) -> Result<(MemoryPayload, usize), String> {
+    surface: &'a str,
+}
+
+async fn write_task_row(write: TaskWrite<'_>, id: &str) -> Result<(MemoryPayload, usize), String> {
+    let TaskWrite {
+        store,
+        emb,
+        namespace,
+        content,
+        user_id,
+        agent_name,
+        task_meta,
+        top_level,
+        surface,
+    } = write;
     if let Some(rejection) = scan_task_row_payload(
         content, user_id, agent_name, &task_meta, &top_level, surface,
     ) {
@@ -1710,18 +1725,18 @@ async fn write_task_row(
 }
 
 /// Allocates a collision-free id and writes the task.
-#[allow(clippy::too_many_arguments)]
-async fn store_new_task(
-    store: &Arc<dyn VectorStore>,
-    emb: &Arc<dyn Embedder>,
-    namespace: &str,
-    content: &str,
-    user_id: &str,
-    agent_name: Option<&str>,
-    task_meta: Map<String, Value>,
-    top_level: Map<String, Value>,
-    surface: &str,
-) -> Result<(String, MemoryPayload), String> {
+async fn store_new_task(write: TaskWrite<'_>) -> Result<(String, MemoryPayload), String> {
+    let TaskWrite {
+        store,
+        emb,
+        namespace,
+        content,
+        user_id,
+        agent_name,
+        task_meta,
+        top_level,
+        surface,
+    } = write;
     // Judge the assembled payload before the schema init below: a refused
     // creation must not leave a freshly initialized namespace behind.
     if let Some(rejection) = scan_task_row_payload(
@@ -1743,7 +1758,18 @@ async fn store_new_task(
         )
     })?;
     let (payload, _redactions) = write_task_row(
-        store, emb, namespace, &id, content, user_id, agent_name, task_meta, top_level, surface,
+        TaskWrite {
+            store,
+            emb,
+            namespace,
+            content,
+            user_id,
+            agent_name,
+            task_meta,
+            top_level,
+            surface,
+        },
+        &id,
     )
     .await?;
     Ok((id, payload))
@@ -2659,6 +2685,7 @@ fn persist_active_session_file_with_home(
         active_task,
         &[],
         None,
+        &std::collections::HashSet::new(),
         homes,
     );
 }
@@ -2671,6 +2698,12 @@ fn persist_active_session_file_with_home(
 /// top-level task while this map exists (#517). Entries are added by a claim that carries a session id and
 /// removed when that task leaves `in_progress` (complete, release, block) or a
 /// snapshot finds it no longer held (archived, taken over).
+///
+/// Attestation (#746): every entry whose claim is verified live is signed.
+/// An entry the timestamp guard keeps during a scan window, or whose row
+/// could not be read, keeps its existing attestation because it is not proven
+/// stale; a proven-stale entry loses it. There is no single "winner" session
+/// — multiple legitimate holders coexist.
 const SESSION_CLAIMS_KEY: &str = "sessions";
 
 /// Take the per-session claims out of a session object; a missing or
@@ -2717,12 +2750,226 @@ fn session_entry_task_ids(entry: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Domain separation for the session-attestation subkey (#766): a bearer
+/// credential is never used directly as an HMAC key across protocols. A
+/// purpose-bound 32-byte subkey keeps attestation MACs disjoint from every
+/// other use of the same operator secret.
+const SESSION_ATTESTATION_KEY_DOMAIN: &[u8] = b"ns.session_attestation.key.v1";
+
+/// Derive the attestation subkey from an operator secret; `None` when the
+/// secret is empty (a missing file reads as empty).
+fn session_attestation_subkey(operator_secret: &str) -> Option<[u8; 32]> {
+    let secret = operator_secret.trim();
+    if secret.is_empty() {
+        return None;
+    }
+    Some(hmac_sha256(
+        secret.as_bytes(),
+        SESSION_ATTESTATION_KEY_DOMAIN,
+    ))
+}
+
+/// The key a session-file WRITE signs with. Creating `operator.token` here is
+/// deliberate: an in-process CLI write (`task claim`) before the daemon ever
+/// started must still produce an attestation. The read-back keeps the mint
+/// honest: if the secret could not be persisted, no MAC is produced that the
+/// read-only verifier could never reproduce.
+fn session_attestation_key_write() -> Option<[u8; 32]> {
+    let created = crate::daemon::load_or_create_operator_token();
+    session_attestation_key_from_disk(&created, crate::daemon::read_operator_token())
+}
+
+/// The read-back half of the write key, split out so the divergence branch is
+/// directly testable: a secret that could not be persisted byte-for-byte must
+/// yield no MAC the read-only verifier could ever reproduce.
+fn session_attestation_key_from_disk(created: &str, on_disk: Option<String>) -> Option<[u8; 32]> {
+    let on_disk = on_disk?;
+    if on_disk != created.trim() {
+        return None;
+    }
+    session_attestation_subkey(&on_disk)
+}
+
+/// The key a VERIFY uses. Read-only and fail-closed: a missing, empty, or
+/// unreadable `operator.token` yields `None` and never creates a replacement.
+fn session_attestation_key_verify() -> Option<[u8; 32]> {
+    session_attestation_subkey(&crate::daemon::read_operator_token()?)
+}
+
+/// How long a daemon-minted attestation stays usable. It bounds replay of
+/// copied file bytes and the authority of a file no persist has refreshed
+/// since (an idle namespace has no live claim to re-prove the session), while
+/// a session that still holds its claim is re-authorized from the store
+/// regardless of the age (#746 P1/P2).
+pub(super) const SESSION_ATTESTATION_TTL_SECS: i64 = 3600;
+
+fn session_attestation_message(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    issued_at: i64,
+) -> Vec<u8> {
+    let mut msg = b"ns.session_attestation.v2\0".to_vec();
+    msg.extend_from_slice(namespace.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(session.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(canonical_root.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(issued_at.to_string().as_bytes());
+    msg
+}
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut k = key.to_vec();
+    if k.len() > 64 {
+        let mut h = Sha256::new();
+        h.update(&k);
+        k = h.finalize().to_vec();
+    }
+    k.resize(64, 0u8);
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for (i, b) in k.iter().enumerate() {
+        ipad[i] ^= *b;
+        opad[i] ^= *b;
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let out = outer.finalize();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    arr
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    // Truncating the length xor to u8 would alias differences of 256 bytes.
+    let mut diff = u8::from(a.len() != b.len());
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        diff |= av ^ bv;
+    }
+    diff == 0
+}
+
+pub(super) fn session_attestation_canonical_root(root: &std::path::Path) -> String {
+    std::fs::canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .to_string_lossy()
+        .to_string()
+}
+
+/// The attestation value for a key and message: `issued_at.tag`, the shape the
+/// verifier parses. Shared by the write path and the verify path so they cannot
+/// drift; only the key source differs between them.
+fn session_attestation_tag(
+    key: &[u8; 32],
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    issued_at: i64,
+) -> String {
+    let msg = session_attestation_message(namespace, session, canonical_root, issued_at);
+    format!("{issued_at}.{}", hex::encode(hmac_sha256(key, &msg)))
+}
+
+pub(super) fn session_attestation_at(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    issued_at: i64,
+) -> Option<String> {
+    let key = session_attestation_key_write()?;
+    Some(session_attestation_tag(
+        &key,
+        namespace,
+        session,
+        canonical_root,
+        issued_at,
+    ))
+}
+
+pub(super) fn session_attestation(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+) -> Option<String> {
+    session_attestation_at(
+        namespace,
+        session,
+        canonical_root,
+        chrono::Utc::now().timestamp(),
+    )
+}
+
+/// Verify an attestation at `now`: it must parse, be no more than
+/// [`SESSION_ATTESTATION_TTL_SECS`] old (and not from the future), and carry a
+/// MAC that matches the namespace/session/root/issued-at it names. Expiry is
+/// what bounds replay of copied bytes and stale-file authority; the MAC alone
+/// would verify forever (#746 P1/P2).
+pub(super) fn verify_session_attestation_at(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    presented: &str,
+    now: i64,
+) -> bool {
+    let Some((issued_at, _)) = presented.trim().split_once('.') else {
+        return false;
+    };
+    let Ok(issued_at) = issued_at.parse::<i64>() else {
+        return false;
+    };
+    // Small forward skew tolerated; a far-future stamp is not trusted.
+    if issued_at > now.saturating_add(60) {
+        return false;
+    }
+    if now.saturating_sub(issued_at) > SESSION_ATTESTATION_TTL_SECS {
+        return false;
+    }
+    let Some(key) = session_attestation_key_verify() else {
+        return false;
+    };
+    let expected = session_attestation_tag(&key, namespace, session, canonical_root, issued_at);
+    constant_time_eq(expected.as_bytes(), presented.trim().as_bytes())
+}
+
+pub(super) fn verify_session_attestation(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    presented: &str,
+) -> bool {
+    verify_session_attestation_at(
+        namespace,
+        session,
+        canonical_root,
+        presented,
+        chrono::Utc::now().timestamp(),
+    )
+}
+
 /// The session-file write. `stale_session_claims` are `(session, task)`
 /// entries a snapshot found no longer held; each is dropped while it still
 /// names that task. `stale_observed_at` is the wall-millis moment the
 /// snapshot's scan started: an entry re-stamped at or after it is a claim
 /// that landed between the scan and this write and survives the drop, so
 /// no second store read is needed under the lock (#517).
+/// `verified_live_sessions` are session ids verified as live holders before
+/// this write; only these (plus the active holder) receive or keep daemon
+/// attestation. `unverified_sessions` are entries whose row could not be read:
+/// together with guard-sheltered entries they keep their existing attestation
+/// because they are not proven stale (#746). A live holder whose attestation
+/// cannot be minted (token unavailable) keeps its existing value too.
+#[cfg(test)]
 fn persist_session_file_dropping_stale(
     project_root: &std::path::Path,
     namespace: &str,
@@ -2730,6 +2977,31 @@ fn persist_session_file_dropping_stale(
     active_task: Option<(&str, &MemoryPayload)>,
     stale_session_claims: &[(String, String)],
     stale_observed_at: Option<i64>,
+    verified_live_sessions: &std::collections::HashSet<String>,
+    homes: &[std::path::PathBuf],
+) {
+    persist_session_file_classified(
+        project_root,
+        namespace,
+        golden_rules,
+        active_task,
+        stale_session_claims,
+        stale_observed_at,
+        verified_live_sessions,
+        &std::collections::HashSet::new(),
+        homes,
+    );
+}
+
+fn persist_session_file_classified(
+    project_root: &std::path::Path,
+    namespace: &str,
+    golden_rules: &[SearchResult],
+    active_task: Option<(&str, &MemoryPayload)>,
+    stale_session_claims: &[(String, String)],
+    stale_observed_at: Option<i64>,
+    verified_live_sessions: &std::collections::HashSet<String>,
+    unverified_sessions: &std::collections::HashSet<String>,
     homes: &[std::path::PathBuf],
 ) {
     if let Some(reason) = session_root_denied(project_root, namespace, None, homes) {
@@ -2768,6 +3040,10 @@ fn persist_session_file_dropping_stale(
 
     active.insert("namespace".to_string(), json!(namespace));
     let mut claims = take_session_claims(&mut active);
+    // Sessions the timestamp guard shelters from the drop: their entry is kept
+    // because it may be a claim that landed during the scan, so their
+    // attestation is kept too rather than hard-denying a possible live claim.
+    let mut sheltered: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Only an entry that still names the task found stale is dropped: a
     // claim written since then keeps its entry.
     for (session, stale_task) in stale_session_claims {
@@ -2784,7 +3060,10 @@ fn persist_session_file_dropping_stale(
         if let Some(observed) = stale_observed_at {
             match session_updated_at(entry.get("updated_at")) {
                 Some(ts) if ts < observed => {}
-                _ => continue,
+                _ => {
+                    sheltered.insert(session.clone());
+                    continue;
+                }
             }
         }
         // Only the stale task goes: a sibling claim of the same session stays.
@@ -3048,6 +3327,77 @@ fn persist_session_file_dropping_stale(
     }
     active.insert("golden_rules".to_string(), json!(golden_strings));
 
+    // Daemon-issued attestation: binds this session file to namespace/session/root
+    // so a planted file cannot authorize End/Compact (#746). It carries an
+    // issue time; authorization also bounds its age and re-checks the named
+    // claim against the store, so a retained value cannot authorize forever.
+    // Absent when the daemon token cannot be read (never a placeholder).
+    //
+    // Sign only what this write can prove live: every session the store verified
+    // as a live holder (the pre-lock scan plus the active task's revalidated
+    // holder). A guard-sheltered entry (kept because it may have landed during
+    // the scan) and an entry whose row could not be read keep their attestation:
+    // neither is proven stale, and stripping them would hard-deny a possibly
+    // live claim. A proven-stale entry loses it. A no-active-task persist has no
+    // authoritative winner, so nothing is attested by rank alone: the top-level
+    // value is kept only for a scan-proven-live session, and only scan-proven
+    // live per-session entries keep theirs; every other attestation drops.
+    // (#746 A-N2/A-N3/A-N4/A-N5/C-1)
+    let canonical_root = session_attestation_canonical_root(project_root);
+    let active_holder: Option<String> = active_task.and_then(|(_, payload)| {
+        let task_obj = payload.metadata.get("task");
+        claim::holder_of(task_obj).map(str::to_owned)
+    });
+    if let Some(sid) = active
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        let live = verified_live_sessions.contains(sid.as_str())
+            || active_holder.as_deref() == Some(sid.as_str());
+        if live {
+            if let Some(att) = session_attestation(namespace, &sid, &canonical_root) {
+                active.insert("session_attestation".to_string(), json!(att));
+            }
+            // Mint failure (token unavailable): keep existing attestation so a
+            // transient read failure does not strip evidence from a live holder.
+        } else if sheltered.contains(sid.as_str()) || unverified_sessions.contains(sid.as_str()) {
+            // Guard-sheltered (may have landed during the scan) or the row
+            // could not be read: neither is proven stale, so keep the
+            // existing value rather than hard-deny a possibly live claim.
+        } else {
+            // Proven not live by this write: drop the attestation.
+            active.remove("session_attestation");
+        }
+    } else {
+        // No top-level session id; nothing to attest.
+        active.remove("session_attestation");
+    }
+    if let Some(sessions) = active.get_mut("sessions").and_then(Value::as_object_mut) {
+        let session_ids: Vec<String> = sessions.keys().cloned().collect();
+        for sid in session_ids {
+            let live = verified_live_sessions.contains(sid.as_str())
+                || active_holder.as_deref() == Some(sid.as_str());
+            let uncertain =
+                sheltered.contains(sid.as_str()) || unverified_sessions.contains(sid.as_str());
+            if let Some(entry) = sessions.get_mut(&sid).and_then(Value::as_object_mut) {
+                if live {
+                    if let Some(att) = session_attestation(namespace, &sid, &canonical_root) {
+                        entry.insert("attestation".to_string(), json!(att));
+                    }
+                    // Mint failure (token unavailable): keep existing attestation.
+                } else if uncertain {
+                    // Guard-sheltered or unreadable row: not proven stale, so
+                    // keep the claim's evidence. Expiry and the authorization
+                    // liveness check bound what it can do (#746 P1/P2).
+                } else {
+                    // Proven not live: drop the attestation.
+                    entry.remove("attestation");
+                }
+            }
+        }
+    }
+
     if let Ok(serialized) = serde_json::to_string_pretty(&Value::Object(active)) {
         if let Err(err) = harness_plugins::write_atomically(&session_path, &serialized) {
             tracing::warn!(
@@ -3060,25 +3410,51 @@ fn persist_session_file_dropping_stale(
     }
 }
 
-/// The single rendered prompt used for BOTH the budget measurement and the
-/// final output, so a prompt that measures under 3,500 chars cannot grow past
-/// it in the copy that is actually emitted. Golden Rule ids/never dropped:
-/// shedding only tightens their snippet after hits/bridges/taxonomy are gone.
+/// The size the subagent block aims for, not a limit: code and doc rows, then
+/// bridges, then taxonomy give way to it. Golden Rules and other memory rows
+/// never do, so they can take the block past it.
+const SUBAGENT_PROMPT_TARGET_CHARS: usize = 3500;
+
+/// The block's one line naming what was left out to meet its target; `None`
+/// when nothing was. Only the rows have a tool that finds them again.
+fn left_out_line(rows: usize, bridges: bool, background: bool) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if rows > 0 {
+        parts.push(format!("code or document rows ({rows})"));
+    }
+    if bridges {
+        parts.push("cross-domain bridges".to_string());
+    }
+    if background {
+        parts.push("project background".to_string());
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let finds = if rows > 0 {
+        "; neurostrata_search_memory finds the rows"
+    } else {
+        ""
+    };
+    Some(format!(
+        "  - (left out for length: {}{finds})",
+        parts.join(", ")
+    ))
+}
+
+/// Render the subagent block; `entries` are its memory lines.
 fn render_subagent_prompt(
     namespace: &str,
     task_id: &str,
     goal: &str,
-    golden_lines: &[String],
-    kept_hits: &[String],
+    entries: &[String],
     bridges_prompt: &str,
     taxonomy_prompt: &str,
 ) -> String {
-    let mut combined: Vec<String> = golden_lines.to_vec();
-    combined.extend(kept_hits.iter().cloned());
-    let hits_block = if combined.is_empty() {
+    let hits_block = if entries.is_empty() {
         "  - (no pre-existing memories matched; run neurostrata_search_memory / neurostrata_memories_for_file as you explore)".to_string()
     } else {
-        combined.join("\n")
+        entries.join("\n")
     };
     format!(
         "### NeuroStrata Task & Graph Context (PASTE INTO ALL SUBAGENT PROMPTS)\n\
@@ -3096,17 +3472,14 @@ fn render_subagent_prompt(
     )
 }
 
-/// Rebuild the Golden Rule prompt lines at a shorter snippet length. Every
-/// rule keeps its id and its line — only the snippet shrinks (240 -> 60 min).
-fn golden_prompt_lines<'a>(
-    golden_rules: impl IntoIterator<Item = &'a SearchResult>,
-    snippet_len: usize,
-) -> Vec<String> {
+/// The Golden Rule prompt lines, each rule whole: the block is pasted into a
+/// blank subagent, which has no other copy of the rules.
+fn golden_prompt_lines(golden_rules: &[SearchResult]) -> Vec<String> {
     golden_rules
-        .into_iter()
+        .iter()
         .map(|r| {
-            let snippet: String = r.payload.content.chars().take(snippet_len).collect();
-            let presented = crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
+            let presented =
+                crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata);
             format!(
                 "  - [GOLDEN {}] `{}`: {}",
                 r.payload.memory_type,
@@ -4389,12 +4762,14 @@ async fn persist_active_session_file_async(
     active_task: Option<(String, MemoryPayload)>,
     stale_session_claims: Vec<(String, String)>,
     stale_observed_at: Option<i64>,
+    verified_live_sessions: std::collections::HashSet<String>,
+    unverified_sessions: std::collections::HashSet<String>,
 ) {
     let root = project_root.to_path_buf();
     let namespace = namespace.to_string();
     let rules = golden_rules.to_vec();
     if let Err(err) = tokio::task::spawn_blocking(move || {
-        persist_session_file_dropping_stale(
+        persist_session_file_classified(
             &root,
             &namespace,
             &rules,
@@ -4403,6 +4778,8 @@ async fn persist_active_session_file_async(
                 .map(|(id, payload)| (id.as_str(), payload)),
             &stale_session_claims,
             stale_observed_at,
+            &verified_live_sessions,
+            &unverified_sessions,
             &session_home_dirs(),
         );
     })
@@ -4443,14 +4820,23 @@ pub(crate) async fn refresh_active_session_file(
     // The wall-millis moment the scan starts: a claim that re-stamps an
     // entry at or after it lands between the scan and the write, and the
     // persist's drop guard keeps that entry without another store read
-    // (#517).
-    let mut stale_observed_at = None;
-    let stale = if claimed.is_none() {
-        stale_observed_at = Some(chrono::Utc::now().timestamp_millis());
-        stale_session_claims(store, namespace, project_root).await
-    } else {
-        Vec::new()
-    };
+    // (#517). The scan runs on both paths so persist can attest every
+    // verified-live holder (not just the active one). A proven-stale entry
+    // loses its attestation; a guard-sheltered one (possibly a claim that
+    // landed during the scan) or one whose row could not be read keeps it,
+    // bounded by attestation expiry and the authorization liveness check
+    // (A-N2/A-N5/C-1, #746 P1/P2).
+    let stale_observed_at = Some(chrono::Utc::now().timestamp_millis());
+    let scan = scan_session_claims(store, namespace, project_root).await;
+    let mut verified_live = scan.verified_live;
+    // Entries whose row could not be read: carry them too, so persist neither
+    // drops their claim nor strips their evidence on uncertain evidence.
+    let unverified = scan.unverified;
+    // Carry proven-stale entries through on both paths so persist can drop
+    // them and strip their attestation. A guard-sheltered entry keeps both row
+    // and attestation (it may have landed during the scan) but the expiry and
+    // liveness checks still bound its authority.
+    let stale = scan.stale;
     let _session_guard = SESSION_FILE_LOCK.lock().await;
     // The file is only ever this namespace's: a root that carries another
     // project's marker or session state -- including a different git checkout
@@ -4475,6 +4861,8 @@ pub(crate) async fn refresh_active_session_file(
         // claim this session just wrote.
         let claimed_session =
             claim::legacy_view_of(claimed_payload.metadata.get("task")).session_id;
+        let claimed_holder =
+            claim::holder_of(claimed_payload.metadata.get("task")).map(str::to_owned);
         let write = revalidated_refresh_write(
             store,
             namespace,
@@ -4484,13 +4872,22 @@ pub(crate) async fn refresh_active_session_file(
         )
         .await;
         if let RefreshWrite::Payload(payload) = write {
+            // The revalidated holder is live by definition; include it even if
+            // the pre-lock scan missed it or read a transient error.
+            if let Some(holder) = claim::holder_of(payload.metadata.get("task")) {
+                verified_live.insert(holder.to_string());
+            } else if let Some(holder) = claimed_holder {
+                verified_live.insert(holder);
+            }
             persist_active_session_file_async(
                 project_root,
                 namespace,
                 golden_rules,
                 Some((claimed_id.to_string(), payload)),
-                Vec::new(),
-                None,
+                stale,
+                stale_observed_at,
+                verified_live,
+                unverified,
             )
             .await;
         }
@@ -4567,6 +4964,14 @@ pub(crate) async fn refresh_active_session_file(
         (RefreshWrite::Clear, _) => None,
         (RefreshWrite::Leave, _) => return,
     };
+    // The task selected as the file's active top-level is live by construction
+    // (revalidated above). Its holder must be attestable even if the pre-lock
+    // scan missed it.
+    if let Some((_, ref payload)) = fresh {
+        if let Some(holder) = claim::holder_of(payload.metadata.get("task")) {
+            verified_live.insert(holder.to_string());
+        }
+    }
     persist_active_session_file_async(
         project_root,
         namespace,
@@ -4574,6 +4979,8 @@ pub(crate) async fn refresh_active_session_file(
         fresh,
         stale,
         stale_observed_at,
+        verified_live,
+        unverified,
     )
     .await;
 }
@@ -4629,22 +5036,37 @@ async fn refresh_handoff_after_note(
     }
 }
 
-/// The per-session entries of the session file at `project_root` whose task
-/// is no longer that session's claim in progress (completed elsewhere,
-/// archived, released, taken over), as `(session, task)` pairs. An entry
-/// whose row cannot be read is kept: a read error is never taken as
-/// "finished".
-async fn stale_session_claims(
+/// Classification of per-session claim entries against the store.
+struct SessionClaimScan {
+    /// `(session, task)` entries verified to no longer be that session's live claim.
+    stale: Vec<(String, String)>,
+    /// Session IDs verified as the live holder of their named in-progress claim.
+    verified_live: std::collections::HashSet<String>,
+    /// Session IDs whose row could not be read: neither stale nor live. Their
+    /// claims and attestations are left untouched -- a read error proves
+    /// nothing, and stripping evidence on uncertainty is a false deny (#746).
+    unverified: std::collections::HashSet<String>,
+}
+
+/// The per-session entries of the session file at `project_root` classified
+/// against live claim state. An entry whose row cannot be read is neither
+/// stale nor verified-live: a read error is never taken as "finished" and
+/// never taken as proof of liveness.
+async fn scan_session_claims(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     project_root: &std::path::Path,
-) -> Vec<(String, String)> {
+) -> SessionClaimScan {
     let Some(mut active) = read_session_object(
         &project_root
             .join(".NeuroStrata")
             .join("active_session.json"),
     ) else {
-        return Vec::new();
+        return SessionClaimScan {
+            stale: Vec::new(),
+            verified_live: std::collections::HashSet::new(),
+            unverified: std::collections::HashSet::new(),
+        };
     };
     let claims = take_session_claims(&mut active);
     let entries = claims
@@ -4654,17 +5076,20 @@ async fn stale_session_claims(
             (session.clone(), task.to_string())
         })
         .collect();
-    still_stale(store, namespace, entries).await
+    classify_session_claims(store, namespace, entries).await
 }
 
-/// The `(session, task)` entries whose task is no longer that session's
-/// claim in progress. An entry whose row cannot be read is kept out.
-async fn still_stale(
+/// Classify `(session, task)` entries as stale or verified-live. An entry
+/// whose row cannot be read is kept out of both sets so callers neither drop
+/// nor attest it on uncertain evidence.
+async fn classify_session_claims(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     entries: Vec<(String, String)>,
-) -> Vec<(String, String)> {
+) -> SessionClaimScan {
     let mut stale = Vec::new();
+    let mut verified_live = std::collections::HashSet::new();
+    let mut unverified = std::collections::HashSet::new();
     for (session, task_id) in entries {
         #[cfg(test)]
         run_stale_read_hook("scan");
@@ -4677,11 +5102,21 @@ async fn still_stale(
                     row.is_some_and(|task| file_names_current_claim(Some(session.as_str()), &task))
                 })
         };
-        if held == Ok(false) {
-            stale.push((session, task_id));
+        match held {
+            Ok(true) => {
+                verified_live.insert(session);
+            }
+            Ok(false) => stale.push((session, task_id)),
+            Err(()) => {
+                unverified.insert(session);
+            }
         }
     }
-    stale
+    SessionClaimScan {
+        stale,
+        verified_live,
+        unverified,
+    }
 }
 
 /// Test seam: runs before each task-store read of the session-file
@@ -5147,12 +5582,12 @@ pub async fn build_task_graph_context_with_delivery(
 ) -> (Value, String) {
     let golden_rules = collect_golden_rules(store, namespace, None).await;
     let mut golden_json = Vec::new();
-    let mut golden_lines: Vec<String> = Vec::new();
-    let mut golden_snippet_len = 240usize;
+    // Every rule, also the held and deferred ones below: the byte budget is
+    // for the session's own reply, and a subagent has no later call.
+    let golden_lines = golden_prompt_lines(&golden_rules);
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut golden_bytes: usize = 0;
     let mut shown_fresh: usize = 0;
-    let mut shown_golden: Vec<&SearchResult> = Vec::new();
     let mut held_golden_ids: Vec<String> = Vec::new();
     let mut held_golden_json: Vec<Value> = Vec::new();
 
@@ -5191,21 +5626,12 @@ pub async fn build_task_graph_context_with_delivery(
             held_golden_ids.push(r.id.clone());
             held_golden_json.push(entry.clone());
             seen_ids.insert(r.id.clone());
-            let snippet: String = r.payload.content.chars().take(240).collect();
-            let line_presented =
-                crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
-            golden_lines.push(format!(
-                "  - [GOLDEN {}] `{}`: {}",
-                r.payload.memory_type,
-                r.id,
-                line_presented.replace('\n', " ")
-            ));
             continue;
         }
         if shown_fresh > 0 && golden_bytes.saturating_add(rule_bytes) > TASK_GOLDEN_RULE_MAX_BYTES {
-            // Defer whole rule: exclude from this call's delivered context AND
-            // prompt (no partial leak), and do NOT record delivery keys so a
-            // later call can send it whole once budget is free.
+            // Defer whole rule: exclude from this call's delivered context, and
+            // do NOT record delivery keys so a later call can send it whole
+            // once budget is free.
             seen_ids.insert(r.id.clone());
             continue;
         }
@@ -5213,16 +5639,6 @@ pub async fn build_task_graph_context_with_delivery(
         shown_fresh += 1;
         seen_ids.insert(r.id.clone());
         golden_json.push(entry);
-        shown_golden.push(r);
-        let snippet: String = r.payload.content.chars().take(240).collect();
-        let line_presented =
-            crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
-        golden_lines.push(format!(
-            "  - [GOLDEN {}] `{}`: {}",
-            r.payload.memory_type,
-            r.id,
-            line_presented.replace('\n', " ")
-        ));
     }
 
     // Hybrid seed selection (R2.1): use the hybrid search path rather than raw
@@ -5250,7 +5666,9 @@ pub async fn build_task_graph_context_with_delivery(
             .unwrap_or_default()
     };
     let mut hits_json = Vec::new();
-    let mut hit_lines: Vec<String> = Vec::new();
+    // Each line with whether it is a code or doc row: only those may give way
+    // to the size.
+    let mut kept_hits: Vec<(bool, String)> = Vec::new();
     for r in raw_hits {
         if r.id == task_id
             || seen_ids.contains(&r.id)
@@ -5286,16 +5704,19 @@ pub async fn build_task_graph_context_with_delivery(
             .get("depends_on")
             .cloned()
             .unwrap_or(Value::Null);
-        hit_lines.push(format!(
-            "  - [{}] `{}` ({}): {}",
-            r.payload.memory_type,
-            r.id,
-            if r.payload.location.is_empty() {
-                "memory"
-            } else {
-                &r.payload.location
-            },
-            presented.replace('\n', " ")
+        kept_hits.push((
+            is_structural_memory(&r.payload.memory_type),
+            format!(
+                "  - [{}] `{}` ({}): {}",
+                r.payload.memory_type,
+                r.id,
+                if r.payload.location.is_empty() {
+                    "memory"
+                } else {
+                    &r.payload.location
+                },
+                presented.replace('\n', " ")
+            ),
         ));
         let mut entry = json!({
             "id": r.id,
@@ -5318,7 +5739,6 @@ pub async fn build_task_graph_context_with_delivery(
             break;
         }
     }
-    let mut kept_hits = hit_lines.clone();
     // Partition the retrieved items into reserved normative memories and structural anchors.
     let normative_memories: Vec<Value> = hits_json
         .iter()
@@ -5507,55 +5927,58 @@ pub async fn build_task_graph_context_with_delivery(
         })
         .unwrap_or_default();
 
-    // Full-prompt budget enforcement (Task 13 P1-9): one renderer for both
-    // measuring and output. Cap the Goal line, then shed in R2.4 order.
+    // One renderer for both measuring and output. Cut the Goal line, then shed
+    // in R2.4 order until the block meets its target or only Golden Rules and
+    // the at most five other memory rows are left. The line that says what was
+    // left out is added last and not measured, so it never costs more content.
     let goal: String = payload.content.chars().take(240).collect();
-    loop {
-        let candidate = render_subagent_prompt(
-            namespace,
-            task_id,
-            &goal,
-            &golden_lines,
-            &kept_hits,
-            &bridges_prompt,
-            &taxonomy_prompt,
-        );
-        if candidate.chars().count() <= 3500 {
-            break;
+    let (mut rows_out, mut bridges_out, mut background_out) = (0usize, false, false);
+    let subagent_prompt = loop {
+        let mut entries = golden_lines.clone();
+        entries.extend(kept_hits.iter().map(|(_, line)| line.clone()));
+        let render = |entries: &[String]| {
+            render_subagent_prompt(
+                namespace,
+                task_id,
+                &goal,
+                entries,
+                &bridges_prompt,
+                &taxonomy_prompt,
+            )
+        };
+        let candidate = render(&entries);
+        let chars = candidate.chars().count();
+        if chars > SUBAGENT_PROMPT_TARGET_CHARS {
+            if let Some(last) = kept_hits.iter().rposition(|(structural, _)| *structural) {
+                kept_hits.remove(last);
+                rows_out += 1;
+                continue;
+            }
+            if !bridges_prompt.is_empty() {
+                bridges_prompt = String::new();
+                bridges_out = true;
+                continue;
+            }
+            if !taxonomy_prompt.is_empty() {
+                taxonomy_prompt = String::new();
+                background_out = true;
+                continue;
+            }
+            tracing::warn!(
+                task_id,
+                chars,
+                golden_rules = golden_lines.len(),
+                "subagent prompt block is over its {SUBAGENT_PROMPT_TARGET_CHARS}-character target"
+            );
         }
-        if !kept_hits.is_empty() {
-            kept_hits.pop();
-        } else if !bridges_prompt.is_empty() {
-            bridges_prompt = String::new();
-        } else if !taxonomy_prompt.is_empty() {
-            taxonomy_prompt = String::new();
-        } else if golden_snippet_len > 60 {
-            golden_snippet_len = std::cmp::max(60, golden_snippet_len.saturating_sub(30));
-            golden_lines = golden_prompt_lines(shown_golden.iter().copied(), golden_snippet_len);
-        } else {
-            break;
+        match left_out_line(rows_out, bridges_out, background_out) {
+            Some(line) => {
+                entries.push(line);
+                break render(&entries);
+            }
+            None => break candidate,
         }
-    }
-    let mut subagent_prompt = render_subagent_prompt(
-        namespace,
-        task_id,
-        &goal,
-        &golden_lines,
-        &kept_hits,
-        &bridges_prompt,
-        &taxonomy_prompt,
-    );
-    // Review IMPORTANT-3: an extreme Golden Rule load can still exceed 3,500
-    // after every shed stage. Golden Rule ids/lines are emitted first in the
-    // hits block, so a char-boundary-safe prefix cap keeps as many as fit and
-    // never splits a UTF-8 scalar. The assert below stays as a postcondition.
-    if subagent_prompt.chars().count() > 3500 {
-        subagent_prompt = subagent_prompt.chars().take(3500).collect();
-    }
-    assert!(
-        subagent_prompt.chars().count() <= 3500,
-        "rendered subagent prompt exceeded the 3,500-char bound"
-    );
+    };
     (auto_retrieved_context, subagent_prompt)
 }
 
@@ -5574,7 +5997,7 @@ const CONTEXT_MEMORY_LISTS: [&str; 4] = [
 /// golden rule can live in `global`. A repeat claim by the session that holds
 /// the task returns no context at all, so `include_metadata` only helps on
 /// create or on the claim that takes the task.
-const TRIMMED_CONTEXT_NOTE: &str = "rows are trimmed to a snippet. One memory's whole text: neurostrata_get_memory with id and namespace (this task's namespace; a golden rule not found there is in global). Every row's details: pass include_metadata: true to neurostrata_task_create, or to the neurostrata_task_claim call that takes the task (a repeat claim by the same session returns no context)";
+const TRIMMED_CONTEXT_NOTE: &str = "golden_rules are whole; the other rows are trimmed to a snippet. One memory's whole text: neurostrata_get_memory with id and namespace (this task's namespace; a golden rule not found there is in global). Every row's details: pass include_metadata: true to neurostrata_task_create, or to the neurostrata_task_claim call that takes the task (a repeat claim by the same session returns no context)";
 
 /// One memory row as [`trimmed_graph_context`] sends it.
 fn slim_row(row: &Value) -> Value {
@@ -6843,17 +7266,17 @@ pub async fn task_create_with_delivery(
         top_level.insert("contained_by".to_string(), json!([parent]));
     }
 
-    match store_new_task(
-        &store,
-        &emb,
-        &namespace,
-        &title,
-        &user_id,
-        agent_name.as_deref(),
+    match store_new_task(TaskWrite {
+        store: &store,
+        emb: &emb,
+        namespace: &namespace,
+        content: &title,
+        user_id: &user_id,
+        agent_name: agent_name.as_deref(),
         task_meta,
         top_level,
-        "task_create",
-    )
+        surface: "task_create",
+    })
     .await
     {
         Ok((id, mut payload)) => {
@@ -6879,7 +7302,13 @@ pub async fn task_create_with_delivery(
                         json!(subagent_prompt),
                     );
                 }
-                let _ = save_task(&store, &namespace, &id, latest_vec, latest_task.payload).await;
+                // The task exists and the reply carries the block, so only the
+                // stored copy is lost: not a reason to fail the create.
+                if let Err(e) =
+                    save_task(&store, &namespace, &id, latest_vec, latest_task.payload).await
+                {
+                    tracing::warn!(error = %e, "task_create: could not store the subagent prompt block");
+                }
             }
             {
                 let obj = task_obj_mut(&mut payload);
@@ -7773,14 +8202,23 @@ pub(crate) async fn claim_into(
             };
             // The history records who took the claim and why.
             if decision == KernelClaimDecision::ExplicitTakeover {
-                claim::end_claim(
+                let outcome = claim::end_claim(
                     &mut c,
                     claim::EndReason::TakenOver,
                     &at,
                     Some(holder.clone()),
                     takeover.map(|t| t.reason.to_string()),
                 );
+                if outcome == claim::EndOutcome::Suppressed {
+                    tracing::debug!(
+                        task = %task.id,
+                        "takeover end suppressed by cycle guard; reconciled claim kept"
+                    );
+                }
             }
+            // The holder replacement proceeds regardless: the kernel decision
+            // grants it, and the end record is history that replace_holder
+            // archives. A suppressed end therefore changes no authority.
             claim::replace_holder(&mut c, holder, &at, reason);
             c.legacy = false;
             c
@@ -9580,7 +10018,14 @@ pub async fn handle_task_complete(
     let complete_lock = claim_lock(&effective_id);
     let _complete_guard = complete_lock.lock().await;
 
-    precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
+    let precheck_before = precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
+    // The precheck is the gate; its stable-snapshot census is diagnostic here.
+    // The commit-time pass below is the one the reply reports, because it is
+    // the snapshot the atomic write is validated against.
+    tracing::debug!(
+        "AC4 precheck before task load pinned {} source pointer(s)",
+        precheck_before.pinned_sources
+    );
 
     let (task, vector) = load_task(&store, &namespace, &id).await?;
     let id = task.id.clone();
@@ -10647,7 +11092,30 @@ pub async fn handle_task_complete(
     // Re-normalize and revalidate namespace targets immediately before the
     // atomic completion commit so any concurrent ingest or rule write that
     // landed while building the completion batch cannot bypass AC4.
-    precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
+    let precheck_at_commit =
+        precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
+    // The reply reports this census; log it too so a log-only operator is not
+    // left with only the earlier pass's number.
+    tracing::debug!(
+        "AC4 commit-time precheck pinned {} source pointer(s)",
+        precheck_at_commit.pinned_sources
+    );
+    if precheck_before.pinned_sources != precheck_at_commit.pinned_sources
+        || precheck_before.pinned_fingerprint != precheck_at_commit.pinned_fingerprint
+    {
+        // Structured fields, because a concurrent log cannot attribute a
+        // bare count pair to a namespace or a task. The fingerprint catches a
+        // same-count source change that the count alone would miss.
+        tracing::warn!(
+            namespace = %namespace,
+            task_id = %id,
+            early = precheck_before.pinned_sources,
+            commit = precheck_at_commit.pinned_sources,
+            early_fingerprint = precheck_before.pinned_fingerprint,
+            commit_fingerprint = precheck_at_commit.pinned_fingerprint,
+            "AC4 precheck census changed before commit"
+        );
+    }
 
     // P2-1: AC4 recheck immediately before the atomic commit. No write lock
     // is taken here: existence/activity of every referenced own-namespace
@@ -11149,6 +11617,18 @@ pub async fn handle_task_complete(
         );
     }
     reply["waiting_memories"] = json!(waiting);
+    // Caller-visible AC4 census: the commit-time precheck's stable snapshot
+    // pinned this many source pointers. Zero is an explicit "inapplicable"
+    // answer (checked, no active sources), never a skipped check -- a store
+    // that cannot answer the snapshot blocks before this reply exists.
+    reply["ac4_precheck"] = json!({
+        "pinned_sources": precheck_at_commit.pinned_sources,
+        "generation_pinning": if precheck_at_commit.pinned_sources == 0 {
+            "inapplicable"
+        } else {
+            "pinned"
+        },
+    });
     reply["learning_hook"] = serde_json::to_value(&learning_report)
         .unwrap_or_else(|_| json!({ "errors": ["serialize learning hook report"] }));
     if !registry_warnings.is_empty() {
@@ -11567,17 +12047,17 @@ pub async fn handle_bootstrap(
     if let Some(desc) = &project_description {
         task_meta.insert("description".to_string(), json!(desc));
     }
-    let (task_id, _) = match store_new_task(
-        &store,
-        &emb,
-        &namespace,
-        title,
-        "unknown",
-        Some("neurostrata-bootstrap"),
+    let (task_id, _) = match store_new_task(TaskWrite {
+        store: &store,
+        emb: &emb,
+        namespace: &namespace,
+        content: title,
+        user_id: "unknown",
+        agent_name: Some("neurostrata-bootstrap"),
         task_meta,
-        Map::new(),
-        "task_bootstrap",
-    )
+        top_level: Map::new(),
+        surface: "task_bootstrap",
+    })
     .await
     {
         Ok(found) => found,
@@ -11621,17 +12101,17 @@ pub async fn handle_bootstrap(
             "description".to_string(),
             json!("No git detected. Find the ONE step every unit of work must pass to leave this project (CMS publish, render submission, publish script, review approval), wire `neurostrata-mcp task gate <ns> --strict` into it, and record the choice with neurostrata_add_memory (memory_type: rule)."),
         );
-        match store_new_task(
-            &store,
-            &emb,
-            &namespace,
-            gp_title,
-            "unknown",
-            Some("neurostrata-bootstrap"),
-            gp_meta,
-            Map::new(),
-            "task_bootstrap",
-        )
+        match store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb,
+            namespace: &namespace,
+            content: gp_title,
+            user_id: "unknown",
+            agent_name: Some("neurostrata-bootstrap"),
+            task_meta: gp_meta,
+            top_level: Map::new(),
+            surface: "task_bootstrap",
+        })
         .await
         {
             Ok((id, _)) => tasks_created.push(json!({ "id": id, "title": gp_title })),
@@ -13393,17 +13873,17 @@ async fn new_setup_task(
     if let Some(d) = description {
         task_meta.insert("description".to_string(), json!(d));
     }
-    store_new_task(
+    store_new_task(TaskWrite {
         store,
         emb,
         namespace,
-        title,
-        "unknown",
-        None,
+        content: title,
+        user_id: "unknown",
+        agent_name: None,
         task_meta,
-        Map::new(),
-        "task_setup",
-    )
+        top_level: Map::new(),
+        surface: "task_setup",
+    })
     .await
 }
 
@@ -13977,16 +14457,18 @@ pub async fn import_beads(
             continue;
         };
         let (_, redactions) = write_task_row(
-            &store,
-            &emb,
-            namespace,
+            TaskWrite {
+                store: &store,
+                emb: &emb,
+                namespace,
+                content: &p.title,
+                user_id: p.created_by.as_deref().unwrap_or("unknown"),
+                agent_name: Some("beads-import"),
+                task_meta,
+                top_level: Map::new(),
+                surface: "task_import",
+            },
             id,
-            &p.title,
-            p.created_by.as_deref().unwrap_or("unknown"),
-            Some("beads-import"),
-            task_meta,
-            Map::new(),
-            "task_import",
         )
         .await?;
         summary.redactions += redactions;
@@ -15748,6 +16230,36 @@ exit 0
         let parsed: Value = serde_json::from_str(&reply)
             .unwrap_or_else(|e| panic!("create failed: {} -- {}", reply, e));
         parsed["id"].as_str().expect("id").to_string()
+    }
+
+    /// A memory that declares `extracted_from: [task_id]`, so Lock 2 sees the
+    /// extraction edge already present and the completion can proceed without
+    /// passing new memory content.
+    async fn seed_extraction_edge(
+        store: &Arc<dyn VectorStore>,
+        namespace: &str,
+        task_id: &str,
+    ) -> String {
+        let mem_id = uuid::Uuid::new_v4().to_string();
+        let vector = StubEmbedder.embed("the lesson").await.unwrap();
+        store
+            .upsert(
+                namespace,
+                &mem_id,
+                vector,
+                MemoryPayload {
+                    content: "the lesson".to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "extracted_from": [task_id] }),
+                },
+            )
+            .await
+            .unwrap();
+        mem_id
     }
 
     /// The trimmed context keeps every key, cuts each memory row to id,
@@ -18251,6 +18763,12 @@ exit 0
     impl VectorStore for HeldTurnSearchStore {
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
+        }
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.inner.active_generation_snapshot(namespace).await
         }
         async fn upsert(
             &self,
@@ -24014,6 +24532,7 @@ exit 0
             Some(("MyProj-told", &older)),
             &[],
             None,
+            &std::collections::HashSet::new(),
             &session_home_dirs(),
         );
         let entry = stored_session(root.path())["sessions"]["ses_1"].clone();
@@ -24057,6 +24576,7 @@ exit 0
             Some(("MyProj-t1", &task_with_note)),
             &[],
             None,
+            &std::collections::HashSet::new(),
             &session_home_dirs(),
         );
         let after_first = stored_session(root.path());
@@ -24091,6 +24611,7 @@ exit 0
             Some(("MyProj-t2", &task_without_note)),
             &[],
             None,
+            &std::collections::HashSet::new(),
             &session_home_dirs(),
         );
         let after_second = stored_session(root.path());
@@ -24130,6 +24651,7 @@ exit 0
             Some(("MyProj-t1", &task_with_note)),
             &[],
             None,
+            &std::collections::HashSet::new(),
             &session_home_dirs(),
         );
         assert_eq!(
@@ -24163,6 +24685,7 @@ exit 0
             Some(("MyProj-t2", &task_whitespace_note)),
             &[],
             None,
+            &std::collections::HashSet::new(),
             &session_home_dirs(),
         );
         let after_second = stored_session(root.path());
@@ -24232,6 +24755,7 @@ exit 0
                 Some((reclaim_id.as_str(), &payload)),
                 &[],
                 None,
+                &std::collections::HashSet::new(),
                 &session_home_dirs(),
             );
         })));
@@ -24335,6 +24859,7 @@ exit 0
                     Some((hook_id.as_str(), &payload)),
                     &[],
                     None,
+                    &std::collections::HashSet::new(),
                     &session_home_dirs(),
                 );
             }));
@@ -24546,8 +25071,9 @@ exit 0
     }
 
     /// The `sessions` map with each entry's non-deterministic `updated_at`
-    /// field removed, so assertions compare only the deterministic claim
-    /// fields (`task_id`, `status`, `task_ids`).
+    /// field and its daemon `attestation` removed, so assertions compare only
+    /// the deterministic claim fields (`task_id`, `status`, `task_ids`).
+    /// Attestation itself is asserted by the dedicated attestation tests.
     fn sessions_shape(file: &Value) -> Value {
         let mut out = Map::new();
         if let Some(sessions) = file.get("sessions").and_then(Value::as_object) {
@@ -24555,6 +25081,7 @@ exit 0
                 let mut entry = entry.as_object().cloned().unwrap_or_default();
                 entry.remove("updated_at");
                 entry.remove("task_updated_at");
+                entry.remove("attestation");
                 out.insert(session.clone(), Value::Object(entry));
             }
         }
@@ -26372,6 +26899,1319 @@ exit 0
         );
     }
 
+    fn ensure_test_token(path: &std::path::Path, value: &[u8]) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        // Never clobber a real/non-empty token file (P2-4). Only create a test
+        // token when missing/empty. Tests that make a token unavailable
+        // save/restore under the same shared lock.
+        let existing = std::fs::read(path).ok();
+        let needs_write = existing
+            .as_ref()
+            .map(|b| String::from_utf8_lossy(b).trim().is_empty())
+            .unwrap_or(true);
+        if needs_write {
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(path)
+                    .unwrap();
+                f.write_all(value).unwrap();
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = std::fs::write(path, value);
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+
+    /// Provision both credential files every attested-session test needs:
+    /// `daemon.token` (the ordinary bearer) and `operator.token` (the
+    /// daemon-only secret the attestation subkey derives from, #766). One
+    /// shared helper so no test clobbers a real token or leaves only half the
+    /// credentials in place.
+    pub(super) fn ensure_test_credential_tokens() {
+        let _g = crate::daemon::credential_file_test_lock();
+        ensure_test_token(&crate::daemon::token_path(), b"test-daemon-token-746a");
+        ensure_test_token(
+            &crate::daemon::operator_token_path(),
+            b"test-operator-token-746a",
+        );
+        for path in [
+            crate::daemon::token_path(),
+            crate::daemon::operator_token_path(),
+        ] {
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(
+                !String::from_utf8_lossy(&bytes).trim().is_empty(),
+                "test credential must be readable at {}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn hmac_sha256_rfc4231_case1() {
+        // RFC 4231 / RFC 2104 case 1: key=0x0b*20, data="Hi There"
+        let key = [0x0bu8; 20];
+        let msg = b"Hi There";
+        let got = super::hmac_sha256(&key, msg);
+        let expected: [u8; 32] = [
+            0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b,
+            0xf1, 0x2b, 0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9, 0x37, 0x6c,
+            0x2e, 0x32, 0xcf, 0xf7,
+        ];
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn hmac_sha256_rfc4231_case2() {
+        // RFC 4231 case 2: key="Jefe", data="what do ya want for nothing?"
+        let key = b"Jefe";
+        let msg = b"what do ya want for nothing?";
+        let got = super::hmac_sha256(key, msg);
+        let expected: [u8; 32] = [
+            0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e, 0x6a, 0x04, 0x24, 0x26, 0x08, 0x95,
+            0x75, 0xc7, 0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83, 0x9d, 0xec, 0x58, 0xb9,
+            0x64, 0xec, 0x38, 0x43,
+        ];
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn hmac_sha256_long_key_is_hashed_first() {
+        // Keys longer than block size (64) are hashed then used (RFC 2104).
+        let long_key = vec![0xAAu8; 100];
+        let msg = b"Test Using Larger Than Block-Size Key - Hash Key First";
+        let got = super::hmac_sha256(&long_key, msg);
+        let mut hashed_key = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(&long_key);
+            h.finalize().to_vec()
+        };
+        hashed_key.resize(64, 0);
+        // manual compute with hashed key
+        let direct = super::hmac_sha256(&hashed_key, msg); // hashed_key len==64 so no re-hash
+        assert_eq!(got, direct);
+        // also differs from using raw truncated key (sanity)
+        let truncated = super::hmac_sha256(&long_key[..64], msg);
+        assert_ne!(got, truncated);
+    }
+
+    #[test]
+    fn session_attestation_is_stable_and_hex_encoded() {
+        ensure_test_credential_tokens();
+        let root = "/tmp/ns-attest-root";
+        // A fixed issue time: the value is a deterministic MAC over it.
+        let a = super::session_attestation_at("NeuroStrata", "ses-a", root, 1_800_000_000).unwrap();
+        let b = super::session_attestation_at("NeuroStrata", "ses-a", root, 1_800_000_000).unwrap();
+        assert_eq!(a, b);
+        let (issued, tag) = a
+            .split_once('.')
+            .expect("attestation carries its issue time");
+        assert_eq!(issued, "1800000000");
+        assert_eq!(tag.len(), 64);
+        assert!(tag.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(tag, tag.to_lowercase());
+    }
+
+    /// The issue time is part of the MAC and the verifier bounds its age:
+    /// copied bytes stop verifying after the TTL, and a moved-forward stamp
+    /// does not extend them (#746 P1/P2).
+    #[test]
+    fn session_attestation_expires_after_its_ttl() {
+        ensure_test_credential_tokens();
+        let root = "/tmp/ns-attest-root";
+        let now = 1_800_000_000;
+        let at = |issued: i64| super::session_attestation_at("NeuroStrata", "ses-a", root, issued);
+        let verify = |presented: &str, now: i64| {
+            super::verify_session_attestation_at("NeuroStrata", "ses-a", root, presented, now)
+        };
+        let fresh = at(now - 10).unwrap();
+        assert!(verify(&fresh, now));
+        let at_limit = at(now - super::SESSION_ATTESTATION_TTL_SECS).unwrap();
+        assert!(verify(&at_limit, now), "the TTL boundary is still valid");
+        let expired = at(now - super::SESSION_ATTESTATION_TTL_SECS - 1).unwrap();
+        assert!(!verify(&expired, now), "one second past the TTL is not");
+        let future = at(now + 120).unwrap();
+        assert!(!verify(&future, now), "a far-future stamp is not trusted");
+        let skew_limit = at(now + 60).unwrap();
+        assert!(
+            verify(&skew_limit, now),
+            "the +60s skew boundary is tolerated"
+        );
+        let past_skew = at(now + 61).unwrap();
+        assert!(
+            !verify(&past_skew, now),
+            "one second past the skew boundary is not trusted"
+        );
+        // Re-stamping an expired tag with a fresh time does not revive it.
+        let (_, tag) = expired.split_once('.').unwrap();
+        let restamped = format!("{now}.{tag}");
+        assert!(!verify(&restamped, now));
+    }
+
+    #[test]
+    fn verify_session_attestation_accepts_only_exact_match() {
+        ensure_test_credential_tokens();
+        let root = "/tmp/ns-attest-root";
+        let a = super::session_attestation("NeuroStrata", "ses-a", root).unwrap();
+        assert!(super::verify_session_attestation(
+            "NeuroStrata",
+            "ses-a",
+            root,
+            &a
+        ));
+        let mut bad = a.clone();
+        bad.replace_range(0..1, if &a[0..1] == "a" { "b" } else { "a" });
+        assert!(!super::verify_session_attestation(
+            "NeuroStrata",
+            "ses-a",
+            root,
+            &bad
+        ));
+    }
+
+    /// #766: verification is read-only and fail-closed. A missing, empty, or
+    /// unreadable operator token verifies nothing and is never replaced by a
+    /// freshly created secret (which could never match an existing MAC).
+    /// Runs in an isolated token dir so the deliberate damage cannot race
+    /// parallel tests that share the process-wide credential dir.
+    #[test]
+    fn verify_fails_closed_without_creating_operator_token() {
+        crate::daemon::with_isolated_token_dir(|dir| {
+            let operator_path = dir.join("operator.token");
+            let daemon_path = dir.join("daemon.token");
+            // The ordinary bearer is present and readable the whole time, and
+            // the presented values include the tags a fallback to it would
+            // compute: both the raw-bearer key and the daemon-derived subkey.
+            // A verifier that silently fell back (read-only or not) would
+            // therefore accept one of these and fail the assertions below,
+            // exactly as correct code rejects all of them.
+            let daemon_bearer = b"readable-daemon-bearer";
+            std::fs::write(&daemon_path, daemon_bearer).unwrap();
+            let root = "/tmp/ns-attest-root";
+            let now = chrono::Utc::now().timestamp();
+            let msg = super::session_attestation_message("NeuroStrata", "ses-a", root, now);
+            let daemon_subkey =
+                super::hmac_sha256(daemon_bearer, super::SESSION_ATTESTATION_KEY_DOMAIN);
+            let presented: Vec<String> = vec![
+                format!("{now}.{}", "0".repeat(64)),
+                format!(
+                    "{now}.{}",
+                    hex::encode(super::hmac_sha256(daemon_bearer, &msg))
+                ),
+                format!(
+                    "{now}.{}",
+                    hex::encode(super::hmac_sha256(&daemon_subkey, &msg))
+                ),
+            ];
+            let verify = |presented: &str| {
+                super::verify_session_attestation("NeuroStrata", "ses-a", root, presented)
+            };
+            let reject_all = |label: &str| {
+                for presented in &presented {
+                    assert!(!verify(presented), "{label}: {presented} must not verify");
+                }
+            };
+
+            // Missing: no token is created by verification.
+            reject_all("missing operator token");
+            assert!(
+                !operator_path.exists(),
+                "verify must not create operator.token"
+            );
+
+            // Empty: still fails closed, and the empty file is not replaced.
+            std::fs::write(&operator_path, b"").unwrap();
+            reject_all("empty operator token");
+            assert_eq!(
+                std::fs::read(&operator_path).unwrap(),
+                b"",
+                "verify must not replace an empty token"
+            );
+
+            // Unreadable (a directory at the path): fails closed and stays as is.
+            std::fs::remove_file(&operator_path).unwrap();
+            std::fs::create_dir(&operator_path).unwrap();
+            reject_all("unreadable operator token");
+            assert!(
+                operator_path.is_dir(),
+                "verify must not replace an unreadable token"
+            );
+            assert_eq!(
+                std::fs::read(&daemon_path).unwrap(),
+                daemon_bearer,
+                "the daemon bearer must stay untouched"
+            );
+        });
+    }
+
+    /// #766 P3: pin the domain-separated subkey to a known answer, so a silent
+    /// change of domain string or hash cannot pass the behavioural tests.
+    #[test]
+    fn session_attestation_subkey_known_answer() {
+        let got = super::session_attestation_subkey("test-operator-secret-766a").unwrap();
+        assert_eq!(
+            hex::encode(got),
+            "30b6b2d02159a9edb11e54649e884c6759e0c9f13978ef84e3a349d8808bc9e6"
+        );
+        assert_eq!(super::session_attestation_subkey("   "), None);
+    }
+
+    /// #766 P3: the write path refuses to sign when the secret it created is
+    /// not the secret on disk (a lost write or a concurrent replacement): the
+    /// read-only verifier could never reproduce such a MAC.
+    #[test]
+    fn session_attestation_write_key_requires_read_back_equality() {
+        assert_eq!(
+            super::session_attestation_key_from_disk("secret-a", Some("secret-b".into())),
+            None
+        );
+        assert_eq!(
+            super::session_attestation_key_from_disk("secret-a", None),
+            None
+        );
+        assert_eq!(
+            super::session_attestation_key_from_disk(" secret-a ", Some("secret-a".into())),
+            super::session_attestation_subkey("secret-a")
+        );
+    }
+
+    /// #766: an in-process write (CLI `task claim` before the daemon ran) must
+    /// provision operator.token itself, at 0600, and sign a value the
+    /// read-only verify path accepts. The isolated token dir is the clean
+    /// temp dir; no other test can see the created credential.
+    #[test]
+    fn in_process_session_persist_creates_operator_token_when_absent() {
+        crate::daemon::with_isolated_token_dir(|token_dir| {
+            let operator_path = token_dir.join("operator.token");
+            assert!(
+                !operator_path.exists(),
+                "the isolated token dir starts empty"
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let payload = MemoryPayload {
+                content: "the work".to_string(),
+                user_id: "kenton".to_string(),
+                memory_type: "task".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({
+                    "task": {
+                        "status": "in_progress",
+                        "session_id": "ses-created",
+                        "updated_at": 1_700_000_000_000i64
+                    }
+                }),
+            };
+            super::persist_session_file_dropping_stale(
+                dir.path(),
+                "MyProj",
+                &[],
+                Some(("t-1", &payload)),
+                &[],
+                None,
+                &std::collections::HashSet::new(),
+                &[],
+            );
+
+            let created =
+                std::fs::read(&operator_path).expect("persist must create operator.token");
+            assert!(!String::from_utf8_lossy(&created).trim().is_empty());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&operator_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "operator.token must be created at 0600");
+            }
+
+            let session_path = dir.path().join(".NeuroStrata").join("active_session.json");
+            let file: Value =
+                serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+            let att = file
+                .get("session_attestation")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("persist must attest a live session: {file}"));
+            let canonical = super::session_attestation_canonical_root(dir.path());
+            assert!(
+                super::verify_session_attestation("MyProj", "ses-created", &canonical, att),
+                "the written attestation must verify with the created operator token"
+            );
+        });
+    }
+
+    #[test]
+    fn persist_session_file_does_not_attest_planted_foreign_session_id() {
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        // Attacker plants a victim session ID in the local session file.
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            serde_json::to_string_pretty(&json!({
+                "namespace": "NeuroStrata",
+                "session_id": "ses-victim",
+                "sessions": {
+                    "ses-victim": {
+                        "task_id": "neurostrata-victim",
+                        "status": "in_progress",
+                        "updated_at": 1,
+                        "attestation": "forged"
+                    }
+                },
+                "session_attestation": "forged-top-level"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let active = MemoryPayload {
+            content: "real task".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "task": {
+                    "status": "in_progress",
+                    "session_id": "ses-legit",
+                    "updated_at": "2026-06-01T00:00:00Z"
+                }
+            }),
+        };
+        // The victim is not verified-live and not proven stale-dropped here, so
+        // persist must not mint it a valid attestation (it may leave the
+        // un-judged forged value untouched; verification is the security gate).
+        persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            Some(("neurostrata-real", &active)),
+            &[],
+            None,
+            &std::collections::HashSet::new(),
+            &session_home_dirs(),
+        );
+
+        let stored = stored_session(root.path());
+        // Planted foreign session must not receive a VALID daemon attestation.
+        let victim = &stored["sessions"]["ses-victim"];
+        let victim_att = victim.get("attestation").and_then(|v| v.as_str());
+        assert!(
+            victim_att.is_none()
+                || !super::verify_session_attestation(
+                    "NeuroStrata",
+                    "ses-victim",
+                    &super::session_attestation_canonical_root(root.path()),
+                    victim_att.unwrap()
+                ),
+            "planted foreign session must not carry a valid attestation: {victim}"
+        );
+        // Top-level must bind only the authoritative session, never the planted one.
+        assert_eq!(
+            stored.get("session_id").and_then(|v| v.as_str()),
+            Some("ses-legit"),
+            "top-level session should be the authoritative holder: {stored}"
+        );
+        let top_att = stored
+            .get("session_attestation")
+            .and_then(|v| v.as_str())
+            .expect("authoritative top-level session should be attested");
+        assert!(super::verify_session_attestation(
+            "NeuroStrata",
+            "ses-legit",
+            &super::session_attestation_canonical_root(root.path()),
+            top_att
+        ));
+
+        // Authoritative session is evidenced; planted foreign session is not.
+        assert!(
+            super::session_events::session_evidenced_in_root(
+                root.path(),
+                "NeuroStrata",
+                "ses-legit",
+            ),
+            "authoritative holder session must be evidenced"
+        );
+        assert!(
+            !super::session_events::session_evidenced_in_root(
+                root.path(),
+                "NeuroStrata",
+                "ses-victim",
+            ),
+            "planted foreign session must not be evidenced"
+        );
+    }
+
+    #[test]
+    fn persist_attests_all_verified_live_holders_two_sessions() {
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = super::session_attestation_canonical_root(root.path());
+        let att_a = super::session_attestation("NeuroStrata", "ses-a", &canonical).unwrap();
+        let att_b = super::session_attestation("NeuroStrata", "ses-b", &canonical).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            serde_json::to_string_pretty(&json!({
+                "namespace": "NeuroStrata",
+                "session_id": "ses-a",
+                "task_id": "neurostrata-a",
+                "status": "in_progress",
+                "sessions": {
+                    "ses-a": {"task_id":"neurostrata-a","status":"in_progress","updated_at":1,"task_updated_at":100,"attestation":att_a},
+                    "ses-b": {"task_id":"neurostrata-b","status":"in_progress","updated_at":1,"task_updated_at":100,"attestation":att_b}
+                },
+                "session_attestation": super::session_attestation("NeuroStrata", "ses-a", &canonical).unwrap()
+            })).unwrap(),
+        ).unwrap();
+        let active_a = MemoryPayload {
+            content: "a".into(),
+            user_id: "k".into(),
+            memory_type: "task".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"task":{"status":"in_progress","session_id":"ses-a","updated_at":"2026-06-01T00:00:00Z"}}),
+        };
+        let mut live = std::collections::HashSet::new();
+        live.insert("ses-a".to_string());
+        live.insert("ses-b".to_string());
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            Some(("neurostrata-a", &active_a)),
+            &[],
+            None,
+            &live,
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        for sid in ["ses-a", "ses-b"] {
+            let entry = &stored["sessions"][sid];
+            let att = entry
+                .get("attestation")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("{sid} attestation missing (P1/A-N3): {entry}"));
+            assert!(
+                super::verify_session_attestation("NeuroStrata", sid, &canonical, att),
+                "{sid} must be evidenced after persist: {entry}"
+            );
+        }
+        // A-N3: interleaved persist with other holder as active must not flap.
+        let active_b = MemoryPayload {
+            content: "b".into(),
+            user_id: "k".into(),
+            memory_type: "task".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"task":{"status":"in_progress","session_id":"ses-b","updated_at":"2026-06-01T00:00:01Z"}}),
+        };
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            Some(("neurostrata-b", &active_b)),
+            &[],
+            None,
+            &live,
+            &session_home_dirs(),
+        );
+        let stored2 = stored_session(root.path());
+        for sid in ["ses-a", "ses-b"] {
+            let entry = &stored2["sessions"][sid];
+            let att = entry
+                .get("attestation")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| {
+                    panic!("{sid} attestation missing after interleaved persist: {entry}")
+                });
+            assert!(
+                super::verify_session_attestation("NeuroStrata", sid, &canonical, att),
+                "{sid} must remain evidenced after interleaved persist: {entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn persist_no_active_task_keeps_verified_live_attestations() {
+        // A-N2: no authoritative active task must not strip attestations it cannot judge.
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = super::session_attestation_canonical_root(root.path());
+        let att_a = super::session_attestation("NeuroStrata", "ses-a", &canonical).unwrap();
+        let att_b = super::session_attestation("NeuroStrata", "ses-b", &canonical).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            serde_json::to_string_pretty(&json!({
+                "namespace": "NeuroStrata",
+                "session_id": "ses-a",
+                "task_id": "neurostrata-a",
+                "status": "in_progress",
+                "session_attestation": att_a,
+                "sessions": {
+                    "ses-a": {"task_id":"neurostrata-a","status":"in_progress","updated_at":1,"task_updated_at":100,"attestation":super::session_attestation("NeuroStrata", "ses-a", &canonical).unwrap()},
+                    "ses-b": {"task_id":"neurostrata-b","status":"in_progress","updated_at":1,"task_updated_at":100,"attestation":att_b}
+                }
+            })).unwrap(),
+        ).unwrap();
+        let mut live = std::collections::HashSet::new();
+        live.insert("ses-a".to_string());
+        live.insert("ses-b".to_string());
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            None,
+            &[],
+            None,
+            &live,
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        for sid in ["ses-a", "ses-b"] {
+            let entry = &stored["sessions"][sid];
+            let att = entry
+                .get("attestation")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| {
+                    panic!("{sid} attestation stripped on no-active-task persist (A-N2): {entry}")
+                });
+            assert!(
+                super::verify_session_attestation("NeuroStrata", sid, &canonical, att),
+                "{sid} must remain evidenced: {entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn persist_keeps_stale_guard_protected_entry_and_its_attestation() {
+        // C-1/A-N4/P2: the timestamp guard keeps an entry that may be a claim
+        // that landed during the scan. It is not proven stale, so its
+        // attestation is kept too; authorization re-checks the claim against
+        // the store, so a really-dead session gains nothing from the bytes.
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = super::session_attestation_canonical_root(root.path());
+        let att_b = super::session_attestation("NeuroStrata", "ses-b", &canonical).unwrap();
+        // ses-b is in stale list but its updated_at is >= observed_at, so drop guard protects it.
+        let observed_at = 1_700_000_000_000i64;
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            serde_json::to_string_pretty(&json!({
+                "namespace": "NeuroStrata",
+                "session_id": "ses-b",
+                "session_attestation": att_b,
+                "sessions": {
+                    "ses-b": {"task_id":"neurostrata-b","status":"in_progress","updated_at": observed_at, "task_updated_at":100, "attestation": att_b}
+                }
+            })).unwrap(),
+        ).unwrap();
+        // stale list contains ses-b, but observed_at means guard keeps it.
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            None,
+            &[("ses-b".to_string(), "neurostrata-b".to_string())],
+            Some(observed_at),
+            &std::collections::HashSet::new(), // not verified live (scan said stale)
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        let entry = &stored["sessions"]["ses-b"];
+        assert_eq!(
+            entry.get("task_id").and_then(|v| v.as_str()),
+            Some("neurostrata-b"),
+            "guard-protected entry must not be dropped: {entry}"
+        );
+        assert!(
+            entry
+                .get("attestation")
+                .is_some_and(|att| super::verify_session_attestation(
+                    "NeuroStrata",
+                    "ses-b",
+                    &canonical,
+                    att.as_str().unwrap_or_default()
+                )),
+            "guard-protected entry is not proven stale; its attestation must survive: {entry}"
+        );
+        assert!(
+            super::session_events::session_evidenced_in_root(root.path(), "NeuroStrata", "ses-b",),
+            "the sheltered entry keeps its file evidence; the authorization liveness check is what refuses a dead claim"
+        );
+    }
+
+    /// #746 P2: a late claim from an older task must not demote the folder's
+    /// newer top-level claim, and the top-level session it keeps can be
+    /// guard-sheltered. Then its attestation must survive exactly like the
+    /// per-session entry's -- and a proven-stale one must still drop.
+    #[test]
+    fn persist_keeps_sheltered_top_level_attestation_when_an_older_claim_arrives_late() {
+        ensure_test_credential_tokens();
+        let older_claim = MemoryPayload {
+            content: "older work".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "task": {
+                    "status": "in_progress",
+                    "session_id": "ses-c",
+                    "updated_at": 100
+                }
+            }),
+        };
+        let observed_at = 1_700_000_000_000i64;
+        let write_file = |root: &std::path::Path, att_b: &str, entry_updated_at: i64| {
+            let ns_dir = root.join(".NeuroStrata");
+            std::fs::create_dir_all(&ns_dir).unwrap();
+            std::fs::write(
+                ns_dir.join("active_session.json"),
+                serde_json::to_string_pretty(&json!({
+                    "namespace": "NeuroStrata",
+                    "session_id": "ses-b",
+                    "task_updated_at": 200000,
+                    "session_attestation": att_b,
+                    "sessions": {
+                        "ses-b": {"task_id":"neurostrata-b","status":"in_progress","updated_at": entry_updated_at, "task_updated_at":200000, "attestation": att_b}
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        let persist = |root: &std::path::Path| {
+            super::persist_session_file_dropping_stale(
+                root,
+                "NeuroStrata",
+                &[],
+                Some(("neurostrata-c", &older_claim)),
+                &[("ses-b".to_string(), "neurostrata-b".to_string())],
+                Some(observed_at),
+                &std::collections::HashSet::new(),
+                &session_home_dirs(),
+            );
+        };
+
+        // Re-stamped at the scan's observation: a claim that may have landed
+        // during the scan, so it is sheltered, not proven stale.
+        let sheltered_root = git_checkout();
+        let canonical = super::session_attestation_canonical_root(sheltered_root.path());
+        let att_b = super::session_attestation("NeuroStrata", "ses-b", &canonical).unwrap();
+        write_file(sheltered_root.path(), &att_b, observed_at);
+        persist(sheltered_root.path());
+        let stored = stored_session(sheltered_root.path());
+        assert_eq!(
+            stored["session_id"],
+            json!("ses-b"),
+            "the older claim must not demote the newer top-level claim: {stored}"
+        );
+        assert!(
+            stored["session_attestation"].as_str().is_some_and(|att| {
+                super::verify_session_attestation("NeuroStrata", "ses-b", &canonical, att)
+            }),
+            "guard-sheltered top-level attestation must survive: {stored}"
+        );
+
+        // Control: the same shape, one millisecond older than the scan, is
+        // proven stale, so the kept top-level id loses its attestation.
+        let stale_root = git_checkout();
+        let canonical = super::session_attestation_canonical_root(stale_root.path());
+        let att_b = super::session_attestation("NeuroStrata", "ses-b", &canonical).unwrap();
+        write_file(stale_root.path(), &att_b, observed_at - 1);
+        persist(stale_root.path());
+        let stored = stored_session(stale_root.path());
+        assert_eq!(stored["session_id"], json!("ses-b"), "{stored}");
+        assert!(
+            stored.get("session_attestation").is_none(),
+            "a proven-stale top-level attestation must drop: {stored}"
+        );
+    }
+
+    /// An entry whose row could not be read is neither stale nor live: a read
+    /// error is not proof the claim ended, so the entry and its attestation
+    /// stay. The authorization liveness check (not a strip on uncertainty)
+    /// decides whether the claim still exists (#746 P2).
+    #[test]
+    fn persist_keeps_err_classified_entry_and_attestation() {
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = super::session_attestation_canonical_root(root.path());
+        let att = super::session_attestation("NeuroStrata", "ses-b", &canonical).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            serde_json::to_string_pretty(&json!({
+                "namespace": "NeuroStrata",
+                "session_id": "ses-b",
+                "session_attestation": att,
+                "sessions": {
+                    "ses-b": {"task_id":"neurostrata-b","status":"in_progress","updated_at":1,"task_updated_at":100,"attestation":att}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut unverified = std::collections::HashSet::new();
+        unverified.insert("ses-b".to_string());
+        super::persist_session_file_classified(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            None,
+            &[],
+            None,
+            &std::collections::HashSet::new(),
+            &unverified,
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        let entry = &stored["sessions"]["ses-b"];
+        assert_eq!(
+            entry.get("task_id").and_then(|v| v.as_str()),
+            Some("neurostrata-b"),
+            "an unreadable row must not drop the entry: {entry}"
+        );
+        let att = entry
+            .get("attestation")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("attestation stripped on a read error: {stored}"));
+        assert!(
+            super::verify_session_attestation("NeuroStrata", "ses-b", &canonical, att),
+            "attestation must stay valid: {stored}"
+        );
+    }
+
+    /// #746 P2: the scan's Err classification really feeds `unverified` (the
+    /// persist tests hand-build the set). A store read error is neither stale
+    /// nor live; an empty task id is stale; nothing is attested on error.
+    #[tokio::test]
+    async fn classify_session_claims_marks_store_read_error_unverified() {
+        let inner = temp_store().await;
+        let faulty: Arc<dyn VectorStore> = Arc::new(FaultStore {
+            fail_get_id: Some("t-unreadable".to_string()),
+            ..FaultStore::new(inner)
+        });
+        let scan = super::classify_session_claims(
+            &faulty,
+            "NeuroStrata",
+            vec![
+                ("ses-unreadable".to_string(), "t-unreadable".to_string()),
+                ("ses-empty".to_string(), String::new()),
+            ],
+        )
+        .await;
+        assert!(
+            scan.unverified.contains("ses-unreadable"),
+            "a read error must be unverified, not stale: stale={:?} live={:?}",
+            scan.stale,
+            scan.verified_live
+        );
+        assert!(
+            !scan.verified_live.contains("ses-unreadable")
+                && !scan.stale.iter().any(|(s, _)| s == "ses-unreadable"),
+            "an unreadable row is never classified live or stale: stale={:?} live={:?}",
+            scan.stale,
+            scan.verified_live
+        );
+        assert_eq!(
+            scan.stale,
+            vec![("ses-empty".to_string(), String::new())],
+            "an entry with no task id is stale"
+        );
+    }
+
+    #[test]
+    fn persist_strips_stale_session_attestation_on_claimed_path_shape() {
+        // #746 P1: claimed path must not leave a proven-stale session evidenced.
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = super::session_attestation_canonical_root(root.path());
+        let stale_att = super::session_attestation("NeuroStrata", "ses-stale", &canonical).unwrap();
+        let live_att = super::session_attestation("NeuroStrata", "ses-live", &canonical).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            serde_json::to_string_pretty(&json!({
+                "namespace": "NeuroStrata",
+                "session_id": "ses-live",
+                "task_id": "neurostrata-live",
+                "status": "in_progress",
+                "session_attestation": live_att,
+                "sessions": {
+                    "ses-live": {"task_id":"neurostrata-live","status":"in_progress","updated_at":1,"task_updated_at":100,"attestation":super::session_attestation("NeuroStrata","ses-live",&canonical).unwrap()},
+                    "ses-stale": {"task_id":"neurostrata-old","status":"in_progress","updated_at":1,"task_updated_at":50,"attestation":stale_att}
+                }
+            })).unwrap(),
+        ).unwrap();
+        let active = MemoryPayload {
+            content: "live".into(),
+            user_id: "k".into(),
+            memory_type: "task".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"task":{"status":"in_progress","session_id":"ses-live","updated_at":"2026-06-01T00:00:00Z"}}),
+        };
+        let mut live = std::collections::HashSet::new();
+        live.insert("ses-live".to_string());
+        // Claimed-path shape: active_task Some + stale list carried through.
+        // stale_observed_at is compared in ms domain (session_updated_at normalizes);
+        // updated_at=1 becomes 1000ms, so observed_at must be >1000ms to mark stale.
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            Some(("neurostrata-live", &active)),
+            &[("ses-stale".to_string(), "neurostrata-old".to_string())],
+            Some(2_000),
+            &live,
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        let stale_entry = &stored["sessions"]["ses-stale"];
+        assert!(
+            stale_entry.get("attestation").is_none(),
+            "proven-stale session must not keep attestation on claimed-path persist: {stale_entry}"
+        );
+        assert!(
+            !super::session_events::session_evidenced_in_root(
+                root.path(),
+                "NeuroStrata",
+                "ses-stale",
+            ),
+            "proven-stale session must not be evidenced after claimed-path persist"
+        );
+        // Live holder remains evidenced.
+        let live_entry = &stored["sessions"]["ses-live"];
+        let live_att = live_entry
+            .get("attestation")
+            .and_then(|v| v.as_str())
+            .expect("live holder attestation must remain");
+        assert!(super::verify_session_attestation(
+            "NeuroStrata",
+            "ses-live",
+            &canonical,
+            live_att
+        ));
+    }
+
+    #[test]
+    fn persist_unverifiable_active_holder_keeps_only_scan_verified_attestations() {
+        // #746 P1: when the active task names no holder, nothing attributes the
+        // file's session ids, so rank alone must not keep an attestation. Only
+        // a session the scan verified live does.
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = super::session_attestation_canonical_root(root.path());
+        let write_file = || {
+            let att = super::session_attestation("NeuroStrata", "ses-x", &canonical).unwrap();
+            std::fs::write(
+                ns_dir.join("active_session.json"),
+                serde_json::to_string_pretty(&json!({
+                    "namespace": "NeuroStrata",
+                    "session_id": "ses-x",
+                    "task_id": "neurostrata-x",
+                    "status": "in_progress",
+                    "session_attestation": att,
+                    "sessions": {
+                        "ses-x": {"task_id":"neurostrata-x","status":"in_progress","updated_at":1,"attestation":att}
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        // A legacy/no-holder payload: `holder_of` is None.
+        let holderless = MemoryPayload {
+            content: "x".into(),
+            user_id: "k".into(),
+            memory_type: "task".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"task":{"status":"in_progress","updated_at":"2026-06-01T00:00:00Z"}}),
+        };
+        write_file();
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            Some(("neurostrata-x", &holderless)),
+            &[],
+            Some(2_000),
+            &std::collections::HashSet::new(),
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        assert!(
+            stored.get("session_attestation").is_none(),
+            "an unattributable top-level session must not stay attested: {stored}"
+        );
+        assert!(
+            stored["sessions"]["ses-x"].get("attestation").is_none(),
+            "an unverified session must not keep its attestation: {stored}"
+        );
+        assert!(!super::session_events::session_evidenced_in_root(
+            root.path(),
+            "NeuroStrata",
+            "ses-x",
+        ));
+        // The same file, with the session scan-verified live, keeps evidence:
+        // the scan decides, not the active task's rank.
+        write_file();
+        let mut live = std::collections::HashSet::new();
+        live.insert("ses-x".to_string());
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            Some(("neurostrata-x", &holderless)),
+            &[],
+            Some(2_000),
+            &live,
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        assert!(
+            super::verify_session_attestation(
+                "NeuroStrata",
+                "ses-x",
+                &canonical,
+                stored["sessions"]["ses-x"]["attestation"]
+                    .as_str()
+                    .expect("a scan-verified session keeps its attestation"),
+            ),
+            "verified-live session must stay evidenced: {stored}"
+        );
+    }
+
+    #[test]
+    fn persist_active_session_file_with_home_strips_stale_unverified_attestation() {
+        // #746 P1: wrapper path passes no verified-live set; stale/unverified
+        // attestations must not survive as evidence.
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = super::session_attestation_canonical_root(root.path());
+        let stale_att = super::session_attestation("NeuroStrata", "ses-stale", &canonical).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            serde_json::to_string_pretty(&json!({
+                "namespace": "NeuroStrata",
+                "session_id": "ses-stale",
+                "task_id": "neurostrata-old",
+                "status": "in_progress",
+                "session_attestation": stale_att,
+                "sessions": {
+                    "ses-stale": {"task_id":"neurostrata-old","status":"in_progress","updated_at":1,"task_updated_at":50,"attestation":super::session_attestation("NeuroStrata","ses-stale",&canonical).unwrap()}
+                }
+            })).unwrap(),
+        ).unwrap();
+        // Wrapper shape: no verified-live set, no stale list, no active task.
+        persist_active_session_file_with_home(root.path(), "NeuroStrata", &[], None, &[]);
+        let stored = stored_session(root.path());
+        let stale_entry = &stored["sessions"]["ses-stale"];
+        assert!(
+            stale_entry.get("attestation").is_none(),
+            "wrapper persist must strip unverified/stale attestation: {stale_entry}"
+        );
+        assert!(
+            stored.get("session_attestation").is_none(),
+            "wrapper persist must strip top-level unverified/stale attestation: {stored}"
+        );
+        assert!(
+            !super::session_events::session_evidenced_in_root(
+                root.path(),
+                "NeuroStrata",
+                "ses-stale",
+            ),
+            "stale session must not be evidenced after wrapper persist"
+        );
+    }
+
+    #[test]
+    fn persist_keeps_existing_attestation_when_operator_token_unavailable_for_live_session() {
+        // #746 P2 / #766: a mint failure must not strip a live holder's attestation.
+        // The failure is induced in an isolated token dir so parallel tests in
+        // this binary keep a readable shared credential.
+        ensure_test_credential_tokens();
+        let shared_operator = crate::daemon::read_operator_token();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = super::session_attestation_canonical_root(root.path());
+        let att = {
+            // Mint under the shared lock: a daemon test rewriting the token
+            // file must not race this read.
+            let _g = crate::daemon::credential_file_test_lock();
+            super::session_attestation("NeuroStrata", "ses-live", &canonical).unwrap()
+        };
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            serde_json::to_string_pretty(&json!({
+                "namespace": "NeuroStrata",
+                "session_id": "ses-live",
+                "task_id": "neurostrata-live",
+                "status": "in_progress",
+                "session_attestation": att.clone(),
+                "sessions": {
+                    "ses-live": {"task_id":"neurostrata-live","status":"in_progress","updated_at":1,"task_updated_at":100,"attestation":att.clone()}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let active = MemoryPayload {
+            content: "live".into(),
+            user_id: "k".into(),
+            memory_type: "task".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"task":{"status":"in_progress","session_id":"ses-live","updated_at":"2026-06-01T00:00:00Z"}}),
+        };
+        let mut live = std::collections::HashSet::new();
+        live.insert("ses-live".to_string());
+        crate::daemon::with_isolated_token_dir(|dir| {
+            // A directory at the token path fails both the create and the read.
+            std::fs::create_dir(dir.join("operator.token")).unwrap();
+            super::persist_session_file_dropping_stale(
+                root.path(),
+                "NeuroStrata",
+                &[],
+                Some(("neurostrata-live", &active)),
+                &[],
+                None,
+                &live,
+                &session_home_dirs(),
+            );
+        });
+        assert_eq!(
+            crate::daemon::read_operator_token(),
+            shared_operator,
+            "the shared operator token must be untouched"
+        );
+
+        let stored = stored_session(root.path());
+        let top = stored.get("session_attestation").and_then(|v| v.as_str());
+        assert_eq!(
+            top,
+            Some(att.as_str()),
+            "live top-level attestation must survive operator-token mint failure: {stored}"
+        );
+        let entry = &stored["sessions"]["ses-live"];
+        let entry_att = entry.get("attestation").and_then(|v| v.as_str());
+        assert_eq!(
+            entry_att,
+            Some(att.as_str()),
+            "live per-session attestation must survive operator-token mint failure: {entry}"
+        );
+    }
+
+    #[test]
+    fn persist_strips_attestation_of_unverified_anti_demoted_newer_session() {
+        // A-N4/P1: anti-demotion preserves a newer top-level session ENTRY, but
+        // an unverified session must not keep attestation.
+        ensure_test_credential_tokens();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = super::session_attestation_canonical_root(root.path());
+        let att_new = super::session_attestation("NeuroStrata", "ses-new", &canonical).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            serde_json::to_string_pretty(&json!({
+                "namespace": "NeuroStrata",
+                "session_id": "ses-new",
+                "task_id": "neurostrata-new",
+                "status": "in_progress",
+                "task_updated_at": 200000,
+                "session_attestation": att_new,
+                "sessions": {
+                    "ses-new": {"task_id":"neurostrata-new","status":"in_progress","updated_at":200,"task_updated_at":200000,"attestation":super::session_attestation("NeuroStrata","ses-new",&canonical).unwrap()}
+                }
+            })).unwrap(),
+        ).unwrap();
+        // Older claim arrives late (normalized incoming 100_000ms < existing 200_000ms) => demoted.
+        let older = MemoryPayload {
+            content: "old".into(),
+            user_id: "k".into(),
+            memory_type: "task".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"task":{"status":"in_progress","session_id":"ses-old","updated_at":100}}),
+        };
+        let mut live = std::collections::HashSet::new();
+        live.insert("ses-old".to_string()); // only old verified; ses-new not in this verified set
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            Some(("neurostrata-old", &older)),
+            &[],
+            None,
+            &live,
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        // Top-level must remain the newer session (anti-demotion preserved).
+        assert_eq!(
+            stored.get("session_id").and_then(|v| v.as_str()),
+            Some("ses-new")
+        );
+        // P1 (#746): ses-new was not in the verified-live set, so its attestation
+        // must be stripped (unverified) even though the session entry is preserved.
+        // Re-attestation happens only when the session is proven live.
+        assert!(
+            stored.get("session_attestation").is_none(),
+            "unverified anti-demoted session must not keep top-level attestation (P1 #746): {stored}"
+        );
+        let entry = &stored["sessions"]["ses-new"];
+        assert!(
+            entry.get("attestation").is_none(),
+            "unverified anti-demoted session must not keep per-session attestation (P1 #746): {entry}"
+        );
+        // The verified live holder (ses-old) must be attested.
+        let old_entry = &stored["sessions"]["ses-old"];
+        let old_att = old_entry
+            .get("attestation")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("verified live holder lost attestation: {old_entry}"));
+        assert!(
+            super::verify_session_attestation("NeuroStrata", "ses-old", &canonical, old_att),
+            "verified live holder attestation must verify: {old_entry}"
+        );
+    }
+
+    #[test]
+    fn verify_session_attestation_rejects_other_session_namespace_or_root() {
+        ensure_test_credential_tokens();
+        let root = "/tmp/ns-attest-root";
+        let a = super::session_attestation("NeuroStrata", "ses-a", root).unwrap();
+        assert!(!super::verify_session_attestation(
+            "OtherNs", "ses-a", root, &a
+        ));
+        assert!(!super::verify_session_attestation(
+            "NeuroStrata",
+            "ses-b",
+            root,
+            &a
+        ));
+        assert!(!super::verify_session_attestation(
+            "NeuroStrata",
+            "ses-a",
+            "/tmp/other-root",
+            &a
+        ));
+    }
+
+    #[test]
+    fn persist_session_file_writes_verifiable_attestation() {
+        ensure_test_credential_tokens();
+        let dir = tempfile::tempdir().unwrap();
+        let payload = MemoryPayload {
+            content: "the work".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "task": {
+                    "status": "in_progress",
+                    "session_id": "ses-attested",
+                    "updated_at": 1_700_000_000_000i64
+                }
+            }),
+        };
+        super::persist_session_file_dropping_stale(
+            dir.path(),
+            "MyProj",
+            &[],
+            Some(("t-1", &payload)),
+            &[],
+            None,
+            &std::collections::HashSet::new(),
+            &[],
+        );
+        let session_path = dir.path().join(".NeuroStrata").join("active_session.json");
+        let file: Value =
+            serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+        let att = file
+            .get("session_attestation")
+            .and_then(Value::as_str)
+            .expect("top-level attestation must be written");
+        let (_, tag) = att
+            .split_once('.')
+            .expect("attestation carries its issue time");
+        assert_eq!(tag.len(), 64);
+        assert!(tag.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(super::session_events::session_evidenced_in_root(
+            dir.path(),
+            "MyProj",
+            "ses-attested"
+        ));
+        // Legacy/unattested file is rejected (remove both top-level and per-session).
+        let mut legacy = file.clone();
+        if let Some(obj) = legacy.as_object_mut() {
+            obj.remove("session_attestation");
+            if let Some(sessions) = obj.get_mut("sessions").and_then(Value::as_object_mut) {
+                if let Some(entry) = sessions
+                    .get_mut("ses-attested")
+                    .and_then(Value::as_object_mut)
+                {
+                    entry.remove("attestation");
+                }
+            }
+        }
+        std::fs::write(&session_path, legacy.to_string()).unwrap();
+        assert!(!super::session_events::session_evidenced_in_root(
+            dir.path(),
+            "MyProj",
+            "ses-attested"
+        ));
+    }
+
     /// Writing a task always overwrites or drops the claim fields the
     /// previous task left, so a stale `session_id` or injection cannot make
     /// the new task look like the old session's claim.
@@ -26677,6 +28517,266 @@ exit 0
         assert_eq!(extracted.len(), 1);
         assert_eq!(extracted[0].as_str(), Some(mem_id.as_str()));
         assert_eq!(status_of(&store, "MyProj", &id).await, Status::Done);
+    }
+
+    /// The completion reply must carry the precheck's pinned-source count, so
+    /// an explicit empty snapshot is visible as inapplicable to the caller,
+    /// not only inside the precheck function.
+    #[tokio::test]
+    async fn task_complete_reply_reports_an_explicit_empty_snapshot_as_inapplicable() {
+        let real = store_with_namespace("MyProj").await;
+        let id = create_task(&real, "MyProj", "the work", 2).await;
+        claim(&real, &id).await;
+        seed_extraction_edge(&real, "MyProj", &id).await;
+
+        let store: Arc<dyn VectorStore> = Arc::new(SnapshotScriptStore::new(
+            real.clone(),
+            SnapshotAnswer::Fixed(Vec::new()),
+        ));
+        let reply = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "reason": "lesson extracted" }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("an explicit empty snapshot is inapplicable, not blocking");
+
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed["ac4_precheck"]["pinned_sources"], json!(0));
+        assert_eq!(
+            parsed["ac4_precheck"]["generation_pinning"],
+            json!("inapplicable")
+        );
+        assert_eq!(status_of(&real, "MyProj", &id).await, Status::Done);
+    }
+
+    /// A non-empty snapshot reports how many source pointers it pinned.
+    #[tokio::test]
+    async fn task_complete_reply_reports_the_pinned_source_count() {
+        let real = store_with_namespace("MyProj").await;
+        let id = create_task(&real, "MyProj", "the work", 2).await;
+        claim(&real, &id).await;
+        seed_extraction_edge(&real, "MyProj", &id).await;
+
+        let store: Arc<dyn VectorStore> = Arc::new(SnapshotScriptStore::new(
+            real.clone(),
+            SnapshotAnswer::Fixed(vec![
+                ("src/a.rs".to_string(), 3, 7),
+                ("src/b.rs".to_string(), 4, 9),
+            ]),
+        ));
+        let reply = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "reason": "lesson extracted" }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("a stable non-empty snapshot passes");
+
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed["ac4_precheck"]["pinned_sources"], json!(2));
+        assert_eq!(
+            parsed["ac4_precheck"]["generation_pinning"],
+            json!("pinned")
+        );
+        assert_eq!(status_of(&real, "MyProj", &id).await, Status::Done);
+    }
+
+    /// The reply must report the commit-time census, not the earlier one: the
+    /// first precheck sees no sources and the second sees two, so a reply wired
+    /// to the early pass would report 0 and fail.
+    #[tokio::test]
+    async fn task_complete_reply_reports_the_commit_time_census_not_the_early_one() {
+        let real = store_with_namespace("MyProj").await;
+        let id = create_task(&real, "MyProj", "the work", 2).await;
+        claim(&real, &id).await;
+        seed_extraction_edge(&real, "MyProj", &id).await;
+
+        let pinned = vec![
+            ("src/a.rs".to_string(), 3, 7),
+            ("src/b.rs".to_string(), 4, 9),
+        ];
+        let store: Arc<dyn VectorStore> = Arc::new(SnapshotScriptStore::sequence(
+            real.clone(),
+            vec![
+                SnapshotAnswer::Fixed(Vec::new()),
+                SnapshotAnswer::Fixed(Vec::new()),
+                SnapshotAnswer::Fixed(pinned.clone()),
+                SnapshotAnswer::Fixed(pinned),
+            ],
+        ));
+        let reply = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "reason": "lesson extracted" }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("both stable snapshot pairs pass");
+
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(
+            parsed["ac4_precheck"]["pinned_sources"],
+            json!(2),
+            "the reply reports the commit-time census, not the early 0"
+        );
+        assert_eq!(
+            parsed["ac4_precheck"]["generation_pinning"],
+            json!("pinned")
+        );
+        assert_eq!(status_of(&real, "MyProj", &id).await, Status::Done);
+    }
+
+    /// The reverse of the rising case: the early census sees two sources and
+    /// the commit-time census falls to none. A reply that falls back to the
+    /// early number when the commit one is empty would report 2/"pinned", so
+    /// this pins that a falling census is reported as 0/"inapplicable".
+    #[tokio::test]
+    async fn task_complete_reply_reports_a_falling_commit_census() {
+        let real = store_with_namespace("MyProj").await;
+        let id = create_task(&real, "MyProj", "the work", 2).await;
+        claim(&real, &id).await;
+        seed_extraction_edge(&real, "MyProj", &id).await;
+
+        let pinned = vec![
+            ("src/a.rs".to_string(), 3, 7),
+            ("src/b.rs".to_string(), 4, 9),
+        ];
+        let store: Arc<dyn VectorStore> = Arc::new(SnapshotScriptStore::sequence(
+            real.clone(),
+            vec![
+                SnapshotAnswer::Fixed(pinned.clone()),
+                SnapshotAnswer::Fixed(pinned),
+                SnapshotAnswer::Fixed(Vec::new()),
+                SnapshotAnswer::Fixed(Vec::new()),
+            ],
+        ));
+        let reply = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "reason": "lesson extracted" }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("both stable snapshot pairs pass");
+
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(
+            parsed["ac4_precheck"]["pinned_sources"],
+            json!(0),
+            "the reply reports the falling commit-time census, not the early 2"
+        );
+        assert_eq!(
+            parsed["ac4_precheck"]["generation_pinning"],
+            json!("inapplicable")
+        );
+        assert_eq!(status_of(&real, "MyProj", &id).await, Status::Done);
+    }
+
+    /// A failure that only the commit-time precheck sees must still block the
+    /// completion: the early pass succeeded, so this exercises the second leg.
+    #[tokio::test]
+    async fn task_complete_blocks_when_only_the_commit_time_snapshot_fails() {
+        let real = store_with_namespace("MyProj").await;
+        let id = create_task(&real, "MyProj", "the work", 2).await;
+        claim(&real, &id).await;
+        seed_extraction_edge(&real, "MyProj", &id).await;
+
+        let store: Arc<dyn VectorStore> = Arc::new(SnapshotScriptStore::sequence(
+            real.clone(),
+            vec![
+                SnapshotAnswer::Fixed(Vec::new()),
+                SnapshotAnswer::Fixed(Vec::new()),
+                SnapshotAnswer::Fail("commit-time snapshot unavailable".to_string()),
+            ],
+        ));
+        let err = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "reason": "lesson extracted" }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect_err("the commit-time precheck must block on its snapshot error");
+
+        assert!(
+            err.contains("commit-time snapshot unavailable"),
+            "the block names the commit-time snapshot error: {err}"
+        );
+        assert_eq!(
+            status_of(&real, "MyProj", &id).await,
+            Status::InProgress,
+            "a blocked completion changes nothing"
+        );
+    }
+
+    /// A store that cannot answer the snapshot still blocks completion, and
+    /// the error names the cause instead of being swallowed.
+    #[tokio::test]
+    async fn task_complete_blocks_when_the_snapshot_cannot_be_answered() {
+        let real = store_with_namespace("MyProj").await;
+        let id = create_task(&real, "MyProj", "the work", 2).await;
+        claim(&real, &id).await;
+        seed_extraction_edge(&real, "MyProj", &id).await;
+
+        let store: Arc<dyn VectorStore> = Arc::new(SnapshotScriptStore::new(
+            real.clone(),
+            SnapshotAnswer::Fail("snapshot unavailable for the test".to_string()),
+        ));
+        let err = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "reason": "lesson extracted" }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect_err("an unanswerable snapshot must block completion");
+
+        assert!(
+            err.contains("snapshot unavailable for the test"),
+            "the block names the snapshot error: {err}"
+        );
+        assert_eq!(
+            status_of(&real, "MyProj", &id).await,
+            Status::InProgress,
+            "a blocked completion changes nothing"
+        );
+    }
+
+    /// Exhaustion is a store error, not a panic, and it says which read and
+    /// namespace ran out: a bare panic would bypass the Result contract and
+    /// leave an operator with no count.
+    #[tokio::test]
+    async fn snapshot_script_store_reports_exhaustion_with_count_and_namespace() {
+        let real = store_with_namespace("MyProj").await;
+        let store = SnapshotScriptStore::sequence(real, vec![SnapshotAnswer::Fixed(Vec::new())]);
+        store
+            .active_generation_snapshot("MyProj")
+            .await
+            .expect("the one scripted answer serves the first read");
+        let error = store
+            .active_generation_snapshot("MyProj")
+            .await
+            .expect_err("the second read has no scripted answer");
+        let message = error.to_string();
+        assert!(
+            message.contains("read 2") && message.contains("MyProj"),
+            "exhaustion names the read count and namespace: {message}"
+        );
     }
 
     /// Lock 2 (Path 2): linking a retired or superseded memory must not satisfy extraction.
@@ -27802,6 +29902,12 @@ exit 0
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
         }
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.inner.active_generation_snapshot(namespace).await
+        }
         async fn upsert(
             &self,
             namespace: &str,
@@ -27901,6 +30007,183 @@ exit 0
         }
     }
 
+    /// What a [`SnapshotScriptStore`] answers for one active-generation
+    /// snapshot read: a row-pinned set, or the error a store that cannot
+    /// answer the contract returns.
+    #[derive(Clone)]
+    enum SnapshotAnswer {
+        Fixed(Vec<(String, u64, u64)>),
+        Fail(String),
+    }
+
+    /// Wraps a real store and scripts `active_generation_snapshot`, so a
+    /// completion test can tell an explicit empty snapshot (inapplicable)
+    /// from a non-empty one and from a store that cannot answer at all.
+    ///
+    /// Per-leg arity: one precheck read is a bracket around `list`, so it
+    /// consumes two scripted answers (before, after). A completion runs two
+    /// prechecks (early, then commit-time), so a full sequence is four
+    /// answers in that order. A fixed answer serves every call. Everything
+    /// else delegates, keeping the task machinery real.
+    struct SnapshotScriptStore {
+        inner: Arc<dyn VectorStore>,
+        fixed: Option<SnapshotAnswer>,
+        sequence: std::sync::Mutex<std::collections::VecDeque<SnapshotAnswer>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SnapshotScriptStore {
+        fn new(inner: Arc<dyn VectorStore>, answer: SnapshotAnswer) -> Self {
+            Self {
+                inner,
+                fixed: Some(answer),
+                sequence: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn sequence(inner: Arc<dyn VectorStore>, answers: Vec<SnapshotAnswer>) -> Self {
+            Self {
+                inner,
+                fixed: None,
+                sequence: std::sync::Mutex::new(answers.into()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VectorStore for SnapshotScriptStore {
+        async fn init(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.init(namespace).await
+        }
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let scripted = {
+                let mut sequence = self
+                    .sequence
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                sequence.pop_front()
+            };
+            match scripted.or_else(|| self.fixed.clone()) {
+                Some(SnapshotAnswer::Fixed(rows)) => Ok(rows),
+                Some(SnapshotAnswer::Fail(message)) => Err(anyhow::anyhow!("{message}")),
+                None => Err(anyhow::anyhow!(
+                    "SnapshotScriptStore has no scripted answer for snapshot read {call} in \
+                     namespace '{namespace}': a precheck bracket consumes two reads (before, after) \
+                     and a completion runs two prechecks (early, commit-time)"
+                )),
+            }
+        }
+        async fn upsert(
+            &self,
+            namespace: &str,
+            id: &str,
+            vector: Vec<f32>,
+            payload: MemoryPayload,
+        ) -> anyhow::Result<crate::traits::UpsertReport> {
+            self.inner.upsert(namespace, id, vector, payload).await
+        }
+        async fn search(
+            &self,
+            namespace: &str,
+            vector: Vec<f32>,
+            limit: usize,
+            include_tasks: bool,
+            include_archived: bool,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner
+                .search(namespace, vector, limit, include_tasks, include_archived)
+                .await
+        }
+        async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.delete(namespace, id).await
+        }
+        async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.clear_ingested(namespace).await
+        }
+        async fn relink_edges(&self, namespace: &str, source_key: &str) -> anyhow::Result<usize> {
+            self.inner.relink_edges(namespace, source_key).await
+        }
+        async fn list(
+            &self,
+            namespace: &str,
+            user_id: Option<&str>,
+            memory_type: Option<&str>,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list(namespace, user_id, memory_type).await
+        }
+        async fn get(
+            &self,
+            namespace: &str,
+            id: &str,
+        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+            self.inner.get(namespace, id).await
+        }
+        async fn relocate(
+            &self,
+            id: &str,
+            from: &str,
+            to: &str,
+        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+            self.inner.relocate(id, from, to).await
+        }
+        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            self.inner.list_namespaces().await
+        }
+        async fn export_graph(
+            &self,
+            include_retired: bool,
+            include_archived: bool,
+            project_contexts: &std::collections::HashMap<String, std::path::PathBuf>,
+            anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.inner
+                .export_graph(
+                    include_retired,
+                    include_archived,
+                    project_contexts,
+                    anchor_override,
+                )
+                .await
+        }
+        async fn increment_access_count(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.increment_access_count(namespace, id).await
+        }
+        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+            self.inner.export_database(dir).await
+        }
+        async fn checkpoint(&self) -> anyhow::Result<()> {
+            self.inner.checkpoint().await
+        }
+        async fn commit_action_batch(
+            &self,
+            namespace: &str,
+            batch: crate::rdf::action::ActionWriteSet,
+        ) -> std::result::Result<(), crate::rdf::action::ActionError> {
+            self.inner.commit_action_batch(namespace, batch).await
+        }
+        fn as_intake_store(&self) -> Option<&dyn crate::traits::IntakeStore> {
+            self.inner.as_intake_store()
+        }
+        fn opened_via_recovery(&self) -> bool {
+            self.inner.opened_via_recovery()
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    impl crate::traits::AsAny for SnapshotScriptStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
     /// Wraps a real store and counts vector searches, so a test can show a
     /// handler did no search work rather than only that its reply lacks a
     /// field.
@@ -27913,6 +30196,12 @@ exit 0
     impl VectorStore for SearchCountingStore {
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
+        }
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.inner.active_generation_snapshot(namespace).await
         }
         async fn upsert(
             &self,
@@ -28022,6 +30311,12 @@ exit 0
     impl VectorStore for GatedFilterStore {
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
+        }
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.inner.active_generation_snapshot(namespace).await
         }
         async fn upsert(
             &self,
@@ -28980,8 +31275,40 @@ exit 0
         }
     }
 
-    /// Wraps a real store and fails the upsert of one follow-up row, so a
-    /// mid-loop failure can be injected deterministically.
+    /// A create whose second write (the stored block) fails still succeeds,
+    /// with the block in its reply, and logs the failure.
+    #[tokio::test]
+    async fn create_logs_a_block_it_could_not_store() {
+        let inner = store_with_namespace("proj").await;
+        let store: Arc<dyn VectorStore> = Arc::new(FollowUpFailingStore {
+            inner: inner.clone(),
+            fail_title: "Unstored block".to_string(),
+        });
+        let logs = crate::util::CapturedLogs::default();
+        let guard = tracing::dispatcher::set_default(&logs.warn_dispatch());
+        let reply = handle_task_create(
+            json!({ "namespace": "proj", "title": "Unstored block" }),
+            emb(),
+            store,
+        )
+        .await;
+        drop(guard);
+        let reply: Value = serde_json::from_str(&reply).expect(&reply);
+        assert!(reply["subagent_prompt_injection"].is_string(), "{reply}");
+        let id = reply["id"].as_str().unwrap();
+        let (_, stored) = inner.get("proj", id).await.unwrap().expect("the task");
+        assert!(stored.metadata["task"]
+            .get("subagent_prompt_injection")
+            .is_none());
+        let logged = logs.text();
+        assert!(
+            logged.contains("could not store the subagent prompt block"),
+            "{logged}"
+        );
+    }
+
+    /// Wraps a real store and fails the upsert of one follow-up row, or of a
+    /// row that carries its prompt block, so the failure is deterministic.
     struct FollowUpFailingStore {
         inner: Arc<dyn VectorStore>,
         fail_title: String,
@@ -28991,6 +31318,15 @@ exit 0
     impl VectorStore for FollowUpFailingStore {
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
+        }
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            // A delegating wrapper must forward every capability: the trait
+            // default fails the bracket closed, which would break callers that
+            // only meant to inject one unrelated fault.
+            self.inner.active_generation_snapshot(namespace).await
         }
         async fn upsert(
             &self,
@@ -29004,8 +31340,11 @@ exit 0
                 .get("task")
                 .and_then(|t| t.get("spawned_from"))
                 .is_some();
-            if is_follow_up && payload.content == self.fail_title {
-                anyhow::bail!("injected follow-up write failure");
+            let has_block = payload.metadata["task"]
+                .get("subagent_prompt_injection")
+                .is_some();
+            if (is_follow_up || has_block) && payload.content == self.fail_title {
+                anyhow::bail!("injected task write failure");
             }
             self.inner.upsert(namespace, id, vector, payload).await
         }
@@ -29180,17 +31519,17 @@ exit 0
         task_meta.insert("spawned_from".to_string(), json!(parent));
         task_meta.insert("follow_up_staged".to_string(), json!(true));
         task_meta.insert("status".to_string(), json!("done"));
-        let (child, _) = store_new_task(
-            &store,
-            &emb(),
-            "MyProj",
-            "legacy parked child",
-            "unknown",
-            None,
+        let (child, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "legacy parked child",
+            user_id: "unknown",
+            agent_name: None,
             task_meta,
-            Map::new(),
-            "test_follow_up",
-        )
+            top_level: Map::new(),
+            surface: "test_follow_up",
+        })
         .await
         .expect("a legacy parked child");
         assert_eq!(status_of(&store, "MyProj", &child).await, Status::Done);
@@ -29226,17 +31565,17 @@ exit 0
         task_meta.insert("spawned_from".to_string(), json!(parent2));
         task_meta.insert("follow_up_staged".to_string(), json!(true));
         task_meta.insert("status".to_string(), json!("done"));
-        let (child2, _) = store_new_task(
-            &store,
-            &emb(),
-            "MyProj",
-            "still owned child",
-            "unknown",
-            None,
+        let (child2, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "still owned child",
+            user_id: "unknown",
+            agent_name: None,
             task_meta,
-            Map::new(),
-            "test_follow_up",
-        )
+            top_level: Map::new(),
+            surface: "test_follow_up",
+        })
         .await
         .expect("a still owned child");
         let pass = activate_legacy_staged_follow_ups(&store).await;
@@ -29254,17 +31593,17 @@ exit 0
         task_meta.insert("follow_up_staged".to_string(), json!(true));
         let mut top_level = Map::new();
         top_level.insert("related_to".to_string(), json!([parent]));
-        let (child, _) = store_new_task(
-            &store,
-            &emb(),
-            "MyProj",
-            "uncommitted child",
-            "unknown",
-            None,
+        let (child, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "uncommitted child",
+            user_id: "unknown",
+            agent_name: None,
             task_meta,
             top_level,
-            "test_follow_up",
-        )
+            surface: "test_follow_up",
+        })
         .await
         .expect("a follow-up row can be staged");
 
@@ -29322,17 +31661,17 @@ exit 0
         let mut task_meta = Map::new();
         task_meta.insert("spawned_from".to_string(), json!(parent));
         task_meta.insert("follow_up_staged".to_string(), json!(true));
-        let (child, _) = store_new_task(
-            &store,
-            &emb(),
-            "MyProj",
-            "staged child",
-            "unknown",
-            None,
+        let (child, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "staged child",
+            user_id: "unknown",
+            agent_name: None,
             task_meta,
-            Map::new(),
-            "test_follow_up",
-        )
+            top_level: Map::new(),
+            surface: "test_follow_up",
+        })
         .await
         .expect("staged child");
         let before = store
@@ -31261,6 +33600,176 @@ exit 0
             prompt.contains("mem-rule-m1"),
             "prompt references M1: {prompt}"
         );
+
+        // Over the size target the code rows go, then the bridges, then the
+        // project background; the rule row stays.
+        let seed = |id: &str, kind: &str, content: String, metadata: Value| {
+            let (store, id) = (store.clone(), id.to_string());
+            let row = MemoryPayload {
+                content,
+                user_id: "owner".to_string(),
+                memory_type: kind.to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata,
+            };
+            async move {
+                store
+                    .upsert("probe", &id, vec![0.0f32; 4], row)
+                    .await
+                    .expect("seed row");
+            }
+        };
+        let thesis = json!({"thesis_version": 1, "valid_from": 0, "thesis": {
+            "primary_domain": "testing",
+            "mission": "keep rules whole",
+            "direction": "small blocks",
+            "core_pillars": ["rules"],
+        }});
+        seed(
+            "thesis-probe",
+            "thesis",
+            "what we build".to_string(),
+            thesis,
+        )
+        .await;
+        let background = "### Project Thesis & Domain Expertise";
+        let code_row = "  - [code_ast] `";
+        let pinned = json!({"pinned": true});
+        seed("golden", "rule", "g".repeat(10), pinned.clone()).await;
+        let (_ctx, prompt) =
+            build_task_graph_context(&store, "probe", "task-1", &[0.0f32; 4], &payload).await;
+        for part in [code_row, TASK_BLOCK_BRIDGES_HEADER, background] {
+            assert!(prompt.contains(part), "{prompt}");
+        }
+        let size = prompt.chars().count();
+        assert!(size < 3500, "{prompt}");
+        let code: usize = prompt
+            .lines()
+            .filter(|line| line.starts_with(code_row))
+            .map(|line| line.chars().count() + 1)
+            .sum();
+
+        let rows = prompt.lines().filter(|l| l.starts_with(code_row)).count();
+        assert!(!prompt.contains("left out for length"), "{prompt}");
+
+        // The rule length at which the block without code rows just fits.
+        let fits = 10 + 3500 - (size - code);
+        let mut ctx = Value::Null;
+        for (len, bridges_stay, background_stays) in [
+            (fits, true, true),
+            (fits + 1, false, true),
+            (4000, false, false),
+        ] {
+            let note = left_out_line(rows, !bridges_stay, !background_stays).unwrap();
+            seed("golden", "rule", "g".repeat(len), pinned.clone()).await;
+            let (built, prompt) =
+                build_task_graph_context(&store, "probe", "task-1", &[0.0f32; 4], &payload).await;
+            assert!(!prompt.contains(code_row), "{prompt}");
+            let notes: Vec<&str> = prompt
+                .lines()
+                .filter(|line| line.contains("left out for length"))
+                .collect();
+            assert_eq!(notes, [note.as_str()], "{prompt}");
+            assert_eq!(
+                (
+                    prompt.contains(TASK_BLOCK_BRIDGES_HEADER),
+                    prompt.contains(background)
+                ),
+                (bridges_stay, background_stays),
+                "rule of {len} chars: {prompt}"
+            );
+            assert!(prompt.contains(&"g".repeat(len)), "{prompt}");
+            assert!(prompt.contains("- [rule] `mem-rule-m1`"), "{prompt}");
+            ctx = built;
+        }
+        assert!(!ctx["conceptual_bridges"].as_array().unwrap().is_empty());
+        assert!(!ctx["project_thesis"].is_null(), "{ctx}");
+    }
+
+    #[test]
+    fn legacy_global_rule_prefixes_keep_facts_eligible() {
+        for (id, content) in [
+            ("colon", "RULE: colon rule survives"),
+            ("parenthesized", "RULE (parenthesized) survives"),
+            ("project", "Project Rule: project rule survives"),
+            ("ordinary", "an ordinary global fact is not a rule"),
+        ] {
+            let row = MemoryPayload {
+                content: content.to_string(),
+                user_id: "owner".to_string(),
+                memory_type: "fact".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({"access_count": 0}),
+            };
+            let eligible = golden_rules_among(
+                vec![SearchResult {
+                    id: id.to_string(),
+                    score: 0.1,
+                    payload: row,
+                    evidence: None,
+                }],
+                Vec::new(),
+            );
+            assert_eq!(
+                eligible
+                    .iter()
+                    .map(|row| row.id.as_str())
+                    .collect::<Vec<_>>(),
+                if id == "ordinary" { vec![] } else { vec![id] },
+                "legacy prefix classification: {content}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_claim_renders_rules_past_the_delivery_budget() {
+        let store = temp_store().await;
+        store.init("OnceNs").await.expect("init OnceNs");
+        let huge = format!("huge: {}:end", "H".repeat(7000));
+        seed_once(&store, "rule-huge", "rule", &huge, json!({"pinned": true})).await;
+        seed_once(
+            &store,
+            "rule-later",
+            "rule",
+            "later rule survives the oversized predecessor",
+            json!({"pinned": true}),
+        )
+        .await;
+        let created = once_call(&store, &started_ledger(), None, json!({"session_id": "s1"})).await;
+        let id = created["id"].as_str().expect("created task id");
+        assert!(created["auto_retrieved_context"]["golden_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|rule| rule["id"] != "rule-later"));
+
+        let claimed = once_call(
+            &store,
+            &started_ledger(),
+            Some(id),
+            json!({"session_id": "s1", "agent_id": "sub-oversized"}),
+        )
+        .await;
+        let prompt = claimed["subagent_prompt_injection"]
+            .as_str()
+            .expect("subagent prompt");
+        assert!(
+            prompt.contains(&huge),
+            "oversized rule arrives whole: {prompt}"
+        );
+        assert!(
+            prompt.contains("later rule survives the oversized predecessor"),
+            "a deferred later rule cannot be starved by an oversized rule: {prompt}"
+        );
+        assert!(claimed["auto_retrieved_context"]["golden_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|rule| rule["id"] != "rule-later"));
     }
 
     #[tokio::test]
@@ -31518,10 +34027,12 @@ exit 0
             !item_ids.contains(&"gr-b"),
             "deferred golden rule must not leak as partial hit: {item_ids:?}"
         );
-        assert!(
-            !prompt.contains("gr-b"),
-            "deferred golden rule must not appear in prompt: {prompt}"
-        );
+        for (id, n) in [("gr-a", 1u8), ("gr-b", 2u8)] {
+            assert!(
+                prompt.contains(&format!("`{id}`: {n}:{big}")),
+                "the subagent block carries {id} whole: {prompt}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -31781,15 +34292,15 @@ exit 0
         );
     }
 
-    /// F4 (#764 review): deferred rules must stay absent from the shipped prompt
-    /// even when prompt shedding rebuilds golden lines. Rebuilding from the full
-    /// rule set re-introduced deferred rules as truncated snippets.
+    /// The reply budget defers rules for the session only: the subagent block
+    /// carries every rule whole, shown, deferred or already held, also past its
+    /// size target.
     #[tokio::test]
-    async fn shed_prompt_excludes_deferred_golden_rules() {
+    async fn subagent_prompt_carries_deferred_and_held_golden_rules_whole() {
         let store = temp_store().await;
         store.init("probe").await.expect("init probe");
         // 22 rules * ~340 bytes = ~7480 > 6500 budget, so some are deferred.
-        // 19 shown lines * ~400 chars > 3500 chars, so shedding triggers.
+        // All 22 lines together are > 3500 chars, so shedding triggers.
         for n in 0..22u8 {
             store
                 .upsert(
@@ -31818,37 +34329,34 @@ exit 0
             location_lines: String::new(),
             metadata: json!({}),
         };
-        let (ctx, prompt) = build_task_graph_context_with_delivery(
-            &store,
-            "probe",
-            "task-1",
-            &[0.1f32; 4],
-            &payload,
-            None,
-        )
-        .await;
-        let shown: Vec<String> = ctx["golden_rules"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|g| g["id"].as_str().map(str::to_owned))
-            .collect();
-        assert!(shown.len() < 22, "some rules must be deferred: {shown:?}");
-        for n in 0..22u8 {
-            let id = format!("gr-{n:02}");
-            if !shown.contains(&id) {
-                assert!(
-                    !prompt.contains(&id),
-                    "deferred rule {id} must not appear in shed prompt"
-                );
-            }
-        }
-        for id in &shown {
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let scope = crate::context::delivered::SessionScope::new("probe", "s1", None);
+        ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Startup);
+        let mut sent = 0;
+        for call in 1..=2 {
+            let (mut ctx, prompt) = build_task_graph_context_with_delivery(
+                &store,
+                "probe",
+                "task-1",
+                &[0.1f32; 4],
+                &payload,
+                Some((&ledger, &scope)),
+            )
+            .await;
+            let shown = ctx["golden_rules"].as_array().unwrap().len();
             assert!(
-                prompt.contains(id.as_str()),
-                "shown rule {id} missing from prompt"
+                shown > 0 && shown < 22,
+                "call {call} sends only part of the rules to the session: {shown}"
             );
+            sent += shown;
+            for n in 0..22u8 {
+                let whole = format!("`gr-{n:02}`: R{n:02}-{}", "x".repeat(320));
+                assert!(prompt.contains(&whole), "call {call}: no {whole}");
+            }
+            let keys = leave_out_delivered(&mut ctx, false, &ledger, &scope);
+            ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys);
         }
+        assert_eq!(sent, 22, "the second call sends the deferred rules");
     }
 
     #[test]
@@ -33210,10 +35718,11 @@ exit 0
         assert!(!golden.is_empty(), "golden_rules must remain present");
     }
 
-    // Task 13 P1-9: a 2,500-char goal + many golden rules still renders under
-    // 3,500 chars with every Golden Rule id preserved.
+    // Task 13 P1-9: a 2,500-char goal + many golden rules: the goal is cut,
+    // every Golden Rule arrives whole (the block goes to a blank subagent),
+    // and the rules alone may take the prompt past 3,500 chars.
     #[tokio::test]
-    async fn subagent_prompt_bounded_with_long_goal_and_many_golden_rules() {
+    async fn subagent_prompt_cuts_a_long_goal_but_no_golden_rule() {
         let store = temp_store().await;
         store.init("probe").await.expect("init probe");
         let mut ids = Vec::new();
@@ -33247,34 +35756,41 @@ exit 0
             location_lines: String::new(),
             metadata: json!({}),
         };
-        let (_ctx, prompt) =
+        let (ctx, prompt) =
             build_task_graph_context(&store, "probe", "task-bound", &[0.5f32; 4], &payload).await;
-        assert!(
-            prompt.chars().count() <= 3500,
-            "prompt too long: {}",
-            prompt.chars().count()
-        );
-        for id in &ids {
-            assert!(prompt.contains(id), "golden rule id {id} was dropped");
+        assert!(!prompt.contains(&"G".repeat(241)), "the goal is cut");
+        assert!(prompt.chars().count() > 3500, "{prompt}");
+        for (i, id) in ids.iter().enumerate() {
+            let whole = format!("rule {i}: {}", "g".repeat(200));
+            assert!(
+                prompt.contains(&format!("`{id}`: {whole}")),
+                "golden rule {id} was cut or dropped"
+            );
+        }
+        // The stateless context carries them whole as well.
+        for row in ctx["golden_rules"].as_array().expect("golden_rules") {
+            let snippet = row["snippet"].as_str().unwrap();
+            assert!(snippet.ends_with(&"g".repeat(200)), "{snippet}");
         }
     }
 
-    // Review IMPORTANT-3: a pathological golden-rule load that still exceeds
-    // 3,500 after every shed stage must hard-cap gracefully (no assert panic),
-    // keeping the early Golden Rule ids and a valid UTF-8 boundary.
+    // Rules over 3,500 chars on their own: every rule still arrives whole, and
+    // the fact row stays.
     #[tokio::test]
-    async fn subagent_prompt_hard_caps_with_pathological_golden_rules() {
+    async fn subagent_prompt_past_its_target_keeps_every_rule_and_fact() {
         let store = temp_store().await;
-        store.init("probe").await.expect("init probe");
+        store.init("OnceNs").await.expect("init probe");
         let mut ids = Vec::new();
         for i in 0..28 {
             let id = format!("pathological-golden-{i}");
             ids.push(id.clone());
             store
                 .upsert(
-                    "probe",
+                    "OnceNs",
                     &id,
-                    vec![0.5f32; 4],
+                    // Farther from the query than the fact, so the fact is
+                    // always among the retrieved rows.
+                    vec![1.0, 0.0, 0.0, 0.0],
                     MemoryPayload {
                         content: format!("rule {i}: {}", "p".repeat(600)),
                         user_id: "owner".to_string(),
@@ -33288,6 +35804,7 @@ exit 0
                 .await
                 .expect("seed golden");
         }
+        seed_once(&store, "other-1", "fact", "a fact that stays", json!({})).await;
         let payload = MemoryPayload {
             content: "G".repeat(300),
             user_id: "owner".to_string(),
@@ -33297,20 +35814,158 @@ exit 0
             location_lines: String::new(),
             metadata: json!({}),
         };
-        let (_ctx, prompt) =
-            build_task_graph_context(&store, "probe", "task-pathological", &[0.5f32; 4], &payload)
-                .await;
-        assert!(
-            prompt.chars().count() <= 3500,
-            "hard cap failed: {}",
-            prompt.chars().count()
-        );
-        for id in ids.iter().take(4) {
-            assert!(prompt.contains(id), "early golden rule id {id} was dropped");
+        let logs = crate::util::CapturedLogs::default();
+        let guard = tracing::dispatcher::set_default(&logs.warn_dispatch());
+        let (ctx, prompt) = build_task_graph_context(
+            &store,
+            "OnceNs",
+            "task-pathological",
+            &[0.5f32; 4],
+            &payload,
+        )
+        .await;
+        drop(guard);
+        assert!(prompt.chars().count() > 3500, "{prompt}");
+        let logged = logs.text();
+        assert_eq!(logged.matches("over its 3500").count(), 1, "{logged}");
+        assert!(!prompt.contains("left out for length"), "{prompt}");
+        for (i, id) in ids.iter().enumerate() {
+            let whole = format!("rule {i}: {}", "p".repeat(600));
+            assert!(
+                prompt.contains(&format!("`{id}`: {whole}")),
+                "golden rule {id} was cut or dropped"
+            );
         }
-        // A truncated tail must still be valid UTF-8 (String guarantees this),
-        // and the bound must be exactly respected, not merely approximated.
-        assert_eq!(prompt.chars().count(), prompt.chars().take(3500).count());
+        let items = ctx["items"].as_array().unwrap();
+        assert!(items.iter().any(|row| row["id"] == "other-1"), "{ctx}");
+        assert!(prompt.contains("a fact that stays"), "{prompt}");
+    }
+
+    #[test]
+    fn left_out_line_names_each_part_and_a_tool_only_for_rows() {
+        for (rows, bridges, background, expected) in [
+            (0, false, false, None),
+            (
+                2,
+                false,
+                false,
+                Some("code or document rows (2); neurostrata_search_memory finds the rows"),
+            ),
+            (0, true, false, Some("cross-domain bridges")),
+            (0, false, true, Some("project background")),
+            (0, true, true, Some("cross-domain bridges, project background")),
+            (
+                1,
+                true,
+                true,
+                Some("code or document rows (1), cross-domain bridges, project background; neurostrata_search_memory finds the rows"),
+            ),
+        ] {
+            assert_eq!(
+                left_out_line(rows, bridges, background),
+                expected.map(|what| format!("  - (left out for length: {what})"))
+            );
+        }
+    }
+
+    /// Over the target, code and doc rows go one at a time, last-ranked first;
+    /// rule and fact rows stay whatever their rank.
+    #[tokio::test]
+    async fn subagent_prompt_drops_code_and_doc_rows_never_rules_or_facts() {
+        let store = temp_store().await;
+        store.init("OnceNs").await.expect("init");
+        for (id, kind) in [
+            ("row-1", "code_ast"),
+            ("row-2", "fact"),
+            ("row-3", "doc_section"),
+            ("row-4", "rule"),
+        ] {
+            seed_once(&store, id, kind, &format!("text of {id}"), json!({})).await;
+        }
+        let task = MemoryPayload {
+            content: "once fixture work".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        // The block with a Golden Rule of `len` chars, and the code and doc
+        // rows in rank order.
+        let build = |len: usize| {
+            let (store, task) = (store.clone(), task.clone());
+            async move {
+                let pinned = json!({"pinned": true});
+                seed_once(&store, "golden", "rule", &"g".repeat(len), pinned).await;
+                let (ctx, prompt) =
+                    build_task_graph_context(&store, "OnceNs", "task-1", &[0.5f32; 4], &task).await;
+                let items = ctx["items"].as_array().unwrap();
+                assert_eq!(items.len(), 4, "{ctx}");
+                let ranked: Vec<String> = items
+                    .iter()
+                    .filter(|row| row["memory_type"] != "fact" && row["memory_type"] != "rule")
+                    .map(|row| row["id"].as_str().unwrap().to_string())
+                    .collect();
+                assert!(prompt.contains(&"g".repeat(len)), "{prompt}");
+                for id in ["row-2", "row-4"] {
+                    assert!(prompt.contains(&format!("text of {id}")), "{prompt}");
+                }
+                (ranked, prompt)
+            }
+        };
+
+        let (ranked, prompt) = build(10).await;
+        let size = prompt.chars().count();
+        assert!(size < 3500, "{prompt}");
+        for id in &ranked {
+            assert!(prompt.contains(&format!("text of {id}")), "{prompt}");
+        }
+
+        // One char over the target: one row goes, the last-ranked one. It is
+        // shorter than the line that reports it, which takes the block past
+        // the target and still costs no other row and no warning.
+        let logs = crate::util::CapturedLogs::default();
+        let guard = tracing::dispatcher::set_default(&logs.warn_dispatch());
+        let (ranked, prompt) = build(10 + 3501 - size).await;
+        drop(guard);
+        assert!(!logs.text().contains("over its 3500"), "{}", logs.text());
+        assert!(prompt.contains(&format!("text of {}", ranked[0])));
+        assert!(!prompt.contains(&format!("text of {}", ranked[1])));
+        let note = left_out_line(1, false, false).unwrap();
+        assert!(prompt.lines().any(|line| line == note), "{prompt}");
+        let total = prompt.chars().count();
+        assert!(total > 3500, "{prompt}");
+        assert!(total - (note.chars().count() + 1) <= 3500, "{prompt}");
+
+        // Far over it, both go and the rule and fact rows still stay.
+        let (ranked, prompt) = build(4000).await;
+        for id in &ranked {
+            assert!(!prompt.contains(&format!("text of {id}")), "{prompt}");
+        }
+    }
+
+    /// The block a claim returns carries every Golden Rule whole, also when
+    /// the claiming session already holds the rules: a subagent holds none.
+    #[tokio::test]
+    async fn the_prompt_injection_always_carries_every_rule() {
+        let store = once_store().await;
+        let pinned = json!({"pinned": true});
+        let two_lines = format!("{}\nsecond line", long_rule("v2"));
+        seed_once(&store, "rule-2", "rule", &two_lines, pinned).await;
+        let ledger = started_ledger();
+        let main = json!({"session_id": "s1"});
+        let stateless = json!({"session_id": "s2", "stateless": true});
+        for claimer in [main.clone(), stateless] {
+            let created = once_call(&store, &ledger, None, main.clone()).await;
+            let id = created["id"].as_str().unwrap();
+            let claimed = once_call(&store, &ledger, Some(id), claimer).await;
+            let block = claimed["subagent_prompt_injection"].as_str().unwrap();
+            for (id, text) in [("rule-1", long_rule("v1")), ("rule-2", two_lines.clone())] {
+                let line = format!("`{id}`: {}\n", text.replace('\n', " "));
+                assert!(block.contains(&line), "{block}");
+            }
+        }
     }
 
     // ── Capability C: task views + task_validate production surfaces ──────
@@ -33640,17 +36295,17 @@ exit 0
         meta.insert("spawned_from".to_string(), json!(parent));
         meta.insert("follow_up_staged".to_string(), json!(true));
         meta.insert("status".to_string(), json!("done"));
-        let (child, _) = store_new_task(
-            &store,
-            &emb(),
-            "MyProj",
-            "staged child",
-            "unknown",
-            None,
-            meta,
-            Map::new(),
-            "task_follow_up",
-        )
+        let (child, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "staged child",
+            user_id: "unknown",
+            agent_name: None,
+            task_meta: meta,
+            top_level: Map::new(),
+            surface: "task_follow_up",
+        })
         .await
         .expect("staged child");
         let before = payload_rows(&store, "MyProj").await;
@@ -33680,17 +36335,17 @@ exit 0
         let parent = create_task(&store, "MyProj", "parent", 2).await;
         let mut meta = Map::new();
         meta.insert("spawned_from".to_string(), json!(parent));
-        let (child, _) = store_new_task(
-            &store,
-            &emb(),
-            "MyProj",
-            "legacy child",
-            "unknown",
-            None,
-            meta,
-            Map::new(),
-            "task_follow_up",
-        )
+        let (child, _) = store_new_task(TaskWrite {
+            store: &store,
+            emb: &emb(),
+            namespace: "MyProj",
+            content: "legacy child",
+            user_id: "unknown",
+            agent_name: None,
+            task_meta: meta,
+            top_level: Map::new(),
+            surface: "task_follow_up",
+        })
         .await
         .expect("legacy child");
         let (_, payload) = store.get("MyProj", &child).await.unwrap().unwrap();
@@ -33837,6 +36492,14 @@ exit 0
     impl VectorStore for FaultStore {
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
+        }
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            // Forward the row-pinned snapshot: the default fails closed, and
+            // this wrapper only injects unrelated list/get faults.
+            self.inner.active_generation_snapshot(namespace).await
         }
         async fn upsert(
             &self,
@@ -34947,6 +37610,14 @@ exit 0
             async fn init(&self, namespace: &str) -> anyhow::Result<()> {
                 self.inner.init(namespace).await
             }
+            async fn active_generation_snapshot(
+                &self,
+                namespace: &str,
+            ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+                // Forward the row-pinned snapshot: the default fails closed, and
+                // this wrapper only injects a registry CAS conflict.
+                self.inner.active_generation_snapshot(namespace).await
+            }
             async fn upsert(
                 &self,
                 namespace: &str,
@@ -35143,6 +37814,12 @@ exit 0
         impl VectorStore for RegistryRaceStore {
             async fn init(&self, namespace: &str) -> anyhow::Result<()> {
                 self.inner.init(namespace).await
+            }
+            async fn active_generation_snapshot(
+                &self,
+                namespace: &str,
+            ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+                self.inner.active_generation_snapshot(namespace).await
             }
             async fn upsert(
                 &self,

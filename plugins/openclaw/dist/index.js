@@ -4622,34 +4622,22 @@ export function renderWorkingSetTier0Prefix(state, activeSession) {
     const open = `${WORKING_SET_TIER0_OPEN}\n`;
     const close = `${WORKING_SET_TIER0_CLOSE}\n`;
     const rules = wsGoldenRules(state, parent);
-    const handoff = wsHandoffLine(parent);
     const goldenFingerprint = wsSha(rules
         .map((rule) => wsGoldenProjection({ id: rule.id }, rule.summary))
         .join(''));
     const projections = rules.map((rule) => wsGoldenProjection({ id: rule.id }, wsTruncateUtf8(rule.summary, WORKING_SET_SUMMARY_MAX_BYTES)));
-    let body = handoff + projections.join('');
+    let body = projections.join('');
     let manifestOnly = false;
     if (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES) {
         manifestOnly = true;
-        // J-5/J-14/J-18(b): keep manifest ahead of/with a truncated handoff.
         const idsHash = wsSha(rules
             .map((rule) => rule.id)
             .sort()
             .join('\n'));
         const manifest = `[NeuroStrata Golden Rule Manifest] count=${rules.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`;
-        let handoffLine = handoff;
-        body = manifest + handoffLine;
-        while (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES &&
-            handoffLine.length > 0) {
-            handoffLine = wsTruncateUtf8(handoffLine, Math.max(0, Buffer.byteLength(handoffLine) - 1));
-            body = manifest + handoffLine;
-        }
-        if (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES) {
-            // J-19: the manifest is the last resort, not an exemption -- an
-            // over-cap prefix is worse than a truncated manifest line.
-            const available = Math.max(0, WORKING_SET_TIER0_MAX_BYTES - Buffer.byteLength(open + close));
-            body = wsTruncateUtf8(manifest, available);
-        }
+        // J-19: the manifest is the last resort, not an exemption -- an
+        // over-cap prefix is worse than a truncated manifest line.
+        body = wsTruncateUtf8(manifest, Math.max(0, WORKING_SET_TIER0_MAX_BYTES - Buffer.byteLength(open + close)));
     }
     const text = open + body + close;
     return {
@@ -4665,6 +4653,9 @@ export function renderWorkingSetDeltaFrame(state, activeSession, options) {
     const parent = wsRecord(activeSession) ?? {};
     const close = `${WORKING_SET_FRAME_CLOSE}\n`;
     const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(parent.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(parent.task_id ?? parent.active_task_id, 128)} [${wsHeaderValue(parent.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`;
+    // The handoff goes here, not in tier 0: it has its own size limit, so it
+    // takes room from the roots and stubs below, never from the Golden Rules.
+    const handoff = wsHandoffLine(parent);
     const tier0Bytes = renderWorkingSetTier0Prefix(state, activeSession).usedBytes;
     const maxAllowed = Math.max(0, WORKING_SET_MAX_FRAME_BYTES - tier0Bytes);
     const budget = Math.min(wsU32(options?.maxBytes) ? options.maxBytes : maxAllowed, maxAllowed);
@@ -4673,7 +4664,7 @@ export function renderWorkingSetDeltaFrame(state, activeSession, options) {
     const goldenLines = options?.omitImmortalRules
         ? []
         : wsGoldenRules(state, parent).map((rule) => wsGoldenProjection({ id: rule.id }, wsTruncateUtf8(rule.summary, WORKING_SET_SUMMARY_MAX_BYTES)));
-    const baseBytes = Buffer.byteLength(header + workingHeading + close) +
+    const baseBytes = Buffer.byteLength(header + handoff + workingHeading + close) +
         (options?.omitImmortalRules ? 0 : Buffer.byteLength(goldenHeading)) +
         goldenLines.reduce((sum, line) => sum + Buffer.byteLength(line), 0);
     const candidates = [
@@ -4700,6 +4691,7 @@ export function renderWorkingSetDeltaFrame(state, activeSession, options) {
         used += Buffer.byteLength(line);
     }
     let text = header +
+        handoff +
         (options?.omitImmortalRules ? '' : goldenHeading) +
         goldenLines.join('') +
         workingHeading +
@@ -4812,48 +4804,55 @@ export function projectWorkingSetMessages(messages, state, options) {
         foldedCount: frontier
     };
 }
-/** Replace or append the immutable-prefix system part in place. */
+/**
+ * The plugin replaces only the blocks it added. It knows them by a tag
+ * outside their text: `metadata.neurostrata` on the system part and the id
+ * `neurostrata-frame` on the message. The tag stays when a host copies or
+ * reloads its lists with these fields, so a new block replaces the old one
+ * instead of adding another. Text that only looks like a block has no tag
+ * and is never changed.
+ */
+const WS_OWN_PART_KEY = 'neurostrata';
+const WS_OWN_MESSAGE_ID = 'neurostrata-frame';
+function wsIsOwnPart(value) {
+    return wsRecord(wsRecord(value)?.metadata)?.[WS_OWN_PART_KEY] === true;
+}
+function wsIsOwnMessage(value) {
+    return wsRecord(value)?.id === WS_OWN_MESSAGE_ID;
+}
+/** Append the immutable-prefix system part, or replace the one added before. */
 export function upsertWorkingSetSystemPrefix(system, tier0Text, marker = WORKING_SET_TIER0_OPEN) {
     if (!Array.isArray(system))
         return false;
-    let index = -1;
-    for (let i = 0; i < system.length; i++) {
-        if (wsPartText(system[i]).includes(marker)) {
-            index = i;
-            break;
-        }
-    }
-    if (index !== -1) {
-        if (wsPartText(system[index]) === tier0Text)
-            return false;
-        const record = wsRecord(system[index]);
-        system[index] =
-            record && typeof record.text === 'string'
-                ? { ...record, text: tier0Text }
-                : { type: 'text', text: tier0Text };
-        return true;
-    }
-    system.push({ type: 'text', text: tier0Text });
+    const index = system.findIndex((value) => wsIsOwnPart(value) && wsPartText(value).startsWith(marker));
+    if (index !== -1 && wsPartText(system[index]) === tier0Text)
+        return false;
+    const part = {
+        type: 'text',
+        text: tier0Text,
+        metadata: { [WS_OWN_PART_KEY]: true }
+    };
+    if (index !== -1)
+        system[index] = part;
+    else
+        system.push(part);
     return true;
 }
-/** Attach or update the volatile delta on the tail without touching prefix. */
+/** Put the one volatile delta last, without touching the host's messages. */
 export function upsertWorkingSetMessageTailDelta(messages, deltaText) {
     if (!Array.isArray(messages))
         return false;
-    let index = -1;
-    for (let i = 0; i < messages.length; i++) {
-        if (wsMessageText(messages[i]).includes(WORKING_SET_FRAME_OPEN)) {
-            index = i;
-            break;
-        }
-    }
-    if (index !== -1) {
-        if (wsMessageText(messages[index]) === deltaText)
-            return false;
-        messages[index] = wsUserMessage(messages, deltaText);
-        return true;
-    }
-    messages.push(wsUserMessage(messages, deltaText));
+    const index = messages.findIndex(wsIsOwnMessage);
+    if (index !== -1 &&
+        index === messages.length - 1 &&
+        wsMessageText(messages[index]) === deltaText)
+        return false;
+    const message = Object.assign(wsUserMessage(messages, deltaText), {
+        id: WS_OWN_MESSAGE_ID
+    });
+    if (index !== -1)
+        messages.splice(index, 1);
+    messages.push(message);
     return true;
 }
 function wsRegex(pattern) {
@@ -5059,13 +5058,18 @@ function sessionOwnClaim(parent, sessionId) {
     return taskId ? { taskId, status: asString(entry.status) } : undefined;
 }
 function isSyntheticFallbackEventId(eventId) {
-    // The producer template is `<harness>:<event>:fallback:<hash>`. Anchor the
-    // marker to that segment so a host id that merely contains `:fallback:`
-    // elsewhere is not misclassified as synthetic.
+    // The producer template is `<harness>:<event>:fallback:<16-hex sha256>`
+    // (plugins/opencode/cli-hook.mjs). Anchor the marker to that segment AND
+    // validate the whole shape: an id that merely resembles the template is a
+    // host id, and must be recorded like any other.
     if (typeof eventId !== 'string')
         return false;
     const parts = eventId.split(':');
-    return parts.length === 4 && parts[2] === 'fallback';
+    return (parts.length === 4 &&
+        parts[0] !== '' &&
+        parts[1] !== '' &&
+        parts[2] === 'fallback' &&
+        /^[0-9a-f]{16}$/.test(parts[3]));
 }
 function wsRememberEvent(state, eventId) {
     if (!eventId || !wsText(eventId, 256) || isSyntheticFallbackEventId(eventId))
@@ -6029,26 +6033,102 @@ let openCodeSessionStream = false;
  * retry gets the rules.
  */
 const pendingPrefetchDeliveries = new Map();
+/** A sessionless touch groups under a symbol, so a real session named
+ *  `__default__` can never share (and evict) its entries. */
+const SESSIONLESS_PENDING_KEY = Symbol('sessionless');
+/** Insertion order of each session's pending keys: per-insert cost is
+ *  O(evicted), never a rescan of the whole pool. */
+const pendingPrefetchKeysBySession = new Map();
 /** Bound like its neighbours: a dropped confirm must not grow it forever. */
 const PENDING_PREFETCH_MAX = 64;
+/** Aggregate ceiling: a process that lives through many session IDs must
+ *  not grow the pool forever when touches go unconfirmed. Eviction takes
+ *  from the session holding the most entries, so a quiet session's single
+ *  undelivered recall survives a busy session's flood. */
+const PENDING_PREFETCH_TOTAL_MAX = 512;
+/** New touches refused because every session held only its last entry. */
+let pendingPrefetchRefusals = 0;
+/** The session a pending touch belongs to; a sessionless touch is its own. */
+function pendingSessionId(session) {
+    return session.session_id ?? SESSIONLESS_PENDING_KEY;
+}
+/** Indexes one already-stored pending key under its session. */
+function indexPendingKey(key, sid) {
+    let keys = pendingPrefetchKeysBySession.get(sid);
+    if (keys === undefined) {
+        keys = new Set();
+        pendingPrefetchKeysBySession.set(sid, keys);
+    }
+    keys.add(key);
+}
+/** Drops one pending touch, keeping the per-session index exact. */
+function deletePendingPrefetch(key) {
+    const entry = pendingPrefetchDeliveries.get(key);
+    if (entry === undefined)
+        return;
+    pendingPrefetchDeliveries.delete(key);
+    const keys = pendingPrefetchKeysBySession.get(pendingSessionId(entry.session));
+    if (keys === undefined)
+        return;
+    keys.delete(key);
+    if (keys.size === 0)
+        pendingPrefetchKeysBySession.delete(pendingSessionId(entry.session));
+}
+function clearPendingPrefetch() {
+    pendingPrefetchDeliveries.clear();
+    pendingPrefetchKeysBySession.clear();
+}
 /** Drops the pending touches recorded by one session; another session's
  *  entries belong to its own context and must survive this reset. */
 function clearPendingPrefetchForSession(sessionId) {
-    const sid = sessionId ?? '__default__';
-    for (const [key, entry] of pendingPrefetchDeliveries) {
-        if ((entry.session.session_id ?? '__default__') === sid)
-            pendingPrefetchDeliveries.delete(key);
-    }
+    const keys = pendingPrefetchKeysBySession.get(sessionId ?? SESSIONLESS_PENDING_KEY);
+    if (keys === undefined)
+        return;
+    for (const key of [...keys])
+        deletePendingPrefetch(key);
 }
 function setPendingPrefetch(key, entry) {
-    // Re-insert so the entry is the newest, then evict the oldest insertions.
-    pendingPrefetchDeliveries.delete(key);
+    // Re-insert so the entry is the newest. The per-session index keeps both
+    // bounds O(evicted): nothing here rescans the pool.
+    deletePendingPrefetch(key);
     pendingPrefetchDeliveries.set(key, entry);
-    while (pendingPrefetchDeliveries.size > PENDING_PREFETCH_MAX) {
-        const oldest = pendingPrefetchDeliveries.keys().next().value;
-        if (oldest === undefined)
+    const sid = pendingSessionId(entry.session);
+    indexPendingKey(key, sid);
+    // Per-session bound: evict this session's oldest until the invariant
+    // holds; a single pass would leave an oversize prestate oversize.
+    const own = pendingPrefetchKeysBySession.get(sid);
+    while (own !== undefined && own.size > PENDING_PREFETCH_MAX) {
+        const oldest = own.values().next().value;
+        if (oldest === undefined || oldest === key)
             break;
-        pendingPrefetchDeliveries.delete(oldest);
+        deletePendingPrefetch(oldest);
+    }
+    // Aggregate ceiling: evict from the session holding the most entries so a
+    // quiet session's single undelivered recall survives a busy session's
+    // flood. Never evict any session's last remaining entry; if every other
+    // session is already at its last entry, refuse the incoming insert.
+    while (pendingPrefetchDeliveries.size > PENDING_PREFETCH_TOTAL_MAX) {
+        let victimSid;
+        let victimCount = 1;
+        for (const [entrySid, keys] of pendingPrefetchKeysBySession) {
+            if (keys.size <= 1)
+                continue;
+            if (keys.size > victimCount) {
+                victimSid = entrySid;
+                victimCount = keys.size;
+            }
+        }
+        const victimKey = victimSid === undefined
+            ? undefined
+            : pendingPrefetchKeysBySession.get(victimSid)?.values().next().value;
+        if (victimKey === undefined) {
+            // No session holds a spare entry: drop the just-inserted key so the
+            // aggregate bound holds without evicting any session's last recall.
+            deletePendingPrefetch(key);
+            pendingPrefetchRefusals++;
+            break;
+        }
+        deletePendingPrefetch(victimKey);
     }
 }
 /**
@@ -6495,7 +6575,7 @@ function takePending(namespace, recalls) {
         const entry = pendingPrefetchDeliveries.get(key);
         if (entry === undefined || request === undefined)
             continue;
-        pendingPrefetchDeliveries.delete(key);
+        deletePendingPrefetch(key);
         taken.push({ ...entry, request });
     }
     return taken;
@@ -6974,7 +7054,7 @@ function trackNativeTaskToolCall(toolName, payloadArgs, outerInput, worktreeHint
     if (MEMORY_MUTATION_TOOLS.has(toolName)) {
         cachedTaskInjection.clear();
         // The memories a pending touch would re-deliver may be gone: start over.
-        pendingPrefetchDeliveries.clear();
+        clearPendingPrefetch();
         return;
     }
     if (toolName === 'neurostrata_task_complete') {
@@ -7054,7 +7134,8 @@ export function resetState() {
     mutationsSinceNote = 0;
     mutationsByScope.clear();
     cachedTaskInjection.clear();
-    pendingPrefetchDeliveries.clear();
+    clearPendingPrefetch();
+    pendingPrefetchRefusals = 0;
     beforeHandledTouches.clear();
     openCodeSessionStream = false;
     sessionParents.clear();
@@ -7089,6 +7170,30 @@ let advisoryLastShown = 0;
 /** Undelivered file-touch entries the plugin still holds. */
 export function pendingPrefetchCountForTesting() {
     return pendingPrefetchDeliveries.size;
+}
+/** Undelivered entries held for one session (symbol bucket for sessionless). */
+export function pendingPrefetchCountForSessionForTesting(sessionId) {
+    return (pendingPrefetchKeysBySession.get(sessionId ?? SESSIONLESS_PENDING_KEY)
+        ?.size ?? 0);
+}
+/** New touches refused because every session held only its last entry. */
+export function pendingPrefetchRefusalCountForTesting() {
+    return pendingPrefetchRefusals;
+}
+/** The pool's bounds, so tests derive from them instead of hardcoding. */
+export function pendingPrefetchLimitsForTesting() {
+    return { perSession: PENDING_PREFETCH_MAX, total: PENDING_PREFETCH_TOTAL_MAX };
+}
+/** Test-only: seeds an oversize prestate through the same index the live
+ *  pool uses, so the next insert must restore the invariant. */
+export function seedOversizePendingPrefetchForTesting(sessionId, count) {
+    for (let i = 0; i < count; i++) {
+        const key = `seed:${sessionId}:${i}`;
+        const entry = { session: { session_id: sessionId } };
+        deletePendingPrefetch(key);
+        pendingPrefetchDeliveries.set(key, entry);
+        indexPendingKey(key, pendingSessionId(entry.session));
+    }
 }
 export function resetAdvisoryStateForTesting() {
     advisoryLastShown = 0;
@@ -7309,9 +7414,10 @@ export function resetAllSessionEpochs() {
 }
 /**
  * `session.hook("context")` handler. Reads `.NeuroStrata/active_session.json`
- * from the project root; when an active task exists and its baseline has not
- * been injected this epoch, injects `[NeuroStrata Active Context] ...` once.
- * Same-epoch repeat calls leave the event untouched.
+ * from the project root. An event with `system` and `messages` lists (OpenCode)
+ * gets the Golden Rules and the `[NeuroStrata Active Context]` frame on every
+ * call, because the host rebuilds both lists for each model call. Any other
+ * event gets the frame only when it changed.
  */
 export async function sessionContextHandler(event, config) {
     const sessionId = asString(event?.sessionID ?? event?.session_id);
@@ -7334,12 +7440,12 @@ export async function sessionContextHandler(event, config) {
         return;
     try {
         const cycle = await runWorkingSetContextCycle(scope);
-        if (!cycle.changed)
-            return;
         let deliveredState = null;
         let deliveredGoldenFingerprint = null;
         let deliveredFrameFingerprint = null;
         if (Array.isArray(event.system) && Array.isArray(event.messages)) {
+            // OpenCode builds both lists anew for each model call, so the rules and
+            // the frame go into every call. An unchanged call folds no messages.
             const state = await loadWorkingSet(scope);
             // The cycle reloads the parent after loading state; a parent field that
             // changed in between must not leave us rendering from the stale capture.
@@ -7352,14 +7458,16 @@ export async function sessionContextHandler(event, config) {
                 omitImmortalRules: true
             });
             const tier0Changed = upsertWorkingSetSystemPrefix(event.system, tier0.text);
-            event.messages = projectWorkingSetMessages(event.messages, state).messages;
+            if (cycle.changed)
+                event.messages = projectWorkingSetMessages(event.messages, state).messages;
             upsertWorkingSetMessageTailDelta(event.messages, delta.text);
             // Persist the golden mark only when this call demonstrably delivered the
             // tier-0 text that carries the golden rules. A no-op tier-0 insertion must
             // not record delivery that did not happen (V2 never delivers the full
             // frame; only tier0 carries golden rules). A manifest-only tier-0 (over
-            // cap) omits rule text, so do not persist a full golden mark for it.
-            if (tier0Changed && !tier0.manifestOnly) {
+            // cap) omits rule text, so do not persist a full golden mark for it. An
+            // unchanged frame was recorded by the call that sent it first.
+            if (cycle.changed && tier0Changed && !tier0.manifestOnly) {
                 deliveredState = state;
                 // Bind to the exact delivered tier-0 text (not full-frame/reloaded).
                 deliveredGoldenFingerprint = tier0.goldenFingerprint;
@@ -7370,6 +7478,8 @@ export async function sessionContextHandler(event, config) {
             }
         }
         else {
+            if (!cycle.changed)
+                return;
             if (!Array.isArray(event.context) &&
                 typeof event.content !== 'string' &&
                 typeof event.additionalContext !== 'string') {
@@ -8334,8 +8444,8 @@ export async function initialize(ctx) {
     // on each ctx.tool.hook call and expect execute.before as the last registered hook).
     await registerHook('execute.after', executeAfterHandler);
     await registerHook('execute.before', executeBeforeHandler);
-    // OpenCode V2 session hooks: context injects the active-task baseline once per
-    // epoch; compaction bumps the epoch so the next context hook re-injects it.
+    // OpenCode V2 session hooks: context adds the rules and the frame to every
+    // model call; compaction starts a new epoch.
     if (typeof ctx?.session?.hook === 'function') {
         ctx.session.hook('context', (event) => sessionContextHandler(event, config));
         ctx.session.hook('compaction', (event) => sessionCompactionHandler(event, config));

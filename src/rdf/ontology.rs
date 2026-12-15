@@ -122,9 +122,17 @@ impl DomainVocabulary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VocabularySelectionError {
     UnknownDomain(String),
-    BudgetExhausted { visited: usize, max_nodes: usize },
+    BudgetExhausted {
+        visited: usize,
+        max_nodes: usize,
+    },
     EmptyVocabulary(String),
+    // Never constructed in-tree (rustc dead_code confirms); kept for an
+    // exhaustive public error surface, and `map_vocab_error` in
+    // src/rdf/ingest.rs maps them. The attribute suppresses that warning.
+    #[allow(dead_code)]
     MalformedIri(String),
+    #[allow(dead_code)]
     UnknownDatatype(String),
 }
 
@@ -888,6 +896,7 @@ impl OntologyIndex {
     }
 
     /// Get all broader concepts (ancestors) for a concept, excluding the concept itself.
+    #[allow(dead_code)] // Exercised by unit tests; part of the query surface.
     pub fn concept_broader_of(&self, slug: &str) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         let mut queue = VecDeque::new();
@@ -912,6 +921,7 @@ impl OntologyIndex {
     }
 
     /// Get all narrower concepts (descendants) for a concept, excluding the concept itself.
+    #[allow(dead_code)] // Exercised by unit tests; part of the query surface.
     pub fn concept_narrower_of(&self, slug: &str) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         let mut queue = VecDeque::new();
@@ -1515,11 +1525,8 @@ impl OntologyIndex {
         let memory_type = payload.memory_type.clone();
         for shape in &self.shacl_shapes {
             // Match shape to memory_type via targetClass (ns:Rule, ns:Procedure, ns:Task, etc.)
-            let shape_match = shape.target_class.as_deref().map_or(false, |tc| {
-                let tail = tc
-                    .rsplit(|c| c == '/' || c == '#' || c == ':')
-                    .next()
-                    .unwrap_or(tc);
+            let shape_match = shape.target_class.as_deref().is_some_and(|tc| {
+                let tail = tc.rsplit(['/', '#', ':']).next().unwrap_or(tc);
                 memory_type == tail || memory_type.eq_ignore_ascii_case(tail)
             });
 
@@ -1530,7 +1537,7 @@ impl OntologyIndex {
             if shape
                 .target_class
                 .as_deref()
-                .map_or(false, |tc| tc.ends_with("Memory"))
+                .is_some_and(|tc| tc.ends_with("Memory"))
                 || shape_match
             {
                 for (path, _) in &shape.property_constraints {
@@ -1856,7 +1863,7 @@ fn parse_retract_triples(retract: &[String]) -> Result<Vec<oxrdf::Triple>, Ontol
 
 fn triples_to_turtle(triples: &[oxrdf::Triple]) -> Result<String, OntologyPlanError> {
     let mut sorted = triples.to_vec();
-    sorted.sort_by(|a, b| nt_triple(a).cmp(&nt_triple(b)));
+    sorted.sort_by_key(nt_triple);
     sorted.dedup_by(|a, b| nt_triple(a) == nt_triple(b));
     let mut writer = oxttl::TurtleSerializer::new().for_writer(Vec::new());
     for t in &sorted {
@@ -1928,12 +1935,33 @@ fn certified_closure_with_limit(
             ReasoningProfile::OwlRl,
         )
         .map_err(|e| OntologyPlanError::Reasoning(e.to_string()))?;
-    if cert.truncated {
-        return Err(OntologyPlanError::Reasoning(
-            "OWL-RL materialization truncated: closure incomplete".to_string(),
-        ));
+    certify_closure(cert)
+}
+
+/// Consumer-side gate: a certificate carrying either explicit truncation
+/// signal must never escape `certified_closure_with_limit` as a success.
+fn certify_closure(
+    cert: MaterializationCertificate,
+) -> Result<MaterializationCertificate, OntologyPlanError> {
+    if let Some(err) = closure_truncation_error(&cert) {
+        return Err(err);
     }
     Ok(cert)
+}
+
+/// Fail-closed truncation guard for a certified closure.
+///
+/// The producer currently folds an exhausted audit-work budget into
+/// `truncated`, but both explicit flags are checked so a future split of the
+/// signals cannot silently fail open.
+fn closure_truncation_error(cert: &MaterializationCertificate) -> Option<OntologyPlanError> {
+    if cert.truncated || cert.audit_work_budget_exhausted {
+        Some(OntologyPlanError::Reasoning(
+            "OWL-RL materialization truncated: closure incomplete".to_string(),
+        ))
+    } else {
+        None
+    }
 }
 
 fn shacl_summaries(
@@ -1957,9 +1985,9 @@ fn shacl_summaries(
     Ok((report.conforms, violations))
 }
 
-fn subject_iri(s: &oxrdf::Subject) -> Option<String> {
+fn subject_iri(s: &oxrdf::NamedOrBlankNode) -> Option<String> {
     match s {
-        oxrdf::Subject::NamedNode(n) => Some(n.as_str().to_string()),
+        oxrdf::NamedOrBlankNode::NamedNode(n) => Some(n.as_str().to_string()),
         _ => None,
     }
 }
@@ -2293,6 +2321,60 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn cert_with_flags(
+        truncated: bool,
+        audit_work_budget_exhausted: bool,
+    ) -> MaterializationCertificate {
+        MaterializationCertificate {
+            inferred_triples: Vec::new(),
+            certificate: crate::rdf::reasoning::DerivationCertificate::default(),
+            inference_graph: String::new(),
+            inferred_nquads: Vec::new(),
+            rdf_star_annotations: Vec::new(),
+            truncated,
+            audit_work_budget_exhausted,
+        }
+    }
+
+    #[test]
+    fn truncation_guard_fails_closed_on_each_explicit_flag() {
+        // #718 P1-1 residual: the guard must key on the explicit certificate
+        // flags, not on the inferred-cap error path. Each flag is driven alone
+        // and the exact consumer message is asserted.
+        const EXACT: &str = "OWL-RL materialization truncated: closure incomplete";
+
+        match certify_closure(cert_with_flags(true, false)) {
+            Err(OntologyPlanError::Reasoning(msg)) => assert_eq!(msg, EXACT),
+            Err(other) => panic!("truncated=true must return a Reasoning error, got {other:?}"),
+            Ok(cert) => panic!(
+                "truncated=true must fail closed, got Ok(truncated={}, audit={})",
+                cert.truncated, cert.audit_work_budget_exhausted
+            ),
+        }
+        match certify_closure(cert_with_flags(false, true)) {
+            Err(OntologyPlanError::Reasoning(msg)) => assert_eq!(msg, EXACT),
+            Err(other) => panic!(
+                "audit_work_budget_exhausted=true must return a Reasoning error, got {other:?}"
+            ),
+            Ok(cert) => panic!(
+                "audit_work_budget_exhausted=true must fail closed, got Ok(truncated={}, audit={})",
+                cert.truncated, cert.audit_work_budget_exhausted
+            ),
+        }
+        let complete = certify_closure(cert_with_flags(false, false))
+            .expect("a complete closure must pass the guard");
+        assert!(!complete.truncated && !complete.audit_work_budget_exhausted);
+        // Dual flag: still exactly one Reasoning error.
+        match certify_closure(cert_with_flags(true, true)) {
+            Err(OntologyPlanError::Reasoning(msg)) => assert_eq!(msg, EXACT),
+            Err(other) => panic!("dual flag must return a Reasoning error, got {other:?}"),
+            Ok(cert) => panic!(
+                "dual flag must fail closed, got Ok(truncated={}, audit={})",
+                cert.truncated, cert.audit_work_budget_exhausted
+            ),
+        }
+    }
+
     #[test]
     fn certified_closure_rejects_truncated_materialization() {
         // A functional-property group of 5,000 values would drive ~12.5M
@@ -2317,6 +2399,35 @@ mod tests {
                 assert!(msg.contains("inferred triple count"), "{msg}")
             }
             other => panic!("expected Reasoning cross-product rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn certified_closure_with_limit_rejects_truncated_closure_with_exact_message() {
+        // A symmetric property over 120 edges infers 120 triples. With a cap of
+        // 32 the bounded selector returns a flag-truncated certificate instead
+        // of an error, so this drives the real consumer rather than the guard
+        // helper. The consumer must convert it into the exact rejection.
+        let p = oxrdf::NamedNode::new_unchecked("http://ex.org/p");
+        let rdf_type =
+            oxrdf::NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+        let owl_symmetric =
+            oxrdf::NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#SymmetricProperty");
+        let mut base = vec![oxrdf::Triple::new(p.clone(), rdf_type, owl_symmetric)];
+        for i in 0..120usize {
+            base.push(oxrdf::Triple::new(
+                oxrdf::NamedNode::new_unchecked(format!("http://ex.org/s{i}")),
+                p.clone(),
+                oxrdf::NamedNode::new_unchecked(format!("http://ex.org/o{i}")),
+            ));
+        }
+        let err = certified_closure_with_limit(&base, "test/consumer-truncation", 32)
+            .expect_err("a flag-truncated certificate must never escape as success");
+        match err {
+            OntologyPlanError::Reasoning(msg) => {
+                assert_eq!(msg, "OWL-RL materialization truncated: closure incomplete")
+            }
+            other => panic!("expected exact truncation rejection, got {other:?}"),
         }
     }
 
@@ -3228,6 +3339,37 @@ ns:CustomRuleDomainShape a sh:NodeShape ;
     }
 
     #[test]
+    fn validate_strict_post_image_gates_on_custom_w3c_shape() {
+        // #707 P1-3: production-wiring test — custom shapes must gate the strict
+        // post-image path (the actual write gate), not only shacl_validate().
+        let mut idx = OntologyIndex::from_entries(Vec::new());
+        idx.load_shacl_shapes(
+            r#"
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ns: <https://neurostrata.org/vocab#> .
+ns:CustomRuleDomainShape a sh:NodeShape ;
+    sh:targetClass ns:Rule ;
+    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "custom domain required" ] .
+"#,
+        )
+        .expect("shapes load");
+        let payload = MemoryPayload {
+            content: "rule body".to_string(),
+            user_id: "u1".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: "".to_string(),
+            location_lines: "".to_string(),
+            metadata: serde_json::json!({"source": "owner", "enforcement": "ENFORCED"}),
+        };
+        let v = idx.validate_strict_post_image(&payload);
+        assert!(
+            v.iter().any(|x| x.why.contains("custom domain required")),
+            "strict post-image (production gate) must reject custom-shape violation: {v:?}"
+        );
+    }
+
+    #[test]
     fn shacl_validate_custom_shape_e2e_dedups_same_field_different_reason() {
         let mut idx = OntologyIndex::from_entries(Vec::new());
         idx.load_shacl_shapes(
@@ -3260,15 +3402,11 @@ ns:CustomRuleDomainShape a sh:NodeShape ;
             .collect();
         // distinct same-field+different-why retained (AND-merge, not OR-collapse)
         assert!(
-            domain_reasons
-                .iter()
-                .any(|w| *w == "custom domain required"),
+            domain_reasons.contains(&"custom domain required"),
             "first reason missing: {domain_reasons:?}"
         );
         assert!(
-            domain_reasons
-                .iter()
-                .any(|w| *w == "custom domain required (second)"),
+            domain_reasons.contains(&"custom domain required (second)"),
             "second distinct reason missing: {domain_reasons:?}"
         );
         // no exact duplicate (same field+same why) doubled

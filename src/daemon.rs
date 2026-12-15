@@ -21,6 +21,15 @@ use tokio::sync::oneshot;
 /// process-scoped temp directory, so a test binary never reads, creates, or
 /// deletes the operator's real `~/.config/neurostrata/daemon.token`.
 fn token_config_dir() -> PathBuf {
+    // The per-thread test override must win over the process-wide env var:
+    // otherwise a developer shell (or CI) that exports NEUROSTRATA_TOKEN_DIR
+    // silently defeats the isolation that tests relying on it assume.
+    #[cfg(test)]
+    {
+        if let Some(dir) = TEST_TOKEN_DIR_OVERRIDE.with(|dir| dir.borrow().clone()) {
+            return dir;
+        }
+    }
     if let Ok(val) = std::env::var("NEUROSTRATA_TOKEN_DIR") {
         if !val.trim().is_empty() {
             return PathBuf::from(val);
@@ -47,8 +56,50 @@ pub(crate) fn token_path() -> PathBuf {
     token_config_dir().join("daemon.token")
 }
 
+/// The operator token file's full path (DR-5): the second credential the
+/// destructive routes require, and the secret the session-attestation subkey
+/// is derived from (#766). One source of truth for the daemon and the tests
+/// that read or replace it.
+pub(crate) fn operator_token_path() -> PathBuf {
+    token_config_dir().join("operator.token")
+}
+
 #[cfg(test)]
 static TEST_TOKEN_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+// A per-thread token directory for tests that must make a credential
+// deliberately unusable (a directory at the token path, an empty file).
+// Mutating the process-wide test token dir for that would race every other
+// test in the binary that mints or verifies an attestation; the override
+// confines the damage to the calling thread and is cleared on return.
+#[cfg(test)]
+thread_local! {
+    static TEST_TOKEN_DIR_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with this thread's token directory pointed at a fresh temp dir.
+/// Nothing outside the thread sees it, and the directory is removed (and the
+/// override cleared) on return, including on panic. Sync tests only: the
+/// override lives on the thread that sets it.
+#[cfg(test)]
+pub(crate) fn with_isolated_token_dir<T>(f: impl FnOnce(&Path) -> T) -> T {
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_TOKEN_DIR_OVERRIDE.with(|dir| *dir.borrow_mut() = None);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "neurostrata-test-token-isolated-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create isolated token dir");
+    TEST_TOKEN_DIR_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(dir.clone()));
+    let _restore = Restore(dir.clone());
+    f(&dir)
+}
 
 /// A fresh token: two v4 UUIDs' raw bytes, hex-encoded (64 chars) --
 /// ~244 bits of CSPRNG entropy (122 per UUID after the version and
@@ -153,8 +204,17 @@ pub(crate) fn load_or_create_daemon_token() -> String {
 /// the operator token is a second file, not a second factor. Same-UID
 /// local processes remain trusted by design (loopback architecture).
 pub(crate) fn load_or_create_operator_token() -> String {
-    load_or_create_token_file(&token_config_dir().join("operator.token"))
+    load_or_create_token_file(&operator_token_path())
 }
+
+/// Read the operator token without creating it. The session-attestation
+/// verify path must use this: creating a fresh secret during verification
+/// could never reproduce an existing MAC and would silently retry forever,
+/// whereas a missing/empty/unreadable file must simply fail closed (#766).
+pub(crate) fn read_operator_token() -> Option<String> {
+    read_token_file("operator.token")
+}
+
 /// Read a token file's contents for a client: the trimmed value, or None
 /// when no usable token is there. Creation is the daemon's job; clients
 /// only read.
@@ -274,6 +334,48 @@ fn unauthorized() -> axum::response::Response {
              daemon.token and operator.token there, and restart (they are regenerated)",
         ))
         .unwrap()
+}
+
+/// Tags store work done by an HTTP route with the route's pattern, so a held
+/// store turn names the route that holds it. The raw path stays out: the tag
+/// is shown to other callers, and a path may carry ids. /mcp re-tags per tool.
+async fn store_caller_middleware(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let route = req.extensions().get::<axum::extract::MatchedPath>();
+    let tag = format!("http:{}", route.map_or("(no route)", |r| r.as_str()));
+    crate::store::ladybug::with_store_caller(tag, None, next.run(req)).await
+}
+
+#[cfg(test)]
+mod store_caller_middleware_tests {
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn a_routed_request_is_tagged_with_its_route_pattern() {
+        let app = axum::Router::new()
+            .route(
+                "/probe/{id}",
+                axum::routing::get(|| async {
+                    crate::store::ladybug::current_store_caller()
+                        .map_or_else(|| "untagged".to_string(), |c| c.full())
+                }),
+            )
+            .layer(axum::middleware::from_fn(super::store_caller_middleware));
+        let response = app
+            .oneshot(
+                axum::http::Request::get("/probe/7")
+                    .body(axum::body::Body::empty())
+                    .expect("a request"),
+            )
+            .await
+            .expect("a response");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("a body");
+        assert_eq!(String::from_utf8_lossy(&body), "http:/probe/{id}");
+    }
 }
 
 /// Axum middleware that decides whether a caller may use the daemon at
@@ -605,7 +707,7 @@ fn register_default_subscribers(
     let replay_store = vector_store.clone();
     let replay_bus = Arc::clone(bus);
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(async move {
+        handle.spawn(crate::store::ladybug::in_background("completion-replay", async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -638,7 +740,7 @@ fn register_default_subscribers(
                     activation.pending
                 );
             }
-        });
+        }));
     } else {
         tracing::warn!(
             "no current tokio runtime; skipping startup recovery loop (pending completion events will not be replayed in this process)"
@@ -1074,30 +1176,25 @@ fn wire_mesh_publish(
         }
     }
     let store_for_drain = vector_store.clone();
-    tokio::spawn(mesh_drain_loop(
-        project_root.clone(),
-        wake,
-        store_for_drain,
-        bus.clone(),
+    tokio::spawn(crate::store::ladybug::in_background(
+        "mesh-drain",
+        mesh_drain_loop(project_root.clone(), wake, store_for_drain, bus.clone()),
     ));
 
     // Session start (spec §Triggers): ONE best-effort pull + validation,
     // never blocking startup beyond a 5s timeout and never crashing it.
-    tokio::spawn(session_start_mesh_pull(
-        project_root.clone(),
-        vector_store.clone(),
-        embedder.clone(),
+    tokio::spawn(crate::store::ladybug::in_background(
+        "mesh-pull",
+        session_start_mesh_pull(project_root.clone(), vector_store.clone(), embedder.clone()),
     ));
 
     // Consented periodic fetch (spec §Triggers: "optionally consented
     // periodic fetch"): only runs when the mesh manifest's policy opts in
     // (`policy.auto_pull_interval_secs`), never on a bare timer otherwise.
     if let Some(interval) = auto_pull_interval(&mesh_dir) {
-        tokio::spawn(periodic_mesh_pull(
-            project_root,
-            interval,
-            vector_store,
-            embedder,
+        tokio::spawn(crate::store::ladybug::in_background(
+            "mesh-pull",
+            periodic_mesh_pull(project_root, interval, vector_store, embedder),
         ));
     } else {
         tracing::debug!("mesh policy has no auto_pull_interval_secs — no periodic pull scheduled");
@@ -1470,7 +1567,10 @@ pub(crate) async fn start_daemon_on(
 
     // Spawn the watch event loop with its own shutdown channel
     let (watch_shutdown_tx, watch_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let watch_handle = tokio::spawn(watch_service.run(watch_shutdown_rx));
+    let watch_handle = tokio::spawn(crate::store::ladybug::in_background(
+        "watch",
+        watch_service.run(watch_shutdown_rx),
+    ));
 
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
@@ -1514,7 +1614,8 @@ pub(crate) async fn start_daemon_on(
         .route("/ingest/watch/status", get(handle_ingest_watch_status))
         .route("/ingest/watch/unwatch", post(handle_ingest_watch_unwatch))
         .with_state(state.clone())
-        .layer(axum::middleware::from_fn_with_state(state, auth_middleware));
+        .layer(axum::middleware::from_fn_with_state(state, auth_middleware))
+        .layer(axum::middleware::from_fn(store_caller_middleware));
 
     // Bound the loss window for anything that kills us without warning.
     //
@@ -1543,7 +1644,14 @@ pub(crate) async fn start_daemon_on(
     // The memory time series stops on the same signal (see procmem).
     crate::procmem::mark_daemon_process();
     let memory_sampler = crate::procmem::spawn_sampler(periodic_stopped.clone());
-    let periodic = tokio::spawn(async move {
+    // Dropped, and so stopped, when the daemon returns.
+    let mut turn_watch = tokio::task::JoinSet::new();
+    if let Some(store) = crate::traits::VectorStore::as_any(vector_store.as_ref())
+        .downcast_ref::<crate::store::LadybugStore>()
+    {
+        turn_watch.spawn(store.watch_held_turn());
+    }
+    let periodic = async move {
         let mut wait = CHECKPOINT_INTERVAL;
         let mut failures: u32 = 0;
         let mut wal_warned = false;
@@ -1606,7 +1714,8 @@ pub(crate) async fn start_daemon_on(
                 }
             }
         }
-    });
+    };
+    let periodic = tokio::spawn(crate::store::ladybug::in_background("checkpoint", periodic));
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     eprintln!("NeuroStrata Daemon listening on {bind_addr}");
@@ -3278,8 +3387,23 @@ mod tests {
     fn request_authenticated_principal_header_rules() {
         use axum::http::{HeaderMap, HeaderValue};
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Restores on drop, so a panicking assertion cannot leak a privileged
+        // principal into every later test in this process.
+        struct EnvRestore(&'static str, Option<String>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(v) => std::env::set_var(self.0, v),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+
         let prev_principal = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
         let prev_strict = std::env::var("NEUROSTRATA_STRICT_REBAC").ok();
+        let _principal_restore = EnvRestore("NEUROSTRATA_PRINCIPAL", prev_principal);
+        let _strict_restore = EnvRestore("NEUROSTRATA_STRICT_REBAC", prev_strict);
         std::env::remove_var("NEUROSTRATA_STRICT_REBAC");
 
         fn headers(value: Option<&'static str>) -> HeaderMap {
@@ -3321,14 +3445,30 @@ mod tests {
             "alice"
         );
 
-        match prev_principal {
-            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
-            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
-        }
-        match prev_strict {
-            Some(v) => std::env::set_var("NEUROSTRATA_STRICT_REBAC", v),
-            None => std::env::remove_var("NEUROSTRATA_STRICT_REBAC"),
-        }
+        // The session principal is a transport claim like any other: only an
+        // admin-authenticated base may delegate it, and a non-admin base that
+        // sends a session id stays itself. The event body's session_id never
+        // participates in this decision.
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "anonymous");
+        assert_eq!(
+            super::request_authenticated_principal(&headers(Some("ses-victim"))),
+            "anonymous",
+            "a non-admin base cannot name a session principal via the header"
+        );
+        // A second non-admin base: delegation is admin-only, not
+        // "everything except anonymous".
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "owner");
+        assert_eq!(
+            super::request_authenticated_principal(&headers(Some("ses-victim"))),
+            "owner",
+            "a non-admin owner base cannot name a session principal via the header"
+        );
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
+        assert_eq!(
+            super::request_authenticated_principal(&headers(Some("ses-victim"))),
+            "ses-victim",
+            "admin delegation may name a session principal"
+        );
     }
 
     /// `/cli/root` takes a caller path, so it is held to the same policy as
@@ -3621,6 +3761,15 @@ mod tests {
     impl crate::traits::VectorStore for RecordingStore {
         async fn init(&self, _namespace: &str) -> anyhow::Result<()> {
             Ok(())
+        }
+        async fn active_generation_snapshot(
+            &self,
+            _namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            // This double models no ingestion generations at all, so the
+            // applicable answer is an explicit empty snapshot ("checked,
+            // none") -- not a synthesized version-0 row.
+            Ok(Vec::new())
         }
         async fn upsert(
             &self,
@@ -5522,6 +5671,113 @@ mod tests {
         .into_response();
         assert_eq!(reply.status(), axum::http::StatusCode::OK);
         assert!(!state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
+    }
+
+    /// #766 P2-2: the route derives the principal from the transport only.
+    /// The body names a session that holds a live claim, but the caller is
+    /// anonymous with no session-file evidence: if the handler read the
+    /// body's `session_id` as the principal, the claim would be ended. It
+    /// must be refused and the claim left live.
+    #[tokio::test]
+    async fn session_event_route_ignores_body_session_id_for_the_principal() {
+        use axum::response::IntoResponse;
+
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct EnvRestore(Option<String>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
+                    None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
+                }
+            }
+        }
+        let _restore = EnvRestore(std::env::var("NEUROSTRATA_PRINCIPAL").ok());
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "anonymous");
+
+        let root = scratch_root("session-event-body-principal");
+        std::fs::create_dir_all(&root).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let db_dir = root.join("db");
+        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(&db_dir, 8).expect("open LadybugStore"),
+        );
+        store.init("global").await.unwrap();
+        store.init("NS").await.unwrap();
+        let emb: Arc<dyn crate::traits::Embedder> = Arc::new(StubEmbedder { dimensions: 8 });
+        crate::registry::cache_project_root(&store, Some(&emb), "NS", &root_s).await;
+
+        // One in-progress task held by the session the body will name.
+        let at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let mut task = serde_json::Map::new();
+        task.insert("status".into(), serde_json::json!("in_progress"));
+        task.insert("updated_at".into(), serde_json::json!(at));
+        let claim = crate::task::claim::Claim {
+            holder: crate::task::claim::Holder {
+                session_id: "ses-victim".into(),
+                agent_id: None,
+            },
+            worktree: Some(root_s.clone()),
+            branch: None,
+            claimed_at: Some(at.clone()),
+            seen_at: Some(at.clone()),
+            ended: None,
+            history: vec![],
+            legacy: false,
+            corrupt_downgraded: false,
+        };
+        crate::task::claim::write_claim(&mut task, &claim, Some("agent"));
+        let vector = emb.embed("t-victim").await.unwrap();
+        store
+            .upsert(
+                "NS",
+                "t-victim",
+                vector,
+                crate::traits::MemoryPayload {
+                    content: "title of t-victim".into(),
+                    user_id: "tester".into(),
+                    memory_type: "task".into(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({ "task": serde_json::Value::Object(task) }),
+                },
+            )
+            .await
+            .unwrap();
+
+        let state = state_with_store(&root, vec![], store.clone()).await;
+        let body = serde_json::json!({
+            "namespace": "NS", "session_id": "ses-victim", "folder": root_s, "kind": "end"
+        });
+        let response =
+            handle_http_session_event(State(state), axum::http::HeaderMap::new(), Json(body))
+                .await
+                .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        // The identity gate, not the evidence gate, is what refuses here: the
+        // caller is anonymous, so even a held claim named by the body cannot
+        // be ended. A body-selected principal would pass this gate.
+        assert_eq!(
+            reply["skipped"],
+            serde_json::json!("caller is not authorized to end this session"),
+            "{reply}"
+        );
+        let (_, payload) = store
+            .get("NS", "t-victim")
+            .await
+            .unwrap()
+            .expect("task row");
+        let stored = crate::task::claim::read_claim(&payload.metadata["task"]).expect("claim");
+        assert_eq!(stored.holder.session_id, "ses-victim");
+        assert!(
+            stored.ended.is_none(),
+            "the body's session_id must not have selected the principal: {stored:?}"
+        );
     }
 
     /// F-10 wiring pin: `auth_middleware` creates the memory guard for

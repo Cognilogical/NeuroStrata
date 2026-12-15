@@ -9,6 +9,16 @@
 pub struct PrecheckSummary {
     pub declared_targets: Vec<String>,
     pub raw_declared_targets: Vec<String>,
+    /// How many active source pointers the stable snapshot pinned. Zero means
+    /// generation pinning was inapplicable for this namespace (an explicit
+    /// "checked, no active sources"), not that the check was skipped: a store
+    /// that cannot answer the snapshot fails the precheck with an error.
+    pub pinned_sources: usize,
+    /// Digest of the pinned `(source_key, generation, version)` rows, not just
+    /// their count: a same-count source change must still be visible to the
+    /// early-vs-commit census warning. Deterministic within one process
+    /// (`DefaultHasher`), which is the only scope that comparison needs.
+    pub pinned_fingerprint: u64,
 }
 
 /// Full AC4 pass over one namespace before completion: normalize declared
@@ -34,40 +44,42 @@ pub async fn normalize_and_precheck_namespace(
     })?;
     // The AC4 gate must not guess: classifying without the live generation set
     // would let a superseded declaration rebind onto another source's row, so a
-    // failed read blocks instead of falling back (#632). Read active_generations
-    // before and after list() and retry if a concurrent ingest publication
-    // flipped a pointer between the two reads.
-    const MAX_GENERATION_BRACKET_ATTEMPTS: usize = 8;
-    let mut memories = None;
-    let mut active_generations = None;
-    for _ in 0..MAX_GENERATION_BRACKET_ATTEMPTS {
-        let gen_before = store
-            .active_generations(namespace)
-            .await
-            .map_err(|e| e.to_string())?;
-        let rows = store
-            .list(namespace, None, None)
-            .await
-            .map_err(|e| e.to_string())?;
-        let gen_after = store
-            .active_generations(namespace)
-            .await
-            .map_err(|e| e.to_string())?;
-        if gen_before == gen_after {
-            memories = Some(rows);
-            active_generations = Some(gen_after);
-            break;
-        }
-    }
-    let (memories, active_generations) = match (memories, active_generations) {
-        (Some(rows), Some(gens)) => (rows, gens),
-        _ => {
-            return Err(format!(
-                "generation set unstable for namespace '{namespace}': \
-                 active_generations changed across list() after {MAX_GENERATION_BRACKET_ATTEMPTS} attempts"
-            ));
-        }
+    // failed read blocks instead of falling back (#632). Bracket list() with a
+    // row-pinned active-generation snapshot (source_key, active_generation,
+    // publication_version) before and after; the publication version detects an
+    // A→B→A flip that restores the same active generation number.
+    let bracketed = crate::diagnostic::bracket::bracket_generation_rows(
+        store,
+        namespace,
+        crate::diagnostic::bracket::DEFAULT_MAX_ATTEMPTS,
+        crate::diagnostic::bracket::RowReadRetry::FailFast,
+        "",
+        || async move {
+            store
+                .list(namespace, None, None)
+                .await
+                .map_err(|e| e.to_string())
+        },
+    )
+    .await
+    .map_err(|failure| match failure {
+        crate::diagnostic::bracket::BracketFailure::Unstable { max_attempts, .. } => format!(
+            "generation set unstable for namespace '{namespace}': \
+             active_generation_snapshot changed across list() after {max_attempts} attempts"
+        ),
+        crate::diagnostic::bracket::BracketFailure::Snapshot { error, .. }
+        | crate::diagnostic::bracket::BracketFailure::RowRead { error, .. } => error,
+    })?;
+    let memories = bracketed.rows;
+    let pinned_sources = bracketed.pinned.len();
+    let pinned_fingerprint = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bracketed.pinned.hash(&mut hasher);
+        hasher.finish()
     };
+    let active_generations = bracketed.active_generations;
+
     let summary = crate::diagnostic::classify::classify_namespace_targets(
         namespace,
         &memories,
@@ -95,6 +107,8 @@ pub async fn normalize_and_precheck_namespace(
     Ok(PrecheckSummary {
         declared_targets: summary.declared_targets,
         raw_declared_targets: summary.raw_declared_targets,
+        pinned_sources,
+        pinned_fingerprint,
     })
 }
 
@@ -234,6 +248,206 @@ mod tests {
         assert!(
             err.contains("generation set unstable"),
             "expected distinct unstable-generation error, got: {err}"
+        );
+    }
+
+    /// An explicit empty snapshot is an APPLICABLE answer ("checked, none"),
+    /// not a silent skip: the precheck succeeds and reports zero pinned
+    /// sources, so a caller can tell it apart from a store that could not
+    /// answer at all.
+    #[tokio::test]
+    async fn precheck_reports_an_explicit_empty_snapshot_as_inapplicable() {
+        let mock = crate::guard::testkit::MockStore::new();
+        mock.set_active_generation_snapshot_seq(vec![Vec::new(), Vec::new()]);
+        let store: &dyn crate::traits::VectorStore = &mock;
+        let summary = normalize_and_precheck_namespace(store, "ns")
+            .await
+            .expect("an empty snapshot is an answer, not a failure");
+        assert_eq!(
+            summary.pinned_sources, 0,
+            "the summary says the pinning was inapplicable instead of hiding it"
+        );
+        assert_eq!(
+            mock.active_generation_snapshot_seq_remaining(),
+            0,
+            "both bracket reads really happened (the empty answer was not cached or skipped)"
+        );
+    }
+
+    /// The empty answer is a census, not a vacuous pass over an empty world:
+    /// rows exist, yet the store reports no active source pointers, and the
+    /// precheck says "inapplicable" (0) instead of silently skipping.
+    #[tokio::test]
+    async fn precheck_labels_an_empty_snapshot_over_existing_rows_as_inapplicable() {
+        let mock = crate::guard::testkit::MockStore::new();
+        crate::traits::VectorStore::upsert(
+            &mock,
+            "ns",
+            "ns::3::src/hello.rs",
+            vec![0.0; 4],
+            crate::traits::MemoryPayload {
+                content: "ingested row".into(),
+                user_id: "auto-ingestor".into(),
+                memory_type: "code_ast".into(),
+                agent_name: None,
+                location: "src/hello.rs".into(),
+                location_lines: String::new(),
+                metadata: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !crate::traits::VectorStore::list(&mock, "ns", None, None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the namespace really has rows, so the bracket is not empty on the row side"
+        );
+        mock.set_active_generation_snapshot_seq(vec![Vec::new(), Vec::new()]);
+        let store: &dyn crate::traits::VectorStore = &mock;
+        let summary = normalize_and_precheck_namespace(store, "ns")
+            .await
+            .expect("an explicit empty snapshot is inapplicable, not a skip");
+        assert_eq!(
+            summary.pinned_sources, 0,
+            "the caller sees the census, not a hidden skip"
+        );
+    }
+
+    /// The other side of the same distinction: a store that cannot report the
+    /// snapshot blocks the precheck with its error. It must never degrade to
+    /// an empty set, which would pass the bracket vacuously.
+    #[tokio::test]
+    async fn precheck_blocks_when_the_store_cannot_report_the_snapshot() {
+        let mock = crate::guard::testkit::MockStore::new();
+        mock.set_active_generation_snapshot_fails(true);
+        let store: &dyn crate::traits::VectorStore = &mock;
+        let error = normalize_and_precheck_namespace(store, "ns")
+            .await
+            .expect_err("an unanswerable snapshot must block, not pass vacuously");
+        assert!(
+            error.contains("active_generation_snapshot configured to fail"),
+            "the error names the unavailable snapshot: {error}"
+        );
+    }
+
+    /// #664 P2-4: an A→B→A flip that restores the same active generation
+    /// number must NOT pass the bracket. The row-pinned snapshot includes
+    /// publication_version, so the ABA is detected and precheck retries.
+    #[tokio::test]
+    async fn precheck_detects_aba_generation_flip_by_publication_version() {
+        let mock = crate::guard::testkit::MockStore::new();
+        // Same generation number (1) but publication_version changes (A->B->A).
+        // Old set-only bracket would wrongly accept the first pair.
+        mock.set_active_generation_snapshot_seq(vec![
+            vec![("src".to_string(), 1_u64, 1_u64)], // before: A
+            vec![("src".to_string(), 1_u64, 3_u64)], // after:  A' (ABA, version bumped)
+            vec![("src".to_string(), 1_u64, 3_u64)], // retry before: stable
+            vec![("src".to_string(), 1_u64, 3_u64)], // retry after:  stable
+        ]);
+        let store: &dyn crate::traits::VectorStore = &mock;
+        assert!(
+            normalize_and_precheck_namespace(store, "ns").await.is_ok(),
+            "stable snapshot pair must pass after ABA is detected and retried"
+        );
+        // Discriminating: old set-only code would accept on the first pair and
+        // leave 2 scripted snapshots unconsumed. Row-pinned snapshot must retry.
+        assert_eq!(
+            mock.active_generation_snapshot_seq_remaining(),
+            0,
+            "ABA pair must be rejected then retried (all 4 snapshots consumed)"
+        );
+    }
+
+    /// The unscripted MockStore fallback must detect what its version claims:
+    /// an A→B→A flip and a same-set source swap both leave the endpoint tuple
+    /// looking identical, so only a publication-write stamp can expose them.
+    #[tokio::test]
+    async fn mock_snapshot_fallback_detects_endpoint_invisible_aba_and_source_swap() {
+        use std::collections::HashSet;
+        let mock = crate::guard::testkit::MockStore::new();
+        let generations =
+            |rows: &[(String, u64, u64)]| rows.iter().map(|row| row.1).collect::<Vec<_>>();
+
+        mock.set_active_generations(HashSet::from([1]));
+        let first = crate::traits::VectorStore::active_generation_snapshot(&mock, "ns")
+            .await
+            .unwrap();
+        mock.set_active_generations(HashSet::from([2]));
+        mock.set_active_generations(HashSet::from([1]));
+        let after_aba = crate::traits::VectorStore::active_generation_snapshot(&mock, "ns")
+            .await
+            .unwrap();
+        assert_eq!(
+            generations(&first),
+            generations(&after_aba),
+            "the endpoints look identical, which is what makes the version necessary"
+        );
+        assert_ne!(
+            first, after_aba,
+            "an A→B→A flip must change the fallback's publication version"
+        );
+
+        let before_swap = crate::traits::VectorStore::active_generation_snapshot(&mock, "ns")
+            .await
+            .unwrap();
+        mock.set_active_generations(HashSet::from([1]));
+        let after_same_set = crate::traits::VectorStore::active_generation_snapshot(&mock, "ns")
+            .await
+            .unwrap();
+        assert_ne!(
+            before_swap, after_same_set,
+            "a same-set publication write must still change the version"
+        );
+
+        // A real source swap: the same generation number moves from one
+        // source to another. The source key is part of the identity, so the
+        // fixture models the swap rather than re-calling a same-set setter.
+        mock.set_active_sources(vec![("src/a.rs".to_string(), 1)]);
+        let before_source_swap =
+            crate::traits::VectorStore::active_generation_snapshot(&mock, "ns")
+                .await
+                .unwrap();
+        mock.set_active_sources(vec![("src/b.rs".to_string(), 1)]);
+        let after_source_swap = crate::traits::VectorStore::active_generation_snapshot(&mock, "ns")
+            .await
+            .unwrap();
+        assert_eq!(
+            generations(&before_source_swap),
+            generations(&after_source_swap),
+            "the source swap leaves the generation number unchanged"
+        );
+        assert_ne!(
+            before_source_swap[0].0, after_source_swap[0].0,
+            "the fixture swaps the source key, not just the setter call"
+        );
+        assert_ne!(
+            before_source_swap, after_source_swap,
+            "a source swap must still change the publication version"
+        );
+    }
+
+    /// The census warning must see a source change that keeps the count: the
+    /// pinned rows are fingerprinted, not only counted.
+    #[tokio::test]
+    async fn precheck_fingerprint_sees_a_same_count_source_change() {
+        let mock = crate::guard::testkit::MockStore::new();
+        let source_a = vec![("src/a.rs".to_string(), 1_u64, 1_u64)];
+        let source_b = vec![("src/b.rs".to_string(), 1_u64, 1_u64)];
+
+        mock.set_active_generation_snapshot_seq(vec![source_a.clone(), source_a]);
+        let first = normalize_and_precheck_namespace(&mock, "ns").await.unwrap();
+        mock.set_active_generation_snapshot_seq(vec![source_b.clone(), source_b]);
+        let second = normalize_and_precheck_namespace(&mock, "ns").await.unwrap();
+
+        assert_eq!(
+            first.pinned_sources, second.pinned_sources,
+            "both snapshots pin exactly one source"
+        );
+        assert_ne!(
+            first.pinned_fingerprint, second.pinned_fingerprint,
+            "a same-count source change must still change the fingerprint"
         );
     }
 }
