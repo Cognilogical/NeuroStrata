@@ -5902,6 +5902,18 @@ mod tests {
             base.push(ex_tb(&x, &p, &a));
             base.push(ex_tb(&x, &p, &b));
         }
+        // One pass alone fits the budget: the failure below therefore proves the
+        // budget accumulates across fixpoint rounds, not that the fixture is
+        // oversized for a single scan.
+        let graph = AuditGraph::new_with_base(base.clone(), base.clone());
+        let existing: HashSet<String> = base.iter().map(nt_triple).collect();
+        let mut first_pass_work = 0usize;
+        same_as_post_pass(&graph, &existing, 500_000, 500_000, 0, &mut first_pass_work)
+            .expect("one sameAs pass over the fixture stays in budget");
+        assert!(
+            0 < first_pass_work && first_pass_work <= MAX_SAME_AS_WORK_OPS,
+            "first pass work {first_pass_work}"
+        );
         let err = ReasoningAdapter::new()
             .materialize_owl2_rl_with_proofs(&base, "test/ns", 500_000, ReasoningProfile::OwlRl)
             .expect_err("exhausted global work budget must fail closed through materialize");
