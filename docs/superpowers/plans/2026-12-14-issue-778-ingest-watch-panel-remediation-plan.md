@@ -65,7 +65,7 @@ No full-workspace test run. The strict task gate runs on push.
 
 Two commits, in dependency order:
 
-1. `b131ba0a` - docs only: this plan, the design spec, and the prettier
+1. `ca923e4f` - docs only: this plan, the design spec, and the prettier
    normalization of `CHANGELOG.md`.
 2. One cohesive source+test commit for `src/ingest_watch.rs`, with the real
    pre-commit hooks enabled. A one-finding-per-commit split is not possible:
