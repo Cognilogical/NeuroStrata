@@ -155,7 +155,7 @@ Close the three remaining PR #752 review gaps so once-per-context delivery for `
      - If a rule would exceed remaining budget: skip adding it to `golden_json`, skip adding to prompt lines, do NOT add it to `seen_ids`? **Decision:** do not add skipped rules to `golden_json` / prompt / delivered keys. Do add its id to a local `deferred_golden_ids` debug list only if needed for tests (not required). Do not mark it as seen in a way that prevents later delivery; only rules actually emitted are "seen"/delivered.
      - Fail-open: if no rule has been included yet (`golden_json.is_empty()`) and this rule exceeds budget, include it whole anyway (single oversized rule case), then continue to next rules which will not fit.
      - Otherwise include as today.
-   - The budget applies to Golden Rule content rendered for the reply (`golden_json` / prompt). It does not truncate any rule.
+   - The budget applies to Golden Rule content rendered for the reply (`golden_json`). It does not truncate any rule. Amended by #760: it does not apply to the subagent prompt, which carries every rule, including skipped ones.
 
 2. Delivery key interaction (Fix A/B path): `leave_out_delivered` computes keys from `golden_rules` / `items` present in context. Because left-out rules are not inserted into `golden_json`, they will not be present in the context and therefore will not be recorded as delivered — satisfying "DO NOT record keys for the left-out rules so a later call still delivers them". This requires no change in `leave_out_delivered`.
 
