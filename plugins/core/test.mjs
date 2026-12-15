@@ -2005,7 +2005,7 @@ describe('file touch through context_plan', () => {
       for (let s = 0; s < floodSessions; s++) {
         for (let i = 0; i < perSession; i++) {
           await prefetchMemoriesForFiles('pref-ns', [`src/f-${s}-${i}.ts`], {
-            sessionId: `flood-${s}`,
+            sessionId: `flood-${s}`
           })
         }
       }
@@ -2063,7 +2063,11 @@ describe('file touch through context_plan', () => {
         const after = counters.contextPlanArgs.length
         if (after > before) {
           const back = counters.contextPlanArgs.at(-1)
-          assert.equal(back.session_id, sid, `wrong session restored for ${sid}`)
+          assert.equal(
+            back.session_id,
+            sid,
+            `wrong session restored for ${sid}`
+          )
           assert.deepEqual(back.forget_request, [recall.request])
           restoredSessions.add(sid)
         }
@@ -2089,7 +2093,11 @@ describe('file touch through context_plan', () => {
         'refused incoming singleton must not deliver on restore (pop)'
       )
       // Count/peek semantics: still absent after failed restore attempt.
-      assert.equal(pendingPrefetchCountForTesting(), 0, 'refused singleton remains absent')
+      assert.equal(
+        pendingPrefetchCountForTesting(),
+        0,
+        'refused singleton remains absent'
+      )
     } finally {
       for (const sid of sessions) incrementSessionEpoch(sid)
       server.close()
@@ -2101,7 +2109,7 @@ describe('file touch through context_plan', () => {
     const { server } = await touchDaemon()
     try {
       await prefetchMemoriesForFiles('pref-ns', ['src/default-session.ts'], {
-        sessionId: '__default__',
+        sessionId: '__default__'
       })
       assert.equal(pendingPrefetchCountForSessionForTesting('__default__'), 1)
       incrementSessionEpoch(undefined)
@@ -2123,7 +2131,7 @@ describe('file touch through context_plan', () => {
     try {
       seedOversizePendingPrefetchForTesting('oversize', perSession + 5)
       await prefetchMemoriesForFiles('pref-ns', ['src/oversize.ts'], {
-        sessionId: 'oversize',
+        sessionId: 'oversize'
       })
       assert.equal(
         pendingPrefetchCountForSessionForTesting('oversize'),
@@ -10640,6 +10648,53 @@ describe('working-set read record and recall dehydration', () => {
         assert.ok(Buffer.byteLength(result.frame) <= 4096)
       }
       assert.deepEqual((await loadWorkingSet(scope)).tool_output_digests, [])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps concurrent read records despite interleaved file touches', async () => {
+    const root = canonicalTempDir('ns-core-ws-read-writers-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      const dist = pathToFileURL(
+        resolve(REPO_ROOT, 'plugins', 'core', 'dist', 'index.js')
+      ).href
+      const script = join(root, 'writer.mjs')
+      writeFileSync(
+        script,
+        [
+          `import { recordReadOutput, markWorkingSetTouches } from ${JSON.stringify(dist)}`,
+          "import { join } from 'node:path'",
+          'const [root, side] = process.argv.slice(2)',
+          'const scope = JSON.parse(process.env.NS_SCOPE)',
+          'for (let i = 0; i < 8; i++) {',
+          '  const path = `src/${side}-${i}.ts`',
+          '  await markWorkingSetTouches(scope, [{ id: `file:${path}`, kind: "file", path }], `touch-${side}-${i}`)',
+          '  await recordReadOutput(scope, `text-${side}-${i}`, "read", path, [])',
+          '}'
+        ].join('\n')
+      )
+      const run = (side) =>
+        new Promise((resolveRun, rejectRun) => {
+          const child = spawn(process.execPath, [script, root, side], {
+            env: { ...process.env, NS_SCOPE: JSON.stringify(scope) }
+          })
+          let stderr = ''
+          child.stderr.on('data', (chunk) => {
+            stderr += String(chunk)
+          })
+          child.on('error', rejectRun)
+          child.on('close', (code) => {
+            if (code === 0) resolveRun()
+            else rejectRun(new Error(`writer ${side}: ${stderr}`))
+          })
+        })
+      await Promise.all([run('a'), run('b')])
+      const state = await loadWorkingSet(scope)
+      assert.equal(state.tool_output_digests.length, 16)
+      assert.equal(state.tool_output_stubs.length, 16)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

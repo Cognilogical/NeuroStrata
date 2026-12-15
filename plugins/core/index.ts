@@ -4468,7 +4468,15 @@ export async function persistWorkingSet(
     join(scope.projectRoot, '.NeuroStrata', 'active_session.json'),
     (current) => {
       const parent = current ?? {}
-      parent.working_set = state
+      const held = wsValidateState(parent.working_set, scope)
+      parent.working_set =
+        held === null
+          ? state
+          : {
+              ...state,
+              tool_output_stubs: held.tool_output_stubs,
+              tool_output_digests: held.tool_output_digests
+            }
       return parent
     },
     WORKING_SET_MAX_ACTIVE_SESSION_BYTES
@@ -5145,14 +5153,23 @@ function wsToolPointer(
       : `${base} | governing_ids=[]]`
   return Buffer.byteLength(pointer) <= TOOL_GC_STUB_MAX_BYTES ? pointer : null
 }
-function wsRecordToolOutput(
-  state: WorkingSetState,
+interface ReadOutputMetadata {
+  tool: string
+  path: string
+  ids: string[]
+  bytes: number
+  sha256: string
+  pointer: string
+  id: string
+}
+
+function wsReadOutputMetadata(
   scope: WorkingSetScope,
   rawText: string,
   toolName: string,
   filePath: string | null,
   governingIds: string[]
-): void {
+): ReadOutputMetadata | null {
   const tool = wsEligibleTool(toolName)
   const path =
     tool === null ? null : wsToolPath(filePath, tool, scope.projectRoot)
@@ -5163,13 +5180,22 @@ function wsRecordToolOutput(
     ids === null ||
     typeof rawText !== 'string'
   )
-    return
+    return null
   const normalized = wsNormalizedText(rawText)
   const bytes = Buffer.byteLength(normalized)
   const sha256 = wsSha(normalized).slice(0, 12)
   const pointer = wsToolPointer(path, sha256, bytes, ids)
-  if (pointer === null) return
+  if (pointer === null) return null
   const id = `tool:${wsSha(`${scope.projectId}\n${scope.namespace}\n${scope.sessionId}\n${scope.epoch}\n${tool}\n${path}\n${sha256}`)}`
+  return { tool, path, ids, bytes, sha256, pointer, id }
+}
+
+function wsRecordToolOutput(
+  state: WorkingSetState,
+  scope: WorkingSetScope,
+  output: ReadOutputMetadata
+): void {
+  const { tool, path, ids, bytes, sha256, pointer, id } = output
   const prior = state.tool_output_digests.find((digest) => digest.id === id)
   const digest: ToolOutputDigest = {
     id,
@@ -5218,9 +5244,29 @@ export async function recordReadOutput(
 ): Promise<void> {
   const scope = wsScope(scopeInput)
   if (scope === null) return
-  const state = await loadWorkingSet(scope)
-  wsRecordToolOutput(state, scope, rawText, toolName, filePath, governingIds)
-  await persistWorkingSet(scope, sweepWorkingSet(state))
+  const output = wsReadOutputMetadata(
+    scope,
+    rawText,
+    toolName,
+    filePath,
+    governingIds
+  )
+  if (output === null) return
+  mutateSessionFileLocked(
+    scope.projectRoot,
+    join(scope.projectRoot, '.NeuroStrata', 'active_session.json'),
+    (current) => {
+      const parent = current ?? {}
+      const held = wsValidateState(parent.working_set, scope)
+      if (held === null) return undefined
+      wsRecordToolOutput(held, scope, output)
+      const next = wsValidateState(sweepWorkingSet(held), scope)
+      if (next === null) return undefined
+      parent.working_set = next
+      return parent
+    },
+    WORKING_SET_MAX_ACTIVE_SESSION_BYTES
+  )
 }
 function wsRecallStub(
   state: WorkingSetState,
@@ -7355,10 +7401,7 @@ const SESSIONLESS_PENDING_KEY: unique symbol = Symbol('sessionless')
 type PendingSessionKey = string | typeof SESSIONLESS_PENDING_KEY
 /** Insertion order of each session's pending keys: per-insert cost is
  *  O(evicted), never a rescan of the whole pool. */
-const pendingPrefetchKeysBySession = new Map<
-  PendingSessionKey,
-  Set<string>
->()
+const pendingPrefetchKeysBySession = new Map<PendingSessionKey, Set<string>>()
 /** Bound like its neighbours: a dropped confirm must not grow it forever. */
 const PENDING_PREFETCH_MAX = 64
 /** Aggregate ceiling: a process that lives through many session IDs must
@@ -7389,9 +7432,7 @@ function deletePendingPrefetch(key: string): void {
   const entry = pendingPrefetchDeliveries.get(key)
   if (entry === undefined) return
   pendingPrefetchDeliveries.delete(key)
-  const keys = pendingPrefetchKeysBySession.get(
-    pendingSessionId(entry.session)
-  )
+  const keys = pendingPrefetchKeysBySession.get(pendingSessionId(entry.session))
   if (keys === undefined) return
   keys.delete(key)
   if (keys.size === 0)
