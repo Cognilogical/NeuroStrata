@@ -23562,6 +23562,50 @@ exit 0
         );
     }
 
+    /// A scenario that writes a task row where no live task is cannot bring
+    /// in another session's live claim; the claim's own session can.
+    #[tokio::test]
+    async fn a_scenario_cannot_create_a_task_claimed_by_another_session() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let (_, claimed) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let scenario = |args: Value| {
+            let store = store.clone();
+            async move {
+                let out =
+                    crate::server::handle_scenario_with_auth(&args, "admin", emb(), store).await;
+                serde_json::from_str::<Value>(&out).unwrap()
+            }
+        };
+        let out = scenario(json!({ "namespace": "MyProj", "action": "create",
+                                   "scenario_id": "sc-new", "title": "copy it" }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let out = scenario(json!({ "namespace": "MyProj", "action": "stage_memory",
+                                   "scenario_id": "sc-new", "memory_id": "task-copy",
+                                   "memory_type": "task", "content": claimed.content,
+                                   "metadata": claimed.metadata }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let commit = |session: Option<&str>| {
+            let mut args = json!({ "namespace": "MyProj", "action": "commit",
+                                   "scenario_id": "sc-new" });
+            if let Some(s) = session {
+                args["session_id"] = json!(s);
+            }
+            args
+        };
+        for session in [Some("ses_b"), None] {
+            let out = scenario(commit(session)).await;
+            assert_eq!(out["ok"], false, "{session:?}: {out}");
+            assert!(out.to_string().contains("is held by"), "{out}");
+        }
+        assert!(store.get("MyProj", "task-copy").await.unwrap().is_none());
+        let out = scenario(commit(Some("ses_a"))).await;
+        assert_eq!(out["ok"], true, "{out}");
+    }
+
     /// A scenario that retires a claimed task is committed only by the
     /// session holding it.
     #[tokio::test]

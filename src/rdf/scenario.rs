@@ -1815,19 +1815,33 @@ pub async fn commit_scenario(
     // A staged row that retires or replaces a live task, or changes it beyond
     // a note (see `claim::needs_holder`), is a task change like
     // `neurostrata_task_update`: it needs the same holder check, against the
-    // session committing the scenario. A row that is no longer active has no
-    // holder to protect, so it is skipped.
+    // session committing the scenario.
     for uid in &task_ids {
-        let Some((_vec, live)) = store
+        let live = store
             .get(namespace, uid)
             .await
             .map_err(|e| format!("failed to read row '{uid}' during scenario commit: {e}"))?
-        else {
+            .map(|(_vec, live)| live)
+            .filter(|live| live.memory_type == "task" && is_active_payload(live, now_ts));
+        let Some(live) = live else {
+            // No live task here, so no holder to protect, but a staged task
+            // row must not bring in another session's live claim.
+            if let Some(staged) = scenario
+                .staged_upserts
+                .get(uid)
+                .filter(|s| s.memory_type == "task")
+            {
+                let staged_task = staged.metadata.get("task").cloned().unwrap_or_default();
+                if let Some(why) = crate::task::claim::refuse_non_holder(
+                    &staged_task,
+                    security.session_id.as_deref(),
+                    now_ts,
+                ) {
+                    return Err(format!("task {uid} {why}"));
+                }
+            }
             continue;
         };
-        if live.memory_type != "task" || !is_active_payload(&live, now_ts) {
-            continue;
-        }
         let live_task = live.metadata.get("task").cloned().unwrap_or_default();
         let changes = match scenario.staged_upserts.get(uid) {
             Some(staged) if staged.memory_type == "task" => crate::task::claim::needs_holder(
