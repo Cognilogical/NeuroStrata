@@ -4873,6 +4873,86 @@ mod tests {
     }
 
     #[test]
+    fn restore_hooks_reach_the_commit_loop() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-hooks-reach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+        std::fs::write(snapshot.join("ladybug.store.wal"), b"wal-bytes").unwrap();
+        let target = root.join("restored");
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = seen.clone();
+        restore_commit_hook::arm(&root, move |phase, index, _path| {
+            recorder
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((phase.to_string(), index));
+        });
+        copy_snapshot_into_place(&snapshot, &target).expect("the restore should succeed");
+        restore_commit_hook::disarm(&root);
+
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for index in 0..2 {
+            assert!(
+                seen.contains(&("before_install".to_string(), index)),
+                "the install hook must fire for member {index}: {seen:?}"
+            );
+            assert!(
+                seen.contains(&("installed".to_string(), index)),
+                "the installed hook must fire for member {index}: {seen:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_stashing_unwind_restores_already_stashed_companions() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stash-unwind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+        std::fs::write(snapshot.join("ladybug.store.wal"), b"wal-bytes").unwrap();
+        let target = root.join("restored");
+        let first = {
+            let mut os = target.as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+        let second = {
+            let mut os = target.as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[1]);
+            std::path::PathBuf::from(os)
+        };
+        std::fs::write(&first, b"original-first").unwrap();
+        std::fs::write(&second, b"original-second").unwrap();
+
+        restore_commit_hook::arm(&root, move |phase, index, path| {
+            if phase == "before_stash" && index == 1 {
+                // Make the second stash rename fail after the first succeeded.
+                std::fs::create_dir_all(path).unwrap();
+            }
+        });
+        let result = copy_snapshot_into_place(&snapshot, &target);
+        restore_commit_hook::disarm(&root);
+
+        assert!(result.is_err(), "a failed stash must abort the restore");
+        assert_eq!(
+            std::fs::read(&first).unwrap(),
+            b"original-first",
+            "an already-stashed companion must be put back"
+        );
+        assert_eq!(std::fs::read(&second).unwrap(), b"original-second");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn rollback_stash_restore_refuses_an_occupied_dest() {
         let root =
             std::env::temp_dir().join(format!("mcp-restore-stash-occupied-{}", std::process::id()));
@@ -9931,6 +10011,8 @@ fn copy_snapshot_into_place_verified(
             continue;
         }
         let prev = stage_dir.join(format!("stash-{index}"));
+        #[cfg(test)]
+        restore_commit_hook::hit(stage_parent, "before_stash", index, &prev);
         if let Err(e) = std::fs::rename(&path, &prev) {
             restore_stashed_companions(&stashed, &stage_dir);
             return Err(anyhow::anyhow!(
@@ -9954,6 +10036,8 @@ fn copy_snapshot_into_place_verified(
     };
 
     for (index, member) in staged.iter().enumerate() {
+        #[cfg(test)]
+        restore_commit_hook::hit(stage_parent, "before_install", index, &member.dest);
         if let Err(e) = std::fs::rename(&member.stage, &member.dest) {
             rollback(index);
             return Err(anyhow::anyhow!(
@@ -9977,6 +10061,8 @@ fn copy_snapshot_into_place_verified(
                 ));
             }
         }
+        #[cfg(test)]
+        restore_commit_hook::hit(stage_parent, "installed", index, &member.dest);
     }
 
     // Step B1: make the renames durable before reporting success (J-12). The
@@ -10149,6 +10235,45 @@ mod restore_test_barrier {
                 "the restore lock test never released the {phase} barrier"
             );
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// A test-only side-effect hook inside the restore commit loop, armed per
+/// target root so concurrently running tests cannot interfere. `cfg(test)`
+/// keeps it out of production builds.
+#[cfg(test)]
+mod restore_commit_hook {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+
+    type Hook = Box<dyn FnMut(&str, usize, &Path) + Send>;
+
+    fn hooks() -> &'static Mutex<Vec<(PathBuf, Hook)>> {
+        static HOOKS: OnceLock<Mutex<Vec<(PathBuf, Hook)>>> = OnceLock::new();
+        HOOKS.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    pub(super) fn arm(root: &Path, hook: impl FnMut(&str, usize, &Path) + Send + 'static) {
+        hooks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((root.to_path_buf(), Box::new(hook)));
+    }
+
+    pub(super) fn disarm(root: &Path) {
+        hooks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(armed_root, _)| armed_root != root);
+    }
+
+    pub(super) fn hit(root: &Path, phase: &str, index: usize, path: &Path) {
+        let mut hooks = hooks().lock().unwrap_or_else(|e| e.into_inner());
+        for (armed_root, hook) in hooks.iter_mut() {
+            if root.starts_with(armed_root) {
+                hook(phase, index, path);
+            }
         }
     }
 }
