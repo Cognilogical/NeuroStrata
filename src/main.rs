@@ -1196,14 +1196,12 @@ fn action_command_to_json(action: &ActionCommands) -> anyhow::Result<serde_json:
             let mut body = serde_json::json!({
                 "namespace": namespace,
                 "action": "validate",
+                "session_id": session_id,
                 "slug": slug,
                 "params": params_val,
             });
             if let Some(p) = principal {
                 body["principal"] = serde_json::json!(p);
-            }
-            if let Some(s) = session_id {
-                body["session_id"] = serde_json::json!(s);
             }
             Ok(body)
         }
@@ -1219,14 +1217,12 @@ fn action_command_to_json(action: &ActionCommands) -> anyhow::Result<serde_json:
             let mut body = serde_json::json!({
                 "namespace": namespace,
                 "action": "apply",
+                "session_id": session_id,
                 "slug": slug,
                 "params": params_val,
             });
             if let Some(p) = principal {
                 body["principal"] = serde_json::json!(p);
-            }
-            if let Some(s) = session_id {
-                body["session_id"] = serde_json::json!(s);
             }
             Ok(body)
         }
@@ -1240,14 +1236,12 @@ fn action_command_to_json(action: &ActionCommands) -> anyhow::Result<serde_json:
             let mut body = serde_json::json!({
                 "namespace": namespace,
                 "action": "revert",
+                "session_id": session_id,
                 "receipt_id": receipt_id,
                 "force": force,
             });
             if let Some(p) = principal {
                 body["principal"] = serde_json::json!(p);
-            }
-            if let Some(s) = session_id {
-                body["session_id"] = serde_json::json!(s);
             }
             Ok(body)
         }
@@ -1527,15 +1521,13 @@ fn scenario_command_to_json(scenario: &ScenarioCommands) -> anyhow::Result<serde
             let mut body = serde_json::json!({
                 "namespace": namespace,
                 "action": "apply_action",
+                "session_id": session_id,
                 "scenario_id": scenario_id,
                 "slug": slug,
                 "params": params_val,
             });
             if let Some(p) = principal {
                 body["principal"] = serde_json::json!(p);
-            }
-            if let Some(s) = session_id {
-                body["session_id"] = serde_json::json!(s);
             }
             Ok(body)
         }
@@ -1576,14 +1568,12 @@ fn scenario_command_to_json(scenario: &ScenarioCommands) -> anyhow::Result<serde
             let mut body = serde_json::json!({
                 "namespace": namespace,
                 "action": "commit",
+                "session_id": session_id,
                 "scenario_id": scenario_id,
                 "enforce_shacl_on_commit": enforce_shacl,
             });
             if let Some(p) = principal {
                 body["principal"] = serde_json::json!(p);
-            }
-            if let Some(s) = session_id {
-                body["session_id"] = serde_json::json!(s);
             }
             Ok(body)
         }
