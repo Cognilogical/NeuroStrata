@@ -11,8 +11,10 @@ staged content before the existing read-only pre-commit gate rejects them.
   read-only, fail-closed, and byte-identical to their current contract.
 - Operate on the full staged index snapshot in a temporary checkout.
 - Never rewrite or restage unstaged files.
-- Refuse staged paths with unstaged changes before making any mutation.
-- Copy back and restage only paths already staged by the user.
+- Refuse staged paths with unstaged changes or staged symlinks before making
+  any mutation.
+- Copy back and restage only paths already staged by the user; roll back
+  worktree copies if copy-back fails.
 - Run the existing quality gate after fixes; remaining diagnostics fail with
   manual-repair guidance.
 - Use local tools only; do not install dependencies.
@@ -42,8 +44,10 @@ The command:
 ## Failure Behavior
 
 - Missing tools fail with the same setup guidance as the gate.
+- Staged symlinks are refused before checkout or tool execution.
 - Formatter or compiler failure leaves the working tree and index unchanged
   when it occurs before copy-back.
+- Copy-back failure restores prior worktree contents before exiting nonzero.
 - A remaining gate failure leaves applied fixes staged and exits nonzero so the
   agent can repair only the diagnostics that were not auto-fixable.
 - No staged paths is a successful no-op.
