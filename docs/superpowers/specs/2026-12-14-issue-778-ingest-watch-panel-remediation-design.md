@@ -101,6 +101,14 @@ Deactivate the watch before persisting the removal (R10). A failed unwatch
 restores the runtime for a retry; a failed persist re-arms the watch and
 restores the runtime in both the shared and exclusive cases.
 
+Rollback also restores scheduling: the debounce burst and retry deadline
+removed for the key are reinserted, so a restored registration still fires its
+due work without waiting for an unrelated filesystem event. When the re-arm
+itself fails after a failed persist, the restored runtime carries
+`watch_active: false`: the watch is gone, so a `true` flag would make
+`status()` lie and make `ensure_runtime` skip the activation retry. Both
+behaviors are pinned by regressions that fail on the old code.
+
 ## 4. Verification
 
 - Targeted `cargo test --bin neurostrata-mcp ingest_watch` (under

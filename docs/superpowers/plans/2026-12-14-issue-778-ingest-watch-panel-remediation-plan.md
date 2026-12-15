@@ -98,3 +98,23 @@ rather than papered over with fault-injection hooks:
 DRAFT PR only, body with `Refs #778`, a disposition table (finding, verdict,
 evidence), the test list and results, and the checker-free review result.
 After green CI, one panel request comment at the head SHA.
+
+## Step 6 - Follow-up review round (Codex P2s at 2d20cabe, task neurostrata-iwlx)
+
+Two further P2 markers arrived after publication, each fixed as its own commit
+in the same lane (real hooks, no bypass):
+
+1. `f6bc51d4` - restore pending scheduling when unregister rolls back
+   (PRRT_kwDOSGVZFM7EL3SE). A failed unwatch already restored the runtime; it
+   now also reinserts the debounce burst and retry deadline it had cleared.
+   RED: `unregister_restores_pending_scheduling_when_unwatch_fails` failed on
+   the old rollback.
+2. `8938461c` - mark the restored runtime inactive when reactivation fails
+   (PRRT_kwDOSGVZFM7EL3SK). After a failed persist plus a failed re-arm, the
+   restored runtime keeps `watch_active: false` so `status()` stays truthful
+   and `ensure_runtime` retries activation. RED:
+   `unregister_restores_runtime_inactive_when_reactivation_fails` failed with
+   the flag fix reverted (panic at the `watch_active` assertion).
+
+Both regressions run under `flock /var/tmp/ns-test.lock`; the
+`unregister_restores` family is 3/3 green after the fixes.
