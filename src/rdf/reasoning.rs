@@ -4438,6 +4438,80 @@ mod tests {
     }
 
     #[test]
+    fn preflight_counts_subproperty_values_under_the_functional_property() {
+        // prp-spo1 derives `x q a` and `x q b` from `p rdfs:subPropertyOf q`
+        // before prp-fp joins on q, so the group has two values, not zero.
+        let mut base = vec![
+            ex_tb(
+                "http://ex.org/q",
+                RDF_TYPE,
+                "http://www.w3.org/2002/07/owl#FunctionalProperty",
+            ),
+            ex_tb("http://ex.org/p", RDFS_SUBPROP_OF, "http://ex.org/q"),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a"),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/b"),
+        ];
+        let err = preflight_functional_cross_product(&base, 2)
+            .expect_err("sub-property values join the functional group");
+        assert_eq!(
+            err.to_string(),
+            "inferred triple count 4 exceeds max_inferred_triples 2"
+        );
+        // Equivalent-property edges contribute the same way.
+        base.remove(1);
+        base.push(ex_tb("http://ex.org/p", OWL_EQUIV_PROP, "http://ex.org/q"));
+        assert!(preflight_functional_cross_product(&base, 2).is_err());
+    }
+
+    #[test]
+    fn preflight_counts_inverse_functional_groups() {
+        // prp-ifp joins on (property, value): two subjects sharing one value
+        // produce a 2^2 group.
+        let base = vec![
+            ex_tb(
+                "http://ex.org/p",
+                RDF_TYPE,
+                "http://www.w3.org/2002/07/owl#InverseFunctionalProperty",
+            ),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/y"),
+            ex_tb("http://ex.org/z", "http://ex.org/p", "http://ex.org/y"),
+        ];
+        let err = preflight_functional_cross_product(&base, 2)
+            .expect_err("inverse-functional group must be counted");
+        assert_eq!(
+            err.to_string(),
+            "inferred triple count 4 exceeds max_inferred_triples 2"
+        );
+    }
+
+    #[test]
+    fn preflight_accepts_exactly_at_the_cap() {
+        let mut base = vec![ex_tb(
+            "http://ex.org/p",
+            RDF_TYPE,
+            "http://www.w3.org/2002/07/owl#FunctionalProperty",
+        )];
+        for i in 0..3usize {
+            base.push(ex_tb(
+                "http://ex.org/x",
+                "http://ex.org/p",
+                &format!("http://ex.org/v{i}"),
+            ));
+        }
+        // 3^2 == 9: at the cap is accepted, one below is rejected.
+        assert!(preflight_functional_cross_product(&base, 9).is_ok());
+        assert!(preflight_functional_cross_product(&base, 8).is_err());
+    }
+
+    #[test]
+    fn functional_pair_count_saturates() {
+        assert_eq!(functional_pair_count(0), 0);
+        assert_eq!(functional_pair_count(3), 9);
+        // An overflowing group must still compare greater than any cap.
+        assert_eq!(functional_pair_count(usize::MAX), usize::MAX);
+    }
+
+    #[test]
     fn materialize_rdfs_rejects_functional_cross_product_before_reasoning() {
         // reason_full() materializes prp-fp pairs for every profile; the RDFS
         // filter only prunes the output afterwards. The guard must also run
