@@ -3716,11 +3716,15 @@ pub async fn revert_action(
                     .metadata
                     .get("task")
                     .and_then(|t| t.get("history"));
+                // A before-image without a history had none: the first note
+                // was this action's, and taking it out is still a note.
                 if compared.get("history") == after_history {
-                    if let (Some(obj), Some(h)) =
-                        (compared.as_object_mut(), restored_row.get("history"))
-                    {
-                        obj.insert("history".to_string(), h.clone());
+                    if let Some(obj) = compared.as_object_mut() {
+                        let h = restored_row
+                            .get("history")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!([]));
+                        obj.insert("history".to_string(), h);
                     }
                 }
                 // Claim liveness is wall time; `now_ts` is the action clock,

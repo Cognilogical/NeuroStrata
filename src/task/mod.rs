@@ -23328,10 +23328,12 @@ exit 0
         assert_eq!(stored_task(&store, &id).await["status"], "open");
     }
 
-    /// A scenario stages a task change only from the holder's session, and a
-    /// scenario that changes a claimed task is committed only by that session.
+    /// A scenario commit never changes a task, not even for the session
+    /// holding it: a task action can be tried in the scenario, and is applied
+    /// for real with `neurostrata_action`. That holds for a same-status
+    /// action, which only adds a note, too.
     #[tokio::test]
-    async fn a_scenario_changes_a_claimed_task_only_from_the_holder_session() {
+    async fn a_scenario_commit_changes_no_task_status_even_for_the_holder() {
         let store = store_with_namespace("MyProj").await;
         define_task_actions(&store).await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
@@ -23344,41 +23346,98 @@ exit 0
                 serde_json::from_str::<Value>(&out).unwrap()
             }
         };
-        let out = scenario(json!({ "namespace": "MyProj", "action": "create",
-                                   "scenario_id": "sc-1", "title": "pause it" }))
-        .await;
-        assert_eq!(out["ok"], true, "{out}");
-        let stage = |session: &str| {
-            json!({ "namespace": "MyProj", "action": "apply_action", "scenario_id": "sc-1",
-                    "slug": "pause", "params": { "task_id": id }, "session_id": session })
+        let stage = |sc: &str, slug: &str, session: &str| {
+            json!({ "namespace": "MyProj", "action": "apply_action", "scenario_id": sc,
+                    "slug": slug, "params": { "task_id": id }, "session_id": session })
         };
-        let out = scenario(stage("ses_b")).await;
-        assert_eq!(out["ok"], false, "{out}");
-        assert!(out.to_string().contains("is held by"), "{out}");
-        let out = scenario(stage("ses_a")).await;
-        assert_eq!(out["ok"], true, "{out}");
-
-        let commit = |session: Option<&str>| {
+        let commit = |sc: &str, session: Option<&str>| {
             let mut args = json!({ "namespace": "MyProj", "action": "commit",
-                                   "scenario_id": "sc-1" });
+                                   "scenario_id": sc });
             if let Some(s) = session {
                 args["session_id"] = json!(s);
             }
             args
         };
-        for session in [Some("ses_b"), None] {
-            let out = scenario(commit(session)).await;
-            assert_eq!(out["ok"], false, "{session:?}: {out}");
-            assert!(
-                out["error"].as_str().unwrap().contains("is held by"),
-                "{out}"
-            );
+        for sc in ["sc-pause", "sc-note"] {
+            let out = scenario(json!({ "namespace": "MyProj", "action": "create",
+                                       "scenario_id": sc, "title": sc }))
+            .await;
+            assert_eq!(out["ok"], true, "{out}");
         }
-        assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
-
-        let out = scenario(commit(Some("ses_a"))).await;
+        // Staging still checks the holder.
+        let out = scenario(stage("sc-pause", "pause", "ses_b")).await;
+        assert_eq!(out["ok"], false, "{out}");
+        assert!(out.to_string().contains("is held by"), "{out}");
+        let out = scenario(stage("sc-pause", "pause", "ses_a")).await;
         assert_eq!(out["ok"], true, "{out}");
-        assert_eq!(stored_task(&store, &id).await["status"], "blocked");
+        let before = stored_task(&store, &id).await;
+        // `start` on an in-progress task only adds a note.
+        let out = scenario(stage("sc-note", "start", "ses_a")).await;
+        assert_eq!(out["ok"], true, "{out}");
+        for sc in ["sc-pause", "sc-note"] {
+            for session in [Some("ses_a"), Some("ses_b"), None] {
+                let out = scenario(commit(sc, session)).await;
+                assert_eq!(out["ok"], false, "{sc} {session:?}: {out}");
+                assert!(
+                    out["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("cannot change tasks"),
+                    "{out}"
+                );
+                assert_eq!(stored_task(&store, &id).await, before, "{sc} {session:?}");
+            }
+        }
+    }
+
+    /// Undoing an action that only added the task's first note is a note
+    /// too: a session that does not hold the task may do it, also when the
+    /// row had no history at all before the action.
+    #[tokio::test]
+    async fn an_undo_of_the_first_note_needs_no_holder() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        payload.metadata["task"]
+            .as_object_mut()
+            .unwrap()
+            .remove("history");
+        store.upsert("MyProj", &id, vector, payload).await.unwrap();
+        let before = stored_task(&store, &id).await;
+        assert!(before.get("history").is_none(), "{before}");
+
+        // `start` on an in-progress task only adds a note.
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "apply", "slug": "start",
+                    "params": { "task_id": id }, "session_id": "ses_b" }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(
+            stored_task(&store, &id).await["history"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "revert",
+                    "receipt_id": out["applied"]["receipt_id"], "session_id": "ses_b" }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"], before["claim"], "{task}");
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert!(
+            task.get("history")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty),
+            "{task}"
+        );
     }
 
     /// An undo never gives a released claim back, whoever makes it: the task
@@ -23529,11 +23588,12 @@ exit 0
         assert_eq!(task["history"], held["history"], "{task}");
     }
 
-    /// A scenario that changes only the old holder fields of a claimed task is
-    /// still a change to its holder, so only the holder's session commits it;
-    /// a scenario that only adds a note commits from any session.
+    /// A hand-staged task row is refused whoever commits it, the holder
+    /// included, whatever it changes, a plain note too: notes go through
+    /// `neurostrata_task_update`, which redacts them and guards parked
+    /// follow-ups. The task stays exactly as it was.
     #[tokio::test]
-    async fn a_scenario_changes_the_old_holder_fields_only_from_the_holder_session() {
+    async fn a_scenario_commit_writes_no_hand_staged_task_row() {
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_as(&store, &id, "ses_a").await;
@@ -23546,52 +23606,58 @@ exit 0
             }
         };
         let (_, live) = store.get("MyProj", &id).await.unwrap().unwrap();
-        let stage = |sc: &str, change: &dyn Fn(&mut Value)| {
-            let mut metadata = live.metadata.clone();
-            change(&mut metadata["task"]);
-            json!({ "namespace": "MyProj", "action": "stage_memory", "scenario_id": sc,
-                    "memory_id": id, "memory_type": "task", "content": live.content,
-                    "metadata": metadata })
-        };
-        let holder = |t: &mut Value| t["session_id"] = json!("ses_b");
-        let note = |t: &mut Value| {
-            t["history"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({ "note": "seen it" }))
-        };
-        let changes: [(&str, &dyn Fn(&mut Value)); 2] =
-            [("sc-holder", &holder), ("sc-note", &note)];
-        for (sc, change) in changes {
-            let out = scenario(json!({ "namespace": "MyProj", "action": "create",
-                                       "scenario_id": sc, "title": sc }))
-            .await;
-            assert_eq!(out["ok"], true, "{out}");
-            let out = scenario(stage(sc, change)).await;
-            assert_eq!(out["ok"], true, "{sc}: {out}");
-        }
-        for session in [Some("ses_b"), None] {
-            let mut args = json!({ "namespace": "MyProj", "action": "commit",
-                                   "scenario_id": "sc-holder" });
-            if let Some(s) = session {
-                args["session_id"] = json!(s);
+        type Change = fn(&mut Value);
+        let changes: [(&str, Change); 6] = [
+            ("note", |m| {
+                m["task"]["history"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({ "note": "seen it" }))
+            }),
+            ("holder", |m| m["task"]["session_id"] = json!("ses_b")),
+            ("seen_at", |m| {
+                m["task"]["claim"]["seen_at"] = json!("2020-01-01T00:00:00Z")
+            }),
+            ("status", |m| m["task"]["status"] = json!("blocked")),
+            ("archived", |m| m["archived"] = json!(true)),
+            ("mesh conflict", |m| m["mesh"] = json!({ "conflict": true })),
+        ];
+        let before = stored_task(&store, &id).await;
+        for (name, change) in changes {
+            for session in [Some("ses_a"), Some("ses_b"), None] {
+                let sc = format!("sc-{name}-{session:?}");
+                let out = scenario(json!({ "namespace": "MyProj", "action": "create",
+                                           "scenario_id": sc, "title": name }))
+                .await;
+                assert_eq!(out["ok"], true, "{out}");
+                let mut metadata = live.metadata.clone();
+                change(&mut metadata);
+                let out = scenario(json!({ "namespace": "MyProj", "action": "stage_memory",
+                                           "scenario_id": sc, "memory_id": id,
+                                           "memory_type": "task", "content": live.content,
+                                           "metadata": metadata }))
+                .await;
+                assert_eq!(out["ok"], true, "{name}: {out}");
+                let mut args = json!({ "namespace": "MyProj", "action": "commit",
+                                       "scenario_id": sc });
+                if let Some(s) = session {
+                    args["session_id"] = json!(s);
+                }
+                let out = scenario(args).await;
+                assert_eq!(out["ok"], false, "{name} {session:?}: {out}");
+                assert!(
+                    out.to_string().contains("cannot change tasks"),
+                    "{name}: {out}"
+                );
+                assert_eq!(stored_task(&store, &id).await, before, "{name} {session:?}");
+                // A refused commit leaves the scenario open; a namespace
+                // holds 16 at a time.
+                let out = scenario(json!({ "namespace": "MyProj", "action": "drop",
+                                           "scenario_id": sc }))
+                .await;
+                assert_eq!(out["ok"], true, "{out}");
             }
-            let out = scenario(args).await;
-            assert_eq!(out["ok"], false, "{session:?}: {out}");
-            assert!(out.to_string().contains("is held by"), "{out}");
         }
-        assert_eq!(stored_task(&store, &id).await["session_id"], "ses_a");
-
-        let out = scenario(json!({ "namespace": "MyProj", "action": "commit",
-                                   "scenario_id": "sc-note", "session_id": "ses_b" }))
-        .await;
-        assert_eq!(out["ok"], true, "{out}");
-        let task = stored_task(&store, &id).await;
-        assert_eq!(task["session_id"], "ses_a", "{task}");
-        assert_eq!(
-            task["history"].as_array().unwrap().last().unwrap()["note"],
-            "seen it"
-        );
     }
 
     /// A scenario staged before a claim or a heartbeat cannot write its older
@@ -23697,16 +23763,16 @@ exit 0
                                    "scenario_id": "sc-two", "session_id": "ses_a" }))
         .await;
         assert_eq!(out["ok"], false, "{out}");
-        assert!(out.to_string().contains("is held by"), "{out}");
+        assert!(out.to_string().contains("cannot change tasks"), "{out}");
         assert_eq!(stored_task(&store, &own).await, own_before);
         assert_eq!(stored_task(&store, &other).await, other_before);
         assert_eq!(other_before["claim"]["holder"]["session_id"], "ses_c");
     }
 
-    /// A scenario that writes a task row where no live task is cannot bring
-    /// in another session's live claim; the claim's own session can.
+    /// A scenario commit creates no task rows, whoever commits it: tasks are
+    /// created with `neurostrata_task_create`.
     #[tokio::test]
-    async fn a_scenario_cannot_create_a_task_claimed_by_another_session() {
+    async fn a_scenario_commit_creates_no_task() {
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_as(&store, &id, "ses_a").await;
@@ -23729,28 +23795,22 @@ exit 0
                                    "metadata": claimed.metadata }))
         .await;
         assert_eq!(out["ok"], true, "{out}");
-        let commit = |session: Option<&str>| {
+        for session in [Some("ses_a"), Some("ses_b"), None] {
             let mut args = json!({ "namespace": "MyProj", "action": "commit",
                                    "scenario_id": "sc-new" });
             if let Some(s) = session {
                 args["session_id"] = json!(s);
             }
-            args
-        };
-        for session in [Some("ses_b"), None] {
-            let out = scenario(commit(session)).await;
+            let out = scenario(args).await;
             assert_eq!(out["ok"], false, "{session:?}: {out}");
-            assert!(out.to_string().contains("is held by"), "{out}");
+            assert!(out.to_string().contains("would create a task"), "{out}");
         }
         assert!(store.get("MyProj", "task-copy").await.unwrap().is_none());
-        let out = scenario(commit(Some("ses_a"))).await;
-        assert_eq!(out["ok"], true, "{out}");
     }
 
-    /// A scenario that retires a claimed task is committed only by the
-    /// session holding it.
+    /// A scenario commit retires no task, whoever commits it.
     #[tokio::test]
-    async fn a_scenario_retires_a_claimed_task_only_from_the_holder_session() {
+    async fn a_scenario_commit_retires_no_task() {
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_as(&store, &id, "ses_a").await;
@@ -23772,7 +23832,7 @@ exit 0
                                    "retire_id": id }))
         .await;
         assert_eq!(out["ok"], true, "{out}");
-        for session in [Some("ses_b"), None] {
+        for session in [Some("ses_a"), Some("ses_b"), None] {
             let mut args = json!({ "namespace": "MyProj", "action": "commit",
                                    "scenario_id": "sc-r" });
             if let Some(s) = session {
@@ -23781,7 +23841,10 @@ exit 0
             let out = scenario(args).await;
             assert_eq!(out["ok"], false, "{session:?}: {out}");
             assert!(
-                out["error"].as_str().unwrap().contains("is held by"),
+                out["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("would retire a task"),
                 "{out}"
             );
         }

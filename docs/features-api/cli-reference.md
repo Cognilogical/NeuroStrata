@@ -395,16 +395,16 @@ neurostrata-mcp workflow install-triggers [--root <path>] [--json]
 Defines, validates, applies, and reverts Kinetic Action Types.
 
 ```bash
-neurostrata-mcp action define <definition.json>  # strict validation, stores ActionTypeDefinition
-neurostrata-mcp action validate <action_type> <parameters.json> [--session-id <id>]
-neurostrata-mcp action apply <action_type> <parameters.json> [--session-id <id>]
-neurostrata-mcp action revert <receipt_id> [--force] [--session-id <id>]
-neurostrata-mcp action log [--limit 100]
+neurostrata-mcp action define <namespace> '<definition JSON>'  # strict validation, stores ActionTypeDefinition
+neurostrata-mcp action validate <namespace> <action_type> [--params '<JSON>'] [--session-id <id>]
+neurostrata-mcp action apply <namespace> <action_type> [--params '<JSON>'] [--session-id <id>]
+neurostrata-mcp action revert <namespace> <receipt_id> [--force] [--session-id <id>]
+neurostrata-mcp action log <namespace> [--limit 100]
 ```
 
 The 5-stage fail-closed gate (ReBAC → Typed Parameters → Offline SPARQL ASK → TwinVarPrecondition → Post-Image SHACL) runs on `validate` and `apply`.
 
-`--session-id` names the calling session. A task with a live claim changes only for the session holding it, as with `neurostrata_task_update`, so without it `validate`, `apply` and `revert` are refused when they would change such a task beyond adding a note. `scenario apply-action` and `scenario commit` take the same option.
+`--session-id` names the calling session. A task with a live claim changes only for the session holding it, as with `neurostrata_task_update`, so without it `validate`, `apply` and `revert` are refused when they would change such a task beyond adding a note. `scenario apply-action` takes the same option. `scenario commit` never writes task rows: a task action tried in a scenario is applied with `action apply`.
 
 ### `taxonomy`
 
@@ -438,13 +438,13 @@ Creates and evaluates counterfactual ontology scenarios (`create`, `stage-memory
 `storage status` (no-open surface since #212) reports `wal_bytes` and `wal_age_secs` (regular files only) alongside artifact accounting, and answers "did this store ever recover?" from the store-state sidecar's `last_recovery { at, kind, wal_bytes }` history rather than from any live handle's flag; identity (`has_data`, descriptor) and health (checkpoint outcome) writes are split, and checkpoint outcomes persist to the sidecar so a fresh process reports the last real checkpoint.
 
 ```bash
-neurostrata-mcp scenario create <name> [--base <twin_id>]
-neurostrata-mcp scenario stage-memory <scenario_id> <memory.json>
-neurostrata-mcp scenario stage-twin <scenario_id> <twin.json>
-neurostrata-mcp scenario apply-action <scenario_id> <action_type> <parameters.json> [--session-id <id>]
-neurostrata-mcp scenario eval <scenario_id> <query.rq>
-neurostrata-mcp scenario diff <scenario_id> [--against <twin_id>]
-neurostrata-mcp scenario commit <scenario_id> [--session-id <id>]
+neurostrata-mcp scenario create <namespace> [--scenario-id <id>] [--title <title>] [--ttl-secs <n>]
+neurostrata-mcp scenario stage-memory <namespace> <scenario_id> <content> [--memory-id <id>] [--memory-type fact] [--metadata '<JSON>'] [--retire-id <id>]
+neurostrata-mcp scenario stage-twin <namespace> <scenario_id> <twin_id> --variables '<JSON>' [--schema-id <id>]
+neurostrata-mcp scenario apply-action <namespace> <scenario_id> <action_type> [--params '<JSON>'] [--session-id <id>]
+neurostrata-mcp scenario eval <namespace> <scenario_id> '<SPARQL query>' [--format json]
+neurostrata-mcp scenario diff <namespace> <scenario_id> [--compare-to <scenario_id>]
+neurostrata-mcp scenario commit <namespace> <scenario_id>
 neurostrata-mcp scenario plan-ontology-diff <namespace> \
   [--scenario-id <id>] [--add-turtle <ttl>] \
   [--retract-triples <ntriples>]... \

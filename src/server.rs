@@ -1564,7 +1564,7 @@ async fn _with_watch_inner(
                                 "candidate_shacl_turtle": { "type": "string", "description": "Replacement SHACL shapes Turtle validated against the post-image when action is 'plan_ontology_diff'." },
                                 "enforce_shacl_on_commit": { "type": "boolean", "default": true, "description": "Reject commit if staged rows have SHACL violations (default true)." },
                                 "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." },
-                                "session_id": { "type": "string", "description": "Caller session id. A task status change is refused while another session holds a live claim on the task." }
+                                "session_id": { "type": "string", "description": "Caller session id: apply_action refuses a task status change while another session holds a live claim on the task. A commit never writes task rows; apply task actions with neurostrata_action." }
                             },
                             "required": ["namespace", "action"]
                         }

@@ -4303,6 +4303,45 @@ mod tests {
         );
     }
 
+    /// The `action` and `scenario` examples in the CLI reference parse as
+    /// written: optional `[...]` parts left out, each `<placeholder>` one
+    /// word. A changed argument order breaks this test, not the reader.
+    #[test]
+    fn the_cli_reference_action_and_scenario_examples_parse() {
+        let doc = include_str!("../docs/features-api/cli-reference.md");
+        let mut checked = 0;
+        for line in doc.lines() {
+            let line = line.split("  #").next().unwrap_or_default().trim();
+            let ours = line.starts_with("neurostrata-mcp action ")
+                || line.starts_with("neurostrata-mcp scenario ");
+            if !ours || line.ends_with('\\') {
+                continue;
+            }
+            let (mut argv, mut depth, mut placeholder) = (String::new(), 0, false);
+            for c in line.chars() {
+                match c {
+                    '[' => depth += 1,
+                    ']' => depth -= 1,
+                    _ if depth > 0 => {}
+                    '<' => {
+                        placeholder = true;
+                        argv.push('x');
+                    }
+                    '>' => placeholder = false,
+                    '\'' => {}
+                    _ if placeholder => {}
+                    _ => argv.push(c),
+                }
+            }
+            let argv: Vec<&str> = argv.split_whitespace().collect();
+            if let Err(e) = Cli::try_parse_from(&argv) {
+                panic!("{line}\n{e}");
+            }
+            checked += 1;
+        }
+        assert!(checked >= 12, "only {checked} examples found");
+    }
+
     #[test]
     fn fallback_read_only_command_splits_insights_taxonomy_and_export_variants() {
         let parsed = |argv: &[&str]| -> Commands {

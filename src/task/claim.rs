@@ -539,7 +539,7 @@ pub fn needs_holder(now: &Value, next: &Value) -> bool {
 pub const HOLDER_FIELDS: [&str; 5] = ["claim", "assignee", "session_id", "branch", "worktree"];
 
 /// Makes a task row about to be written over `current` keep who holds the
-/// task now: an undo or a scenario commit never gives a claim back or takes
+/// task now: an undo never gives a claim back or takes
 /// one away by itself. The holder fields are copied from `current`; then the
 /// status rule every transition follows applies (in progress -> open releases
 /// the claim, as [`crate::formal_kernel::task_step`] says).

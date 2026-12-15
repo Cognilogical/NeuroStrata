@@ -2020,7 +2020,7 @@ describe('file touch through context_plan', () => {
       for (let s = 0; s < floodSessions; s++) {
         for (let i = 0; i < perSession; i++) {
           await prefetchMemoriesForFiles('pref-ns', [`src/f-${s}-${i}.ts`], {
-            sessionId: `flood-${s}`,
+            sessionId: `flood-${s}`
           })
         }
       }
@@ -2078,7 +2078,11 @@ describe('file touch through context_plan', () => {
         const after = counters.contextPlanArgs.length
         if (after > before) {
           const back = counters.contextPlanArgs.at(-1)
-          assert.equal(back.session_id, sid, `wrong session restored for ${sid}`)
+          assert.equal(
+            back.session_id,
+            sid,
+            `wrong session restored for ${sid}`
+          )
           assert.deepEqual(back.forget_request, [recall.request])
           restoredSessions.add(sid)
         }
@@ -2104,7 +2108,11 @@ describe('file touch through context_plan', () => {
         'refused incoming singleton must not deliver on restore (pop)'
       )
       // Count/peek semantics: still absent after failed restore attempt.
-      assert.equal(pendingPrefetchCountForTesting(), 0, 'refused singleton remains absent')
+      assert.equal(
+        pendingPrefetchCountForTesting(),
+        0,
+        'refused singleton remains absent'
+      )
     } finally {
       for (const sid of sessions) incrementSessionEpoch(sid)
       server.close()
@@ -2116,7 +2124,7 @@ describe('file touch through context_plan', () => {
     const { server } = await touchDaemon()
     try {
       await prefetchMemoriesForFiles('pref-ns', ['src/default-session.ts'], {
-        sessionId: '__default__',
+        sessionId: '__default__'
       })
       assert.equal(pendingPrefetchCountForSessionForTesting('__default__'), 1)
       incrementSessionEpoch(undefined)
@@ -2138,7 +2146,7 @@ describe('file touch through context_plan', () => {
     try {
       seedOversizePendingPrefetchForTesting('oversize', perSession + 5)
       await prefetchMemoriesForFiles('pref-ns', ['src/oversize.ts'], {
-        sessionId: 'oversize',
+        sessionId: 'oversize'
       })
       assert.equal(
         pendingPrefetchCountForSessionForTesting('oversize'),
@@ -10512,7 +10520,9 @@ describe('working-set GC cycles, sweep, and rendering', () => {
 
   it('a long handoff never pushes a Golden Rule out of the OpenCode prefix', () => {
     const state = wsState(wsScope(REPO_ROOT))
-    const rules = Array.from({ length: 7 }, (_, i) => `rule ${i} `.padEnd(180, 'w'))
+    const rules = Array.from({ length: 7 }, (_, i) =>
+      `rule ${i} `.padEnd(180, 'w')
+    )
     const parent = { golden_rules: rules, handoff_note: 'h'.repeat(2000) }
     const tier0 = renderWorkingSetTier0Prefix(state, parent)
     for (const rule of rules) assert.ok(tier0.text.includes(rule), tier0.text)
@@ -13545,7 +13555,10 @@ describe('Task 5: quantized stride window projection', () => {
     const delta = (note) =>
       `${WORKING_SET_FRAME_OPEN} ${note}\n${WORKING_SET_FRAME_CLOSE}\n`
     const part = (text) => ({ type: 'text', text })
-    const ownPart = (text) => ({ ...part(text), metadata: { neurostrata: true } })
+    const ownPart = (text) => ({
+      ...part(text),
+      metadata: { neurostrata: true }
+    })
     const hostSystem = [
       part(`AGENTS.md says: ${tier0('old')}`),
       part(`${tier0('old')}Host instructions after the block.`),
@@ -13559,7 +13572,10 @@ describe('Task 5: quantized stride window projection', () => {
     assert.deepEqual(system, [...hostSystem, ownPart(tier0('two'))])
 
     const user = (content) => ({ role: 'user', content })
-    const ownFrame = (content) => ({ ...user(content), id: 'neurostrata-frame' })
+    const ownFrame = (content) => ({
+      ...user(content),
+      id: 'neurostrata-frame'
+    })
     const hostMessages = [
       // A pasted frame that is the whole message, early and as the newest one.
       user(delta('pasted')),

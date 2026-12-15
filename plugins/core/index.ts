@@ -7447,10 +7447,7 @@ const SESSIONLESS_PENDING_KEY: unique symbol = Symbol('sessionless')
 type PendingSessionKey = string | typeof SESSIONLESS_PENDING_KEY
 /** Insertion order of each session's pending keys: per-insert cost is
  *  O(evicted), never a rescan of the whole pool. */
-const pendingPrefetchKeysBySession = new Map<
-  PendingSessionKey,
-  Set<string>
->()
+const pendingPrefetchKeysBySession = new Map<PendingSessionKey, Set<string>>()
 /** Bound like its neighbours: a dropped confirm must not grow it forever. */
 const PENDING_PREFETCH_MAX = 64
 /** Aggregate ceiling: a process that lives through many session IDs must
@@ -7481,9 +7478,7 @@ function deletePendingPrefetch(key: string): void {
   const entry = pendingPrefetchDeliveries.get(key)
   if (entry === undefined) return
   pendingPrefetchDeliveries.delete(key)
-  const keys = pendingPrefetchKeysBySession.get(
-    pendingSessionId(entry.session)
-  )
+  const keys = pendingPrefetchKeysBySession.get(pendingSessionId(entry.session))
   if (keys === undefined) return
   keys.delete(key)
   if (keys.size === 0)
