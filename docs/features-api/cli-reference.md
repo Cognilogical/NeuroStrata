@@ -404,7 +404,7 @@ neurostrata-mcp action log [--limit 100]
 
 The 5-stage fail-closed gate (ReBAC → Typed Parameters → Offline SPARQL ASK → TwinVarPrecondition → Post-Image SHACL) runs on `validate` and `apply`.
 
-`--session-id` names the calling session. A task with a live claim changes only for the session holding it, as with `neurostrata_task_update`, so without it `validate`, `apply` and `revert` are refused on such a task. `scenario apply-action` and `scenario commit` take the same option.
+`--session-id` names the calling session. A task with a live claim changes only for the session holding it, as with `neurostrata_task_update`, so without it `validate`, `apply` and `revert` are refused when they would change such a task beyond adding a note. `scenario apply-action` and `scenario commit` take the same option.
 
 ### `taxonomy`
 

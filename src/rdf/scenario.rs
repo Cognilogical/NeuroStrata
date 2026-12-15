@@ -1444,9 +1444,11 @@ pub async fn apply_action_in_scenario(
                     &before_payload,
                     new_status,
                     &note,
-                    &effective_principal,
-                    &session_tag,
-                    security.session_id.as_deref(),
+                    &crate::task::TransitionBy {
+                        actor: &effective_principal,
+                        session: &session_tag,
+                        caller_session: security.session_id.as_deref(),
+                    },
                     now_ts,
                 )
                 .map_err(|e| {

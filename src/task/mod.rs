@@ -1527,22 +1527,34 @@ async fn save_task(
         .map_err(|e| format!("Failed to store task '{}': {}", id, e))
 }
 
+/// Who makes a staged transition: `actor` and `session` are what the history
+/// entry records, `caller_session` the session the call came from, which the
+/// holder check compares with the claim.
+#[derive(Clone, Copy, Debug)]
+pub struct TransitionBy<'a> {
+    pub actor: &'a str,
+    pub session: &'a str,
+    pub caller_session: Option<&'a str>,
+}
+
 /// Pure staging helper for kinetic `TransitionTask` effects.
 /// Never writes to storage and unconditionally forbids transitioning to `done` (Lock 2).
 /// A change beyond a note (see [`claim::needs_holder`]) runs the same holder
 /// check as `neurostrata_task_update` against `caller_session`, the session
 /// the call came from; `session` is only the tag the history entry records.
-#[allow(clippy::too_many_arguments)]
 pub fn stage_task_transition_at(
     id: &str,
     payload: &MemoryPayload,
     new_status: &str,
     note: &str,
-    actor: &str,
-    session: &str,
-    caller_session: Option<&str>,
+    by: &TransitionBy<'_>,
     now_ts: i64,
 ) -> Result<(String, String, MemoryPayload), String> {
+    let TransitionBy {
+        actor,
+        session,
+        caller_session,
+    } = *by;
     let target_status = machine::Status::parse(new_status)
         .ok_or_else(|| format!("invalid task status '{new_status}'"))?;
     let task = machine::Task {
@@ -20529,17 +20541,14 @@ exit 0
         // Paths that bypass the tools (action staging, legacy rows) still
         // get store-layer redaction, exercised on the same seeded task.
 
-        let (_, _, staged) = stage_task_transition_at(
-            &first_id,
-            &first,
-            "open",
-            &format!("use {key}"),
-            "a",
-            "s",
-            None,
-            1,
-        )
-        .expect("staged");
+        let by = TransitionBy {
+            actor: "a",
+            session: "s",
+            caller_session: None,
+        };
+        let (_, _, staged) =
+            stage_task_transition_at(&first_id, &first, "open", &format!("use {key}"), &by, 1)
+                .expect("staged");
         let row = staged.metadata.to_string();
         assert!(
             row.contains("use [REDACTED:github_pat]") && !row.contains(key),
@@ -23644,6 +23653,56 @@ exit 0
         }
     }
 
+    /// A scenario that changes its own session's task and another session's
+    /// task is refused whole: the bystander's task and claim stay as they
+    /// were, and so does the committing session's own task.
+    #[tokio::test]
+    async fn a_refused_scenario_commit_leaves_every_task_as_it_was() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let own = create_task(&store, "MyProj", "own work", 2).await;
+        let other = create_task(&store, "MyProj", "other work", 2).await;
+        claim_as(&store, &own, "ses_a").await;
+        claim_as(&store, &other, "ses_c").await;
+        let scenario = |args: Value| {
+            let store = store.clone();
+            async move {
+                let out =
+                    crate::server::handle_scenario_with_auth(&args, "admin", emb(), store).await;
+                serde_json::from_str::<Value>(&out).unwrap()
+            }
+        };
+        let out = scenario(json!({ "namespace": "MyProj", "action": "create",
+                                   "scenario_id": "sc-two", "title": "two tasks" }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let out = scenario(json!({ "namespace": "MyProj", "action": "apply_action",
+                                   "scenario_id": "sc-two", "slug": "pause",
+                                   "params": { "task_id": own }, "session_id": "ses_a" }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let (_, live) = store.get("MyProj", &other).await.unwrap().unwrap();
+        let mut metadata = live.metadata.clone();
+        metadata["task"]["priority"] = json!(0);
+        let out = scenario(json!({ "namespace": "MyProj", "action": "stage_memory",
+                                   "scenario_id": "sc-two", "memory_id": other,
+                                   "memory_type": "task", "content": live.content,
+                                   "metadata": metadata }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let own_before = stored_task(&store, &own).await;
+        let other_before = stored_task(&store, &other).await;
+
+        let out = scenario(json!({ "namespace": "MyProj", "action": "commit",
+                                   "scenario_id": "sc-two", "session_id": "ses_a" }))
+        .await;
+        assert_eq!(out["ok"], false, "{out}");
+        assert!(out.to_string().contains("is held by"), "{out}");
+        assert_eq!(stored_task(&store, &own).await, own_before);
+        assert_eq!(stored_task(&store, &other).await, other_before);
+        assert_eq!(other_before["claim"]["holder"]["session_id"], "ses_c");
+    }
+
     /// A scenario that writes a task row where no live task is cannot bring
     /// in another session's live claim; the claim's own session can.
     #[tokio::test]
@@ -23739,13 +23798,21 @@ exit 0
         let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
         let now = chrono::Utc::now().timestamp();
         for session in [Some("ses_b"), None] {
-            let err = stage_task_transition_at(&id, &payload, "open", "go", "op", "", session, now)
-                .unwrap_err();
+            let by = TransitionBy {
+                actor: "op",
+                session: "",
+                caller_session: session,
+            };
+            let err = stage_task_transition_at(&id, &payload, "open", "go", &by, now).unwrap_err();
             assert!(err.contains("is held by"), "{session:?}: {err}");
         }
         // A note without a status change stays open to every session.
-        stage_task_transition_at(&id, &payload, "in_progress", "a note", "op", "", None, now)
-            .expect("note");
+        let by = TransitionBy {
+            actor: "op",
+            session: "",
+            caller_session: None,
+        };
+        stage_task_transition_at(&id, &payload, "in_progress", "a note", &by, now).expect("note");
     }
 
     #[tokio::test]

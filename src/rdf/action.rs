@@ -2430,9 +2430,11 @@ pub async fn stage_action(
                         &target_rec.payload,
                         new_status,
                         &note,
-                        &eval.effective_principal,
-                        &session_tag,
-                        eval.caller_session.as_deref(),
+                        &crate::task::TransitionBy {
+                            actor: &eval.effective_principal,
+                            session: &session_tag,
+                            caller_session: eval.caller_session.as_deref(),
+                        },
                         now_ts,
                     ) {
                         Ok(res) => res,

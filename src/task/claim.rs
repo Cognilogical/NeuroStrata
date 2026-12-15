@@ -521,13 +521,17 @@ pub fn needs_holder(now: &Value, next: &Value) -> bool {
         }
         t
     }
-    let history = |t: &Value| {
-        t.get("history")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
+    // A missing history is an empty one; any other non-list is malformed and
+    // never counts as notes only.
+    let history = |t: &Value| match t.get("history") {
+        None => Some(Vec::new()),
+        Some(Value::Array(entries)) => Some(entries.clone()),
+        Some(_) => None,
     };
-    rest(now) != rest(next) || !history(next).starts_with(&history(now))
+    match (history(now), history(next)) {
+        (Some(old), Some(new)) => rest(now) != rest(next) || !new.starts_with(&old),
+        _ => true,
+    }
 }
 
 /// The fields that say who holds a task: the claim object and its
@@ -1984,6 +1988,16 @@ mod tests {
             &|t| t["claim"]["holder"]["session_id"] = json!("ses_b")
         ));
         assert!(with(&|t| t["priority"] = json!(0)));
+        // A missing or malformed row never passes as a note.
+        assert!(needs_holder(&now, &Value::Null));
+        assert!(needs_holder(&Value::Null, &now));
+        assert!(with(&|t| t["history"] = json!("not a list")));
+        let mut malformed = now.clone();
+        malformed["history"] = json!({ "note": "a" });
+        assert!(needs_holder(&malformed, &now));
+        let mut no_history = now.clone();
+        no_history.as_object_mut().unwrap().remove("history");
+        assert!(!needs_holder(&no_history, &now));
     }
 
     #[test]
