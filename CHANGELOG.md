@@ -16,6 +16,7 @@ All notable changes to the NeuroStrata project will be documented in this file.
 
 ### Fixed
 
+- **Actions check who holds a task (`src/rdf/action.rs`, `src/rdf/scenario.rs`, `src/task/claim.rs`, `plugins/core/index.ts`, #802).** A `TransitionTask` action, its revert and a scenario commit now run the same holder check as `neurostrata_task_update`, against the caller's `session_id`, which the bundled plugins stamp on `neurostrata_action` and `neurostrata_scenario`. A revert gives a restored claim back only to the session that held it. **Behavior change:** a call without a session, such as the command line or a plain HTTP client, is refused on a task with a live claim.
 - **Session start shows the active task's real handoff note (`src/task/mod.rs`, `src/task/session_events.rs`).** The handoff line skips notes the daemon writes by itself, such as `claim`, and a note saved with `neurostrata_task_update` reaches `.NeuroStrata/active_session.json` at once. Work on one task no longer replaces the handoff of another task the file names.
 
 ---

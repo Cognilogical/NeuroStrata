@@ -3625,18 +3625,18 @@ pub async fn revert_action(
                 if let Some(ref before_p) = delta.before_payload {
                     check_target_auth(before_p, &delta.after_id)?;
                 }
-                // An undo changes the task's status like the action did, so it
-                // runs the same holder check as `neurostrata_task_update`.
-                let restores_status = delta
+                // An undo that rewrites the task's status or claim is a task
+                // change like `neurostrata_task_update`, so it runs the same
+                // holder check (as a scenario commit does).
+                let before_task = delta
                     .before_payload
                     .as_ref()
-                    .and_then(|p| p.metadata.get("task"))
-                    .and_then(|t| t.get("status"))
-                    != current_task
-                        .metadata
-                        .get("task")
-                        .and_then(|t| t.get("status"));
-                if restores_status {
+                    .and_then(|p| p.metadata.get("task"));
+                let current_task_meta = current_task.metadata.get("task");
+                let rewrites_task = ["status", "claim"].iter().any(|k| {
+                    before_task.and_then(|t| t.get(*k)) != current_task_meta.and_then(|t| t.get(*k))
+                });
+                if rewrites_task {
                     let row = current_task
                         .metadata
                         .get("task")
@@ -3720,7 +3720,10 @@ pub async fn revert_action(
                     crate::task::claim::keep_restored_claim_only_for(
                         task,
                         invocation.security.session_id.as_deref(),
-                        &crate::task::machine::timestamp(),
+                        &chrono::DateTime::from_timestamp(now_ts, 0)
+                            .unwrap_or_default()
+                            .format("%Y-%m-%dT%H:%M:%SZ")
+                            .to_string(),
                     );
                 }
                 stage_payload(

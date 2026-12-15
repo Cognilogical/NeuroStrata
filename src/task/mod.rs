@@ -23053,10 +23053,14 @@ exit 0
         assert_eq!(task["session_id"], "ses_a", "{task}");
     }
 
-    /// Defines two actions on the store: `pause` blocks a task, `start` moves
-    /// it to in progress.
+    /// Defines three actions on the store: `pause` blocks a task, `start`
+    /// moves it to in progress and `release` moves it back to open.
     async fn define_task_actions(store: &Arc<dyn VectorStore>) {
-        for (slug, status) in [("pause", "blocked"), ("start", "in_progress")] {
+        for (slug, status) in [
+            ("pause", "blocked"),
+            ("start", "in_progress"),
+            ("release", "open"),
+        ] {
             let out = run_action(
                 store,
                 json!({ "namespace": "MyProj", "action": "define", "definition": {
@@ -23229,7 +23233,7 @@ exit 0
             claim_as(&store, &id, "ses_a").await;
             let out = run_action(
                 &store,
-                json!({ "namespace": "MyProj", "action": "apply", "slug": "pause",
+                json!({ "namespace": "MyProj", "action": "apply", "slug": "release",
                         "params": { "task_id": id }, "session_id": "ses_a" }),
             )
             .await;
@@ -23258,6 +23262,97 @@ exit 0
                 assert!(task.get("session_id").is_none(), "{task}");
             }
         }
+    }
+
+    /// A forced undo that leaves the status as it is but would rewrite the
+    /// claim of the session holding the task now is refused for any other
+    /// session.
+    #[tokio::test]
+    async fn a_forced_undo_cannot_rewrite_another_sessions_claim() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        // A note-only action: the status stays in progress.
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "apply", "slug": "start",
+                    "params": { "task_id": id }, "session_id": "ses_a" }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let receipt = out["applied"]["receipt_id"].clone();
+        // ses_a lets go and ses_c takes the task: same status, another claim.
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "status": "open",
+                    "note": "handing back", "session_id": "ses_a" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        claim_as(&store, &id, "ses_c").await;
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_c", "{task}");
+
+        for session in [Some("ses_a"), Some("ses_b"), None] {
+            let mut undo = json!({ "namespace": "MyProj", "action": "revert",
+                                   "receipt_id": receipt, "force": true });
+            if let Some(s) = session {
+                undo["session_id"] = json!(s);
+            }
+            let out = run_action(&store, undo).await;
+            assert_eq!(out["ok"], false, "{session:?}: {out}");
+            assert!(
+                out["error"].as_str().unwrap().contains("is held by"),
+                "{out}"
+            );
+        }
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_c", "{task}");
+        assert!(task["claim"]["ended"].is_null(), "{task}");
+    }
+
+    /// A scenario that retires a claimed task is committed only by the
+    /// session holding it.
+    #[tokio::test]
+    async fn a_scenario_retires_a_claimed_task_only_from_the_holder_session() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let scenario = |args: Value| {
+            let store = store.clone();
+            async move {
+                let out =
+                    crate::server::handle_scenario_with_auth(&args, "admin", emb(), store).await;
+                serde_json::from_str::<Value>(&out).unwrap()
+            }
+        };
+        let out = scenario(json!({ "namespace": "MyProj", "action": "create",
+                                   "scenario_id": "sc-r", "title": "retire it" }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let out = scenario(json!({ "namespace": "MyProj", "action": "stage_memory",
+                                   "scenario_id": "sc-r", "memory_id": "fact-r",
+                                   "memory_type": "fact", "content": "the work is not needed",
+                                   "retire_id": id }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        for session in [Some("ses_b"), None] {
+            let mut args = json!({ "namespace": "MyProj", "action": "commit",
+                                   "scenario_id": "sc-r" });
+            if let Some(s) = session {
+                args["session_id"] = json!(s);
+            }
+            let out = scenario(args).await;
+            assert_eq!(out["ok"], false, "{session:?}: {out}");
+            assert!(
+                out["error"].as_str().unwrap().contains("is held by"),
+                "{out}"
+            );
+        }
+        assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
     }
 
     /// The task step of an action refuses a session that does not hold the

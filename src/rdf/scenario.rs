@@ -1795,25 +1795,48 @@ pub async fn commit_scenario(
         });
     }
 
-    // A staged task row that changes the live task's status or claim is a
-    // task change like `neurostrata_task_update`: it needs the same holder
-    // check, against the session committing the scenario.
-    for (uid, payload) in &scenario.staged_upserts {
-        if payload.memory_type != "task" {
-            continue;
-        }
+    // Task handlers and actions hold the per-task lock across load -> save.
+    // Take the same locks, in id order, across the holder check and the write,
+    // so a claim made meanwhile is not overwritten by a staged row.
+    let task_ids: BTreeSet<String> = scenario
+        .staged_upserts
+        .keys()
+        .chain(scenario.staged_retirements.iter())
+        .cloned()
+        .collect();
+    let locks: Vec<_> = task_ids
+        .iter()
+        .map(|id| crate::task::claim_lock(id))
+        .collect();
+    let mut _held = Vec::with_capacity(locks.len());
+    for lock in &locks {
+        _held.push(lock.lock().await);
+    }
+    // A staged row that retires or replaces a live task, or changes its status
+    // or claim, is a task change like `neurostrata_task_update`: it needs the
+    // same holder check, against the session committing the scenario.
+    for uid in &task_ids {
         let Some((_vec, live)) = store
             .get(namespace, uid)
             .await
-            .map_err(|e| format!("failed to read task '{uid}' during scenario commit: {e}"))?
+            .map_err(|e| format!("failed to read row '{uid}' during scenario commit: {e}"))?
         else {
             continue;
         };
+        if live.memory_type != "task" || !is_active_payload(&live, now_ts) {
+            continue;
+        }
         let live_task = live.metadata.get("task").cloned().unwrap_or_default();
-        let staged_task = payload.metadata.get("task");
-        let changes = ["status", "claim"]
-            .iter()
-            .any(|k| staged_task.and_then(|t| t.get(*k)) != live_task.get(*k));
+        let changes = match scenario.staged_upserts.get(uid) {
+            Some(staged) if staged.memory_type == "task" => {
+                let staged_task = staged.metadata.get("task");
+                ["status", "claim"]
+                    .iter()
+                    .any(|k| staged_task.and_then(|t| t.get(*k)) != live_task.get(*k))
+            }
+            // Replaced by another kind of row, or retired.
+            _ => true,
+        };
         if !changes {
             continue;
         }
