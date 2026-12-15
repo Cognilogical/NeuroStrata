@@ -1314,6 +1314,30 @@ impl IngestWatchService {
             .map_err(|err| anyhow::anyhow!("{err}"))
     }
 
+    /// Reinsert the pending scheduling removed by a failed unregister. A
+    /// restored runtime must keep its debounce burst and retry deadline, or
+    /// due work would not fire until an unrelated filesystem event.
+    fn restore_pending_scheduling(
+        &self,
+        key: &(String, PathBuf),
+        burst: Option<BurstState>,
+        retry: Option<tokio::time::Instant>,
+    ) -> anyhow::Result<()> {
+        if let Some(burst) = burst {
+            self.bursts
+                .lock()
+                .map_err(|_| anyhow::anyhow!("burst mutex poisoned"))?
+                .insert(key.clone(), burst);
+        }
+        if let Some(retry) = retry {
+            self.retry_at
+                .lock()
+                .map_err(|_| anyhow::anyhow!("retry mutex poisoned"))?
+                .insert(key.clone(), retry);
+        }
+        Ok(())
+    }
+
     fn mark_watch_active(&self, key: &(String, PathBuf), active: bool) -> anyhow::Result<()> {
         let mut state = self.lock_state()?;
         if let Some(runtime) = state.roots.get_mut(key) {
@@ -1424,22 +1448,24 @@ impl IngestWatchService {
                     && runtime.registration.canonical_path == canonical
             })
         };
-        // Clear all pending scheduling for the key so an elapsed debounce or
+        // Clear pending scheduling for the key so an elapsed debounce or
         // backoff deadline cannot re-arm a root that is no longer registered.
-        {
+        // Keep the removed values: a rollback restores the runtime, so it must
+        // restore its scheduling too or due work waits for an unrelated event.
+        let mut removed_burst = {
             let mut bursts = self
                 .bursts
                 .lock()
                 .map_err(|_| anyhow::anyhow!("burst mutex poisoned"))?;
-            bursts.remove(&key);
-        }
-        {
+            bursts.remove(&key)
+        };
+        let removed_retry = {
             let mut retries = self
                 .retry_at
                 .lock()
                 .map_err(|_| anyhow::anyhow!("retry mutex poisoned"))?;
-            retries.remove(&key);
-        }
+            retries.remove(&key)
+        };
         // Deactivate before persisting (R10): a failed unwatch must not leave a
         // leaked watch with an already-removed registration, so the runtime is
         // restored for a retry. If the persist then fails, the watch is
@@ -1449,6 +1475,13 @@ impl IngestWatchService {
             if let Err(err) = self.deactivate(&canonical) {
                 if let Some(runtime) = restore.take() {
                     self.lock_state()?.roots.insert(key.clone(), runtime);
+                }
+                if let Err(restore_err) =
+                    self.restore_pending_scheduling(&key, removed_burst.take(), removed_retry)
+                {
+                    return Err(anyhow::anyhow!(
+                        "{err}; could not restore pending scheduling: {restore_err}"
+                    ));
                 }
                 return Err(err);
             }
@@ -1464,6 +1497,13 @@ impl IngestWatchService {
             // holds (or that another namespace shares).
             if let Some(runtime) = restore.take() {
                 self.lock_state()?.roots.insert(key.clone(), runtime);
+            }
+            if let Err(restore_err) =
+                self.restore_pending_scheduling(&key, removed_burst.take(), removed_retry)
+            {
+                return Err(anyhow::anyhow!(
+                    "{err}; could not restore pending scheduling: {restore_err}"
+                ));
             }
             if let Some(Err(reactivate_err)) = reactivated {
                 return Err(anyhow::anyhow!(
@@ -4146,6 +4186,66 @@ mod tests {
         assert!(service.lock_state().unwrap().roots.is_empty());
         assert!(service.store.load().unwrap().is_empty());
         assert_eq!(unwatched.lock().unwrap().len(), 2);
+    }
+
+    /// Rollback must preserve pending scheduling: a restored registration
+    /// whose debounce burst and retry deadline were cleared would never fire
+    /// its due work until an unrelated filesystem event re-scheduled it.
+    #[tokio::test]
+    async fn unregister_restores_pending_scheduling_when_unwatch_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let canonical = dunce::canonicalize(&root).unwrap();
+        let refuse = Arc::new(Mutex::new(None));
+        let service = IngestWatchService::new(
+            Box::new(RefusingUnwatchSource {
+                inner: TestEventSource::channel(),
+                refuse: refuse.clone(),
+                watched: Arc::new(Mutex::new(Vec::new())),
+                unwatched: Arc::new(Mutex::new(Vec::new())),
+            }),
+            store_for(&dir),
+            Arc::new(NoopTrigger),
+            canonical.clone(),
+            Vec::new(),
+        );
+        service.register("NeuroStrata", &canonical).unwrap();
+        let key = root_key(&canonical);
+        let now = tokio::time::Instant::now();
+        service
+            .ingest_event(
+                source_event(
+                    &canonical,
+                    canonical.join("src/lib.rs"),
+                    WatchEventKind::Modify,
+                ),
+                now,
+            )
+            .unwrap();
+        service
+            .retry_at
+            .lock()
+            .unwrap()
+            .insert(key.clone(), now + Duration::from_secs(30));
+        *refuse.lock().unwrap() = Some(canonical.clone());
+
+        service
+            .unregister("NeuroStrata", &canonical)
+            .expect_err("unwatch refusal must surface");
+
+        assert!(
+            service.bursts.lock().unwrap().contains_key(&key),
+            "pending debounce burst must survive a rollback"
+        );
+        assert!(
+            service.retry_at.lock().unwrap().contains_key(&key),
+            "retry deadline must survive a rollback"
+        );
+        assert!(
+            !service.due_keys(now + Duration::from_secs(60)).is_empty(),
+            "restored scheduling must still be due"
+        );
     }
 
     #[tokio::test]
