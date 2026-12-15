@@ -6,12 +6,12 @@
 
 Every Goal in NeuroStrata moves through a strict sequential lifecycle in `src/task/machine.rs`:
 
-| State | Trigger | Prohibition |
-| :--- | :--- | :--- |
-| `open` | `neurostrata_task_create` | Edits are blocked until a task exists; no bench-mark mutations succeed. |
-| `in_progress` | `neurostrata_task_update` (status set to `in_progress`) | The task is active but not yet committed. |
-| `blocked` | External event / declared dependency | The task refuses transitions out of itself; surfaces only the blocking cause (`src/task/machine.rs`). |
-| `done` | `neurostrata_task_complete` **only after** knowledge extraction | Refused unless at least one architectural rule, fix, or fact was extracted or linked to the goal (`EXTRACTED_FROM`). |
+| State         | Trigger                                                         | Prohibition                                                                                                          |
+| :------------ | :-------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------- |
+| `open`        | `neurostrata_task_create`                                       | Edits are blocked until a task exists; no bench-mark mutations succeed.                                              |
+| `in_progress` | `neurostrata_task_update` (status set to `in_progress`)         | The task is active but not yet committed.                                                                            |
+| `blocked`     | External event / declared dependency                            | The task refuses transitions out of itself; surfaces only the blocking cause (`src/task/machine.rs`).                |
+| `done`        | `neurostrata_task_complete` **only after** knowledge extraction | Refused unless at least one architectural rule, fix, or fact was extracted or linked to the goal (`EXTRACTED_FROM`). |
 
 This ordering prevents phantom completions: a subagent cannot self-close a task mid-edit by claiming it finished, because the funnel still requires actual extracted memory.
 
@@ -68,6 +68,6 @@ The checkpoint budget is **enforced, not advisory**: the guard state machine (`s
 
 ## Auto-Retrieved Graph Context & Subagent Prompt Injection
 
-Creating or claiming a task triggers `build_task_graph_context` (`src/task/mod.rs`) — a hybrid vector + 1-hop graph search across governing rules, facts, procedures, and AST nodes relevant to the goal. The result is returned as a ready-to-paste block (`subagent_prompt_injection`) containing the task ID, governing rules, and call/import neighbors. Golden Rules are always whole in it. Above 3,500 characters it drops code and document rows first, then cross-domain bridges, then the project background; one line, not counted in the 3,500, names what was left out and how many rows. Golden Rules and the other memory rows (at most five, each shortened) always stay, so the block can be longer than that.
+Creating or claiming a task triggers `build_task_graph_context` (`src/task/mod.rs`) — a hybrid vector + 1-hop graph search across governing rules, facts, procedures, and AST nodes relevant to the goal. The result is returned as a ready-to-paste block (`subagent_prompt_injection`) containing the task ID, governing rules, and call/import neighbors. The JSON `auto_retrieved_context` deliberately diverges: its Golden Rule delivery budget is 6,500 bytes, so an oversized rule defers later rules for the session even though `subagent_prompt_injection` renders every collected rule whole. Golden Rules are always whole in the prompt. Above 3,500 characters it drops code and document rows first, then cross-domain bridges, then the project background; one line, not counted in the 3,500, names what was left out and how many rows. Golden Rules and the other memory rows (at most five, each shortened) always stay, so the block can be longer than that.
 
 Each spawned subagent plugin (OpenCode, Claude Code, Hermes, Codex CLI, GitHub Copilot CLI, OpenClaw) prepends this block automatically. A blank-brain subagent never spawns — context arrives before the prompt text begins. This is the brokerless team sync equivalent at the individual-subagent level: the graph does not care whether you share code over SSH or docker, the same context comes to every worker.
