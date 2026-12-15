@@ -146,10 +146,11 @@ line refers only to body rows.
 reporting principal's main and subagent scopes. If a client sends its principal
 header on only one route, the other route stays ended after an `end` and safely
 receives its delivered memories again until that route also reports `resume`.
-`Startup`, `Clear` and `Compact` still reach both base/named routes; two
-different named principals remain isolated. Characterization tests pin those
-unchanged kinds, and a named-principal-stays-ended test pins the Resume
-exception.
+`Startup`, `Clear`, `Compact` and `End` reach the same scopes: a named
+report also reaches the base principal, and a base report reaches every named
+principal for that session id; two different named principals remain
+isolated. Characterization tests pin the reach of all four, and a
+named-principal-stays-ended test pins the Resume exception.
 
 `End` advances every reached scope's epoch while preserving its delivered set
 and request bookkeeping. `Resume` keeps that advanced epoch. A reply leased

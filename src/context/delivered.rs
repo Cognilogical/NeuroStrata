@@ -349,7 +349,8 @@ impl Inner {
     /// The other scopes a lifecycle report for `scope` reaches. A report
     /// names no agent, so it reaches its principal's subagents. A client may
     /// name its principal on only one route, so an emptied or ended context
-    /// also reaches the base/named pair; two other named principals do not.
+    /// also reaches across: a named report reaches the base principal, and a
+    /// base report reaches every named one; two named principals do not.
     fn session_scopes(&self, scope: &SessionScope, emptied: bool) -> Vec<SessionScope> {
         let base = Some(crate::rebac::current_authenticated_principal());
         self.scopes
@@ -482,9 +483,9 @@ impl DeliveredLedger {
     /// passes this id by mistake (a handoff note named it) then still gets
     /// everything. End advances each reached epoch without clearing its set or
     /// request bookkeeping, so a resumed session keeps what it held and a
-    /// reply leased before End records nothing. As with an emptied context,
-    /// the end reaches the base/named pair when a client names its principal
-    /// on only one route, but not another named one.
+    /// reply leased before End records nothing. It reaches the same scopes
+    /// as an emptied context: a named end reaches the base principal, and a
+    /// base end reaches every named one.
     pub fn end_session(&self, scope: &SessionScope) {
         let mut inner = self.lock();
         for s in inner.session_scopes(scope, true) {
