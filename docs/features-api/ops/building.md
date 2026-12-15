@@ -379,6 +379,13 @@ no `PATH` change. `NEUROSTRATA_CMAKE` overrides both.
 that generator here. Without it, configuration fails with `CMake was unable to
 find a build program corresponding to "Ninja"`. Visual Studio bundles one.
 
+**`build.ps1` defines `NOMINMAX`.** lbug 0.23.1's `lbug_rs.cpp` calls
+`numeric_limits<uint64_t>::max()`, which the `max` macro from `windows.h` breaks
+(`C2589`). The script adds `-DNOMINMAX` to `CXXFLAGS` for the build, keeps any
+flags already set, and restores the variable afterwards. The workflows set the
+same flag. If you call cargo directly, add `-DNOMINMAX` to `CXXFLAGS` yourself and
+keep any flags it already has.
+
 **A debug build does not link.** `cargo build` without `--release` compiles the
 vendored C++ with full debug info, and the resulting static `lbug.lib` passes the
 4 GiB ceiling for a COFF image:

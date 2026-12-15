@@ -141,7 +141,7 @@ git commit -m "feat: add canonical agent routing contract"
 **Interfaces:**
 
 - Consumes: `crate::task::routing::{evaluate_triggers,next_action}` from Task 2; store graph edge API.
-- Produces: context JSON fields `related_edges: Value[]`, `next_hop_calls: Value[]`, `expansion_error: string|null`; prompt length ≤3,500 chars.
+- Produces: context JSON fields `related_edges: Value[]`, `next_hop_calls: Value[]`, `expansion_error: string|null`; prompt length target 3,500 chars, exceeded when the Golden Rules need it.
 
 - [ ] **Step 1: Write failing test `task_context_carries_real_related_edges`**
 
@@ -158,7 +158,7 @@ At most five seeds, 15 edges; on error set `expansion_error` and keep empty edge
 
 - [ ] **Step 4: Write failing test `golden_rules_survive_graph_expansion_budget`**
 
-Assert Golden Rules remain present and ordered first after truncation, and total prompt ≤3,500 chars.
+Assert Golden Rules remain present and ordered first after truncation, and that the prompt is ≤3,500 chars when the rules leave room.
 
 - [ ] **Step 5: Run tests**
 

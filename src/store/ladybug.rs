@@ -92,9 +92,10 @@ fn row_flag_true(value: &lbug::Value) -> bool {
     matches!(value, lbug::Value::Bool(true))
 }
 
-/// A publication stamp is a monotonic counter on the pointer row. Rows created
-/// before the column existed read as `0`; the first versioned publish turns
-/// them into `1`, so a legacy row is never mistaken for a future version.
+/// A publication stamp is a monotonic counter on the pointer row. `0` is only
+/// an absent or unreadable legacy value: the schema migration explicitly
+/// backfills pre-column rows to `1`, and the row-pinned snapshot reader fails
+/// closed on a nonpositive version rather than accepting it as a stamp.
 fn publication_version_of(value: &lbug::Value) -> u64 {
     match value {
         lbug::Value::Null(_) => 0,
@@ -1798,6 +1799,8 @@ pub struct LadybugStore {
     /// insert+delete leaves COUNT(*) unchanged, but it cannot hide a moved
     /// write generation (#579).
     write_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Who holds `write_lock` now, shared like the lock.
+    turn_holder: HolderSlot,
     /// Set once the tables exist. init() is called on the way into add, move
     /// and -- because it is cheap to write and expensive to mean -- every
     /// search, and each call issued CREATE NODE TABLE only to be told it
@@ -2122,6 +2125,386 @@ struct DbAliasState {
     /// one: a writer in another process is serialized by the engine's own
     /// file lock, which this counter cannot observe.
     write_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Who holds `write_lock` right now. Shared exactly like the lock, so
+    /// every alias of one file reports the same holder.
+    turn_holder: HolderSlot,
+}
+
+/// The request that is using the store: a label such as
+/// "mcp:neurostrata_search_memory", "http:/validate" or
+/// "subscriber:guard_event_log", and the namespace it works in, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoreCaller {
+    label: String,
+    namespace: Option<String>,
+}
+
+impl StoreCaller {
+    /// The full tag, for the daemon log only.
+    pub(crate) fn full(&self) -> String {
+        one_line(match &self.namespace {
+            Some(ns) => format!("{} ns={ns}", self.label),
+            None => self.label.clone(),
+        })
+    }
+
+    /// The tag as told to `viewer`, the caller that is waiting. A busy error
+    /// goes back to that caller, so another namespace's name is left out:
+    /// it names someone else's project, not anything the waiter asked about.
+    fn as_seen_by(&self, viewer: Option<&StoreCaller>) -> String {
+        let viewer_ns = viewer.and_then(|v| v.namespace.as_deref());
+        one_line(match &self.namespace {
+            None => self.label.clone(),
+            Some(ns)
+                if viewer_ns.is_some_and(|v| crate::context::source::same_namespace(v, ns)) =>
+            {
+                format!("{} ns={ns}", self.label)
+            }
+            Some(_) => format!("{}, another namespace", self.label),
+        })
+    }
+}
+
+/// The longest tag shown, in characters.
+const MAX_TAG_CHARS: usize = 200;
+
+/// Escapes control characters, Unicode line separators and direction marks,
+/// and the backslash that marks an escape, and cuts an overlong tag. The
+/// namespace is the request's raw argument, tagged before any handler
+/// validates it, so a newline in it could otherwise start a forged log line.
+fn one_line(tag: String) -> String {
+    let escaped = |c: char| {
+        c.is_control()
+            || matches!(c, '\\' | '\u{61c}' | '\u{200e}' | '\u{200f}')
+            || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    if !tag.contains(escaped) && tag.chars().nth(MAX_TAG_CHARS).is_none() {
+        return tag;
+    }
+    let mut line = String::with_capacity(tag.len());
+    for (i, c) in tag.chars().enumerate() {
+        if i == MAX_TAG_CHARS {
+            line.push_str("...");
+            break;
+        }
+        if escaped(c) {
+            line.extend(c.escape_default());
+        } else {
+            line.push(c);
+        }
+    }
+    line
+}
+
+tokio::task_local! {
+    /// The request using the store in this task. Unscoped work reads None.
+    static STORE_CALLER: StoreCaller;
+}
+
+/// Runs `fut` with `label` and `namespace` as the store caller that a held
+/// turn and a busy error name. A blank namespace counts as none.
+pub(crate) async fn with_store_caller<F: std::future::Future>(
+    label: String,
+    namespace: Option<String>,
+    fut: F,
+) -> F::Output {
+    let namespace = namespace.filter(|ns| !ns.trim().is_empty());
+    STORE_CALLER
+        .scope(StoreCaller { label, namespace }, fut)
+        .await
+}
+
+pub(crate) fn current_store_caller() -> Option<StoreCaller> {
+    STORE_CALLER.try_with(StoreCaller::clone).ok()
+}
+
+/// Runs `fut` as the request that calls this, for work handed to a spawned
+/// task: a task starts without its parent's caller.
+pub(crate) fn as_current_caller<F: std::future::Future>(
+    fut: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let caller = current_store_caller();
+    async move {
+        match caller {
+            Some(caller) => STORE_CALLER.scope(caller, fut).await,
+            None => fut.await,
+        }
+    }
+}
+
+/// Runs `fut` as the daemon's own background job `job`.
+pub(crate) async fn in_background<F: std::future::Future>(job: &str, fut: F) -> F::Output {
+    with_store_caller(format!("background:{job}"), None, fut).await
+}
+
+/// A turn held longer than this is logged at warn, while it is held (see
+/// [`LadybugStore::watch_held_turn`]) and when it is released.
+const LONG_TURN_WARN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The current owner of a store turn.
+#[derive(Debug, Clone)]
+struct TurnHolder {
+    token: u64,
+    what: &'static str,
+    site: &'static std::panic::Location<'static>,
+    caller: Option<StoreCaller>,
+    since: std::time::Instant,
+    /// Set on a copy that a waiting caller keeps: when it was taken.
+    seen: Option<std::time::Instant>,
+}
+
+impl TurnHolder {
+    fn held(&self) -> std::time::Duration {
+        self.seen
+            .unwrap_or_else(std::time::Instant::now)
+            .saturating_duration_since(self.since)
+    }
+
+    fn describe_with(&self, tag: &str) -> String {
+        format!(
+            "{} at {}:{} ({}) for {:.1}s",
+            self.what,
+            self.site.file(),
+            self.site.line(),
+            tag,
+            self.held().as_secs_f64()
+        )
+    }
+
+    /// For the daemon log: the holder's namespace in full.
+    fn describe_full(&self) -> String {
+        self.describe_with(
+            &self
+                .caller
+                .as_ref()
+                .map_or_else(|| "untagged".to_string(), StoreCaller::full),
+        )
+    }
+
+    /// For the waiting caller's error text (see [`StoreCaller::as_seen_by`]).
+    fn describe_for(&self, viewer: Option<&StoreCaller>) -> String {
+        self.describe_with(
+            &self
+                .caller
+                .as_ref()
+                .map_or_else(|| "untagged".to_string(), |c| c.as_seen_by(viewer)),
+        )
+    }
+}
+
+/// How often a store logs that a caller gave up waiting for its turn.
+const BUSY_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Who holds one store's turn, and when a busy wait on it was last logged.
+#[derive(Default)]
+struct TurnSlot {
+    holder: std::sync::Mutex<Option<TurnHolder>>,
+    last_busy_warn: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+type HolderSlot = Arc<TurnSlot>;
+
+fn read_holder(slot: &HolderSlot) -> Option<TurnHolder> {
+    slot.holder
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Records the holder in the slot while it lives and clears it on drop, but
+/// only if the slot still names this mark's token.
+struct HolderMark {
+    slot: HolderSlot,
+    token: u64,
+}
+
+impl HolderMark {
+    fn claim(
+        slot: &HolderSlot,
+        what: &'static str,
+        site: &'static std::panic::Location<'static>,
+        caller: Option<StoreCaller>,
+    ) -> Self {
+        static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let token = NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *slot.holder.lock().unwrap_or_else(|e| e.into_inner()) = Some(TurnHolder {
+            token,
+            what,
+            site,
+            caller,
+            since: std::time::Instant::now(),
+            seen: None,
+        });
+        Self {
+            slot: Arc::clone(slot),
+            token,
+        }
+    }
+}
+
+impl HolderMark {
+    /// Clears the slot if it still names this mark and returns what it held.
+    /// Later calls (and the drop) do nothing: tokens start at 1, so 0 means
+    /// already released.
+    fn release(&mut self) -> Option<TurnHolder> {
+        let token = std::mem::take(&mut self.token);
+        if token == 0 {
+            return None;
+        }
+        let mut slot = self.slot.holder.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|h| h.token == token) {
+            slot.take()
+        } else {
+            None
+        }
+    }
+}
+
+fn warn_if_long_turn(released: Option<TurnHolder>) {
+    if let Some(holder) = released {
+        if holder.since.elapsed() > LONG_TURN_WARN {
+            tracing::warn!("long store turn: {}", holder.describe_full());
+        }
+    }
+}
+
+impl Drop for HolderMark {
+    fn drop(&mut self) {
+        warn_if_long_turn(self.release());
+    }
+}
+
+/// The store turn plus its holder mark. The pair travels together into the
+/// blocking task, so a caller that stops waiting cannot clear the slot while
+/// its statement still runs.
+struct StoreTurn {
+    mark: HolderMark,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl StoreTurn {
+    fn new(mark: HolderMark, guard: tokio::sync::OwnedMutexGuard<()>) -> Self {
+        Self {
+            mark,
+            guard: Some(guard),
+        }
+    }
+}
+
+impl Drop for StoreTurn {
+    /// The slot is cleared before the turn is released, so the next holder's
+    /// mark is never overwritten; the long-turn warning is written after the
+    /// release, so a slow log sink does not hold the turn.
+    fn drop(&mut self) {
+        let released = self.mark.release();
+        drop(self.guard.take());
+        warn_if_long_turn(released);
+    }
+}
+
+/// Logs a turn that is held longer than [`LONG_TURN_WARN`] and not released
+/// yet. One turn is logged again each time its held time has doubled;
+/// `logged` keeps its token and the held time of its next line.
+fn warn_if_still_held(slot: &HolderSlot, logged: &mut Option<(u64, std::time::Duration)>) {
+    let Some(holder) = read_holder(slot) else {
+        return;
+    };
+    let held = holder.held();
+    let due = match logged {
+        Some((token, next)) if *token == holder.token => *next,
+        _ => LONG_TURN_WARN,
+    };
+    if held > due {
+        *logged = Some((holder.token, held * 2));
+        tracing::warn!("store turn still held: {}", holder.describe_full());
+    }
+}
+
+/// Waits up to `budget` for the store turn. A caller that gives up hears who
+/// held the turn when its wait began, and who holds it now if that changed.
+async fn wait_for_turn(
+    lock: Arc<tokio::sync::Mutex<()>>,
+    slot: &HolderSlot,
+    what: &'static str,
+    budget: std::time::Duration,
+    viewer: Option<&StoreCaller>,
+) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+    // Fails while anyone holds the turn or waits for it, so this is no way
+    // around the queue. It spares a free turn the copy of its holder.
+    if let Ok(guard) = Arc::clone(&lock).try_lock_owned() {
+        return Ok(guard);
+    }
+    let waited_on = read_holder(slot).map(|mut holder| {
+        holder.seen = Some(std::time::Instant::now());
+        holder
+    });
+    let mut outcome = bounded(
+        what,
+        budget,
+        false,
+        async move { Ok(lock.lock_owned().await) },
+    )
+    .await;
+    if let Err(err) = outcome.as_mut() {
+        annotate_store_busy(err, slot, waited_on.as_ref(), viewer);
+    }
+    outcome
+}
+
+/// Names the holder a caller waited on: `waited_on`, the one when its wait
+/// began, and `now`, the one when it gave up, if that is another. A turn that
+/// was just changing hands when the wait began has no `waited_on`; `now` is
+/// then named as the holder at the end only.
+fn name_holders(
+    waited_on: Option<&TurnHolder>,
+    now: Option<&TurnHolder>,
+    describe: impl Fn(&TurnHolder) -> String,
+) -> Option<String> {
+    match (waited_on, now) {
+        (Some(first), Some(now)) if first.token != now.token => Some(format!(
+            "{} when the wait began, now by {}",
+            describe(first),
+            describe(now)
+        )),
+        (Some(first), None) => Some(format!(
+            "{} when the wait began, released since",
+            describe(first)
+        )),
+        (None, Some(now)) => Some(format!("{} when the wait ended", describe(now))),
+        (_, now) => now.map(describe),
+    }
+}
+
+/// Puts the holder (see [`name_holders`]) into a [`StoreBusy`] that `viewer`
+/// gave up with and logs it at warn, at most once per [`BUSY_WARN_INTERVAL`]
+/// for each store. The error text hides another namespace's name; the log
+/// line keeps it.
+fn annotate_store_busy(
+    err: &mut anyhow::Error,
+    slot: &HolderSlot,
+    waited_on: Option<&TurnHolder>,
+    viewer: Option<&StoreCaller>,
+) {
+    let Some(busy) = err.downcast_mut::<StoreBusy>() else {
+        return;
+    };
+    let now = read_holder(slot);
+    busy.held_by = name_holders(waited_on, now.as_ref(), |h| h.describe_for(viewer));
+    let mut last = slot
+        .last_busy_warn
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|at| at.elapsed() >= BUSY_WARN_INTERVAL) {
+        *last = Some(std::time::Instant::now());
+        drop(last);
+        tracing::warn!(
+            "store busy for {} ({}): turn held by {}",
+            busy.operation,
+            viewer.map_or_else(|| "untagged".to_string(), StoreCaller::full),
+            name_holders(waited_on, now.as_ref(), TurnHolder::describe_full)
+                .unwrap_or_else(|| "nobody (released before the report)".to_string())
+        );
+    }
 }
 
 fn db_alias_state(path: &std::path::Path) -> Arc<DbAliasState> {
@@ -2137,6 +2520,7 @@ fn db_alias_state(path: &std::path::Path) -> Arc<DbAliasState> {
             Arc::new(DbAliasState {
                 write_lock: Arc::new(tokio::sync::Mutex::new(())),
                 write_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                turn_holder: HolderSlot::default(),
             })
         })
         .clone()
@@ -6962,6 +7346,7 @@ impl LadybugStore {
             checkpoints,
             write_lock: Arc::clone(&alias_state.write_lock),
             write_generation: Arc::clone(&alias_state.write_generation),
+            turn_holder: Arc::clone(&alias_state.turn_holder),
             schema_ready: std::sync::atomic::AtomicBool::new(false),
             ontology: Arc::new(arc_swap::ArcSwap::from_pointee(
                 std::collections::BTreeMap::new(),
@@ -8250,12 +8635,17 @@ impl LadybugStore {
     /// Compatibility entry point for the store-busy contract from main: same
     /// bounded turn and dirty-on-dispatch semantics, with no byte-cap estimate.
     /// New growing writes must use [`Self::write_with_deadline_within_cap`].
-    async fn write_with_deadline<T, F>(&self, what: &'static str, f: F) -> Result<T>
+    #[track_caller]
+    fn write_with_deadline<T, F>(
+        &self,
+        what: &'static str,
+        f: F,
+    ) -> impl std::future::Future<Output = Result<T>> + '_
     where
         T: Send + 'static,
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
-        self.write_with_deadline_unmetered(what, f).await
+        self.write_with_deadline_unmetered(what, f)
     }
 
     /// Runs a write with a deadline, so a caller is told the database is busy
@@ -8280,89 +8670,109 @@ impl LadybugStore {
     /// maintenance and open-time writes that must work on an over-cap store.
     /// Every growing write uses [`Self::write_with_deadline_within_cap`] with
     /// a conservative incoming estimate (#453 follow-up).
-    async fn write_with_deadline_unmetered<T, F>(&self, what: &'static str, f: F) -> Result<T>
+    #[track_caller]
+    fn write_with_deadline_unmetered<T, F>(
+        &self,
+        what: &'static str,
+        f: F,
+    ) -> impl std::future::Future<Output = Result<T>> + '_
     where
         T: Send + 'static,
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
-        self.write_with_deadline_admitted(what, None, false, write_turn_budget(), f)
-            .await
+        let site = std::panic::Location::caller();
+        self.write_with_deadline_admitted(what, None, false, write_turn_budget(), site, f)
     }
 
     /// Strict cap admission. A write that would push an under-cap store past
     /// `max_db_bytes` is refused before it reaches the engine.
-    async fn write_with_deadline_within_cap<T, F>(
+    #[track_caller]
+    fn write_with_deadline_within_cap<T, F>(
         &self,
         what: &'static str,
         incoming_bytes: Option<u64>,
         f: F,
-    ) -> Result<T>
+    ) -> impl std::future::Future<Output = Result<T>> + '_
     where
         T: Send + 'static,
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
-        self.write_with_deadline_admitted(what, incoming_bytes, false, write_turn_budget(), f)
-            .await
+        let site = std::panic::Location::caller();
+        self.write_with_deadline_admitted(what, incoming_bytes, false, write_turn_budget(), site, f)
     }
 
     /// Cap admission for writes that must remain possible on an already
     /// over-cap store (single-id deletion, schema init, hygiene repair).
     /// Their WAL growth is still accounted for while the store is under the
     /// cap; once it is over, refusing them would prevent recovery (#453 review).
-    async fn write_with_deadline_recovery<T, F>(
+    #[track_caller]
+    fn write_with_deadline_recovery<T, F>(
         &self,
         what: &'static str,
         incoming_bytes: u64,
         f: F,
-    ) -> Result<T>
+    ) -> impl std::future::Future<Output = Result<T>> + '_
     where
         T: Send + 'static,
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
-        self.write_with_deadline_admitted(what, Some(incoming_bytes), true, write_turn_budget(), f)
-            .await
+        let site = std::panic::Location::caller();
+        self.write_with_deadline_admitted(
+            what,
+            Some(incoming_bytes),
+            true,
+            write_turn_budget(),
+            site,
+            f,
+        )
     }
 
     /// A full-store migration runs under [`migration_write_budget`], not the
     /// per-write budget: it rewrites every row in one turn and is bounded by the
     /// store's size, not by a single statement. Unmetered (the migration must
     /// run on an over-cap store to recover it).
-    async fn write_with_deadline_migration<T, F>(&self, what: &'static str, f: F) -> Result<T>
+    #[track_caller]
+    fn write_with_deadline_migration<T, F>(
+        &self,
+        what: &'static str,
+        f: F,
+    ) -> impl std::future::Future<Output = Result<T>> + '_
     where
         T: Send + 'static,
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
+        let site = std::panic::Location::caller();
+        // Counted at call time: the fn returns the future unpolled so
+        // #[track_caller] can see the migration's call site.
         #[cfg(test)]
-        {
-            let _ = what;
-            self.migration_write_deadline_calls
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.write_with_deadline_admitted(what, None, false, migration_write_budget(), f)
-            .await
+        self.migration_write_deadline_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.write_with_deadline_admitted(what, None, false, migration_write_budget(), site, f)
     }
 
     /// Cap-admitted migration: schema init and the first-open migration leg.
     /// Same [`migration_write_budget`] as [`Self::write_with_deadline_migration`],
     /// but with the `max_db_bytes` admission check taken inside the writer turn.
-    async fn write_with_deadline_migration_recovery<T, F>(
+    #[track_caller]
+    fn write_with_deadline_migration_recovery<T, F>(
         &self,
         what: &'static str,
         incoming_bytes: u64,
         f: F,
-    ) -> Result<T>
+    ) -> impl std::future::Future<Output = Result<T>> + '_
     where
         T: Send + 'static,
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
+        let site = std::panic::Location::caller();
         self.write_with_deadline_admitted(
             what,
             Some(incoming_bytes),
             true,
             migration_write_budget(),
+            site,
             f,
         )
-        .await
     }
 
     /// [`Self::write_with_deadline_unmetered`] with the `max_db_bytes` admission check
@@ -8379,6 +8789,7 @@ impl LadybugStore {
         incoming_bytes: Option<u64>,
         recovery: bool,
         budget: std::time::Duration,
+        site: &'static std::panic::Location<'static>,
         f: F,
     ) -> Result<T>
     where
@@ -8386,6 +8797,7 @@ impl LadybugStore {
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
         let write_lock = Arc::clone(&self.write_lock);
+        let caller = current_store_caller();
         let write_generation = Arc::clone(&self.write_generation);
         let db = self.db.clone();
         let latch = self.checkpoints.clone();
@@ -8413,10 +8825,18 @@ impl LadybugStore {
         // started before the turn is acquired.
         let queue_wait_budget = write_queue_wait_budget();
         write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mut turn = bounded(what, queue_wait_budget, false, async {
-            Ok(write_lock.lock_owned().await)
-        })
+        let guard = wait_for_turn(
+            write_lock,
+            &self.turn_holder,
+            what,
+            queue_wait_budget,
+            caller.as_ref(),
+        )
         .await?;
+        let mut turn = StoreTurn::new(
+            HolderMark::claim(&self.turn_holder, what, site, caller.clone()),
+            guard,
+        );
         write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         // MEDIUM 4822961524: pass the *remaining* time from the execution
@@ -8542,6 +8962,9 @@ impl LadybugStore {
             }
         })
         .await;
+        // Not annotated: this caller held the turn, and its own mark is still
+        // in the blocking task, so a holder named here would be itself (or
+        // whoever took the turn next). Only the queue wait above names one.
 
         let refused = cap_refused.load(std::sync::atomic::Ordering::Relaxed);
         if outcome.is_err() && !refused {
@@ -8573,10 +8996,10 @@ impl LadybugStore {
         db: Arc<Database>,
         latch: CheckpointLatch,
         dirty: Option<Arc<Dirty>>,
-        turn: tokio::sync::OwnedMutexGuard<()>,
+        turn: StoreTurn,
         cap_guard: Option<Arc<std::fs::File>>,
         f: F,
-    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, Result<T>)>
+    ) -> Result<(StoreTurn, Result<T>)>
     where
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T> + Send + 'static,
@@ -8630,12 +9053,34 @@ impl LadybugStore {
         &self,
         what: &'static str,
         budget: std::time::Duration,
-    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
-        let write_lock = Arc::clone(&self.write_lock);
-        bounded(what, budget, false, async move {
-            Ok(write_lock.lock_owned().await)
-        })
-        .await
+        site: &'static std::panic::Location<'static>,
+    ) -> Result<StoreTurn> {
+        let caller = current_store_caller();
+        let guard = wait_for_turn(
+            Arc::clone(&self.write_lock),
+            &self.turn_holder,
+            what,
+            budget,
+            caller.as_ref(),
+        )
+        .await?;
+        Ok(StoreTurn::new(
+            HolderMark::claim(&self.turn_holder, what, site, caller),
+            guard,
+        ))
+    }
+
+    /// Logs a turn while it is still held too long, so a stuck one shows up
+    /// even when no other call waits for it. Runs until it is dropped.
+    pub(crate) fn watch_held_turn(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let slot = Arc::clone(&self.turn_holder);
+        async move {
+            let mut logged = None;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                warn_if_still_held(&slot, &mut logged);
+            }
+        }
     }
 
     /// Runs one read with a bounded wait for the turn.
@@ -8644,10 +9089,26 @@ impl LadybugStore {
     /// runs with the same rules as [`Self::with_conn`], which is this method
     /// with [`READ_TURN_BUDGET`]: a slow query is allowed to finish, but a
     /// reader is never left waiting indefinitely behind a held turn.
-    async fn read_with_turn_within<T, F>(
+    #[track_caller]
+    fn read_with_turn_within<T, F>(
         &self,
         what: &'static str,
         budget: std::time::Duration,
+        f: F,
+    ) -> impl std::future::Future<Output = Result<T>> + '_
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+    {
+        let site = std::panic::Location::caller();
+        self.read_with_turn_within_at(what, budget, site, f)
+    }
+
+    async fn read_with_turn_within_at<T, F>(
+        &self,
+        what: &'static str,
+        budget: std::time::Duration,
+        site: &'static std::panic::Location<'static>,
         f: F,
     ) -> Result<T>
     where
@@ -8663,7 +9124,7 @@ impl LadybugStore {
         // writer holds the turn. As in `write_owning_turn`, the guard lives
         // inside the blocking task, so a dropped await cannot release it
         // while a statement is still running.
-        let turn = match self.acquire_write_turn_within(what, budget).await {
+        let turn = match self.acquire_write_turn_within(what, budget, site).await {
             Ok(turn) => turn,
             Err(err) => {
                 if is_store_busy(&err) {
@@ -8715,13 +9176,13 @@ impl LadybugStore {
     /// The connection is opened inside the closure on purpose. It borrows the
     /// Database and is not Send, so it must never be created here and moved, nor
     /// held across an await.
-    pub(crate) async fn with_conn<T, F>(&self, f: F) -> Result<T>
+    #[track_caller]
+    pub(crate) fn with_conn<T, F>(&self, f: F) -> impl std::future::Future<Output = Result<T>> + '_
     where
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T> + Send + 'static,
     {
         self.read_with_turn_within("reading the database", READ_TURN_BUDGET, f)
-            .await
     }
 }
 
@@ -9727,6 +10188,91 @@ fn active_generations_checked(
         }
     }
     Ok(gens)
+}
+
+/// Parse one snapshot generation, failing closed on anything that is not a
+/// plain integer: a non-numeric string, a typed NULL, or a value wider than
+/// i64. Never defaults to zero, which would disable the ABA check.
+fn snapshot_generation_of(value: &lbug::Value, namespace: &str) -> Result<i64> {
+    format!("{value}").parse::<i64>().map_err(|_| {
+        anyhow::anyhow!(
+            "active-generation snapshot has an unreadable active_generation in namespace '{namespace}': {value:?}"
+        )
+    })
+}
+
+/// Row-pinned active-generation snapshot for ABA-safe bracketing.
+///
+/// Returns sorted `(source_key, active_generation, publication_version)` rows.
+/// `publication_version` changes on every write that moves the IngestGeneration
+/// active pointer (publish, advance CAS, rollback/abort restore, and a recovery
+/// advance that actually moves it), so an A→B→A flip that restores the same
+/// active generation number is still detected. A recovery pass that only
+/// reconciles leftovers moves the legacy alias and quarantines bare rows, not
+/// this pointer, so it leaves the stamp alone -- the claim is scoped to the
+/// snapshot pointer, not to every write the publication path makes.
+fn active_generation_snapshot_of(
+    conn: &Connection,
+    namespace: &str,
+) -> Result<Vec<(String, u64, u64)>> {
+    // Deliberately no `active_generation > 0` in the query: that filter would
+    // silently hide a corrupt (NULL, negative, unreadable) generation before
+    // the validator ever saw it. Exactly zero means "no active pointer" and is
+    // skipped below; everything else is validated or fails closed.
+    let query = format!(
+        "MATCH (g:IngestGeneration) WHERE g.namespace = '{}' \
+         RETURN g.source_key, g.active_generation, g.publication_version",
+        escape_ladybug_string(namespace)
+    );
+    let mut out = Vec::new();
+    for row in conn.query(&query)? {
+        let row = row.row_result()?;
+        if row.len() < 3 {
+            anyhow::bail!(
+                "active-generation snapshot row for namespace '{namespace}' has {} column(s), expected 3",
+                row.len()
+            );
+        }
+        // A corrupt or missing value must fail the bracket, never be skipped
+        // or read as zero: skipping hides a source, and zero disables the
+        // publication-version ABA check.
+        let generation = snapshot_generation_of(&row[1], namespace)?;
+        if generation == 0 {
+            // No active pointer for this row: an explicit "none", not a
+            // corrupt value. The namespace counter row legitimately carries an
+            // empty source key and no stamp, so nothing else is validated.
+            continue;
+        }
+        // Typed first: a NULL column is NULL regardless of how it formats. The
+        // empty key is the only other missing form; a source literally named
+        // "null" in any case is a legitimate name, not a missing value.
+        let source_is_null = matches!(&row[0], lbug::Value::Null(_));
+        let source_key = format!("{}", row[0]);
+        if source_is_null || source_key.is_empty() {
+            anyhow::bail!(
+                "active-generation snapshot has a missing source_key for generation {generation} in namespace '{namespace}': {:?}",
+                row[0]
+            );
+        }
+        if generation < 0 {
+            anyhow::bail!(
+                "active-generation snapshot has a nonpositive active_generation for source '{source_key}' in namespace '{namespace}': {generation}"
+            );
+        }
+        let version = format!("{}", row[2])
+            .parse::<i64>()
+            .ok()
+            .filter(|version| *version > 0)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "active-generation snapshot has an unreadable or nonpositive publication_version for source '{source_key}' generation {generation} in namespace '{namespace}': {:?} (the store-open migration repairs a nonpositive stamp at the next open)",
+                    row[2]
+                )
+            })?;
+        out.push((source_key, generation as u64, version as u64));
+    }
+    out.sort();
+    Ok(out)
 }
 
 /// Each source's recorded previous generation (the rollback target).
@@ -17515,8 +18061,12 @@ fn recover_interrupted_publications(conn: &Connection) -> Result<()> {
         }
         reconcile_publication(conn, &namespace, &source_key, generation)?;
         if active < generation {
+            // Every pointer move bumps the publication stamp, including this
+            // recovery advance: a bracket pinned before it must not match
+            // afterwards even though it may observe the same generation
+            // number later (A→B→A).
             conn.query(&format!(
-                "MATCH (g:IngestGeneration {{id: '{pointer_id}'}}) SET g.active_generation = {generation}, g.previous_generation = {active}"
+                "MATCH (g:IngestGeneration {{id: '{pointer_id}'}}) SET g.active_generation = {generation}, g.previous_generation = {active}, g.publication_version = coalesce(g.publication_version, 0) + 1"
             ))?;
         }
         clear_publication_marker(conn, &namespace, &source_key, generation)?;
@@ -19552,6 +20102,19 @@ impl VectorStore for LadybugStore {
                     tracing::debug!("schema DDL query note: {e}");
                 }
             }
+            // Backfill the publication stamp for pointer rows that predate the
+            // column (NULL) or carry a corrupt one (0/negative): the snapshot
+            // reader fails closed on any nonpositive stamp, so both become the
+            // first version instead of leaving the store permanently unreadable.
+            // A failed backfill is not a note: the store stays unreadable to
+            // every bracket, so say it loudly.
+            if let Err(e) = conn.query(
+                "MATCH (g:IngestGeneration) WHERE g.publication_version IS NULL OR g.publication_version <= 0 SET g.publication_version = 1",
+            ) {
+                tracing::warn!(
+                    "publication_version backfill failed; generation-bracketed reads will fail closed until it succeeds: {e}"
+                );
+            }
 
             let create_metric_table = "CREATE NODE TABLE MemoryMetric (id STRING, namespace STRING, kind STRING, name STRING, ts INT64, value DOUBLE, labels STRING, PRIMARY KEY (id))";
             if let Err(e) = conn.query(create_metric_table) {
@@ -21579,7 +22142,11 @@ impl VectorStore for LadybugStore {
         // store without this instance's lock) can still mutate the source
         // mid-copy; the metadata bracket on the copy catches that.
         let mut turn = self
-            .acquire_write_turn_within("exporting the database", write_turn_budget())
+            .acquire_write_turn_within(
+                "exporting the database",
+                write_turn_budget(),
+                std::panic::Location::caller(),
+            )
             .await?;
         let started = std::time::Instant::now();
         let latch = self.checkpoints.clone();
@@ -22670,7 +23237,8 @@ impl VectorStore for LadybugStore {
                      (g:IngestGeneration {{id: '{pointer_id}'}}) \
                      WHERE g.active_generation = {generation} \
                      SET p.phase = 'rolled_back', \
-                     g.active_generation = {previous}, g.previous_generation = {prior_previous} \
+                     g.active_generation = {previous}, g.previous_generation = {prior_previous}, \
+                     g.publication_version = coalesce(g.publication_version, 0) + 1 \
                      RETURN g.active_generation"
                 );
                 let restored = if fault_injected!(AtomicRollbackCommit) {
@@ -23040,7 +23608,7 @@ impl VectorStore for LadybugStore {
                 );
             }
             let clear = format!(
-                "MATCH (g:IngestGeneration) WHERE g.id = '{pointer_id}' AND g.active_generation = {generation} SET g.active_generation = COALESCE(g.previous_generation, 0)"
+                "MATCH (g:IngestGeneration) WHERE g.id = '{pointer_id}' AND g.active_generation = {generation} SET g.active_generation = COALESCE(g.previous_generation, 0), g.publication_version = coalesce(g.publication_version, 0) + 1"
             );
             conn.query(&clear)?;
 
@@ -23130,6 +23698,19 @@ impl VectorStore for LadybugStore {
 
     async fn active_generations(&self, namespace: &str) -> Result<std::collections::HashSet<u64>> {
         self.active_generations_public(namespace).await
+    }
+
+    async fn active_generation_snapshot(&self, namespace: &str) -> Result<Vec<(String, u64, u64)>> {
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(Vec::new());
+        }
+        let namespace = namespace.to_string();
+        self.read_with_turn_within(
+            "reading active generation snapshot",
+            READ_TURN_BUDGET,
+            move |conn| active_generation_snapshot_of(conn, &namespace),
+        )
+        .await
     }
 
     async fn generation_nodes(&self, namespace: &str, generation: u64) -> Result<Vec<String>> {
@@ -27307,6 +27888,13 @@ pub static WRITES_ABANDONED: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 pub static WRITE_COLLISIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Reads that gave up waiting for the store turn before an engine call began.
 pub static READ_TURNS_BUSY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Held by every test that makes a read give up busy, so the test that
+/// counts [`READ_TURNS_BUSY`] sees only its own increment. A std mutex held
+/// across awaits on purpose (hence `clippy::await_holding_lock` on those
+/// tests): each `#[tokio::test]` runs on its own runtime and thread, so a
+/// holder never blocks a task it waits on.
+#[cfg(test)]
+pub(crate) static READ_TURNS_BUSY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Serializes the process-wide write-timeout override used by tests. Without
 /// this lock one test's `NEUROSTRATA_WRITE_TIMEOUT_SECS` changes another
@@ -27645,6 +28233,8 @@ pub struct StoreBusy {
     /// that only failed to acquire the turn must not be told a statement may
     /// still be running: nothing was sent to the engine.
     dispatched: bool,
+    /// Who held the turn when this caller gave up, as this caller may see it.
+    held_by: Option<String>,
 }
 
 impl std::fmt::Display for StoreBusy {
@@ -27663,7 +28253,11 @@ impl std::fmt::Display for StoreBusy {
             f,
             "the database is busy: {} did not finish within {}. {}",
             self.operation, budget, recovery
-        )
+        )?;
+        if let Some(held_by) = &self.held_by {
+            write!(f, " Turn held by {held_by}.")?;
+        }
+        Ok(())
     }
 }
 
@@ -27698,6 +28292,7 @@ pub(crate) fn store_busy_error_for_test(
         operation: operation.to_string(),
         budget,
         dispatched,
+        held_by: None,
     }
     .into()
 }
@@ -27725,6 +28320,7 @@ async fn bounded<T>(
             operation: what.to_string(),
             budget: limit,
             dispatched,
+            held_by: None,
         }
         .into()),
     }
@@ -41377,7 +41973,11 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn refresh_ontology_keeps_the_cached_index_when_the_store_is_busy() {
+        let _busy_count = READ_TURNS_BUSY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("ns-ontology-busy-{}", uuid::Uuid::new_v4()));
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
@@ -52075,7 +52675,11 @@ eurostrata\src\daemon.rs",
             let held = Arc::clone(&store.write_lock).lock_owned().await;
 
             let err = match store
-                .acquire_write_turn_within("writing a memory", Duration::from_millis(20))
+                .acquire_write_turn_within(
+                    "writing a memory",
+                    Duration::from_millis(20),
+                    std::panic::Location::caller(),
+                )
                 .await
             {
                 Ok(_) => panic!("a held turn must not be acquired within 20ms"),
@@ -52092,7 +52696,11 @@ eurostrata\src\daemon.rs",
         }
 
         #[tokio::test]
+        #[allow(clippy::await_holding_lock)]
         async fn store_busy_is_recoverable_in_under_five_seconds() {
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let (_dir, store) = fresh_store().await;
             let held = Arc::clone(&store.write_lock).lock_owned().await;
 
@@ -52118,7 +52726,11 @@ eurostrata\src\daemon.rs",
         }
 
         #[tokio::test]
+        #[allow(clippy::await_holding_lock)]
         async fn a_read_behind_a_held_turn_reports_busy_not_empty() {
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let (_dir, store) = fresh_store().await;
             let held = Arc::clone(&store.write_lock).lock_owned().await;
             let busy_before = READ_TURNS_BUSY.load(Ordering::Relaxed);
@@ -52149,7 +52761,11 @@ eurostrata\src\daemon.rs",
         }
 
         #[tokio::test]
+        #[allow(clippy::await_holding_lock)]
         async fn active_generations_behind_a_held_turn_report_busy() {
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let (_dir, store) = fresh_store().await;
             let held = Arc::clone(&store.write_lock).lock_owned().await;
 
@@ -52163,7 +52779,11 @@ eurostrata\src\daemon.rs",
         }
 
         #[tokio::test]
+        #[allow(clippy::await_holding_lock)]
         async fn mention_symbol_ids_behind_a_held_turn_report_busy() {
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let (_dir, store) = fresh_store().await;
             let held = Arc::clone(&store.write_lock).lock_owned().await;
 
@@ -52177,7 +52797,11 @@ eurostrata\src\daemon.rs",
         }
 
         #[tokio::test]
+        #[allow(clippy::await_holding_lock)]
         async fn shape_warnings_behind_a_held_turn_report_busy() {
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let (_dir, store) = fresh_store().await;
             let held = Arc::clone(&store.write_lock).lock_owned().await;
 
@@ -52206,6 +52830,7 @@ eurostrata\src\daemon.rs",
                 operation: "reading a memory".to_string(),
                 budget: Duration::from_secs(3),
                 dispatched: true,
+                held_by: None,
             })
             .context("outer context");
             assert!(is_store_busy(&wrapped), "{wrapped:?}");
@@ -52228,11 +52853,13 @@ eurostrata\src\daemon.rs",
                 operation: "recording a guard rule hit".to_string(),
                 budget: Duration::from_millis(5),
                 dispatched: false,
+                held_by: None,
             });
             let post = anyhow::Error::new(StoreBusy {
                 operation: "recording a guard rule hit".to_string(),
                 budget: Duration::from_millis(5),
                 dispatched: true,
+                held_by: None,
             });
 
             assert!(is_store_busy(&pre));
@@ -52255,7 +52882,11 @@ eurostrata\src\daemon.rs",
         /// A busy refresh must leave the last good list in place: an empty list
         /// cached here would silently drop every mention the caller checks.
         #[tokio::test]
+        #[allow(clippy::await_holding_lock)]
         async fn mention_symbol_ids_keep_their_cache_when_a_refresh_is_busy() {
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let store = retired_test_store().await;
             let id = crate::parser::ingest::generation_scoped_id("probe", 1, "src/lib.rs");
             store
@@ -52315,7 +52946,11 @@ eurostrata\src\daemon.rs",
         /// `get` is a direct read: behind a held turn it must say busy, never
         /// report the row as absent.
         #[tokio::test]
+        #[allow(clippy::await_holding_lock)]
         async fn get_behind_a_held_turn_reports_busy_not_a_missing_row() {
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let (_dir, store) = fresh_store().await;
             let held = Arc::clone(&store.write_lock).lock_owned().await;
 
@@ -52352,7 +52987,11 @@ eurostrata\src\daemon.rs",
         }
 
         #[tokio::test]
+        #[allow(clippy::await_holding_lock)]
         async fn reads_recover_once_the_turn_is_released() {
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let (_dir, store) = fresh_store().await;
             let held = Arc::clone(&store.write_lock).lock_owned().await;
 
@@ -52492,6 +53131,796 @@ eurostrata\src\daemon.rs",
                 Arc::clone(&store.write_lock).try_lock().is_ok(),
                 "the turn is free once the statement has ended"
             );
+        }
+    }
+}
+
+/// The store turn holder slot: who a busy error and a long-turn warning name.
+#[cfg(test)]
+mod turn_holder_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn slot() -> HolderSlot {
+        HolderSlot::default()
+    }
+
+    /// A store turn held through `slot`, as the read and write paths hold it.
+    fn turn(slot: &HolderSlot, what: &'static str, caller: Option<StoreCaller>) -> StoreTurn {
+        let guard = Arc::new(tokio::sync::Mutex::new(()))
+            .try_lock_owned()
+            .expect("the turn is free");
+        let site = std::panic::Location::caller();
+        StoreTurn::new(HolderMark::claim(slot, what, site, caller), guard)
+    }
+
+    fn caller(label: &str, namespace: Option<&str>) -> Option<StoreCaller> {
+        Some(StoreCaller {
+            label: label.to_string(),
+            namespace: namespace.map(str::to_string),
+        })
+    }
+
+    fn busy_reading() -> anyhow::Error {
+        StoreBusy {
+            operation: "reading the database".to_string(),
+            budget: Duration::from_millis(250),
+            dispatched: false,
+            held_by: None,
+        }
+        .into()
+    }
+
+    fn described(slot: &HolderSlot) -> Option<String> {
+        read_holder(slot).map(|h| h.describe_full())
+    }
+
+    async fn holder_test_store() -> LadybugStore {
+        let dir = std::env::temp_dir().join(format!("ns-holder-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let mut store = LadybugStore::for_testing(dir.join("db"), 4).expect("open temp database");
+        store.test_cleanup_dir = Some(TestCleanupDir(dir));
+        store.init("probe").await.expect("create the schema");
+        store
+    }
+
+    #[test]
+    fn a_mark_names_its_holder_and_clears_only_its_own_token() {
+        let slot = slot();
+        let site = std::panic::Location::caller();
+        let first = HolderMark::claim(&slot, "first", site, caller("mcp:a", Some("alpha")));
+        let text = described(&slot).expect("slot is set");
+        assert!(text.starts_with("first at "), "{text}");
+        assert!(
+            text.contains(&format!("{}:{}", site.file(), site.line())),
+            "{text}"
+        );
+        assert!(text.contains("(mcp:a ns=alpha)"), "{text}");
+
+        // A later holder overwrites the slot; the earlier mark must not clear it.
+        let second = HolderMark::claim(&slot, "second", site, None);
+        drop(first);
+        let text = described(&slot).expect("second still holds");
+        assert!(text.starts_with("second at "), "{text}");
+        assert!(text.contains("(untagged)"), "{text}");
+
+        drop(second);
+        assert!(described(&slot).is_none());
+    }
+
+    #[test]
+    fn a_busy_message_names_a_holder_in_the_same_namespace() {
+        let slot = slot();
+        let _mark = HolderMark::claim(
+            &slot,
+            "writing a memory",
+            std::panic::Location::caller(),
+            caller("subscriber:guard_event_log", Some("alpha")),
+        );
+        let mut err = busy_reading();
+        let viewer = caller("mcp:neurostrata_search_memory", Some("alpha"));
+        annotate_store_busy(
+            &mut err,
+            &slot,
+            read_holder(&slot).as_ref(),
+            viewer.as_ref(),
+        );
+        let text = store_busy_message(&err).expect("still a busy error");
+        assert!(
+            text.starts_with(
+                "the database is busy: reading the database did not finish within 250ms. \
+                 No statement was dispatched, so retrying is safe. Turn held by writing a memory at "
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("(subscriber:guard_event_log ns=alpha) for "),
+            "{text}"
+        );
+        // The held time is the holder's elapsed time, with one decimal.
+        let held = text
+            .rsplit_once(" for ")
+            .and_then(|(_, rest)| rest.strip_suffix("s."))
+            .expect("ends with the held time");
+        assert_eq!(
+            held.split_once('.').map(|(_, d)| d.len()),
+            Some(1),
+            "{text}"
+        );
+        let held: f64 = held.parse().expect("held time is a number");
+        assert!((0.0..5.0).contains(&held), "{text}");
+    }
+
+    #[test]
+    fn a_long_turn_is_logged_with_its_namespace() {
+        let slot = slot();
+        let turn = turn(
+            &slot,
+            "reading the database",
+            caller("mcp:neurostrata_context_plan", Some("other-project")),
+        );
+        {
+            let mut held = slot.holder.lock().unwrap();
+            let holder = held.as_mut().expect("held");
+            holder.since = std::time::Instant::now()
+                .checked_sub(LONG_TURN_WARN + Duration::from_secs(1))
+                .expect("the clock is past three seconds");
+        }
+        let logs = crate::util::CapturedLogs::default();
+        tracing::dispatcher::with_default(&logs.warn_dispatch(), || drop(turn));
+        let text = logs.text();
+        assert!(
+            text.contains("long store turn: reading the database at "),
+            "{text}"
+        );
+        assert!(
+            text.contains("(mcp:neurostrata_context_plan ns=other-project) for "),
+            "{text}"
+        );
+    }
+
+    /// The slot clears before the turn is released, but the long-turn line
+    /// is written after it, so a slow log sink never holds the turn.
+    #[test]
+    fn a_long_turn_is_logged_after_the_turn_is_released() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let slot = slot();
+        let guard = Arc::clone(&lock)
+            .try_lock_owned()
+            .expect("the turn is free");
+        let turn = StoreTurn::new(
+            HolderMark::claim(&slot, "a long write", std::panic::Location::caller(), None),
+            guard,
+        );
+        {
+            let mut held = slot.holder.lock().unwrap();
+            let holder = held.as_mut().expect("held");
+            holder.since = std::time::Instant::now()
+                .checked_sub(LONG_TURN_WARN + Duration::from_secs(1))
+                .expect("the clock is past three seconds");
+        }
+        let turn_free_when_logged = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (seen, probe) = (Arc::clone(&turn_free_when_logged), Arc::clone(&lock));
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_writer(move || {
+                    seen.lock().unwrap().push(probe.try_lock().is_ok());
+                    std::io::sink()
+                })
+                .with_max_level(tracing::Level::WARN)
+                .finish(),
+        );
+        tracing::dispatcher::with_default(&dispatch, || drop(turn));
+        assert_eq!(*turn_free_when_logged.lock().unwrap(), vec![true]);
+        assert!(read_holder(&slot).is_none());
+    }
+
+    #[test]
+    fn a_short_turn_is_not_logged() {
+        let slot = slot();
+        let mark = HolderMark::claim(&slot, "a quick read", std::panic::Location::caller(), None);
+        let logs = crate::util::CapturedLogs::default();
+        tracing::dispatcher::with_default(&logs.warn_dispatch(), || drop(mark));
+        assert_eq!(logs.text(), "");
+    }
+
+    #[test]
+    fn a_differently_cased_namespace_does_not_see_the_holder_namespace() {
+        let slot = slot();
+        let _mark = HolderMark::claim(
+            &slot,
+            "writing a memory",
+            std::panic::Location::caller(),
+            caller("subscriber:guard_event_log", Some("Alpha")),
+        );
+        let mut err = busy_reading();
+        let viewer = caller("mcp:neurostrata_search_memory", Some("alpha"));
+        annotate_store_busy(
+            &mut err,
+            &slot,
+            read_holder(&slot).as_ref(),
+            viewer.as_ref(),
+        );
+        let text = store_busy_message(&err).expect("still a busy error");
+        assert!(text.starts_with("the database is busy: "), "{text}");
+        assert!(
+            text.contains("(subscriber:guard_event_log, another namespace) for "),
+            "{text}"
+        );
+        assert!(!text.contains("Alpha"), "{text}");
+    }
+
+    #[test]
+    fn a_busy_message_does_not_name_another_namespace() {
+        let slot = slot();
+        let _mark = HolderMark::claim(
+            &slot,
+            "reading the database",
+            std::panic::Location::caller(),
+            caller("mcp:neurostrata_context_plan", Some("other-project")),
+        );
+        for viewer in [
+            caller("mcp:neurostrata_task_claim", Some("alpha")),
+            caller("http:/validate", None),
+            None,
+        ] {
+            let mut err = busy_reading();
+            annotate_store_busy(
+                &mut err,
+                &slot,
+                read_holder(&slot).as_ref(),
+                viewer.as_ref(),
+            );
+            let text = store_busy_message(&err).expect("still a busy error");
+            assert!(
+                text.contains("(mcp:neurostrata_context_plan, another namespace) for "),
+                "{viewer:?}: {text}"
+            );
+            assert!(!text.contains("other-project"), "{viewer:?}: {text}");
+        }
+        // The daemon log keeps the namespace (the logged line itself is
+        // checked in a_long_turn_is_logged_with_its_namespace).
+        assert!(
+            described(&slot).expect("held").contains("ns=other-project"),
+            "the log text names the namespace"
+        );
+    }
+
+    /// A caller that gives up is logged with the holder's full tag. More
+    /// give-ups on the same store within the interval are not logged, and
+    /// another store has its own limit.
+    #[test]
+    fn a_busy_wait_is_logged_once_per_interval_for_each_store() {
+        let viewer = caller("mcp:neurostrata_task_claim", Some("alpha"));
+        let give_up = |slot: &HolderSlot| {
+            let logs = crate::util::CapturedLogs::default();
+            tracing::dispatcher::with_default(&logs.warn_dispatch(), || {
+                annotate_store_busy(
+                    &mut busy_reading(),
+                    slot,
+                    read_holder(slot).as_ref(),
+                    viewer.as_ref(),
+                );
+            });
+            logs.text()
+        };
+        let holder = || caller("mcp:neurostrata_context_plan", Some("other-project"));
+        let (first, second) = (slot(), slot());
+        let _first_turn = turn(&first, "reading the database", holder());
+        let _second_turn = turn(&second, "reading the database", holder());
+
+        let text = give_up(&first);
+        assert!(
+            text.contains(
+                "store busy for reading the database (mcp:neurostrata_task_claim ns=alpha): \
+                 turn held by reading the database at "
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("(mcp:neurostrata_context_plan ns=other-project) for "),
+            "{text}"
+        );
+
+        assert!(
+            first.last_busy_warn.lock().unwrap().is_some(),
+            "the warning is recorded"
+        );
+        // Pin the last warning to now, so a slow run cannot pass the interval.
+        *first.last_busy_warn.lock().unwrap() = Some(std::time::Instant::now());
+        assert_eq!(give_up(&first), "");
+        assert!(give_up(&second).contains("store busy for "));
+
+        *first.last_busy_warn.lock().unwrap() = Some(
+            std::time::Instant::now()
+                .checked_sub(BUSY_WARN_INTERVAL)
+                .expect("the clock is past five seconds"),
+        );
+        assert!(give_up(&first).contains("store busy for "));
+    }
+
+    /// The namespace is the raw request argument, so a newline in it must
+    /// not start a line of its own in the log or in the error text.
+    #[test]
+    fn a_namespace_with_a_newline_stays_on_one_line() {
+        let slot = slot();
+        let forged = || caller("mcp:neurostrata_list_namespaces", Some("a\nWARN forged\r"));
+        let _turn = turn(&slot, "reading the database", forged());
+        let mut err = busy_reading();
+        let logs = crate::util::CapturedLogs::default();
+        tracing::dispatcher::with_default(&logs.warn_dispatch(), || {
+            annotate_store_busy(
+                &mut err,
+                &slot,
+                read_holder(&slot).as_ref(),
+                forged().as_ref(),
+            );
+        });
+        let logged = logs.text();
+        assert_eq!(logged.lines().count(), 1, "{logged}");
+        let told = store_busy_message(&err).expect("still a busy error");
+        for text in [&logged, &told] {
+            assert!(text.contains(r"ns=a\nWARN forged\r)"), "{text}");
+        }
+        // Ordinary names, accented ones included, print unchanged.
+        let plain = caller("mcp:x", Some("caf\u{e9} \"p\"")).expect("a caller");
+        assert_eq!(plain.full(), "mcp:x ns=caf\u{e9} \"p\"");
+        // So do other line breaks, direction marks and a literal backslash.
+        let odd = caller("mcp:x", Some("a\u{2028}b\u{202e}c\\n")).expect("a caller");
+        assert_eq!(odd.full(), r"mcp:x ns=a\u{2028}b\u{202e}c\\n");
+        let long = caller("mcp:x", Some(&"n".repeat(5_000))).expect("a caller");
+        assert_eq!(long.full().chars().count(), MAX_TAG_CHARS + 3);
+    }
+
+    /// The error names the turn the caller waited on from the start, and a
+    /// later holder only as what it is.
+    #[test]
+    fn a_busy_message_keeps_the_holder_from_the_start_of_the_wait() {
+        let slot = slot();
+        let told = |waited_on: Option<&TurnHolder>| {
+            let mut err = busy_reading();
+            annotate_store_busy(&mut err, &slot, waited_on, None);
+            store_busy_message(&err).expect("still a busy error")
+        };
+        let site = std::panic::Location::caller();
+        let first = HolderMark::claim(&slot, "the first read", site, caller("mcp:a", None));
+        let mut waited_on = read_holder(&slot).expect("held");
+        waited_on.seen = Some(waited_on.since + Duration::from_millis(300));
+
+        let same = told(Some(&waited_on));
+        assert!(
+            same.contains("Turn held by the first read at ") && !same.contains("wait began"),
+            "{same}"
+        );
+        drop(first);
+        let released = told(Some(&waited_on));
+        assert!(
+            released.contains("Turn held by the first read at ")
+                && released.ends_with("(mcp:a) for 0.3s when the wait began, released since."),
+            "{released}"
+        );
+        let _second = HolderMark::claim(&slot, "the second read", site, caller("mcp:b", None));
+        let changed = told(Some(&waited_on));
+        assert!(
+            changed.contains("Turn held by the first read at ")
+                && changed
+                    .contains("(mcp:a) for 0.3s when the wait began, now by the second read at ")
+                && changed.contains("(mcp:b) for "),
+            "{changed}"
+        );
+        let unseen = told(None);
+        assert!(
+            unseen.contains("Turn held by the second read at ")
+                && unseen.ends_with("s when the wait ended."),
+            "{unseen}"
+        );
+    }
+
+    /// Through the store: the turn passes to a caller that queued earlier,
+    /// and the one that gives up still names the holder it found.
+    #[tokio::test]
+    async fn a_reader_names_the_holder_it_found_after_the_turn_moved_on() {
+        let store = holder_test_store().await;
+        let take = |what: &'static str, budget: Duration| {
+            store.acquire_write_turn_within(what, budget, std::panic::Location::caller())
+        };
+        let first = take("the first turn", Duration::from_secs(5))
+            .await
+            .expect("turn is free");
+        let long = Duration::from_secs(30);
+        let (second, err, ()) = tokio::join!(
+            biased;
+            take("the second turn", long),
+            take("the late read", Duration::from_secs(1)),
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                drop(first);
+            }
+        );
+        let _second = second.expect("the queued caller gets the turn");
+        let text = match err {
+            Ok(_) => panic!("the late read must not get the turn"),
+            Err(err) => store_busy_message(&err).expect("busy"),
+        };
+        assert!(
+            text.contains("Turn held by the first turn at ")
+                && text.contains("when the wait began, now by the second turn at "),
+            "{text}"
+        );
+    }
+
+    /// A turn nobody waits for is logged while it is held, again only once
+    /// its held time has doubled, and a new turn on its own.
+    #[test]
+    fn a_turn_still_held_is_logged_before_it_is_released() {
+        let slot = slot();
+        let mut logged = None;
+        let mut check = || {
+            let logs = crate::util::CapturedLogs::default();
+            tracing::dispatcher::with_default(&logs.warn_dispatch(), || {
+                warn_if_still_held(&slot, &mut logged);
+            });
+            logs.text()
+        };
+        let held_for = |secs: u64| {
+            let mut held = slot.holder.lock().unwrap();
+            held.as_mut().expect("held").since = std::time::Instant::now()
+                .checked_sub(Duration::from_secs(secs))
+                .expect("the clock is past a minute");
+        };
+        assert_eq!(check(), "", "nothing is held");
+        let first = turn(&slot, "a stuck read", caller("mcp:a", Some("alpha")));
+        assert_eq!(check(), "", "held for a moment");
+        held_for(10);
+        let text = check();
+        assert!(
+            text.contains("store turn still held: a stuck read at ")
+                && text.contains("(mcp:a ns=alpha) for 10."),
+            "{text}"
+        );
+        assert_eq!(check(), "", "logged a moment ago");
+        held_for(30);
+        assert!(check().contains("a stuck read at "), "held much longer");
+        let logs = crate::util::CapturedLogs::default();
+        tracing::dispatcher::with_default(&logs.warn_dispatch(), || drop(first));
+
+        let _second = turn(&slot, "another read", None);
+        held_for(10);
+        assert!(check().contains("another read at "), "a new turn");
+    }
+
+    /// The watch itself, as the daemon runs it: it keeps going, and logs one
+    /// held turn once.
+    #[tokio::test]
+    async fn the_turn_watch_logs_a_held_turn_that_nobody_waits_for() {
+        use tracing::instrument::WithSubscriber;
+        let store = holder_test_store().await;
+        let _held = store
+            .acquire_write_turn_within(
+                "a stuck write",
+                Duration::from_secs(5),
+                std::panic::Location::caller(),
+            )
+            .await
+            .expect("turn is free");
+        {
+            let mut held = store.turn_holder.holder.lock().unwrap();
+            held.as_mut().expect("held").since = std::time::Instant::now()
+                .checked_sub(Duration::from_secs(60))
+                .expect("the clock is past a minute");
+        }
+        let logs = crate::util::CapturedLogs::default();
+        let watch = store
+            .watch_held_turn()
+            .with_subscriber(logs.warn_dispatch());
+        tokio::time::timeout(Duration::from_millis(3_500), watch)
+            .await
+            .expect_err("the watch does not end by itself");
+        let text = logs.text();
+        assert_eq!(
+            text.matches("still held: a stuck write at ").count(),
+            1,
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawned_work_keeps_its_caller() {
+        let seen = with_store_caller("mcp:x".to_string(), Some("alpha".to_string()), async {
+            let carried = tokio::spawn(as_current_caller(async { current_store_caller() }));
+            let job = tokio::spawn(in_background("checkpoint", async {
+                current_store_caller()
+            }));
+            (carried.await.unwrap(), job.await.unwrap())
+        })
+        .await;
+        assert_eq!(seen.0, caller("mcp:x", Some("alpha")));
+        assert_eq!(seen.1, caller("background:checkpoint", None));
+        assert_eq!(
+            as_current_caller(async { current_store_caller() }).await,
+            None
+        );
+    }
+
+    /// Spawned tasks that never use the store, by file, with how many.
+    const SPAWNS_WITHOUT_STORE: &[(&str, usize, &str)] = &[
+        (
+            "src/daemon.rs",
+            2,
+            "the judgment provider probe, and the turn watch itself",
+        ),
+        ("src/guard/sandbox.rs", 2, "pipes of a sandbox run"),
+        ("src/parser/ingest.rs", 1, "parser threads"),
+        ("src/procmem.rs", 2, "memory sampler"),
+        ("src/rdf/sparql.rs", 4, "query timers"),
+        ("src/semantic_eval/competency.rs", 1, "query timer"),
+        (
+            "src/synaptic_mesh/cli.rs",
+            2,
+            "mesh node start and its inbound frames",
+        ),
+        (
+            "src/synaptic_mesh/mesh_service.rs",
+            1,
+            "a remote daemon's reply",
+        ),
+        ("src/synaptic_mesh/nats.rs", 1, "a mesh connection"),
+        ("src/synaptic_mesh/p2p.rs", 2, "mesh connections"),
+        (
+            "src/synaptic_mesh/storage.rs",
+            3,
+            "output and exit of a git process",
+        ),
+        ("src/task/mod.rs", 1, "embedding a note"),
+    ];
+
+    /// Every spawn in production code names its store caller, or is listed
+    /// above. A new one that does neither would hold the store `untagged`.
+    #[test]
+    fn every_spawned_task_names_its_store_caller() {
+        fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read a source folder") {
+                let path = entry.expect("a source entry").path();
+                if path.is_dir() {
+                    rust_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        rust_files(&root.join("src"), &mut files);
+        let mut found = std::collections::BTreeMap::<String, Vec<usize>>::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file).expect("read a source file");
+            let lines: Vec<&str> = text.lines().collect();
+            let mut in_tests = false;
+            for (i, line) in lines.iter().enumerate() {
+                // Inline modules hold tests or code without the store. rustfmt
+                // opens and closes a top-level one in column 0.
+                in_tests = (in_tests && *line != "}")
+                    || (!line.starts_with(' ') && line.contains("mod ") && line.ends_with('{'));
+                let code = line.trim_start();
+                let spawns = code.contains("tokio::spawn(")
+                    || code.contains("task::spawn(")
+                    || (code.contains(".spawn(") && !code.contains(".spawn()"));
+                if in_tests || code.starts_with("//") || !spawns {
+                    continue;
+                }
+                // rustfmt breaks after the parenthesis when the call is long.
+                let next = if code.ends_with('(') { i + 2 } else { i + 1 };
+                let named = lines[i..lines.len().min(next)].iter().any(|l| {
+                    ["as_current_caller(", "in_background("]
+                        .iter()
+                        .any(|f| l.contains(f))
+                });
+                if !named {
+                    let rel = file.strip_prefix(root).expect("under the root");
+                    let rel = rel.to_string_lossy().replace('\\', "/");
+                    found.entry(rel).or_default().push(i + 1);
+                }
+            }
+        }
+        let counted: Vec<(&str, usize)> =
+            found.iter().map(|(f, l)| (f.as_str(), l.len())).collect();
+        let listed: Vec<(&str, usize)> = SPAWNS_WITHOUT_STORE
+            .iter()
+            .map(|(file, count, _)| (*file, *count))
+            .collect();
+        assert_eq!(
+            counted, listed,
+            "wrap store work in as_current_caller or in_background, or list it: {found:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_blank_namespace_counts_as_none() {
+        for blank in ["", "  "] {
+            let seen = with_store_caller("mcp:x".to_string(), Some(blank.to_string()), async {
+                current_store_caller()
+            })
+            .await;
+            assert_eq!(seen, caller("mcp:x", None), "{blank:?}");
+        }
+    }
+
+    #[test]
+    fn annotating_an_ordinary_error_changes_nothing() {
+        let slot = slot();
+        let mut err = anyhow::anyhow!("plain failure");
+        annotate_store_busy(&mut err, &slot, None, None);
+        assert_eq!(err.to_string(), "plain failure");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_reader_behind_a_held_turn_hears_who_holds_it() {
+        let _busy_count = READ_TURNS_BUSY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let store = holder_test_store().await;
+        let held = with_store_caller(
+            "mcp:neurostrata_context_plan".to_string(),
+            Some("alpha".to_string()),
+            store.acquire_write_turn_within(
+                "holding for a test",
+                Duration::from_secs(5),
+                std::panic::Location::caller(),
+            ),
+        )
+        .await
+        .expect("turn is free");
+
+        let read_as = |namespace: &'static str| {
+            with_store_caller(
+                "mcp:neurostrata_search_memory".to_string(),
+                Some(namespace.to_string()),
+                store.read_with_turn_within(
+                    "reading for a test",
+                    Duration::from_millis(50),
+                    |_conn| Ok(()),
+                ),
+            )
+        };
+
+        let err = read_as("alpha").await.expect_err("the turn is held");
+        let text = store_busy_message(&err).expect("busy");
+        assert!(
+            text.contains("Turn held by holding for a test at "),
+            "{text}"
+        );
+        assert!(
+            text.contains("(mcp:neurostrata_context_plan ns=alpha)"),
+            "{text}"
+        );
+
+        let err = read_as("beta").await.expect_err("the turn is held");
+        let text = store_busy_message(&err).expect("busy");
+        assert!(
+            text.contains("(mcp:neurostrata_context_plan, another namespace)"),
+            "{text}"
+        );
+        assert!(!text.contains("alpha"), "{text}");
+
+        drop(held);
+        assert!(described(&store.turn_holder).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_writer_queued_behind_a_held_turn_hears_who_holds_it() {
+        let store = holder_test_store().await;
+        let held = with_store_caller(
+            "http:/ingest".to_string(),
+            None,
+            store.acquire_write_turn_within(
+                "holding for a test",
+                Duration::from_secs(5),
+                std::panic::Location::caller(),
+            ),
+        )
+        .await
+        .expect("turn is free");
+
+        let err = store
+            .write_with_deadline("writing for a test", |_conn| Ok(()))
+            .await
+            .expect_err("the turn is held");
+        let text = store_busy_message(&err).expect("busy");
+        assert!(
+            text.contains("Turn held by holding for a test at "),
+            "{text}"
+        );
+        assert!(text.contains("(http:/ingest)"), "{text}");
+        drop(held);
+    }
+
+    /// A write that got the turn and then ran out of time holds the turn
+    /// itself; its busy error must not name itself as the holder.
+    #[tokio::test]
+    async fn a_write_that_times_out_holding_the_turn_does_not_name_itself() {
+        let store = holder_test_store().await;
+        let err = with_store_caller(
+            "mcp:slow_write".to_string(),
+            None,
+            store.write_with_deadline_admitted(
+                "a slow write",
+                None,
+                false,
+                Duration::from_millis(50),
+                std::panic::Location::caller(),
+                |_conn| {
+                    std::thread::sleep(Duration::from_millis(400));
+                    Ok(())
+                },
+            ),
+        )
+        .await
+        .expect_err("the statement outlives its budget");
+        let text = store_busy_message(&err).expect("busy");
+        assert!(text.contains("a slow write did not finish"), "{text}");
+        assert!(!text.contains("Turn held by"), "{text}");
+
+        // Let the statement finish so the turn is free before cleanup.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while Arc::clone(&store.write_lock).try_lock_owned().is_err() {
+            assert!(std::time::Instant::now() < deadline, "turn never released");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_mark_outlives_a_caller_that_stops_waiting() {
+        let store = holder_test_store().await;
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let site = std::panic::Location::caller();
+        let read = with_store_caller(
+            "mcp:slow".to_string(),
+            None,
+            store.read_with_turn_within_at(
+                "a slow read",
+                Duration::from_secs(5),
+                site,
+                move |_| {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(30));
+                    Ok(())
+                },
+            ),
+        );
+        // The caller gives up while the statement is still running.
+        let gave_up = tokio::time::timeout(Duration::from_millis(200), async {
+            tokio::pin!(read);
+            tokio::select! {
+                _ = &mut read => panic!("the read must still be blocked"),
+                _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+            }
+        })
+        .await;
+        assert!(gave_up.is_err(), "the outer timeout fired");
+        started_rx.await.expect("the statement started");
+
+        let text = described(&store.turn_holder).expect("still held by the running statement");
+        assert!(text.starts_with("a slow read at "), "{text}");
+        assert!(text.contains("(mcp:slow)"), "{text}");
+
+        release_tx.send(()).expect("release the statement");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while described(&store.turn_holder).is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the slot was never cleared"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The slot clears just before the turn guard drops, so the turn follows shortly.
+        while Arc::clone(&store.write_lock).try_lock_owned().is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the turn was never released"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 }
@@ -54848,7 +56277,11 @@ impl LadybugStore {
     /// and returns `ontobug::Catalog::from_database(self.db.clone(), &self.local_path)`.
     pub async fn ontobug_catalog(&self) -> anyhow::Result<ontobug::Catalog> {
         let _guard = self
-            .acquire_write_turn_within("reading the ontobug catalog", write_turn_budget())
+            .acquire_write_turn_within(
+                "reading the ontobug catalog",
+                write_turn_budget(),
+                std::panic::Location::caller(),
+            )
             .await?;
         ontobug::Catalog::from_database(self.db.clone(), &self.local_path)
             .map_err(|e| anyhow::anyhow!(e))
@@ -54861,7 +56294,11 @@ impl LadybugStore {
         F: FnOnce(&mut ontobug::Catalog) -> ontobug::Result<R>,
     {
         let _guard = self
-            .acquire_write_turn_within("updating the ontobug catalog", write_turn_budget())
+            .acquire_write_turn_within(
+                "updating the ontobug catalog",
+                write_turn_budget(),
+                std::panic::Location::caller(),
+            )
             .await?;
         // Constructed only after the turn is held: a caller that gave up while
         // queued returns above and marks nothing, while schema init or a caller
@@ -59610,6 +61047,13 @@ mod store_migration {
 
         // Abort after a flip restores the recorded previous generation rather
         // than hardcoding zero.
+        let version_before_abort = stored_int(
+            &store,
+            format!("MATCH (g:IngestGeneration {{id: '{pointer}'}}) RETURN g.publication_version"),
+            0,
+        )
+        .await
+        .expect("the pointer carries a stamp");
         let abort_pointer = pointer.clone();
         store
             .with_conn(move |conn| {
@@ -59632,6 +61076,18 @@ mod store_migration {
             .await,
             Some(first as i64),
             "abort restores COALESCE(previous_generation, 0)"
+        );
+        let version_after_abort = stored_int(
+            &store,
+            format!("MATCH (g:IngestGeneration {{id: '{pointer}'}}) RETURN g.publication_version"),
+            0,
+        )
+        .await
+        .expect("the restored pointer carries a stamp");
+        assert_eq!(
+            version_after_abort,
+            version_before_abort + 1,
+            "the abort restore bumps the publication stamp exactly once, so a bracket pinned before it cannot match an A→B→A flip back to the same generation number"
         );
     }
 
@@ -59791,6 +61247,10 @@ mod store_migration {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("generations.lbug");
         let fixture = publication_fixture(&db).await;
+        let version_before = fixture
+            .pointer_value("publication_version")
+            .await
+            .expect("the published pointer carries a stamp");
         let _faults = FaultGuard::arm(
             &fixture.store,
             &[
@@ -59813,6 +61273,14 @@ mod store_migration {
             "the atomic rollback commit restores the previous generation"
         );
         assert_eq!(fixture.pointer_value("previous_generation").await, Some(0));
+        let version_after = fixture
+            .pointer_value("publication_version")
+            .await
+            .expect("the restored pointer carries a stamp");
+        assert!(
+            version_after > version_before,
+            "the rollback restore bumps the publication stamp: {version_before} -> {version_after}"
+        );
         assert_eq!(
             fixture.marker_phase().await.as_deref(),
             Some("rolled_back"),
@@ -60069,6 +61537,148 @@ mod store_migration {
         );
     }
 
+    /// A recovery that ADVANCES the pointer past an interrupted publication
+    /// bumps the row-pinned publication stamp. The crash is simulated as a
+    /// marker left in `reconciling` while the durable pointer still names the
+    /// old generation (the flip was lost): recovery finishes forward, and a
+    /// bracket pinned before it must not match afterwards.
+    #[tokio::test]
+    async fn recovery_advance_bumps_the_publication_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("generations.lbug");
+        let fixture = publication_fixture(&db).await;
+        let _faults = FaultGuard::arm(
+            &fixture.store,
+            &[
+                fault_injection::Fault::PublicationReconcile,
+                fault_injection::Fault::JournalRollback,
+            ],
+        );
+        fixture
+            .store
+            .publish_generation("alpha", "source-a", fixture.second)
+            .await
+            .expect_err("the reconciliation and the journal rollback fail");
+        drop(_faults);
+        assert_eq!(
+            fixture.pointer_value("active_generation").await,
+            Some(fixture.second as i64),
+            "the failed publication left its flip behind"
+        );
+        // Simulate the crash that lost the durable flip: the marker still says
+        // reconciling, but the old generation is the one active on disk.
+        let pointer = fixture.pointer.clone();
+        let first = fixture.first;
+        fixture
+            .store
+            .with_conn(move |conn| {
+                conn.query(&format!(
+                    "MATCH (g:IngestGeneration {{id: '{pointer}'}}) SET g.active_generation = {first}, g.previous_generation = 0"
+                ))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let version_before = fixture
+            .pointer_value("publication_version")
+            .await
+            .expect("the pointer carries a stamp");
+
+        drop(fixture.store);
+        let store = LadybugStore::for_testing(&db, DIMS).unwrap();
+        store
+            .init("alpha")
+            .await
+            .expect("recovery finishes the publication");
+        assert_eq!(
+            stored_int(
+                &store,
+                format!(
+                    "MATCH (g:IngestGeneration {{id: '{}'}}) RETURN g.active_generation",
+                    fixture.pointer
+                ),
+                0
+            )
+            .await,
+            Some(fixture.second as i64),
+            "recovery advances the pointer to the interrupted generation"
+        );
+        let version_after = stored_int(
+            &store,
+            format!(
+                "MATCH (g:IngestGeneration {{id: '{}'}}) RETURN g.publication_version",
+                fixture.pointer
+            ),
+            0,
+        )
+        .await
+        .expect("the recovered pointer carries a stamp");
+        assert!(
+            version_after > version_before,
+            "the recovery advance bumps the publication stamp: {version_before} -> {version_after}"
+        );
+    }
+
+    /// The claim is scoped to the IngestGeneration pointer: a recovery that
+    /// only RECONCILES leftovers (the flip is already durable) moves the
+    /// legacy alias and quarantines bare rows, but not the snapshot pointer,
+    /// so the stamp stays put. Without this evidence the claim "every pointer
+    /// move bumps the stamp" could only be read as covering reconcile too.
+    #[tokio::test]
+    async fn recovery_reconcile_without_a_pointer_move_keeps_the_publication_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("generations.lbug");
+        let fixture = publication_fixture(&db).await;
+        let _faults = FaultGuard::arm(
+            &fixture.store,
+            &[
+                fault_injection::Fault::PublicationReconcile,
+                fault_injection::Fault::JournalRollback,
+            ],
+        );
+        fixture
+            .store
+            .publish_generation("alpha", "source-a", fixture.second)
+            .await
+            .expect_err("the reconciliation and the journal rollback fail");
+        drop(_faults);
+        assert_eq!(
+            fixture.pointer_value("active_generation").await,
+            Some(fixture.second as i64),
+            "the flip is durable: recovery will reconcile, not advance"
+        );
+        let version_before = fixture
+            .pointer_value("publication_version")
+            .await
+            .expect("the pointer carries a stamp");
+
+        drop(fixture.store);
+        let store = LadybugStore::for_testing(&db, DIMS).unwrap();
+        store
+            .init("alpha")
+            .await
+            .expect("recovery reconciles the interrupted publication");
+        assert_eq!(
+            alias_target(&store, "alpha::src/b.rs").await.as_deref(),
+            Some(fixture.second_row.as_str()),
+            "the reconcile leg really ran and repointed the legacy alias"
+        );
+        let version_after = stored_int(
+            &store,
+            format!(
+                "MATCH (g:IngestGeneration {{id: '{}'}}) RETURN g.publication_version",
+                fixture.pointer
+            ),
+            0,
+        )
+        .await
+        .expect("the reconciled pointer carries a stamp");
+        assert_eq!(
+            version_after, version_before,
+            "no snapshot pointer move, no stamp bump: the claim is scoped to IngestGeneration"
+        );
+    }
+
     /// `#M1`: a selective bare-row rollback failure with a SUCCESSFUL alias
     /// delete leaves a heterogeneous partial state — the bare row stays in
     /// `__neurostrata_migration_quarantine_408_b76e9591` while the alias this
@@ -60322,6 +61932,402 @@ mod store_migration {
             Some(second as i64)
         );
         drop(_faults);
+    }
+
+    /// A successful abort that RESTORES the pointer to the previously active
+    /// generation is a pointer move, so it must bump the row-pinned publication
+    /// stamp. Paired with `recovery_reconcile_without_a_pointer_move_keeps_the_publication_version`,
+    /// this discriminates "every pointer move bumps" from "only publish bumps":
+    /// the reconcile leg moves no pointer and keeps the stamp, this one moves it.
+    #[tokio::test]
+    async fn abort_pointer_restore_bumps_the_publication_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("generations.lbug");
+        let store = LadybugStore::for_testing(&db, DIMS).unwrap();
+        store.init("alpha").await.unwrap();
+        let source = "source-a";
+        let first = store.begin_generation("alpha", source).await.unwrap();
+        let first_row = crate::parser::ingest::generation_scoped_id("alpha", first, "src/a.rs");
+        store
+            .upsert(
+                "alpha",
+                &first_row,
+                vec![0.0; DIMS],
+                row_payload("first generation"),
+            )
+            .await
+            .unwrap();
+        store
+            .publish_generation("alpha", source, first)
+            .await
+            .unwrap();
+        let second = store.begin_generation("alpha", source).await.unwrap();
+        let second_row = crate::parser::ingest::generation_scoped_id("alpha", second, "src/b.rs");
+        store
+            .upsert(
+                "alpha",
+                &second_row,
+                vec![0.0; DIMS],
+                row_payload("second generation"),
+            )
+            .await
+            .unwrap();
+        let pointer =
+            escape_ladybug_string(&crate::parser::ingest::generation_key("alpha", source));
+        // Simulate the failed-publication flip: the pointer names the aborted
+        // generation and remembers the one it replaced.
+        let setup_pointer = pointer.clone();
+        store
+            .with_conn(move |conn| {
+                conn.query(&format!(
+                    "MATCH (g:IngestGeneration {{id: '{setup_pointer}'}}) SET g.active_generation = {second}, g.previous_generation = {first}"
+                ))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let version_before = stored_int(
+            &store,
+            format!("MATCH (g:IngestGeneration {{id: '{pointer}'}}) RETURN g.publication_version"),
+            0,
+        )
+        .await
+        .expect("the pointer carries a stamp");
+
+        store
+            .abort_generation("alpha", source, second)
+            .await
+            .expect("the abort restores the pointer");
+
+        assert_eq!(
+            stored_int(
+                &store,
+                format!(
+                    "MATCH (g:IngestGeneration {{id: '{pointer}'}}) RETURN g.active_generation"
+                ),
+                0
+            )
+            .await,
+            Some(first as i64),
+            "the abort restored the previously active generation"
+        );
+        let version_after = stored_int(
+            &store,
+            format!("MATCH (g:IngestGeneration {{id: '{pointer}'}}) RETURN g.publication_version"),
+            0,
+        )
+        .await
+        .expect("the restored pointer carries a stamp");
+        assert_eq!(
+            version_after,
+            version_before + 1,
+            "a pointer-restoring abort is a pointer move and bumps the stamp exactly once: {version_before} -> {version_after}"
+        );
+    }
+
+    /// The row-pinned snapshot fails closed on a corrupt publication stamp: a
+    /// missing or nonpositive version must error, never read as zero (zero
+    /// would disable the A→B→A check). The schema migration explicitly
+    /// backfills legacy rows to 1, so an old store is readable rather than
+    /// permanently corrupt.
+    #[tokio::test]
+    async fn active_generation_snapshot_fails_closed_on_a_corrupt_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("generations.lbug");
+        let mut store = LadybugStore::for_testing(&db, DIMS).unwrap();
+        store.init("alpha").await.unwrap();
+        let source = "source-a";
+        let first = store.begin_generation("alpha", source).await.unwrap();
+        store
+            .publish_generation("alpha", source, first)
+            .await
+            .unwrap();
+        let pointer =
+            escape_ladybug_string(&crate::parser::ingest::generation_key("alpha", source));
+
+        let healthy = store.active_generation_snapshot("alpha").await.unwrap();
+        assert_eq!(healthy.len(), 1);
+        assert_eq!(healthy[0].1, first);
+        assert!(healthy[0].2 > 0, "a published pointer carries a stamp");
+
+        for corrupt in ["NULL", "0"] {
+            let pointer = pointer.clone();
+            store
+                .with_conn(move |conn| {
+                    conn.query(&format!(
+                        "MATCH (g:IngestGeneration {{id: '{pointer}'}}) SET g.publication_version = {corrupt}"
+                    ))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let error = store
+                .active_generation_snapshot("alpha")
+                .await
+                .expect_err("a corrupt stamp must fail the bracket, not read as zero");
+            assert!(
+                error.to_string().contains("publication_version"),
+                "the error names the corrupt column: {error}"
+            );
+        }
+
+        // A legacy row (NULL stamp) or a corrupt one (0) becomes readable again
+        // after the explicit migration backfill: the reader fails closed on
+        // both, so both must be repaired, not only NULL.
+        for corrupt in ["NULL", "0"] {
+            let pointer = pointer.clone();
+            store
+                .with_conn(move |conn| {
+                    conn.query(&format!(
+                        "MATCH (g:IngestGeneration {{id: '{pointer}'}}) SET g.publication_version = {corrupt}"
+                    ))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            drop(store);
+            store = LadybugStore::for_testing(&db, DIMS).unwrap();
+            store.init("alpha").await.unwrap();
+            assert_eq!(
+                store.active_generation_snapshot("alpha").await.unwrap(),
+                vec![(source.to_string(), first, 1)],
+                "the migration backfills a legacy {corrupt} stamp to the first version"
+            );
+        }
+    }
+
+    /// A corrupt active generation fails the bracket instead of being hidden
+    /// by the query's old `active_generation > 0` filter. Exactly zero stays
+    /// an explicit "no active pointer", which is not corruption.
+    #[tokio::test]
+    async fn active_generation_snapshot_fails_closed_on_a_corrupt_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("generations.lbug");
+        let store = LadybugStore::for_testing(&db, DIMS).unwrap();
+        store.init("alpha").await.unwrap();
+        let source = "source-a";
+        let first = store.begin_generation("alpha", source).await.unwrap();
+        store
+            .publish_generation("alpha", source, first)
+            .await
+            .unwrap();
+        let pointer =
+            escape_ladybug_string(&crate::parser::ingest::generation_key("alpha", source));
+        let healthy = store.active_generation_snapshot("alpha").await.unwrap();
+        assert_eq!(healthy.len(), 1);
+        assert_eq!(healthy[0].1, first);
+
+        for corrupt in ["NULL", "-3"] {
+            let p = pointer.clone();
+            store
+                .with_conn(move |conn| {
+                    conn.query(&format!(
+                        "MATCH (g:IngestGeneration {{id: '{p}'}}) SET g.active_generation = {corrupt}"
+                    ))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let error = store
+                .active_generation_snapshot("alpha")
+                .await
+                .expect_err("a corrupt generation must fail the bracket, not be filtered out");
+            assert!(
+                error.to_string().contains("active_generation"),
+                "the error names the corrupt column: {error}"
+            );
+
+            // Restore and prove the snapshot recovers end-to-end, not just in
+            // the scalar helper: the corrupt row is repaired, not stuck.
+            let p = pointer.clone();
+            store
+                .with_conn(move |conn| {
+                    conn.query(&format!(
+                        "MATCH (g:IngestGeneration {{id: '{p}'}}) SET g.active_generation = {first}"
+                    ))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                store.active_generation_snapshot("alpha").await.unwrap(),
+                healthy,
+                "restoring the generation makes the snapshot healthy again ({corrupt})"
+            );
+        }
+
+        let pointer = pointer.clone();
+        store
+            .with_conn(move |conn| {
+                conn.query(&format!(
+                    "MATCH (g:IngestGeneration {{id: '{pointer}'}}) SET g.active_generation = 0"
+                ))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(
+            store
+                .active_generation_snapshot("alpha")
+                .await
+                .unwrap()
+                .is_empty(),
+            "zero is an explicit no-active-pointer answer, not corruption"
+        );
+    }
+
+    /// The generation parser fails closed on every non-integer shape, including
+    /// the ones the engine will not store in an INT64 column: a non-numeric
+    /// string and a value wider than i64 (overflow). A default of zero would
+    /// disable the ABA check.
+    #[test]
+    fn snapshot_generation_rejects_non_numeric_and_overflowing_values() {
+        assert_eq!(
+            snapshot_generation_of(&lbug::Value::Int64(3), "ns").unwrap(),
+            3
+        );
+        assert!(
+            snapshot_generation_of(&lbug::Value::String("abc".into()), "ns").is_err(),
+            "a non-numeric generation is unreadable, not zero"
+        );
+        assert!(
+            snapshot_generation_of(&lbug::Value::Int128(i64::MAX as i128 + 1), "ns").is_err(),
+            "an overflowing generation is unreadable, not truncated"
+        );
+        assert!(
+            snapshot_generation_of(&lbug::Value::Null(lbug::LogicalType::Any), "ns").is_err(),
+            "a typed NULL generation is unreadable, not zero"
+        );
+    }
+
+    /// A positive generation with a missing source key is corrupt, not a
+    /// no-pointer row: fail closed and name the source_key.
+    #[tokio::test]
+    async fn active_generation_snapshot_fails_closed_on_missing_source_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("generations.lbug");
+        let mut store = LadybugStore::for_testing(&db, DIMS).unwrap();
+        store.init("alpha").await.unwrap();
+        let source = "source-a";
+        let first = store.begin_generation("alpha", source).await.unwrap();
+        store
+            .publish_generation("alpha", source, first)
+            .await
+            .unwrap();
+        let pointer =
+            escape_ladybug_string(&crate::parser::ingest::generation_key("alpha", source));
+
+        let healthy = store.active_generation_snapshot("alpha").await.unwrap();
+        assert_eq!(healthy.len(), 1);
+        assert_eq!(healthy[0].0, source);
+        assert_eq!(healthy[0].1, first);
+        // NULL exercises the typed check; '' is how a NULL formats. A source
+        // literally named "null"/"Null" is legitimate and is pinned below.
+        for corrupt in ["NULL", "''"] {
+            let p = pointer.clone();
+            store
+                .with_conn(move |conn| {
+                    conn.query(&format!(
+                        "MATCH (g:IngestGeneration {{id: '{p}'}}) SET g.source_key = {corrupt}"
+                    ))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let error = store
+                .active_generation_snapshot("alpha")
+                .await
+                .expect_err("a positive generation with a missing source_key must fail closed");
+            assert!(
+                error.to_string().contains("missing source_key"),
+                "the error names the corrupt column for {corrupt}: {error}"
+            );
+
+            // Restore and prove the snapshot is healthy again, not stuck.
+            let p = pointer.clone();
+            store
+                .with_conn(move |conn| {
+                    conn.query(&format!(
+                        "MATCH (g:IngestGeneration {{id: '{p}'}}) SET g.source_key = 'source-a'"
+                    ))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                store.active_generation_snapshot("alpha").await.unwrap(),
+                healthy,
+                "restoring the source_key makes the snapshot healthy again ({corrupt})"
+            );
+        }
+
+        // Only a typed NULL or an empty key is missing. A source literally
+        // named "Null" is a legitimate name; denying it would be a production
+        // behaviour change caused by matching on spelling instead of type.
+        let p = pointer.clone();
+        store
+            .with_conn(move |conn| {
+                conn.query(&format!(
+                    "MATCH (g:IngestGeneration {{id: '{p}'}}) SET g.source_key = 'Null'"
+                ))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let named = store.active_generation_snapshot("alpha").await.unwrap();
+        assert_eq!(named.len(), 1);
+        assert_eq!(
+            named[0].0, "Null",
+            "a source named Null is legitimate, not a missing key"
+        );
+    }
+
+    /// A corrupt source is never silently dropped from a mixed snapshot: with
+    /// one healthy pointer and one corrupt one, the whole snapshot errors and
+    /// names the bad source. Skipping it would hide a source from the bracket
+    /// and let the doctor classify against an incomplete generation set.
+    #[tokio::test]
+    async fn active_generation_snapshot_never_skips_a_corrupt_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("generations.lbug");
+        let store = LadybugStore::for_testing(&db, DIMS).unwrap();
+        store.init("alpha").await.unwrap();
+        for source in ["source-a", "source-b"] {
+            let generation = store.begin_generation("alpha", source).await.unwrap();
+            store
+                .publish_generation("alpha", source, generation)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .active_generation_snapshot("alpha")
+                .await
+                .unwrap()
+                .len(),
+            2,
+            "both sources are pinned before the corruption"
+        );
+        let corrupt_pointer =
+            escape_ladybug_string(&crate::parser::ingest::generation_key("alpha", "source-b"));
+        store
+            .with_conn(move |conn| {
+                conn.query(&format!(
+                    "MATCH (g:IngestGeneration {{id: '{corrupt_pointer}'}}) SET g.publication_version = 0"
+                ))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let error = store
+            .active_generation_snapshot("alpha")
+            .await
+            .expect_err("a corrupt source fails the whole snapshot");
+        let message = error.to_string();
+        assert!(
+            message.contains("source-b") && message.contains("publication_version"),
+            "the error names the corrupt source and column: {message}"
+        );
     }
 
     /// `#M1`: a `rolled_back` marker whose generation is still active violates
@@ -61355,6 +63361,7 @@ mod store_migration {
                 None,
                 false,
                 std::time::Duration::from_millis(500),
+                std::panic::Location::caller(),
                 |_conn| {
                     std::thread::sleep(std::time::Duration::from_millis(420));
                     Ok(())
