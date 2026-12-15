@@ -376,7 +376,7 @@ use sha2::{Digest, Sha256};
 
 /// Reasoning profile recorded on every materialization certificate so an
 /// operator can tell which rule set produced an entailment (spec §2.2a).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReasoningProfile {
     /// Restricted RDFS closure: only RDFS-allowed rules survive the audit
@@ -385,13 +385,8 @@ pub enum ReasoningProfile {
     /// inconsistency violations are pruned before certification.
     Rdfs,
     /// Full supported DataFrog OWL 2 RL materialization + certified derivations.
+    #[default]
     OwlRl,
-}
-
-impl Default for ReasoningProfile {
-    fn default() -> Self {
-        Self::OwlRl
-    }
 }
 
 impl ReasoningProfile {
@@ -548,6 +543,9 @@ pub enum Owl2RlRuleId {
 }
 
 impl Owl2RlRuleId {
+    // Complete rule inventory is public API for parity checks; only tests
+    // enumerate it, so the binary build reports it as unused.
+    #[allow(dead_code)]
     pub const ALL: [Owl2RlRuleId; 36] = [
         Self::PrpDom,
         Self::PrpRng,
@@ -587,6 +585,7 @@ impl Owl2RlRuleId {
         Self::ClsCom,
     ];
 
+    #[allow(dead_code)]
     pub fn from_kernel_tag(tag: u8) -> Option<Self> {
         Self::ALL.get(tag as usize).copied()
     }
@@ -649,7 +648,7 @@ impl Owl2RlRuleId {
     }
 
     /// Numeric tag matching `formal_kernel::kernel_rule_tag`.
-    pub fn to_kernel_tag(&self) -> u8 {
+    pub fn to_kernel_tag(self) -> u8 {
         match self {
             Self::PrpDom => 0,
             Self::PrpRng => 1,
@@ -782,6 +781,7 @@ pub struct MaterializationCertificate {
 impl MaterializationCertificate {
     /// Operator-facing summary. The profile is honest: RDFS restricts the
     /// closure to the RDFS allowlist, OWL RL materializes the full closure.
+    #[allow(dead_code)]
     pub fn materialization_summary(&self) -> String {
         let restricts = matches!(self.certificate.profile, ReasoningProfile::Rdfs);
         format!(
@@ -839,9 +839,9 @@ fn nt_term(term: &oxrdf::Term) -> String {
         oxrdf::Term::BlankNode(b) => format!("_:{}", b.as_str()),
         oxrdf::Term::Literal(l) => nt_literal(l),
         oxrdf::Term::Triple(t) => format!(
-            "<<({} {} {})>>",
+            "<<({} <{}> {})>>",
             nt_subject(&t.subject),
-            format!("<{}>", escape_nt(t.predicate.as_str())),
+            escape_nt(t.predicate.as_str()),
             nt_term(&t.object)
         ),
     }
@@ -988,6 +988,7 @@ struct AuditGraph {
 }
 
 impl AuditGraph {
+    #[cfg(test)]
     fn new(all: Vec<oxrdf::Triple>) -> Self {
         Self::new_with_base(all.clone(), all)
     }
@@ -1112,14 +1113,14 @@ fn nb_to_term(s: &oxrdf::NamedOrBlankNode) -> oxrdf::Term {
     }
 }
 
-fn nb_iri<'a>(s: &'a oxrdf::NamedOrBlankNode) -> &'a str {
+fn nb_iri(s: &oxrdf::NamedOrBlankNode) -> &str {
     match s {
         oxrdf::NamedOrBlankNode::NamedNode(n) => n.as_str(),
         _ => "",
     }
 }
 
-fn term_named<'a>(t: &'a oxrdf::Term) -> Option<&'a oxrdf::NamedNode> {
+fn term_named(t: &oxrdf::Term) -> Option<&oxrdf::NamedNode> {
     match t {
         oxrdf::Term::NamedNode(n) => Some(n),
         _ => None,
@@ -1135,7 +1136,7 @@ fn term_to_nb(t: &oxrdf::Term) -> Option<oxrdf::NamedOrBlankNode> {
 }
 
 /// The subject term of a member/type triple expressed as `NamedOrBlankNode`.
-fn member_nb<'a>(t: &'a oxrdf::Triple) -> &'a oxrdf::NamedOrBlankNode {
+fn member_nb(t: &oxrdf::Triple) -> &oxrdf::NamedOrBlankNode {
     &t.subject
 }
 
@@ -1383,7 +1384,7 @@ fn audit_prp_spo2(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
                 .filter(|m| !last || &m.object == target)
                 .cloned()
                 .collect();
-            candidates.sort_by(|a, b| nt_triple(a).cmp(&nt_triple(b)));
+            candidates.sort_by_key(nt_triple);
             for m in candidates {
                 if last {
                     path.push(m);
@@ -1756,7 +1757,8 @@ fn audit_scm_spo(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         None
     }
     // Schwartzian transform: compute distance key once per candidate (J-P2-4).
-    let mut keyed: Vec<(bool, usize, usize, Vec<String>, Vec<oxrdf::Triple>)> = well_founded
+    type KeyedCandidate = (bool, usize, usize, Vec<String>, Vec<oxrdf::Triple>);
+    let mut keyed: Vec<KeyedCandidate> = well_founded
         .into_iter()
         .map(|p| {
             let (d1, d2) = if p.len() == 2 {
@@ -2662,7 +2664,7 @@ fn same_as_post_pass(
                 entry.1.push(y);
             }
         }
-        for (_k, (_subject, values)) in &by_subject {
+        for (_subject, values) in by_subject.values() {
             if values.len() <= 1 {
                 continue;
             }
@@ -2728,7 +2730,7 @@ fn same_as_post_pass(
                 entry.1.push(t.subject.clone());
             }
         }
-        for (_k, (_object, subjects)) in &by_object {
+        for (_object, subjects) in by_object.values() {
             if subjects.len() <= 1 {
                 continue;
             }
@@ -2923,8 +2925,8 @@ fn equality_closure_post_pass(
                 for (from, to) in [(&ni, &nj), (&nj, &ni)] {
                     charge_same_as_work(work)?;
                     let from_term = nb_to_term(from);
-                    let mut emit = |triple: oxrdf::Triple,
-                                    out: &mut BTreeMap<String, oxrdf::Triple>|
+                    let emit = |triple: oxrdf::Triple,
+                                out: &mut BTreeMap<String, oxrdf::Triple>|
                      -> bool {
                         // Reflexive sameAs carries no information and only
                         // feeds cyclic equality proofs.
@@ -3505,7 +3507,7 @@ fn preflight_functional_cross_product(
     // sub-property of a functional property joins that property's group:
     // close the base over rdfs:subPropertyOf / owl:equivalentProperty.
     let mut supers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut link = |p: &str, q: &str, supers: &mut BTreeMap<String, BTreeSet<String>>| {
+    let link = |p: &str, q: &str, supers: &mut BTreeMap<String, BTreeSet<String>>| {
         supers.entry(p.to_owned()).or_default().insert(q.to_owned());
     };
     for t in base_triples {
