@@ -461,37 +461,29 @@ pub fn clear_holder(
     }
 }
 
-/// An undo restores a task's earlier row, its claim included. A claim the
-/// task still has now is kept as it is now. Any other claim comes back only
-/// for the session making the undo: another session's claim, or any claim
-/// when the undo names no session, is ended as released, as a release would
-/// end it.
-pub fn keep_restored_claim_only_for(
-    task: &mut Map<String, Value>,
-    current: Option<&Value>,
-    caller_session: Option<&str>,
-    at: &str,
-) {
-    let read = read_claim(&Value::Object(task.clone()));
-    let Some(c) = read.as_ref().filter(|c| c.ended.is_none()) else {
-        return;
-    };
-    let now = current.and_then(read_claim).filter(|n| n.ended.is_none());
-    if let (Some(n), Some(cur)) = (now.as_ref(), current) {
-        if !n.holder.session_id.is_empty() && n.holder.session_id == c.holder.session_id {
-            for key in ["claim", "assignee", "session_id", "branch", "worktree"] {
-                match cur.get(key) {
-                    Some(v) => task.insert(key.to_string(), v.clone()),
-                    None => task.remove(key),
-                };
-            }
-            return;
+/// Whether writing `next` over the task row `now` needs the holder: it does
+/// when anything changes other than notes added to `history`, `updated_at`,
+/// or the heartbeat time `claim.seen_at`. Adding a note is open to every
+/// session, as in `neurostrata_task_update`; rewriting or dropping history is
+/// not. The compatibility fields (`session_id`, `assignee`, `branch`,
+/// `worktree`) are compared raw, so a change to them cannot pass as no change.
+pub fn needs_holder(now: &Value, next: &Value) -> bool {
+    fn rest(task: &Value) -> Map<String, Value> {
+        let mut t = task.as_object().cloned().unwrap_or_default();
+        t.remove("history");
+        t.remove("updated_at");
+        if let Some(c) = t.get_mut("claim").and_then(Value::as_object_mut) {
+            c.remove("seen_at");
         }
+        t
     }
-    if relation_of(Some(c), caller_session) != KernelHolderRelation::Other {
-        return;
-    }
-    clear_holder(task, EndReason::Released, at, None, true);
+    let history = |t: &Value| {
+        t.get("history")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    rest(now) != rest(next) || !history(next).starts_with(&history(now))
 }
 
 /// The only writer: stores `claim` and keeps the four old fields (compatibility
@@ -1817,6 +1809,37 @@ mod tests {
         // ends where it should.
         assert!(!code.contains("worktree"));
         assert!(code.contains("t[\"branch\"]"));
+    }
+
+    #[test]
+    fn needs_holder_skips_notes_and_heartbeats_only() {
+        let now = json!({
+            "status": "in_progress", "session_id": "ses_a", "updated_at": 1,
+            "claim": { "holder": { "session_id": "ses_a" }, "seen_at": "2026-01-01T00:00:00Z" },
+            "history": [{ "note": "a" }]
+        });
+        let with = |f: &dyn Fn(&mut Value)| {
+            let mut next = now.clone();
+            f(&mut next);
+            needs_holder(&now, &next)
+        };
+        assert!(!with(&|_| {}));
+        assert!(!with(
+            &|t| t["claim"]["seen_at"] = json!("2026-01-01T00:10:00Z")
+        ));
+        assert!(!with(&|t| t["updated_at"] = json!(2)));
+        assert!(!with(&|t| t["history"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "note": "b" }))));
+        assert!(with(&|t| t["history"] = json!([{ "note": "rewritten" }])));
+        assert!(with(&|t| t["history"] = json!([])));
+        assert!(with(&|t| t["session_id"] = json!("ses_b")));
+        assert!(with(&|t| t["status"] = json!("open")));
+        assert!(with(
+            &|t| t["claim"]["holder"]["session_id"] = json!("ses_b")
+        ));
+        assert!(with(&|t| t["priority"] = json!(0)));
     }
 
     #[test]

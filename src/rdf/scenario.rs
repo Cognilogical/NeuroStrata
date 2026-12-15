@@ -1812,9 +1812,11 @@ pub async fn commit_scenario(
     for lock in &locks {
         _held.push(lock.lock().await);
     }
-    // A staged row that retires or replaces a live task, or changes its status
-    // or claim, is a task change like `neurostrata_task_update`: it needs the
-    // same holder check, against the session committing the scenario.
+    // A staged row that retires or replaces a live task, or changes it beyond
+    // a note (see `claim::needs_holder`), is a task change like
+    // `neurostrata_task_update`: it needs the same holder check, against the
+    // session committing the scenario. A row that is no longer active has no
+    // holder to protect, so it is skipped.
     for uid in &task_ids {
         let Some((_vec, live)) = store
             .get(namespace, uid)
@@ -1828,12 +1830,13 @@ pub async fn commit_scenario(
         }
         let live_task = live.metadata.get("task").cloned().unwrap_or_default();
         let changes = match scenario.staged_upserts.get(uid) {
-            Some(staged) if staged.memory_type == "task" => {
-                let staged_task = staged.metadata.get("task");
-                ["status", "claim"]
-                    .iter()
-                    .any(|k| staged_task.and_then(|t| t.get(*k)) != live_task.get(*k))
-            }
+            Some(staged) if staged.memory_type == "task" => crate::task::claim::needs_holder(
+                &live_task,
+                staged
+                    .metadata
+                    .get("task")
+                    .unwrap_or(&serde_json::Value::Null),
+            ),
             // Replaced by another kind of row, or retired.
             _ => true,
         };
