@@ -26766,6 +26766,13 @@ mod tests {
                 "{flag}: {text}"
             );
         }
+        let text = properties["include_prompt_injection"]["description"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            text.contains("older plugin") && text.contains("in_progress"),
+            "the exception for an older plugin's call: {text}"
+        );
     }
 
     #[tokio::test]

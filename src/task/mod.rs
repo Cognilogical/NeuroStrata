@@ -32158,6 +32158,8 @@ exit 0
         let mut wrong_type = old_call.clone();
         wrong_type["include_prompt_injection"] = json!("true");
         let quiet = task_list_with_warnings(explicit_false, store.clone(), &warnings).await;
+        let with_block =
+            task_list_with_warnings(explicit_true.clone(), store.clone(), &warnings).await;
         for args in [
             explicit_true,
             explicit_null,
@@ -32177,7 +32179,8 @@ exit 0
             "{}",
             logs.text()
         );
-        assert_eq!(warned, quiet, "the reply does not change");
+        assert_eq!(warned, with_block, "the older call gets the block");
+        assert_ne!(warned, quiet, "{warned}");
         task_list_with_warnings(old_call, store.clone(), &warnings).await;
         assert_eq!(logged(), 1, "once per namespace: {}", logs.text());
 
@@ -33716,13 +33719,34 @@ exit 0
         );
     }
 
-    /// A listing leaves out the per-task block unless the caller passes
-    /// `include_prompt_injection: true` (a plugin building a subagent's
-    /// prompt), so it does not search once per in-progress task; an explicit
-    /// `false` (the plugins' pre-edit hook) does the same.
+    /// A listing leaves out the per-task block, and runs no search for it,
+    /// unless the caller passes `include_prompt_injection: true` (a plugin
+    /// building a subagent's prompt) or sends the call an older plugin sends
+    /// for that prompt: `status: "in_progress"` without the argument. An
+    /// explicit `false` (the plugins' pre-edit hook) and a listing without
+    /// that status get no block.
     #[tokio::test]
-    async fn task_list_leaves_out_the_prompt_block_unless_asked() {
+    async fn task_list_builds_the_prompt_block_when_asked_or_for_an_older_plugin() {
         let store = store_with_namespace("MyProj").await;
+        let golden = "Always run the gate before a push.";
+        let vector = StubEmbedder.embed(golden).await.unwrap();
+        store
+            .upsert(
+                "MyProj",
+                "pinned-golden-1",
+                vector,
+                MemoryPayload {
+                    content: golden.to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "pinned": true }),
+                },
+            )
+            .await
+            .unwrap();
         let task_id = create_task(&store, "MyProj", "Fix production unwrap", 1).await;
         handle_task_claim(
             json!({
@@ -33790,8 +33814,10 @@ exit 0
             "a listing that asks for the block carries it: {full}"
         );
 
+        // The exact call an older plugin sends for a subagent's prompt: it
+        // relies on the block for the Golden Rules.
         let before = searches.load(std::sync::atomic::Ordering::SeqCst);
-        let plain: Value = serde_json::from_str(
+        let older: Value = serde_json::from_str(
             &handle_task_list(
                 json!({ "namespace": "MyProj", "status": "in_progress" }),
                 counting.clone(),
@@ -33799,14 +33825,36 @@ exit 0
             .await,
         )
         .unwrap();
+        assert!(
+            searches.load(std::sync::atomic::Ordering::SeqCst) > before,
+            "the older plugin's call builds the block"
+        );
+        let block = older["tasks"][0]["subagent_prompt_injection"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the older plugin's call carries the block: {older}"));
+        assert!(block.contains(golden), "with the Golden Rules: {block}");
+        assert!(
+            !lean["tasks"][0].to_string().contains(golden),
+            "explicit false gets no Golden Rules: {lean}"
+        );
+
+        let before = searches.load(std::sync::atomic::Ordering::SeqCst);
+        for args in [
+            json!({ "namespace": "MyProj" }),
+            json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": null }),
+        ] {
+            let plain: Value =
+                serde_json::from_str(&handle_task_list(args.clone(), counting.clone()).await)
+                    .unwrap();
+            assert!(
+                plain["tasks"][0].get("subagent_prompt_injection").is_none(),
+                "{args} leaves the block out: {plain}"
+            );
+        }
         assert_eq!(
             searches.load(std::sync::atomic::Ordering::SeqCst),
             before,
-            "the default listing runs no search"
-        );
-        assert!(
-            plain["tasks"][0].get("subagent_prompt_injection").is_none(),
-            "the default listing leaves the block out: {plain}"
+            "a listing without the older plugin's call runs no search"
         );
     }
 
