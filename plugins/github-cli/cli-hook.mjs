@@ -174,7 +174,6 @@ async function postToolUseReply(projectDir, event) {
     outputIsText: rawText !== undefined,
     isError: !successful,
     advanceTurn: false,
-=======
     subagent: isSubagent(event)
   })
   const text = await mod.workingSetInjection(scope, cycle, {

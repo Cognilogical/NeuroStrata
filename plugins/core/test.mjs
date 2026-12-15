@@ -10908,7 +10908,6 @@ describe('every runner leaves read results whole', () => {
         isError: false,
         advanceTurn: false
       })
-=======
       const after = await loadWorkingSet(scope)
       assert.equal(after.tool_output_digests[0].read_count, 3)
     } finally {

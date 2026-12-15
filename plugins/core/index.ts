@@ -6782,7 +6782,6 @@ export async function runWorkingSetToolCycle(input: {
   if (
     !input.isError &&
     input.outputIsText &&
-=======
     typeof input.rawText === 'string'
   ) {
     await recordReadOutput(
@@ -6790,7 +6789,6 @@ export async function runWorkingSetToolCycle(input: {
       input.rawText,
       input.toolName,
       filePath ?? null,
-=======
       []
     )
   }
