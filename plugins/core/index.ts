@@ -4253,6 +4253,62 @@ function wsNormalizeState(
 ): WorkingSetState {
   return wsValidateState(value, scope) ?? wsBlankState(scope)
 }
+/** True when a persisted working set names this exact project, namespace and session. */
+function wsSameWorkingSetIdentity(
+  value: Record<string, unknown>,
+  scope: WorkingSetScope
+): boolean {
+  return (
+    value.project_id === scope.projectId &&
+    value.namespace === scope.namespace &&
+    value.session_id === scope.sessionId
+  )
+}
+/**
+ * Adopt a same-identity working set written under another epoch. Everything
+ * epoch-derived is cleared; only durable graph state (roots, generation) is
+ * carried forward. The caller decides which epoch the adopted state lives in.
+ */
+function wsAdoptPersistedWorkingSet(
+  raw: unknown,
+  active: WorkingSetScope,
+  persisted: Record<string, unknown>
+): WorkingSetState | null {
+  const adoptedScope = { ...active, epoch: persisted.epoch as number }
+  const adopted = wsValidateState(raw, adoptedScope)
+  if (adopted === null) return null
+  adopted.tool_output_stubs = []
+  adopted.tool_output_digests = []
+  adopted.recent_event_ids = []
+  adopted.frame_fingerprint = wsEmptyFingerprint()
+  adopted.last_injected_fingerprint = wsEmptyFingerprint()
+  adopted.golden_injected_fingerprint = wsEmptyFingerprint()
+  return adopted
+}
+/**
+ * Resolve a persisted working set for this scope, or null when it names a
+ * different project, namespace or session: such a state must be left
+ * untouched, never overwritten with a blank one. A same-identity state that is
+ * malformed or written under an older epoch resolves to a blank state; a
+ * newer epoch is adopted without its epoch-derived bookkeeping.
+ */
+function wsHeldWorkingSet(
+  raw: unknown,
+  active: WorkingSetScope
+): WorkingSetState | null {
+  const exact = wsValidateState(raw, active)
+  if (exact !== null) return exact
+  const persisted = wsRecord(raw)
+  if (persisted !== null && !wsSameWorkingSetIdentity(persisted, active))
+    return null
+  if (
+    persisted === null ||
+    !wsU32(persisted.epoch) ||
+    persisted.epoch <= active.epoch
+  )
+    return wsBlankState(active)
+  return wsAdoptPersistedWorkingSet(raw, active, persisted)
+}
 function wsReadBounded(path: string): string | null {
   let fd: number | null = null
   // Same pre-open gate as the session-file reader: refuse a symlink or FIFO
@@ -4430,28 +4486,7 @@ export async function loadWorkingSet(
   )
     return clean
   const raw = loaded.parent!.working_set
-  const exact = wsValidateState(raw, active)
-  if (exact !== null) return exact
-  const persisted = wsRecord(raw)
-  if (
-    !persisted ||
-    persisted.project_id !== active.projectId ||
-    persisted.namespace !== active.namespace ||
-    persisted.session_id !== active.sessionId ||
-    !wsU32(persisted.epoch) ||
-    persisted.epoch < active.epoch
-  )
-    return clean
-  const adoptedScope = { ...active, epoch: persisted.epoch }
-  const adopted = wsValidateState(raw, adoptedScope)
-  if (adopted === null) return clean
-  adopted.tool_output_stubs = []
-  adopted.tool_output_digests = []
-  adopted.recent_event_ids = []
-  adopted.frame_fingerprint = wsEmptyFingerprint()
-  adopted.last_injected_fingerprint = wsEmptyFingerprint()
-  adopted.golden_injected_fingerprint = wsEmptyFingerprint()
-  return adopted
+  return wsHeldWorkingSet(raw, active) ?? clean
 }
 
 /** Merge only working_set into a valid parent session file, best effort. */
@@ -5283,15 +5318,45 @@ export async function recordReadOutput(
     governingIds
   )
   if (output === null) return
+  const sessionPath = join(
+    scope.projectRoot,
+    '.NeuroStrata',
+    'active_session.json'
+  )
   mutateSessionFileLocked(
     scope.projectRoot,
-    join(scope.projectRoot, '.NeuroStrata', 'active_session.json'),
+    sessionPath,
     (current) => {
       const parent = current ?? {}
-      const held =
-        wsValidateState(parent.working_set, scope) ?? wsBlankState(scope)
-      wsRecordToolOutput(held, scope, output)
-      const next = wsValidateState(sweepWorkingSet(held), scope)
+      const held = Object.hasOwn(parent, 'working_set')
+        ? wsHeldWorkingSet(parent.working_set, scope)
+        : wsBlankState(scope)
+      if (held === null) {
+        // Another project, namespace or session owns this working set. Do not
+        // overwrite it with a blank state: say so and leave the file untouched.
+        warnSessionFile(
+          `working-set:${sessionPath}`,
+          `${sessionPath} holds a working set for another project, namespace or session; leaving it untouched`
+        )
+        return undefined
+      }
+      // A held state can carry a newer epoch than this caller; its digest and
+      // stub bookkeeping must be stamped in the epoch the state lives in.
+      const heldScope =
+        held.epoch === scope.epoch ? scope : { ...scope, epoch: held.epoch }
+      const heldOutput =
+        heldScope === scope
+          ? output
+          : wsReadOutputMetadata(
+              heldScope,
+              rawText,
+              toolName,
+              filePath,
+              governingIds
+            )
+      if (heldOutput === null) return undefined
+      wsRecordToolOutput(held, heldScope, heldOutput)
+      const next = wsValidateState(sweepWorkingSet(held), heldScope)
       if (next === null) return undefined
       parent.working_set = next
       return parent

@@ -10603,6 +10603,88 @@ describe('working-set read record and recall dehydration', () => {
     }
   })
 
+  it('restarts a definitively malformed same-scope working set', async () => {
+    const root = canonicalTempDir('ns-core-ws-malformed-read-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope, { roots: 'not-an-array' }))
+      await recordReadOutput(scope, 'read text', 'read', 'src/a.ts', [])
+      const state = await loadWorkingSet(scope)
+      assert.deepEqual(state.roots, [])
+      assert.equal(state.tool_output_digests.length, 1)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps a newer-epoch working set when recording a read', async () => {
+    const root = canonicalTempDir('ns-core-ws-epoch-read-')
+    try {
+      const scope = wsScope(root)
+      wsParent(
+        root,
+        wsState(scope, {
+          epoch: 1,
+          roots: [wsNode('rule:abc', 'golden_rule')]
+        })
+      )
+      await recordReadOutput(scope, 'read text', 'read', 'src/a.ts', [])
+      const state = await loadWorkingSet(scope)
+      assert.equal(state.epoch, 1)
+      assert.deepEqual(
+        state.roots.map((node) => node.id),
+        ['rule:abc']
+      )
+      assert.equal(state.tool_output_digests.length, 0)
+      const persisted = JSON.parse(
+        readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+      ).working_set
+      assert.equal(persisted.epoch, 1)
+      assert.equal(persisted.tool_output_digests.length, 1)
+      assert.equal(persisted.tool_output_digests[0].epoch, 1)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  for (const [label, overrides] of [
+    ['project', { project_id: 'f'.repeat(64) }],
+    ['namespace', { namespace: 'Other' }],
+    ['session', { session_id: 'other-session' }]
+  ]) {
+    it(`leaves a working set from another ${label} untouched`, async () => {
+      const root = canonicalTempDir(`ns-core-ws-other-${label}-`)
+      try {
+        const scope = wsScope(root)
+        const path = wsParent(
+          root,
+          wsState(scope, {
+            roots: [wsNode('rule:abc', 'golden_rule')],
+            ...overrides
+          })
+        )
+        const before = readFileSync(path, 'utf8')
+        const warnings = []
+        const original = console.error
+        console.error = (...args) => warnings.push(args.join(' '))
+        try {
+          await recordReadOutput(scope, 'read text', 'read', 'src/a.ts', [])
+        } finally {
+          console.error = original
+        }
+        assert.equal(readFileSync(path, 'utf8'), before)
+        assert.ok(
+          warnings.some((line) =>
+            line.includes('another project, namespace or session')
+          ),
+          `expected an identity warning, got ${JSON.stringify(warnings)}`
+        )
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+  }
+
   it('records each read once and counts repeats, without its text', async () => {
     const root = canonicalTempDir('ns-core-ws-tool-')
     try {
