@@ -1492,10 +1492,16 @@ impl IngestWatchService {
             } else {
                 None
             };
+            let reactivation_failed = matches!(reactivated, Some(Err(_)));
             // Restore the runtime in both cases: a failed persist must not
             // lose an in-memory registration that the durable registry still
             // holds (or that another namespace shares).
-            if let Some(runtime) = restore.take() {
+            if let Some(mut runtime) = restore.take() {
+                if reactivation_failed {
+                    // The watch is gone, so a true flag would make status lie
+                    // and make ensure_runtime skip the activation retry.
+                    runtime.watch_active = false;
+                }
                 self.lock_state()?.roots.insert(key.clone(), runtime);
             }
             if let Err(restore_err) =
@@ -3128,6 +3134,33 @@ mod tests {
         }
     }
 
+    // Source whose `watch_root` can refuse a re-arm, modelling a watcher
+    // backend error during unregister rollback.
+    struct RefusingRewatchSource {
+        inner: TestEventSource,
+        allow_watch: Arc<Mutex<usize>>,
+        watched: Arc<Mutex<Vec<PathBuf>>>,
+    }
+
+    #[async_trait]
+    impl WatchEventSource for RefusingRewatchSource {
+        async fn recv(&self) -> Option<WatchEvent> {
+            self.inner.recv().await
+        }
+        fn watch_root(&self, root: &Path) -> Result<(), String> {
+            self.watched.lock().unwrap().push(root.to_path_buf());
+            let mut allow = self.allow_watch.lock().unwrap();
+            if *allow == 0 {
+                return Err("rewatch refused by test".to_string());
+            }
+            *allow -= 1;
+            self.inner.watch_root(root)
+        }
+        fn unwatch_root(&self, root: &Path) -> Result<(), String> {
+            self.inner.unwatch_root(root)
+        }
+    }
+
     // Store whose next save fails once, modelling a transient registry write
     // error during unregister.
     struct FailOnceStore {
@@ -4246,6 +4279,56 @@ mod tests {
             !service.due_keys(now + Duration::from_secs(60)).is_empty(),
             "restored scheduling must still be due"
         );
+    }
+
+    /// A runtime restored after a failed persist whose rewatch also failed must
+    /// be inactive: `watch_active: true` without a watch makes status lie and
+    /// makes ensure_runtime skip the activation retry.
+    #[tokio::test]
+    async fn unregister_restores_runtime_inactive_when_reactivation_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let canonical = dunce::canonicalize(&root).unwrap();
+        let allow_watch = Arc::new(Mutex::new(1));
+        let watched = Arc::new(Mutex::new(Vec::new()));
+        let store = Arc::new(FailOnceStore {
+            inner: store_for(&dir),
+            fail_next_save: Mutex::new(false),
+        });
+        let service = IngestWatchService::new(
+            Box::new(RefusingRewatchSource {
+                inner: TestEventSource::channel(),
+                allow_watch: allow_watch.clone(),
+                watched: watched.clone(),
+            }),
+            store.clone(),
+            Arc::new(NoopTrigger),
+            canonical.clone(),
+            Vec::new(),
+        );
+        service.register("NeuroStrata", &canonical).unwrap();
+        assert_eq!(watched.lock().unwrap().len(), 1);
+        *store.fail_next_save.lock().unwrap() = true;
+        *allow_watch.lock().unwrap() = 0;
+
+        let err = service
+            .unregister("NeuroStrata", &canonical)
+            .expect_err("rewatch refusal must surface");
+        assert!(err.to_string().contains("could not re-activate"), "{err}");
+
+        let key = root_key(&canonical);
+        let watch_active = {
+            let state = service.lock_state().unwrap();
+            let runtime = state.roots.get(&key).expect("runtime restored");
+            runtime.watch_active
+        };
+        assert!(
+            !watch_active,
+            "restored runtime must be inactive when the watch was not re-armed"
+        );
+        assert_eq!(watched.lock().unwrap().len(), 2);
+        assert!(!service.status(None).roots[0].watch_active);
     }
 
     #[tokio::test]
