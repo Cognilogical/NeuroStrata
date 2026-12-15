@@ -1014,11 +1014,13 @@ async fn note_session_tasks(
                             anchor = %anchor,
                             "handoff end stamp predates the claim cycle; end dated at the anchor"
                         ),
-                        // The retry stamp is the anchor itself, so a readable
-                        // anchor is accepted by same-cycle equality. This arm
-                        // means the anchor is unreadable (the guard fails
-                        // closed) or the guard's equality semantics changed;
-                        // either way no end was recorded.
+                        // Unreachable under the current guard: the retry is
+                        // entered only after a suppression, which requires a
+                        // readable anchor later than the event stamp (an
+                        // unreadable anchor records on the first call), and
+                        // the retry stamp is that anchor, accepted by
+                        // same-cycle equality. Kept for a guard-semantics
+                        // change; no end was recorded.
                         claim::EndOutcome::Suppressed => tracing::warn!(
                             session,
                             task = %task.id,

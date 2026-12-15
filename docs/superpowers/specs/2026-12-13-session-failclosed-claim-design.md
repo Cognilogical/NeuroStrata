@@ -126,6 +126,9 @@ fallback.
   check before the retry. For a delayed distinct-note end the residual is
   genuinely indistinguishable from clock skew; the retry chooses to clear the
   live lease over stranding it, and this is accepted. The retry's own
-  `Suppressed` arm is reachable only with an unreadable anchor (fail closed)
-  or if the guard's same-cycle equality changes; a no-anchor suppression
-  keeps a warn diagnostic and reports `handoff`, never `ended`.
+  `Suppressed` arm is unreachable under the current guard: reaching the retry
+  requires a suppression, which requires a readable anchor later than the
+  event stamp; an unreadable anchor records on the first call, and the retry
+  stamp is the anchor, accepted by same-cycle equality. Only a
+  guard-semantics change could reach it; a no-anchor suppression keeps a warn
+  diagnostic and reports `handoff`, never `ended`.
