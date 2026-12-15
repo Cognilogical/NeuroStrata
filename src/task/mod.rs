@@ -23322,6 +23322,37 @@ exit 0
         assert!(task["claim"]["ended"].is_null(), "{task}");
     }
 
+    /// Undoing an action that only added a note keeps the claim the task has
+    /// now, whoever makes the undo.
+    #[tokio::test]
+    async fn undoing_a_note_only_action_keeps_the_holders_claim() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "apply", "slug": "start",
+                    "params": { "task_id": id }, "session_id": "ses_a" }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let before = stored_task(&store, &id).await;
+
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "revert",
+                    "receipt_id": out["applied"]["receipt_id"], "session_id": "ses_b" }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(task["claim"], before["claim"], "{task}");
+        assert!(task["claim"]["ended"].is_null(), "{task}");
+        assert_eq!(task["session_id"], "ses_a", "{task}");
+    }
+
     /// A scenario that retires a claimed task is committed only by the
     /// session holding it.
     #[tokio::test]

@@ -3719,6 +3719,7 @@ pub async fn revert_action(
                 {
                     crate::task::claim::keep_restored_claim_only_for(
                         task,
+                        current_task.metadata.get("task"),
                         invocation.security.session_id.as_deref(),
                         &chrono::DateTime::from_timestamp(now_ts, 0)
                             .unwrap_or_default()
