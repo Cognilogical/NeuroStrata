@@ -15,8 +15,8 @@ staged content before the existing read-only pre-commit gate rejects them.
   any mutation.
 - Copy back and restage only paths already staged by the user; roll back
   worktree copies if copy-back fails.
-- Run the existing quality gate after fixes; remaining diagnostics fail with
-  manual-repair guidance.
+- Run the existing quality gate after fixes; non-auto-fixable diagnostics
+  (`neurostrata-f5bz`) fail with manual-repair guidance.
 - Use local tools only; do not install dependencies.
 - Preserve filenames with whitespace and support the repository's Bash 3.2
   minimum.
@@ -48,8 +48,8 @@ The command:
 - Formatter or compiler failure leaves the working tree and index unchanged
   when it occurs before copy-back.
 - Copy-back failure restores prior worktree contents before exiting nonzero.
-- A remaining gate failure leaves applied fixes staged and exits nonzero so the
-  agent can repair only the diagnostics that were not auto-fixable.
+- A gate failure after fixes (`neurostrata-f5bz`) leaves applied fixes staged and
+  exits nonzero so the agent can repair only non-auto-fixable diagnostics.
 - No staged paths is a successful no-op.
 
 ## Verification

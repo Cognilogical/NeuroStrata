@@ -78,8 +78,8 @@ npm run fix:staged
 The opt-in fixer materializes the full staged index in a temporary checkout,
 runs rustfmt, Clippy `--fix`, Prettier `--write`, and web-ui ESLint `--fix`,
 then copies back and restages only paths you already staged. It reruns the
-read-only quality gate afterward. Remaining non-auto-fixable diagnostics leave
-the applied fixes staged and exit nonzero; repair those diagnostics manually,
+read-only quality gate afterward. Non-auto-fixable diagnostics leave the
+applied fixes staged and exit nonzero (`neurostrata-f5bz`); repair them manually,
 run `git add -- <repaired paths>`, and verify with
 `bash scripts/check-staged-quality.sh`.
 

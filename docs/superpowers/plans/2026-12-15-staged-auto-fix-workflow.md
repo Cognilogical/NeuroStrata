@@ -25,7 +25,7 @@
 - Clippy edits outside staged paths: never copy them back or restage them.
 - Filenames containing whitespace: pass as single arguments throughout.
 - Missing local tools: fail with setup guidance before copy-back.
-- Remaining non-auto-fixable diagnostics: applied fixes stay staged and the final gate exits nonzero.
+- Non-auto-fixable diagnostics (`neurostrata-f5bz`): applied fixes stay staged and the final gate exits nonzero.
 
 ---
 
