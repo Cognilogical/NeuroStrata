@@ -398,13 +398,15 @@ async fn session_authorized_for_mutation(
     //
     // An end may also name a session that let go of every task it held: its
     // handoff goes on the task it let go of last ([`released_at`]), whose
-    // claim object still names it.
+    // claim object still names it. Only for a day, the age an end report may
+    // have, so an old ended claim does not authorize ends forever.
     Ok(rows.into_iter().map(into_task).any(|task| {
         !gate::is_retired(&task.payload.metadata, now)
             && (held_claim(&task, session).is_some()
                 || (end
                     && (live_claim(&task, session, now).is_some()
-                        || released_at(&task, session, now).is_some())))
+                        || released_at(&task, session, now)
+                            .is_some_and(|at| now.saturating_sub(at) <= OCCURRED_AT_MAX_AGE_SECS))))
     }))
 }
 
@@ -4875,6 +4877,51 @@ mod tests {
         let reply = send(&f, end, NOW).await;
         assert_eq!(reply["did"], json!([]), "{reply}");
         assert_eq!(task_of(&f.store, "t-1").await, before);
+    }
+
+    /// An ended claim lets an end through for a day only: a session that let
+    /// go of its task more than a day before the end is not evidenced.
+    #[tokio::test]
+    async fn a_task_let_go_of_more_than_a_day_ago_does_not_evidence_the_end() {
+        let f = fixture().await;
+        seed(
+            &f.store,
+            "t-1",
+            ("ses-a", None),
+            &f.root(),
+            NOW - OCCURRED_AT_MAX_AGE_SECS - 120,
+        )
+        .await;
+        put_released(&f, "t-1", "blocked", NOW - OCCURRED_AT_MAX_AGE_SECS - 60).await;
+        let before = task_of(&f.store, "t-1").await;
+        let end = report(&f, "end", "ses-a", "Shall I merge the fix first?", NOW);
+        let reply = send(&f, end, NOW).await;
+        assert_eq!(reply["did"], json!([]), "{reply}");
+        assert_eq!(
+            reply["skipped"],
+            json!("session not evidenced in reporting folder"),
+            "{reply}"
+        );
+        assert_eq!(task_of(&f.store, "t-1").await, before);
+
+        // Inside the day the same end is let through and writes the handoff.
+        let f = fixture().await;
+        seed(
+            &f.store,
+            "t-1",
+            ("ses-a", None),
+            &f.root(),
+            NOW - OCCURRED_AT_MAX_AGE_SECS + 30,
+        )
+        .await;
+        put_released(&f, "t-1", "blocked", NOW - OCCURRED_AT_MAX_AGE_SECS + 60).await;
+        let end = report(&f, "end", "ses-a", "Shall I merge the fix first?", NOW);
+        let reply = send(&f, end, NOW).await;
+        assert_eq!(
+            reply["did"],
+            json!([{ "task_id": "t-1", "action": "handoff" }]),
+            "{reply}"
+        );
     }
 
     /// "Worked since" reads the claim object too: the session worked on
