@@ -347,6 +347,7 @@ async fn _with_watch(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn _with_watch_inner(
     request: JsonRpcRequest,
     emb: Arc<dyn Embedder>,
@@ -25679,6 +25680,65 @@ mod tests {
             second.contains("### Already delivered (5):"),
             "second should report delivered keys: {second}"
         );
+    }
+
+    /// A snapshot that planned before End->Resume is stale: it re-sends
+    /// instead of recording into the resumed context, while file-touch
+    /// suppression still reflects only the sets the resumed context holds.
+    #[tokio::test]
+    async fn snapshot_lease_from_before_end_resume_stays_stateless_and_unrecorded() {
+        let (store, ids) = store_with_six_ranked_rows("probe", false).await;
+        let delivered = reported_ledger();
+        let args = serde_json::json!({"namespace": "probe", "session_id": "sess-a"});
+        let first = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
+            .await
+            .expect("first snapshot");
+        for id in &ids[..5] {
+            assert!(first.contains(&format!("\"id\": \"{id}\"")), "{first}");
+        }
+
+        let scope = crate::context::delivered::SessionScope::new("probe", "sess-a", None);
+        let hook_ledger = delivered.clone();
+        let hook_scope = scope.clone();
+        crate::task::set_task_delivery_after_plan_hook(move || {
+            hook_ledger.end_session(&hook_scope);
+            hook_ledger
+                .begin_session_epoch(&hook_scope, crate::context::delivered::EpochStart::Resume);
+        });
+        let second = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
+            .await
+            .expect("stale snapshot");
+        for id in &ids[..5] {
+            assert!(
+                second.contains(&format!("\"id\": \"{id}\"")),
+                "stale snapshot re-sends {id}: {second}"
+            );
+        }
+        assert!(!second.contains("### Already delivered"), "{second}");
+        let body = second
+            .rsplit_once("\n[\n")
+            .map(|(_, body)| body)
+            .unwrap_or(&second);
+        assert!(!body.contains("\"id\": \"6\""), "{second}");
+
+        for id in &ids[..5] {
+            let key = crate::context::delivered::delivery_key(id, &format!("row-{id}"));
+            assert!(
+                delivered.suppresses_delivery(&scope, &key),
+                "resumed file touch still suppresses delivered {id}"
+            );
+        }
+        let sixth = crate::context::delivered::delivery_key("6", "row-6");
+        assert!(
+            !delivered.suppresses_delivery(&scope, &sixth),
+            "stale snapshot must not record id 6"
+        );
+
+        let third = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("fresh snapshot");
+        assert!(third.contains("\"id\": \"6\""), "{third}");
+        assert!(third.contains("### Already delivered (5):"), "{third}");
     }
 
     #[tokio::test]

@@ -331,6 +331,21 @@ impl Inner {
         self.touch(scope).epoch
     }
 
+    /// Closes the current epoch without emptying the context. The advanced
+    /// epoch makes a reply leased before End stale; the delivered set and
+    /// request bookkeeping remain available to a later Resume.
+    fn end(&mut self, scope: &SessionScope) {
+        if !self.scopes.contains_key(scope) {
+            return;
+        }
+        let epoch = self.next_epoch();
+        if let Some(state) = self.scopes.get_mut(scope) {
+            state.epoch = epoch;
+            state.reported = false;
+            state.ended = true;
+        }
+    }
+
     /// The other scopes a lifecycle report for `scope` reaches. A report
     /// names no agent, so it reaches its principal's subagents. A client may
     /// name its principal on only one route, so an emptied or ended context
@@ -462,24 +477,20 @@ impl DeliveredLedger {
         epoch
     }
 
-    /// The session ended: until its next start or compaction report,
+    /// The session ended: until its next start, compaction or resume report,
     /// [`Self::open_reply`] leaves nothing out for it. A later session that
     /// passes this id by mistake (a handoff note named it) then still gets
-    /// everything. The set is kept: a resumed session holds it. As with an
-    /// emptied context, the end reaches the base/named pair when a client
-    /// names its principal on only one route, but not another named one.
+    /// everything. End advances each reached epoch without clearing its set or
+    /// request bookkeeping, so a resumed session keeps what it held and a
+    /// reply leased before End records nothing. As with an emptied context,
+    /// the end reaches the base/named pair when a client names its principal
+    /// on only one route, but not another named one.
     pub fn end_session(&self, scope: &SessionScope) {
         let mut inner = self.lock();
         for s in inner.session_scopes(scope, true) {
-            if let Some(state) = inner.scopes.get_mut(&s) {
-                state.reported = false;
-                state.ended = true;
-            }
+            inner.end(&s);
         }
-        if let Some(state) = inner.scopes.get_mut(scope) {
-            state.reported = false;
-            state.ended = true;
-        }
+        inner.end(scope);
     }
 
     /// The scope a tool reply is planned in, and its epoch, from the call's
@@ -596,7 +607,7 @@ impl DeliveredLedger {
 
     /// Records `keys` as sent. A request its caller already gave up on
     /// records nothing, and one given up later is forgotten. A reply planned
-    /// in `epoch` records nothing once a clear or compact has ended that
+    /// in `epoch` records nothing once a clear, compact or end has ended that
     /// epoch: the new context never got it. A `pending` request (the guard
     /// may still deny the call) keeps no other request from sending its keys
     /// until [`Self::settle`] or [`SETTLE_AFTER`].
@@ -960,6 +971,68 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// End closes the current delivery epoch on every scope it reaches, but
+    /// keeps the delivered sets for the resumed context. A reply leased before
+    /// that transition must not record into the resumed epoch.
+    #[test]
+    fn an_end_advances_reached_epochs_without_clearing_delivered_sets() {
+        use crate::server::as_principal;
+        let _base = crate::test_support::base_principal("admin");
+        let l = DeliveredLedger::new(8);
+        let of = |who: &str, agent: Option<&str>| as_principal(who, || scope("s1", agent));
+        let reached = [
+            of("admin", None),
+            of("admin", Some("a1")),
+            of("alice", None),
+            of("alice", Some("a1")),
+        ]
+        .map(|s| {
+            let epoch = l.begin_epoch(&s, EpochStart::Startup);
+            l.mark_delivered(&s, &keys("m1#a"));
+            (s, epoch)
+        });
+        let other = [of("bob", None), of("bob", Some("a1"))].map(|s| {
+            let epoch = l.begin_epoch(&s, EpochStart::Startup);
+            l.mark_delivered(&s, &keys("m1#a"));
+            (s, epoch)
+        });
+
+        l.end_session(&of("alice", None));
+
+        for (s, before) in reached {
+            assert!(l.epoch(&s) > before, "end advances {s:?}");
+            assert!(l.is_delivered(&s, "m1#a"), "end keeps {s:?}");
+            assert!(!l.suppresses_delivery(&s, "m1#a"), "{s:?} ended");
+        }
+        for (s, before) in other {
+            assert_eq!(l.epoch(&s), before, "another principal stays {s:?}");
+            assert!(l.suppresses_delivery(&s, "m1#a"), "{s:?} stays live");
+        }
+    }
+
+    #[test]
+    fn a_reply_leased_before_end_records_nothing_after_resume() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        l.begin_session_epoch(&s, EpochStart::Startup);
+        l.mark_delivered(&s, &keys("m1#a"));
+        let lease = l
+            .open_reply(&serde_json::json!({"session_id":"s1"}), "ns")
+            .unwrap()
+            .expect("lease");
+
+        l.end_session(&s);
+        assert!(!l.suppresses_delivery(&s, "m1#a"), "end stops suppression");
+        l.begin_session_epoch(&s, EpochStart::Resume);
+        assert!(l.suppresses_delivery(&s, "m1#a"), "resume keeps the set");
+
+        l.record(&s, Some(lease.epoch), Some("stale"), false, &keys("m2#b"));
+        assert!(!l.is_delivered(&s, "m2#b"), "pre-end reply is stale");
+        assert!(
+            !l.suppresses_delivery(&s, "m2#b"),
+            "stale reply records nothing"
+        );
     }
 
     #[test]

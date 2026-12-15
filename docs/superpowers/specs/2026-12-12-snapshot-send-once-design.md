@@ -151,6 +151,12 @@ different named principals remain isolated. Characterization tests pin those
 unchanged kinds, and a named-principal-stays-ended test pins the Resume
 exception.
 
+`End` advances every reached scope's epoch while preserving its delivered set
+and request bookkeeping. `Resume` keeps that advanced epoch. A reply leased
+before `End` is therefore stale after `End` -> `Resume`: the snapshot replans
+without a scope, re-sends its rows, and records nothing, while file-touch
+suppression follows the preserved set once `Resume` revives the scope.
+
 ## 4. Testing
 
 `src/context/delivered.rs` unit tests:
