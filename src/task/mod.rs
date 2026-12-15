@@ -8160,14 +8160,23 @@ pub(crate) async fn claim_into(
             };
             // The history records who took the claim and why.
             if decision == KernelClaimDecision::ExplicitTakeover {
-                claim::end_claim(
+                let outcome = claim::end_claim(
                     &mut c,
                     claim::EndReason::TakenOver,
                     &at,
                     Some(holder.clone()),
                     takeover.map(|t| t.reason.to_string()),
                 );
+                if outcome == claim::EndOutcome::Suppressed {
+                    tracing::debug!(
+                        task = %task.id,
+                        "takeover end suppressed by cycle guard; reconciled claim kept"
+                    );
+                }
             }
+            // The holder replacement proceeds regardless: the kernel decision
+            // grants it, and the end record is history that replace_holder
+            // archives. A suppressed end therefore changes no authority.
             claim::replace_holder(&mut c, holder, &at, reason);
             c.legacy = false;
             c
