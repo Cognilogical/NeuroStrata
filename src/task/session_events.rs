@@ -473,10 +473,16 @@ pub(crate) async fn handle_session_event_at(
                         excerpt: excerpt.as_deref(),
                         paths: &paths,
                     };
-                    note_session_tasks(
-                        &store, &namespace, old, &carried, &root, false, now, None, &mut did,
-                    )
-                    .await;
+                    {
+                        let mut w = SessionWrite {
+                            store: &store,
+                            namespace: namespace.as_str(),
+                            root: &root,
+                            now,
+                            did: &mut did,
+                        };
+                        note_session_tasks(&mut w, old, &carried, false, None).await;
+                    }
                 }
                 replace_session(
                     &store, &namespace, &root, old, session, &reason, &ev, now, &mut did,
@@ -502,10 +508,14 @@ pub(crate) async fn handle_session_event_at(
                 excerpt: excerpt.as_deref(),
                 paths: &paths,
             };
-            end_session(
-                &store, &namespace, session, &handoff, &root, now, timed_at, &mut did,
-            )
-            .await;
+            let mut w = SessionWrite {
+                store: &store,
+                namespace: namespace.as_str(),
+                root: &root,
+                now,
+                did: &mut did,
+            };
+            end_session(&mut w, session, &handoff, timed_at).await;
         }
         SessionEventKind::Compact => {
             let paths = looked_up_paths(&root, session);
@@ -514,7 +524,14 @@ pub(crate) async fn handle_session_event_at(
                 excerpt: excerpt.as_deref(),
                 paths: &paths,
             };
-            compact_session(&store, &namespace, session, &handoff, &root, now, &mut did).await;
+            let mut w = SessionWrite {
+                store: &store,
+                namespace: namespace.as_str(),
+                root: &root,
+                now,
+                did: &mut did,
+            };
+            compact_session(&mut w, session, &handoff).await;
         }
     }
     did.into_reply()
@@ -868,37 +885,43 @@ fn handoff_action(end: bool, ended: bool) -> &'static str {
     }
 }
 
+/// The write context shared by the session lifecycle handlers: the store,
+/// namespace, reporting folder, clock, and outcome sink.
+struct SessionWrite<'a> {
+    store: &'a Arc<dyn VectorStore>,
+    namespace: &'a str,
+    root: &'a Path,
+    now: i64,
+    did: &'a mut Outcome,
+}
+
 /// Writes the handoff note on each task `session` holds and, when `end` is
 /// set, ends that claim if it is live. One locked write per task. The
-/// looked-up paths are the reporting folder's (`root`): a task whose claim
+/// looked-up paths are the reporting folder's (`w.root`): a task whose claim
 /// records another folder gets the note without them (P3-3) — another
 /// folder's paths are not this claim's context.
 async fn note_session_tasks(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
+    w: &mut SessionWrite<'_>,
     session: &str,
     handoff: &Handoff<'_>,
-    root: &Path,
     end: bool,
-    now: i64,
     event_at: Option<i64>,
-    did: &mut Outcome,
 ) {
-    let rows = match in_progress_tasks(store, namespace, now).await {
+    let rows = match in_progress_tasks(w.store, w.namespace, w.now).await {
         Ok(rows) => rows,
-        Err(e) => return did.failed.push(e),
+        Err(e) => return w.did.failed.push(e),
     };
-    let root_str = root.to_string_lossy();
+    let root_str = w.root.to_string_lossy();
     for row in rows {
         if held_claim(&row_task(&row), session).is_none() {
             continue;
         }
         let lock = claim_lock(&row.id);
         let _guard = lock.lock().await;
-        let (task, vector) = match load_task(store, namespace, &row.id).await {
+        let (task, vector) = match load_task(w.store, w.namespace, &row.id).await {
             Ok(found) => found,
             Err(e) => {
-                did.failed.push(format!("{}: {e}", row.id));
+                w.did.failed.push(format!("{}: {e}", row.id));
                 continue;
             }
         };
@@ -912,17 +935,17 @@ async fn note_session_tasks(
         // and stays free to claim the usual way.
         let live = claim::liveness(
             Some(&held),
-            claim::updated_at_of(Some(&task_value(&task)), now),
-            now,
+            claim::updated_at_of(Some(&task_value(&task)), w.now),
+            w.now,
         ) == KernelClaimState::Live;
         let end = end && live;
-        let at = utc(now);
+        let at = utc(w.now);
         // The reporting folder's paths only belong on claims recorded here
         // (or with no folder recorded); see the fn doc (P3-3/P3-11).
         let (_, recorded) = claim::scope_of(Some(&task_value(&task)));
         let foreign = recorded
-            .filter(|w| !w.is_empty())
-            .is_some_and(|w| !crate::paths::same_location(&w, &root_str));
+            .filter(|folder| !folder.is_empty())
+            .is_some_and(|folder| !crate::paths::same_location(&folder, &root_str));
         let note_handoff = Handoff {
             reason: handoff.reason,
             excerpt: handoff.excerpt,
@@ -1020,9 +1043,9 @@ async fn note_session_tasks(
         }
         keep_legacy_lease(&task, &mut noted);
         let task = noted;
-        if let Err(e) = save_task(store, namespace, &task.id, vector, task.payload).await {
+        if let Err(e) = save_task(w.store, w.namespace, &task.id, vector, task.payload).await {
             tracing::warn!("session {session}: handoff on {} not saved: {e}", task.id);
-            did.failed.push(format!("{}: {e}", task.id));
+            w.did.failed.push(format!("{}: {e}", task.id));
             continue;
         }
         let mut entry = Map::new();
@@ -1034,7 +1057,7 @@ async fn note_session_tasks(
         if !redactions.is_empty() {
             entry.insert("redactions".into(), json!(redactions));
         }
-        did.did.push(Value::Object(entry));
+        w.did.did.push(Value::Object(entry));
     }
 }
 
@@ -1042,35 +1065,17 @@ async fn note_session_tasks(
 /// the namespace and whichever of its agents holds it, then a live claim
 /// ends. The task stays in progress; releasing it remains an explicit act.
 async fn end_session(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
+    w: &mut SessionWrite<'_>,
     session: &str,
     handoff: &Handoff<'_>,
-    root: &Path,
-    now: i64,
     event_at: Option<i64>,
-    did: &mut Outcome,
 ) {
-    note_session_tasks(
-        store, namespace, session, handoff, root, true, now, event_at, did,
-    )
-    .await;
+    note_session_tasks(w, session, handoff, true, event_at).await;
 }
 
 /// Compaction: the handoff note only; the session keeps its claims.
-async fn compact_session(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    session: &str,
-    handoff: &Handoff<'_>,
-    root: &Path,
-    now: i64,
-    did: &mut Outcome,
-) {
-    note_session_tasks(
-        store, namespace, session, handoff, root, false, now, None, did,
-    )
-    .await;
+async fn compact_session(w: &mut SessionWrite<'_>, session: &str, handoff: &Handoff<'_>) {
+    note_session_tasks(w, session, handoff, false, None).await;
 }
 
 /// The claim `old` held on `task` until its own end, when the kernel lets
@@ -1423,6 +1428,9 @@ mod tests {
     }
 
     /// A store whose namespace's registry root is a fresh git checkout.
+    // Legacy fixture: it holds the process-wide env lock across awaits by
+    // design (it serializes filesystem fixtures against env-mutating tests).
+    #[allow(clippy::await_holding_lock)]
     async fn fixture() -> Fixture {
         let guard = crate::daemon::project_root_env_test_lock();
         let dir = std::env::temp_dir().join(format!("ns-lifecycle-{}", uuid::Uuid::new_v4()));
