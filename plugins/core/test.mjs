@@ -216,6 +216,8 @@ import {
   TOOL_GC_STUB_MAX_BYTES,
   STARTUP_CAPABILITY_TIMEOUT_MS,
   WORKING_SET_SUMMARY_MAX_BYTES,
+  WORKING_SET_TIER0_MAX_BYTES,
+  GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES,
   WORKING_SET_FRAME_OPEN,
   WORKING_SET_FRAME_CLOSE,
   WORKING_SET_STRIDE_MARKER,
@@ -2006,7 +2008,7 @@ describe('file touch through context_plan', () => {
       for (let s = 0; s < floodSessions; s++) {
         for (let i = 0; i < perSession; i++) {
           await prefetchMemoriesForFiles('pref-ns', [`src/f-${s}-${i}.ts`], {
-            sessionId: `flood-${s}`,
+            sessionId: `flood-${s}`
           })
         }
       }
@@ -2064,7 +2066,11 @@ describe('file touch through context_plan', () => {
         const after = counters.contextPlanArgs.length
         if (after > before) {
           const back = counters.contextPlanArgs.at(-1)
-          assert.equal(back.session_id, sid, `wrong session restored for ${sid}`)
+          assert.equal(
+            back.session_id,
+            sid,
+            `wrong session restored for ${sid}`
+          )
           assert.deepEqual(back.forget_request, [recall.request])
           restoredSessions.add(sid)
         }
@@ -2090,7 +2096,11 @@ describe('file touch through context_plan', () => {
         'refused incoming singleton must not deliver on restore (pop)'
       )
       // Count/peek semantics: still absent after failed restore attempt.
-      assert.equal(pendingPrefetchCountForTesting(), 0, 'refused singleton remains absent')
+      assert.equal(
+        pendingPrefetchCountForTesting(),
+        0,
+        'refused singleton remains absent'
+      )
     } finally {
       for (const sid of sessions) incrementSessionEpoch(sid)
       server.close()
@@ -2102,7 +2112,7 @@ describe('file touch through context_plan', () => {
     const { server } = await touchDaemon()
     try {
       await prefetchMemoriesForFiles('pref-ns', ['src/default-session.ts'], {
-        sessionId: '__default__',
+        sessionId: '__default__'
       })
       assert.equal(pendingPrefetchCountForSessionForTesting('__default__'), 1)
       incrementSessionEpoch(undefined)
@@ -2124,7 +2134,7 @@ describe('file touch through context_plan', () => {
     try {
       seedOversizePendingPrefetchForTesting('oversize', perSession + 5)
       await prefetchMemoriesForFiles('pref-ns', ['src/oversize.ts'], {
-        sessionId: 'oversize',
+        sessionId: 'oversize'
       })
       assert.equal(
         pendingPrefetchCountForSessionForTesting('oversize'),
@@ -10498,7 +10508,9 @@ describe('working-set GC cycles, sweep, and rendering', () => {
 
   it('a long handoff never pushes a Golden Rule out of the OpenCode prefix', () => {
     const state = wsState(wsScope(REPO_ROOT))
-    const rules = Array.from({ length: 7 }, (_, i) => `rule ${i} `.padEnd(180, 'w'))
+    const rules = Array.from({ length: 7 }, (_, i) =>
+      `rule ${i} `.padEnd(180, 'w')
+    )
     const parent = { golden_rules: rules, handoff_note: 'h'.repeat(2000) }
     const tier0 = renderWorkingSetTier0Prefix(state, parent)
     for (const rule of rules) assert.ok(tier0.text.includes(rule), tier0.text)
@@ -11150,7 +11162,10 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       // but delivery did happen (tier0 was inserted)
       const sent = ev.system[1].text
       assert.ok(sent.includes('RULE-0: '), sent)
-      assert.ok(sent.includes('[NeuroStrata Golden Rules Not Shown] count='), sent)
+      assert.ok(
+        sent.includes('[NeuroStrata Golden Rules Not Shown] count='),
+        sent
+      )
       // The next call changed nothing: it gets the same rules block again and
       // folds no messages.
       const history = Array.from({ length: 30 }, (_, i) => `message ${i}`)
@@ -12858,7 +12873,8 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     const state = wsState(wsScope(REPO_ROOT))
     const rules = Array.from(
       { length: 11 },
-      (_, i) => `[rule] ${randomUUID()}: rule ${i} `.padEnd(185, 'w') + `end-${i}`
+      (_, i) =>
+        `[rule] ${randomUUID()}: rule ${i} `.padEnd(185, 'w') + `end-${i}`
     )
     const parent = {
       golden_rules: rules,
@@ -12867,9 +12883,12 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
       handoff_note: 'h'.repeat(2000)
     }
     const tier0 = renderWorkingSetTier0Prefix(state, parent)
-    for (let i = 0; i < 11; i++) assert.ok(tier0.text.includes(`end-${i}\n`), tier0.text)
+    for (let i = 0; i < 11; i++)
+      assert.ok(tier0.text.includes(`end-${i}\n`), tier0.text)
     assert.ok(!tier0.text.includes('Not Shown'))
-    const delta = renderWorkingSetDeltaFrame(state, parent, { omitImmortalRules: true })
+    const delta = renderWorkingSetDeltaFrame(state, parent, {
+      omitImmortalRules: true
+    })
     assert.ok(delta.text.includes('Active Task: neurostrata-test'))
     assert.ok(delta.text.includes('h'.repeat(WORKING_SET_SUMMARY_MAX_BYTES)))
     assert.ok(tier0.usedBytes + delta.usedBytes <= 4096)
@@ -12878,7 +12897,9 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
   it('names the Golden Rules that do not fit and shows the same whole rules every time', () => {
     const state = wsState(wsScope(REPO_ROOT))
     const ids = Array.from({ length: 16 }, () => randomUUID())
-    const golden_rules = ids.map((id, i) => `[rule] ${id}: `.padEnd(280, 'w') + `end-${i}`)
+    const golden_rules = ids.map(
+      (id, i) => `[rule] ${id}: `.padEnd(280, 'w') + `end-${i}`
+    )
     const tier0 = renderWorkingSetTier0Prefix(state, { golden_rules })
     const shown = ids.filter((_, i) => tier0.text.includes(`end-${i}\n`))
     assert.ok(shown.length >= 5, `only ${shown.length} shown`)
@@ -12891,7 +12912,10 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
       tier0.text
     )
     // No rule is cut: every rule line is one of the whole ones.
-    assert.equal(tier0.text.split('\n').filter((l) => l.startsWith('  - ')).length, shown.length)
+    assert.equal(
+      tier0.text.split('\n').filter((l) => l.startsWith('  - ')).length,
+      shown.length
+    )
     assert.ok(tier0.usedBytes <= 3072)
     // With the rules block near its cap, the task and a long handoff still fit.
     assert.ok(tier0.usedBytes > 2600, `${tier0.usedBytes}`)
@@ -12901,12 +12925,17 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
       status: 'in_progress',
       handoff_note: 'h'.repeat(2000)
     }
-    const delta = renderWorkingSetDeltaFrame(state, parent, { omitImmortalRules: true })
+    const delta = renderWorkingSetDeltaFrame(state, parent, {
+      omitImmortalRules: true
+    })
     assert.ok(delta.text.includes('Active Task: neurostrata-test'))
     assert.ok(delta.text.includes('h'.repeat(WORKING_SET_SUMMARY_MAX_BYTES)))
     assert.ok(tier0.usedBytes + delta.usedBytes <= 4096)
     const later = { ...state, turn_seq: state.turn_seq + 5, rule_window_seq: 9 }
-    assert.equal(renderWorkingSetTier0Prefix(later, { golden_rules }).text, tier0.text)
+    assert.equal(
+      renderWorkingSetTier0Prefix(later, { golden_rules }).text,
+      tier0.text
+    )
   })
 
   it('shows a Golden Rule over 512 bytes whole, and names one that cannot fit without dropping the others', () => {
@@ -12929,25 +12958,268 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
   it('counts every left-out rule when their names do not all fit', async () => {
     const core = await import('./dist/index.js')
     const scope = wsScope(mkdtempSync(join(tmpdir(), 'ns-ws5-tier0-cap-')))
+    // Distinct summaries: an oracle over identical lines cannot tell a cut or
+    // a reorder from a whole, correctly ordered rule.
     const roots = Array.from({ length: 120 }, (_, i) =>
-      wsNode(`rule:${i}`, 'golden_rule', { summary: 'x'.repeat(200) })
+      wsNode(`rule:${i}`, 'golden_rule', {
+        summary: `${'x'.repeat(150 + (i % 7) * 20)}-end-${i}`
+      })
     )
-    const tier0 = core.renderWorkingSetTier0Prefix(wsState(scope, { roots }), null)
-    const shown = tier0.text.split('\n').filter((l) => l.startsWith('  - ')).length
-    assert.ok(shown > 0)
+    const state = wsState(scope, { roots })
+    const tier0 = core.renderWorkingSetTier0Prefix(state, null)
+    assert.equal(
+      core.renderWorkingSetTier0Prefix(state, null).text,
+      tier0.text,
+      'the same state renders the same rules'
+    )
+    const shownLines = tier0.text
+      .split('\n')
+      .filter((l) => l.startsWith('  - '))
+    assert.ok(shownLines.length > 0)
+    for (const line of shownLines) {
+      const [id, summary] = line.slice(4).split(' | ')
+      const node = roots.find((root) => root.id === id)
+      assert.ok(node, `shown line names an unknown rule: ${line}`)
+      assert.equal(summary, node.summary, `rule ${id} was cut`)
+    }
+    const shownIds = shownLines.map((line) => line.slice(4).split(' | ')[0])
+    // Priority order: the shown set is a prefix, never a later smaller rule
+    // jumping over an earlier one that did not fit.
+    assert.deepEqual(
+      shownIds,
+      roots.slice(0, shownIds.length).map((root) => root.id)
+    )
+    const leftIds = roots.slice(shownIds.length).map((root) => root.id)
+    const manifestLine = tier0.text
+      .split('\n')
+      .find((line) => line.includes('Not Shown'))
+    assert.ok(manifestLine, tier0.text)
     assert.ok(
-      tier0.text.includes(
-        `[NeuroStrata Golden Rules Not Shown] count=${120 - shown} | ids:`
+      manifestLine.includes(
+        `[NeuroStrata Golden Rules Not Shown] count=${leftIds.length} | ids:`
       ),
-      tier0.text
+      manifestLine
     )
-    assert.ok(tier0.text.includes(',... | expand:neurostrata_get_snapshot\n'))
+    const ids = manifestLine.slice(
+      manifestLine.indexOf('| ids:') + 6,
+      manifestLine.indexOf(' | expand:')
+    )
+    assert.ok(ids.endsWith('...'), 'a capped manifest says it is capped')
+    const namedIds = ids.slice(0, -3).replace(/,$/, '').split(',')
+    assert.deepEqual(namedIds, leftIds.slice(0, namedIds.length))
+    assert.ok(!tier0.text.includes('count=0'))
     assert.ok(
       tier0.usedBytes <= core.WORKING_SET_TIER0_MAX_BYTES,
       `tier0 is ${tier0.usedBytes} bytes`
     )
     assert.equal(tier0.usedBytes, Buffer.byteLength(tier0.text))
     rmSync(scope.projectRoot, { recursive: true, force: true })
+  })
+
+  it('defers a rule that fits alone when the reserve for the rest does not', () => {
+    const scope = wsScope(REPO_ROOT)
+    const fitsAlone = wsNode('rule:fits-alone', 'golden_rule', {
+      summary: 'a'.repeat(2900)
+    })
+    const reserved = wsNode('rule:reserved', 'golden_rule', {
+      summary: 'b'.repeat(1000)
+    })
+    const alone = renderWorkingSetTier0Prefix(
+      wsState(scope, { roots: [fitsAlone] }),
+      { namespace: scope.namespace }
+    )
+    assert.ok(
+      alone.text.includes('a'.repeat(2900)),
+      'the fixture must fit alone'
+    )
+    const both = renderWorkingSetTier0Prefix(
+      wsState(scope, { roots: [fitsAlone, reserved] }),
+      { namespace: scope.namespace }
+    )
+    assert.ok(!both.text.includes('a'.repeat(2900)), both.text)
+    assert.ok(both.text.includes('Not Shown] count=2'), both.text)
+  })
+
+  it('caps a mixed fetchable/opaque manifest under a long namespace', () => {
+    const scope = wsScope(REPO_ROOT)
+    const namespace = 'n'.repeat(128)
+    const roots = Array.from({ length: 60 }, (_, i) => {
+      if (i % 2 === 0) {
+        const id = randomUUID()
+        return wsNode(`rule:${id}`, 'golden_rule', {
+          summary: `[rule] ${id}: ${'x'.repeat(180)}`
+        })
+      }
+      return wsNode(`rule:opaque-${'z'.repeat(24)}-${i}`, 'golden_rule', {
+        summary: `${'y'.repeat(180)}-${i}`
+      })
+    })
+    const tier0 = renderWorkingSetTier0Prefix(wsState(scope, { roots }), {
+      namespace
+    })
+    assert.ok(tier0.usedBytes <= WORKING_SET_TIER0_MAX_BYTES)
+    const line = tier0.text
+      .split('\n')
+      .find((entry) => entry.includes('Not Shown'))
+    assert.ok(line, tier0.text)
+    const ids = line.slice(
+      line.indexOf('| ids:') + 6,
+      line.indexOf(' | expand:')
+    )
+    assert.ok(Buffer.byteLength(ids) <= GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES)
+    assert.ok(ids.endsWith('...'))
+    assert.ok(!/%[0-9A-F]?$/u.test(ids.slice(0, -3)), 'no partial escape')
+    assert.ok(
+      line.includes(`expand:neurostrata_get_memory (namespace ${namespace}`)
+    )
+    assert.ok(line.includes('neurostrata_get_snapshot for the rest'))
+  })
+
+  it('escapes the manifest delimiters in a literal rule id', () => {
+    const scope = wsScope(REPO_ROOT)
+    const crafted = 'rule:a,b|c%d'
+    const roots = [
+      wsNode(crafted, 'golden_rule', { summary: 'o'.repeat(5000) }),
+      wsNode(`rule:${randomUUID()}`, 'golden_rule', {
+        summary: `[rule] ${randomUUID()}: ${'x'.repeat(180)}`
+      })
+    ]
+    const tier0 = renderWorkingSetTier0Prefix(wsState(scope, { roots }), {
+      namespace: scope.namespace
+    })
+    const line = tier0.text
+      .split('\n')
+      .find((entry) => entry.includes('Not Shown'))
+    assert.ok(line, tier0.text)
+    const ids = line.slice(
+      line.indexOf('| ids:') + 6,
+      line.indexOf(' | expand:')
+    )
+    assert.equal(ids, 'rule:a%2Cb%7Cc%25d')
+    assert.ok(!ids.includes('rule:a,b|c'), ids)
+    assert.equal(ids.split('|').length, 1, 'a pipe in an id must be escaped')
+  })
+
+  it('names both expand tools when left-out rules mix fetchable and opaque ids', () => {
+    const scope = wsScope(REPO_ROOT)
+    const memoryId = randomUUID()
+    const roots = [
+      wsNode('rule:opaque', 'golden_rule', { summary: 'o'.repeat(5000) }),
+      wsNode(`rule:${memoryId}`, 'golden_rule', {
+        summary: `[rule] ${memoryId}: ${'x'.repeat(5000)}`
+      })
+    ]
+    const tier0 = renderWorkingSetTier0Prefix(wsState(scope, { roots }), {
+      namespace: scope.namespace
+    })
+    const line = tier0.text
+      .split('\n')
+      .find((entry) => entry.includes('Not Shown'))
+    assert.ok(line, tier0.text)
+    assert.ok(
+      line.includes(
+        `neurostrata_get_memory (namespace ${scope.namespace}, else global) for 1`
+      ),
+      line
+    )
+    assert.ok(line.includes('neurostrata_get_snapshot for the rest'), line)
+  })
+
+  it('keeps the handoff when the delta falls back under a tight budget', () => {
+    const scope = wsScope(REPO_ROOT)
+    const state = wsState(scope, {
+      roots: [wsNode('file:src/a.ts', 'file', { path: 'src/a.ts' })]
+    })
+    const parent = {
+      namespace: 'n'.repeat(128),
+      task_id: 't'.repeat(128),
+      status: 'in_progress',
+      handoff_note: '%'.repeat(2000)
+    }
+    const delta = renderWorkingSetDeltaFrame(state, parent, {
+      omitImmortalRules: true,
+      maxBytes: 700
+    })
+    assert.ok(delta.usedBytes <= 700)
+    const line = delta.text
+      .split('\n')
+      .find((entry) => entry.startsWith('[NeuroStrata Handoff] '))
+    assert.ok(line, 'the fallback must keep the handoff, not drop it')
+    const payload = line.slice('[NeuroStrata Handoff] '.length)
+    assert.ok(Buffer.byteLength(payload) > 0)
+    assert.ok(!/%[0-9A-F]?$/u.test(payload), 'no partial escape')
+    // The production shape (no maxBytes) still gives the handoff its 512-byte
+    // share next to a near-cap tier 0.
+    const production = renderWorkingSetDeltaFrame(state, parent, {
+      omitImmortalRules: true
+    })
+    assert.ok(production.text.includes('[NeuroStrata Handoff] '))
+    assert.ok(production.usedBytes <= WORKING_SET_MAX_FRAME_BYTES)
+    assert.ok(
+      renderWorkingSetTier0Prefix(state, parent).usedBytes +
+        production.usedBytes <=
+        WORKING_SET_MAX_FRAME_BYTES
+    )
+  })
+
+  it('charges the frame close once, so a line that exactly fits is kept', () => {
+    const scope = wsScope(REPO_ROOT)
+    const state = wsState(scope, {
+      roots: [wsNode('file:src/a.ts', 'file', { path: 'src/a.ts' })]
+    })
+    const parent = {
+      namespace: scope.namespace,
+      task_id: 'task-5',
+      status: 'in_progress'
+    }
+    const full = renderWorkingSetDeltaFrame(state, parent, {
+      omitImmortalRules: true
+    })
+    assert.ok(full.text.includes('[Root] file:src/a.ts'), full.text)
+    const exact = renderWorkingSetDeltaFrame(state, parent, {
+      omitImmortalRules: true,
+      maxBytes: full.usedBytes
+    })
+    assert.equal(exact.usedBytes, full.usedBytes)
+    assert.ok(
+      exact.text.includes('[Root] file:src/a.ts'),
+      'a candidate that exactly fits the budget must not be deferred by a second close charge'
+    )
+  })
+
+  it('charges the full frame close once, so a line that exactly fits is kept', () => {
+    const scope = wsScope(REPO_ROOT)
+    const parent = {
+      namespace: scope.namespace,
+      task_id: 'task-5',
+      status: 'in_progress'
+    }
+    // With no candidates the frame is exactly its fixed furniture: header,
+    // handoff, headings and the close. What is left is the whole room a
+    // candidate may use, close included.
+    const empty = renderWorkingSetFrame(wsState(scope), parent)
+    const target = WORKING_SET_MAX_FRAME_BYTES - empty.usedBytes
+    // An evicted stub renders as `[Stub] <pointer>\n`, so pad the pointer to
+    // make that line exactly the remaining room.
+    const stub = {
+      id: 'mem:exact',
+      kind: 'memory',
+      pointer: 'p'.repeat(target - Buffer.byteLength('[Stub] \n')),
+      byte_cost: 0,
+      last_touched_turn: 0,
+      governing_ids: []
+    }
+    const state = wsState(scope, { evicted_stubs: [stub] })
+    const frame = renderWorkingSetFrame(state, parent)
+    assert.equal(
+      frame.usedBytes,
+      WORKING_SET_MAX_FRAME_BYTES,
+      'the exact-fit stub must fill the frame to the cap'
+    )
+    assert.ok(
+      frame.text.includes('[Stub] '),
+      'a candidate that exactly fits the frame must not be deferred by a second close charge'
+    )
   })
 
   it('renders a deterministic bounded compaction summary', async () => {
@@ -13604,7 +13876,10 @@ describe('Task 5: quantized stride window projection', () => {
     const delta = (note) =>
       `${WORKING_SET_FRAME_OPEN} ${note}\n${WORKING_SET_FRAME_CLOSE}\n`
     const part = (text) => ({ type: 'text', text })
-    const ownPart = (text) => ({ ...part(text), metadata: { neurostrata: true } })
+    const ownPart = (text) => ({
+      ...part(text),
+      metadata: { neurostrata: true }
+    })
     const hostSystem = [
       part(`AGENTS.md says: ${tier0('old')}`),
       part(`${tier0('old')}Host instructions after the block.`),
@@ -13618,7 +13893,10 @@ describe('Task 5: quantized stride window projection', () => {
     assert.deepEqual(system, [...hostSystem, ownPart(tier0('two'))])
 
     const user = (content) => ({ role: 'user', content })
-    const ownFrame = (content) => ({ ...user(content), id: 'neurostrata-frame' })
+    const ownFrame = (content) => ({
+      ...user(content),
+      id: 'neurostrata-frame'
+    })
     const hostMessages = [
       // A pasted frame that is the whole message, early and as the newest one.
       user(delta('pasted')),

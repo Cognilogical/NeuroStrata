@@ -3338,6 +3338,11 @@ export const TOOL_GC_HEAD_BYTES = 512
 export const TOOL_GC_TAIL_BYTES = 512
 export const TOOL_GC_STUB_MAX_BYTES = 512
 export const WORKING_SET_SUMMARY_MAX_BYTES = 512
+/** The `ids:` manifest of a Golden Rules Not Shown line is one joined list, not
+ *  one summary. It starts at the same 512-byte size as
+ *  WORKING_SET_SUMMARY_MAX_BYTES but is a separate budget: changing the cap on
+ *  a rule's text must not silently resize the id manifest (or the reverse). */
+export const GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES = 512
 export const WORKING_SET_FRAME_OPEN = '[NeuroStrata Active Context]'
 export const WORKING_SET_FRAME_CLOSE = '[NeuroStrata End Active Context]'
 /** What the frame limit leaves once 1,024 bytes are kept for the task header
@@ -5417,7 +5422,10 @@ function wsTruncateEscapedToken(text: string, maxBytes: number): string {
 }
 
 /** The handoff note the session file carries, as the first context line. */
-function wsHandoffLine(activeSession: Record<string, unknown>): string {
+function wsHandoffLine(
+  activeSession: Record<string, unknown>,
+  maxBytes = WORKING_SET_SUMMARY_MAX_BYTES
+): string {
   const note = wsNormalizedText(
     asString(activeSession.handoff_note) ?? ''
   ).trim()
@@ -5425,7 +5433,7 @@ function wsHandoffLine(activeSession: Record<string, unknown>): string {
   // J-9: escape frame tokens like other frame lines, and cap the escaped
   // form: escaping expands a token up to 3x, so truncating first would not
   // bound the emitted line.
-  return `[NeuroStrata Handoff] ${wsTruncateEscapedToken(wsEscapeFrameToken(note), WORKING_SET_SUMMARY_MAX_BYTES)}\n`
+  return `[NeuroStrata Handoff] ${wsTruncateEscapedToken(wsEscapeFrameToken(note), maxBytes)}\n`
 }
 
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
@@ -5540,8 +5548,9 @@ export function renderWorkingSetFrame(
       goldenLines.reduce((sum, line) => sum + Buffer.byteLength(line), 0) +
       workingLines.reduce((sum, line) => sum + Buffer.byteLength(line), 0)
     for (const candidate of candidates) {
-      const available =
-        WORKING_SET_MAX_FRAME_BYTES - used - Buffer.byteLength(close)
+      // baseBytes already carries the frame close: charging it again per
+      // candidate would defer a line that exactly fits the budget.
+      const available = WORKING_SET_MAX_FRAME_BYTES - used
       if (candidate.node && candidate.collection) {
         const fitted = wsFitNodeLine(
           candidate.node,
@@ -5701,31 +5710,62 @@ function wsGoldenRules(
   return rules
 }
 
-/** Names the Golden Rules the OpenCode prefix has no room for. */
+/** One id in a Not Shown manifest: comma and pipe are the manifest's own
+ *  delimiters, so they are escaped along with the frame tokens. */
+function wsEscapeManifestId(value: string): string {
+  return value.replace(
+    /[%[\]\r\n,|]/gu,
+    (char) => `%${Buffer.from(char).toString('hex').toUpperCase()}`
+  )
+}
+
+/** Names the Golden Rules the OpenCode prefix has no room for.
+ *
+ *  The manifest is bounded by GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES, not by
+ *  the per-summary cap. Each id says whether `neurostrata_get_memory` can
+ *  fetch it (a memory id in the session text) or only
+ *  `neurostrata_get_snapshot` can (an opaque rule id, or an id the cap left
+ *  out), and the expand field names every tool that the manifest needs.
+ */
 function wsRulesNotShownLine(
   rules: Array<{ id: string; summary: string }>,
   namespace: string
 ): string {
   const ids: string[] = []
-  let fetchable = true
-  for (const rule of rules) {
+  let memoryIds = 0
+  let opaqueIds = 0
+  let capped = false
+  rules.forEach((rule, i) => {
+    if (capped) return
     // The session file writes a rule as `[<type>] <memory id>: <text>`.
     const memoryId = /^\[[a-z_]+\] ([0-9a-f-]{36}): /.exec(rule.summary)?.[1]
-    const id = memoryId ?? wsEscapeFrameToken(rule.id)
+    const token = wsEscapeManifestId(memoryId ?? rule.id)
+    // Reserve the truncation marker while more rules can still follow, so a
+    // capped manifest always says it is capped and still stays inside its cap.
+    const suffix = i < rules.length - 1 ? ',...' : ''
     if (
-      Buffer.byteLength([...ids, id].join(',')) > WORKING_SET_SUMMARY_MAX_BYTES
+      Buffer.byteLength([...ids, token].join(',') + suffix) >
+      GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES
     ) {
-      ids.push('...')
-      fetchable = false
-      break
+      capped = true
+      return
     }
-    if (!memoryId) fetchable = false
-    ids.push(id)
-  }
-  // A Golden Rule is in the project's namespace or in global.
-  const tool = fetchable
-    ? `neurostrata_get_memory (namespace ${wsHeaderValue(namespace, 128)}, else global)`
-    : 'neurostrata_get_snapshot'
+    ids.push(token)
+    if (memoryId) memoryIds++
+    else opaqueIds++
+  })
+  if (capped) ids.push('...')
+  const memoryTool = `neurostrata_get_memory (namespace ${wsHeaderValue(namespace, 128)}, else global)`
+  const snapshotNeeded = opaqueIds > 0 || capped
+  // A Golden Rule is in the project's namespace or in global. One rule without
+  // a memory id must not hide that the other ids are still fetchable, so a
+  // mixed manifest names both tools instead of falling back all at once.
+  const tool =
+    memoryIds > 0 && snapshotNeeded
+      ? `${memoryTool} for ${memoryIds}; neurostrata_get_snapshot for the rest`
+      : memoryIds > 0
+        ? memoryTool
+        : 'neurostrata_get_snapshot'
   return `[NeuroStrata Golden Rules Not Shown] count=${rules.length} | ids:${ids.join(',')} | expand:${tool}\n`
 }
 
@@ -5757,16 +5797,28 @@ export function renderWorkingSetTier0Prefix(
     // Whole rules, in list order, so the text is the same on every call and
     // stays in the provider's prompt cache. The rest are named.
     const namespace = asString(parent.namespace) ?? state.namespace
-    const left: typeof rules = []
     let shown = ''
-    rules.forEach((rule, i) => {
+    const left: typeof rules = []
+    // Priority order, not maximum count. A rule is shown only when it fits
+    // together with the reserve for the line naming everything still unshown,
+    // so one that fits alone can still be deferred by that reserve. Once such
+    // a rule is deferred the walk stops: a later smaller rule never jumps the
+    // queue. Only a rule too large to fit alone is skipped and named, because
+    // waiting for it can never pay off.
+    let i = 0
+    for (; i < rules.length; i++) {
       const rest = [...left, ...rules.slice(i + 1)]
-      const named =
-        rest.length > 0 ? wsRulesNotShownLine(rest, namespace) : ''
-      if (fits(shown + lines[i] + named)) shown += lines[i]
-      else left.push(rule)
-    })
-    body = shown + wsRulesNotShownLine(left, namespace)
+      const named = rest.length > 0 ? wsRulesNotShownLine(rest, namespace) : ''
+      if (fits(shown + lines[i] + named)) {
+        shown += lines[i]
+        continue
+      }
+      if (fits(lines[i])) break
+      left.push(rules[i])
+    }
+    left.push(...rules.slice(i))
+    // The reserve can leave nothing over: never print a `count=0` manifest.
+    body = shown + (left.length > 0 ? wsRulesNotShownLine(left, namespace) : '')
   }
   const text = open + body + close
   return {
@@ -5828,11 +5880,12 @@ export function renderWorkingSetDeltaFrame(
       .sort((a, b) => wsToolCompare(a, b))
       .map((stub) => `[ToolStub] ${stub.pointer}\n`)
   ]
+  // baseBytes already carries the frame close: charging it again per
+  // candidate would defer a line that exactly fits the budget.
   let used = baseBytes
   const workingLines: string[] = []
   for (const line of candidates) {
-    if (used + Buffer.byteLength(line) + Buffer.byteLength(close) > budget)
-      continue
+    if (used + Buffer.byteLength(line) > budget) continue
     workingLines.push(line)
     used += Buffer.byteLength(line)
   }
@@ -5845,8 +5898,16 @@ export function renderWorkingSetDeltaFrame(
     workingLines.join('') +
     close
   if (Buffer.byteLength(text) > budget) {
-    text = `${header}${workingHeading}${close}`
-    if (Buffer.byteLength(text) > budget) text = wsTruncateUtf8(text, budget)
+    // Oversize fallback: the rules and working lines are what get dropped.
+    // The task header and the handoff keep their documented share: keep as
+    // much of the handoff as the budget leaves instead of dropping it whole.
+    const fixed = header + workingHeading + close
+    const handoffPrefix = '[NeuroStrata Handoff] '
+    const room =
+      budget - Buffer.byteLength(fixed) - Buffer.byteLength(handoffPrefix) - 1
+    const keptHandoff = room > 0 ? wsHandoffLine(parent, room) : ''
+    text = header + keptHandoff + workingHeading + close
+    if (Buffer.byteLength(text) > budget) text = wsTruncateUtf8(fixed, budget)
   }
   return { text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text) }
 }
@@ -7467,10 +7528,7 @@ const SESSIONLESS_PENDING_KEY: unique symbol = Symbol('sessionless')
 type PendingSessionKey = string | typeof SESSIONLESS_PENDING_KEY
 /** Insertion order of each session's pending keys: per-insert cost is
  *  O(evicted), never a rescan of the whole pool. */
-const pendingPrefetchKeysBySession = new Map<
-  PendingSessionKey,
-  Set<string>
->()
+const pendingPrefetchKeysBySession = new Map<PendingSessionKey, Set<string>>()
 /** Bound like its neighbours: a dropped confirm must not grow it forever. */
 const PENDING_PREFETCH_MAX = 64
 /** Aggregate ceiling: a process that lives through many session IDs must
@@ -7501,9 +7559,7 @@ function deletePendingPrefetch(key: string): void {
   const entry = pendingPrefetchDeliveries.get(key)
   if (entry === undefined) return
   pendingPrefetchDeliveries.delete(key)
-  const keys = pendingPrefetchKeysBySession.get(
-    pendingSessionId(entry.session)
-  )
+  const keys = pendingPrefetchKeysBySession.get(pendingSessionId(entry.session))
   if (keys === undefined) return
   keys.delete(key)
   if (keys.size === 0)

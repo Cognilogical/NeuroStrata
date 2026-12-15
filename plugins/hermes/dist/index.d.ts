@@ -492,6 +492,11 @@ export declare const TOOL_GC_HEAD_BYTES = 512;
 export declare const TOOL_GC_TAIL_BYTES = 512;
 export declare const TOOL_GC_STUB_MAX_BYTES = 512;
 export declare const WORKING_SET_SUMMARY_MAX_BYTES = 512;
+/** The `ids:` manifest of a Golden Rules Not Shown line is one joined list, not
+ *  one summary. It starts at the same 512-byte size as
+ *  WORKING_SET_SUMMARY_MAX_BYTES but is a separate budget: changing the cap on
+ *  a rule's text must not silently resize the id manifest (or the reverse). */
+export declare const GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES = 512;
 export declare const WORKING_SET_FRAME_OPEN = "[NeuroStrata Active Context]";
 export declare const WORKING_SET_FRAME_CLOSE = "[NeuroStrata End Active Context]";
 /** What the frame limit leaves once 1,024 bytes are kept for the task header
