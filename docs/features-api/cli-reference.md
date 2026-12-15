@@ -396,13 +396,15 @@ Defines, validates, applies, and reverts Kinetic Action Types.
 
 ```bash
 neurostrata-mcp action define <definition.json>  # strict validation, stores ActionTypeDefinition
-neurostrata-mcp action validate <action_type> <parameters.json>
-neurostrata-mcp action apply <action_type> <parameters.json>
-neurostrata-mcp action revert <receipt_id> [--force]
+neurostrata-mcp action validate <action_type> <parameters.json> [--session-id <id>]
+neurostrata-mcp action apply <action_type> <parameters.json> [--session-id <id>]
+neurostrata-mcp action revert <receipt_id> [--force] [--session-id <id>]
 neurostrata-mcp action log [--limit 100]
 ```
 
 The 5-stage fail-closed gate (ReBAC → Typed Parameters → Offline SPARQL ASK → TwinVarPrecondition → Post-Image SHACL) runs on `validate` and `apply`.
+
+`--session-id` names the calling session. A task with a live claim changes only for the session holding it, as with `neurostrata_task_update`, so without it `validate`, `apply` and `revert` are refused on such a task. `scenario apply-action` and `scenario commit` take the same option.
 
 ### `taxonomy`
 
@@ -439,9 +441,10 @@ Creates and evaluates counterfactual ontology scenarios (`create`, `stage-memory
 neurostrata-mcp scenario create <name> [--base <twin_id>]
 neurostrata-mcp scenario stage-memory <scenario_id> <memory.json>
 neurostrata-mcp scenario stage-twin <scenario_id> <twin.json>
-neurostrata-mcp scenario apply-action <scenario_id> <action_type> <parameters.json>
+neurostrata-mcp scenario apply-action <scenario_id> <action_type> <parameters.json> [--session-id <id>]
 neurostrata-mcp scenario eval <scenario_id> <query.rq>
 neurostrata-mcp scenario diff <scenario_id> [--against <twin_id>]
+neurostrata-mcp scenario commit <scenario_id> [--session-id <id>]
 neurostrata-mcp scenario plan-ontology-diff <namespace> \
   [--scenario-id <id>] [--add-turtle <ttl>] \
   [--retract-triples <ntriples>]... \
