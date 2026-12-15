@@ -5288,8 +5288,8 @@ export async function recordReadOutput(
     join(scope.projectRoot, '.NeuroStrata', 'active_session.json'),
     (current) => {
       const parent = current ?? {}
-      const held = wsValidateState(parent.working_set, scope)
-      if (held === null) return undefined
+      const held =
+        wsValidateState(parent.working_set, scope) ?? wsBlankState(scope)
       wsRecordToolOutput(held, scope, output)
       const next = wsValidateState(sweepWorkingSet(held), scope)
       if (next === null) return undefined

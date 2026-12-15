@@ -10587,6 +10587,22 @@ describe('working-set read record and recall dehydration', () => {
     }
   })
 
+  it('records the first read in a fresh session without a working set', async () => {
+    const root = canonicalTempDir('ns-core-ws-cold-read-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope), { working_set: undefined })
+      await recordReadOutput(scope, 'first read', 'read', 'src/a.ts', [])
+      const state = await loadWorkingSet(scope)
+      assert.equal(state.tool_output_digests.length, 1)
+      assert.equal(state.tool_output_stubs.length, 1)
+      assert.equal(state.tool_output_digests[0].read_count, 1)
+      assert.ok(!JSON.stringify(state).includes('first read'))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('records each read once and counts repeats, without its text', async () => {
     const root = canonicalTempDir('ns-core-ws-tool-')
     try {
