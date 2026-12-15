@@ -16,6 +16,7 @@ All notable changes to the NeuroStrata project will be documented in this file.
 
 ### Fixed
 
+- **`build.ps1` builds lbug 0.23.1 on Windows without extra settings (`scripts/build.ps1`).** The script now adds `-DNOMINMAX` to `CXXFLAGS` for the build, as the workflows already do. Without it, lbug's C++ fails with `C2589`.
 - **Session start shows the active task's real handoff note (`src/task/mod.rs`, `src/task/session_events.rs`).** The handoff line skips notes the daemon writes by itself, such as `claim`, and a note saved with `neurostrata_task_update` reaches `.NeuroStrata/active_session.json` at once. Work on one task no longer replaces the handoff of another task the file names.
 
 ---
