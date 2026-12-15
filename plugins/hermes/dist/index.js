@@ -3431,7 +3431,8 @@ function wsAdoptPersistedWorkingSet(raw, active, persisted) {
  * different project, namespace or session: such a state must be left
  * untouched, never overwritten with a blank one. A same-identity state that is
  * malformed or written under an older epoch resolves to a blank state; a
- * newer epoch is adopted without its epoch-derived bookkeeping.
+ * newer epoch is adopted without its epoch-derived bookkeeping, and a newer
+ * epoch that cannot be adopted is malformed, so it also restarts blank.
  */
 function wsHeldWorkingSet(raw, active) {
     const exact = wsValidateState(raw, active);
@@ -3444,7 +3445,7 @@ function wsHeldWorkingSet(raw, active) {
         !wsU32(persisted.epoch) ||
         persisted.epoch <= active.epoch)
         return wsBlankState(active);
-    return wsAdoptPersistedWorkingSet(raw, active, persisted);
+    return (wsAdoptPersistedWorkingSet(raw, active, persisted) ?? wsBlankState(active));
 }
 function wsReadBounded(path) {
     let fd = null;
@@ -3607,17 +3608,30 @@ export async function persistWorkingSet(scopeInput, stateInput) {
     // working-set persist and a task, bridge or session-dir update cannot lose
     // each other's fields. The parent read is bounded and symlink-refusing: a
     // file over the cap stays untouched rather than being buffered or replaced.
-    mutateSessionFileLocked(scope.projectRoot, join(scope.projectRoot, '.NeuroStrata', 'active_session.json'), (current) => {
+    const sessionPath = join(scope.projectRoot, '.NeuroStrata', 'active_session.json');
+    mutateSessionFileLocked(scope.projectRoot, sessionPath, (current) => {
         const parent = current ?? {};
-        const held = wsValidateState(parent.working_set, scope);
-        parent.working_set =
-            held === null
-                ? state
-                : {
-                    ...state,
-                    tool_output_stubs: held.tool_output_stubs,
-                    tool_output_digests: held.tool_output_digests
-                };
+        if (!Object.hasOwn(parent, 'working_set')) {
+            parent.working_set = state;
+            return parent;
+        }
+        const held = wsHeldWorkingSet(parent.working_set, scope);
+        if (held === null) {
+            // Another project, namespace or session owns this working set: keep
+            // its bytes exactly as they are.
+            warnSessionFile(`working-set:${sessionPath}`, `${sessionPath} holds a working set for another project, namespace or session; leaving it untouched`);
+            return undefined;
+        }
+        // A valid newer epoch belongs to the live owner. This caller's state is
+        // an older view of the same session, so adopt the newer resolution by
+        // leaving it in place instead of overwriting it.
+        if (held.epoch !== scope.epoch)
+            return undefined;
+        parent.working_set = {
+            ...state,
+            tool_output_stubs: held.tool_output_stubs,
+            tool_output_digests: held.tool_output_digests
+        };
         return parent;
     }, WORKING_SET_MAX_ACTIVE_SESSION_BYTES);
 }
@@ -5617,15 +5631,54 @@ export async function persistInjectionMarks(scope, golden, last, fallback) {
     // failure mode is a duplicate resend, never a lost rule (#706 F2).
     let ran = false;
     let validated = false;
-    const persisted = mutateSessionFileLocked(active.projectRoot, join(active.projectRoot, '.NeuroStrata', 'active_session.json'), (current) => {
+    let foreign = false;
+    const sessionPath = join(active.projectRoot, '.NeuroStrata', 'active_session.json');
+    const persisted = mutateSessionFileLocked(active.projectRoot, sessionPath, (current) => {
         ran = true;
         const parent = current ?? {};
-        const base = (parent.working_set ?? fallback);
+        let base;
+        let baseScope = active;
+        if (Object.hasOwn(parent, 'working_set')) {
+            const heldRecord = wsRecord(parent.working_set);
+            if (heldRecord !== null &&
+                !wsSameWorkingSetIdentity(heldRecord, active)) {
+                // Another project, namespace or session owns this working set.
+                foreign = true;
+                warnSessionFile(`working-set:${sessionPath}`, `${sessionPath} holds a working set for another project, namespace or session; leaving it untouched`);
+                return undefined;
+            }
+            const held = wsHeldWorkingSet(parent.working_set, active);
+            if (held !== null && held.epoch !== active.epoch) {
+                // A valid newer epoch keeps its own state and bookkeeping; only the
+                // injection marks are stamped into that epoch.
+                baseScope = { ...active, epoch: held.epoch };
+                base = wsValidateState(parent.working_set, baseScope) ?? held;
+            }
+            else {
+                // Exact, older or malformed same-identity state: use it when valid,
+                // otherwise restart blank in this caller's epoch.
+                base = held ?? wsBlankState(active);
+            }
+        }
+        else {
+            const fallbackScope = {
+                ...active,
+                epoch: wsU32(fallback.epoch) ? fallback.epoch : active.epoch
+            };
+            const validFallback = wsValidateState(fallback, fallbackScope);
+            if (validFallback !== null) {
+                base = validFallback;
+                baseScope = fallbackScope;
+            }
+            else {
+                base = wsBlankState(active);
+            }
+        }
         const next = wsValidateState({
             ...base,
             golden_injected_fingerprint: golden,
             ...(last === null ? {} : { last_injected_fingerprint: last })
-        }, active);
+        }, baseScope);
         if (next === null)
             return parent;
         validated = true;
@@ -5634,7 +5687,7 @@ export async function persistInjectionMarks(scope, golden, last, fallback) {
     }, WORKING_SET_MAX_ACTIVE_SESSION_BYTES);
     if (!ran)
         warnSessionFile(`persistInjectionMarks:unavailable:${active.projectRoot}`, 'Golden Rule injection marks could not be persisted because the session state could not be locked/read; the rules may be sent again.');
-    else if (!validated)
+    else if (!validated && !foreign)
         warnSessionFile(`persistInjectionMarks:invalid:${active.projectRoot}`, 'Golden Rule injection marks were rejected by working-set validation; the rules may be sent again.');
     else if (!persisted)
         warnSessionFile(`persistInjectionMarks:${active.projectRoot}`, 'Golden Rule injection marks were not persisted; the rules may be sent again.');

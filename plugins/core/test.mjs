@@ -9633,6 +9633,89 @@ describe('working-set GC decision and strict state', () => {
     }
   })
 
+  it('persistWorkingSet leaves a working set from another identity untouched', async () => {
+    const root = canonicalTempDir('ns-core-ws-persist-foreign-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(
+        root,
+        wsState(scope, {
+          namespace: 'Other',
+          roots: [wsNode('rule:abc', 'golden_rule')]
+        })
+      )
+      const before = readFileSync(path, 'utf8')
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await persistWorkingSet(scope, { ...wsState(scope), turn_seq: 5 })
+      } finally {
+        console.error = original
+      }
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) =>
+          line.includes('another project, namespace or session')
+        ),
+        `expected an identity warning, got ${JSON.stringify(warnings)}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet leaves a valid newer-epoch working set in place', async () => {
+    const root = canonicalTempDir('ns-core-ws-persist-newer-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(
+        root,
+        wsState(scope, {
+          epoch: 1,
+          turn_seq: 4,
+          roots: [wsNode('rule:abc', 'golden_rule')]
+        })
+      )
+      const before = readFileSync(path, 'utf8')
+      await persistWorkingSet(scope, { ...wsState(scope), turn_seq: 9 })
+      assert.equal(readFileSync(path, 'utf8'), before)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet restarts a malformed newer-epoch working set as blank', async () => {
+    const root = canonicalTempDir('ns-core-ws-persist-malformed-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(
+        root,
+        wsState(scope, { epoch: 1, roots: 'not-an-array' })
+      )
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await persistWorkingSet(scope, { ...wsState(scope), turn_seq: 9 })
+      } finally {
+        console.error = original
+      }
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(saved.epoch, 0)
+      assert.deepEqual(saved.roots, [])
+      assert.equal(saved.turn_seq, 9)
+      assert.ok(
+        !warnings.some((line) =>
+          line.includes('another project, namespace or session')
+        ),
+        `malformed same-identity state must not be called foreign: ${warnings.join('\n')}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('persistWorkingSet contends on the session-file lock', async () => {
     const root = canonicalTempDir('ns-core-ws-lock-')
     try {
@@ -10647,6 +10730,34 @@ describe('working-set read record and recall dehydration', () => {
     }
   })
 
+  it('restarts a malformed newer-epoch same-scope working set without an identity warning', async () => {
+    const root = canonicalTempDir('ns-core-ws-malformed-newer-read-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope, { epoch: 1, roots: 'not-an-array' }))
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await recordReadOutput(scope, 'read text', 'read', 'src/a.ts', [])
+      } finally {
+        console.error = original
+      }
+      const state = await loadWorkingSet(scope)
+      assert.equal(state.epoch, 0)
+      assert.deepEqual(state.roots, [])
+      assert.equal(state.tool_output_digests.length, 1)
+      assert.ok(
+        !warnings.some((line) =>
+          line.includes('another project, namespace or session')
+        ),
+        `malformed same-identity state must not be called foreign: ${warnings.join('\n')}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   for (const [label, overrides] of [
     ['project', { project_id: 'f'.repeat(64) }],
     ['namespace', { namespace: 'Other' }],
@@ -11528,6 +11639,124 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       assert.ok(
         !warnings.some((w) => w.includes('rejected by working-set validation')),
         `must not mislabel as validation rejection: ${warnings.join('\n')}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('persistInjectionMarks leaves a working set from another identity untouched', async () => {
+    const root = canonicalTempDir('ns-core-ws-mark-foreign-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(
+        root,
+        wsState(scope, {
+          namespace: 'Other',
+          roots: [wsNode('rule:abc', 'golden_rule')]
+        })
+      )
+      const before = readFileSync(path, 'utf8')
+      const warnings = []
+      const origError = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await persistInjectionMarks(scope, 'a'.repeat(64), null, wsState(scope))
+      } finally {
+        console.error = origError
+      }
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) =>
+          line.includes('another project, namespace or session')
+        ),
+        `expected an identity warning, got ${JSON.stringify(warnings)}`
+      )
+      assert.ok(
+        !warnings.some((line) =>
+          line.includes('rejected by working-set validation')
+        ),
+        `must not mislabel a foreign state as validation rejection: ${warnings.join('\n')}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('persistInjectionMarks adopts a valid newer epoch without clearing it', async () => {
+    const root = canonicalTempDir('ns-core-ws-mark-newer-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(
+        root,
+        wsState(scope, {
+          epoch: 1,
+          turn_seq: 7,
+          roots: [wsNode('rule:abc', 'golden_rule')],
+          last_injected_fingerprint: 'b'.repeat(64)
+        })
+      )
+      const warnings = []
+      const origError = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await persistInjectionMarks(
+          scope,
+          'a'.repeat(64),
+          'c'.repeat(64),
+          wsState(scope)
+        )
+      } finally {
+        console.error = origError
+      }
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(saved.epoch, 1)
+      assert.equal(saved.turn_seq, 7)
+      assert.deepEqual(
+        saved.roots.map((node) => node.id),
+        ['rule:abc']
+      )
+      assert.equal(saved.golden_injected_fingerprint, 'a'.repeat(64))
+      assert.equal(saved.last_injected_fingerprint, 'c'.repeat(64))
+      assert.ok(
+        !warnings.some((line) =>
+          line.includes('rejected by working-set validation')
+        ),
+        `adoption must not be reported as a rejection: ${warnings.join('\n')}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('persistInjectionMarks restarts a malformed newer-epoch working set as blank', async () => {
+    const root = canonicalTempDir('ns-core-ws-mark-malformed-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(
+        root,
+        wsState(scope, { epoch: 1, roots: 'not-an-array' })
+      )
+      const warnings = []
+      const origError = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await persistInjectionMarks(scope, 'a'.repeat(64), null, wsState(scope))
+      } finally {
+        console.error = origError
+      }
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(saved.epoch, 0)
+      assert.deepEqual(saved.roots, [])
+      assert.equal(saved.golden_injected_fingerprint, 'a'.repeat(64))
+      assert.ok(
+        !warnings.some((line) =>
+          line.includes('another project, namespace or session')
+        ),
+        `malformed same-identity state must not be called foreign: ${warnings.join('\n')}`
       )
     } finally {
       rmSync(root, { recursive: true, force: true })
@@ -13285,20 +13514,17 @@ describe('golden rules once per epoch: workingSetInjection', () => {
   })
 
   it('golden: a rejected mark write warns instead of failing silently (#670 P2-1)', async () => {
-    const { root, scope, path } = setup('ns-gr-loud-')
+    const { root, scope } = setup('ns-gr-loud-')
     try {
-      const mod = await import('./dist/index.js')
-      const parent = JSON.parse(readFileSync(path, 'utf8'))
-      parent.working_set.epoch = 999
-      writeFileSync(path, JSON.stringify(parent))
       const errors = []
       const original = console.error
       console.error = (...args) => {
         errors.push(args.map((a) => String(a)).join(' '))
       }
       try {
-        const text = await mod.workingSetInjection(scope, { changed: true })
-        assert.match(text, /always claim first/)
+        // A non-HEX64 mark is the remaining reachable validation rejection:
+        // resolved states restart blank instead of rejecting.
+        await persistInjectionMarks(scope, 'not-a-hash', null, wsState(scope))
       } finally {
         console.error = original
       }
@@ -13779,10 +14005,16 @@ describe("two sessions in one project folder: each frame shows its session's own
       )
       assert.ok(!frameA.includes('task-b'), `got: ${frameA}`)
       assert.ok(frameA.includes('always claim first'), `got: ${frameA}`)
+      // The shared working set belongs to B. A's frame may name A's task from
+      // the per-session map, but A must not overwrite B's working-set bytes.
+      const shared = JSON.parse(
+        readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+      ).working_set
+      assert.equal(shared.session_id, 'session-b')
       const rootsA = (await loadWorkingSet(a)).roots
       assert.ok(
-        rootsA.some((n) => n.id === 'task:task-a'),
-        "A's own task is rooted"
+        !rootsA.some((n) => n.id === 'task:task-a'),
+        "A does not clobber B's working set"
       )
       assert.ok(
         !rootsA.some((n) => n.id === 'task:task-b'),
