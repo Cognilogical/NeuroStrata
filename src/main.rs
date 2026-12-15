@@ -4968,6 +4968,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_never_deletes_an_entry_planted_after_scan() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-planted-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"only-copy").unwrap();
+
+        let planted_stage = stage.clone();
+        restore_commit_hook::arm(&stage, move |phase, _, _| {
+            if phase == "reclaim_scanned" {
+                std::fs::write(planted_stage.join("intruder"), b"planted after scan").unwrap();
+            }
+        });
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        restore_commit_hook::disarm(&stage);
+        assert!(!reclaimed, "a changed stage must not be reclaimed");
+        assert_eq!(
+            std::fs::read(stage.join("intruder")).unwrap(),
+            b"planted after scan",
+            "an entry that appeared after the scan must never be deleted"
+        );
+        assert_eq!(std::fs::read(stage.join("stash-0")).unwrap(), b"only-copy");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn restore_commit_rollback_preserves_a_swapped_foreign_dest() {
         let root =
@@ -9484,79 +9517,149 @@ fn process_is_alive(pid: u32) -> bool {
     }
 }
 
-/// Reclaim a staging directory left behind by a crashed restore, only when it
-/// is provably one: a real directory (never a symlink), owned by this user,
-/// carrying our creator marker naming a pid that is no longer alive, and
-/// holding only entries this restore's scheme creates (the marker, staged
-/// `member-*` copies, `stash-*` companions). Anything else -- a live pid, a
-/// missing or malformed marker, another owner, a file or symlink, an unknown
-/// entry -- is left alone and reported as not reclaimable, so a planted
-/// directory cannot be destroyed while a crashed restore is still cleaned up
-/// (J-3, J-4, J-5).
-fn reclaim_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<bool> {
+/// One validated entry of a dead stage, with the identity captured at scan
+/// time so cleanup can prove it unlinks the same entry it validated.
+struct StageEntry {
+    name: std::ffi::OsString,
+    file_type: std::fs::FileType,
+    meta: std::fs::Metadata,
+}
+
+struct StageScan {
+    entries: Vec<StageEntry>,
+    stash_indices: Vec<usize>,
+}
+
+/// Whether two metadata reads still name the same directory entry. The inode
+/// pair is the identity here; ctime is deliberately not compared because a
+/// hard-link reservation changes the stash's link count and ctime.
+fn same_stage_entry(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        before.dev() == after.dev() && before.ino() == after.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        before.len() == after.len() && before.modified().ok() == after.modified().ok()
+    }
+}
+
+/// Validate a staging directory left behind by a crashed restore, returning
+/// its entries (with identities) or `None` when it is not provably ours: a
+/// real directory (never a symlink), owned by this user, carrying our creator
+/// marker naming a pid that is no longer alive, and holding only entries this
+/// restore's scheme creates (the marker, staged `member-*` copies, `stash-*`
+/// companions). Anything else -- a live pid, a missing or malformed marker,
+/// another owner, a file or symlink, an unknown entry -- is left alone and
+/// reported as not reclaimable, so a planted directory cannot be destroyed
+/// while a crashed restore is still cleaned up (J-3, J-4, J-5).
+fn scan_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<Option<StageScan>> {
     let meta = std::fs::symlink_metadata(stage_dir)?;
     if !meta.file_type().is_dir() {
-        return Ok(false);
+        return Ok(None);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         // SAFETY: geteuid is always safe to call.
         if meta.uid() != unsafe { libc::geteuid() } {
-            return Ok(false);
+            return Ok(None);
         }
     }
     let marker_path = stage_dir.join(RESTORE_STAGE_MARKER);
     match std::fs::symlink_metadata(&marker_path) {
         Ok(m) if m.file_type().is_file() => {}
-        _ => return Ok(false),
+        _ => return Ok(None),
     }
     let marker = match std::fs::read_to_string(&marker_path) {
         Ok(marker) => marker,
-        Err(_) => return Ok(false),
+        Err(_) => return Ok(None),
     };
     let Ok(pid) = marker.trim().parse::<u32>() else {
-        return Ok(false);
+        return Ok(None);
     };
     if pid == std::process::id() || process_is_alive(pid) {
-        return Ok(false);
+        return Ok(None);
     }
+
+    let mut entries: Vec<StageEntry> = Vec::new();
     let mut stash_indices: Vec<usize> = Vec::new();
     for entry in std::fs::read_dir(stage_dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let ftype = entry.file_type()?;
+        let entry_meta = std::fs::symlink_metadata(entry.path())?;
         if name == std::ffi::OsStr::new(RESTORE_STAGE_MARKER) {
             if !ftype.is_file() {
-                return Ok(false);
+                return Ok(None);
             }
+            entries.push(StageEntry {
+                name,
+                file_type: ftype,
+                meta: entry_meta,
+            });
             continue;
         }
         let name_lossy = name.to_string_lossy();
         if let Some(rest) = name_lossy.strip_prefix("member-") {
             if !ftype.is_file() || rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
-                return Ok(false);
+                return Ok(None);
             }
+            entries.push(StageEntry {
+                name,
+                file_type: ftype,
+                meta: entry_meta,
+            });
             continue;
         }
         if let Some(rest) = name_lossy.strip_prefix("stash-") {
             if !(ftype.is_file() || ftype.is_symlink()) {
-                return Ok(false);
+                return Ok(None);
             }
             let Ok(index) = rest.parse::<usize>() else {
-                return Ok(false);
+                return Ok(None);
             };
             if index >= RESTORE_COMPANION_SUFFIXES.len() || stash_indices.contains(&index) {
-                return Ok(false);
+                return Ok(None);
             }
             stash_indices.push(index);
+            entries.push(StageEntry {
+                name,
+                file_type: ftype,
+                meta: entry_meta,
+            });
             continue;
         }
-        return Ok(false);
+        return Ok(None);
     }
+    stash_indices.sort_unstable();
+    Ok(Some(StageScan {
+        entries,
+        stash_indices,
+    }))
+}
 
+/// Reclaim a staging directory left behind by a crashed restore (see
+/// [`scan_dead_stage_dir`]). Stashes are first reserved at their companion
+/// paths with no-replace hard links, so a blocked destination cannot leave an
+/// earlier stash moved out of the stage: on any failure the reservations are
+/// undone and the stage keeps every stash. Cleanup then re-checks every entry
+/// against its scan identity, unlinks only those entries, and finishes with a
+/// non-recursive directory removal, so an entry planted after the scan is
+/// never deleted.
+fn reclaim_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<bool> {
+    let Some(scan) = scan_dead_stage_dir(stage_dir)? else {
+        return Ok(false);
+    };
+    #[cfg(test)]
+    restore_commit_hook::hit(stage_dir, "reclaim_scanned", 0, stage_dir);
+    reclaim_scanned_stage(stage_dir, &scan)
+}
+
+fn reclaim_scanned_stage(stage_dir: &std::path::Path, scan: &StageScan) -> std::io::Result<bool> {
     let mut reserved: Vec<(std::path::PathBuf, std::path::PathBuf, usize)> = Vec::new();
-    if !stash_indices.is_empty() {
+    if !scan.stash_indices.is_empty() {
         let Some(target_name) = restore_stage_target_name(stage_dir) else {
             return Ok(false);
         };
@@ -9564,8 +9667,7 @@ fn reclaim_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<bool> 
             return Ok(false);
         };
         let target = parent.join(&target_name);
-        stash_indices.sort_unstable();
-        for index in &stash_indices {
+        for index in &scan.stash_indices {
             let mut dest_os = target.as_os_str().to_os_string();
             dest_os.push(RESTORE_COMPANION_SUFFIXES[*index]);
             let dest = std::path::PathBuf::from(dest_os);
@@ -9582,7 +9684,38 @@ fn reclaim_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<bool> 
         }
     }
 
-    std::fs::remove_dir_all(stage_dir)?;
+    // Re-validate the exact entries the scan accepted before deleting anything.
+    let expected: std::collections::HashSet<&std::ffi::OsStr> =
+        scan.entries.iter().map(|e| e.name.as_os_str()).collect();
+    for entry in std::fs::read_dir(stage_dir)?.flatten() {
+        if !expected.contains(entry.file_name().as_os_str()) {
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Ok(false);
+        }
+    }
+    for entry in &scan.entries {
+        let path = stage_dir.join(&entry.name);
+        let Ok(now) = std::fs::symlink_metadata(&path) else {
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Ok(false);
+        };
+        if now.file_type() != entry.file_type || !same_stage_entry(&entry.meta, &now) {
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Ok(false);
+        }
+    }
+
+    for entry in &scan.entries {
+        let path = stage_dir.join(&entry.name);
+        let Ok(now) = std::fs::symlink_metadata(&path) else {
+            return Ok(false);
+        };
+        if now.file_type() != entry.file_type || !same_stage_entry(&entry.meta, &now) {
+            return Ok(false);
+        }
+        std::fs::remove_file(&path)?;
+    }
+    std::fs::remove_dir(stage_dir)?;
     Ok(true)
 }
 
