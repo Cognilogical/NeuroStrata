@@ -4953,6 +4953,25 @@ mod tests {
     }
 
     #[test]
+    fn staged_identity_rejects_a_same_length_inode_rewrite() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-identity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("member");
+        std::fs::write(&path, b"AAAA").unwrap();
+        let before = std::fs::symlink_metadata(&path).unwrap();
+        std::fs::write(&path, b"BBBB").unwrap();
+        let after = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!(before.len(), after.len());
+        assert!(
+            !same_staged_identity(&before, &after),
+            "a same-length rewrite must change the identity"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn rollback_stash_restore_refuses_an_occupied_dest() {
         let root =
             std::env::temp_dir().join(format!("mcp-restore-stash-occupied-{}", std::process::id()));
@@ -9592,7 +9611,13 @@ fn same_staged_identity(before: &std::fs::Metadata, after: &std::fs::Metadata) -
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        before.dev() == after.dev() && before.ino() == after.ino() && before.len() == after.len()
+        // ctime is the inode change time: userspace cannot set it, so a reused
+        // inode or a same-length in-place rewrite cannot spoof the identity.
+        before.dev() == after.dev()
+            && before.ino() == after.ino()
+            && before.len() == after.len()
+            && before.ctime() == after.ctime()
+            && before.ctime_nsec() == after.ctime_nsec()
     }
     #[cfg(not(unix))]
     {
