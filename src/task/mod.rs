@@ -9640,11 +9640,21 @@ pub async fn handle_task_get(args: Value, store: Arc<dyn VectorStore>) -> String
 /// Logged when a listing looks like one from a plugin older than the
 /// `include_prompt_injection` default of false. An agent can send the same
 /// call, so the text says "may be".
-const OLD_PLUGIN_WARNING: &str = "neurostrata_task_list was called for in_progress tasks without include_prompt_injection. The caller may be an older harness plugin: its subagents now start without the Golden Rules block. To refresh the plugin files, call neurostrata_get_snapshot in that project or run `neurostrata-mcp hooks install` there, then restart the harness. Update a plugin installed another way by hand. Logged once per namespace until the daemon restarts.";
+const OLD_PLUGIN_WARNING: &str = "neurostrata_task_list was called for in_progress tasks without include_prompt_injection, so each in_progress row got its subagent prompt block, with one search per task. The caller may be an older harness plugin; current plugins send the argument. To refresh the plugin files, call neurostrata_get_snapshot in that project or run `neurostrata-mcp hooks install` there, then restart the harness. Update a plugin installed another way by hand. Logged once per namespace until the daemon restarts.";
 
 /// The namespaces [`OLD_PLUGIN_WARNING`] was logged for.
 #[derive(Default)]
 struct OldPluginWarnings(StdMutex<HashSet<String>>);
+
+/// The call a plugin older than the `include_prompt_injection` default of
+/// false sends for a subagent's prompt: `status: "in_progress"` with the
+/// argument left out. That plugin ignores task_list errors and starts the
+/// subagent anyway, and a running one is not reloaded when its files are
+/// refreshed, so the call gets the block (and the Golden Rules in it) as
+/// before. An explicit null is not "left out".
+fn older_plugin_call(prompt_injection_left_out: bool, status: Option<Status>) -> bool {
+    prompt_injection_left_out && status == Some(Status::InProgress)
+}
 
 impl OldPluginWarnings {
     /// True the first time a namespace gets the call an older plugin sends
@@ -9659,8 +9669,7 @@ impl OldPluginWarnings {
         status: Option<Status>,
         rows: usize,
     ) -> bool {
-        prompt_injection_left_out
-            && status == Some(Status::InProgress)
+        older_plugin_call(prompt_injection_left_out, status)
             && rows > 0
             && self
                 .0
@@ -9672,7 +9681,8 @@ impl OldPluginWarnings {
 
 /// `neurostrata_task_list`: one short row per task. A row leaves out the
 /// description unless `include_description` asks for it, and the prompt block
-/// unless `include_prompt_injection` does. `query` still matches the
+/// unless `include_prompt_injection` does or the call is an older plugin's
+/// (see [`older_plugin_call`]). `query` still matches the
 /// description, so a row can match on text it does not show.
 /// `neurostrata_task_get` returns one task's description.
 pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> String {
@@ -9748,6 +9758,8 @@ async fn task_list_with_warnings(
         Err(e) => return e,
     };
     let prompt_injection_left_out = args.get("include_prompt_injection").is_none();
+    let include_prompt_injection =
+        include_prompt_injection || older_plugin_call(prompt_injection_left_out, status_filter);
 
     // Task rows only: the listing and the blocker statuses both read tasks and
     // nothing else, and listing the whole namespace grew the daemon ~100 MB per
