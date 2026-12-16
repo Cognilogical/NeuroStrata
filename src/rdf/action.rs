@@ -8623,6 +8623,104 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// Undo's receipt check reads what the receipt records; the last check
+    /// reads what the undo would write. A receipt that names only facts, at
+    /// ids that hold no task, passes the first, but a forced undo follows the
+    /// supersede chain from its after row and lands on a task: the write
+    /// check refuses it, and the task and the facts stay as they were.
+    #[tokio::test]
+    async fn a_forced_undo_that_reaches_a_task_through_a_supersede_chain_is_refused() {
+        let tmp = std::env::temp_dir().join(format!("ns-action-undo-chain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        let ns = "ns-undo-chain";
+        store.init(ns).await.unwrap();
+        let row = |memory_type: &str, metadata: serde_json::Value| MemoryPayload {
+            content: format!("a {memory_type}"),
+            user_id: "alice".to_string(),
+            memory_type: memory_type.to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        let task = row(
+            "task",
+            json!({ "task": { "title": "Task 1", "status": "in_progress", "priority": 1,
+                              "created_at": 1700000000, "updated_at": 1700000000,
+                              "history": [] } }),
+        );
+        let fact = row("fact", json!({ "domain": "ops" }));
+        let superseded = row(
+            "fact",
+            json!({ "domain": "ops", "superseded_by": "task-1" }),
+        );
+        store
+            .upsert(ns, "task-1", vec![0.1; 4], task)
+            .await
+            .unwrap();
+        store
+            .upsert(ns, "fact-old", vec![0.1; 4], fact.clone())
+            .await
+            .unwrap();
+        store
+            .upsert(ns, "fact-2", vec![0.1; 4], superseded)
+            .await
+            .unwrap();
+        let stored = |id: &'static str| {
+            let store = &store;
+            async move { store.get(ns, id).await.unwrap().unwrap().1.metadata }
+        };
+        let before: Vec<_> = vec![
+            stored("task-1").await,
+            stored("fact-old").await,
+            stored("fact-2").await,
+        ];
+        let receipt_id = "act-receipt-chain";
+        let receipt = row(
+            "action_receipt",
+            json!({ "eligibility": "private", "action_receipt": {
+                "receipt_id": receipt_id, "action_slug": "forged", "principal": "alice",
+                "executed_at": 1700000001, "task_deltas": [],
+                "row_deltas": [{ "kind": "supersede_memory", "before_id": "fact-old",
+                                 "before_payload": fact, "after_id": "fact-2",
+                                 "after_payload": fact, "created": false }],
+                "reverted_at": null, "reverted_by_receipt_id": null } }),
+        );
+        store
+            .upsert(ns, receipt_id, vec![0.1; 4], receipt)
+            .await
+            .unwrap();
+        let err = revert_action(
+            &store,
+            &RevertInvocation {
+                namespace: ns.to_string(),
+                receipt_id: receipt_id.to_string(),
+                security: ActionSecurityContext {
+                    session_id: None,
+                    authenticated_principal: "admin".to_string(),
+                    requested_principal: None,
+                },
+                force: true,
+            },
+            &DummyActionEmbedder,
+        )
+        .await
+        .expect_err("a forced undo that reaches a task is refused");
+        assert!(
+            err.to_string()
+                .contains("row task-1 is a task: only a TransitionTask step changes a task"),
+            "{err}"
+        );
+        let after: Vec<_> = vec![
+            stored("task-1").await,
+            stored("fact-old").await,
+            stored("fact-2").await,
+        ];
+        assert_eq!(after, before);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// An undo refuses, whole, every receipt that records a task change, in
     /// its task steps, in its row changes or in both, also when forced by an
     /// admin, and names no task. A receipt can be written by hand, so each
