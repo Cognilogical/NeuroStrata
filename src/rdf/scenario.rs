@@ -747,6 +747,7 @@ pub async fn stage_scenario_memory(
     let updated_state = store
         .scenarios()
         .update(namespace, scenario_id, now_ts, |scen| {
+            same_scenario(scen, current_state.born)?;
             for (k, v) in new_fps {
                 scen.base_fingerprints.entry(k).or_insert(v);
             }
@@ -975,6 +976,7 @@ pub async fn stage_scenario_twin(
     let updated_state = store
         .scenarios()
         .update(namespace, scenario_id, now_ts, |scen| {
+            same_scenario(scen, current_state.born)?;
             if let Some(fp) = live_fp {
                 scen.base_fingerprints
                     .entry(target_row_id.clone())
@@ -1557,6 +1559,7 @@ pub async fn apply_action_in_scenario(
     let updated_state = store
         .scenarios()
         .update(namespace, scenario_id, now_ts, |scen| {
+            same_scenario(scen, scenario.born)?;
             for (k, v) in touched_live_fps {
                 scen.base_fingerprints.entry(k).or_insert(v);
             }
@@ -1831,6 +1834,16 @@ fn scenario_task_refusal(
 /// each row id with the payload staged under it, `None` for a retirement.
 /// The check reads only stored rows and the proposed payloads, never the
 /// overlay, so a refusal leaves the overlay exactly as it was.
+/// A stage publishes only into the scenario it read: one dropped and created
+/// again under the same id while the stage ran is another scenario.
+fn same_scenario(scen: &ScenarioState, born: u64) -> Result<(), String> {
+    if scen.born == born {
+        Ok(())
+    } else {
+        Err("the scenario was dropped and created again while this change was staged: stage it again".to_string())
+    }
+}
+
 async fn refuse_task_staging(
     store: &crate::store::ladybug::LadybugStore,
     namespace: &str,
@@ -2271,6 +2284,22 @@ mod tests {
         assert_eq!(later.applied_actions, vec!["later stage".to_string()]);
         assert!(reg.remove_at("ns", "sc", later.revision));
         assert!(reg.get("ns", "sc", 0).is_err());
+
+        // A stage that read the scenario before it was dropped and created
+        // again publishes nothing into the new one.
+        reg.insert_new(state("before"), 0).unwrap();
+        let born = reg.get("ns", "sc", 0).unwrap().born;
+        assert!(reg.remove("ns", "sc"));
+        reg.insert_new(state("again"), 0).unwrap();
+        assert!(reg
+            .update("ns", "sc", 0, |s| {
+                same_scenario(s, born)?;
+                s.applied_actions.push("late stage".to_string());
+                Ok(())
+            })
+            .is_err());
+        assert!(reg.get("ns", "sc", 0).unwrap().applied_actions.is_empty());
+        assert!(reg.remove("ns", "sc"));
 
         reg.insert_new(state("old"), 0).unwrap();
         let read = reg.get("ns", "sc", 0).unwrap().revision;

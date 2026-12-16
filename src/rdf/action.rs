@@ -3703,13 +3703,8 @@ pub async fn revert_action(
                     });
                 }
             }
-            // Refused before staging by `undo_task_refusal`.
-            "transition_task" => {
-                return Err(ActionError::PermissionDenied(format!(
-                    "receipt {} changed a task: an undo leaves tasks as they are. Change tasks with neurostrata_task_update",
-                    active_receipt.receipt_id
-                )));
-            }
+            // A `transition_task` delta never gets here: `undo_task_refusal`
+            // refuses its receipt before staging.
             _ => {}
         }
     }
