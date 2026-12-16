@@ -43,6 +43,10 @@ pub struct ScenarioState {
     /// revision it read, so work staged meanwhile is not lost.
     #[serde(default)]
     pub revision: u64,
+    /// Set once when the scenario is created, so a scenario created again
+    /// under the same id, even in the same second, is told apart.
+    #[serde(default)]
+    pub born: u64,
 }
 
 fn next_revision() -> u64 {
@@ -219,6 +223,7 @@ impl ScenarioRegistry {
         }
         let mut state = state;
         state.revision = next_revision();
+        state.born = state.revision;
         let summary = ScenarioSummary::from(&state);
         ns_map.insert(state.scenario_id.clone(), Arc::new(state));
         self.by_namespace.store(Arc::new(next));
@@ -290,7 +295,7 @@ impl ScenarioRegistry {
             &committed.scenario_id,
             now_ts,
             |kept| {
-                if kept.created_at != committed.created_at {
+                if kept.born != committed.born {
                     return Ok(());
                 }
                 for (id, fp) in fresh {
@@ -659,6 +664,7 @@ pub fn create_scenario(
         staged_edges: Vec::new(),
         applied_actions: Vec::new(),
         revision: 0,
+        born: 0,
     };
 
     store.scenarios().insert_new(state, now_ts)
@@ -2061,11 +2067,12 @@ pub async fn commit_scenario(
             .chain(scenario.staged_retirements.iter())
             .collect();
         let mut fresh = BTreeMap::new();
+        // The rows are written: a failed read here only leaves that row
+        // as it was staged, never reports the commit as failed.
         for id in ids {
-            fresh.insert(
-                id.clone(),
-                current_live_fingerprint(store, namespace, id, now_ts).await?,
-            );
+            if let Ok(fp) = current_live_fingerprint(store, namespace, id, now_ts).await {
+                fresh.insert(id.clone(), fp);
+            }
         }
         store.scenarios().forget_committed(&scenario, fresh, now_ts);
     }
@@ -2250,6 +2257,7 @@ mod tests {
             staged_edges: Vec::new(),
             applied_actions: Vec::new(),
             revision: 0,
+            born: 0,
         };
         reg.insert_new(state("first"), 0).unwrap();
         let read = reg.get("ns", "sc", 0).unwrap().revision;

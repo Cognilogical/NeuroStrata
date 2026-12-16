@@ -1985,6 +1985,7 @@ async fn undo_task_refusal(
     store: &crate::store::ladybug::LadybugStore,
     namespace: &str,
     receipt: &ActionReceiptPayload,
+    asked_for: &str,
 ) -> Result<Option<String>, ActionError> {
     let mut touches_task = !receipt.task_deltas.is_empty();
     for delta in &receipt.row_deltas {
@@ -2004,8 +2005,7 @@ async fn undo_task_refusal(
     }
     Ok(touches_task.then(|| {
         format!(
-            "receipt {} changed a task: an undo leaves tasks as they are. Change tasks with neurostrata_task_update",
-            receipt.receipt_id
+            "receipt {asked_for} changed a task: an undo leaves tasks as they are. Change tasks with neurostrata_task_update"
         )
     }))
 }
@@ -3035,7 +3035,14 @@ pub async fn revert_action(
     // An undo leaves tasks as they are (see `undo_task_refusal`). Checked
     // after the already-reverted and liveness checks, so those keep their
     // own errors.
-    if let Some(why) = undo_task_refusal(store, &invocation.namespace, &active_receipt).await? {
+    if let Some(why) = undo_task_refusal(
+        store,
+        &invocation.namespace,
+        &active_receipt,
+        &invocation.receipt_id,
+    )
+    .await?
+    {
         return Err(ActionError::PermissionDenied(why));
     }
 
