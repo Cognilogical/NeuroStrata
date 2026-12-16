@@ -29,7 +29,7 @@ commit arm.
   non-finite or out of bound. Add explicit constants:
   `MAX_CALIBRATION_ABS: f32 = 1_000.0` (each weight and bias, absolute value)
   and `MAX_CALIBRATION_TEMPERATURE: f32 = 100.0` upper bound (existing `> 0.0`
-  finite check remains). Enforce in `load_calibration`.
+  finite check remains). Enforce in `parse_calibration` (via `load_calibration_from_bytes`).
 - **Hash covers calibration data:** when `calibration.json` exists, read raw
   bytes and verify SHA-256 against manifest key `calibration_sha256` (hex,
   case-insensitive, same comparison as model hash). Missing `calibration_sha256`
@@ -180,7 +180,7 @@ Two loader surfaces changed shape rather than only tightening validation. This
 is the deliberate acknowledgment the post-merge review asked for; both changes
 are intended fail-closed posture, not accidents.
 
-- `load_calibration` now returns `Result<Option<CalibrationLoad>>`: every
+- `load_calibration_from_bytes` (over `parse_calibration`) now returns `Result<Option<CalibrationLoad>>`: every
   malformation (bad JSON, wrong-typed field, zero/negative temperature, wrong
   weight width, schema mismatch) is a hard error, never a silently
   uncalibrated bundle. A calibration file that was absent at the verified read
@@ -192,5 +192,7 @@ are intended fail-closed posture, not accidents.
 Blast radius: bundles that previously loaded uncalibrated (or at temperature
 `1.0`) because of a malformed or mismatched calibration now refuse to load.
 Operators must fix the bundle or remove the calibration file together with the
-manifest `calibration_sha256`. No wire schema changed; the failure is a typed
-load error.
+manifest `calibration_sha256`. No wire schema changed; the failure is an
+`anyhow::Error` load error. A manifest that declares `calibration_sha256`
+while `calibration.json` is absent also fails closed rather than silently
+loading uncalibrated.

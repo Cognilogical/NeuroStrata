@@ -42,7 +42,7 @@
   - Remove the auto-injection block from `test_bundle`; give the four calibration-positive call sites an explicit `calibration_sha256` via a small `manifest_with_calibration(manifest, &cal)` helper; keep `load_rejects_missing_calibration_sha256` as the omission pin.
 - [ ] **Step 2: Run to verify RED.** `flock /var/tmp/ns-test.lock cargo test --bin neurostrata-mcp judgment::laya_onnx::tests::load_calibration_from_bytes`
       Expected: compile error (function absent), then wrong-buffer / disk-repair assertion failures.
-- [ ] **Step 3: Implement.** Split `load_calibration` into `parse_calibration(bytes: &[u8]) -> Result<CalibrationLoad>` (serde_json::from_slice) and a thin `load_calibration(bundle_root)` file-reading wrapper (used by the existing unit tests). In `load()`, replace the second read with `load_calibration_from_bytes(calibration_bytes.as_deref())`.
+- [ ] **Step 3: Implement.** Parse from verified bytes only: `parse_calibration(bytes: &[u8]) -> Result<CalibrationLoad>` (serde_json::from_slice) and production `load_calibration_from_bytes(bytes: Option<&[u8]>) -> Result<Option<CalibrationLoad>>` (returns `None` only for pre-hash absence; never re-opens disk). In `load()`, parse the already-verified buffer via `load_calibration_from_bytes(calibration_bytes.as_deref())`; do not add a disk-reading wrapper.
 - [ ] **Step 4: Run to verify GREEN.** Same command plus `...::tests::calibrated` and `...::tests::load_rejects_missing_calibration_sha256`.
 - [ ] **Step 5: Commit** (`fix(judgment): bind calibration hash to parsed bytes (#778)`).
 

@@ -99,28 +99,50 @@ struct CalibrationLoad {
     temperature_explicit: bool,
 }
 
-/// Load and validate `calibration.json` from a bundle root. Accepts flat
-/// `{weights,bias,...}` or nested `{linear:{...}}` layouts; any malformed,
-/// non-finite, wrong-length, wrong-typed, out-of-range, or unknown-schema
-/// calibration is refused (fail closed). `temperature` and `feature_schema` may
-/// be absent (defaults: 1.0 and `laya_pair_v1`) but a present field of the wrong
-/// type or out of range is an error, never silently replaced.
-/// File-reading wrapper kept for the loader unit tests; production `load()` uses
-/// `load_calibration_from_bytes` so the parsed bytes are exactly the hashed bytes.
+/// One-shot test seam after calibration bytes are read and hash-verified but
+/// before they are parsed. A test can swap or delete the on-disk file here and
+/// prove the parser consumes the verified buffer, never a re-read.
 #[cfg(test)]
-fn load_calibration(bundle_root: &Path) -> Result<Option<CalibrationLoad>> {
-    let path = bundle_root.join("calibration.json");
-    match std::fs::read(&path) {
-        Ok(bytes) => load_calibration_from_bytes(Some(&bytes)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(anyhow!("Cannot read calibration.json: {e}")),
+mod calibration_read_seam {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// Disarms the seam on drop so a failed test cannot leak it into the next
+    /// test scheduled on the same thread.
+    #[must_use = "dropping the seam guard releases the fault-injection window"]
+    pub(super) struct ArmedSeam(());
+
+    impl Drop for ArmedSeam {
+        fn drop(&mut self) {
+            HOOK.with(|h| *h.borrow_mut() = None);
+        }
+    }
+
+    pub(super) fn arm(hook: Box<dyn FnOnce()>) -> ArmedSeam {
+        HOOK.with(|h| *h.borrow_mut() = Some(hook));
+        ArmedSeam(())
+    }
+
+    pub(super) fn after_verify() {
+        if let Some(hook) = HOOK.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
     }
 }
 
-/// Parse calibration from the exact bytes whose hash was verified. The parser
-/// never re-opens the path: a file swapped or deleted after the integrity check
-/// cannot be parsed unverified, nor silently downgrade the bundle to
-/// uncalibrated (`None` is only the absence observed before the hash check).
+/// Parse calibration from the exact bytes whose hash was verified. Accepts
+/// flat `{weights,bias,...}` or nested `{linear:{...}}` layouts; any malformed,
+/// non-finite, wrong-length, wrong-typed, out-of-range, or unknown-schema
+/// calibration is refused (fail closed). `temperature` and `feature_schema` may
+/// be absent (defaults: 1.0 and `laya_pair_v1`) but a present field of the wrong
+/// type or out of range is an error, never silently replaced. The parser never
+/// re-opens the path: a file swapped or deleted after the integrity check cannot
+/// be parsed unverified, nor silently downgrade the bundle to uncalibrated
+/// (`None` is only the absence observed before the hash check; `load()`
+/// refuses outright when the manifest declared a calibration hash).
 fn load_calibration_from_bytes(bytes: Option<&[u8]>) -> Result<Option<CalibrationLoad>> {
     match bytes {
         Some(bytes) => parse_calibration(bytes).map(Some),
@@ -374,6 +396,16 @@ impl LayaOnnxProvider {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(anyhow!("Cannot read calibration.json: {e}")),
         };
+        if calibration_bytes.is_none()
+            && manifest
+                .get("calibration_sha256")
+                .and_then(|x| x.as_str())
+                .is_some()
+        {
+            return Err(anyhow!(
+                "Manifest declares calibration_sha256 but calibration.json is missing"
+            ));
+        }
         if let Some(bytes) = calibration_bytes.as_ref() {
             let expected_sha = manifest
                 .get("calibration_sha256")
@@ -389,6 +421,10 @@ impl LayaOnnxProvider {
                 return Err(anyhow!("Manifest SHA-256 mismatch for calibration.json"));
             }
         }
+        // Test seam: the verified bytes are now in hand; a swap or deletion of
+        // the on-disk file from here on must not change what is parsed.
+        #[cfg(test)]
+        calibration_read_seam::after_verify();
 
         let embedder_id = manifest["embedder_id"]
             .as_str()
@@ -447,7 +483,7 @@ impl LayaOnnxProvider {
                     tracing::warn!("LayaOnnx failed to build ORT session: {e}");
                     None
                 }
-                Ok(mut b) => match b.commit_from_file(&model_path) {
+                Ok(mut b) => match b.commit_from_memory(&model_bytes) {
                     Ok(s) => {
                         let declared = laya_declared_input_shape(&s);
                         if let Err(reason) = validate_laya_model_shape(s.inputs().len(), declared) {
@@ -1975,20 +2011,14 @@ mod tests {
 
     #[test]
     fn load_calibration_refuses_wrong_typed_fields_and_accepts_nested() {
-        let dir = std::env::temp_dir().join(format!("ns-laya-cal-loader-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
         let weights = || serde_json::json!([0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
-        let write = |v: serde_json::Value| {
-            std::fs::write(
-                dir.join("calibration.json"),
-                serde_json::to_string(&v).unwrap(),
-            )
-            .unwrap();
+        let load = |v: serde_json::Value| -> Result<Option<CalibrationLoad>> {
+            let bytes = serde_json::to_vec(&v).unwrap();
+            load_calibration_from_bytes(Some(&bytes))
         };
 
         // Absent temperature/feature_schema take the documented defaults.
-        write(serde_json::json!({"weights": weights(), "bias": 0.0}));
-        let cal = load_calibration(&dir)
+        let cal = load(serde_json::json!({"weights": weights(), "bias": 0.0}))
             .expect("absent optional fields use defaults")
             .expect("calibration present");
         assert_eq!(cal.cal.temperature, 1.0);
@@ -1996,90 +2026,125 @@ mod tests {
         assert!(!cal.temperature_explicit);
 
         // Wrong-typed temperature is refused (fail closed).
-        write(serde_json::json!({"weights": weights(), "bias": 0.0, "temperature": "1.0"}));
         assert!(
-            load_calibration(&dir).is_err(),
+            load(serde_json::json!({"weights": weights(), "bias": 0.0, "temperature": "1.0"}))
+                .is_err(),
             "string temperature refused"
         );
         // Wrong-typed feature_schema is refused.
-        write(serde_json::json!({"weights": weights(), "bias": 0.0, "feature_schema": 3}));
-        assert!(load_calibration(&dir).is_err(), "numeric schema refused");
+        assert!(
+            load(serde_json::json!({"weights": weights(), "bias": 0.0, "feature_schema": 3}))
+                .is_err(),
+            "numeric schema refused"
+        );
         // Unknown schema is not interpretable.
-        write(serde_json::json!({"weights": weights(), "bias": 0.0, "feature_schema": "other"}));
-        assert!(load_calibration(&dir).is_err(), "unknown schema refused");
+        assert!(
+            load(serde_json::json!({"weights": weights(), "bias": 0.0, "feature_schema": "other"}))
+                .is_err(),
+            "unknown schema refused"
+        );
         // Non-positive temperature is not a calibration.
-        write(serde_json::json!({"weights": weights(), "bias": 0.0, "temperature": 0.0}));
-        assert!(load_calibration(&dir).is_err(), "zero temperature refused");
+        assert!(
+            load(serde_json::json!({"weights": weights(), "bias": 0.0, "temperature": 0.0}))
+                .is_err(),
+            "zero temperature refused"
+        );
         // Wrong weight width is refused.
-        write(serde_json::json!({"weights": [1.0, 2.0], "bias": 0.0}));
-        assert!(load_calibration(&dir).is_err(), "wrong width refused");
+        assert!(
+            load(serde_json::json!({"weights": [1.0, 2.0], "bias": 0.0})).is_err(),
+            "wrong width refused"
+        );
 
         // Nested layout is accepted and its fields win.
-        write(serde_json::json!({
+        let cal = load(serde_json::json!({
             "linear": {
                 "weights": weights(),
                 "bias": 0.5,
                 "temperature": 2.0,
                 "feature_schema": "laya_pair_v1"
             }
-        }));
-        let cal = load_calibration(&dir)
-            .expect("nested layout accepted")
-            .expect("calibration present");
+        }))
+        .expect("nested layout accepted")
+        .expect("calibration present");
         assert_eq!(cal.cal.temperature, 2.0);
         assert_eq!(cal.cal.bias, 0.5);
         assert!(cal.temperature_explicit);
+    }
+
+    #[tokio::test]
+    async fn load_parses_verified_calibration_after_disk_swap() {
+        // F-P2-2: the loader reads and hashes one buffer; a file swapped after
+        // that read must not change what is parsed. The nested `linear` weights
+        // are the embedded ones and must win over the competing flat file the
+        // seam writes.
+        let dir = std::env::temp_dir().join(format!("ns-laya-cal-swap-{}", uuid::Uuid::new_v4()));
+        let embedded = serde_json::json!({
+            "linear": {
+                "weights": [1.0, 0.5, 0.25, 0.25, 0.1, 0.1],
+                "bias": -0.2,
+                "temperature": 1.5
+            }
+        });
+        let competing = serde_json::json!({
+            "weights": [9.0, 9.0, 9.0, 9.0, 9.0, 9.0],
+            "bias": 9.0
+        });
+        test_bundle(
+            &dir,
+            manifest_with_calibration(
+                serde_json::json!({"embedder_id": "laya", "model_version": "v1"}),
+                &embedded,
+            ),
+            b"stub",
+            Some(embedded),
+        );
+        let calibration_path = dir.join("calibration.json");
+        let competing_bytes = serde_json::to_vec(&competing).unwrap();
+        let _seam = calibration_read_seam::arm(Box::new(move || {
+            std::fs::write(&calibration_path, competing_bytes).unwrap();
+        }));
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let p = LayaOnnxProvider::load(&dir, sem).expect("verified bytes still parse");
+        let cal = p.calibration.as_ref().expect("calibration loaded");
+        assert_eq!(cal.weights, [1.0f32, 0.5, 0.25, 0.25, 0.1, 0.1]);
+        assert_eq!(cal.bias, -0.2);
+        assert_eq!(p.temperature, 1.5);
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("calibration.json")).unwrap()).unwrap();
+        assert_eq!(on_disk, competing, "the seam really swapped the file");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn load_calibration_from_bytes_parses_the_verified_buffer_not_disk() {
-        // F-P2-2: the hash is checked over one buffer; the parser must consume
-        // that same buffer. A different calibration on disk proves no re-read.
-        let dir = std::env::temp_dir().join(format!("ns-laya-cal-bind-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("calibration.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "weights": [9.0, 9.0, 9.0, 9.0, 9.0, 9.0],
-                "bias": 9.0
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let verified = serde_json::to_vec(&serde_json::json!({
+    #[tokio::test]
+    async fn load_parses_verified_calibration_after_disk_deletion() {
+        // F-P2-2 silent-downgrade half: deleting the file after the verified
+        // read must neither re-read nor downgrade the bundle to uncalibrated.
+        let dir = std::env::temp_dir().join(format!("ns-laya-cal-delete-{}", uuid::Uuid::new_v4()));
+        let embedded = serde_json::json!({
             "weights": [1.0, 0.5, 0.25, 0.25, 0.1, 0.1],
             "bias": -0.2
-        }))
-        .unwrap();
-        let cal = load_calibration_from_bytes(Some(&verified))
-            .expect("verified bytes parse")
-            .expect("calibration present");
-        assert_eq!(cal.cal.weights, [1.0f32, 0.5, 0.25, 0.25, 0.1, 0.1]);
-        assert_eq!(cal.cal.bias, -0.2f32);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn load_calibration_from_bytes_absence_is_not_repaired_from_disk() {
-        // F-P2-2 silent-downgrade half: when the file was absent at the verified
-        // read, a file appearing later must not be loaded unverified.
-        let dir = std::env::temp_dir().join(format!("ns-laya-cal-absent-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("calibration.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "weights": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
-                "bias": 0.0
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        });
+        test_bundle(
+            &dir,
+            manifest_with_calibration(
+                serde_json::json!({"embedder_id": "laya", "model_version": "v1"}),
+                &embedded,
+            ),
+            b"stub",
+            Some(embedded),
+        );
+        let calibration_path = dir.join("calibration.json");
+        let _seam = calibration_read_seam::arm(Box::new(move || {
+            std::fs::remove_file(&calibration_path).unwrap();
+        }));
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let p = LayaOnnxProvider::load(&dir, sem).expect("verified bytes still parse");
+        let cal = p.calibration.as_ref().expect("calibration loaded");
+        assert_eq!(cal.weights, [1.0f32, 0.5, 0.25, 0.25, 0.1, 0.1]);
+        assert_eq!(cal.bias, -0.2);
         assert!(
-            load_calibration_from_bytes(None)
-                .expect("absence is not an error")
-                .is_none(),
-            "a calibration that was not hash-verified must never be loaded"
+            !dir.join("calibration.json").exists(),
+            "the seam really deleted the file"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3393,6 +3458,30 @@ mod ensure_ready_tests {
             .expect("bad calibration hash must be rejected");
         assert!(
             format!("{err}").contains("Manifest SHA-256 mismatch for calibration.json"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_rejects_declared_calibration_missing_from_disk() {
+        // F-P3-5: a manifest declaring calibration_sha256 with no
+        // calibration.json on disk must fail closed, never silently
+        // downgrade to an uncalibrated bundle.
+        let dir = std::env::temp_dir().join(format!(
+            "ns-laya-cal-declared-missing-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let model = b"fake";
+        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":1.0,"feature_schema":"laya_pair_v1"}"#;
+        let mut manifest = base_manifest(model);
+        manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(cal.as_bytes()));
+        write_laya_bundle(&dir, manifest, model, None);
+        let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+            .err()
+            .expect("declared-but-missing calibration must be rejected");
+        assert!(
+            format!("{err}").contains("calibration.json is missing"),
             "{err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
