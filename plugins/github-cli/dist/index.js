@@ -4782,7 +4782,10 @@ export function renderWorkingSetDeltaFrame(state, activeSession, options) {
         // much of the handoff as the budget leaves instead of dropping it whole.
         const fixed = header + workingHeading + close;
         const handoffPrefix = '[NeuroStrata Handoff] ';
-        const room = budget - Buffer.byteLength(fixed) - Buffer.byteLength(handoffPrefix) - 1;
+        // The handoff is one bounded line: even when an explicit maxBytes leaves
+        // more room than the frame normally does, it never grows past its own
+        // WORKING_SET_SUMMARY_MAX_BYTES contract.
+        const room = Math.min(WORKING_SET_SUMMARY_MAX_BYTES, budget - Buffer.byteLength(fixed) - Buffer.byteLength(handoffPrefix) - 1);
         const keptHandoff = room > 0 ? wsHandoffLine(parent, room) : '';
         text = header + keptHandoff + workingHeading + close;
         if (Buffer.byteLength(text) > budget)

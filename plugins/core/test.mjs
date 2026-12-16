@@ -13162,6 +13162,33 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     )
   })
 
+  it('caps the oversize-fallback handoff at its 512-byte contract', () => {
+    const scope = wsScope(REPO_ROOT)
+    // A Golden Rule line makes the frame overflow, so the fallback runs; the
+    // explicit maxBytes is wide enough that the unclamped handoff would grow.
+    const state = wsState(scope, {
+      roots: [wsNode('rule:big', 'golden_rule', { summary: 'g'.repeat(512) })]
+    })
+    const parent = {
+      namespace: 'ns',
+      task_id: 'task',
+      status: 'in_progress',
+      handoff_note: 'h'.repeat(2000)
+    }
+    const delta = renderWorkingSetDeltaFrame(state, parent, { maxBytes: 1100 })
+    assert.ok(delta.usedBytes <= 1100)
+    const line = delta.text
+      .split('\n')
+      .find((entry) => entry.startsWith('[NeuroStrata Handoff] '))
+    assert.ok(line, 'the fallback must keep the handoff')
+    const payload = line.slice('[NeuroStrata Handoff] '.length)
+    assert.equal(
+      Buffer.byteLength(payload),
+      WORKING_SET_SUMMARY_MAX_BYTES,
+      'an exported default-option frame must not hand out more than the handoff contract'
+    )
+  })
+
   it('charges the frame close once, so a line that exactly fits is kept', () => {
     const scope = wsScope(REPO_ROOT)
     const state = wsState(scope, {
