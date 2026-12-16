@@ -8702,6 +8702,34 @@ mod tests {
                 json!([change("transition_task", "task-2", &task, &task)]),
                 malformed,
             ),
+            // Each check alone: ids that hold no task and plain payloads,
+            // except the one thing under test.
+            (
+                "task change kind only",
+                json!([]),
+                json!([change("transition_task", "none-1", &fact, &fact)]),
+                changed,
+            ),
+            (
+                "task before-image only",
+                json!([]),
+                json!([change("supersede_memory", "none-1", &task, &fact)]),
+                changed,
+            ),
+            (
+                "task after-image only",
+                json!([]),
+                json!([change("upsert_memory", "none-1", &fact, &task)]),
+                changed,
+            ),
+            (
+                "stored task at the before id only",
+                json!([]),
+                json!([{ "kind": "supersede_memory", "before_id": "task-1",
+                         "before_payload": fact, "after_id": "fact-1",
+                         "after_payload": fact, "created": false }]),
+                changed,
+            ),
         ];
         for (i, (name, task_deltas, row_deltas, expected)) in cases.into_iter().enumerate() {
             let receipt_id = format!("act-receipt-forged-{i}");
