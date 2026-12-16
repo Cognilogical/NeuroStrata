@@ -1926,8 +1926,16 @@ async fn refuse_task_rows_outside_task_step(
 ) -> Result<(), ActionError> {
     use crate::traits::VectorStore;
     for (row_id, payload) in staged_rows {
-        if task_deltas.iter().any(|d| &d.task_id == row_id) {
-            continue;
+        // A task step's own row passes only as that step wrote it: another
+        // effect on the same id after the step would otherwise ride on the
+        // step's holder check.
+        if let Some(step) = task_deltas.iter().rev().find(|d| &d.task_id == row_id) {
+            if same_payload(payload, &step.after_payload) {
+                continue;
+            }
+            return Err(ActionError::PermissionDenied(format!(
+                "row {row_id} is a task: only a TransitionTask step changes a task"
+            )));
         }
         let is_task = payload.memory_type == "task"
             || store
@@ -1957,66 +1965,49 @@ async fn stored_is_task(
         .is_some_and(|(_v, stored)| stored.memory_type == "task"))
 }
 
-/// Why an undo of `receipt` is refused, with the ids it names, or `None`.
-/// An undo leaves tasks as they are: task changes go through the task tools,
-/// which check who holds the task. A receipt records a task change in two
-/// places, its task steps (`task_deltas`) and its row changes
-/// (`row_deltas`); an entry in either is a task effect when its before or
-/// after payload is a task or the row stored at its id is one. A receipt
-/// whose two records name different tasks is malformed. Neither refusal
-/// yields to `force`. The caller checks access to the named rows before it
-/// returns the reason, so a refusal names no row the caller cannot see.
+fn same_payload(a: &MemoryPayload, b: &MemoryPayload) -> bool {
+    a.memory_type == b.memory_type
+        && a.content == b.content
+        && a.user_id == b.user_id
+        && a.agent_name == b.agent_name
+        && a.location == b.location
+        && a.location_lines == b.location_lines
+        && a.metadata == b.metadata
+}
+
+/// Why an undo of `receipt` is refused, or `None`. An undo leaves tasks as
+/// they are: task changes go through the task tools, which check who holds
+/// the task. A receipt changed a task when it has a task step, or any row
+/// change whose before or after payload is a task, or whose row stored now
+/// is one. Until only the action service writes receipts, a receipt may be
+/// hand-written, so the refusal names no task and yields to no `force`.
 async fn undo_task_refusal(
     store: &crate::store::ladybug::LadybugStore,
     namespace: &str,
     receipt: &ActionReceiptPayload,
-) -> Result<Option<(BTreeSet<String>, String)>, ActionError> {
-    let steps: BTreeSet<String> = receipt
-        .task_deltas
-        .iter()
-        .map(|d| d.task_id.clone())
-        .collect();
-    let step_rows: BTreeSet<String> = receipt
-        .row_deltas
-        .iter()
-        .filter(|d| d.kind == "transition_task")
-        .map(|d| d.after_id.clone())
-        .collect();
-    if steps != step_rows {
-        let why = format!(
-            "receipt {} is malformed: its task steps name {:?} but its row changes name {:?}; it cannot be undone",
-            receipt.receipt_id, steps, step_rows
-        );
-        return Ok(Some((steps.union(&step_rows).cloned().collect(), why)));
-    }
-    let mut tasks = steps;
+) -> Result<Option<String>, ActionError> {
+    let mut touches_task = !receipt.task_deltas.is_empty();
     for delta in &receipt.row_deltas {
-        let before_id = delta.before_id.as_ref().unwrap_or(&delta.after_id);
-        if delta.kind == "transition_task"
+        if touches_task {
+            break;
+        }
+        touches_task = delta.kind == "transition_task"
             || delta.after_payload.memory_type == "task"
-            || stored_is_task(store, namespace, &delta.after_id).await?
-        {
-            tasks.insert(delta.after_id.clone());
-        }
-        if delta
-            .before_payload
-            .as_ref()
-            .is_some_and(|b| b.memory_type == "task")
-            || stored_is_task(store, namespace, before_id).await?
-        {
-            tasks.insert(before_id.clone());
+            || delta
+                .before_payload
+                .as_ref()
+                .is_some_and(|b| b.memory_type == "task")
+            || stored_is_task(store, namespace, &delta.after_id).await?;
+        if let (false, Some(before_id)) = (touches_task, &delta.before_id) {
+            touches_task = stored_is_task(store, namespace, before_id).await?;
         }
     }
-    if tasks.is_empty() {
-        return Ok(None);
-    }
-    let names: Vec<String> = tasks.iter().cloned().collect();
-    let why = format!(
-        "receipt {} changed task {}: an undo leaves tasks as they are. Change them with neurostrata_task_update",
-        receipt.receipt_id,
-        names.join(", ")
-    );
-    Ok(Some((tasks, why)))
+    Ok(touches_task.then(|| {
+        format!(
+            "receipt {} changed a task: an undo leaves tasks as they are. Change tasks with neurostrata_task_update",
+            receipt.receipt_id
+        )
+    }))
 }
 
 pub async fn stage_action(
@@ -3041,26 +3032,10 @@ pub async fn revert_action(
         )))
     };
 
-    // An undo leaves tasks as they are. Checked once the receipt is known to
-    // be live and the caller's role is known, so the refusal names only rows
-    // the caller may see.
-    if let Some((ids, why)) =
-        undo_task_refusal(store, &invocation.namespace, &active_receipt).await?
-    {
-        let mut seen_any = false;
-        for id in &ids {
-            if let Some((_v, row)) = store
-                .get(&invocation.namespace, id)
-                .await
-                .map_err(|e| ActionError::Storage(e.to_string()))?
-            {
-                check_target_auth(&row, id)?;
-                seen_any = true;
-            }
-        }
-        if !seen_any {
-            check_target_auth(&active_receipt_payload, &active_receipt.receipt_id)?;
-        }
+    // An undo leaves tasks as they are (see `undo_task_refusal`). Checked
+    // after the already-reverted and liveness checks, so those keep their
+    // own errors.
+    if let Some(why) = undo_task_refusal(store, &invocation.namespace, &active_receipt).await? {
         return Err(ActionError::PermissionDenied(why));
     }
 
@@ -3754,8 +3729,8 @@ pub async fn revert_action(
             // Refused before staging by `undo_task_refusal`.
             "transition_task" => {
                 return Err(ActionError::PermissionDenied(format!(
-                    "receipt {} changed task {}: an undo leaves tasks as they are. Change them with neurostrata_task_update",
-                    active_receipt.receipt_id, delta.after_id
+                    "receipt {} changed a task: an undo leaves tasks as they are. Change tasks with neurostrata_task_update",
+                    active_receipt.receipt_id
                 )));
             }
             _ => {}
@@ -7500,7 +7475,7 @@ mod tests {
                             .expect_err("an undo of a task change is refused");
                     assert!(
                     err.to_string().contains(
-                        "changed task task-1: an undo leaves tasks as they are. Change them with neurostrata_task_update"
+                        "changed a task: an undo leaves tasks as they are. Change tasks with neurostrata_task_update"
                     ),
                     "{err}"
                 );
@@ -8629,11 +8604,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// A task step's row passes the task-row guard only as the step wrote
+    /// it: another effect that changed the row after the step is refused.
+    #[tokio::test]
+    async fn a_task_steps_row_passes_only_as_the_step_wrote_it() {
+        let tmp = std::env::temp_dir().join(format!("ns-action-step-row-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        let ns = "ns-step-row";
+        store.init(ns).await.unwrap();
+        let task = |status: &str| MemoryPayload {
+            content: "a task".to_string(),
+            user_id: "alice".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({ "task": { "status": status, "history": [] } }),
+        };
+        let step = TaskDelta {
+            task_id: "task-1".to_string(),
+            before_status: "open".to_string(),
+            after_status: "blocked".to_string(),
+            before_payload: task("open"),
+            after_payload: task("blocked"),
+        };
+        let staged = |p: MemoryPayload| BTreeMap::from([("task-1".to_string(), p)]);
+        refuse_task_rows_outside_task_step(&store, ns, &staged(task("blocked")), &[step.clone()])
+            .await
+            .expect("the step's own row passes");
+        let mut changed = task("blocked");
+        changed.metadata["task"]["priority"] = json!(0);
+        let err = refuse_task_rows_outside_task_step(&store, ns, &staged(changed), &[step])
+            .await
+            .expect_err("a row changed after the step is refused");
+        assert!(
+            err.to_string()
+                .contains("row task-1 is a task: only a TransitionTask step changes a task"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// An undo refuses, whole, every receipt that records a task change, in
     /// its task steps, in its row changes or in both, also when forced by an
-    /// admin; a receipt whose two records name different tasks is refused as
-    /// malformed. A receipt can be written by hand, so each record is judged
-    /// on its own and against the row stored at its id. Nothing is written.
+    /// admin, and names no task. A receipt can be written by hand, so each
+    /// record is judged on its own and against the row stored at its id.
+    /// Nothing is written.
     #[tokio::test]
     async fn an_undo_refuses_every_receipt_that_records_a_task_change() {
         let tmp = std::env::temp_dir().join(format!("ns-action-undo-task-{}", std::process::id()));
@@ -8679,8 +8696,9 @@ mod tests {
             json!({ "kind": kind, "before_id": id, "before_payload": before,
                     "after_id": id, "after_payload": after, "created": false })
         };
-        let malformed = "is malformed: its task steps name";
-        let changed = "changed task task-1: an undo leaves tasks as they are. Change them with neurostrata_task_update";
+        let changed =
+            "changed a task: an undo leaves tasks as they are. Change tasks with neurostrata_task_update";
+        let malformed = changed;
         let cases = [
             ("steps only", json!([step("task-1")]), json!([]), malformed),
             (
@@ -8797,9 +8815,11 @@ mod tests {
             &DummyActionEmbedder,
         )
         .await
-        .expect_err("no role");
-        assert!(err.to_string().contains("lacks 'editor' role"), "{err}");
-        assert!(!err.to_string().contains("an undo leaves tasks"), "{err}");
+        .expect_err("refused");
+        // The refusal names no task, so a caller without a role on the task
+        // learns nothing about it.
+        assert!(err.to_string().contains("changed a task"), "{err}");
+        assert!(!err.to_string().contains("task-1"), "{err}");
         let undone = row(
             "action_receipt",
             json!({ "eligibility": "private", "action_receipt": {

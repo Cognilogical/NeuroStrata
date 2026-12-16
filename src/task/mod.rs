@@ -1558,6 +1558,18 @@ pub fn stage_task_transition_at(
     } = *by;
     let target_status = machine::Status::parse(new_status)
         .ok_or_else(|| format!("invalid task status '{new_status}'"))?;
+    // A history that is present but not a list would be replaced by the new
+    // entry, losing what it held: refuse it, for a note too.
+    if payload
+        .metadata
+        .get("task")
+        .and_then(|t| t.get("history"))
+        .is_some_and(|h| !h.is_array() && !h.is_null())
+    {
+        return Err(format!(
+            "task {id} has a malformed history (not a list); fix it before changing the task"
+        ));
+    }
     let task = machine::Task {
         id: id.to_string(),
         payload: payload.clone(),
@@ -23301,15 +23313,26 @@ exit 0
                     let out = run_action(&store, undo).await;
                     assert_eq!(out["ok"], false, "{slug} {force} {session:?}: {out}");
                     assert!(
-                        out["error"].as_str().unwrap().contains(&format!(
-                            "changed task {id}: an undo leaves tasks as they are. Change them with neurostrata_task_update"
-                        )),
+                        out["error"].as_str().unwrap().contains("changed a task: an undo leaves tasks as they are. Change tasks with neurostrata_task_update"),
                         "{out}"
                     );
                     assert_eq!(stored_task(&store, &id).await, before, "{slug} {session:?}");
                 }
             }
         }
+    }
+
+    /// The whole scenario as the registry holds it: staged rows, retirements,
+    /// edges, base fingerprints and revision.
+    fn overlay(store: &Arc<dyn VectorStore>, sc: &str) -> Value {
+        let lb = VectorStore::as_any(store.as_ref())
+            .downcast_ref::<crate::store::ladybug::LadybugStore>()
+            .expect("ladybug store");
+        let state = lb
+            .scenarios()
+            .get("MyProj", sc, chrono::Utc::now().timestamp())
+            .expect("scenario");
+        serde_json::to_value(&*state).unwrap()
     }
 
     /// A scenario refuses, when staged, an action that would change a task,
@@ -23338,7 +23361,7 @@ exit 0
                                    "memory_type": "fact", "content": "a fact" }))
         .await;
         assert_eq!(out["ok"], true, "{out}");
-        let overlay = scenario(json!({ "namespace": "MyProj", "action": "list" })).await;
+        let before_overlay = overlay(&store, "sc");
         let before = stored_task(&store, &id).await;
         for slug in ["pause", "start"] {
             for session in [Some("ses_a"), Some("ses_b"), None] {
@@ -23356,8 +23379,7 @@ exit 0
                     )),
                     "{out}"
                 );
-                let now = scenario(json!({ "namespace": "MyProj", "action": "list" })).await;
-                assert_eq!(now, overlay, "{slug} {session:?}");
+                assert_eq!(overlay(&store, "sc"), before_overlay, "{slug} {session:?}");
                 assert_eq!(stored_task(&store, &id).await, before, "{slug} {session:?}");
             }
         }
@@ -23439,7 +23461,7 @@ exit 0
                                    "memory_type": "fact", "content": "a fact" }))
         .await;
         assert_eq!(out["ok"], true, "{out}");
-        let overlay = scenario(json!({ "namespace": "MyProj", "action": "list" })).await;
+        let before_overlay = overlay(&store, "sc");
         let before = stored_task(&store, &id).await;
         let (_, live) = store.get("MyProj", &id).await.unwrap().unwrap();
 
@@ -23520,8 +23542,7 @@ exit 0
                 )),
                 "{name}: {out}"
             );
-            let now = scenario(json!({ "namespace": "MyProj", "action": "list" })).await;
-            assert_eq!(now, overlay, "{name}");
+            assert_eq!(overlay(&store, "sc"), before_overlay, "{name}");
             assert_eq!(stored_task(&store, &id).await, before, "{name}");
         }
         // A twin whose id is a task's, or a receipt's, is refused the same way.
@@ -23561,8 +23582,7 @@ exit 0
                 )),
                 "{twin}: {out}"
             );
-            let now = scenario(json!({ "namespace": "MyProj", "action": "list" })).await;
-            assert_eq!(now, overlay, "{twin}");
+            assert_eq!(overlay(&store, "sc"), before_overlay, "{twin}");
         }
         assert_eq!(stored_task(&store, &id).await, before);
         assert_eq!(
@@ -23614,12 +23634,14 @@ exit 0
             );
             assert_eq!(task_out["ok"], false, "{task_out}");
             assert_eq!(fact_out["ok"], true, "{fact_out}");
-            let list = scenario(json!({ "namespace": "MyProj", "action": "list" })).await;
-            assert_eq!(
-                list["scenarios"][0]["staged_upsert_count"],
-                json!(round + 1),
-                "{list}"
-            );
+            let staged: Vec<String> = overlay(&store, "sc")["staged_upserts"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            let want: Vec<String> = (0..=round).map(|r| format!("fact-{r}")).collect();
+            assert_eq!(staged, want);
         }
         assert_eq!(stored_task(&store, &id).await, before);
     }
@@ -23649,6 +23671,13 @@ exit 0
             caller_session: None,
         };
         stage_task_transition_at(&id, &payload, "in_progress", "a note", &by, now).expect("note");
+        // A note on a malformed history is refused: annotating would replace
+        // what the history holds.
+        let mut malformed = payload.clone();
+        malformed.metadata["task"]["history"] = json!({ "note": "decision" });
+        let err = stage_task_transition_at(&id, &malformed, "in_progress", "a note", &by, now)
+            .unwrap_err();
+        assert!(err.contains("malformed history"), "{err}");
     }
 
     #[tokio::test]

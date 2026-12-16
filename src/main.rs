@@ -1113,8 +1113,9 @@ pub(crate) enum ActionCommands {
         /// Optional requested principal
         #[arg(long)]
         principal: Option<String>,
-        /// The caller's session: a task with a live claim changes only for
-        /// the session holding it, as with `neurostrata_task_update`
+        /// The caller's session: a task with a live claim changes status
+        /// only for the session holding it, as with `neurostrata_task_update`;
+        /// a note on the same status is open to every session
         #[arg(long)]
         session_id: Option<String>,
     },
@@ -1130,8 +1131,9 @@ pub(crate) enum ActionCommands {
         /// Optional requested principal
         #[arg(long)]
         principal: Option<String>,
-        /// The caller's session: a task with a live claim changes only for
-        /// the session holding it, as with `neurostrata_task_update`
+        /// The caller's session: a task with a live claim changes status
+        /// only for the session holding it, as with `neurostrata_task_update`;
+        /// a note on the same status is open to every session
         #[arg(long)]
         session_id: Option<String>,
     },
