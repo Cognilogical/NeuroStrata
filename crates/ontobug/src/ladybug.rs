@@ -172,6 +172,27 @@ impl NamespaceProjectionScope {
             embedded_prefix: Self::EMBEDDED_PREFIX.to_owned(),
         }
     }
+
+    /// Derive scope from a managed graph name. For non-managed graphs, returns a scope
+    /// that only matches that exact graph token (no namespace-wide authority).
+    pub fn for_graph(graph: GraphNameRef<'_>) -> Self {
+        let token = graph_token(graph);
+        let g = bare_iri(&token);
+        if g.starts_with(Self::EMBEDDED_PREFIX) {
+            return Self::new("_embedded");
+        }
+        if let Some(rest) = g.strip_prefix(Self::GRAPH_PREFIX) {
+            if let Some((ns, _)) = rest.split_once(':') {
+                // ns is already the encoded namespace key from the graph IRI.
+                return Self {
+                    namespace_key: ns.to_owned(),
+                    graph_prefix: format!("{}{}:", Self::GRAPH_PREFIX, ns),
+                    embedded_prefix: Self::EMBEDDED_PREFIX.to_owned(),
+                };
+            }
+        }
+        Self::new(&format!("__graph__:{g}"))
+    }
 }
 
 /// RFC3986 percent-encoding of a namespace's UTF-8 bytes for managed graph IRIs:
@@ -253,9 +274,15 @@ fn storage_scope_for_graph(scope: &NamespaceProjectionScope, graph_label: &str) 
     }
 }
 
-fn graph_in_scope(scope: &NamespaceProjectionScope, graph: &str) -> bool {
+pub(crate) fn graph_in_scope(scope: &NamespaceProjectionScope, graph: &str) -> bool {
     let g = bare_iri(graph);
-    g.starts_with(scope.embedded_prefix.as_str()) || g.starts_with(scope.graph_prefix.as_str())
+    if g.starts_with(scope.embedded_prefix.as_str()) || g.starts_with(scope.graph_prefix.as_str()) {
+        return true;
+    }
+    if let Some(target) = scope.namespace_key.strip_prefix("__graph__:") {
+        return g == target;
+    }
+    false
 }
 
 fn managed_content_id(scope: &NamespaceProjectionScope, graph_label: &str, iri: &str) -> String {
@@ -671,6 +698,13 @@ impl LadybugSchemaStore {
     /// [`SchemaEntryMetadata::default`].
     pub fn load_entries_with_metadata(&self) -> Result<Vec<(SchemaGraph, SchemaEntryMetadata)>> {
         let conn = self.connection()?;
+        self.load_entries_with_metadata_on(&conn)
+    }
+
+    pub(crate) fn load_entries_with_metadata_on(
+        &self,
+        conn: &Connection<'_>,
+    ) -> Result<Vec<(SchemaGraph, SchemaEntryMetadata)>> {
         let result = conn
             .query(
                 "MATCH (e:SchemaEntry) RETURN e.graph, e.role, e.ontologyIri, e.version, \
@@ -758,7 +792,7 @@ fn graph_label(g: &GraphName) -> String {
 /// 0.22.3 does not export, so it is never named here. Normalizing both
 /// shapes through this trait lets every row-consumption site compile
 /// unchanged against either version.
-trait RowResult {
+pub(crate) trait RowResult {
     fn row_result(self) -> std::result::Result<Vec<Value>, String>;
 }
 
@@ -1405,6 +1439,208 @@ impl LadybugSchemaStore {
         Ok((shapes, constraints))
     }
 
+    pub fn project_shapes_on(
+        &self,
+        conn: &Connection<'_>,
+        graph: &GraphName,
+        triples: &[oxrdf::Triple],
+        scope: &NamespaceProjectionScope,
+    ) -> Result<(usize, usize)> {
+        let glabel = graph_label(graph);
+        let mut by_subj: std::collections::BTreeMap<String, Vec<&oxrdf::Triple>> =
+            std::collections::BTreeMap::new();
+        for t in triples {
+            by_subj.entry(t.subject.to_string()).or_default().push(t);
+        }
+        let objs = |key: &str, pred: &str| -> Vec<&oxrdf::Term> {
+            by_subj
+                .get(key)
+                .map(|ts| {
+                    ts.iter()
+                        .filter(|t| t.predicate.as_str() == pred)
+                        .map(|t| &t.object)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let strings = |terms: Vec<&oxrdf::Term>| -> Vec<String> {
+            terms.into_iter().filter_map(iri_of).collect()
+        };
+        let first_literal = |terms: Vec<&oxrdf::Term>| -> String {
+            terms
+                .into_iter()
+                .filter_map(literal_of)
+                .next()
+                .unwrap_or_default()
+        };
+        let first_int = |terms: Vec<&oxrdf::Term>| -> Option<i64> {
+            terms
+                .into_iter()
+                .filter_map(literal_of)
+                .find_map(|v| v.parse().ok())
+        };
+        let first_iri = |terms: Vec<&oxrdf::Term>| -> String {
+            terms
+                .into_iter()
+                .filter_map(iri_of)
+                .next()
+                .unwrap_or_default()
+        };
+        let is_true = |terms: Vec<&oxrdf::Term>| -> bool {
+            terms
+                .into_iter()
+                .filter_map(literal_of)
+                .any(|v| v == "true" || v == "1")
+        };
+        let mut shapes = 0;
+        let mut constraints = 0;
+        let mut shape_rows: Vec<Vec<Value>> = Vec::new();
+        let mut constraint_rows: Vec<Vec<Value>> = Vec::new();
+        let mut has_pairs: Vec<(String, String)> = Vec::new();
+        let mut keys: Vec<String> = by_subj.keys().cloned().collect();
+        keys.sort();
+        for key in keys {
+            let is_node_shape = objs(&key, RDF_TYPE)
+                .into_iter()
+                .filter_map(iri_of)
+                .any(|c| c == sh("NodeShape"));
+            if !is_node_shape {
+                continue;
+            }
+            shapes += 1;
+            let sid = managed_content_id(scope, &glabel, &key);
+            let mut target_classes = strings(objs(&key, &sh("targetClass")));
+            for t in objs(&key, RDF_TYPE) {
+                let Some(c) = iri_of(t) else {
+                    continue;
+                };
+                if !c.starts_with(SH_NS) && c != RDFS_CLASS && c != OWL_CLASS {
+                    target_classes.push(c);
+                }
+            }
+            target_classes.sort();
+            target_classes.dedup();
+            shape_rows.push(vec![
+                Value::String(sid.clone()),
+                Value::String(key.clone()),
+                Value::String(serde_json::to_string(&target_classes)?),
+                Value::String(serde_json::to_string(
+                    &objs(&key, &sh("targetNode"))
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>(),
+                )?),
+                Value::String(serde_json::to_string(&strings(objs(
+                    &key,
+                    &sh("targetSubjectsOf"),
+                )))?),
+                Value::String(serde_json::to_string(&strings(objs(
+                    &key,
+                    &sh("targetObjectsOf"),
+                )))?),
+                Value::String(first_literal(objs(&key, &sh("message")))),
+                Value::String(first_iri(objs(&key, &sh("severity")))),
+                Value::Bool(is_true(objs(&key, &sh("deactivated")))),
+                Value::String(namespace_of(bare_iri(&key))),
+                Value::String(glabel.clone()),
+            ]);
+            let prop_terms: Vec<String> = objs(&key, &sh("property"))
+                .into_iter()
+                .map(ToString::to_string)
+                .collect();
+            for (i, pkey) in prop_terms.iter().enumerate() {
+                constraints += 1;
+                let cid = format!("{sid}#{i}");
+                let path_terms = objs(pkey, &sh("path"));
+                let mut path = path_terms
+                    .into_iter()
+                    .filter_map(iri_of)
+                    .next()
+                    .unwrap_or_default();
+                if path.is_empty() {
+                    if pkey.starts_with('<') && pkey.ends_with('>') {
+                        path = pkey.trim_matches(['<', '>']).to_owned();
+                    } else {
+                        path = objs(pkey, &sh("inversePath"))
+                            .into_iter()
+                            .filter_map(iri_of)
+                            .next()
+                            .map(|iri| format!("^{iri}"))
+                            .unwrap_or_else(|| pkey.clone());
+                    }
+                }
+                constraint_rows.push(vec![
+                    Value::String(cid.clone()),
+                    Value::String(sid.clone()),
+                    Value::String(path.clone()),
+                    Value::String(first_iri(objs(pkey, &sh("datatype")))),
+                    Value::String(first_iri(objs(pkey, &sh("class")))),
+                    Value::String(first_iri(objs(pkey, &sh("nodeKind")))),
+                    opt_int(first_int(objs(pkey, &sh("minCount")))),
+                    opt_int(first_int(objs(pkey, &sh("maxCount")))),
+                    Value::String(first_literal(objs(pkey, &sh("pattern")))),
+                    Value::String(first_literal(objs(pkey, &sh("minInclusive")))),
+                    Value::String(first_literal(objs(pkey, &sh("maxInclusive")))),
+                    Value::String(first_literal(objs(pkey, &sh("message")))),
+                    Value::String(first_iri(objs(pkey, &sh("severity")))),
+                    Value::Bool(is_true(objs(pkey, &sh("deactivated")))),
+                    Value::String(namespace_of(bare_iri(&path))),
+                    Value::String(glabel.clone()),
+                ]);
+                has_pairs.push((sid.clone(), cid));
+            }
+        }
+        Self::batch_insert_nodes(
+            conn,
+            "ShaclShape",
+            &[
+                "id",
+                "shape",
+                "targetClasses",
+                "targetNodes",
+                "targetSubjectsOf",
+                "targetObjectsOf",
+                "message",
+                "severity",
+                "deactivated",
+                "namespace",
+                "graph",
+            ],
+            shape_rows,
+        )?;
+        Self::batch_insert_nodes(
+            conn,
+            "ShaclProperty",
+            &[
+                "id",
+                "shapeId",
+                "path",
+                "datatype",
+                "class",
+                "nodeKind",
+                "minCount",
+                "maxCount",
+                "pattern",
+                "minInclusive",
+                "maxInclusive",
+                "message",
+                "severity",
+                "deactivated",
+                "namespace",
+                "graph",
+            ],
+            constraint_rows,
+        )?;
+        Self::batch_insert_rels(
+            conn,
+            "HAS_CONSTRAINT",
+            "ShaclShape",
+            "ShaclProperty",
+            &has_pairs,
+        )?;
+        Ok((shapes, constraints))
+    }
+
     /// Rebuilds the links from shapes into the ontology over all shapes: `TARGETS` from a
     /// shape's target classes to matching `OntologyClass` nodes (any graph), and
     /// `ON_PROPERTY` from a constraint's path to the matching `OntologyProperty` node.
@@ -1790,6 +2026,43 @@ impl LadybugSchemaStore {
         }
         Ok(n)
     }
+
+    /// Bulk Statement insert via UNWIND (no COPY FROM). Each row is (from, to, predicate, graph, namespace, ord).
+    fn batch_insert_statements_on(
+        conn: &Connection<'_>,
+        rows: &[(String, String, String, String, String, i64)],
+    ) -> Result<usize> {
+        const BATCH: usize = 500;
+        let mut n = 0;
+        for chunk in rows.chunks(BATCH) {
+            let from: Vec<Value> = chunk.iter().map(|r| Value::String(r.0.clone())).collect();
+            let to: Vec<Value> = chunk.iter().map(|r| Value::String(r.1.clone())).collect();
+            let pred: Vec<Value> = chunk.iter().map(|r| Value::String(r.2.clone())).collect();
+            let graph: Vec<Value> = chunk.iter().map(|r| Value::String(r.3.clone())).collect();
+            let ns: Vec<Value> = chunk.iter().map(|r| Value::String(r.4.clone())).collect();
+            let ord: Vec<Value> = chunk.iter().map(|r| Value::Int64(r.5)).collect();
+            let m = chunk.len();
+            let mut stmt = conn
+                .prepare(&format!(
+                    "UNWIND range(1, {m}) AS i MATCH (a:RdfNode) WHERE a.id = $from[i]                      MATCH (b:RdfNode) WHERE b.id = $to[i]                      CREATE (a)-[:Statement {{predicate: $pred[i], graph: $graph[i], namespace: $ns[i], ord: $ord[i]}}]->(b)"
+                ))
+                .map_err(|e| Error::Ladybug(e.to_string()))?;
+            conn.execute(
+                &mut stmt,
+                vec![
+                    ("from", Value::List(LogicalType::String, from)),
+                    ("to", Value::List(LogicalType::String, to)),
+                    ("pred", Value::List(LogicalType::String, pred)),
+                    ("graph", Value::List(LogicalType::String, graph)),
+                    ("ns", Value::List(LogicalType::String, ns)),
+                    ("ord", Value::List(LogicalType::Int64, ord)),
+                ],
+            )
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+            n += chunk.len();
+        }
+        Ok(n)
+    }
     /// Stage CSV rows in a freshly created, exclusive temporary directory. Returning the
     /// `TempDir` keeps it alive for the caller and removes it on drop; `O_EXCL` creation
     /// means a pre-planted symlink or stale directory can never be followed.
@@ -2111,6 +2384,245 @@ impl LadybugSchemaStore {
 }
 
 impl LadybugSchemaStore {
+    pub fn connect(&self) -> Result<Connection<'_>> {
+        self.connection()
+    }
+
+    pub fn upsert_on(
+        &self,
+        conn: &Connection<'_>,
+        entry: &SchemaGraph,
+        scope: &NamespaceProjectionScope,
+    ) -> Result<()> {
+        if !graph_in_scope(scope, &graph_token(entry.graph.as_ref())) {
+            return Err(Error::Other(format!(
+                "graph {} is outside namespace scope {}",
+                entry.graph, scope.namespace_key
+            )));
+        }
+        let mut e = entry.clone();
+        e.applies_to.sort_by_key(|g| g.to_string());
+        e.imports.sort();
+        e.imports.dedup();
+        let id = entry_id(&e.graph, e.role);
+        let mut del = conn
+            .prepare("MATCH (e:SchemaEntry) WHERE e.id = $id DETACH DELETE e")
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+        conn.execute(&mut del, vec![("id", Value::String(id.clone()))])
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+        let mut create = conn
+            .prepare(
+                "CREATE (:SchemaEntry {id: $id, graph: $graph, role: $role, ontologyIri: $ontologyIri, version: $version, sha256: $sha256, active: $active, loadedAt: $loadedAt, appliesTo: $appliesTo, imports: $imports, sourceKind: $sourceKind, sourceId: $sourceId, projectorVersion: $projectorVersion})",
+            )
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+        conn.execute(
+            &mut create,
+            vec![
+                ("id", Value::String(id)),
+                ("graph", Value::String(graph_label(&e.graph))),
+                ("role", Value::String(e.role.name().to_owned())),
+                (
+                    "ontologyIri",
+                    Value::String(
+                        e.iri
+                            .as_ref()
+                            .map(|i| i.as_str().to_owned())
+                            .unwrap_or_default(),
+                    ),
+                ),
+                (
+                    "version",
+                    Value::String(e.version.clone().unwrap_or_default()),
+                ),
+                (
+                    "sha256",
+                    Value::String(e.sha256.clone().unwrap_or_default()),
+                ),
+                ("active", Value::Bool(e.active)),
+                (
+                    "loadedAt",
+                    Value::String(e.loaded_at.clone().unwrap_or_default()),
+                ),
+                (
+                    "appliesTo",
+                    Value::String(serde_json::to_string(
+                        &e.applies_to.iter().map(graph_label).collect::<Vec<_>>(),
+                    )?),
+                ),
+                (
+                    "imports",
+                    Value::String(serde_json::to_string(
+                        &e.imports
+                            .iter()
+                            .map(|i| i.as_str().to_owned())
+                            .collect::<Vec<_>>(),
+                    )?),
+                ),
+                ("sourceKind", Value::String(String::new())),
+                ("sourceId", Value::String(String::new())),
+                ("projectorVersion", Value::String(String::new())),
+            ],
+        )
+        .map_err(|e| Error::Ladybug(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn remove_graph_on(
+        &self,
+        conn: &Connection<'_>,
+        graph: &GraphName,
+        scope: &NamespaceProjectionScope,
+    ) -> Result<()> {
+        if !graph_in_scope(scope, &graph_token(graph.as_ref())) {
+            return Err(Error::Other(format!(
+                "graph {} is outside namespace scope {}",
+                graph, scope.namespace_key
+            )));
+        }
+        let mut stmt = conn
+            .prepare("MATCH (e:SchemaEntry) WHERE e.graph = $graph DETACH DELETE e")
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+        conn.execute(
+            &mut stmt,
+            vec![("graph", Value::String(graph_label(graph)))],
+        )
+        .map_err(|e| Error::Ladybug(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn relink_shapes_on(
+        &self,
+        conn: &Connection<'_>,
+        scope: &NamespaceProjectionScope,
+    ) -> Result<usize> {
+        // scope-safe relink: only relink shapes whose graph is in scope
+        let mut shape_rows_stmt = conn
+            .prepare("MATCH (s:ShaclShape) RETURN s.id, s.targetClasses, s.graph")
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+        let shape_rows = collect_string_rows(
+            conn.execute(&mut shape_rows_stmt, vec![])
+                .map_err(|e| Error::Ladybug(e.to_string()))?,
+        )?;
+        let mut prop_rows_stmt = conn
+            .prepare("MATCH (p:ShaclProperty) RETURN p.id, p.path, p.graph")
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+        let prop_rows = collect_string_rows(
+            conn.execute(&mut prop_rows_stmt, vec![])
+                .map_err(|e| Error::Ladybug(e.to_string()))?,
+        )?;
+        // delete existing TARGETS/ON_PROPERTY for in-scope shapes/props
+        for row in &shape_rows {
+            if row.len() < 3 || !graph_in_scope(scope, &row[2]) {
+                continue;
+            }
+            let mut del = conn
+                .prepare("MATCH (s:ShaclShape {id: $id})-[r:TARGETS]->() DELETE r")
+                .map_err(|e| Error::Ladybug(e.to_string()))?;
+            conn.execute(&mut del, vec![("id", Value::String(row[0].clone()))])
+                .map_err(|e| Error::Ladybug(e.to_string()))?;
+        }
+        for row in &prop_rows {
+            if row.len() < 3 || !graph_in_scope(scope, &row[2]) {
+                continue;
+            }
+            let mut del = conn
+                .prepare("MATCH (p:ShaclProperty {id: $id})-[r:ON_PROPERTY]->() DELETE r")
+                .map_err(|e| Error::Ladybug(e.to_string()))?;
+            conn.execute(&mut del, vec![("id", Value::String(row[0].clone()))])
+                .map_err(|e| Error::Ladybug(e.to_string()))?;
+        }
+        let mut count = 0usize;
+        // build class/property lookup by iri within scope
+        let mut class_stmt = conn
+            .prepare("MATCH (c:OntologyClass) RETURN c.id, c.iri")
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+        let class_rows = collect_string_rows(
+            conn.execute(&mut class_stmt, vec![])
+                .map_err(|e| Error::Ladybug(e.to_string()))?,
+        )?;
+        let mut prop_stmt = conn
+            .prepare("MATCH (o:OntologyProperty) RETURN o.id, o.iri")
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+        let onto_prop_rows = collect_string_rows(
+            conn.execute(&mut prop_stmt, vec![])
+                .map_err(|e| Error::Ladybug(e.to_string()))?,
+        )?;
+        let mut classes_by_iri: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for row in &class_rows {
+            if row.len() < 2 || !content_id_in_scope(scope, &row[0]) {
+                continue;
+            }
+            classes_by_iri
+                .entry(row[1].clone())
+                .or_default()
+                .push(row[0].clone());
+        }
+        let mut props_by_iri: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for row in &onto_prop_rows {
+            if row.len() < 2 || !content_id_in_scope(scope, &row[0]) {
+                continue;
+            }
+            props_by_iri
+                .entry(row[1].clone())
+                .or_default()
+                .push(row[0].clone());
+        }
+        for row in &shape_rows {
+            if row.len() < 3 || !graph_in_scope(scope, &row[2]) {
+                continue;
+            }
+            let iris: Vec<String> = serde_json::from_str(&row[1]).map_err(|e| {
+                Error::Other(format!(
+                    "corrupt stored targetClasses on shape '{}': {e}",
+                    row[0]
+                ))
+            })?;
+            for iri in iris {
+                if let Some(cids) = classes_by_iri.get(&iri) {
+                    for cid in cids {
+                        let mut mk = conn.prepare("MATCH (s:ShaclShape) WHERE s.id = $shape MATCH (c:OntologyClass) WHERE c.id = $cid CREATE (s)-[:TARGETS]->(c)").map_err(|e| Error::Ladybug(e.to_string()))?;
+                        conn.execute(
+                            &mut mk,
+                            vec![
+                                ("shape", Value::String(row[0].clone())),
+                                ("cid", Value::String(cid.clone())),
+                            ],
+                        )
+                        .map_err(|e| Error::Ladybug(e.to_string()))?;
+                        count += 1;
+                    }
+                }
+            }
+        }
+        for row in &prop_rows {
+            if row.len() < 3 || !graph_in_scope(scope, &row[2]) {
+                continue;
+            }
+            let path = &row[1];
+            let iri = path.strip_prefix('^').unwrap_or(path);
+            if !iri.contains("://") {
+                continue;
+            }
+            if let Some(pids) = props_by_iri.get(iri) {
+                for pid in pids {
+                    let mut mk = conn.prepare("MATCH (p:ShaclProperty) WHERE p.id = $prop MATCH (o:OntologyProperty) WHERE o.id = $oid CREATE (p)-[:ON_PROPERTY]->(o)").map_err(|e| Error::Ladybug(e.to_string()))?;
+                    conn.execute(
+                        &mut mk,
+                        vec![
+                            ("prop", Value::String(row[0].clone())),
+                            ("oid", Value::String(pid.clone())),
+                        ],
+                    )
+                    .map_err(|e| Error::Ladybug(e.to_string()))?;
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
+    }
+
     pub fn ensure_managed_namespace_table_on(&self, conn: &Connection<'_>) -> Result<()> {
         Self::create_ignoring_exists(
             conn,
@@ -2632,21 +3144,16 @@ impl LadybugSchemaStore {
             &["id", "kind", "value", "datatype", "lang", "namespace"],
             node_rows,
         )?;
-        let mut rel_rows: Vec<Vec<String>> = Vec::new();
+        let mut rel_rows: Vec<(String, String, String, String, String, i64)> = Vec::new();
         for (from, to, pred, graph, ns) in rel_keys {
             if !have_rels.insert((from.clone(), pred.clone(), to.clone(), graph.clone())) {
                 continue;
             }
             let ord = next.entry(graph.clone()).or_insert(0);
-            rel_rows.push(vec![from, to, pred, graph, ns, ord.to_string()]);
+            rel_rows.push((from, to, pred, graph, ns, *ord));
             *ord += 1;
         }
-        Self::copy_csv(
-            conn,
-            "Statement",
-            &["FROM", "TO", "predicate", "graph", "namespace", "ord"],
-            &rel_rows,
-        )?;
+        Self::batch_insert_statements_on(conn, &rel_rows)?;
         Ok(rel_rows.len())
     }
 
@@ -3572,5 +4079,336 @@ mod tests {
         let managed = store.list_managed_namespaces_on(&conn, &scope).unwrap();
         assert_eq!(managed.len(), 1);
         assert_eq!(managed[0].iri, "http://ex.org/");
+    }
+    #[test]
+    fn ingest_quads_on_uses_connection_and_rolls_back_with_caller_tx() {
+        let store = LadybugSchemaStore::open_in_memory().unwrap();
+        let scope = NamespaceProjectionScope::new("demo");
+        let conn = store.connection().unwrap();
+        store.ensure_table_on(&conn).unwrap();
+        store.ensure_managed_namespace_table_on(&conn).unwrap();
+        conn.query("BEGIN TRANSACTION").unwrap();
+        let g = "<urn:g>".to_owned();
+        let t = (
+            g.clone(),
+            oxrdf::Triple {
+                subject: oxrdf::NamedNode::new("http://ex.org/s").unwrap().into(),
+                predicate: oxrdf::NamedNode::new("http://ex.org/p").unwrap(),
+                object: oxrdf::Literal::new_simple_literal("v").into(),
+            },
+        );
+        store.ingest_quads_on(&conn, &[t], &scope).unwrap();
+        conn.query("ROLLBACK").unwrap();
+        let rows = store.read_triples_on(&conn, &g, &scope).unwrap();
+        assert!(
+            rows.is_empty(),
+            "rollback should hide rows on supplied conn: {rows:?}"
+        );
+        let conn2 = store.connection().unwrap();
+        let rows2 = store.read_triples_on(&conn2, &g, &scope).unwrap();
+        assert!(
+            rows2.is_empty(),
+            "rollback must not leak to fresh conn: {rows2:?}"
+        );
+    }
+
+    #[test]
+    fn add_on_project_graph_content_on_and_verify_on_use_supplied_connection() {
+        let catalog = crate::Catalog::new().unwrap();
+        let scope = NamespaceProjectionScope::new("demo");
+        let conn = catalog.connect().unwrap();
+        catalog.ensure_table_on(&conn).unwrap();
+        let graph = oxrdf::GraphNameRef::NamedNode(
+            oxrdf::NamedNodeRef::new("urn:neurostrata:ontology:demo:g").unwrap(),
+        );
+        let doc = b"@prefix ex: <http://ex.org/> .\n@prefix owl: <http://www.w3.org/2002/07/owl#> .\nex:C a owl:Class .\n";
+        conn.query("BEGIN TRANSACTION").unwrap();
+        let _entry = catalog
+            .add_on(
+                &conn,
+                crate::registry::SchemaRole::Ontology,
+                graph,
+                doc,
+                oxrdfio::RdfFormat::Turtle,
+                &crate::AddOptions::default(),
+                &scope,
+            )
+            .unwrap();
+        let projected = catalog
+            .project_graph_content_on(&conn, graph, &scope)
+            .unwrap();
+        assert!(projected.classes >= 1, "projected: {projected:?}");
+        let drift = catalog.verify_on(&conn, graph, doc).unwrap();
+        assert!(matches!(drift, crate::Drift::Same));
+        conn.query("ROLLBACK").unwrap();
+        let conn2 = catalog.connect().unwrap();
+        let rows = catalog
+            .read_triples_on(&conn2, &graph_token(graph), &scope)
+            .unwrap();
+        assert!(
+            rows.is_empty(),
+            "rolled back tx must leave no rows: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn schemas_for_on_resolves_transitive_imports_within_scope_only() {
+        let catalog = crate::Catalog::new().unwrap();
+        let scope = NamespaceProjectionScope::new("demo");
+        let other = NamespaceProjectionScope::new("other");
+        let conn = catalog.connect().unwrap();
+        catalog.ensure_table_on(&conn).unwrap();
+        let base = oxrdf::GraphNameRef::NamedNode(
+            oxrdf::NamedNodeRef::new("urn:neurostrata:ontology:demo:base").unwrap(),
+        );
+        let base_doc = b"@prefix ex: <http://ex.org/> .\n@prefix owl: <http://www.w3.org/2002/07/owl#> .\n<urn:neurostrata:ontology:demo:base> a owl:Ontology .\nex:Base a owl:Class .\n";
+        catalog
+            .add_on(
+                &conn,
+                crate::registry::SchemaRole::Ontology,
+                base,
+                base_doc,
+                oxrdfio::RdfFormat::Turtle,
+                &crate::AddOptions::default(),
+                &scope,
+            )
+            .unwrap();
+        let child = oxrdf::GraphNameRef::NamedNode(
+            oxrdf::NamedNodeRef::new("urn:neurostrata:ontology:demo:child").unwrap(),
+        );
+        let child_doc = b"@prefix ex: <http://ex.org/> .\n@prefix owl: <http://www.w3.org/2002/07/owl#> .\n<urn:neurostrata:ontology:demo:child> a owl:Ontology ; owl:imports <urn:neurostrata:ontology:demo:base> .\nex:Child a owl:Class .\n";
+        let opts = crate::AddOptions {
+            applies_to: vec![oxrdf::GraphName::NamedNode(
+                oxrdf::NamedNode::new_unchecked("urn:neurostrata:ontology:demo:data"),
+            )],
+            ..crate::AddOptions::default()
+        };
+        catalog
+            .add_on(
+                &conn,
+                crate::registry::SchemaRole::Ontology,
+                child,
+                child_doc,
+                oxrdfio::RdfFormat::Turtle,
+                &opts,
+                &scope,
+            )
+            .unwrap();
+        let target = oxrdf::GraphNameRef::NamedNode(
+            oxrdf::NamedNodeRef::new("urn:neurostrata:ontology:demo:data").unwrap(),
+        );
+        let got = catalog
+            .schemas_for_on(&conn, target, crate::registry::SchemaRole::Ontology, &scope)
+            .unwrap();
+        let names: Vec<String> = got.iter().map(|e| e.graph.to_string()).collect();
+        assert!(
+            names.iter().any(|n| n.contains("child")),
+            "child missing: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.contains("base")),
+            "base missing (transitive): {names:?}"
+        );
+        let got_other = catalog
+            .schemas_for_on(&conn, target, crate::registry::SchemaRole::Ontology, &other)
+            .unwrap();
+        assert!(
+            got_other.is_empty(),
+            "out-of-scope should not resolve: {got_other:?}"
+        );
+    }
+
+    #[test]
+    fn drop_graph_on_unregister_on_are_scope_safe() {
+        let catalog = crate::Catalog::new().unwrap();
+        let scope_a = NamespaceProjectionScope::new("ns-a");
+        let scope_b = NamespaceProjectionScope::new("ns-b");
+        let conn = catalog.connect().unwrap();
+        catalog.ensure_table_on(&conn).unwrap();
+        let ga = oxrdf::GraphNameRef::NamedNode(
+            oxrdf::NamedNodeRef::new("urn:neurostrata:ontology:ns-a:a").unwrap(),
+        );
+        let gb = oxrdf::GraphNameRef::NamedNode(
+            oxrdf::NamedNodeRef::new("urn:neurostrata:ontology:ns-b:b").unwrap(),
+        );
+        let doc = b"@prefix ex: <http://ex.org/> .\n@prefix owl: <http://www.w3.org/2002/07/owl#> .\nex:C a owl:Class .\n";
+        catalog
+            .add_on(
+                &conn,
+                crate::registry::SchemaRole::Ontology,
+                ga,
+                doc,
+                oxrdfio::RdfFormat::Turtle,
+                &crate::AddOptions::default(),
+                &scope_a,
+            )
+            .unwrap();
+        catalog
+            .add_on(
+                &conn,
+                crate::registry::SchemaRole::Ontology,
+                gb,
+                doc,
+                oxrdfio::RdfFormat::Turtle,
+                &crate::AddOptions::default(),
+                &scope_b,
+            )
+            .unwrap();
+        catalog.drop_graph_on(&conn, ga, &scope_a).unwrap();
+        let a_rows = catalog
+            .read_triples_on(&conn, &graph_token(ga), &scope_a)
+            .unwrap();
+        assert!(a_rows.is_empty(), "A should be dropped");
+        let b_rows = catalog
+            .read_triples_on(&conn, &graph_token(gb), &scope_b)
+            .unwrap();
+        assert!(!b_rows.is_empty(), "B must remain after dropping A");
+        catalog.unregister_on(&conn, gb).unwrap();
+        let listed = catalog.list_on(&conn).unwrap();
+        assert!(
+            !listed.iter().any(|e| e.graph.as_ref() == gb),
+            "B should be unregistered"
+        );
+    }
+
+    #[test]
+    fn upsert_on_and_remove_graph_on_reject_out_of_scope_graph() {
+        let store = LadybugSchemaStore::open_in_memory().unwrap();
+        let conn = store.connection().unwrap();
+        store.ensure_table_on(&conn).unwrap();
+        let scope_a = NamespaceProjectionScope::new("ns-a");
+        let scope_b = NamespaceProjectionScope::new("ns-b");
+        let graph = oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new_unchecked(
+            "urn:neurostrata:ontology:ns-a:g",
+        ));
+        let entry =
+            crate::registry::SchemaGraph::new(graph.clone(), crate::registry::SchemaRole::Ontology);
+        store.upsert_on(&conn, &entry, &scope_a).unwrap();
+        let err = store.upsert_on(&conn, &entry, &scope_b).unwrap_err();
+        assert!(
+            format!("{err}").contains("outside namespace scope"),
+            "err: {err}"
+        );
+        let err = store.remove_graph_on(&conn, &graph, &scope_b).unwrap_err();
+        assert!(
+            format!("{err}").contains("outside namespace scope"),
+            "err: {err}"
+        );
+        // in-scope remove works
+        store.remove_graph_on(&conn, &graph, &scope_a).unwrap();
+    }
+
+    #[test]
+    fn add_on_shacl_projects_shapes_constraints_scoped() {
+        let catalog = crate::Catalog::new().unwrap();
+        let scope_a = NamespaceProjectionScope::new("ns-a");
+        let conn = catalog.connect().unwrap();
+        catalog.ensure_table_on(&conn).unwrap();
+        let graph = oxrdf::GraphNameRef::NamedNode(
+            oxrdf::NamedNodeRef::new("urn:neurostrata:ontology:ns-a:shape").unwrap(),
+        );
+        let doc = br#"
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ex: <http://ex.org/> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+ex:PersonShape a sh:NodeShape ;
+  sh:targetClass ex:Person ;
+  sh:property [
+    sh:path ex:name ;
+    sh:datatype xsd:string ;
+    sh:minCount 1 ;
+  ] .
+"#;
+        let entry = catalog
+            .add_on(
+                &conn,
+                crate::registry::SchemaRole::Shacl,
+                graph,
+                doc,
+                oxrdfio::RdfFormat::Turtle,
+                &crate::AddOptions::default(),
+                &scope_a,
+            )
+            .unwrap();
+        assert_eq!(entry.role, crate::registry::SchemaRole::Shacl);
+        let shapes: Vec<Vec<String>> = catalog
+            .cypher("MATCH (s:ShaclShape) RETURN s.id, s.graph")
+            .unwrap();
+        assert!(
+            shapes.iter().any(
+                |r| r.get(1).map(|g| g.as_str()) == Some("urn:neurostrata:ontology:ns-a:shape")
+            ),
+            "shapes: {shapes:?}"
+        );
+        let constraints: Vec<Vec<String>> = catalog
+            .cypher("MATCH (p:ShaclProperty) RETURN p.id, p.path, p.graph")
+            .unwrap();
+        assert!(
+            constraints
+                .iter()
+                .any(|r| r.get(1).map(|p| p.as_str()) == Some("http://ex.org/name")),
+            "constraints: {constraints:?}"
+        );
+        // scope isolation: ids should be scoped to ns-a
+        assert!(
+            shapes.iter().all(|r| r[0].starts_with("ns-a\x1f")),
+            "shape ids not scoped: {shapes:?}"
+        );
+        // other scope sees no projected shapes for this graph
+        let b_shapes = catalog
+            .cypher("MATCH (s:ShaclShape) WHERE s.id STARTS WITH 'ns-b\x1f' RETURN s.id")
+            .unwrap();
+        assert!(b_shapes.is_empty(), "scope b leaked: {b_shapes:?}");
+    }
+
+    #[test]
+    fn committed_projection_survives_checkpoint_latch_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("t.lbdb");
+        let scope = NamespaceProjectionScope::new("demo");
+        {
+            let db = std::sync::Arc::new(
+                lbug::Database::new(&db_path, lbug::SystemConfig::default()).unwrap(),
+            );
+            let catalog = crate::Catalog::from_database_uninitialized(db, &db_path);
+            let conn = catalog.connect().unwrap();
+            catalog.ensure_table_on(&conn).unwrap();
+            let graph = oxrdf::GraphNameRef::NamedNode(
+                oxrdf::NamedNodeRef::new("urn:neurostrata:ontology:demo:g").unwrap(),
+            );
+            let doc = b"@prefix ex: <http://ex.org/> .\n@prefix owl: <http://www.w3.org/2002/07/owl#> .\nex:C a owl:Class .\n";
+            catalog
+                .add_on(
+                    &conn,
+                    crate::registry::SchemaRole::Ontology,
+                    graph,
+                    doc,
+                    oxrdfio::RdfFormat::Turtle,
+                    &crate::AddOptions::default(),
+                    &scope,
+                )
+                .unwrap();
+            let rows = catalog
+                .read_triples_on(&conn, &graph_token(graph), &scope)
+                .unwrap();
+            assert!(
+                !rows.is_empty(),
+                "projection should be present before reopen"
+            );
+        }
+        {
+            let db = std::sync::Arc::new(
+                lbug::Database::new(&db_path, lbug::SystemConfig::default()).unwrap(),
+            );
+            let catalog = crate::Catalog::from_database_uninitialized(db, &db_path);
+            let conn = catalog.connect().unwrap();
+            let graph = oxrdf::GraphNameRef::NamedNode(
+                oxrdf::NamedNodeRef::new("urn:neurostrata:ontology:demo:g").unwrap(),
+            );
+            let rows = catalog
+                .read_triples_on(&conn, &graph_token(graph), &scope)
+                .unwrap();
+            assert!(!rows.is_empty(), "projection should survive reopen");
+        }
     }
 }
