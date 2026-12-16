@@ -705,21 +705,42 @@ impl LayaOnnxProvider {
         }
     }
 
-    /// Remove the legacy real-directory only when nothing is currently
-    /// pointing at the target (a loaded provider keeps the canonical path).
+    /// Remove the previous content directory only once the target resolves to
+    /// a complete bundle; then drop the journal. If the old directory cannot
+    /// be removed, the journal stays so a later fetch or load retries instead
+    /// of leaking the directory forever.
     fn finish_swap_cleanup(parent: &Path, name: &str, old_content: Option<&str>) {
-        // name is already the bundle_target_name (file stem of target symlink/dir)
-        let target_manifest = parent.join(format!(".{}.manifest.json", name));
-        let target_model = parent.join("model.onnx");
-        // A provider is considered active if it can be loaded against the
-        // target bundle; otherwise the swap left an orphaned legacy dir.
-        let provider_is_active =
-            LayaOnnxProvider::load(&target_manifest, Arc::new(Semaphore::new(1))).is_ok();
-        if provider_is_active || target_model.exists() {
-            let old_dir = parent.join(old_content.unwrap_or_default());
-            let _ = std::fs::remove_dir_all(&old_dir);
+        let target = parent.join(name);
+        // Probe the real bundle layout: manifest and model live under the
+        // target, not beside it. A complete target means the swap installed
+        // successfully and the old content is unreferenced by the link.
+        let target_is_complete =
+            target.join("manifest.json").exists() && target.join("model.onnx").exists();
+        // Keep the journal when the target is not a complete bundle: it is the
+        // only record of the previous content a later recovery could restore.
+        let mut cleanup_ok = target_is_complete;
+        if target_is_complete {
+            if let Some(old) = old_content.filter(|s| !s.is_empty()) {
+                let old_dir = parent.join(old);
+                // A malformed journal must never delete the live target (or
+                // the whole bundle parent).
+                let target_real = std::fs::canonicalize(&target).ok();
+                let old_real = std::fs::canonicalize(&old_dir).ok();
+                if old_dir != target
+                    && old_dir != parent
+                    && !(old_real.is_some() && old_real == target_real)
+                {
+                    match std::fs::remove_dir_all(&old_dir) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => cleanup_ok = false,
+                    }
+                }
+            }
         }
-        let _ = std::fs::remove_file(Self::swap_journal_path(parent, name));
+        if cleanup_ok {
+            let _ = std::fs::remove_file(Self::swap_journal_path(parent, name));
+        }
     }
 
     /// Validate a fully staged bundle, then swap it into `target`. Never
@@ -1808,6 +1829,53 @@ mod tests {
             b"new-model"
         );
         assert!(!root.join(".bundle.swap.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn interrupted_symlink_swap_cleanup_removes_old_content() {
+        // Crash after the target was re-pointed at the new content but before
+        // the old content and journal were cleaned up. Recovery must find the
+        // complete bundle through the target (not a sibling manifest path) and
+        // remove the replaced content.
+        let root =
+            std::env::temp_dir().join(format!("ns-swap-link-recovery-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("bundle");
+        let old = root.join(".bundle.content-old");
+        let new = root.join(".bundle.content-new");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("stale-marker"), b"old").unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(
+            new.join("manifest.json"),
+            r#"{"embedder_id":"laya","model_version":"new-v2"}"#,
+        )
+        .unwrap();
+        std::fs::write(new.join("model.onnx"), b"new-model").unwrap();
+        LayaOnnxProvider::point_target_to_content(&root, &target, ".bundle.content-new").unwrap();
+        std::fs::write(
+            root.join(".bundle.swap.json"),
+            serde_json::json!({
+                "version": 1,
+                "target_name": "bundle",
+                "new_content": ".bundle.content-new",
+                "old_content": ".bundle.content-old"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        LayaOnnxProvider::recover_interrupted_swap(&target).unwrap();
+        assert!(
+            !old.exists(),
+            "recovered swap must remove the replaced content directory"
+        );
+        assert!(!root.join(".bundle.swap.json").exists());
+        assert_eq!(
+            std::fs::read(target.join("model.onnx")).unwrap(),
+            b"new-model"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
