@@ -8441,25 +8441,28 @@ export async function resolveActiveTaskFromDaemon(
   promptInjection: string | null
   promptInjectionState: PromptInjectionState
 }> {
+  // Only an explicit false is the lean listing. A caller that omits the flag
+  // at runtime (a dynamic or un-upgraded call site TypeScript cannot see)
+  // keeps the old default: the block is required, so a daemon that cannot
+  // supply it fails the launch closed.
+  const requiresBlock = withPromptInjection !== false
   if (!mcpClient) {
     return {
       taskId: activeTaskId,
       sessionId: activeSessionId,
       promptInjection: null,
-      promptInjectionState: withPromptInjection
-        ? 'unavailable'
-        : 'not_requested'
+      promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
     }
   }
   const cacheInjection = (id: string, block: string | null) => {
-    if (withPromptInjection) cachedTaskInjection.set(id, block)
+    if (requiresBlock) cachedTaskInjection.set(id, block)
   }
   try {
     const text = await mcpClient.callTool('neurostrata_task_list', {
       namespace,
       status: 'in_progress',
       // The daemon builds the block only when asked.
-      include_prompt_injection: withPromptInjection
+      include_prompt_injection: requiresBlock
     })
     let body: Record<string, unknown>
     try {
@@ -8469,9 +8472,7 @@ export async function resolveActiveTaskFromDaemon(
         taskId: activeTaskId,
         sessionId: activeSessionId,
         promptInjection: null,
-        promptInjectionState: withPromptInjection
-          ? 'malformed'
-          : 'not_requested'
+        promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
       }
     }
     const tasks = Array.isArray(body.tasks)
@@ -8484,9 +8485,7 @@ export async function resolveActiveTaskFromDaemon(
         taskId: activeTaskId,
         sessionId: activeSessionId,
         promptInjection: null,
-        promptInjectionState: withPromptInjection
-          ? 'malformed'
-          : 'not_requested'
+        promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
       }
     }
     const projectRoot = effectiveProjectRoot(config)
@@ -8581,7 +8580,7 @@ export async function resolveActiveTaskFromDaemon(
         promptInjection: effectiveInjection,
         // A whitespace-only block is not available: the launch guard
         // requires a non-empty trimmed block, so the state must agree.
-        promptInjectionState: withPromptInjection
+        promptInjectionState: requiresBlock
           ? effectiveInjection?.trim()
             ? 'available'
             : 'missing'
@@ -8595,7 +8594,7 @@ export async function resolveActiveTaskFromDaemon(
       taskId: activeTaskId,
       sessionId: activeSessionId,
       promptInjection: null,
-      promptInjectionState: withPromptInjection ? 'missing' : 'not_requested'
+      promptInjectionState: requiresBlock ? 'missing' : 'not_requested'
     }
   } catch {
     // fail-soft: daemon unreachable or "Unknown tool"
@@ -8603,9 +8602,7 @@ export async function resolveActiveTaskFromDaemon(
       taskId: activeTaskId,
       sessionId: activeSessionId,
       promptInjection: null,
-      promptInjectionState: withPromptInjection
-        ? 'unavailable'
-        : 'not_requested'
+      promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
     }
   }
 }

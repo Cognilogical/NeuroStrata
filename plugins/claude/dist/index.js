@@ -6842,18 +6842,21 @@ export async function resolveActiveTaskFromDaemon(namespace, preferredTaskId,
 // Required, not defaulted: every caller states whether it wants the block,
 // so the type checker, not a textual count, enumerates them.
 withPromptInjection) {
+    // Only an explicit false is the lean listing. A caller that omits the flag
+    // at runtime (a dynamic or un-upgraded call site TypeScript cannot see)
+    // keeps the old default: the block is required, so a daemon that cannot
+    // supply it fails the launch closed.
+    const requiresBlock = withPromptInjection !== false;
     if (!mcpClient) {
         return {
             taskId: activeTaskId,
             sessionId: activeSessionId,
             promptInjection: null,
-            promptInjectionState: withPromptInjection
-                ? 'unavailable'
-                : 'not_requested'
+            promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
         };
     }
     const cacheInjection = (id, block) => {
-        if (withPromptInjection)
+        if (requiresBlock)
             cachedTaskInjection.set(id, block);
     };
     try {
@@ -6861,7 +6864,7 @@ withPromptInjection) {
             namespace,
             status: 'in_progress',
             // The daemon builds the block only when asked.
-            include_prompt_injection: withPromptInjection
+            include_prompt_injection: requiresBlock
         });
         let body;
         try {
@@ -6872,9 +6875,7 @@ withPromptInjection) {
                 taskId: activeTaskId,
                 sessionId: activeSessionId,
                 promptInjection: null,
-                promptInjectionState: withPromptInjection
-                    ? 'malformed'
-                    : 'not_requested'
+                promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
             };
         }
         const tasks = Array.isArray(body.tasks)
@@ -6887,9 +6888,7 @@ withPromptInjection) {
                 taskId: activeTaskId,
                 sessionId: activeSessionId,
                 promptInjection: null,
-                promptInjectionState: withPromptInjection
-                    ? 'malformed'
-                    : 'not_requested'
+                promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
             };
         }
         const projectRoot = effectiveProjectRoot(config);
@@ -6976,7 +6975,7 @@ withPromptInjection) {
                 promptInjection: effectiveInjection,
                 // A whitespace-only block is not available: the launch guard
                 // requires a non-empty trimmed block, so the state must agree.
-                promptInjectionState: withPromptInjection
+                promptInjectionState: requiresBlock
                     ? effectiveInjection?.trim()
                         ? 'available'
                         : 'missing'
@@ -6990,7 +6989,7 @@ withPromptInjection) {
             taskId: activeTaskId,
             sessionId: activeSessionId,
             promptInjection: null,
-            promptInjectionState: withPromptInjection ? 'missing' : 'not_requested'
+            promptInjectionState: requiresBlock ? 'missing' : 'not_requested'
         };
     }
     catch {
@@ -6999,9 +6998,7 @@ withPromptInjection) {
             taskId: activeTaskId,
             sessionId: activeSessionId,
             promptInjection: null,
-            promptInjectionState: withPromptInjection
-                ? 'unavailable'
-                : 'not_requested'
+            promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
         };
     }
 }

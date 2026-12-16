@@ -1576,6 +1576,91 @@ describe('resolveActiveTaskFromDaemon', () => {
     }
   })
 
+  it('an omitted block flag requests the block, never the lean listing', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    try {
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      // A dynamic or un-upgraded call site can omit the required flag at
+      // runtime even though TypeScript refuses it. That keeps the old default
+      // (block required), so it can never degrade into the lean listing.
+      const res = await resolveActiveTaskFromDaemon('ns', null, undefined)
+      assert.equal(counters.taskListArgs[0].include_prompt_injection, true)
+      assert.equal(res.promptInjectionState, 'available')
+      assert.equal(res.promptInjection, '### Injected daemon context')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('an omitted block flag fails closed when the daemon cannot supply the block', async () => {
+    const { server, url, counters } = await createMockDaemonServer({
+      taskListMode: 'missing-injection'
+    })
+    try {
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      const res = await resolveActiveTaskFromDaemon('ns', null, undefined)
+      assert.equal(counters.taskListArgs[0].include_prompt_injection, true)
+      assert.equal(res.promptInjectionState, 'missing')
+      assert.notEqual(
+        res.promptInjectionState,
+        'not_requested',
+        'an omitted flag is not a lean listing'
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('an explicit false keeps the lean listing and caches nothing', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    try {
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      const res = await resolveActiveTaskFromDaemon('ns', null, false)
+      assert.equal(counters.taskListArgs[0].include_prompt_injection, false)
+      assert.equal(res.promptInjectionState, 'not_requested')
+      assert.equal(
+        cachedTaskInjection.has('task-d1'),
+        false,
+        'a lean reply must never poison a later subagent guard'
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
   // The daemon reads an in_progress listing without this argument as a call
   // from an older plugin, so every caller has to send true or false.
   it('every caller sends include_prompt_injection as true or false', async () => {
