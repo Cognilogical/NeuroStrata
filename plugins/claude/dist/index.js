@@ -4635,39 +4635,40 @@ function wsGoldenRules(state, activeSession) {
 function wsEscapeManifestId(value) {
     return value.replace(/[%[\]\r\n,|]/gu, (char) => `%${Buffer.from(char).toString('hex').toUpperCase()}`);
 }
-/** Names the Golden Rules the OpenCode prefix has no room for.
- *
- *  The manifest is bounded by GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES, not by
- *  the per-summary cap. Each id says whether `neurostrata_get_memory` can
- *  fetch it (a memory id in the session text) or only
- *  `neurostrata_get_snapshot` can (an opaque rule id, or an id the cap left
- *  out), and the expand field names every tool that the manifest needs.
- */
-function wsRulesNotShownLine(rules, namespace) {
+/** The not-yet-decided rules in priority order, without copying the tail. */
+function* wsRuleView(left, rules, start) {
+    for (const rule of left)
+        yield rule;
+    for (let i = start; i < rules.length; i++)
+        yield rules[i];
+}
+function wsRulesNotShownLine(rules, count, namespace) {
     const ids = [];
     let memoryIds = 0;
     let opaqueIds = 0;
     let capped = false;
-    rules.forEach((rule, i) => {
-        if (capped)
-            return;
+    let i = 0;
+    for (const rule of rules) {
+        if (i >= count || capped)
+            break;
         // The session file writes a rule as `[<type>] <memory id>: <text>`.
         const memoryId = /^\[[a-z_]+\] ([0-9a-f-]{36}): /.exec(rule.summary)?.[1];
         const token = wsEscapeManifestId(memoryId ?? rule.id);
         // Reserve the truncation marker while more rules can still follow, so a
         // capped manifest always says it is capped and still stays inside its cap.
-        const suffix = i < rules.length - 1 ? ',...' : '';
+        const suffix = i < count - 1 ? ',...' : '';
         if (Buffer.byteLength([...ids, token].join(',') + suffix) >
             GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES) {
             capped = true;
-            return;
+            break;
         }
         ids.push(token);
         if (memoryId)
             memoryIds++;
         else
             opaqueIds++;
-    });
+        i++;
+    }
     if (capped)
         ids.push('...');
     const memoryTool = `neurostrata_get_memory (namespace ${wsHeaderValue(namespace, 128)}, else global)`;
@@ -4680,7 +4681,7 @@ function wsRulesNotShownLine(rules, namespace) {
         : memoryIds > 0
             ? memoryTool
             : 'neurostrata_get_snapshot';
-    return `[NeuroStrata Golden Rules Not Shown] count=${rules.length} | ids:${ids.join(',')} | expand:${tool}\n`;
+    return `[NeuroStrata Golden Rules Not Shown] count=${count} | ids:${ids.join(',')} | expand:${tool}\n`;
 }
 /** Tier 0: immortal Golden Rules only; zero volatile counters or task fields. */
 export function renderWorkingSetTier0Prefix(state, activeSession) {
@@ -4707,8 +4708,10 @@ export function renderWorkingSetTier0Prefix(state, activeSession) {
         // waiting for it can never pay off.
         let i = 0;
         for (; i < rules.length; i++) {
-            const rest = [...left, ...rules.slice(i + 1)];
-            const named = rest.length > 0 ? wsRulesNotShownLine(rest, namespace) : '';
+            const restCount = left.length + rules.length - i - 1;
+            const named = restCount > 0
+                ? wsRulesNotShownLine(wsRuleView(left, rules, i + 1), restCount, namespace)
+                : '';
             if (fits(shown + lines[i] + named)) {
                 shown += lines[i];
                 continue;
@@ -4717,9 +4720,12 @@ export function renderWorkingSetTier0Prefix(state, activeSession) {
                 break;
             left.push(rules[i]);
         }
-        left.push(...rules.slice(i));
+        for (; i < rules.length; i++)
+            left.push(rules[i]);
         // The reserve can leave nothing over: never print a `count=0` manifest.
-        body = shown + (left.length > 0 ? wsRulesNotShownLine(left, namespace) : '');
+        body =
+            shown +
+                (left.length > 0 ? wsRulesNotShownLine(left, left.length, namespace) : '');
     }
     const text = open + body + close;
     return {

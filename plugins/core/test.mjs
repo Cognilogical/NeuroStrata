@@ -13232,6 +13232,56 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     assert.ok(plain.text.includes(`Active Task: ${'t'.repeat(128)}`))
   })
 
+  it('builds the not-shown reserve as a view, not a per-rule suffix copy', () => {
+    const scope = wsScope(REPO_ROOT)
+    let slices = 0
+    class CountingArray extends Array {
+      static get [Symbol.species]() {
+        return CountingArray
+      }
+      slice(...args) {
+        slices += 1
+        return super.slice(...args)
+      }
+    }
+    const roots = CountingArray.from(
+      Array.from({ length: 64 }, (_, i) =>
+        wsNode(`rule:copy-${i}`, 'golden_rule', { summary: 's'.repeat(2000) })
+      )
+    )
+    const tier0 = renderWorkingSetTier0Prefix(wsState(scope, { roots }), {})
+    assert.match(tier0.text, /Not Shown/)
+    assert.equal(
+      slices,
+      0,
+      'the reserve must not copy the remaining rules on every rule'
+    )
+  })
+
+  it('defers a rule that fits alone when the reserve for the rest does not', () => {
+    const scope = wsScope(REPO_ROOT)
+    // The first rule fits by itself, but not together with the line naming
+    // every rule behind it. Priority order defers it instead of skipping to a
+    // later, smaller rule.
+    const first = wsNode(`rule:first-${'f'.repeat(1014)}`, 'golden_rule', {
+      summary: '['.repeat(512)
+    })
+    const rest = Array.from({ length: 80 }, (_, i) =>
+      wsNode(`rule:tail-${i}`, 'golden_rule', { summary: 't'.repeat(10) })
+    )
+    const tier0 = renderWorkingSetTier0Prefix(
+      wsState(scope, { roots: [first, ...rest] }),
+      {}
+    )
+    assert.equal(tier0.rulesLeftOut, true)
+    assert.ok(!tier0.text.includes('  - '), tier0.text)
+    const line = tier0.text
+      .split('\n')
+      .find((entry) => entry.startsWith('[NeuroStrata Golden Rules Not Shown]'))
+    assert.ok(line, tier0.text)
+    assert.ok(line.includes('count=81'), line)
+  })
+
   it('charges the frame close once, so a line that exactly fits is kept', () => {
     const scope = wsScope(REPO_ROOT)
     const state = wsState(scope, {
