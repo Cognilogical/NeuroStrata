@@ -721,6 +721,9 @@ pub enum ReasoningMaterializeError {
     BaseLimitExceeded { max: usize, actual: usize },
     /// Inferred closure exceeded the caller-provided bound.
     InferredLimitExceeded { max: usize, actual: usize },
+    /// Preflight subPropertyOf/equivalentProperty closure index exceeded the
+    /// hard cap tied to the base pre-allocation contract.
+    ClosureLimitExceeded { max: usize, actual: usize },
     /// An inferred triple's derivation could not be reconstructed by audit.
     /// Carries the offending triple and the reason; the whole call fails closed.
     ProofUnavailable { triple: String, reason: String },
@@ -738,6 +741,10 @@ impl std::fmt::Display for ReasoningMaterializeError {
             Self::InferredLimitExceeded { max, actual } => write!(
                 f,
                 "inferred triple count {actual} exceeds max_inferred_triples {max}"
+            ),
+            Self::ClosureLimitExceeded { max, actual } => write!(
+                f,
+                "preflight subproperty closure entries {actual} exceed maximum {max}"
             ),
             Self::ProofUnavailable { triple, reason } => write!(
                 f,
@@ -3472,8 +3479,10 @@ pub const MAX_PRP_SPO2_CHAIN_DEPTH: usize = 256;
 /// literally in the base, and gathers each group from explicit base triples whose
 /// predicate entails that property through the base `rdfs:subPropertyOf` /
 /// `owl:equivalentProperty` closure. Not counted here: functional typing the
-/// reasoner derives from other axioms, and `owl:sameAs`-merged values; the
-/// post-materialization inferred cap remains the backstop for those. `n^2` is
+/// reasoner derives from other axioms, chain-derived triples
+/// (`prp-spo2`/`prp-trp`/`prp-symp` entailments), and `owl:sameAs`-merged
+/// values; the post-materialization inferred cap remains the backstop for
+/// those. `n^2` is
 /// exact for the join above, so the boundary check rejects only groups the
 /// reasoner would actually overrun the cap with.
 fn functional_pair_count(n: usize) -> usize {
@@ -3501,67 +3510,90 @@ fn preflight_functional_cross_product(
         return Ok(());
     }
 
-    // prp-fp joins on (property, subject) and prp-ifp on (property, value).
-    // Keying by subject alone would merge distinct properties and over-count.
-    // The reasoner applies prp-spo1/prp-eqp first, so a value asserted on a
-    // sub-property of a functional property joins that property's group:
-    // close the base over rdfs:subPropertyOf / owl:equivalentProperty.
-    let mut supers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let link = |p: &str, q: &str, supers: &mut BTreeMap<String, BTreeSet<String>>| {
-        supers.entry(p.to_owned()).or_default().insert(q.to_owned());
+    // Reverse adjacency over base schema edges: sub_of[q] contains p when
+    // p rdfs:subPropertyOf q, and equivalentProperty contributes both ways.
+    // Only IRI property terms participate; blank nodes/literals cannot be
+    // properties. Size is bounded by base_triples.len() (<= MAX_BASE_TRIPLES).
+    let mut sub_of: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let link_sub = |sub: &str, sup: &str, sub_of: &mut BTreeMap<String, BTreeSet<String>>| {
+        sub_of
+            .entry(sup.to_owned())
+            .or_default()
+            .insert(sub.to_owned());
     };
     for t in base_triples {
         let subject = nb_iri(&t.subject);
         let object = term_named(&t.object).map(|n| n.as_str()).unwrap_or("");
-        // Only IRI property terms participate in the closure; blank nodes and
-        // literals cannot be properties.
         if subject.is_empty() || object.is_empty() {
             continue;
         }
         match t.predicate.as_str() {
-            RDFS_SUBPROP_OF => link(subject, object, &mut supers),
+            RDFS_SUBPROP_OF => link_sub(subject, object, &mut sub_of),
             OWL_EQUIV_PROP => {
-                link(subject, object, &mut supers);
-                link(object, subject, &mut supers);
+                link_sub(subject, object, &mut sub_of);
+                link_sub(object, subject, &mut sub_of);
             }
             _ => {}
         }
     }
-    // Transitive closure; the seen-set bounds each walk by the property count.
-    let props: Vec<String> = supers.keys().cloned().collect();
-    for p in props {
-        let mut stack: Vec<String> = supers
-            .get(&p)
-            .map(|s| s.iter().cloned().collect())
-            .unwrap_or_default();
-        let mut seen: BTreeSet<String> = stack.iter().cloned().collect();
-        while let Some(q) = stack.pop() {
-            if let Some(next) = supers.get(&q) {
-                for r in next {
-                    if seen.insert(r.clone()) {
-                        stack.push(r.clone());
+
+    // Reverse reachability only from functional/inverse-functional targets.
+    // For each target q, every visited predicate p entails q (p =>* q).
+    // This avoids the all-pairs super-property closure (P2-2 OOM) and gives
+    // direct predicate lookup during the base scan (P2-1).
+    // Hard cap tied to the existing pre-allocation contract (MAX_BASE_TRIPLES):
+    // fail closed if the entailment index would exceed it.
+    let mut entails_functional: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut entails_inverse: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut closure_entries: usize = 0;
+    let mut index_target = |target: &str,
+                            out: &mut BTreeMap<String, BTreeSet<String>>|
+     -> Result<(), ReasoningMaterializeError> {
+        let mut stack: Vec<String> = vec![target.to_owned()];
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        while let Some(p) = stack.pop() {
+            if !seen.insert(p.clone()) {
+                continue;
+            }
+            closure_entries = closure_entries.saturating_add(1);
+            if closure_entries > MAX_BASE_TRIPLES {
+                return Err(ReasoningMaterializeError::ClosureLimitExceeded {
+                    max: MAX_BASE_TRIPLES,
+                    actual: closure_entries,
+                });
+            }
+            out.entry(p.clone()).or_default().insert(target.to_owned());
+            if let Some(subs) = sub_of.get(&p) {
+                for s in subs {
+                    if !seen.contains(s) {
+                        stack.push(s.clone());
                     }
                 }
             }
         }
-        supers.entry(p).or_default().extend(seen);
+        Ok(())
+    };
+    for q in &functional {
+        index_target(q, &mut entails_functional)?;
     }
-    let entails = |p: &str, q: &str| p == q || supers.get(p).is_some_and(|s| s.contains(q));
+    for q in &inverse_functional {
+        index_target(q, &mut entails_inverse)?;
+    }
 
     let mut values_by_subject: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     let mut subjects_by_value: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     for t in base_triples {
         let p = t.predicate.as_str();
-        for q in &functional {
-            if entails(p, q) {
+        if let Some(targets) = entails_functional.get(p) {
+            for q in targets {
                 values_by_subject
                     .entry((q.clone(), nt_subject(&t.subject)))
                     .or_default()
                     .insert(nt_term(&t.object));
             }
         }
-        for q in &inverse_functional {
-            if entails(p, q) {
+        if let Some(targets) = entails_inverse.get(p) {
+            for q in targets {
                 subjects_by_value
                     .entry((q.clone(), nt_term(&t.object)))
                     .or_default()
@@ -4511,6 +4543,109 @@ mod tests {
         assert_eq!(functional_pair_count(3), 9);
         // An overflowing group must still compare greater than any cap.
         assert_eq!(functional_pair_count(usize::MAX), usize::MAX);
+    }
+
+    #[test]
+    fn preflight_counts_multi_hop_and_cyclic_subproperty_chains() {
+        // p -> mid -> q (multi-hop) and a q <-> alt cycle: values asserted on p
+        // must be counted under the functional target q.
+        let mut base = vec![
+            ex_tb(
+                "http://ex.org/q",
+                RDF_TYPE,
+                "http://www.w3.org/2002/07/owl#FunctionalProperty",
+            ),
+            ex_tb("http://ex.org/mid", RDFS_SUBPROP_OF, "http://ex.org/q"),
+            ex_tb("http://ex.org/p", RDFS_SUBPROP_OF, "http://ex.org/mid"),
+            // Cycle via equivalentProperty; must not loop and must still entail q.
+            ex_tb("http://ex.org/q", OWL_EQUIV_PROP, "http://ex.org/alt"),
+            ex_tb("http://ex.org/alt", OWL_EQUIV_PROP, "http://ex.org/q"),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a"),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/b"),
+        ];
+        let err = preflight_functional_cross_product(&base, 2)
+            .expect_err("multi-hop sub-property values must join the functional group");
+        assert_eq!(
+            err.to_string(),
+            "inferred triple count 4 exceeds max_inferred_triples 2"
+        );
+        // The reverse equivalent edge also makes alt entail q; data asserted on
+        // alt joins the same (q, x) group.
+        base.push(ex_tb(
+            "http://ex.org/x",
+            "http://ex.org/alt",
+            "http://ex.org/c",
+        ));
+        let err = preflight_functional_cross_product(&base, 8)
+            .expect_err("equivalent/cyclic edge must contribute values");
+        assert_eq!(
+            err.to_string(),
+            "inferred triple count 9 exceeds max_inferred_triples 8"
+        );
+    }
+
+    #[test]
+    fn preflight_rejects_large_closure_index_without_huge_fixture() {
+        // Many functional targets share one sub-property chain. The base is
+        // small (chain + declarations), but reverse reachability walks the
+        // chain once per target, so closure entries grow as targets * depth.
+        // The cap is tied to the existing pre-allocation contract
+        // (MAX_BASE_TRIPLES); exceeding it must fail closed.
+        let chain_depth: usize = 200;
+        let targets: usize = 300;
+        let mut base: Vec<oxrdf::Triple> = Vec::with_capacity(chain_depth + targets * 2);
+        for i in 0..chain_depth {
+            base.push(ex_tb(
+                &format!("http://ex.org/p{i}"),
+                RDFS_SUBPROP_OF,
+                &format!("http://ex.org/p{}", i + 1),
+            ));
+        }
+        let top = format!("http://ex.org/p{chain_depth}");
+        for t in 0..targets {
+            let q = format!("http://ex.org/f{t}");
+            base.push(ex_tb(
+                &q,
+                RDF_TYPE,
+                "http://www.w3.org/2002/07/owl#FunctionalProperty",
+            ));
+            base.push(ex_tb(&top, RDFS_SUBPROP_OF, &q));
+        }
+        assert!(
+            base.len() < 1_000,
+            "fixture must stay small (got {} triples)",
+            base.len()
+        );
+        let err = preflight_functional_cross_product(&base, usize::MAX)
+            .expect_err("closure index must fail closed at the pre-allocation cap");
+        assert!(matches!(
+            err,
+            ReasoningMaterializeError::ClosureLimitExceeded {
+                max: MAX_BASE_TRIPLES,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn preflight_counts_inverse_functional_multi_hop_subproperty() {
+        let base = vec![
+            ex_tb(
+                "http://ex.org/q",
+                RDF_TYPE,
+                "http://www.w3.org/2002/07/owl#InverseFunctionalProperty",
+            ),
+            ex_tb("http://ex.org/mid", RDFS_SUBPROP_OF, "http://ex.org/q"),
+            ex_tb("http://ex.org/p", RDFS_SUBPROP_OF, "http://ex.org/mid"),
+            ex_tb("http://ex.org/a", "http://ex.org/p", "http://ex.org/shared"),
+            ex_tb("http://ex.org/b", "http://ex.org/p", "http://ex.org/shared"),
+        ];
+        let err = preflight_functional_cross_product(&base, 2)
+            .expect_err("inverse-functional multi-hop subproperty must be counted");
+        assert_eq!(
+            err.to_string(),
+            "inferred triple count 4 exceeds max_inferred_triples 2"
+        );
     }
 
     #[test]
