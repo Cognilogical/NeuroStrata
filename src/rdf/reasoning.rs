@@ -6061,19 +6061,26 @@ mod tests {
     #[test]
     fn same_as_dedup_scan_charges_work_budget() {
         // #707 P1-2: dedup membership scans must charge global work budget.
-        // One unique value repeated only: no pair generation. The delta between
-        // one row and four duplicate rows is exactly the duplicate comparisons.
-        let unique = vec![
-            ex_tb("http://ex.org/p", RDF_TYPE, OWL_FUNCTIONAL_PROPERTY),
-            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a"),
-        ];
-        let duplicates = vec![
-            ex_tb("http://ex.org/p", RDF_TYPE, OWL_FUNCTIONAL_PROPERTY),
-            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a"),
-            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a"),
-            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a"),
-            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a"),
-        ];
+        // Every graph below has the same type-triple count and the same number
+        // of property rows, so the only measured difference is dedup work.
+        let rows = 4usize;
+        let axiom = || ex_tb("http://ex.org/p", RDF_TYPE, OWL_FUNCTIONAL_PROPERTY);
+        let duplicates: Vec<oxrdf::Triple> = std::iter::once(axiom())
+            .chain(
+                (0..rows).map(|_| ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a")),
+            )
+            .collect();
+        // Same row count, but each row is its own subject: no group ever holds
+        // a second value, so there is neither a dedup comparison nor a pair.
+        let singles: Vec<oxrdf::Triple> = std::iter::once(axiom())
+            .chain((0..rows).map(|i| {
+                ex_tb(
+                    &format!("http://ex.org/x{i}"),
+                    "http://ex.org/p",
+                    "http://ex.org/a",
+                )
+            }))
+            .collect();
         let run = |base: &[oxrdf::Triple]| -> usize {
             let graph = AuditGraph::new_with_base(base.to_vec(), base.to_vec());
             let existing: HashSet<String> = base.iter().map(nt_triple).collect();
@@ -6082,21 +6089,30 @@ mod tests {
                 .expect("small graph is in budget");
             work
         };
-        let base_work = run(&unique);
+        let singles_work = run(&singles);
         let duplicate_work = run(&duplicates);
-        // Three extra rows means three extra predicate scans; anything beyond
-        // that can only be the duplicate comparisons.
-        let extra_scans = duplicates.len() - unique.len();
-        assert!(
-            duplicate_work > base_work + extra_scans,
-            "duplicate comparisons must be charged: base {base_work}, duplicates {duplicate_work}"
+        // Four identical rows: row 2 scans the one stored value and matches,
+        // rows 3 and 4 do the same, so exactly three comparisons are charged.
+        // This is measured against the equal-row-count control, not inferred
+        // from a scan-count assumption.
+        let dedup_charges = duplicate_work - singles_work;
+        assert_eq!(
+            dedup_charges,
+            rows - 1,
+            "each repeated row must charge one dedup comparison: singles {singles_work}, duplicates {duplicate_work}"
         );
 
-        // Leave exactly the non-dedup work of budget: only the dedup charges
-        // can push it over, so an uncharged dedup scan would return Ok here.
+        // Pin the exact total charge in both directions: starting one below the
+        // measured total leaves work exactly at the cap, one more fails at the
+        // first over-budget charge. No assumed slack is involved.
         let graph = AuditGraph::new_with_base(duplicates.clone(), duplicates.clone());
         let existing: HashSet<String> = duplicates.iter().map(nt_triple).collect();
-        let mut work = MAX_SAME_AS_WORK_OPS - (base_work + extra_scans);
+        let mut work = MAX_SAME_AS_WORK_OPS - duplicate_work;
+        same_as_post_pass(&graph, &existing, 500_000, 500_000, 0, &mut work)
+            .expect("the exact measured work fits the budget");
+        assert_eq!(work, MAX_SAME_AS_WORK_OPS);
+
+        let mut work = MAX_SAME_AS_WORK_OPS - duplicate_work + 1;
         let err = same_as_post_pass(&graph, &existing, 500_000, 500_000, 0, &mut work)
             .expect_err("dedup scan work must be charged and fail closed at budget");
         match err {

@@ -97,7 +97,7 @@
 - Modify: `src/rdf/reasoning.rs` (tests only)
 
 - [ ] **Step 1: RED test edits:**
-  - `same_as_dedup_scan_charges_work_budget`: one subject, one unique value, four duplicate rows (no pair generation); `work = MAX - 5`; assert error and `actual > MAX` (exact `MAX + 1`).
+  - `same_as_dedup_scan_charges_work_budget`: equal-row-count control (four rows, distinct subjects, so no dedup comparison and no pair generation) against four duplicate rows (no pair generation); the measured work delta is exactly the dedup charges and must equal `rows - 1`; then pin the exact total: seeding `MAX_SAME_AS_WORK_OPS - duplicate_work` passes with `work == MAX`, one more fails with `actual == MAX + 1`.
   - `same_as_global_work_budget_fails_closed_across_fixpoint_rounds`: before the e2e call, run `same_as_post_pass` once on the same graph with `work = 0` and assert `Ok` with `0 < work <= MAX_SAME_AS_WORK_OPS` (the deleted first-pass invariant); keep the e2e fail-closed assertion; comment why the fixture stays under the 50k base cap.
 - [ ] **Step 2:** Run both → RED on current main for the dedup attribution (the pair charge alone trips the budget; removing dedup charging keeps it green) and for the missing first-pass invariant (assertion absent).
 - [ ] **Step 3:** Prove the dedup test discriminates by temporarily disabling the dedup `charge_same_as_work` calls, observing failure, then restoring.
