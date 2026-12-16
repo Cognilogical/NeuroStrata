@@ -4,7 +4,7 @@
 
 Issue #778 groups the still-present findings from the fresh-eyes panels of
 PR #771 and PR #772, which both touched `src/ingest_watch.rs`. The base for
-this lane is `origin/main` at `311a0957`. Each finding was re-verified against
+this lane is `origin/main` at `89d0ada0`. Each finding was re-verified against
 that tree before a line changed; the evidence column of the panel tables is
 reproduced in the PR body disposition table.
 
@@ -92,22 +92,34 @@ production snapshots once and calls the pure helper.
 `watch_root` canonicalizes once, watches the canonical path and records both
 the canonical identity and the submitted spelling in an alias map. `unwatch`
 resolves alias spellings to the recorded identity, tolerates `PathNotFound`
-and `WatchNotFound` from the backend (a deleted root has no watch left), and
-only then removes the set entry and aliases (R6, R9).
+and `WatchNotFound` from the backend (a deleted root has no watch left; pinned
+`notify 9` maps a missing kqueue watch to `WatchNotFound` too), and only then
+removes the set entry and aliases (R6, R9). A `Generic` backend error is not
+tolerated: in `notify 9` it signals a real channel or waker failure, so
+swallowing it would leak a watch while the bookkeeping claimed it was gone.
 
 ### 3.5 Unregister ordering
 
-Deactivate the watch before persisting the removal (R10). A failed unwatch
-restores the runtime for a retry; a failed persist re-arms the watch and
-restores the runtime in both the shared and exclusive cases.
+Deactivate the watch before persisting the removal (R10), holding the state
+lock across the watcher change, the durable save and the in-memory removal:
+no event and no concurrent re-registration can observe a half-removed root.
 
-Rollback also restores scheduling: the debounce burst and retry deadline
-removed for the key are reinserted, so a restored registration still fires its
-due work without waiting for an unrelated filesystem event. When the re-arm
-itself fails after a failed persist, the restored runtime carries
-`watch_active: false`: the watch is gone, so a `true` flag would make
-`status()` lie and make `ensure_runtime` skip the activation retry. Both
-behaviors are pinned by regressions that fail on the old code.
+Scheduling is cleared only after the durable removal commits. A failed
+unwatch or a failed persist therefore returns with the runtime, its debounce
+burst and its retry deadline intact -- nothing has to be reinserted, and an
+in-flight `fire` cannot delete a burst that was never removed. A failed
+persist re-arms the watch: on success the runtime is `watch_active: true`
+(even when it was inactive before, because the watch is armed again), and on
+failure it is `watch_active: false` so `status()` stays truthful and
+`ensure_runtime` retries the activation.
+
+Unwatching an ancestor re-arms every registered descendant under it, only
+once the ancestor unwatch has succeeded -- a failed unwatch leaves the
+descendants' watch state untouched: a
+backend may drop watches inherited from a recursive ancestor, and a
+descendant left with a dead watch but `watch_active: true` would lose events
+silently. A descendant whose re-arm fails is marked inactive for the retry.
+These behaviors are pinned by regressions that fail on the old code.
 
 ## 4. Verification
 

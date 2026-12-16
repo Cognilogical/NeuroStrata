@@ -63,16 +63,31 @@ No full-workspace test run. The strict task gate runs on push.
 
 ## Step 4 - Evidence and commit structure
 
-Two commits, in dependency order:
+Seven commits, in dependency order:
 
-1. `ca923e4f` - docs only: this plan, the design spec, and the prettier
+1. `932ef2eb` - docs only: this plan, the design spec, and the prettier
    normalization of `CHANGELOG.md`.
-2. One cohesive source+test commit for `src/ingest_watch.rs`, with the real
-   pre-commit hooks enabled. A one-finding-per-commit split is not possible:
-   single production hunks close several findings at once (the root-resolution
-   hunk alone covers R21/R23/N1/P2-7/R4/R5/N2) and the new tests depend on the
-   new helper APIs, so any finer split would produce non-compiling intermediate
-   commits. The owner authorized this cohesive-commit exception.
+2. `1f5ac927` - the cohesive source+test commit for `src/ingest_watch.rs`,
+   with the real pre-commit hooks enabled. A one-finding-per-commit split is
+   not possible: single production hunks close several findings at once (the
+   root-resolution hunk alone covers R21/R23/N1/P2-7/R4/R5/N2) and the new
+   tests depend on the new helper APIs, so any finer split would produce
+   non-compiling intermediate commits. The owner authorized this
+   cohesive-commit exception.
+3. `a257d2a5` - docs: point this plan at the real docs commit.
+4. `2f11fa0f` - docs: keep machine paths out of the tracked lane plan.
+5. `90f1df3b` - fix: restore pending scheduling when unregister rolls back.
+6. `d8cb13a4` - fix: mark the restored runtime inactive when reactivation
+   fails.
+7. `41e15952` - docs: record the rollback fixes here and in the spec
+   (task neurostrata-iwlx).
+
+The fresh-panel P3 remediation round is staged on top of `41e15952`: it
+strengthens the non-discriminating tests, reworks `unregister` so scheduling
+is cleared only after the durable removal (the earlier round removed it first
+and restored it on rollback), re-arms nested roots only after a successful
+ancestor unwatch, and drops the unrelated prettier churn from `CHANGELOG.md`, leaving only the
+R12 split and the #778 entry.
 
 RED/GREEN evidence was gathered by reverting one production hunk at a time
 (hunk-revert harness) and then by surgical mutations that keep the tree
@@ -104,12 +119,12 @@ After green CI, one panel request comment at the head SHA.
 Two further P2 markers arrived after publication, each fixed as its own commit
 in the same lane (real hooks, no bypass):
 
-1. `f6bc51d4` - restore pending scheduling when unregister rolls back
+1. `90f1df3b` - restore pending scheduling when unregister rolls back
    (PRRT_kwDOSGVZFM7EL3SE). A failed unwatch already restored the runtime; it
    now also reinserts the debounce burst and retry deadline it had cleared.
    RED: `unregister_restores_pending_scheduling_when_unwatch_fails` failed on
    the old rollback.
-2. `8938461c` - mark the restored runtime inactive when reactivation fails
+2. `d8cb13a4` - mark the restored runtime inactive when reactivation fails
    (PRRT_kwDOSGVZFM7EL3SK). After a failed persist plus a failed re-arm, the
    restored runtime keeps `watch_active: false` so `status()` stays truthful
    and `ensure_runtime` retries activation. RED:
