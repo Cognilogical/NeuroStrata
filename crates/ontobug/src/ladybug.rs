@@ -51,7 +51,18 @@ const CREATE_TABLE: &str = "CREATE NODE TABLE SchemaEntry(\
     active BOOLEAN, \
     loadedAt STRING, \
     appliesTo STRING, \
-    imports STRING)";
+    imports STRING, \
+    sourceKind STRING, \
+    sourceId STRING, \
+    projectorVersion STRING)";
+
+/// Managed-source metadata columns added to `SchemaEntry` after its first release.
+/// Older databases gain them through [`LadybugSchemaStore::ensure_table_on`].
+const SCHEMA_ENTRY_SOURCE_COLUMNS: [(&str, &str); 3] = [
+    ("sourceKind", "STRING"),
+    ("sourceId", "STRING"),
+    ("projectorVersion", "STRING"),
+];
 
 /// Node and relationship tables for projected schema content: the schemas themselves as
 /// a property graph (see [`LadybugSchemaStore::project_ontology`]), plus the lossless
@@ -126,6 +137,66 @@ pub struct NamespaceInfo {
     pub terms: usize,
     /// Triple rows whose subject falls in this namespace.
     pub triples: usize,
+}
+
+/// The projector version stamped on managed `SchemaEntry` rows (spec §6.2).
+pub const PROJECTOR_VERSION: &str = "ns-ontobug-catalog-v1";
+
+/// The managed-graph scope of one NeuroStrata namespace (spec §6.3): every graph a
+/// projection reads or writes for it lives under [`Self::graph_prefix`], plus the
+/// shared embedded prefix every namespace sees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceProjectionScope {
+    /// The namespace, RFC3986 percent-encoded ([`encode_namespace`]).
+    pub namespace_key: String,
+    /// `urn:neurostrata:ontology:{namespace_key}:`
+    pub graph_prefix: String,
+    /// `urn:neurostrata:ontology:_embedded:` (shared, read-only).
+    pub embedded_prefix: String,
+}
+
+impl NamespaceProjectionScope {
+    pub const EMBEDDED_PREFIX: &str = "urn:neurostrata:ontology:_embedded:";
+    pub const GRAPH_PREFIX: &str = "urn:neurostrata:ontology:";
+
+    /// The scope of `namespace`; callers validate the namespace itself.
+    pub fn new(namespace: &str) -> Self {
+        let namespace_key = encode_namespace(namespace);
+        let graph_prefix = format!("{}{}:", Self::GRAPH_PREFIX, namespace_key);
+        Self {
+            namespace_key,
+            graph_prefix,
+            embedded_prefix: Self::EMBEDDED_PREFIX.to_owned(),
+        }
+    }
+}
+
+/// RFC3986 percent-encoding of a namespace's UTF-8 bytes for managed graph IRIs:
+/// unreserved characters stay, everything else (`/`, `%`, …) becomes uppercase `%XX`.
+pub fn encode_namespace(namespace: &str) -> String {
+    let mut out = String::with_capacity(namespace.len());
+    for byte in namespace.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Source provenance stored on a managed `SchemaEntry` row (spec §6.2). `None` means
+/// the row predates the metadata columns (or carries no managed source): the legacy
+/// default, read back from the columns' empty/NULL values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SchemaEntryMetadata {
+    /// `embedded_shacl`, `registry_shacl` or `ontology_memory`.
+    pub source_kind: Option<String>,
+    /// Embedded document name, registry row id or ontology memory id.
+    pub source_id: Option<String>,
+    /// The projector that wrote the row ([`PROJECTOR_VERSION`]).
+    pub projector_version: Option<String>,
 }
 
 /// One RDF triple as stored losslessly in Ladybug: subject/predicate/object are
@@ -290,15 +361,33 @@ impl LadybugSchemaStore {
 
     pub fn ensure_table(&self) -> Result<()> {
         let conn = self.connection()?;
+        self.ensure_table_on(&conn)?;
+        self.backfill_namespaces()?;
+        self.refresh_namespaces()?;
+        Ok(())
+    }
+
+    /// Creates missing registry/content tables and adds columns introduced after a
+    /// database was written, on a caller-supplied connection. Idempotent and DDL-only:
+    /// safe in a dedicated write turn before reconcile/project, and it never starts,
+    /// commits or rolls back a transaction.
+    pub fn ensure_table_on(&self, conn: &Connection<'_>) -> Result<()> {
         // `IF NOT EXISTS` keeps re-opens idempotent across lbug versions that accept it;
         // otherwise fall back to a plain CREATE and ignore "already exists".
         let mut ddls = vec![CREATE_TABLE.to_string()];
         ddls.extend(CONTENT_TABLES.iter().map(|s| s.to_string()));
         for ddl in &ddls {
-            Self::create_ignoring_exists(&conn, ddl)?;
+            Self::create_ignoring_exists(conn, ddl)?;
         }
-        // Databases written before a column existed gain it here: `ADD IF NOT EXISTS`
-        // NULL-fills existing rows, and the backfill derives their values.
+        // Databases written before a column existed gain it here: probe first so a
+        // repeated call issues no ALTER at all, and `ADD` NULL-fills existing rows.
+        let present = Self::table_columns(conn, "SchemaEntry")?;
+        for (column, dtype) in SCHEMA_ENTRY_SOURCE_COLUMNS {
+            if !present.contains(column) {
+                conn.query(&format!("ALTER TABLE SchemaEntry ADD {column} {dtype}"))
+                    .map_err(|e| Error::Ladybug(e.to_string()))?;
+            }
+        }
         for (table, column, dtype) in [
             ("OntologyClass", "namespace", "STRING"),
             ("OntologyProperty", "namespace", "STRING"),
@@ -311,9 +400,22 @@ impl LadybugSchemaStore {
             ))
             .map_err(|e| Error::Ladybug(e.to_string()))?;
         }
-        self.backfill_namespaces()?;
-        self.refresh_namespaces()?;
         Ok(())
+    }
+
+    /// The column names `CALL table_info` reports for `table`.
+    fn table_columns(conn: &Connection<'_>, table: &str) -> Result<BTreeSet<String>> {
+        let mut out = BTreeSet::new();
+        for row in conn
+            .query(&format!("CALL table_info('{table}') RETURN *"))
+            .map_err(|e| Error::Ladybug(e.to_string()))?
+        {
+            let row = row.row_result().map_err(Error::Ladybug)?;
+            if let Some(Value::String(name)) = row.get(1) {
+                out.insert(name.clone());
+            }
+        }
+        Ok(out)
     }
 
     fn create_ignoring_exists(conn: &Connection<'_>, ddl: &str) -> Result<()> {
@@ -354,6 +456,16 @@ impl LadybugSchemaStore {
 
     /// Registers a graph, replacing any previous registration of it in the same role.
     pub fn upsert(&self, entry: &SchemaGraph) -> Result<()> {
+        self.upsert_with_metadata(entry, &SchemaEntryMetadata::default())
+    }
+
+    /// Registers a graph with its managed-source provenance, replacing any previous
+    /// registration of it in the same role.
+    pub fn upsert_with_metadata(
+        &self,
+        entry: &SchemaGraph,
+        metadata: &SchemaEntryMetadata,
+    ) -> Result<()> {
         let conn = self.connection()?;
         let id = entry_id(&entry.graph, entry.role);
         // Delete-then-create: portable across Ladybug versions without relying on MERGE.
@@ -366,7 +478,8 @@ impl LadybugSchemaStore {
             .prepare(
                 "CREATE (:SchemaEntry {id: $id, graph: $graph, role: $role, \
                  ontologyIri: $ontologyIri, version: $version, sha256: $sha256, \
-                 active: $active, loadedAt: $loadedAt, appliesTo: $appliesTo, imports: $imports})",
+                 active: $active, loadedAt: $loadedAt, appliesTo: $appliesTo, imports: $imports, \
+                 sourceKind: $sourceKind, sourceId: $sourceId, projectorVersion: $projectorVersion})",
             )
             .map_err(|e| Error::Ladybug(e.to_string()))?;
         conn.execute(
@@ -414,6 +527,18 @@ impl LadybugSchemaStore {
                             .collect::<Vec<_>>(),
                     )?),
                 ),
+                (
+                    "sourceKind",
+                    Value::String(metadata.source_kind.clone().unwrap_or_default()),
+                ),
+                (
+                    "sourceId",
+                    Value::String(metadata.source_id.clone().unwrap_or_default()),
+                ),
+                (
+                    "projectorVersion",
+                    Value::String(metadata.projector_version.clone().unwrap_or_default()),
+                ),
             ],
         )
         .map_err(|e| Error::Ladybug(e.to_string()))?;
@@ -445,11 +570,23 @@ impl LadybugSchemaStore {
     /// Every registration, ordered by role then graph, like
     /// [`Catalog::list`](crate::Catalog::list).
     pub fn load_entries(&self) -> Result<Vec<SchemaGraph>> {
+        Ok(self
+            .load_entries_with_metadata()?
+            .into_iter()
+            .map(|(entry, _)| entry)
+            .collect())
+    }
+
+    /// Every registration with its managed-source provenance, in the same order as
+    /// [`Self::load_entries`]. Rows written before the metadata columns existed read
+    /// [`SchemaEntryMetadata::default`].
+    pub fn load_entries_with_metadata(&self) -> Result<Vec<(SchemaGraph, SchemaEntryMetadata)>> {
         let conn = self.connection()?;
         let result = conn
             .query(
                 "MATCH (e:SchemaEntry) RETURN e.graph, e.role, e.ontologyIri, e.version, \
-                 e.sha256, e.active, e.loadedAt, e.appliesTo, e.imports",
+                 e.sha256, e.active, e.loadedAt, e.appliesTo, e.imports, \
+                 e.sourceKind, e.sourceId, e.projectorVersion",
             )
             .map_err(|e| Error::Ladybug(e.to_string()))?;
         let mut out = Vec::new();
@@ -500,9 +637,17 @@ impl LadybugSchemaStore {
             e.applies_to.sort_by_key(|g| g.to_string());
             e.imports.sort();
             e.imports.dedup();
-            out.push(e);
+            let optional = |value: String| (!value.is_empty()).then_some(value);
+            out.push((
+                e,
+                SchemaEntryMetadata {
+                    source_kind: optional(value_string(&row, 9)?),
+                    source_id: optional(value_string(&row, 10)?),
+                    projector_version: optional(value_string(&row, 11)?),
+                },
+            ));
         }
-        out.sort_by_key(|e: &SchemaGraph| (e.role, e.graph.to_string()));
+        out.sort_by_key(|(e, _)| (e.role, e.graph.to_string()));
         Ok(out)
     }
 }
@@ -2217,5 +2362,84 @@ mod tests {
             stmt,
             "COPY RdfNode FROM '/tmp/O\\'Reilly/ontobug-copy-1/copy.csv' (HEADER true, PARALLEL=FALSE)"
         );
+    }
+
+    /// The pre-metadata `SchemaEntry` shape, as written by older ontobug versions.
+    const LEGACY_SCHEMA_ENTRY_DDL: &str = "CREATE NODE TABLE SchemaEntry(\
+        id STRING PRIMARY KEY, graph STRING, role STRING, ontologyIri STRING, \
+        version STRING, sha256 STRING, active BOOLEAN, loadedAt STRING, \
+        appliesTo STRING, imports STRING)";
+
+    fn schema_entry_columns(conn: &Connection<'_>) -> BTreeSet<String> {
+        conn.query("CALL table_info('SchemaEntry') RETURN *")
+            .unwrap()
+            .map(|row| {
+                let row = row.row_result().unwrap();
+                match row.get(1) {
+                    Some(Value::String(name)) => name.clone(),
+                    other => panic!("unexpected table_info row: {other:?}"),
+                }
+            })
+            .collect()
+    }
+
+    fn downgrade_schema_entry_to_legacy(store: &LadybugSchemaStore) {
+        let conn = store.connection().unwrap();
+        conn.query("DROP TABLE SchemaEntry").unwrap();
+        conn.query(LEGACY_SCHEMA_ENTRY_DDL).unwrap();
+        assert!(!schema_entry_columns(&conn).contains("sourceKind"));
+    }
+
+    #[test]
+    fn ensure_table_on_adds_schema_entry_source_columns_idempotently() {
+        let store = LadybugSchemaStore::open_in_memory().unwrap();
+        downgrade_schema_entry_to_legacy(&store);
+        let conn = store.connection().unwrap();
+        store.ensure_table_on(&conn).unwrap();
+        // A second run must be a no-op, not an "already exists" failure.
+        store.ensure_table_on(&conn).unwrap();
+        let columns = schema_entry_columns(&conn);
+        for column in ["sourceKind", "sourceId", "projectorVersion"] {
+            assert!(columns.contains(column), "missing {column}: {columns:?}");
+        }
+    }
+
+    #[test]
+    fn schema_entry_round_trips_source_kind_source_id_projector_version() {
+        let store = LadybugSchemaStore::open_in_memory().unwrap();
+        let entry = SchemaGraph::new(
+            GraphName::NamedNode(NamedNode::new("https://ex.org/managed").unwrap()),
+            SchemaRole::Ontology,
+        );
+        let metadata = SchemaEntryMetadata {
+            source_kind: Some("ontology_memory".into()),
+            source_id: Some("memory-42".into()),
+            projector_version: Some(PROJECTOR_VERSION.into()),
+        };
+        store.upsert_with_metadata(&entry, &metadata).unwrap();
+        assert_eq!(
+            store.load_entries_with_metadata().unwrap(),
+            vec![(entry, metadata)]
+        );
+    }
+
+    #[test]
+    fn schema_entry_legacy_rows_default_source_metadata() {
+        let store = LadybugSchemaStore::open_in_memory().unwrap();
+        downgrade_schema_entry_to_legacy(&store);
+        store
+            .cypher(
+                "CREATE (:SchemaEntry {id: 'https://ex.org/legacy\u{1f}ontology', \
+                 graph: 'https://ex.org/legacy', role: 'ontology', ontologyIri: '', \
+                 version: '', sha256: '', active: true, loadedAt: '', \
+                 appliesTo: '[]', imports: '[]'})",
+            )
+            .unwrap();
+        let conn = store.connection().unwrap();
+        store.ensure_table_on(&conn).unwrap();
+        let rows = store.load_entries_with_metadata().unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].0.graph.to_string(), "<https://ex.org/legacy>");
+        assert_eq!(rows[0].1, SchemaEntryMetadata::default());
     }
 }
