@@ -14043,6 +14043,36 @@ fn reject_quarantine_namespace(namespace: &str, operation: &str) -> Result<()> {
     Ok(())
 }
 
+/// The tenant a quarantined row is recorded under, for display and for the
+/// recovery/inspection namespace filters. This is a claim read from the row's
+/// own recorded evidence, not an authorization: the ACL check is separate.
+pub(crate) fn quarantine_claimed_namespace(metadata: &Value, id: &str) -> Option<String> {
+    let quarantine = metadata.get("quarantine");
+    let scoped_id = quarantine
+        .and_then(|quarantine| quarantine.get("scoped_id"))
+        .and_then(|value| value.as_str());
+    let original_id = quarantine
+        .and_then(|quarantine| quarantine.get("original_id"))
+        .and_then(|value| value.as_str())
+        .unwrap_or(id);
+    scoped_id
+        .and_then(crate::parser::ingest::split_scoped_id)
+        .map(|(namespace, _, _)| namespace)
+        .or_else(|| {
+            crate::parser::ingest::split_scoped_id(original_id).map(|(namespace, _, _)| namespace)
+        })
+        .or_else(|| {
+            metadata
+                .get("namespace")
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+        })
+        .filter(|namespace| {
+            namespace != QUARANTINE_NAMESPACE
+                && crate::domain::validate_namespace(namespace).is_ok()
+        })
+}
+
 /// One column as `CALL table_info('Memory')` reports it (`#408`).
 ///
 /// The engine's own cell 4 is the primary-key flag; the migration decision is
@@ -19264,6 +19294,157 @@ impl LadybugStore {
     /// an operator-directed repair path can still reach a specific row by id.
     pub async fn get_quarantined(&self, id: &str) -> Result<Option<(Vec<f32>, MemoryPayload)>> {
         self.get_row(QUARANTINE_NAMESPACE, id, true).await
+    }
+
+    /// Recover one quarantined row into `target_namespace`.
+    ///
+    /// `Memory`'s primary key is the row id, so recovery moves the one row
+    /// (its embedding and edges stay attached); it never copies it next to a
+    /// tenant row that could collide. One write turn re-reads the row,
+    /// re-checks the target namespace and the row's own write ACL, refuses a
+    /// target that contradicts the row's recorded tenant unless
+    /// `allow_claim_mismatch` (admin only), and records who recovered it and
+    /// why in `metadata.quarantine_recovered`.
+    ///
+    /// A row quarantined as superseded by a generation loses exactly what that
+    /// quarantine stamped (`archived: true`, `superseded_by_generation`); an
+    /// archived flag the quarantine did not set is preserved. Returns `None`
+    /// when no row with `id` is quarantined.
+    pub async fn recover_quarantined(
+        &self,
+        id: &str,
+        target_namespace: &str,
+        principal: &str,
+        allow_claim_mismatch: bool,
+    ) -> Result<Option<MemoryPayload>> {
+        if target_namespace == QUARANTINE_NAMESPACE {
+            anyhow::bail!(
+                "namespace '{}' is reserved for store migration; recovering into it is refused",
+                QUARANTINE_NAMESPACE
+            );
+        }
+        crate::domain::validate_namespace(target_namespace)?;
+        if !crate::rebac::can_write_namespace(self, target_namespace, Some(principal)) {
+            anyhow::bail!("principal '{principal}' may not write namespace '{target_namespace}'");
+        }
+        if allow_claim_mismatch && principal != "admin" {
+            anyhow::bail!(
+                "only 'admin' may recover a row into a namespace that contradicts its recorded tenant"
+            );
+        }
+        let id_owned = id.to_string();
+        let target_owned = target_namespace.to_string();
+        let principal_owned = principal.to_string();
+        let now = chrono::Utc::now().timestamp();
+        let recovered = self
+            .write_with_deadline_within_cap(
+                "recovering a quarantined row",
+                // The row already exists; the move rewrites its namespace and
+                // metadata in place.
+                Some(estimate_field_row_bytes(&[
+                    id,
+                    target_namespace,
+                    principal,
+                ])),
+                move |conn| {
+                    let safe_id = escape_ladybug_string(&id_owned);
+                    let safe_quarantine = escape_ladybug_string(QUARANTINE_NAMESPACE);
+                    let query = format!(
+                        "MATCH (m:Memory) WHERE m.namespace = '{safe_quarantine}' AND m.id = '{safe_id}' \
+                         RETURN m.content, m.user_id, m.memory_type, m.agent_name, \
+                         m.location, m.location_lines, m.metadata"
+                    );
+                    let mut rows = conn.query(&query)?;
+                    let Some(row) = rows.next().map(|row| row.row_result()).transpose()? else {
+                        return Ok(None);
+                    };
+                    let content = format!("{}", row[0]);
+                    let user_id = format!("{}", row[1]);
+                    let memory_type = format!("{}", row[2]);
+                    let agent_name = format!("{}", row[3]);
+                    let location = format!("{}", row[4]);
+                    let location_lines = format!("{}", row[5]);
+                    let metadata_str = format!("{}", row[6]);
+                    let metadata: Value = serde_json::from_str(&metadata_str)
+                        .map_err(|error| anyhow::anyhow!(
+                            "refusing to recover quarantined row '{id_owned}': its metadata is not valid JSON ({error}); inspect it and repair the JSON first"
+                        ))?;
+                    if !crate::rebac::can_write_memory(
+                        &principal_owned,
+                        &user_id,
+                        &metadata,
+                    ) {
+                        anyhow::bail!(
+                            "principal '{principal_owned}' is not authorized to recover quarantined row '{id_owned}'"
+                        );
+                    }
+                    let quarantine = metadata.get("quarantine").cloned().unwrap_or(Value::Null);
+                    let reason = quarantine
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    if !allow_claim_mismatch {
+                        if let Some(claimed) = quarantine_claimed_namespace(&metadata, &id_owned) {
+                            if claimed != target_owned {
+                                anyhow::bail!(
+                                    "quarantined row '{id_owned}' is recorded under namespace '{claimed}', not '{target_owned}'; inspect it and re-run with --force as admin if the record is wrong"
+                                );
+                            }
+                        }
+                    }
+                    let mut object = match metadata {
+                        Value::Object(map) => map,
+                        other => {
+                            let mut map = serde_json::Map::new();
+                            map.insert("original_metadata".to_string(), other);
+                            map
+                        }
+                    };
+                    object.remove("quarantine");
+                    if reason.as_deref() == Some("superseded_by_generation") {
+                        object.remove("superseded_by_generation");
+                        if object.get("archived").and_then(Value::as_bool) == Some(true) {
+                            object.remove("archived");
+                        }
+                    }
+                    let mut provenance = serde_json::json!({
+                        "at": now,
+                        "by": principal_owned.clone(),
+                        "reason": reason,
+                        "original_id": quarantine.get("original_id").cloned(),
+                        "scoped_id": quarantine.get("scoped_id").cloned(),
+                    });
+                    if allow_claim_mismatch {
+                        provenance["forced_claim_mismatch"] = Value::Bool(true);
+                    }
+                    if let Some(raw) = quarantine.get("raw_metadata") {
+                        provenance["raw_metadata"] = raw.clone();
+                    }
+                    object.insert("quarantine_recovered".to_string(), provenance);
+                    let recovered_metadata = Value::Object(object);
+                    conn.query(&format!(
+                        "MATCH (m:Memory) WHERE m.namespace = '{safe_quarantine}' AND m.id = '{safe_id}' \
+                         SET m.namespace = '{}', m.metadata = '{}'",
+                        escape_ladybug_string(&target_owned),
+                        escape_ladybug_string(&recovered_metadata.to_string()),
+                    ))?;
+                    Ok(Some(MemoryPayload {
+                        content,
+                        user_id,
+                        memory_type,
+                        agent_name: Some(agent_name),
+                        location,
+                        location_lines,
+                        metadata: recovered_metadata,
+                    }))
+                },
+            )
+            .await?;
+        if let Some(payload) = &recovered {
+            self.lexical_remove_doc(QUARANTINE_NAMESPACE, id);
+            self.lexical_apply_doc(Self::lexical_doc(target_namespace, id, payload));
+        }
+        Ok(recovered)
     }
 
     /// Update the non-key columns of a row an earlier release stored under an

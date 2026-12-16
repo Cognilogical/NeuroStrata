@@ -6,6 +6,10 @@ All notable changes to the NeuroStrata project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Operator CLI paths for generation retention and quarantine recovery (`src/main.rs`, `src/store/ladybug.rs`).** `retention prune` and `retention delete` wire the shipped `prune_generations` / `delete_generation` store APIs into the offline CLI, keeping active, rollback-target, and staging generations and requiring `--confirm` for both mutations. `quarantine inspect` is the explicit read path for migration-quarantined rows: it enforces the row's ReBAC read ACL, filters by recorded tenant, and prints an audit line (or a JSON record with `--json`). `quarantine recover` moves one quarantined row back into a tenant through the new `recover_quarantined` store API: one write turn re-checks the target namespace and the row's write ACL, refuses a target that contradicts the recorded tenant unless an admin passes `--force`, strips the quarantine bookkeeping, and records `metadata.quarantine_recovered` provenance.
+
 ### Changed
 
 - **`notify` 8.2.2 → 9.0.0 (`Cargo.toml`, `Cargo.lock`, #616).** Bumps the filesystem watcher dependency to `notify 9.0`; lockfile adds the transitive `xxhash-rust 0.8.21` crate required by `notify 9`. No watcher API changes in `src/ingest_watch.rs`; rename-cookie pairing remains keyed by `(watched_root, cookie)` and watched-root identity is normalized on registration.

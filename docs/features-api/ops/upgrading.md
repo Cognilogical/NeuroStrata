@@ -151,7 +151,13 @@ current binary can open them; no #68 schema or lifecycle change is assumed.
   syntactically valid under current namespace validation, but
   `reject_quarantine_namespace` and the store's ordinary read and mutator guards
   refuse it, so a quarantined row and its edges cannot be rewritten or deleted
-  as tenant data. A store that already held a genuine tenant literally
+  as tenant data. An operator reaches such a row only through the explicit
+  paths: `quarantine inspect <id>` reads it under its ReBAC read ACL, and
+  `quarantine recover <id> --namespace <ns> --confirm` moves it back into a
+  tenant in one write turn (the row's write ACL and recorded tenant are
+  enforced; a contradicting target needs an admin and `--force`), keeping the
+  row's id, embedding and edges and recording `metadata.quarantine_recovered`.
+  A store that already held a genuine tenant literally
   named `_quarantine` is unaffected: those rows are ordinary tenant rows and
   stay readable and writable.
 - **Legacy ids.** Rows an older binary wrote as bare ids are recorded in

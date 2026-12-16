@@ -472,6 +472,20 @@ enum Commands {
         action: StorageCommands,
     },
 
+    /// Generation retention: prune superseded generations or purge one explicitly
+    #[command(name = "retention")]
+    Retention {
+        #[command(subcommand)]
+        action: RetentionCommands,
+    },
+
+    /// Inspect rows the store migration quarantined
+    #[command(name = "quarantine")]
+    Quarantine {
+        #[command(subcommand)]
+        action: QuarantineCommands,
+    },
+
     /// Local-first RAG chat over project memories
     #[command(name = "chat")]
     Chat {
@@ -1053,6 +1067,69 @@ pub(crate) enum StorageCommands {
     VerifySnapshot {
         #[arg(short, long)]
         dir: String,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq)]
+pub(crate) enum RetentionCommands {
+    /// Prune superseded generations, keeping active, rollback, staging, and the newest N
+    Prune {
+        /// The target namespace
+        namespace: String,
+        /// Newest generations to keep (clamped to at least 2)
+        #[arg(long, default_value_t = 2)]
+        keep: usize,
+        /// Actually delete; without this the command only reports
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Explicitly purge one generation (may remove a rollback target)
+    Delete {
+        /// The target namespace
+        namespace: String,
+        /// The generation number to purge
+        generation: u64,
+        /// Actually delete; without this the command only reports
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq)]
+pub(crate) enum QuarantineCommands {
+    /// Read one quarantined row by id, with ACL and namespace isolation
+    Inspect {
+        /// The quarantined row id
+        id: String,
+        /// Only show the row when its recorded tenant is this namespace
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Requested principal (admin may name another; others are ignored)
+        #[arg(long)]
+        principal: Option<String>,
+        /// Emit the inspection as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Move one quarantined row back into a tenant namespace, with audit
+    Recover {
+        /// The quarantined row id
+        id: String,
+        /// The tenant namespace to recover the row into
+        #[arg(long)]
+        namespace: String,
+        /// Requested principal (admin may name another; others are ignored)
+        #[arg(long)]
+        principal: Option<String>,
+        /// Allow a target that contradicts the row's recorded tenant (admin only)
+        #[arg(long)]
+        force: bool,
+        /// Actually move the row; without this the command only reports
+        #[arg(long)]
+        confirm: bool,
+        /// Emit the recovery record as JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -2575,6 +2652,116 @@ fn store_path_present(db_path: &std::path::Path) -> bool {
 /// so treating the whole `Insights`/`Taxonomy` arm as a read silently reports
 /// success without applying them. `export-graph` only writes an output file,
 /// so it belongs in the no-open fallback alongside the other reads.
+/// What one `quarantine inspect` authorized read returned.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct QuarantineInspection {
+    pub id: String,
+    pub principal: String,
+    pub claimed_namespace: Option<String>,
+    pub quarantine_reason: Option<String>,
+    pub scoped_id: Option<String>,
+    pub memory_type: String,
+    pub user_id: String,
+    pub content: String,
+    pub embedding_dims: usize,
+    pub metadata: serde_json::Value,
+}
+
+/// Bound the content an inspect prints: a quarantined row can be huge, and the
+/// metadata and preview are what an operator needs to decide a recovery.
+const QUARANTINE_CONTENT_PREVIEW_CHARS: usize = 2000;
+
+/// Read one quarantined row under the caller's ACL and, when given, a claimed
+/// tenant filter. The row is only reachable through the explicit quarantine
+/// read path; this never exposes the reserved namespace to ordinary callers.
+async fn inspect_quarantined(
+    store: &LadybugStore,
+    id: &str,
+    namespace: Option<&str>,
+    principal: &str,
+) -> anyhow::Result<QuarantineInspection> {
+    let Some((embedding, payload)) = store.get_quarantined(id).await? else {
+        anyhow::bail!("no quarantined row with id '{id}'");
+    };
+    if !crate::rebac::can_read_memory(principal, &payload.user_id, &payload.metadata) {
+        anyhow::bail!("principal '{principal}' is not authorized to read quarantined row '{id}'");
+    }
+    let claimed = crate::store::ladybug::quarantine_claimed_namespace(&payload.metadata, id);
+    if let Some(filter) = namespace {
+        if claimed.as_deref() != Some(filter) {
+            anyhow::bail!(
+                "quarantined row '{id}' is not recorded under namespace '{filter}' (claimed tenant: {claimed:?})"
+            );
+        }
+    }
+    let quarantine = payload.metadata.get("quarantine");
+    Ok(QuarantineInspection {
+        id: id.to_string(),
+        principal: principal.to_string(),
+        claimed_namespace: claimed,
+        quarantine_reason: quarantine
+            .and_then(|quarantine| quarantine.get("reason"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string),
+        scoped_id: quarantine
+            .and_then(|quarantine| quarantine.get("scoped_id"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string),
+        memory_type: payload.memory_type,
+        user_id: payload.user_id,
+        content: payload.content,
+        embedding_dims: embedding.len(),
+        metadata: payload.metadata,
+    })
+}
+
+/// The offline operator arm for generation retention. Both mutations are
+/// explicit: without `--confirm` the command reports the active generations and
+/// refuses, so a mistyped generation number never deletes history.
+async fn run_retention_command(
+    action: &RetentionCommands,
+    store: &LadybugStore,
+) -> anyhow::Result<()> {
+    match action {
+        RetentionCommands::Prune {
+            namespace,
+            keep,
+            confirm,
+        } => {
+            let keep = (*keep).max(2);
+            if !confirm {
+                let active = store.active_generations_public(namespace).await?;
+                let mut active: Vec<u64> = active.into_iter().collect();
+                active.sort_unstable();
+                anyhow::bail!(
+                    "retention prune of '{namespace}' would delete superseded generations beyond the newest {keep} (active generations: {active:?}); re-run with --confirm"
+                );
+            }
+            let deleted = store.prune_generations(namespace, keep).await?;
+            println!(
+                "Pruned {deleted} row(s) from superseded generations of '{namespace}' (kept active, rollback, staging, and the newest {keep})."
+            );
+        }
+        RetentionCommands::Delete {
+            namespace,
+            generation,
+            confirm,
+        } => {
+            if !confirm {
+                let active = store.active_generations_public(namespace).await?;
+                let mut active: Vec<u64> = active.into_iter().collect();
+                active.sort_unstable();
+                anyhow::bail!(
+                    "retention delete of generation {generation} in '{namespace}' is permanent and may remove a rollback target (active generations: {active:?}); re-run with --confirm"
+                );
+            }
+            let deleted = store.delete_generation(namespace, *generation).await?;
+            println!("Deleted {deleted} row(s) from generation {generation} of '{namespace}'.");
+        }
+    }
+    Ok(())
+}
+
 fn fallback_read_only_command(cmd: &Commands) -> bool {
     match cmd {
         Commands::Insights { action, .. } => {
@@ -4225,6 +4412,348 @@ mod tests {
         // A command that writes must still be allowed to open (and create)
         // the store; only read/report arms take the #390 guard.
         assert!(!fallback_read_only_command(&Commands::Status));
+    }
+
+    /// Write one row straight into the engine, bypassing the public write
+    /// gate: the CLI tests need generation-scoped and quarantine rows without
+    /// staging a whole ingest.
+    async fn seed_raw_row(
+        store: &LadybugStore,
+        namespace: &str,
+        id: &str,
+        user_id: &str,
+        metadata: &serde_json::Value,
+    ) {
+        let query = format!(
+            "CREATE (:Memory {{id: '{}', namespace: '{}', content: 'seeded content', user_id: '{}', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
+            crate::store::ladybug::escape_ladybug_string(id),
+            crate::store::ladybug::escape_ladybug_string(namespace),
+            crate::store::ladybug::escape_ladybug_string(user_id),
+            crate::store::ladybug::escape_ladybug_string(&metadata.to_string()),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&query)?;
+                Ok(())
+            })
+            .await
+            .expect("seed the raw row");
+    }
+
+    fn generation_id(namespace: &str, generation: u64) -> String {
+        crate::parser::ingest::generation_scoped_id(namespace, generation, "src/a.rs")
+    }
+
+    /// The retention arm the command dispatch calls is the one under test: it
+    /// reaches `prune_generations` on a real store and keeps the newest pair.
+    #[tokio::test]
+    async fn retention_prune_command_reaches_the_store_and_keeps_the_newest() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LadybugStore::for_testing(root.path().join("retention-cli.lbug"), 4).unwrap();
+        store.init("gen").await.unwrap();
+        for generation in 1..=3 {
+            seed_raw_row(
+                &store,
+                "gen",
+                &generation_id("gen", generation),
+                "system",
+                &serde_json::json!({}),
+            )
+            .await;
+        }
+
+        run_retention_command(
+            &RetentionCommands::Prune {
+                namespace: "gen".to_string(),
+                keep: 2,
+                confirm: true,
+            },
+            &store,
+        )
+        .await
+        .expect("the prune command runs");
+
+        assert!(
+            store
+                .get("gen", &generation_id("gen", 1))
+                .await
+                .unwrap()
+                .is_none(),
+            "the generation outside the newest-2 window is pruned"
+        );
+        assert!(
+            store
+                .get("gen", &generation_id("gen", 2))
+                .await
+                .unwrap()
+                .is_some(),
+            "the rollback target survives"
+        );
+        assert!(
+            store
+                .get("gen", &generation_id("gen", 3))
+                .await
+                .unwrap()
+                .is_some(),
+            "the newest generation survives"
+        );
+    }
+
+    /// Without `--confirm` the command refuses instead of deleting, even when
+    /// generations are prunable.
+    #[tokio::test]
+    async fn retention_prune_command_without_confirm_deletes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let store =
+            LadybugStore::for_testing(root.path().join("retention-confirm.lbug"), 4).unwrap();
+        store.init("gen").await.unwrap();
+        seed_raw_row(
+            &store,
+            "gen",
+            &generation_id("gen", 1),
+            "system",
+            &serde_json::json!({}),
+        )
+        .await;
+
+        let error = run_retention_command(
+            &RetentionCommands::Prune {
+                namespace: "gen".to_string(),
+                keep: 2,
+                confirm: false,
+            },
+            &store,
+        )
+        .await
+        .expect_err("an unconfirmed prune is refused");
+        assert!(error.to_string().contains("--confirm"), "{error}");
+        assert!(
+            store
+                .get("gen", &generation_id("gen", 1))
+                .await
+                .unwrap()
+                .is_some(),
+            "nothing is deleted without --confirm"
+        );
+    }
+
+    /// The explicit delete arm reaches `delete_generation` for exactly the
+    /// named generation.
+    #[tokio::test]
+    async fn retention_delete_command_purges_only_the_named_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let store =
+            LadybugStore::for_testing(root.path().join("retention-delete.lbug"), 4).unwrap();
+        store.init("gen").await.unwrap();
+        for generation in 1..=2 {
+            seed_raw_row(
+                &store,
+                "gen",
+                &generation_id("gen", generation),
+                "system",
+                &serde_json::json!({}),
+            )
+            .await;
+        }
+
+        run_retention_command(
+            &RetentionCommands::Delete {
+                namespace: "gen".to_string(),
+                generation: 2,
+                confirm: true,
+            },
+            &store,
+        )
+        .await
+        .expect("the delete command runs");
+
+        assert!(store
+            .get("gen", &generation_id("gen", 2))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .get("gen", &generation_id("gen", 1))
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    /// Inspect is a real ACL boundary: the row's read ACL decides, and the
+    /// claimed tenant filter refuses a mismatched namespace.
+    #[tokio::test]
+    async fn quarantine_inspect_enforces_acl_and_namespace_isolation() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LadybugStore::for_testing(root.path().join("quarantine-cli.lbug"), 4).unwrap();
+        store.init("gen").await.unwrap();
+        seed_raw_row(
+            &store,
+            crate::store::ladybug::QUARANTINE_NAMESPACE,
+            "orphan-row",
+            "alice",
+            &serde_json::json!({
+                "quarantine": {
+                    "reason": "unrecoverable_namespace",
+                    "original_id": "gen::7::src/a.rs",
+                },
+                "visible_to": ["alice"],
+            }),
+        )
+        .await;
+
+        let report = inspect_quarantined(&store, "orphan-row", Some("gen"), "alice")
+            .await
+            .expect("the row's owner reads it");
+        assert_eq!(report.claimed_namespace.as_deref(), Some("gen"));
+        assert_eq!(
+            report.quarantine_reason.as_deref(),
+            Some("unrecoverable_namespace")
+        );
+        assert_eq!(report.principal, "alice");
+
+        let denied = inspect_quarantined(&store, "orphan-row", None, "bob")
+            .await
+            .expect_err("a non-ACL principal is refused");
+        assert!(denied.to_string().contains("not authorized"), "{denied}");
+
+        let foreign = inspect_quarantined(&store, "orphan-row", Some("other"), "alice")
+            .await
+            .expect_err("namespace isolation refuses a mismatched claim");
+        assert!(
+            foreign
+                .to_string()
+                .contains("not recorded under namespace 'other'"),
+            "{foreign}"
+        );
+    }
+
+    /// Recovery moves the one row (the id is the primary key) and strips
+    /// exactly the bookkeeping the supersession quarantine stamped.
+    #[tokio::test]
+    async fn quarantine_recover_moves_the_row_and_records_provenance() {
+        let root = tempfile::tempdir().unwrap();
+        let store =
+            LadybugStore::for_testing(root.path().join("quarantine-recover.lbug"), 4).unwrap();
+        store.init("gen").await.unwrap();
+        seed_raw_row(
+            &store,
+            crate::store::ladybug::QUARANTINE_NAMESPACE,
+            "orphan-row",
+            "alice",
+            &serde_json::json!({
+                "quarantine": {
+                    "reason": "superseded_by_generation",
+                    "scoped_id": "gen::7::src/a.rs",
+                },
+                "archived": true,
+                "superseded_by_generation": 7,
+                "visible_to": ["alice"],
+            }),
+        )
+        .await;
+
+        let payload = store
+            .recover_quarantined("orphan-row", "gen", "admin", false)
+            .await
+            .expect("the admin recovers the row")
+            .expect("the row exists");
+        assert!(
+            store.get("gen", "orphan-row").await.unwrap().is_some(),
+            "the row now lives in the tenant"
+        );
+        assert!(
+            store.get_quarantined("orphan-row").await.unwrap().is_none(),
+            "the quarantine copy is the same row, moved"
+        );
+        assert!(payload.metadata.get("quarantine").is_none());
+        assert!(payload.metadata.get("superseded_by_generation").is_none());
+        assert!(
+            payload.metadata.get("archived").is_none(),
+            "the quarantine's own archived flag is removed"
+        );
+        assert_eq!(
+            payload.metadata["quarantine_recovered"]["reason"],
+            serde_json::json!("superseded_by_generation")
+        );
+        assert_eq!(
+            payload.metadata["quarantine_recovered"]["by"],
+            serde_json::json!("admin")
+        );
+    }
+
+    /// A target that contradicts the recorded tenant needs an admin and an
+    /// explicit `--force`, and the row's own write ACL still applies.
+    #[tokio::test]
+    async fn quarantine_recover_enforces_claim_acl_and_admin_force() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LadybugStore::for_testing(root.path().join("quarantine-recover-gates.lbug"), 4)
+            .unwrap();
+        store.init("gen").await.unwrap();
+        store.init("other").await.unwrap();
+        seed_raw_row(
+            &store,
+            crate::store::ladybug::QUARANTINE_NAMESPACE,
+            "gated-row",
+            "alice",
+            &serde_json::json!({
+                "quarantine": {
+                    "reason": "unrecoverable_namespace",
+                    "original_id": "gen::7::src/a.rs",
+                },
+                "visible_to": ["alice"],
+            }),
+        )
+        .await;
+
+        let mismatch = store
+            .recover_quarantined("gated-row", "other", "admin", false)
+            .await
+            .expect_err("a contradicting target is refused");
+        assert!(
+            mismatch
+                .to_string()
+                .contains("recorded under namespace 'gen'"),
+            "{mismatch}"
+        );
+
+        let non_admin_force = store
+            .recover_quarantined("gated-row", "gen", "gen", true)
+            .await
+            .expect_err("only admin may force a claim mismatch");
+        assert!(
+            non_admin_force.to_string().contains("only 'admin'"),
+            "{non_admin_force}"
+        );
+
+        let acl = store
+            .recover_quarantined("gated-row", "gen", "gen", false)
+            .await
+            .expect_err("the namespace owner is not the row's owner");
+        assert!(acl.to_string().contains("not authorized"), "{acl}");
+
+        let forced = store
+            .recover_quarantined("gated-row", "other", "admin", true)
+            .await
+            .expect("the admin forces the recorded-tenant mismatch")
+            .expect("the row exists");
+        assert_eq!(
+            forced.metadata["quarantine_recovered"]["forced_claim_mismatch"],
+            serde_json::json!(true)
+        );
+        assert!(store.get("other", "gated-row").await.unwrap().is_some());
+    }
+
+    /// An unknown id is a miss, not an error and not a write.
+    #[tokio::test]
+    async fn quarantine_recover_unknown_id_returns_none() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LadybugStore::for_testing(root.path().join("quarantine-miss.lbug"), 4).unwrap();
+        store.init("gen").await.unwrap();
+        assert!(store
+            .recover_quarantined("missing", "gen", "admin", false)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     /// The dry-run arm must refuse a reserved destination before it reads any
@@ -13021,6 +13550,121 @@ async fn run() -> anyhow::Result<()> {
                             std::process::exit(1);
                         }
                     }
+                    Commands::Retention { action } => {
+                        run_retention_command(&action, &concrete_store).await?;
+                    }
+                    Commands::Quarantine { action } => match action {
+                        QuarantineCommands::Inspect {
+                            id,
+                            namespace,
+                            principal,
+                            json,
+                        } => {
+                            let resolved_principal = crate::rebac::resolve_principal(
+                                &crate::rebac::current_authenticated_principal(),
+                                principal.as_deref(),
+                            );
+                            let report = inspect_quarantined(
+                                &concrete_store,
+                                &id,
+                                namespace.as_deref(),
+                                &resolved_principal,
+                            )
+                            .await?;
+                            if json {
+                                println!("{}", serde_json::to_string_pretty(&report)?);
+                            } else {
+                                println!("quarantined row: {}", report.id);
+                                println!(
+                                    "  claimed tenant: {}",
+                                    report.claimed_namespace.as_deref().unwrap_or("<unrecorded>")
+                                );
+                                println!(
+                                    "  quarantine reason: {}",
+                                    report.quarantine_reason.as_deref().unwrap_or("<none>")
+                                );
+                                if let Some(scoped_id) = &report.scoped_id {
+                                    println!("  scoped id: {scoped_id}");
+                                }
+                                println!(
+                                    "  row: memory_type={} user_id={} embedding_dims={}",
+                                    report.memory_type, report.user_id, report.embedding_dims
+                                );
+                                let content_len = report.content.chars().count();
+                                println!(
+                                    "  content ({content_len} chars{}):",
+                                    if content_len > QUARANTINE_CONTENT_PREVIEW_CHARS {
+                                        ", truncated; use --json for the full row"
+                                    } else {
+                                        ""
+                                    }
+                                );
+                                println!(
+                                    "{}",
+                                    report
+                                        .content
+                                        .chars()
+                                        .take(QUARANTINE_CONTENT_PREVIEW_CHARS)
+                                        .collect::<String>()
+                                );
+                                println!(
+                                    "  metadata: {}",
+                                    serde_json::to_string_pretty(&report.metadata)?
+                                );
+                                println!(
+                                    "audit: principal={} action=quarantine-inspect row={} namespace={:?}",
+                                    report.principal, report.id, report.claimed_namespace
+                                );
+                            }
+                        }
+                        QuarantineCommands::Recover {
+                            id,
+                            namespace,
+                            principal,
+                            force,
+                            confirm,
+                            json,
+                        } => {
+                            let resolved_principal = crate::rebac::resolve_principal(
+                                &crate::rebac::current_authenticated_principal(),
+                                principal.as_deref(),
+                            );
+                            if !confirm {
+                                anyhow::bail!(
+                                    "quarantine recover of '{id}' moves the row into '{namespace}' and is permanent; re-run with --confirm"
+                                );
+                            }
+                            let Some(payload) = concrete_store
+                                .recover_quarantined(
+                                    &id,
+                                    &namespace,
+                                    &resolved_principal,
+                                    force,
+                                )
+                                .await?
+                            else {
+                                anyhow::bail!("no quarantined row with id '{id}'");
+                            };
+                            if json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&serde_json::json!({
+                                        "id": id,
+                                        "namespace": namespace,
+                                        "principal": resolved_principal,
+                                        "metadata": payload.metadata,
+                                    }))?
+                                );
+                            } else {
+                                println!(
+                                    "Recovered quarantined row '{id}' into namespace '{namespace}' (principal '{resolved_principal}')."
+                                );
+                                println!(
+                                    "audit: principal={resolved_principal} action=quarantine-recover row={id} namespace={namespace}"
+                                );
+                            }
+                        }
+                    },
                     Commands::Move {
                         source_namespace,
                         id,

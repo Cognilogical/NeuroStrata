@@ -113,6 +113,26 @@ Permanently deletes a single memory node by ID. Deliberately restricted to the C
 neurostrata-mcp delete <namespace> <id>
 ```
 
+### `retention prune` & `retention delete`
+
+Offline operator paths for generation retention (daemon stopped, like `delete`). `prune` keeps every active generation, every source's rollback target, every staging generation, and the newest `--keep` generations (clamped to 2), deleting the rest. `delete` explicitly purges one generation and may remove a rollback target. Both refuse without `--confirm` and report the active generations instead.
+
+```bash
+neurostrata-mcp retention prune <namespace> [--keep 2] --confirm
+neurostrata-mcp retention delete <namespace> <generation> --confirm
+```
+
+### `quarantine inspect`
+
+Reads one row the store migration quarantined, by id. The row's read ACL is enforced against the resolved principal (`--principal` is honored only for `admin`), and `--namespace` refuses a row whose recorded tenant does not match. `--json` emits the inspection as a machine-readable record.
+
+```bash
+neurostrata-mcp quarantine inspect <id> [--namespace <ns>] [--principal <p>] [--json]
+neurostrata-mcp quarantine recover <id> --namespace <ns> [--principal <p>] [--force] --confirm [--json]
+```
+
+`recover` moves the row back into the tenant in one write turn, keeping its id, embedding and edges: it enforces the row's write ACL and its recorded tenant (a contradicting target needs an admin and `--force`), strips the quarantine bookkeeping (including the `archived`/`superseded_by_generation` flags a supersession stamped), and records `metadata.quarantine_recovered` with who recovered it and why. Without `--confirm` it refuses.
+
 ---
 
 ## 3. Codebase Ingestion & Graph Export
