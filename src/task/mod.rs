@@ -23371,6 +23371,50 @@ exit 0
                 assert_eq!(stored_task(&store, &id).await, before, "{slug} {session:?}");
             }
         }
+
+        // An action that supersedes a row is refused on a task and on a
+        // receipt alike, and leaves the overlay and both rows as they were.
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "define", "definition": {
+                "slug": "replace", "title": "replace", "description": "replace",
+                "required_role": "editor",
+                "parameters": { "row": { "param_type": "memory_id", "required": true } },
+                "submission_criteria": [],
+                "effects": [{ "op": "supersede_memory", "target_param": "row",
+                    "new_content_template": "replaced", "metadata_patch": {} }]
+            } }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "define: {out}");
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "apply", "slug": "pause",
+                    "params": { "task_id": id }, "session_id": "ses_a" }),
+        )
+        .await;
+        let receipt = out["applied"]["receipt_id"].as_str().unwrap().to_string();
+        let before_overlay = overlay(&store, "sc");
+        for row in [id.as_str(), receipt.as_str()] {
+            let before = store.get("MyProj", row).await.unwrap().unwrap().1;
+            let out = scenario(json!({ "namespace": "MyProj", "action": "apply_action",
+                                       "scenario_id": "sc", "slug": "replace",
+                                       "params": { "row": row }, "session_id": "ses_a" }))
+            .await;
+            assert_eq!(out["ok"], false, "{row}: {out}");
+            assert!(
+                out.to_string()
+                    .contains("a scenario cannot stage changes to tasks or action receipts"),
+                "{out}"
+            );
+            assert_eq!(overlay(&store, "sc"), before_overlay, "{row}");
+            let after = store.get("MyProj", row).await.unwrap().unwrap().1;
+            assert_eq!(
+                serde_json::to_value(&after).unwrap(),
+                serde_json::to_value(&before).unwrap(),
+                "{row}"
+            );
+        }
     }
 
     /// Only an action's task step changes a task: an action whose other
