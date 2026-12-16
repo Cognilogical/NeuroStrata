@@ -13189,6 +13189,49 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     )
   })
 
+  it('bounds an escape-heavy header so the handoff reserve survives at 1024', () => {
+    const scope = wsScope(REPO_ROOT)
+    const state = wsState(scope)
+    const parent = {
+      namespace: '%'.repeat(128),
+      task_id: '%'.repeat(128),
+      status: '%'.repeat(32),
+      handoff_note: 'h'.repeat(2000)
+    }
+    const delta = renderWorkingSetDeltaFrame(state, parent, {
+      omitImmortalRules: true,
+      maxBytes: 1024
+    })
+    assert.ok(delta.usedBytes <= 1024)
+    assert.ok(delta.text.endsWith(`${WORKING_SET_FRAME_CLOSE}\n`))
+    const header = delta.text.split('\n')[0]
+    // The rendered bound applies after escaping: these values keep their
+    // stable identity instead of tripling into the handoff's share.
+    assert.ok(header.includes(wsHash('%'.repeat(128))), header)
+    assert.ok(header.includes(wsHash('%'.repeat(32))), header)
+    assert.ok(!header.includes('%25%25%25%25'), header)
+    const line = delta.text
+      .split('\n')
+      .find((entry) => entry.startsWith('[NeuroStrata Handoff] '))
+    assert.ok(line, 'the handoff must survive an escape-heavy max header')
+    assert.equal(
+      Buffer.byteLength(line.slice('[NeuroStrata Handoff] '.length)),
+      WORKING_SET_SUMMARY_MAX_BYTES
+    )
+    // A header that is already within the rendered bound stays readable.
+    const plain = renderWorkingSetDeltaFrame(
+      state,
+      {
+        namespace: 'n'.repeat(128),
+        task_id: 't'.repeat(128),
+        status: 's'.repeat(32)
+      },
+      { omitImmortalRules: true }
+    )
+    assert.ok(plain.text.includes(`Namespace: ${'n'.repeat(128)}`), plain.text)
+    assert.ok(plain.text.includes(`Active Task: ${'t'.repeat(128)}`))
+  })
+
   it('charges the frame close once, so a line that exactly fits is kept', () => {
     const scope = wsScope(REPO_ROOT)
     const state = wsState(scope, {

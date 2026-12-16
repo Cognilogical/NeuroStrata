@@ -3346,7 +3346,8 @@ export const GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES = 512
 export const WORKING_SET_FRAME_OPEN = '[NeuroStrata Active Context]'
 export const WORKING_SET_FRAME_CLOSE = '[NeuroStrata End Active Context]'
 /** What the frame limit leaves once 1,024 bytes are kept for the task header
- *  and the handoff line. */
+ *  and the handoff line. Header values are bounded after escaping, so an
+ *  escape-heavy header cannot spend the handoff's share of that reserve. */
 export const WORKING_SET_TIER0_MAX_BYTES = 3072
 export const WORKING_SET_MAX_EDGES = 128
 export const WORKING_SET_STRIDE_MESSAGES = 8
@@ -5379,8 +5380,12 @@ function wsRecallStub(
 function wsHeaderValue(value: unknown, maxBytes: number): string {
   const text = typeof value === 'string' ? value : ''
   const clean = text.replace(CONTROL_CHARS, '')
-  if (Buffer.byteLength(clean) > maxBytes) return wsSha(clean)
-  return wsEscapeFrameToken(clean || '-')
+  const escaped = wsEscapeFrameToken(clean || '-')
+  // maxBytes bounds the rendered value. Escaping expands a token up to 3x, so
+  // a value that fits raw can still overflow once escaped and eat the handoff
+  // reserve. Such a value keeps its stable SHA-256 identity instead.
+  if (Buffer.byteLength(escaped) > maxBytes) return wsSha(clean)
+  return escaped
 }
 function wsRenderNodeLine(
   node: WorkingSetNode,

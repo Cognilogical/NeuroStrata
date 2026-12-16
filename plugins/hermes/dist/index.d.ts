@@ -500,7 +500,8 @@ export declare const GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES = 512;
 export declare const WORKING_SET_FRAME_OPEN = "[NeuroStrata Active Context]";
 export declare const WORKING_SET_FRAME_CLOSE = "[NeuroStrata End Active Context]";
 /** What the frame limit leaves once 1,024 bytes are kept for the task header
- *  and the handoff line. */
+ *  and the handoff line. Header values are bounded after escaping, so an
+ *  escape-heavy header cannot spend the handoff's share of that reserve. */
 export declare const WORKING_SET_TIER0_MAX_BYTES = 3072;
 export declare const WORKING_SET_MAX_EDGES = 128;
 export declare const WORKING_SET_STRIDE_MESSAGES = 8;

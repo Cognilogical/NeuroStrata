@@ -1013,8 +1013,10 @@ Canonical layout:
 
 Every emitted line, including the final line, ends in exactly one LF. Lines are
 joined without an additional trailing LF. Header values are single-line,
-control-free, and bounded: namespace 128 bytes, task ID 128 bytes, status 32
-bytes. Oversized task or namespace values use their stable SHA-256 identity.
+control-free, and bounded after escaping: namespace 128 bytes, task ID 128
+bytes, status 32 bytes. A value whose rendered (escaped) form would exceed its
+bound uses its stable SHA-256 identity, so an escape-heavy header cannot
+consume the handoff's share of the 1,024-byte reserve.
 All dynamic frame text percent-encodes `%`, `[`, and `]` before rendering, so
 rules, summaries, and IDs cannot forge NeuroStrata block markers; expansion
 still returns the original text.
@@ -1062,11 +1064,13 @@ state (`task_header`, `PinnedRoot`, `YoungGen`, `edges`, `EvictedStub`,
   its UTF-8 bytes and SHA-256 `fingerprint` are invariant across turns unless
   the Golden Rule set itself changes.
 - Bounded to `WORKING_SET_TIER0_MAX_BYTES = 3072` UTF-8 bytes. The other 1,024
-  bytes of the frame limit are kept for the task header and the handoff line.
-  Roots, young gen, edges and stubs get what is left, which can be nothing.
+  bytes of the frame limit are kept for the task header and the handoff line;
+  header values are bounded after escaping, so an escape-heavy header cannot
+  spend the handoff's share. Roots, young gen, edges and stubs get what is
+  left, which can be nothing.
 - Each rule is shown whole, in list order. One line names those that do not fit:
   `[NeuroStrata Golden Rules Not Shown] count=<N> | ids:<id>,... |
-  expand:neurostrata_get_memory (namespace <ns>, else global)`. The choice does
+expand:neurostrata_get_memory (namespace <ns>, else global)`. The choice does
   not rotate, so the text stays identical between calls.
 
 2. **`renderWorkingSetDeltaFrame(state, activeSession, options)`**:
