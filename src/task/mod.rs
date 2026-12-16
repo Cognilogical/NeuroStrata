@@ -1955,22 +1955,12 @@ fn golden_rules_among(
         let b_pin = is_pinned_memory(&b.payload.metadata);
         let a_not_guard = a.payload.memory_type != "guard_rule";
         let b_not_guard = b.payload.memory_type != "guard_rule";
-        let a_cnt = a
-            .payload
-            .metadata
-            .get("access_count")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let b_cnt = b
-            .payload
-            .metadata
-            .get("access_count")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
+        // No access_count here: every retrieval increments it, so ordering by
+        // it would reorder the same rule set between calls and invalidate the
+        // provider's prompt cache. Pin, guard, then id is stable.
         b_pin
             .cmp(&a_pin)
             .then_with(|| b_not_guard.cmp(&a_not_guard))
-            .then_with(|| b_cnt.cmp(&a_cnt))
             .then_with(|| natural_cmp_id(&a.id, &b.id))
     });
     let mut seen_content: HashSet<String> = HashSet::new();
@@ -33049,6 +33039,52 @@ exit 0
         assert!(
             golden.iter().any(|g| g["id"] == "pinned-local-1"),
             "golden_rules must include local pinned rule: {golden:?}"
+        );
+    }
+
+    /// Retrieval increments `access_count`, so sorting by it would reshuffle
+    /// the same rule set between calls and invalidate the provider's prompt
+    /// cache. Pin, guard, then id is the stable order.
+    #[tokio::test]
+    async fn golden_rules_order_does_not_follow_access_count() {
+        let store = temp_store().await;
+        store.init("probe").await.expect("init probe");
+        for id in ["rule-z", "rule-a"] {
+            store
+                .upsert(
+                    "global",
+                    id,
+                    vec![0.5f32; 4],
+                    MemoryPayload {
+                        content: format!("RULE: {id}"),
+                        user_id: "owner".to_string(),
+                        memory_type: "rule".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: json!({ "access_count": 0 }),
+                    },
+                )
+                .await
+                .expect("seed rule");
+        }
+        let ids = |rules: Vec<SearchResult>| -> Vec<String> {
+            rules.into_iter().map(|rule| rule.id).collect()
+        };
+        let first = ids(collect_golden_rules(&store, "probe", None).await);
+        assert_eq!(
+            first,
+            vec!["rule-a".to_string(), "rule-z".to_string()],
+            "rules order by id, not by access_count"
+        );
+        store
+            .increment_access_count("global", "rule-z")
+            .await
+            .expect("touch rule-z");
+        let second = ids(collect_golden_rules(&store, "probe", None).await);
+        assert_eq!(
+            second, first,
+            "a retrieval must not reorder the same rule set"
         );
     }
 
