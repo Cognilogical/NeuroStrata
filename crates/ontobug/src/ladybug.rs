@@ -67,7 +67,7 @@ const SCHEMA_ENTRY_SOURCE_COLUMNS: [(&str, &str); 3] = [
 /// Node and relationship tables for projected schema content: the schemas themselves as
 /// a property graph (see [`LadybugSchemaStore::project_ontology`]), plus the lossless
 /// triple store underneath it all (see [`LadybugSchemaStore::insert_triples`]).
-const CONTENT_TABLES: [&str; 14] = [
+const CONTENT_TABLES: [&str; 15] = [
     "CREATE NODE TABLE OntologyClass(\
         id STRING PRIMARY KEY, iri STRING, label STRING, comment STRING, namespace STRING, graph STRING)",
     "CREATE NODE TABLE OntologyProperty(\
@@ -91,6 +91,9 @@ const CONTENT_TABLES: [&str; 14] = [
     "CREATE REL TABLE ON_PROPERTY(FROM ShaclProperty TO OntologyProperty)",
     "CREATE NODE TABLE Namespace(\
         iri STRING PRIMARY KEY, prefix STRING, sourceGraphs STRING, termCount INT64, triples INT64)",
+    "CREATE NODE TABLE ManagedNamespace(\
+        id STRING PRIMARY KEY, namespaceScope STRING, iri STRING, prefix STRING, \
+        sourceGraphs STRING, termCount INT64, triples INT64)",
     "CREATE NODE TABLE RdfNode(\
         id STRING PRIMARY KEY, kind STRING, value STRING, datatype STRING, lang STRING, namespace STRING)",
     "CREATE REL TABLE Statement(\
@@ -239,6 +242,92 @@ fn namespace_of(iri: &str) -> String {
 /// computation over stored display forms.
 fn bare_iri(s: &str) -> &str {
     s.strip_prefix('^').unwrap_or(s).trim_matches(['<', '>'])
+}
+
+fn storage_scope_for_graph(scope: &NamespaceProjectionScope, graph_label: &str) -> String {
+    let g = bare_iri(graph_label);
+    if g.starts_with(NamespaceProjectionScope::EMBEDDED_PREFIX) {
+        "_embedded".to_owned()
+    } else {
+        scope.namespace_key.clone()
+    }
+}
+
+fn graph_in_scope(scope: &NamespaceProjectionScope, graph: &str) -> bool {
+    let g = bare_iri(graph);
+    g.starts_with(scope.embedded_prefix.as_str()) || g.starts_with(scope.graph_prefix.as_str())
+}
+
+fn managed_content_id(scope: &NamespaceProjectionScope, graph_label: &str, iri: &str) -> String {
+    let ss = storage_scope_for_graph(scope, graph_label);
+    format!("{ss}\x1f{graph_label}\x1f{iri}")
+}
+
+fn strip_managed_content_id(id: &str) -> String {
+    let mut parts = id.splitn(3, '\x1f');
+    let first = parts.next().unwrap_or("");
+    let second = parts.next();
+    let third = parts.next();
+    match (second, third) {
+        (Some(glabel), Some(iri)) if !first.is_empty() => format!("{glabel}\x1f{iri}"),
+        _ => id.to_owned(),
+    }
+}
+
+fn managed_blank_node_id(
+    scope: &NamespaceProjectionScope,
+    graph_token: &str,
+    blank_label: &str,
+) -> String {
+    let ss = storage_scope_for_graph(scope, graph_token);
+    format!("{ss}\x1f{graph_token}\x1f_:{blank_label}")
+}
+
+fn strip_managed_rdf_node_id(id: &str) -> String {
+    if let Some(pos) = id.rfind("\x1f_:") {
+        return id[pos + 1..].to_owned();
+    }
+    id.to_owned()
+}
+
+fn managed_namespace_row_id(scope: &NamespaceProjectionScope, iri: &str) -> String {
+    format!("{}\x1f{}", scope.namespace_key, iri)
+}
+
+fn content_id_in_scope(scope: &NamespaceProjectionScope, id: &str) -> bool {
+    let mut parts = id.splitn(3, '\x1f');
+    let first = parts.next().unwrap_or("");
+    let second = parts.next();
+    let third = parts.next();
+    if second.is_some() && third.is_some() {
+        return first == "_embedded" || first == scope.namespace_key;
+    }
+    false
+}
+
+fn resolve_node_scoped(
+    pool: &std::collections::BTreeSet<String>,
+    scope: &NamespaceProjectionScope,
+    glabel: &str,
+    iri: &str,
+) -> Option<String> {
+    let own = managed_content_id(scope, glabel, iri);
+    if pool.contains(&own) {
+        return Some(own);
+    }
+    // No fallback outside projection scope. Embedded-scope ids are in-scope by design.
+    pool.iter()
+        .find(|id| strip_managed_content_id(id).ends_with(&format!("\x1f{iri}")))
+        .cloned()
+}
+
+fn resolve_property_scoped(
+    pool: &std::collections::BTreeSet<String>,
+    scope: &NamespaceProjectionScope,
+    glabel: &str,
+    iri: &str,
+) -> Option<String> {
+    resolve_node_scoped(pool, scope, glabel, iri)
 }
 
 fn sanitize_prefix(s: &str) -> String {
@@ -2021,6 +2110,693 @@ impl LadybugSchemaStore {
     }
 }
 
+impl LadybugSchemaStore {
+    pub fn ensure_managed_namespace_table_on(&self, conn: &Connection<'_>) -> Result<()> {
+        Self::create_ignoring_exists(
+            conn,
+            "CREATE NODE TABLE ManagedNamespace(\
+                id STRING PRIMARY KEY, namespaceScope STRING, iri STRING, prefix STRING, \
+                sourceGraphs STRING, termCount INT64, triples INT64)",
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_managed_namespace_on(
+        &self,
+        conn: &Connection<'_>,
+        scope: &NamespaceProjectionScope,
+        info: &NamespaceInfo,
+    ) -> Result<()> {
+        let id = managed_namespace_row_id(scope, &info.iri);
+        let mut del = conn
+            .prepare("MATCH (n:ManagedNamespace) WHERE n.id = $id DETACH DELETE n")
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+        conn.execute(&mut del, vec![("id", Value::String(id.clone()))])
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+        let mut create = conn
+            .prepare(
+                "CREATE (:ManagedNamespace {id: $id, namespaceScope: $scope, iri: $iri, prefix: $prefix, sourceGraphs: $graphs, termCount: $count, triples: $triples})",
+            )
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+        conn.execute(
+            &mut create,
+            vec![
+                ("id", Value::String(id)),
+                ("scope", Value::String(scope.namespace_key.clone())),
+                ("iri", Value::String(info.iri.clone())),
+                ("prefix", Value::String(info.prefix.clone())),
+                (
+                    "graphs",
+                    Value::String(serde_json::to_string(&info.graphs)?),
+                ),
+                ("count", Value::Int64(info.terms as i64)),
+                ("triples", Value::Int64(info.triples as i64)),
+            ],
+        )
+        .map_err(|e| Error::Ladybug(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_managed_namespaces_on(
+        &self,
+        conn: &Connection<'_>,
+        scope: &NamespaceProjectionScope,
+    ) -> Result<Vec<NamespaceInfo>> {
+        let mut stmt = conn
+            .prepare(
+                "MATCH (n:ManagedNamespace) WHERE n.namespaceScope = $scope RETURN n.iri, n.prefix, n.sourceGraphs, n.termCount, n.triples ORDER BY n.prefix",
+            )
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+        let result = conn
+            .execute(
+                &mut stmt,
+                vec![("scope", Value::String(scope.namespace_key.clone()))],
+            )
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in result {
+            let row = row.row_result().map_err(Error::Ladybug)?;
+            if row.len() < 5 {
+                continue;
+            }
+            let graphs: Vec<String> =
+                serde_json::from_str(&value_string(&row, 2)?).map_err(|e| {
+                    Error::Other(format!(
+                        "corrupt stored sourceGraphs on managed namespace '{}': {e}",
+                        value_string(&row, 0).unwrap_or_default()
+                    ))
+                })?;
+            out.push(NamespaceInfo {
+                iri: value_string(&row, 0)?,
+                prefix: value_string(&row, 1)?,
+                graphs,
+                terms: value_string(&row, 3)?.parse().unwrap_or(0),
+                triples: value_string(&row, 4)?.parse().unwrap_or(0),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn existing_ids_scoped_on(
+        &self,
+        conn: &Connection<'_>,
+        table: &str,
+        scope: &NamespaceProjectionScope,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut stmt = conn
+            .prepare(&format!("MATCH (n:{table}) RETURN n.id"))
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+        let result = conn
+            .execute(&mut stmt, vec![])
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+        for row in result {
+            let row = row.row_result().map_err(Error::Ladybug)?;
+            let id = value_string(&row, 0)?;
+            if content_id_in_scope(scope, &id) {
+                out.insert(id);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn clear_content_projection_on(
+        &self,
+        conn: &Connection<'_>,
+        graph: &GraphName,
+        scope: &NamespaceProjectionScope,
+    ) -> Result<()> {
+        let glabel = graph_label(graph);
+        let ss = storage_scope_for_graph(scope, &glabel);
+        let id_prefix = format!("{ss}\x1f{glabel}\x1f");
+        for table in [
+            "OntologyClass",
+            "OntologyProperty",
+            "ShaclShape",
+            "ShaclProperty",
+        ] {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "MATCH (n:{table}) WHERE n.graph = $graph AND n.id STARTS WITH $prefix DETACH DELETE n"
+                ))
+                .map_err(|e| Error::Ladybug(e.to_string()))?;
+            conn.execute(
+                &mut stmt,
+                vec![
+                    ("graph", Value::String(glabel.clone())),
+                    ("prefix", Value::String(id_prefix.clone())),
+                ],
+            )
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    pub fn project_ontology_on(
+        &self,
+        conn: &Connection<'_>,
+        graph: &GraphName,
+        triples: &[oxrdf::Triple],
+        scope: &NamespaceProjectionScope,
+    ) -> Result<(usize, usize, usize)> {
+        self.clear_content_projection_on(conn, graph, scope)?;
+        let glabel = graph_label(graph);
+        let mut classes: std::collections::BTreeMap<String, (String, String)> =
+            std::collections::BTreeMap::new();
+        let mut props: std::collections::BTreeMap<String, (String, String, String)> =
+            std::collections::BTreeMap::new();
+        let mut datatypes: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+            std::collections::BTreeMap::new();
+        for t in triples {
+            let Some(s) = subj_iri(t) else {
+                continue;
+            };
+            if t.predicate.as_str() != RDF_TYPE {
+                continue;
+            }
+            let Some(o) = iri_of(&t.object) else {
+                continue;
+            };
+            match o.as_str() {
+                RDFS_CLASS | OWL_CLASS => {
+                    classes.entry(s).or_default();
+                }
+                OWL_OBJECT_PROPERTY => set_kind(&mut props, s, "object"),
+                OWL_DATATYPE_PROPERTY => set_kind(&mut props, s, "datatype"),
+                OWL_ANNOTATION_PROPERTY => set_kind(&mut props, s, "annotation"),
+                RDF_PROPERTY => set_kind(&mut props, s, "property"),
+                _ => {}
+            }
+        }
+        for t in triples {
+            let (p, o) = (t.predicate.as_str(), &t.object);
+            if p != RDFS_LABEL && p != RDFS_COMMENT {
+                continue;
+            }
+            let (Some(s), Some(v)) = (subj_iri(t), literal_of(o)) else {
+                continue;
+            };
+            if p == RDFS_LABEL {
+                if let Some(c) = classes.get_mut(&s) {
+                    if c.0.is_empty() {
+                        c.0 = v;
+                    }
+                } else if let Some(pr) = props.get_mut(&s) {
+                    if pr.1.is_empty() {
+                        pr.1 = v;
+                    }
+                }
+            } else if let Some(c) = classes.get_mut(&s) {
+                if c.1.is_empty() {
+                    c.1 = v;
+                }
+            } else if let Some(pr) = props.get_mut(&s) {
+                if pr.2.is_empty() {
+                    pr.2 = v;
+                }
+            }
+        }
+        let mut subclass = Vec::new();
+        let mut equiv = Vec::new();
+        let mut domain = Vec::new();
+        let mut range = Vec::new();
+        for t in triples {
+            let (Some(s), p) = (subj_iri(t), t.predicate.as_str()) else {
+                continue;
+            };
+            let is_edge = matches!(
+                p,
+                OWL_SUBCLASS_OF
+                    | OWL_EQUIVALENT_CLASS
+                    | RDFS_DOMAIN
+                    | RDFS_RANGE
+                    | SDO_DOMAIN_INCLUDES
+                    | SDO_RANGE_INCLUDES
+            );
+            if !is_edge {
+                continue;
+            }
+            let Some(o) = iri_of(&t.object) else {
+                continue;
+            };
+            match p {
+                OWL_SUBCLASS_OF => subclass.push((s, o)),
+                OWL_EQUIVALENT_CLASS => equiv.push((s, o)),
+                RDFS_DOMAIN | SDO_DOMAIN_INCLUDES => domain.push((s, o)),
+                _ if o.starts_with(XSD_NS) => {
+                    datatypes.entry(s).or_default().insert(o);
+                }
+                _ => range.push((s, o)),
+            }
+        }
+        let mut have_classes = self.existing_ids_scoped_on(conn, "OntologyClass", scope)?;
+        let mut have_props = self.existing_ids_scoped_on(conn, "OntologyProperty", scope)?;
+        let mut class_inserts: Vec<Vec<Value>> = Vec::new();
+        let mut class_rows: Vec<(String, String, String, String)> = classes
+            .iter()
+            .map(|(iri, (label, comment))| {
+                (
+                    managed_content_id(scope, &glabel, iri),
+                    iri.clone(),
+                    label.clone(),
+                    comment.clone(),
+                )
+            })
+            .collect();
+        let class_known = |iri: &str, have: &std::collections::BTreeSet<String>| {
+            let own = managed_content_id(scope, &glabel, iri);
+            have.contains(&own)
+                || have
+                    .iter()
+                    .any(|id| strip_managed_content_id(id).ends_with(&format!("\x1f{iri}")))
+        };
+        let mut stubs: Vec<String> = subclass
+            .iter()
+            .flat_map(|(a, b)| [a.clone(), b.clone()])
+            .chain(equiv.iter().flat_map(|(a, b)| [a.clone(), b.clone()]))
+            .chain(domain.iter().map(|(_, b)| b.clone()))
+            .chain(range.iter().map(|(_, b)| b.clone()))
+            .collect();
+        stubs.sort();
+        stubs.dedup();
+        for iri in stubs {
+            if classes.contains_key(&iri) || class_known(&iri, &have_classes) {
+                continue;
+            }
+            class_rows.push((
+                managed_content_id(scope, &glabel, &iri),
+                iri,
+                String::new(),
+                String::new(),
+            ));
+        }
+        for (id, iri, label, comment) in class_rows {
+            if have_classes.insert(id.clone()) {
+                class_inserts.push(vec![
+                    Value::String(id),
+                    Value::String(iri.clone()),
+                    Value::String(label),
+                    Value::String(comment),
+                    Value::String(namespace_of(&iri)),
+                    Value::String(glabel.clone()),
+                ]);
+            }
+        }
+        Self::batch_insert_nodes(
+            conn,
+            "OntologyClass",
+            &["id", "iri", "label", "comment", "namespace", "graph"],
+            class_inserts,
+        )?;
+        let class_nodes = have_classes
+            .iter()
+            .filter(|id| {
+                id.starts_with(&format!(
+                    "{}\x1f{glabel}\x1f",
+                    storage_scope_for_graph(scope, &glabel)
+                ))
+            })
+            .count();
+        let mut prop_inserts: Vec<Vec<Value>> = Vec::new();
+        for (iri, (kind, label, comment)) in &props {
+            let id = managed_content_id(scope, &glabel, iri);
+            if have_props.insert(id.clone()) {
+                let dts = datatypes.get(iri).cloned().unwrap_or_default();
+                prop_inserts.push(vec![
+                    Value::String(id),
+                    Value::String(iri.clone()),
+                    Value::String(kind.clone()),
+                    Value::String(label.clone()),
+                    Value::String(comment.clone()),
+                    Value::String(serde_json::to_string(&dts)?),
+                    Value::String(namespace_of(iri)),
+                    Value::String(glabel.clone()),
+                ]);
+            }
+        }
+        let mut pstubs: Vec<String> = domain
+            .iter()
+            .map(|(a, _)| a.clone())
+            .chain(range.iter().map(|(a, _)| a.clone()))
+            .chain(datatypes.keys().cloned())
+            .collect();
+        pstubs.sort();
+        pstubs.dedup();
+        for iri in pstubs {
+            let id = managed_content_id(scope, &glabel, &iri);
+            if props.contains_key(&iri)
+                || have_props.contains(&id)
+                || have_props.iter().any(|existing| {
+                    strip_managed_content_id(existing).ends_with(&format!("\x1f{iri}"))
+                })
+            {
+                continue;
+            }
+            let dts = datatypes.get(&iri).cloned().unwrap_or_default();
+            if have_props.insert(id.clone()) {
+                prop_inserts.push(vec![
+                    Value::String(id),
+                    Value::String(iri.clone()),
+                    Value::String(String::new()),
+                    Value::String(String::new()),
+                    Value::String(String::new()),
+                    Value::String(serde_json::to_string(&dts)?),
+                    Value::String(namespace_of(&iri)),
+                    Value::String(glabel.clone()),
+                ]);
+            }
+        }
+        Self::batch_insert_nodes(
+            conn,
+            "OntologyProperty",
+            &[
+                "id",
+                "iri",
+                "kind",
+                "label",
+                "comment",
+                "rangeDatatypes",
+                "namespace",
+                "graph",
+            ],
+            prop_inserts,
+        )?;
+        let prop_nodes = have_props
+            .iter()
+            .filter(|id| {
+                id.starts_with(&format!(
+                    "{}\x1f{glabel}\x1f",
+                    storage_scope_for_graph(scope, &glabel)
+                ))
+            })
+            .count();
+        let mut edges = 0;
+        for (rel, from_table, to_table, pairs, from_pool, to_pool) in [
+            (
+                "SUBCLASS_OF",
+                "OntologyClass",
+                "OntologyClass",
+                &subclass,
+                &have_classes,
+                &have_classes,
+            ),
+            (
+                "EQUIVALENT_CLASS",
+                "OntologyClass",
+                "OntologyClass",
+                &equiv,
+                &have_classes,
+                &have_classes,
+            ),
+            (
+                "DOMAIN",
+                "OntologyProperty",
+                "OntologyClass",
+                &domain,
+                &have_props,
+                &have_classes,
+            ),
+            (
+                "RANGE",
+                "OntologyProperty",
+                "OntologyClass",
+                &range,
+                &have_props,
+                &have_classes,
+            ),
+        ] {
+            let mut resolved = Vec::new();
+            for (a, b) in pairs {
+                let from = if from_table == "OntologyProperty" {
+                    resolve_property_scoped(from_pool, scope, &glabel, a)
+                } else {
+                    resolve_node_scoped(from_pool, scope, &glabel, a)
+                };
+                let to = resolve_node_scoped(to_pool, scope, &glabel, b);
+                if let (Some(from), Some(to)) = (from, to) {
+                    resolved.push((from, to));
+                }
+            }
+            edges += Self::batch_insert_rels(conn, rel, from_table, to_table, &resolved)?;
+        }
+        Ok((class_nodes, prop_nodes, edges))
+    }
+
+    pub fn ingest_quads_on(
+        &self,
+        conn: &Connection<'_>,
+        items: &[(String, oxrdf::Triple)],
+        scope: &NamespaceProjectionScope,
+    ) -> Result<usize> {
+        let mut seen = BTreeSet::new();
+        let mut triples: Vec<(String, oxrdf::Triple)> = Vec::new();
+        for (graph, t) in items {
+            let key = (
+                graph.clone(),
+                t.subject.to_string(),
+                t.predicate.to_string(),
+                t.object.to_string(),
+            );
+            if seen.insert(key) {
+                triples.push((graph.clone(), t.clone()));
+            }
+        }
+        if triples.is_empty() {
+            return Ok(0);
+        }
+        let mut have: BTreeSet<String> = {
+            let mut stmt = conn
+                .prepare("MATCH (n:RdfNode) RETURN n.id")
+                .map_err(|e| Error::Ladybug(e.to_string()))?;
+            let result = conn
+                .execute(&mut stmt, vec![])
+                .map_err(|e| Error::Ladybug(e.to_string()))?;
+            collect_string_rows(result)?
+                .into_iter()
+                .filter_map(|r| r.into_iter().next())
+                .collect()
+        };
+        let mut node_rows: Vec<Vec<Value>> = Vec::new();
+        let mut rel_keys: Vec<(String, String, String, String, String)> = Vec::new();
+        for (graph, t) in &triples {
+            let (sid, srow) = Self::node_row_scoped(&t.subject.clone().into(), scope, graph);
+            let (oid, orow) = Self::node_row_scoped(&t.object, scope, graph);
+            if have.insert(sid.clone()) {
+                node_rows.push(srow);
+            }
+            if have.insert(oid.clone()) {
+                node_rows.push(orow);
+            }
+            let pred = t.predicate.as_str().to_owned();
+            let ns = match &t.subject {
+                oxrdf::NamedOrBlankNode::NamedNode(n) => namespace_of(n.as_str()),
+                _ => String::new(),
+            };
+            rel_keys.push((sid, oid, pred, graph.clone(), ns));
+        }
+        let graphs: BTreeSet<String> = rel_keys.iter().map(|(_, _, _, g, _)| g.clone()).collect();
+        let mut next: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+        for g in &graphs {
+            let mut stmt = conn
+                .prepare("MATCH ()-[r:Statement]->() WHERE r.graph = $graph RETURN max(r.ord)")
+                .map_err(|e| Error::Ladybug(e.to_string()))?;
+            let result = conn
+                .execute(&mut stmt, vec![("graph", Value::String(g.clone()))])
+                .map_err(|e| Error::Ladybug(e.to_string()))?;
+            let max: i64 = collect_string_rows(result)?
+                .first()
+                .and_then(|r| r.first())
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(-1);
+            next.insert(g.clone(), max + 1);
+        }
+        let mut have_rels = BTreeSet::new();
+        for g in &graphs {
+            let mut stmt = conn
+                .prepare(
+                    "MATCH (a:RdfNode)-[r:Statement]->(b:RdfNode) WHERE r.graph = $graph RETURN a.id, r.predicate, b.id",
+                )
+                .map_err(|e| Error::Ladybug(e.to_string()))?;
+            let result = conn
+                .execute(&mut stmt, vec![("graph", Value::String(g.clone()))])
+                .map_err(|e| Error::Ladybug(e.to_string()))?;
+            for row in collect_string_rows(result)? {
+                if row.len() == 3 {
+                    have_rels.insert((row[0].clone(), row[1].clone(), row[2].clone(), g.clone()));
+                }
+            }
+        }
+        Self::batch_insert_nodes(
+            conn,
+            "RdfNode",
+            &["id", "kind", "value", "datatype", "lang", "namespace"],
+            node_rows,
+        )?;
+        let mut rel_rows: Vec<Vec<String>> = Vec::new();
+        for (from, to, pred, graph, ns) in rel_keys {
+            if !have_rels.insert((from.clone(), pred.clone(), to.clone(), graph.clone())) {
+                continue;
+            }
+            let ord = next.entry(graph.clone()).or_insert(0);
+            rel_rows.push(vec![from, to, pred, graph, ns, ord.to_string()]);
+            *ord += 1;
+        }
+        Self::copy_csv(
+            conn,
+            "Statement",
+            &["FROM", "TO", "predicate", "graph", "namespace", "ord"],
+            &rel_rows,
+        )?;
+        Ok(rel_rows.len())
+    }
+
+    fn node_row_scoped(
+        term: &oxrdf::Term,
+        scope: &NamespaceProjectionScope,
+        graph_token: &str,
+    ) -> (String, Vec<Value>) {
+        match term {
+            oxrdf::Term::NamedNode(n) => {
+                let iri = n.as_str().to_owned();
+                (
+                    format!("<{iri}>"),
+                    vec![
+                        Value::String(format!("<{iri}>")),
+                        Value::String("iri".to_owned()),
+                        Value::String(iri.clone()),
+                        Value::String(String::new()),
+                        Value::String(String::new()),
+                        Value::String(namespace_of(&iri)),
+                    ],
+                )
+            }
+            oxrdf::Term::BlankNode(b) => {
+                let label = b.as_str().to_owned();
+                let id = managed_blank_node_id(scope, graph_token, &label);
+                (
+                    id.clone(),
+                    vec![
+                        Value::String(id),
+                        Value::String("blank".to_owned()),
+                        Value::String(label),
+                        Value::String(String::new()),
+                        Value::String(String::new()),
+                        Value::String(String::new()),
+                    ],
+                )
+            }
+            oxrdf::Term::Literal(l) => {
+                let id = l.to_string();
+                (
+                    id.clone(),
+                    vec![
+                        Value::String(id),
+                        Value::String("literal".to_owned()),
+                        Value::String(l.value().to_owned()),
+                        Value::String(l.datatype().as_str().to_owned()),
+                        Value::String(l.language().unwrap_or_default().to_owned()),
+                        Value::String(String::new()),
+                    ],
+                )
+            }
+            oxrdf::Term::Triple(t) => {
+                let id = t.to_string();
+                (
+                    id.clone(),
+                    vec![
+                        Value::String(id),
+                        Value::String("triple".to_owned()),
+                        Value::String(t.to_string()),
+                        Value::String(String::new()),
+                        Value::String(String::new()),
+                        Value::String(String::new()),
+                    ],
+                )
+            }
+        }
+    }
+
+    pub fn read_triples_on(
+        &self,
+        conn: &Connection<'_>,
+        graph: &str,
+        _scope: &NamespaceProjectionScope,
+    ) -> Result<Vec<TripleRow>> {
+        let mut stmt = conn
+            .prepare(
+                "MATCH (a:RdfNode)-[r:Statement]->(b:RdfNode) WHERE r.graph = $graph RETURN a.id, r.predicate, b.id, b.value, r.namespace, r.graph ORDER BY r.ord",
+            )
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+        let result = conn
+            .execute(&mut stmt, vec![("graph", Value::String(graph.to_owned()))])
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in collect_string_rows(result)? {
+            if row.len() < 6 {
+                continue;
+            }
+            out.push(TripleRow {
+                graph: graph.to_owned(),
+                subject: strip_managed_rdf_node_id(&row[0]),
+                predicate: format!("<{}>", row[1]),
+                object: strip_managed_rdf_node_id(&row[2]),
+                lex: row[3].clone(),
+                namespace: row[4].clone(),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn delete_graph_triples_on(
+        &self,
+        conn: &Connection<'_>,
+        graph: &str,
+        scope: &NamespaceProjectionScope,
+    ) -> Result<()> {
+        // delete only statements for graph within scope context (graph token already scoped by caller)
+        let mut stmt = conn
+            .prepare("MATCH ()-[r:Statement]->() WHERE r.graph = $graph DELETE r")
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+        conn.execute(&mut stmt, vec![("graph", Value::String(graph.to_owned()))])
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+        // scope-aware orphan cleanup: only delete RdfNodes that are in scope (or legacy blank nodes?) and have no edges
+        // We must not delete nodes referenced by another in-scope graph; global NOT (n)--() is safe for that.
+        // But we also must not delete out-of-scope nodes. Restrict to nodes that belong to this scope/graph encoding or legacy nodes with no refs.
+        // Managed blank nodes carry scope+graph token in id; only delete those with no refs.
+        // Named/literal nodes are shared; delete only when unreferenced globally.
+        let mut q = conn
+            .prepare("MATCH (n:RdfNode) WHERE NOT (n)--() RETURN n.id")
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+        let result = conn
+            .execute(&mut q, vec![])
+            .map_err(|e| Error::Ladybug(e.to_string()))?;
+        for row in collect_string_rows(result)? {
+            if row.is_empty() {
+                continue;
+            }
+            let id = &row[0];
+            let dominated = if id.contains("\x1f_:") {
+                // managed blank node: only delete if it belongs to this scope
+                let prefix = &id[..id.rfind("\x1f_:").unwrap()];
+                let mut parts = prefix.splitn(2, '\x1f');
+                let ss = parts.next().unwrap_or("");
+                ss == scope.namespace_key || (ss == "_embedded" && graph_in_scope(scope, graph))
+            } else {
+                // shared/global node (IRI/literal/legacy blank): safe to delete if unreferenced
+                true
+            };
+            if dominated {
+                let mut del = conn
+                    .prepare("MATCH (n:RdfNode) WHERE n.id = $id DELETE n")
+                    .map_err(|e| Error::Ladybug(e.to_string()))?;
+                conn.execute(&mut del, vec![("id", Value::String(id.clone()))])
+                    .map_err(|e| Error::Ladybug(e.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2441,5 +3217,360 @@ mod tests {
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].0.graph.to_string(), "<https://ex.org/legacy>");
         assert_eq!(rows[0].1, SchemaEntryMetadata::default());
+    }
+
+    #[test]
+    fn blank_node_ids_round_trip_graph_qualified_without_collision() {
+        let store = LadybugSchemaStore::open_in_memory().unwrap();
+        let scope = NamespaceProjectionScope::new("demo");
+        let conn = store.connection().unwrap();
+        store.ensure_managed_namespace_table_on(&conn).unwrap();
+        let b = oxrdf::BlankNode::new("b1").unwrap();
+        let mk = |g: &str| {
+            (
+                g.to_owned(),
+                oxrdf::Triple {
+                    subject: b.clone().into(),
+                    predicate: oxrdf::NamedNode::new("http://ex.org/p").unwrap(),
+                    object: oxrdf::Literal::new_simple_literal("v").into(),
+                },
+            )
+        };
+        let g1 = "<urn:g1>".to_owned();
+        let g2 = "<urn:g2>".to_owned();
+        store
+            .ingest_quads_on(&conn, &[mk(&g1), mk(&g2)], &scope)
+            .unwrap();
+        let ids = store
+            .cypher("MATCH (n:RdfNode) WHERE n.kind = 'blank' RETURN n.id ORDER BY n.id")
+            .unwrap();
+        assert_eq!(ids.len(), 2, "distinct blank-node ids: {ids:?}");
+        assert_ne!(ids[0][0], ids[1][0]);
+        assert!(ids[0][0].ends_with("_:b1"));
+        assert!(ids[1][0].ends_with("_:b1"));
+
+        let rows1 = store.read_triples_on(&conn, &g1, &scope).unwrap();
+        let rows2 = store.read_triples_on(&conn, &g2, &scope).unwrap();
+        assert_eq!(rows1.len(), 1);
+        assert_eq!(rows2.len(), 1);
+        assert_eq!(rows1[0].subject, "_:b1");
+        assert_eq!(rows2[0].subject, "_:b1");
+    }
+
+    #[test]
+    fn resolve_node_does_not_fall_back_outside_projection_scope() {
+        let store = LadybugSchemaStore::open_in_memory().unwrap();
+        let scope_a = NamespaceProjectionScope::new("ns-a");
+        let scope_b = NamespaceProjectionScope::new("ns-b");
+        let conn = store.connection().unwrap();
+        store.ensure_managed_namespace_table_on(&conn).unwrap();
+        let g = GraphName::NamedNode(NamedNode::new("urn:ga").unwrap());
+        let glabel = graph_label(&g);
+        store
+            .project_ontology_on(
+                &conn,
+                &g,
+                &[oxrdf::Triple {
+                    subject: oxrdf::NamedNode::new("http://ex.org/C").unwrap().into(),
+                    predicate: oxrdf::NamedNode::new(RDF_TYPE).unwrap(),
+                    object: oxrdf::NamedNode::new(OWL_CLASS).unwrap().into(),
+                }],
+                &scope_a,
+            )
+            .unwrap();
+        let iri = "http://ex.org/C";
+        let in_a = store
+            .existing_ids_scoped_on(&conn, "OntologyClass", &scope_a)
+            .unwrap();
+        let in_b = store
+            .existing_ids_scoped_on(&conn, "OntologyClass", &scope_b)
+            .unwrap();
+        let resolved_a = resolve_node_scoped(&in_a, &scope_a, &glabel, iri);
+        let resolved_b = resolve_node_scoped(&in_b, &scope_b, &glabel, iri);
+        assert!(resolved_a.is_some(), "in-scope resolve should find node");
+        assert!(
+            resolved_b.is_none(),
+            "out-of-scope resolve must not fall back"
+        );
+    }
+
+    #[test]
+    fn delete_graph_triples_keeps_rdfnode_referenced_by_other_in_scope_graph() {
+        let store = LadybugSchemaStore::open_in_memory().unwrap();
+        let scope = NamespaceProjectionScope::new("demo");
+        let conn = store.connection().unwrap();
+        store.ensure_managed_namespace_table_on(&conn).unwrap();
+        let g1 = "<urn:g1>".to_owned();
+        let g2 = "<urn:g2>".to_owned();
+        let s = oxrdf::NamedNode::new("http://ex.org/s").unwrap();
+        let p = oxrdf::NamedNode::new("http://ex.org/p").unwrap();
+        let o = oxrdf::NamedNode::new("http://ex.org/o").unwrap();
+        let t = |g: &str| {
+            (
+                g.to_owned(),
+                oxrdf::Triple {
+                    subject: s.clone().into(),
+                    predicate: p.clone(),
+                    object: o.clone().into(),
+                },
+            )
+        };
+        store
+            .ingest_quads_on(&conn, &[t(&g1), t(&g2)], &scope)
+            .unwrap();
+        store.delete_graph_triples_on(&conn, &g1, &scope).unwrap();
+        let rows2 = store.read_triples_on(&conn, &g2, &scope).unwrap();
+        assert_eq!(rows2.len(), 1);
+        assert_eq!(rows2[0].subject, "<http://ex.org/s>");
+        assert_eq!(rows2[0].object, "<http://ex.org/o>");
+        let rows1 = store.read_triples_on(&conn, &g1, &scope).unwrap();
+        assert!(rows1.is_empty());
+    }
+
+    #[test]
+    fn managed_namespace_rows_are_scoped_not_global() {
+        let store = LadybugSchemaStore::open_in_memory().unwrap();
+        let scope_a = NamespaceProjectionScope::new("ns-a");
+        let scope_b = NamespaceProjectionScope::new("ns-b");
+        let conn = store.connection().unwrap();
+        store.ensure_managed_namespace_table_on(&conn).unwrap();
+        store
+            .upsert_managed_namespace_on(
+                &conn,
+                &scope_a,
+                &NamespaceInfo {
+                    iri: "http://ex.org/".to_owned(),
+                    prefix: "ex".to_owned(),
+                    graphs: vec!["<urn:ga>".to_owned()],
+                    terms: 1,
+                    triples: 2,
+                },
+            )
+            .unwrap();
+        store
+            .upsert_managed_namespace_on(
+                &conn,
+                &scope_b,
+                &NamespaceInfo {
+                    iri: "http://ex.org/".to_owned(),
+                    prefix: "exb".to_owned(),
+                    graphs: vec!["<urn:gb>".to_owned()],
+                    terms: 3,
+                    triples: 4,
+                },
+            )
+            .unwrap();
+        let rows = store.list_managed_namespaces_on(&conn, &scope_a).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].iri, "http://ex.org/");
+        assert_eq!(rows[0].prefix, "ex");
+        assert_eq!(rows[0].terms, 1);
+        let rows_b = store.list_managed_namespaces_on(&conn, &scope_b).unwrap();
+        assert_eq!(rows_b.len(), 1);
+        assert_eq!(rows_b[0].prefix, "exb");
+        assert_eq!(rows_b[0].terms, 3);
+    }
+
+    #[test]
+    fn cross_namespace_stub_creation_is_not_suppressed_by_other_scope() {
+        let store = LadybugSchemaStore::open_in_memory().unwrap();
+        let scope_a = NamespaceProjectionScope::new("ns-a");
+        let scope_b = NamespaceProjectionScope::new("ns-b");
+        let conn = store.connection().unwrap();
+        store.ensure_managed_namespace_table_on(&conn).unwrap();
+        let ga = GraphName::NamedNode(NamedNode::new("urn:ga").unwrap());
+        let gb = GraphName::NamedNode(NamedNode::new("urn:gb").unwrap());
+        store
+            .project_ontology_on(
+                &conn,
+                &ga,
+                &[oxrdf::Triple {
+                    subject: oxrdf::NamedNode::new("http://ex.org/C").unwrap().into(),
+                    predicate: oxrdf::NamedNode::new(RDF_TYPE).unwrap(),
+                    object: oxrdf::NamedNode::new(OWL_CLASS).unwrap().into(),
+                }],
+                &scope_a,
+            )
+            .unwrap();
+        store
+            .project_ontology_on(
+                &conn,
+                &gb,
+                &[
+                    oxrdf::Triple {
+                        subject: oxrdf::NamedNode::new("http://ex.org/p").unwrap().into(),
+                        predicate: oxrdf::NamedNode::new(RDF_TYPE).unwrap(),
+                        object: oxrdf::NamedNode::new(OWL_OBJECT_PROPERTY).unwrap().into(),
+                    },
+                    oxrdf::Triple {
+                        subject: oxrdf::NamedNode::new("http://ex.org/p").unwrap().into(),
+                        predicate: oxrdf::NamedNode::new(RDFS_DOMAIN).unwrap(),
+                        object: oxrdf::NamedNode::new("http://ex.org/C").unwrap().into(),
+                    },
+                ],
+                &scope_b,
+            )
+            .unwrap();
+        let class_ids_b = store
+            .existing_ids_scoped_on(&conn, "OntologyClass", &scope_b)
+            .unwrap();
+        let has_c_in_b = class_ids_b
+            .iter()
+            .any(|id| id.ends_with("\x1fhttp://ex.org/C"));
+        assert!(
+            has_c_in_b,
+            "scope B must create its own stub for C: {class_ids_b:?}"
+        );
+        let domains = store
+            .cypher_params(
+                "MATCH (p:OntologyProperty)-[:DOMAIN]->(c:OntologyClass) WHERE p.graph = $g RETURN p.id, c.id",
+                vec![("g", Value::String(graph_label(&gb)))],
+            )
+            .unwrap();
+        assert_eq!(domains.len(), 1, "domain edge expected: {domains:?}");
+        let prop_id = &domains[0][0];
+        let class_id = &domains[0][1];
+        let b_scope = &scope_b.namespace_key;
+        assert!(
+            prop_id.starts_with(&format!("{b_scope}\x1f")),
+            "prop in B scope: {prop_id}"
+        );
+        assert!(
+            class_id.starts_with(&format!("{b_scope}\x1f")),
+            "domain class in B scope: {class_id}"
+        );
+    }
+
+    #[test]
+    fn namespace_prefixes_do_not_leak_between_scopes() {
+        let store = LadybugSchemaStore::open_in_memory().unwrap();
+        let scope_a = NamespaceProjectionScope::new("ns-a");
+        let scope_b = NamespaceProjectionScope::new("ns-b");
+        let conn = store.connection().unwrap();
+        store.ensure_managed_namespace_table_on(&conn).unwrap();
+        store
+            .upsert_managed_namespace_on(
+                &conn,
+                &scope_a,
+                &NamespaceInfo {
+                    iri: "http://ex.org/".to_owned(),
+                    prefix: "exa".to_owned(),
+                    graphs: vec!["<urn:ga>".to_owned()],
+                    terms: 1,
+                    triples: 0,
+                },
+            )
+            .unwrap();
+        store
+            .upsert_managed_namespace_on(
+                &conn,
+                &scope_b,
+                &NamespaceInfo {
+                    iri: "http://ex.org/".to_owned(),
+                    prefix: "exb".to_owned(),
+                    graphs: vec!["<urn:gb>".to_owned()],
+                    terms: 1,
+                    triples: 0,
+                },
+            )
+            .unwrap();
+        let a = store.list_managed_namespaces_on(&conn, &scope_a).unwrap();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].prefix, "exa", "A prefix must remain unchanged");
+    }
+
+    #[test]
+    fn equal_content_iris_have_distinct_managed_ids_across_namespaces() {
+        let store = LadybugSchemaStore::open_in_memory().unwrap();
+        let scope_a = NamespaceProjectionScope::new("ns-a");
+        let scope_b = NamespaceProjectionScope::new("ns-b");
+        let conn = store.connection().unwrap();
+        store.ensure_managed_namespace_table_on(&conn).unwrap();
+        let ga = GraphName::NamedNode(NamedNode::new("urn:ga").unwrap());
+        let gb = GraphName::NamedNode(NamedNode::new("urn:gb").unwrap());
+        let triple = oxrdf::Triple {
+            subject: oxrdf::NamedNode::new("http://ex.org/C").unwrap().into(),
+            predicate: oxrdf::NamedNode::new(RDF_TYPE).unwrap(),
+            object: oxrdf::NamedNode::new(OWL_CLASS).unwrap().into(),
+        };
+        store
+            .project_ontology_on(&conn, &ga, std::slice::from_ref(&triple), &scope_a)
+            .unwrap();
+        store
+            .project_ontology_on(&conn, &gb, std::slice::from_ref(&triple), &scope_b)
+            .unwrap();
+        let ids_a = store
+            .existing_ids_scoped_on(&conn, "OntologyClass", &scope_a)
+            .unwrap();
+        let ids_b = store
+            .existing_ids_scoped_on(&conn, "OntologyClass", &scope_b)
+            .unwrap();
+        let a: Vec<_> = ids_a
+            .iter()
+            .filter(|id| id.ends_with("\x1fhttp://ex.org/C"))
+            .collect();
+        let b: Vec<_> = ids_b
+            .iter()
+            .filter(|id| id.ends_with("\x1fhttp://ex.org/C"))
+            .collect();
+        assert_eq!(a.len(), 1);
+        assert_eq!(b.len(), 1);
+        assert_ne!(a[0], b[0], "managed ids must be distinct across namespaces");
+        let rows = store
+            .cypher("MATCH (c:OntologyClass) RETURN c.id, c.iri ORDER BY c.id")
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][1], "http://ex.org/C");
+        assert_eq!(rows[1][1], "http://ex.org/C");
+        assert!(
+            rows[0][0].contains(&scope_a.namespace_key)
+                || rows[0][0].contains(&scope_b.namespace_key)
+        );
+        assert!(
+            rows[1][0].contains(&scope_a.namespace_key)
+                || rows[1][0].contains(&scope_b.namespace_key)
+        );
+    }
+
+    #[test]
+    fn managed_namespace_migration_preserves_legacy_global_namespace_rows() {
+        let store = LadybugSchemaStore::open_in_memory().unwrap();
+        let conn = store.connection().unwrap();
+        conn.query(
+            "CREATE (:Namespace {iri: 'http://legacy.org/', prefix: 'leg', sourceGraphs: '[\"<urn:old>\"]', termCount: 7, triples: 9})",
+        )
+        .unwrap();
+        let before = store
+            .cypher(
+                "MATCH (n:Namespace) RETURN n.iri, n.prefix, n.sourceGraphs, n.termCount, n.triples ORDER BY n.iri",
+            )
+            .unwrap();
+        store.ensure_managed_namespace_table_on(&conn).unwrap();
+        let scope = NamespaceProjectionScope::new("demo");
+        store
+            .upsert_managed_namespace_on(
+                &conn,
+                &scope,
+                &NamespaceInfo {
+                    iri: "http://ex.org/".to_owned(),
+                    prefix: "ex".to_owned(),
+                    graphs: vec!["<urn:g>".to_owned()],
+                    terms: 1,
+                    triples: 2,
+                },
+            )
+            .unwrap();
+        let after = store
+            .cypher(
+                "MATCH (n:Namespace) RETURN n.iri, n.prefix, n.sourceGraphs, n.termCount, n.triples ORDER BY n.iri",
+            )
+            .unwrap();
+        assert_eq!(
+            before, after,
+            "legacy Namespace rows must remain byte-identical"
+        );
+        let managed = store.list_managed_namespaces_on(&conn, &scope).unwrap();
+        assert_eq!(managed.len(), 1);
+        assert_eq!(managed[0].iri, "http://ex.org/");
     }
 }
