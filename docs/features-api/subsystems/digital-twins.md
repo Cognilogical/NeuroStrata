@@ -21,4 +21,4 @@ A **scenario** is a copy-on-write overlay on top of one or more twins:
 - `evaluate_sparql` runs read-only SPARQL ASK queries against the scenario's staged post-image
 - `diff` compares the scenario against its base twin or another scenario
 
-Scenarios are cheap because they share unchanged state with their base twin. When an action is applied, only the touched state vars are materialized in the scenario's private overlay. This makes counterfactual exploration safe: no scenario can corrupt the live twin until its actions are explicitly promoted via `neurostrata_action`.
+Scenarios are cheap because they share unchanged state with their base twin. When an action is applied, only the touched state vars are materialized in the scenario's private overlay. This makes counterfactual exploration safe: a scenario changes the live twin only when it is committed, or when its actions are applied with `neurostrata_action`.

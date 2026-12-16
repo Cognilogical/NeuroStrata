@@ -286,7 +286,7 @@ impl ScenarioRegistry {
     pub fn forget_committed(
         &self,
         committed: &ScenarioState,
-        fresh: BTreeMap<String, String>,
+        fresh: BTreeMap<String, Option<String>>,
         now_ts: i64,
     ) {
         let as_json = |p: Option<&MemoryPayload>| p.map(|p| serde_json::to_value(p).ok());
@@ -307,7 +307,7 @@ impl ScenarioRegistry {
                         kept.staged_upserts.remove(&id);
                         kept.staged_retirements.remove(&id);
                         kept.base_fingerprints.remove(&id);
-                    } else {
+                    } else if let Some(fp) = fp {
                         kept.base_fingerprints.insert(id, fp);
                     }
                 }
@@ -2067,12 +2067,12 @@ pub async fn commit_scenario(
             .chain(scenario.staged_retirements.iter())
             .collect();
         let mut fresh = BTreeMap::new();
-        // The rows are written: a failed read here only leaves that row
-        // as it was staged, never reports the commit as failed.
+        // The rows are written: a failed read here never fails the commit.
+        // It keeps the old base of a row staged again, so that row's next
+        // commit is refused as a conflict, not written over the commit.
         for id in ids {
-            if let Ok(fp) = current_live_fingerprint(store, namespace, id, now_ts).await {
-                fresh.insert(id.clone(), fp);
-            }
+            let fp = current_live_fingerprint(store, namespace, id, now_ts).await;
+            fresh.insert(id.clone(), fp.ok());
         }
         store.scenarios().forget_committed(&scenario, fresh, now_ts);
     }
@@ -2310,7 +2310,10 @@ mod tests {
         .unwrap();
         reg.forget_committed(
             &committed,
-            BTreeMap::from([("a".into(), "fa1".into()), ("b".into(), "fb1".into())]),
+            BTreeMap::from([
+                ("a".into(), Some("fa1".into())),
+                ("b".into(), Some("fb1".into())),
+            ]),
             0,
         );
         let kept = reg.get("ns", "sc", 0).unwrap();
@@ -2319,6 +2322,32 @@ mod tests {
         assert_eq!(kept.staged_upserts["b"].content, "b2");
         assert!(!kept.base_fingerprints.contains_key("a"));
         assert_eq!(kept.base_fingerprints["b"], "fb1");
+
+        // A failed read of a committed row still takes out what the commit
+        // wrote, and leaves a row staged again on its old base.
+        reg.update("ns", "sc", 0, |s| {
+            s.staged_upserts.insert("d".into(), fact("d1"));
+            s.base_fingerprints.insert("d".into(), "fd0".into());
+            Ok(())
+        })
+        .unwrap();
+        let committed = (*reg.get("ns", "sc", 0).unwrap()).clone();
+        reg.update("ns", "sc", 0, |s| {
+            s.staged_upserts.insert("b".into(), fact("b3"));
+            Ok(())
+        })
+        .unwrap();
+        reg.forget_committed(
+            &committed,
+            BTreeMap::from([("b".into(), None), ("c".into(), None), ("d".into(), None)]),
+            0,
+        );
+        let kept = reg.get("ns", "sc", 0).unwrap();
+        let ids: Vec<&String> = kept.staged_upserts.keys().collect();
+        assert_eq!(ids, vec!["b"]);
+        assert_eq!(kept.staged_upserts["b"].content, "b3");
+        assert_eq!(kept.base_fingerprints["b"], "fb1");
+        assert!(!kept.base_fingerprints.contains_key("d"));
     }
 
     #[tokio::test]
