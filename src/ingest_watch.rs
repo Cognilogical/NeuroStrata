@@ -1278,6 +1278,102 @@ struct BurstState {
     last: tokio::time::Instant,
 }
 
+/// Canonical acquisition order for the mutexes a scheduling snapshot touches:
+/// `state` -> `active` -> `retry_at` -> `bursts`. A total order is what rules
+/// out a lock cycle, so every acquisition goes through the `lock_*` helpers on
+/// [`IngestWatchService`]; a new nested site cannot silently invert it.
+/// `retry_at` precedes `bursts` because that is the order `fire`, `unregister`
+/// and `reconcile` already use. Test builds record the held ranks per thread
+/// and panic on the first inversion instead of deadlocking under contention.
+const RANK_STATE: u8 = 0;
+const RANK_ACTIVE: u8 = 1;
+const RANK_RETRY_AT: u8 = 2;
+const RANK_BURSTS: u8 = 3;
+
+/// Guard returned by the ranked lock helpers: dereferences to the payload and
+/// releases the recorded rank on drop. Guards are dropped LIFO in this module,
+/// so the rank stack stays balanced.
+struct OrderedGuard<'a, T> {
+    guard: std::sync::MutexGuard<'a, T>,
+}
+
+impl<T> std::ops::Deref for OrderedGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T> std::ops::DerefMut for OrderedGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for OrderedGuard<'_, T> {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        lock_order::release();
+    }
+}
+
+fn lock_ordered<'a, T>(
+    mutex: &'a Mutex<T>,
+    _rank: u8,
+) -> std::sync::LockResult<OrderedGuard<'a, T>> {
+    #[cfg(test)]
+    lock_order::acquire(_rank);
+    match mutex.lock() {
+        Ok(guard) => Ok(OrderedGuard { guard }),
+        // The poison error still owns the recovered guard, so its rank is
+        // released when the caller either recovers or drops it.
+        Err(poisoned) => Err(std::sync::PoisonError::new(OrderedGuard {
+            guard: poisoned.into_inner(),
+        })),
+    }
+}
+
+#[cfg(test)]
+mod lock_order {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HELD_RANKS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn rank_name(rank: u8) -> &'static str {
+        match rank {
+            super::RANK_STATE => "state",
+            super::RANK_ACTIVE => "active",
+            super::RANK_RETRY_AT => "retry_at",
+            super::RANK_BURSTS => "bursts",
+            _ => "unknown",
+        }
+    }
+
+    pub(super) fn acquire(rank: u8) {
+        HELD_RANKS.with(|held| {
+            let mut held = held.borrow_mut();
+            if let Some(&outer) = held.last() {
+                assert!(
+                    rank >= outer,
+                    "lock order inversion: {} requested while holding {}",
+                    rank_name(rank),
+                    rank_name(outer)
+                );
+            }
+            held.push(rank);
+        });
+    }
+
+    pub(super) fn release() {
+        HELD_RANKS.with(|held| {
+            held.borrow_mut().pop();
+        });
+    }
+}
+
 /// Client-agnostic watcher core: owns registrations, runtime state, and
 /// status behind the event source / store / trigger ports. Concrete adapters
 /// are wired only at the composition root.
@@ -1328,10 +1424,23 @@ impl IngestWatchService {
             .map_err(|err| anyhow::anyhow!("{err}"))
     }
 
-    fn lock_state(&self) -> anyhow::Result<std::sync::MutexGuard<'_, CoreState>> {
-        self.state
-            .lock()
+    fn lock_state(&self) -> anyhow::Result<OrderedGuard<'_, CoreState>> {
+        lock_ordered(&self.state, RANK_STATE)
             .map_err(|_| anyhow::anyhow!("watch state mutex poisoned"))
+    }
+
+    fn lock_active(&self) -> std::sync::LockResult<OrderedGuard<'_, HashSet<RootKey>>> {
+        lock_ordered(&self.active, RANK_ACTIVE)
+    }
+
+    fn lock_retry_at(
+        &self,
+    ) -> std::sync::LockResult<OrderedGuard<'_, HashMap<RootKey, tokio::time::Instant>>> {
+        lock_ordered(&self.retry_at, RANK_RETRY_AT)
+    }
+
+    fn lock_bursts(&self) -> std::sync::LockResult<OrderedGuard<'_, HashMap<RootKey, BurstState>>> {
+        lock_ordered(&self.bursts, RANK_BURSTS)
     }
 
     fn activate(&self, canonical: &Path) -> anyhow::Result<()> {
@@ -1545,14 +1654,13 @@ impl IngestWatchService {
         // above returns with the runtime and its debounce/retry state intact
         // (P3-3). `state` is still held so a concurrent re-registration of the
         // same key cannot slot fresh scheduling under this removal. A poisoned
-        // lock still holds readable data, so recover it. Order matches
-        // `fire` (retry, then bursts) so no two holders can invert.
-        self.retry_at
-            .lock()
+        // lock still holds readable data, so recover it. The canonical order
+        // (retry_at, then bursts) is shared with `fire` and checked by the
+        // ranked guards.
+        self.lock_retry_at()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&key);
-        self.bursts
-            .lock()
+        self.lock_bursts()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&key);
         drop(state);
@@ -1745,8 +1853,7 @@ impl IngestWatchService {
         let no_match = matched_keys.is_empty();
         {
             let mut bursts = self
-                .bursts
-                .lock()
+                .lock_bursts()
                 .map_err(|_| anyhow::anyhow!("burst mutex poisoned"))?;
             for key in matched_keys {
                 match bursts.get_mut(&key) {
@@ -1772,16 +1879,19 @@ impl IngestWatchService {
     /// Roots whose debounce window or backoff retry is ready to fire.
     /// A root with an in-flight trigger is never returned (no overlap).
     pub fn due_keys(&self, now: tokio::time::Instant) -> Vec<RootKey> {
-        let active = match self.active.lock() {
+        let active = match self.lock_active() {
             Ok(a) => a,
             Err(_) => return Vec::new(),
         };
-        let bursts = match self.bursts.lock() {
-            Ok(b) => b,
+        // Canonical order: retry_at before bursts. Taking bursts first here
+        // was the one nesting in this module that could close a lock cycle
+        // with `fire`/`unregister`/`reconcile`.
+        let retries = match self.lock_retry_at() {
+            Ok(r) => r,
             Err(_) => return Vec::new(),
         };
-        let retries = match self.retry_at.lock() {
-            Ok(r) => r,
+        let bursts = match self.lock_bursts() {
+            Ok(b) => b,
             Err(_) => return Vec::new(),
         };
         let mut due: Vec<RootKey> = Vec::new();
@@ -1819,23 +1929,23 @@ impl IngestWatchService {
 
     fn next_deadline_from(&self, now: tokio::time::Instant) -> tokio::time::Instant {
         let far_future = now + MAX_WINDOW + QUIET_PERIOD;
-        // Snapshot each map in turn — never hold two guards at once.
-        let active = match self.active.lock() {
+        let active = match self.lock_active() {
             Ok(active) => active,
             Err(_) => return far_future,
         };
+        // Same canonical order as `due_keys`: retry_at, then bursts.
+        let retries = match self.lock_retry_at() {
+            Ok(retries) => retries,
+            Err(_) => return far_future,
+        };
         let snapshots: Vec<(RootKey, tokio::time::Instant, tokio::time::Instant)> =
-            match self.bursts.lock() {
+            match self.lock_bursts() {
                 Ok(bursts) => bursts
                     .iter()
                     .map(|(key, burst)| (key.clone(), burst.first, burst.last))
                     .collect(),
                 Err(_) => return far_future,
             };
-        let retries = match self.retry_at.lock() {
-            Ok(retries) => retries,
-            Err(_) => return far_future,
-        };
         let mut earliest = far_future;
         for (key, first, last) in snapshots {
             // An in-flight root is driven by its firing task, not by a timer.
@@ -1866,8 +1976,7 @@ impl IngestWatchService {
     pub async fn fire(&self, key: &RootKey) -> anyhow::Result<()> {
         {
             let mut active = self
-                .active
-                .lock()
+                .lock_active()
                 .map_err(|_| anyhow::anyhow!("active mutex poisoned"))?;
             if !active.insert(key.clone()) {
                 return Ok(());
@@ -1876,8 +1985,7 @@ impl IngestWatchService {
         let started = tokio::time::Instant::now();
         {
             let mut retries = self
-                .retry_at
-                .lock()
+                .lock_retry_at()
                 .map_err(|_| anyhow::anyhow!("retry mutex poisoned"))?;
             retries.remove(key);
         }
@@ -1923,8 +2031,7 @@ impl IngestWatchService {
         }
         {
             let mut active = self
-                .active
-                .lock()
+                .lock_active()
                 .map_err(|_| anyhow::anyhow!("active mutex poisoned"))?;
             active.remove(key);
         }
@@ -1937,15 +2044,13 @@ impl IngestWatchService {
             let root_exists = state.roots.contains_key(key);
             if root_exists {
                 if let Some(at) = retry_at {
-                    self.retry_at
-                        .lock()
+                    self.lock_retry_at()
                         .map_err(|_| anyhow::anyhow!("retry mutex poisoned"))?
                         .insert(key.clone(), at);
                 }
             }
             let mut bursts = self
-                .bursts
-                .lock()
+                .lock_bursts()
                 .map_err(|_| anyhow::anyhow!("burst mutex poisoned"))?;
             let during = bursts
                 .get(key)
@@ -2083,15 +2188,13 @@ impl IngestWatchService {
                 let finished = tokio::time::Instant::now();
                 {
                     let mut retries = self
-                        .retry_at
-                        .lock()
+                        .lock_retry_at()
                         .map_err(|_| anyhow::anyhow!("retry mutex poisoned"))?;
                     retries.insert(key.clone(), finished + delay);
                 }
                 {
                     let mut bursts = self
-                        .bursts
-                        .lock()
+                        .lock_bursts()
                         .map_err(|_| anyhow::anyhow!("burst mutex poisoned"))?;
                     bursts.insert(
                         key,
@@ -4146,6 +4249,36 @@ mod tests {
         assert!(service.due_keys(t0).is_empty());
         let expected = t0 - Duration::from_millis(100) + QUIET_PERIOD;
         assert_eq!(service.next_deadline_from(t0), expected);
+    }
+
+    /// Lock-order contract: a scheduling snapshot takes `active`, then
+    /// `retry_at`, then `bursts`. `due_keys`/`next_deadline_from` used to take
+    /// bursts before retry_at, the only nesting in this module that could
+    /// close a lock cycle with `fire`/`unregister`/`reconcile`, which already
+    /// take retry_at first. The ranked guards assert the order in test builds,
+    /// so an inversion fails here deterministically -- one thread, no timing.
+    #[tokio::test]
+    async fn scheduling_snapshots_keep_the_canonical_lock_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, canonical) = service_with(&dir, Arc::new(NoopTrigger));
+        service.register("NeuroStrata", &canonical).unwrap();
+        let key = root_key(&canonical);
+        let now = tokio::time::Instant::now();
+        service.bursts.lock().unwrap().insert(
+            key.clone(),
+            BurstState {
+                first: now,
+                last: now,
+            },
+        );
+        service
+            .retry_at
+            .lock()
+            .unwrap()
+            .insert(key, now + Duration::from_secs(1));
+        // Both paths take all three locks even when nothing is due.
+        assert!(service.due_keys(now).is_empty());
+        let _ = service.next_deadline_from(now);
     }
 
     #[tokio::test]
