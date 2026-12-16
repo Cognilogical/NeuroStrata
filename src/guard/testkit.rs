@@ -91,6 +91,10 @@ pub struct MockStore {
     /// Toggle to make `active_generation_snapshot` fail as an unsupported or
     /// corrupt store does.
     snapshot_fails: Mutex<bool>,
+    /// Optional override for `any_metadata_contains`. `Some(v)` returns `v`
+    /// without consulting rows; `None` computes from rows (the default). Used
+    /// to model a stale or unanswerable existence probe deterministically.
+    any_metadata_contains_result: Mutex<Option<Option<bool>>>,
 }
 
 impl MockStore {
@@ -113,6 +117,7 @@ impl MockStore {
             active_generation_snapshot_sequence: Mutex::new(std::collections::VecDeque::new()),
             publication_writes: AtomicU64::new(0),
             snapshot_fails: Mutex::new(false),
+            any_metadata_contains_result: Mutex::new(None),
         }
     }
 
@@ -168,6 +173,15 @@ impl MockStore {
     /// the row-pinned snapshot (or one with a corrupt stamp) does.
     pub fn set_active_generation_snapshot_fails(&self, fails: bool) {
         *self.snapshot_fails.lock().expect("mock store lock") = fails;
+    }
+
+    /// Override `any_metadata_contains` with a fixed answer. `Some(v)` returns
+    /// `v` without consulting rows; `None` restores the default row scan.
+    pub fn set_any_metadata_contains_result(&self, value: Option<Option<bool>>) {
+        *self
+            .any_metadata_contains_result
+            .lock()
+            .expect("mock store lock") = value;
     }
 
     /// Remaining scripted snapshot answers (0 means the full scripted ABA
@@ -481,13 +495,21 @@ impl VectorStore for MockStore {
     }
 
     /// Answers like the real store: a substring test on the metadata's JSON
-    /// text, over every row of those namespaces and types.
+    /// text, over every row of those namespaces and types. A configured
+    /// override wins, so tests can model a stale/unanswerable probe.
     async fn any_metadata_contains(
         &self,
         namespaces: &[&str],
         memory_types: &[&str],
         needle: &str,
     ) -> Result<Option<bool>> {
+        if let Some(forced) = *self
+            .any_metadata_contains_result
+            .lock()
+            .expect("mock store lock")
+        {
+            return Ok(forced);
+        }
         let rows = self.rows.lock().expect("mock store lock");
         Ok(Some(rows.iter().any(|r| {
             namespaces.contains(&r.namespace.as_str())
