@@ -363,7 +363,7 @@ impl ReasoningAdapter {
 // ---------------------------------------------------------------------------
 // OWL 2 RL materialization with proof-carrying derivation certificates.
 //
-// `reasonable 0.5.0-a1` (DataFrog) performs the fixed-point closure but does not
+// `reasonable 0.5.0-a2` (DataFrog) performs the fixed-point closure but does not
 // expose which rule produced which triple. NeuroStrata therefore deterministically
 // reconstructs, for every inferred triple, the exact rule instance that
 // establishes it, over the base + materialized triple sets. Any inferred triple
@@ -6250,7 +6250,7 @@ mod tests {
         all_inferred_are_certified(&capped);
     }
 
-    // ---- I4: exact reasonable 0.5.0-a1 supported-behavior matrix ----
+    // ---- I4: exact reasonable 0.5.0-a2 supported-behavior matrix ----
     // These RDFS/OWL rules emit NO characteristic entailment in this engine;
     // only the universe axioms + universal owl:Thing typing are produced, and
     // those are certified by audit_owl_universe. Tests pin the real behavior

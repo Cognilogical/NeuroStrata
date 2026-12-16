@@ -4,7 +4,10 @@
 
 **Goal:** Close the surviving PR #769 P2 findings (F-P2-1..F-P2-10, F-P2-12) on current main without weakening any fail-closed behaviour.
 **Architecture:** Small, surgical changes in `src/judgment/laya_onnx.rs`, `src/rdf/reasoning.rs`, `src/rdf/ontology.rs`, `src/rdf/taxonomy.rs`, and one addendum to the shipped PR-D spec. Each task starts with a discriminating failing test.
-**Tech Stack:** Rust, cargo, oxrdf/ontobug/reasonable, Laya ONNX loader.
+**Tech Stack:** Rust, cargo, oxrdf/ontobug/reasonable 0.5.0-a2, Laya ONNX loader.
+**Status:** complete pending fresh panel (all tasks below landed; targeted tests under the serialized cargo lock)
+**Base SHA:** `2ae335b8c5616536d6a3e5036838ece0d7af97dd` (origin/main merge-base)
+**Scope note:** Source/docs/tests only in this lane. Panel P2 fixes land as bounded fail-closed preflight (reverse reachability from functional targets with a hard closure cap).
 
 **Spec:** `docs/superpowers/specs/2026-12-14-issue-778-rdf-pr769-residuals-design.md`
 
@@ -52,7 +55,7 @@
 
 - Modify: `docs/superpowers/specs/2026-12-12-pr-d-rdf-judgment.md`
 
-- [ ] **Step 1:** Append an addendum: `load_calibration` now returns `Result<Option<...>>` and every malformation is a hard error; manifest `temperature` is validated (non-numeric / non-finite / out-of-range is an error, no 1.0 coercion). State that this is intended fail-closed posture and the blast radius (bundles that previously served uncalibrated / at temperature 1.0 now refuse to load).
+- [ ] **Step 1:** Append an addendum: `load_calibration_from_bytes` now returns `Result<Option<...>>` and every malformation is a hard error; manifest `temperature` is validated (non-numeric / non-finite / out-of-range is an error, no 1.0 coercion). State that this is intended fail-closed posture and the blast radius (bundles that previously served uncalibrated / at temperature 1.0 now refuse to load).
 - [ ] **Step 2:** Verify the addendum is present: `grep -n "issue #778" docs/superpowers/specs/2026-12-12-pr-d-rdf-judgment.md`.
 - [ ] **Step 3: Commit.**
 
@@ -84,8 +87,10 @@
   - `preflight_counts_inverse_functional_groups`: inverse-functional `p`, `x p y`, `z p y`, cap `2` → `Err`.
   - `preflight_accepts_exactly_at_the_cap`: one group of `n` with `cap == n*n` → `Ok`; `cap == n*n - 1` → `Err`.
   - `functional_pair_count_saturates`: `functional_pair_count(usize::MAX) == usize::MAX`.
+  - `preflight_counts_multi_hop_and_cyclic_subproperty_chains`: multi-hop + equivalentProperty cycle stays bounded and counts all entailed values.
+  - `preflight_rejects_large_closure_index_without_huge_fixture`: many targets sharing one chain exceed the closure-entry cap (tied to `MAX_BASE_TRIPLES`) and fail closed without a huge fixture.
 - [ ] **Step 2:** Run → RED (sub-property case returns Ok; helper absent).
-- [ ] **Step 3: Implement:** compute the base `rdfs:subPropertyOf` / `owl:equivalentProperty` closure, gather each functional property's values from every base predicate that entails it (same on the object side for inverse-functional); extract `fn functional_pair_count(n: usize) -> usize` with `saturating_mul`. Narrow the doc comment: counts base-declared groups over explicit triples after sub-property/equivalence closure; sameAs-merging and further derived typing are outside it.
+- [ ] **Step 3: Implement:** build reverse subPropertyOf/equivalentProperty adjacency from base triples, then perform reverse reachability only from functional/inverse-functional target predicates (no all-pairs closure). Index predicate→target entailments for direct predicate lookup during the base scan. Enforce a hard closure-entry cap tied to the existing pre-allocation contract (`MAX_BASE_TRIPLES`) and fail closed (`ClosureLimitExceeded`) on truncation. Extract `fn functional_pair_count(n: usize) -> usize` with `saturating_mul`. Preserve subPropertyOf/equivalentProperty/cycle semantics.
 - [ ] **Step 4:** Correct the `~12.5M` comments in `src/rdf/reasoning.rs` and `src/rdf/ontology.rs` to `25,000,000 (5,000^2; the bundled reasoner emits every ordered pair including reflexive ones)`.
 - [ ] **Step 5:** Run the four tests + the three existing preflight tests → PASS.
 - [ ] **Step 6: Commit.**
