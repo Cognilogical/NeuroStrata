@@ -467,6 +467,10 @@ jobs:
         shell: bash
         run: bash scripts/test-staged-quality.sh
 
+      - name: Auto-fix fixture tests
+        shell: bash
+        run: bash scripts/test-fix-staged-quality.sh
+
       - name: Clippy filter tests
         shell: bash
         run: node scripts/test-clippy-staged-diagnostics.mjs

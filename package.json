@@ -4,7 +4,8 @@
   "version": "1.0.0",
   "scripts": {
     "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "fix:staged": "bash scripts/fix-staged-quality.sh"
   },
   "devDependencies": {
     "prettier": "3.4.2"
