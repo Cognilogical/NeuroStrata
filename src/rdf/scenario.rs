@@ -655,6 +655,14 @@ pub async fn stage_scenario_memory(
         metadata: meta_obj,
     };
 
+    let mut proposed = vec![(target_id.clone(), Some(payload.clone()))];
+    if let Some(ref rid) = retire_id {
+        if rid != &target_id {
+            proposed.push((rid.clone(), None));
+        }
+    }
+    refuse_task_staging(store, namespace, proposed).await?;
+
     let mut retired_row_ids = Vec::new();
     let updated_state = store
         .scenarios()
@@ -876,6 +884,13 @@ pub async fn stage_scenario_twin(
             }
         }
     }
+
+    refuse_task_staging(
+        store,
+        namespace,
+        vec![(target_row_id.clone(), Some(next_payload.clone()))],
+    )
+    .await?;
 
     let updated_state = store
         .scenarios()
@@ -1422,48 +1437,41 @@ pub async fn apply_action_in_scenario(
                     target: dst_id.clone(),
                 });
             }
-            ActionEffectTemplate::TransitionTask {
-                target_param,
-                new_status,
-                note_template,
-            } => {
-                let Some((task_id, before_payload)) = targets.get(target_param).cloned() else {
-                    return Err(ActionError::SubmissionRejected(vec![
-                        ActionSubmissionFailure {
-                            code: "target_not_found".to_string(),
-                            target: effect_target,
-                            message: format!("unresolved task '{target_param}'"),
-                        },
-                    ]));
-                };
-                let note = render_template_string(note_template, &bound_params)
-                    .map_err(|f| ActionError::SubmissionRejected(vec![f]))?;
-                let session_tag = format!("scenario_action:{}", definition.slug);
-                let (_bstat, _astat, after_payload) = crate::task::stage_task_transition_at(
-                    &task_id,
-                    &before_payload,
-                    new_status,
-                    &note,
-                    &crate::task::TransitionBy {
-                        actor: &effective_principal,
-                        session: &session_tag,
-                        caller_session: security.session_id.as_deref(),
-                    },
-                    now_ts,
-                )
-                .map_err(|e| {
-                    ActionError::SubmissionRejected(vec![ActionSubmissionFailure {
-                        code: "task_transition_failed".to_string(),
+            ActionEffectTemplate::TransitionTask { target_param, .. } => {
+                let task_id = targets
+                    .get(target_param)
+                    .map_or(target_param.as_str(), |(id, _)| id.as_str());
+                return Err(ActionError::SubmissionRejected(vec![
+                    ActionSubmissionFailure {
+                        code: "scenario_task_change".to_string(),
                         target: effect_target,
-                        message: e,
-                    }])
-                })?;
-                staged_upserts_patch.insert(task_id.clone(), after_payload.clone());
-                targets.insert(target_param.clone(), (task_id.clone(), after_payload));
-                last_staged_id = task_id;
+                        message: scenario_task_staging_error("it would change a task", task_id),
+                    },
+                ]));
             }
         }
     }
+
+    // The whole proposed change is checked before any of it is published.
+    let proposed: Vec<(String, Option<MemoryPayload>)> = staged_upserts_patch
+        .iter()
+        .map(|(id, p)| (id.clone(), Some(p.clone())))
+        .chain(
+            staged_retirements_patch
+                .iter()
+                .filter(|id| !staged_upserts_patch.contains_key(*id))
+                .map(|id| (id.clone(), None)),
+        )
+        .collect();
+    refuse_task_staging(store, namespace, proposed)
+        .await
+        .map_err(|why| {
+            ActionError::SubmissionRejected(vec![ActionSubmissionFailure {
+                code: "scenario_task_change".to_string(),
+                target: "effects".to_string(),
+                message: why,
+            }])
+        })?;
 
     let retired_row_ids: Vec<String> = staged_retirements_patch.iter().cloned().collect();
     let updated_state = store
@@ -1739,6 +1747,36 @@ fn scenario_task_refusal(
         }
         _ => None,
     }
+}
+
+/// Refuses, before anything is staged, a scenario change that would touch a
+/// task or an action receipt (see [`scenario_task_refusal`]). `rows` pairs
+/// each row id with the payload staged under it, `None` for a retirement.
+/// The check reads only stored rows and the proposed payloads, never the
+/// overlay, so a refusal leaves the overlay exactly as it was.
+async fn refuse_task_staging(
+    store: &crate::store::ladybug::LadybugStore,
+    namespace: &str,
+    rows: Vec<(String, Option<MemoryPayload>)>,
+) -> Result<(), String> {
+    use crate::traits::VectorStore;
+    for (uid, staged) in rows {
+        let stored = store
+            .get(namespace, &uid)
+            .await
+            .map_err(|e| format!("failed to read row '{uid}' while staging: {e}"))?
+            .map(|(_vec, row)| row);
+        if let Some(why) = scenario_task_refusal(stored.as_ref(), staged.as_ref()) {
+            return Err(scenario_task_staging_error(why, &uid));
+        }
+    }
+    Ok(())
+}
+
+fn scenario_task_staging_error(why: &str, uid: &str) -> String {
+    format!(
+        "a scenario cannot stage changes to tasks or action receipts: {why} ({uid}). Change tasks with the task tools"
+    )
 }
 
 pub async fn commit_scenario(
@@ -2134,6 +2172,60 @@ mod tests {
             authenticated_principal: "admin".to_string(),
             requested_principal: Some("bosun".to_string()),
         }
+    }
+
+    /// Staging refuses task and receipt rows, so an overlay holds none. The
+    /// commit still checks, for an overlay built any other way: a task row
+    /// put straight into the registry is refused at commit, and the task
+    /// stays as it was.
+    #[tokio::test]
+    async fn a_commit_refuses_a_task_row_put_into_the_overlay_directly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let embedder = DummyEmbedder(4);
+        let ns = "scen-task-commit";
+        store.init(ns).await.expect("init");
+        let task = MemoryPayload {
+            content: "a task".to_string(),
+            user_id: "bosun".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({ "task": { "title": "a task", "status": "open",
+                                                     "history": [] } }),
+        };
+        store
+            .upsert(ns, "task-1", vec![0.1; 4], task.clone())
+            .await
+            .expect("seed task");
+        let (_, seeded) = store.get(ns, "task-1").await.unwrap().unwrap();
+        let sec = admin_sec();
+        create_scenario(&store, ns, Some("sc".to_string()), None, Some(600), &sec)
+            .expect("create scenario");
+        let mut changed = task.clone();
+        changed.metadata["task"]["status"] = serde_json::json!("blocked");
+        let now = chrono::Utc::now().timestamp();
+        let fp = current_live_fingerprint(&store, ns, "task-1", now)
+            .await
+            .expect("fingerprint");
+        store
+            .scenarios()
+            .update(ns, "sc", now, |scen| {
+                scen.base_fingerprints.insert("task-1".to_string(), fp);
+                scen.staged_upserts.insert("task-1".to_string(), changed);
+                Ok(())
+            })
+            .expect("put row");
+        let err = commit_scenario(&store, &embedder, ns, "sc", false, &sec)
+            .await
+            .expect_err("a task row is refused at commit");
+        assert!(
+            err.contains("a scenario commit cannot change tasks or action receipts: it would change a task (task-1)"),
+            "{err}"
+        );
+        let (_, stored) = store.get(ns, "task-1").await.unwrap().unwrap();
+        assert_eq!(stored.metadata, seeded.metadata);
     }
 
     #[tokio::test]

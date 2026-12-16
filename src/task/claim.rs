@@ -505,62 +505,6 @@ pub fn clear_holder(
     }
 }
 
-/// Whether writing `next` over the task row `now` needs the holder: it does
-/// when anything changes other than notes added to `history`, `updated_at`,
-/// or the heartbeat time `claim.seen_at`. Adding a note is open to every
-/// session, as in `neurostrata_task_update`; rewriting or dropping history is
-/// not. The compatibility fields (`session_id`, `assignee`, `branch`,
-/// `worktree`) are compared raw, so a change to them cannot pass as no change.
-pub fn needs_holder(now: &Value, next: &Value) -> bool {
-    fn rest(task: &Value) -> Map<String, Value> {
-        let mut t = task.as_object().cloned().unwrap_or_default();
-        t.remove("history");
-        t.remove("updated_at");
-        if let Some(c) = t.get_mut("claim").and_then(Value::as_object_mut) {
-            c.remove("seen_at");
-        }
-        t
-    }
-    // A missing history is an empty one; any other non-list is malformed and
-    // never counts as notes only.
-    let history = |t: &Value| match t.get("history") {
-        None => Some(Vec::new()),
-        Some(Value::Array(entries)) => Some(entries.clone()),
-        Some(_) => None,
-    };
-    match (history(now), history(next)) {
-        (Some(old), Some(new)) => rest(now) != rest(next) || !new.starts_with(&old),
-        _ => true,
-    }
-}
-
-/// The fields that say who holds a task: the claim object and its
-/// compatibility copies.
-pub const HOLDER_FIELDS: [&str; 5] = ["claim", "assignee", "session_id", "branch", "worktree"];
-
-/// Makes a task row about to be written over `current` keep who holds the
-/// task now: an undo never gives a claim back or takes
-/// one away by itself. The holder fields are copied from `current`; then the
-/// status rule every transition follows applies (in progress -> open releases
-/// the claim, as [`crate::formal_kernel::task_step`] says).
-pub fn keep_current_holder(task: &mut Map<String, Value>, current: &Value, at: &str) {
-    for key in HOLDER_FIELDS {
-        match current.get(key) {
-            Some(v) => task.insert(key.to_string(), v.clone()),
-            None => task.remove(key),
-        };
-    }
-    let status = |t: Option<&Value>| t.and_then(Value::as_str).and_then(Status::parse);
-    if let (Some(from), Some(to)) = (status(current.get("status")), status(task.get("status"))) {
-        let releases =
-            crate::formal_kernel::task_step(from.to_kernel(), to.to_kernel(), true, true)
-                .is_ok_and(|o| o.clear_claim);
-        if releases {
-            clear_holder(task, EndReason::Released, at, None, false);
-        }
-    }
-}
-
 /// The only writer: stores `claim` and keeps the four old fields (compatibility
 /// copies of `claim`) in step. An ended claim removes `session_id`, `branch`
 /// and `worktree`. `assignee: None` leaves any existing assignee untouched.
@@ -1957,47 +1901,6 @@ mod tests {
         // ends where it should.
         assert!(!code.contains("worktree"));
         assert!(code.contains("t[\"branch\"]"));
-    }
-
-    #[test]
-    fn needs_holder_skips_notes_and_heartbeats_only() {
-        let now = json!({
-            "status": "in_progress", "session_id": "ses_a", "updated_at": 1,
-            "claim": { "holder": { "session_id": "ses_a" }, "seen_at": "2026-01-01T00:00:00Z" },
-            "history": [{ "note": "a" }]
-        });
-        let with = |f: &dyn Fn(&mut Value)| {
-            let mut next = now.clone();
-            f(&mut next);
-            needs_holder(&now, &next)
-        };
-        assert!(!with(&|_| {}));
-        assert!(!with(
-            &|t| t["claim"]["seen_at"] = json!("2026-01-01T00:10:00Z")
-        ));
-        assert!(!with(&|t| t["updated_at"] = json!(2)));
-        assert!(!with(&|t| t["history"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({ "note": "b" }))));
-        assert!(with(&|t| t["history"] = json!([{ "note": "rewritten" }])));
-        assert!(with(&|t| t["history"] = json!([])));
-        assert!(with(&|t| t["session_id"] = json!("ses_b")));
-        assert!(with(&|t| t["status"] = json!("open")));
-        assert!(with(
-            &|t| t["claim"]["holder"]["session_id"] = json!("ses_b")
-        ));
-        assert!(with(&|t| t["priority"] = json!(0)));
-        // A missing or malformed row never passes as a note.
-        assert!(needs_holder(&now, &Value::Null));
-        assert!(needs_holder(&Value::Null, &now));
-        assert!(with(&|t| t["history"] = json!("not a list")));
-        let mut malformed = now.clone();
-        malformed["history"] = json!({ "note": "a" });
-        assert!(needs_holder(&malformed, &now));
-        let mut no_history = now.clone();
-        no_history.as_object_mut().unwrap().remove("history");
-        assert!(!needs_holder(&no_history, &now));
     }
 
     #[test]

@@ -1147,8 +1147,8 @@ pub(crate) enum ActionCommands {
         /// Optional requested principal
         #[arg(long)]
         principal: Option<String>,
-        /// The caller's session: a task with a live claim changes only for
-        /// the session holding it, as with `neurostrata_task_update`
+        /// The caller's session. Kept for compatibility: an undo never
+        /// changes a task, so it does not change what is undone
         #[arg(long)]
         session_id: Option<String>,
     },
@@ -1344,8 +1344,8 @@ enum ScenarioCommands {
         /// Optional requested principal
         #[arg(long)]
         principal: Option<String>,
-        /// The caller's session: a task with a live claim changes only for
-        /// the session holding it, as with `neurostrata_task_update`
+        /// The caller's session. Kept for compatibility: a scenario never
+        /// stages a task change, so it does not change what is staged
         #[arg(long)]
         session_id: Option<String>,
     },
