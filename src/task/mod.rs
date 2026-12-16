@@ -30500,6 +30500,37 @@ exit 0
         }
     }
 
+    /// Runs one task_list against a counting store and returns the parsed
+    /// reply with the number of vector searches that call made.
+    async fn listing_searches(
+        store: &Arc<dyn VectorStore>,
+        searches: &Arc<std::sync::atomic::AtomicUsize>,
+        warnings: &OldPluginWarnings,
+        args: Value,
+    ) -> (Value, usize) {
+        let before = searches.load(std::sync::atomic::Ordering::SeqCst);
+        let reply = task_list_with_warnings(args, store.clone(), warnings).await;
+        let after = searches.load(std::sync::atomic::Ordering::SeqCst);
+        (
+            serde_json::from_str(&reply).expect("json reply"),
+            after - before,
+        )
+    }
+
+    /// The prompt block on a row, if the row carries one.
+    fn row_block(row: &Value) -> Option<&str> {
+        row["subagent_prompt_injection"].as_str()
+    }
+
+    /// No namespace has been counted for the warning yet.
+    fn warned_nothing(warnings: &OldPluginWarnings) -> bool {
+        warnings
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
     /// Wraps a real store and pauses the block filter (`get_many`, which only
     /// `task_payload_without_retired_entries` calls) so a test can land a
     /// completion between the refresh's selection and its persist.
@@ -34114,14 +34145,16 @@ exit 0
         );
     }
 
-    /// The reachability guarantee: a caller that omits the flag -- the shape
-    /// every un-upgraded plugin sends -- cannot reach an `in_progress` row
-    /// without its Golden Rules block through any combination of the other
-    /// arguments. That row is what the old plugin launches a subagent with,
-    /// and it ignores task_list errors, so the daemon is the last place that
-    /// can refuse to hand it over bare.
+    /// The reachability guarantee, scoped to the call an older plugin actually
+    /// sends: `status: "in_progress"` with `include_prompt_injection` omitted.
+    /// No combination of the other arguments can reach an in-progress row
+    /// without its Golden Rules block. A default listing (status omitted or
+    /// null) is deliberately not covered: #761 req 2 keeps it short and runs no
+    /// search. That row is what the old plugin launches a subagent with, and
+    /// it ignores task_list errors, so the daemon is the last place that can
+    /// refuse to hand it over bare.
     #[tokio::test]
-    async fn an_un_upgraded_caller_cannot_reach_a_short_in_progress_row() {
+    async fn an_omitted_flag_on_an_in_progress_listing_cannot_reach_a_short_row() {
         let store = store_with_namespace("MyProj").await;
         let golden = "Always run the gate before a push.";
         let vector = StubEmbedder.embed(golden).await.unwrap();
@@ -34182,6 +34215,259 @@ exit 0
             );
             assert!(block.contains(golden), "{args}: {block}");
         }
+    }
+
+    /// A default listing (status omitted or null) is not the older plugin's
+    /// call: even with an in-progress row it stays short, runs no search and
+    /// does not warn. #761 req 2 keeps the default listing cheap.
+    #[tokio::test]
+    async fn a_default_listing_stays_short_without_a_search_or_warning() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 1).await;
+        claim(&store, &id).await;
+        let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting: Arc<dyn VectorStore> = Arc::new(SearchCountingStore {
+            inner: store.clone(),
+            searches: searches.clone(),
+            fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        let warnings = OldPluginWarnings::default();
+        for args in [
+            json!({ "namespace": "MyProj" }),
+            json!({ "namespace": "MyProj", "status": null }),
+        ] {
+            let (reply, ran) =
+                listing_searches(&counting, &searches, &warnings, args.clone()).await;
+            assert_eq!(ran, 0, "a default listing runs no search: {args}");
+            let rows = reply["tasks"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{args} lists the in-progress task: {reply}"));
+            assert_eq!(rows.len(), 1, "{args}: {reply}");
+            assert!(row_block(&rows[0]).is_none(), "{args}: {reply}");
+        }
+        assert!(warned_nothing(&warnings), "a default listing does not warn");
+    }
+
+    /// An explicit null is a statement, not omission: it never gets the block,
+    /// never runs a search and never warns -- for `in_progress`, for a
+    /// non-in_progress status, for status omitted or null, and for an empty
+    /// listing.
+    #[tokio::test]
+    async fn an_explicit_null_flag_stays_lean_in_every_status() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 1).await;
+        claim(&store, &id).await;
+        let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting: Arc<dyn VectorStore> = Arc::new(SearchCountingStore {
+            inner: store.clone(),
+            searches: searches.clone(),
+            fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        let warnings = OldPluginWarnings::default();
+        for args in [
+            json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": null }),
+            json!({ "namespace": "MyProj", "status": "open", "include_prompt_injection": null }),
+            json!({ "namespace": "MyProj", "include_prompt_injection": null }),
+            json!({ "namespace": "MyProj", "status": null, "include_prompt_injection": null }),
+            json!({ "namespace": "MyProj", "status": "in_progress", "query": "no such task", "include_prompt_injection": null }),
+        ] {
+            let (reply, ran) =
+                listing_searches(&counting, &searches, &warnings, args.clone()).await;
+            assert_eq!(ran, 0, "{args} must run no search: {reply}");
+            for row in reply["tasks"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{args}: {reply}"))
+            {
+                assert!(row_block(row).is_none(), "{args}: {row}");
+            }
+        }
+        assert!(warned_nothing(&warnings), "an explicit null never warns");
+    }
+
+    /// The explicit flag is a statement in both directions, with and without a
+    /// status filter: true asks for the block (one search per in-progress row)
+    /// and false stays lean. Only in-progress rows ever carry a block.
+    #[tokio::test]
+    async fn the_explicit_flag_branches_by_status() {
+        let store = store_with_namespace("MyProj").await;
+        let in_progress = create_task(&store, "MyProj", "the work", 1).await;
+        claim(&store, &in_progress).await;
+        create_task(&store, "MyProj", "open work", 2).await;
+        let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting: Arc<dyn VectorStore> = Arc::new(SearchCountingStore {
+            inner: store.clone(),
+            searches: searches.clone(),
+            fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        let warnings = OldPluginWarnings::default();
+        for (args, want_searches, want_block) in [
+            (
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
+                1,
+                true,
+            ),
+            (
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": false }),
+                0,
+                false,
+            ),
+            (
+                json!({ "namespace": "MyProj", "include_prompt_injection": true }),
+                1,
+                true,
+            ),
+            (
+                json!({ "namespace": "MyProj", "include_prompt_injection": false }),
+                0,
+                false,
+            ),
+            (
+                json!({ "namespace": "MyProj", "status": null, "include_prompt_injection": true }),
+                1,
+                true,
+            ),
+            (
+                json!({ "namespace": "MyProj", "status": null, "include_prompt_injection": false }),
+                0,
+                false,
+            ),
+        ] {
+            let (reply, ran) =
+                listing_searches(&counting, &searches, &warnings, args.clone()).await;
+            assert_eq!(ran, want_searches, "{args}: {reply}");
+            let rows = reply["tasks"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{args}: {reply}"));
+            assert!(
+                rows.iter().any(|r| r["id"] == json!(in_progress)),
+                "{args} lists the in-progress row: {reply}"
+            );
+            for row in rows {
+                let is_in_progress = row["id"] == json!(in_progress);
+                assert_eq!(
+                    row_block(row).is_some(),
+                    want_block && is_in_progress,
+                    "{args}: {row}"
+                );
+            }
+        }
+        assert!(warned_nothing(&warnings), "an explicit flag never warns");
+    }
+
+    /// A wrongly typed flag is refused before any row is read: an error reply,
+    /// no search and no warning.
+    #[tokio::test]
+    async fn a_wrong_type_flag_is_an_error_without_search_or_warning() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 1).await;
+        claim(&store, &id).await;
+        let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting: Arc<dyn VectorStore> = Arc::new(SearchCountingStore {
+            inner: store.clone(),
+            searches: searches.clone(),
+            fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        let warnings = OldPluginWarnings::default();
+        let reply = task_list_with_warnings(
+            json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": "true" }),
+            counting,
+            &warnings,
+        )
+        .await;
+        assert_eq!(
+            reply,
+            "ERROR: 'include_prompt_injection' must be true or false."
+        );
+        assert_eq!(
+            searches.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a refused flag runs no search"
+        );
+        assert!(warned_nothing(&warnings), "a refused flag does not warn");
+    }
+
+    /// The block costs exactly one search per in-progress row that survives the
+    /// filters: N rows cost N for explicit true and for the older omitted call
+    /// -- not N^2 and not 2N -- and a query filter charges only the matching
+    /// in-progress rows. An omitted call on an empty listing gets no block, no
+    /// search and no warning.
+    #[tokio::test]
+    async fn prompt_block_search_cost_is_exactly_one_per_in_progress_row() {
+        let store = store_with_namespace("MyProj").await;
+        let rows = 5;
+        for i in 0..rows {
+            let id = create_task(&store, "MyProj", &format!("alpha work {i}"), 1).await;
+            claim(&store, &id).await;
+        }
+        for i in 0..3 {
+            create_task(&store, "MyProj", &format!("beta open {i}"), 2).await;
+        }
+        let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting: Arc<dyn VectorStore> = Arc::new(SearchCountingStore {
+            inner: store.clone(),
+            searches: searches.clone(),
+            fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        let warnings = OldPluginWarnings::default();
+
+        let (explicit, ran) = listing_searches(
+            &counting,
+            &searches,
+            &warnings,
+            json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
+        )
+        .await;
+        assert_eq!(explicit["count"], json!(rows), "{explicit}");
+        assert_eq!(
+            ran, rows,
+            "explicit true: one search per in-progress row, not N^2 or 2N"
+        );
+        assert!(
+            explicit["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| row_block(r).is_some()),
+            "{explicit}"
+        );
+
+        let (legacy, ran) = listing_searches(
+            &counting,
+            &searches,
+            &warnings,
+            json!({ "namespace": "MyProj", "status": "in_progress" }),
+        )
+        .await;
+        assert_eq!(legacy, explicit, "the omitted call is the explicit reply");
+        assert_eq!(
+            ran, rows,
+            "the older call costs exactly the same N searches"
+        );
+
+        let (filtered, ran) = listing_searches(
+            &counting,
+            &searches,
+            &warnings,
+            json!({ "namespace": "MyProj", "status": "in_progress", "query": "alpha work 3" }),
+        )
+        .await;
+        assert_eq!(filtered["count"], json!(1), "{filtered}");
+        assert_eq!(
+            ran, 1,
+            "a query charges only the remaining in-progress rows"
+        );
+
+        let fresh = OldPluginWarnings::default();
+        let (empty, ran) = listing_searches(
+            &counting,
+            &searches,
+            &fresh,
+            json!({ "namespace": "MyProj", "status": "in_progress", "query": "no such task" }),
+        )
+        .await;
+        assert_eq!(empty["count"], json!(0), "{empty}");
+        assert_eq!(ran, 0, "an empty listing runs no search");
+        assert!(warned_nothing(&fresh), "an empty listing does not warn");
     }
 
     /// No listing row is truncated: more in-progress rows than the session file
