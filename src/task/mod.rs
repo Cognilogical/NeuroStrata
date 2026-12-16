@@ -9678,25 +9678,24 @@ struct OldPluginWarnings(StdMutex<HashSet<String>>);
 const OLD_PLUGIN_WARNING_NAMESPACES: usize = 1024;
 
 /// The call a plugin older than the `include_prompt_injection` default of
-/// false sends for a subagent's prompt: `status: "in_progress"` with no
-/// explicit boolean for the argument. That plugin ignores task_list errors and
-/// starts the subagent anyway, and a running one is not reloaded when its files
-/// are refreshed, so the call gets the block (and the Golden Rules in it) as
-/// before. An explicit null counts as no statement: a client that serializes
-/// unset values as null is indistinguishable from an old one, and the block is
-/// the safe answer for both. Only a literal `true` or `false` is a statement.
-fn older_plugin_call(prompt_injection_not_stated: bool, status: Option<Status>) -> bool {
-    prompt_injection_not_stated && status == Some(Status::InProgress)
+/// false sends for a subagent's prompt: `status: "in_progress"` with the
+/// argument omitted. That plugin ignores task_list errors and starts the
+/// subagent anyway, and a running one is not reloaded when its files are
+/// refreshed, so the call gets the block (and the Golden Rules in it) as
+/// before. Omission is the only evidence of the old shape: an explicit `null`
+/// is what a current client may serialize for an unset value, so it is not
+/// the older call and stays lean.
+fn older_plugin_call(prompt_injection_left_out: bool, status: Option<Status>) -> bool {
+    prompt_injection_left_out && status == Some(Status::InProgress)
 }
 
 impl OldPluginWarnings {
     /// True the first time a namespace gets the call an older plugin sends
     /// when it wants the prompt block: `status: "in_progress"` with
-    /// `include_prompt_injection` left out, answered with at least one row.
-    /// Current plugins always send the argument. An explicit null is not
-    /// "left out" for this census: a client may serialize unset values as
-    /// null, so it is not evidence of an older plugin -- even though the
-    /// listing still gets the block.
+    /// `include_prompt_injection` omitted, answered with at least one row.
+    /// Current plugins always send the argument, and an explicit null is not
+    /// omission: a client may serialize unset values as null, so it is not
+    /// evidence of an older plugin and does not warn.
     fn due(
         &self,
         prompt_injection_left_out: bool,
@@ -9717,9 +9716,10 @@ impl OldPluginWarnings {
 
 /// `neurostrata_task_list`: one short row per task. A row leaves out the
 /// description unless `include_description` asks for it, and the prompt block
-/// unless `include_prompt_injection` does or the call is an older plugin's
-/// (see [`older_plugin_call`]; an absent or null flag on an `in_progress`
-/// listing is that call, only an explicit `false` is the lean listing).
+/// unless `include_prompt_injection` is true or the call is an older plugin's
+/// (see [`older_plugin_call`]: `in_progress` with the flag omitted). An
+/// explicit `false` or `null` is the lean listing, and a default listing (no
+/// `status`) never gets the block.
 /// `query` still matches the
 /// description, so a row can match on text it does not show.
 /// `neurostrata_task_get` returns one task's description. `query` matches by
@@ -9812,16 +9812,13 @@ async fn task_list_with_warnings(
         Ok(v) => v.unwrap_or(false),
         Err(e) => return e,
     };
-    // Only a literal boolean states intent. An omitted argument is an older
-    // plugin's call, and an explicit null is indistinguishable from one (a
-    // client that serializes unset values as null), so both get the block for
-    // an in_progress listing. The warning counts only the true legacy shape
-    // (omitted): a null may be a current client's serialization.
-    let prompt_injection_arg = args.get("include_prompt_injection");
-    let prompt_injection_left_out = prompt_injection_arg.is_none();
-    let prompt_injection_not_stated = !matches!(prompt_injection_arg, Some(Value::Bool(_)));
+    // Only an omitted argument is an older plugin's call. An explicit null is
+    // a current client's way of saying "unset", so it stays lean like an
+    // explicit false: no block, no search, no warning. Omission on an
+    // in_progress listing gets the block and counts for the census.
+    let prompt_injection_left_out = args.get("include_prompt_injection").is_none();
     let include_prompt_injection =
-        include_prompt_injection || older_plugin_call(prompt_injection_not_stated, status_filter);
+        include_prompt_injection || older_plugin_call(prompt_injection_left_out, status_filter);
 
     // Task rows only: the listing and the blocker statuses both read tasks and
     // nothing else, and listing the whole namespace grew the daemon ~100 MB per
@@ -32277,9 +32274,10 @@ exit 0
         };
         let header = "### NeuroStrata Task & Graph Context";
         assert!(
-            block(&with_null).is_some_and(|b| b.starts_with(header)),
-            "an explicit null is indistinguishable from an unset flag and gets the block: {with_null}"
+            block(&with_null).is_none(),
+            "an explicit null states no block, like false: {with_null}"
         );
+        assert_eq!(with_null, quiet, "null and false are the same lean listing");
         assert!(
             block(&quiet).is_none(),
             "explicit false carries no block: {quiet}"
@@ -33923,10 +33921,10 @@ exit 0
     /// A listing leaves out the per-task block, and runs no search for it,
     /// unless the caller passes `include_prompt_injection: true` (a plugin
     /// building a subagent's prompt) or sends the call an older plugin sends
-    /// for that prompt: `status: "in_progress"` without a literal boolean
-    /// (omitted, or null from a client that serializes unset values that way).
-    /// An explicit `false` (the plugins' pre-edit hook) and a listing without
-    /// that status get no block.
+    /// for that prompt: `status: "in_progress"` with the flag omitted. An
+    /// explicit `false` (the plugins' pre-edit hook), an explicit `null` (a
+    /// client serializing an unset value), and a listing without that status
+    /// get no block and no search.
     #[tokio::test]
     async fn task_list_builds_the_prompt_block_when_asked_or_for_an_older_plugin() {
         let store = store_with_namespace("MyProj").await;
@@ -34075,8 +34073,10 @@ exit 0
             "explicit false gets no Golden Rules: {lean}"
         );
 
-        // An explicit null is no statement either: a client that serializes
-        // unset values as null must not slip past with a short row.
+        // An explicit null is a statement too: a current client may
+        // serialize an unset value as null, and that must not trigger the
+        // older plugin's search.
+        let after_older = searches.load(std::sync::atomic::Ordering::SeqCst);
         let nulled: Value = serde_json::from_str(
             &handle_task_list(
                 json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": null }),
@@ -34086,11 +34086,17 @@ exit 0
         )
         .unwrap();
         assert_eq!(
-            searches.load(std::sync::atomic::Ordering::SeqCst) - after_full,
-            2,
-            "the null call searches once for the row too, not zero and not twice"
+            searches.load(std::sync::atomic::Ordering::SeqCst),
+            after_older,
+            "the null call runs no search, like explicit false"
         );
-        assert_eq!(nulled, full, "null must not change the reply for this call");
+        assert!(
+            nulled["tasks"][0]
+                .get("subagent_prompt_injection")
+                .is_none(),
+            "null must not add the block: {nulled}"
+        );
+        assert_eq!(nulled, lean, "null and false are the same lean listing");
 
         let before = searches.load(std::sync::atomic::Ordering::SeqCst);
         let plain: Value = serde_json::from_str(
@@ -34108,12 +34114,12 @@ exit 0
         );
     }
 
-    /// The reachability guarantee: a caller that states no literal boolean --
-    /// the shape every un-upgraded plugin sends -- cannot reach an
-    /// `in_progress` row without its Golden Rules block through any
-    /// combination of the other arguments. That row is what the old plugin
-    /// launches a subagent with, and it ignores task_list errors, so the
-    /// daemon is the last place that can refuse to hand it over bare.
+    /// The reachability guarantee: a caller that omits the flag -- the shape
+    /// every un-upgraded plugin sends -- cannot reach an `in_progress` row
+    /// without its Golden Rules block through any combination of the other
+    /// arguments. That row is what the old plugin launches a subagent with,
+    /// and it ignores task_list errors, so the daemon is the last place that
+    /// can refuse to hand it over bare.
     #[tokio::test]
     async fn an_un_upgraded_caller_cannot_reach_a_short_in_progress_row() {
         let store = store_with_namespace("MyProj").await;
@@ -34156,7 +34162,6 @@ exit 0
             json!({ "include_retired": true }),
             json!({ "query": "Fix" }),
             json!({ "assignee": "agent-a" }),
-            json!({ "include_prompt_injection": null }),
         ] {
             let mut args = json!({ "namespace": "MyProj", "status": "in_progress" });
             for (key, value) in extra.as_object().expect("object") {
