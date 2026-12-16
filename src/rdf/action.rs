@@ -468,9 +468,9 @@ pub struct ActionSecurityContext {
     #[serde(default)]
     pub requested_principal: Option<String>,
     /// The caller's session, as the harness plugin stamps it on the call. A
-    /// `TransitionTask` effect and its undo use it for the same holder check
-    /// as `neurostrata_task_update`; without one, a task with a live claim is
-    /// refused.
+    /// `TransitionTask` status change uses it for the same holder check as
+    /// `neurostrata_task_update`; without one, a task with a live claim is
+    /// refused. An undo never changes a task, so it does not use it.
     #[serde(default)]
     pub session_id: Option<String>,
 }
@@ -1957,18 +1957,20 @@ async fn stored_is_task(
         .is_some_and(|(_v, stored)| stored.memory_type == "task"))
 }
 
-/// Refuses, whole, an undo of a receipt that changed a task. An undo leaves
-/// tasks as they are: task changes go through the task tools, which check who
-/// holds the task. A receipt records a task change in two places, its task
-/// steps (`task_deltas`) and its row changes (`row_deltas`); an entry in
-/// either is a task effect when its before or after payload is a task or the
-/// row stored at its id is one. A receipt whose two records name different
-/// tasks is malformed. Neither refusal yields to `force`.
-async fn refuse_undo_of_task_changes(
+/// Why an undo of `receipt` is refused, with the ids it names, or `None`.
+/// An undo leaves tasks as they are: task changes go through the task tools,
+/// which check who holds the task. A receipt records a task change in two
+/// places, its task steps (`task_deltas`) and its row changes
+/// (`row_deltas`); an entry in either is a task effect when its before or
+/// after payload is a task or the row stored at its id is one. A receipt
+/// whose two records name different tasks is malformed. Neither refusal
+/// yields to `force`. The caller checks access to the named rows before it
+/// returns the reason, so a refusal names no row the caller cannot see.
+async fn undo_task_refusal(
     store: &crate::store::ladybug::LadybugStore,
     namespace: &str,
     receipt: &ActionReceiptPayload,
-) -> Result<(), ActionError> {
+) -> Result<Option<(BTreeSet<String>, String)>, ActionError> {
     let steps: BTreeSet<String> = receipt
         .task_deltas
         .iter()
@@ -1981,39 +1983,40 @@ async fn refuse_undo_of_task_changes(
         .map(|d| d.after_id.clone())
         .collect();
     if steps != step_rows {
-        return Err(ActionError::PermissionDenied(format!(
+        let why = format!(
             "receipt {} is malformed: its task steps name {:?} but its row changes name {:?}; it cannot be undone",
             receipt.receipt_id, steps, step_rows
-        )));
+        );
+        return Ok(Some((steps.union(&step_rows).cloned().collect(), why)));
     }
     let mut tasks = steps;
     for delta in &receipt.row_deltas {
-        let mut is_task = delta.kind == "transition_task"
+        let before_id = delta.before_id.as_ref().unwrap_or(&delta.after_id);
+        if delta.kind == "transition_task"
             || delta.after_payload.memory_type == "task"
-            || delta
-                .before_payload
-                .as_ref()
-                .is_some_and(|b| b.memory_type == "task");
-        let mut ids = vec![delta.after_id.clone()];
-        ids.extend(delta.before_id.clone());
-        for id in ids {
-            if !is_task && stored_is_task(store, namespace, &id).await? {
-                is_task = true;
-            }
-        }
-        if is_task {
+            || stored_is_task(store, namespace, &delta.after_id).await?
+        {
             tasks.insert(delta.after_id.clone());
+        }
+        if delta
+            .before_payload
+            .as_ref()
+            .is_some_and(|b| b.memory_type == "task")
+            || stored_is_task(store, namespace, before_id).await?
+        {
+            tasks.insert(before_id.clone());
         }
     }
     if tasks.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    let names: Vec<String> = tasks.into_iter().collect();
-    Err(ActionError::PermissionDenied(format!(
+    let names: Vec<String> = tasks.iter().cloned().collect();
+    let why = format!(
         "receipt {} changed task {}: an undo leaves tasks as they are. Change them with neurostrata_task_update",
         receipt.receipt_id,
         names.join(", ")
-    )))
+    );
+    Ok(Some((tasks, why)))
 }
 
 pub async fn stage_action(
@@ -2967,8 +2970,6 @@ pub async fn revert_action(
     let active_receipt = ActionReceiptPayload::from_payload(&active_receipt_payload)
         .map_err(ActionError::Storage)?;
 
-    refuse_undo_of_task_changes(store, &invocation.namespace, &active_receipt).await?;
-
     let receipt_state = if active_receipt.reverted_by_receipt_id.is_some()
         || active_receipt.reverted_at.is_some()
     {
@@ -3040,6 +3041,29 @@ pub async fn revert_action(
         )))
     };
 
+    // An undo leaves tasks as they are. Checked once the receipt is known to
+    // be live and the caller's role is known, so the refusal names only rows
+    // the caller may see.
+    if let Some((ids, why)) =
+        undo_task_refusal(store, &invocation.namespace, &active_receipt).await?
+    {
+        let mut seen_any = false;
+        for id in &ids {
+            if let Some((_v, row)) = store
+                .get(&invocation.namespace, id)
+                .await
+                .map_err(|e| ActionError::Storage(e.to_string()))?
+            {
+                check_target_auth(&row, id)?;
+                seen_any = true;
+            }
+        }
+        if !seen_any {
+            check_target_auth(&active_receipt_payload, &active_receipt.receipt_id)?;
+        }
+        return Err(ActionError::PermissionDenied(why));
+    }
+
     // Verify receipt access when there are no row/edge deltas, or check every target below.
     if active_receipt.row_deltas.is_empty() && active_receipt.edge_deltas.is_empty() {
         check_target_auth(&active_receipt_payload, &active_receipt.receipt_id)?;
@@ -3081,7 +3105,7 @@ pub async fn revert_action(
     let mut revert_twin_deltas: Vec<ActionTwinDelta> = Vec::new();
     let mut revert_edge_deltas: Vec<EdgeDelta> = Vec::new();
     let mut revert_row_deltas: Vec<RowDelta> = Vec::new();
-    // Undo never changes a task (see `refuse_undo_of_task_changes`).
+    // Undo never changes a task (see `undo_task_refusal`).
     let revert_task_deltas: Vec<TaskDelta> = Vec::new();
 
     // 3. Stage inverse edge mutations in reverse order.
@@ -3727,7 +3751,7 @@ pub async fn revert_action(
                     });
                 }
             }
-            // Refused before staging by `refuse_undo_of_task_changes`.
+            // Refused before staging by `undo_task_refusal`.
             "transition_task" => {
                 return Err(ActionError::PermissionDenied(format!(
                     "receipt {} changed task {}: an undo leaves tasks as they are. Change them with neurostrata_task_update",
@@ -8754,6 +8778,52 @@ mod tests {
                 "{name}: no revert receipt is written"
             );
         }
+
+        // Someone without a role on the task learns nothing about it, and a
+        // receipt already undone says so, task or not.
+        let revert = |receipt_id: &str, principal: &str| RevertInvocation {
+            namespace: ns.to_string(),
+            receipt_id: receipt_id.to_string(),
+            security: ActionSecurityContext {
+                session_id: None,
+                authenticated_principal: principal.to_string(),
+                requested_principal: None,
+            },
+            force: false,
+        };
+        let err = revert_action(
+            &store,
+            &revert("act-receipt-forged-1", "mallory"),
+            &DummyActionEmbedder,
+        )
+        .await
+        .expect_err("no role");
+        assert!(err.to_string().contains("lacks 'editor' role"), "{err}");
+        assert!(!err.to_string().contains("an undo leaves tasks"), "{err}");
+        let undone = row(
+            "action_receipt",
+            json!({ "eligibility": "private", "action_receipt": {
+                "receipt_id": "act-receipt-undone", "action_slug": "forged",
+                "principal": "alice", "executed_at": 1700000001,
+                "task_deltas": [step("task-1")],
+                "row_deltas": [change("transition_task", "task-1", &task, &task)],
+                "reverted_at": 1700000002, "reverted_by_receipt_id": "act-revert-x" } }),
+        );
+        store
+            .upsert(ns, "act-receipt-undone", vec![0.1; 4], undone)
+            .await
+            .unwrap();
+        let err = revert_action(
+            &store,
+            &revert("act-receipt-undone", "alice"),
+            &DummyActionEmbedder,
+        )
+        .await
+        .expect_err("already undone");
+        assert!(
+            matches!(err, ActionError::AlreadyReverted { .. }),
+            "{err:?}"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

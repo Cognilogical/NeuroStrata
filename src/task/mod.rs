@@ -23364,38 +23364,51 @@ exit 0
     }
 
     /// Only an action's task step changes a task: an action whose other
-    /// effect reaches a task row (here a supersede) is refused, whoever
-    /// runs it, the holder included, and the task stays as it was.
+    /// effect would write over a task row (here an upsert whose row id is a
+    /// task's) is refused by validate and apply, whoever runs it, the holder
+    /// included, and the task stays as it was.
     #[tokio::test]
     async fn only_a_task_step_changes_a_task() {
         let store = store_with_namespace("MyProj").await;
-        let id = create_task(&store, "MyProj", "the work", 2).await;
-        claim_as(&store, &id, "ses_a").await;
         let out = run_action(
             &store,
             json!({ "namespace": "MyProj", "action": "define", "definition": {
-                "slug": "rewrite", "title": "rewrite", "description": "rewrite",
+                "slug": "overwrite", "title": "overwrite", "description": "overwrite",
                 "required_role": "editor",
-                "parameters": { "task_id": { "param_type": "memory_id",
-                    "required": true, "target_memory_type": "task" } },
+                "parameters": { "note": { "param_type": "string", "required": true } },
                 "submission_criteria": [],
-                "effects": [{ "op": "supersede_memory", "target_param": "task_id",
-                    "new_content_template": "rewritten",
-                    "metadata_patch": { "task": { "status": "open" } } }]
+                "effects": [{ "op": "upsert_memory", "memory_type": "fact",
+                    "content_template": "{{note}}", "metadata_template": {} }]
             } }),
         )
         .await;
         assert_eq!(out["ok"], true, "define: {out}");
-        let before = stored_task(&store, &id).await;
-        for session in [Some("ses_a"), Some("ses_b"), None] {
-            let mut args = json!({ "namespace": "MyProj", "action": "apply",
-                                   "slug": "rewrite", "params": { "task_id": id } });
-            if let Some(s) = session {
-                args["session_id"] = json!(s);
+        // A task stored at the row id the upsert writes to.
+        let params = std::collections::BTreeMap::from([("note".to_string(), json!("hi"))]);
+        let target = crate::rdf::action::deterministic_upsert_id("MyProj", "overwrite", &params, 0);
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let (vector, task) = store.get("MyProj", &id).await.unwrap().unwrap();
+        store.upsert("MyProj", &target, vector, task).await.unwrap();
+        let before = store.get("MyProj", &target).await.unwrap().unwrap().1;
+        for action in ["validate", "apply"] {
+            for session in [Some("ses_a"), Some("ses_b"), None] {
+                let mut args = json!({ "namespace": "MyProj", "action": action,
+                                       "slug": "overwrite", "params": { "note": "hi" } });
+                if let Some(s) = session {
+                    args["session_id"] = json!(s);
+                }
+                let out = run_action(&store, args).await;
+                assert!(
+                    out.to_string().contains(&format!(
+                        "row {target} is a task: only a TransitionTask step changes a task"
+                    )),
+                    "{action} {session:?}: {out}"
+                );
+                let now = store.get("MyProj", &target).await.unwrap().unwrap().1;
+                assert_eq!(now.metadata, before.metadata, "{action} {session:?}");
+                assert_eq!(now.memory_type, "task");
             }
-            let out = run_action(&store, args).await;
-            assert_eq!(out["ok"], false, "{session:?}: {out}");
-            assert_eq!(stored_task(&store, &id).await, before, "{session:?}");
         }
     }
 
@@ -23511,6 +23524,57 @@ exit 0
             assert_eq!(now, overlay, "{name}");
             assert_eq!(stored_task(&store, &id).await, before, "{name}");
         }
+        // A twin whose id is a task's, or a receipt's, is refused the same way.
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "define", "definition": {
+                "slug": "nudge", "title": "nudge", "description": "nudge",
+                "required_role": "editor",
+                "parameters": { "note": { "param_type": "string", "required": true } },
+                "submission_criteria": [],
+                "effects": [{ "op": "upsert_memory", "memory_type": "fact",
+                    "content_template": "{{note}}", "metadata_template": {} }]
+            } }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "define: {out}");
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "apply", "slug": "nudge",
+                    "params": { "note": "hi" } }),
+        )
+        .await;
+        let receipt_id = out["applied"]["receipt_id"].as_str().unwrap().to_string();
+        let receipt_before = store.get("MyProj", &receipt_id).await.unwrap().unwrap().1;
+        for (twin, why) in [
+            (id.as_str(), "it would change a task"),
+            (receipt_id.as_str(), "it would change an action receipt"),
+        ] {
+            let out = scenario(json!({ "namespace": "MyProj", "action": "stage_twin",
+                                       "scenario_id": "sc", "twin_id": twin,
+                                       "variables": { "temperature": 1.0 } }))
+            .await;
+            assert_eq!(out["ok"], false, "{twin}: {out}");
+            assert!(
+                out.to_string().contains(&format!(
+                    "a scenario cannot stage changes to tasks or action receipts: {why} ({twin})"
+                )),
+                "{twin}: {out}"
+            );
+            let now = scenario(json!({ "namespace": "MyProj", "action": "list" })).await;
+            assert_eq!(now, overlay, "{twin}");
+        }
+        assert_eq!(stored_task(&store, &id).await, before);
+        assert_eq!(
+            store
+                .get("MyProj", &receipt_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+                .metadata,
+            receipt_before.metadata
+        );
         assert!(store.get("MyProj", "task-copy").await.unwrap().is_none());
         assert!(store.get("MyProj", "receipt-x").await.unwrap().is_none());
     }

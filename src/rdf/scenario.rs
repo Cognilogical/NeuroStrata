@@ -2181,7 +2181,7 @@ mod tests {
     #[tokio::test]
     async fn a_commit_refuses_a_task_row_put_into_the_overlay_directly() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::new(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
         let ns = "scen-task-commit";
         store.init(ns).await.expect("init");
