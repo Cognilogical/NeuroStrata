@@ -264,8 +264,6 @@ struct SwapJournal {
 /// runtime system. Inference is performed locally via ONNX Runtime with
 /// `spawn_blocking` to avoid blocking the async runtime.
 pub struct LayaOnnxProvider {
-    /// Path to the validated ONNX bundle directory (manifest + checkpoint).
-    bundle_root: PathBuf,
     /// Bundle tokenizer, shared by scoring (`judge_duplicates`) and the
     /// server's pair-feature recording so both agree on tokenization.
     tokenizer: Option<Arc<Tokenizer>>,
@@ -480,7 +478,6 @@ impl LayaOnnxProvider {
         };
 
         Ok(Self {
-            bundle_root: canonical,
             tokenizer,
             inference_semaphore: semaphore,
             state,
@@ -522,12 +519,6 @@ impl LayaOnnxProvider {
     /// True when explicit linear calibration weights are loaded.
     pub fn has_calibration(&self) -> bool {
         self.calibration.is_some()
-    }
-
-    /// The bundle tokenizer used for pair features: the same value scoring
-    /// uses, so a caller recording features cannot tokenize differently.
-    pub fn pair_feature_tokenizer(&self) -> Option<Arc<Tokenizer>> {
-        self.tokenizer.clone()
     }
 
     /// Whether this model may gate (block) a memory write, per the dedup
@@ -687,10 +678,7 @@ impl LayaOnnxProvider {
         // A provider is considered active if it can be loaded against the
         // target bundle; otherwise the swap left an orphaned legacy dir.
         let provider_is_active =
-            match LayaOnnxProvider::load(&target_manifest, Arc::new(Semaphore::new(1))) {
-                Ok(_) => true,
-                Err(e) => false,
-            };
+            LayaOnnxProvider::load(&target_manifest, Arc::new(Semaphore::new(1))).is_ok();
         if provider_is_active || target_model.exists() {
             let old_dir = parent.join(old_content.unwrap_or_default());
             let _ = std::fs::remove_dir_all(&old_dir);
@@ -977,7 +965,7 @@ impl JudgmentProvider for LayaOnnxProvider {
             self.embedder_id(),
             self.calibration_tier(),
             verdict_mode,
-            self.is_stub_model,
+            self.is_stub_model(),
         );
 
         let new_memory = new_memory.clone();
@@ -1123,8 +1111,8 @@ impl JudgmentProvider for LayaOnnxProvider {
             embedder_id = self.embedder_id(),
             calibration_tier = ?self.calibration_tier(),
             temperature = self.temperature(),
-            is_stub_model = self.is_stub_model,
-            has_calibration = self.calibration.is_some(),
+            is_stub_model = self.is_stub_model(),
+            has_calibration = self.has_calibration(),
             ready = is_healthy,
             "laya-onnx provider health"
         );
@@ -1166,48 +1154,10 @@ fn temperature_scaled_sigmoid(logit: f32, temperature: f32) -> f32 {
     1.0 / (1.0 + (-logit / temp).exp())
 }
 
-/// Tokenizes text content, using the tokenizer file when available,
-/// otherwise falling back to subword/whitespace token IDs.
-fn tokenize_content(
-    content: &str,
-    tokenizer: Option<&tokenizers::Tokenizer>,
-) -> std::collections::HashSet<u32> {
-    let mut ids = std::collections::HashSet::new();
-    if let Some(tok) = tokenizer {
-        // When tokenizer.json exists: use tokenizer.encode to produce IDs.
-        // We only need deterministic token IDs, so encode and collect token IDs.
-        match tok.encode(content, false) {
-            Ok(encoded) => {
-                for token_id in encoded.get_ids() {
-                    ids.insert(*token_id as u32);
-                }
-                return ids;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Laya tokenizer encode failed: {e}; falling back to whitespace hashing"
-                );
-            }
-        }
-    }
-    // FNV-1a whitespace hashing loop (used directly when no tokenizer,
-    // or as fallback when tokenizer encode fails): split on whitespace and hash.
-    for word in content.split_whitespace() {
-        if !word.is_empty() {
-            let mut hash_id: u32 = 2_166_136_261;
-            for &b in word.as_bytes() {
-                hash_id ^= b as u32;
-                hash_id = hash_id.wrapping_mul(16_777_619);
-            }
-            ids.insert(hash_id);
-        }
-    }
-    ids
-}
-
 /// Canonical 6-feature pairwise schema shared with `learning::trainer`.
 pub const LAYA_PAIR_FEATURE_SCHEMA_V1: &str = "laya_pair_v1";
-/// Feature names in schema order.
+/// Feature names in schema order; only the schema-parity test reads them.
+#[cfg(test)]
 pub const LAYA_PAIR_FEATURE_NAMES: [&str; 6] = [
     "vector_similarity",
     "unigram_jaccard",
@@ -2927,6 +2877,7 @@ impl LearningRuntimeManager {
                     let probe_bytes = bytes;
                     let probe = artifact_probe_cache()
                         .probe(&model_artifact, identity, || {
+                            #[cfg(test)]
                             let artifact = model_artifact.clone();
                             async move {
                                 match tokio::task::spawn_blocking(move || {
