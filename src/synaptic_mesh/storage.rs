@@ -428,6 +428,7 @@ const TASKKILL_GRACE: Duration = Duration::from_millis(100);
 /// rendezvous, plus the per-stream probe-quiet window used to certify an idle
 /// pipe before snapshotting. This is the single owned derivation every budget
 /// comment and test ceiling cites; adding a wait without adding it here is a bug.
+#[cfg(test)]
 pub(crate) const GIT_WORST_CASE_OVERHEAD_MS: u64 = GIT_TERM_GRACE_MS
     + GIT_DRAIN_GRACE_MS
     + 2 * GIT_DRAIN_GRACE_MS
@@ -1474,9 +1475,7 @@ mod tests {
 
     #[test]
     fn init_creates_dir_repo_and_manifest() {
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::daemon::ENV_LOCK.blocking_lock();
         let base = scratch("init");
         let mesh = init_under(&base);
 
@@ -1508,9 +1507,7 @@ mod tests {
 
     #[test]
     fn manifest_round_trips_to_disk() {
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::daemon::ENV_LOCK.blocking_lock();
         let base = scratch("roundtrip");
         let mesh = init_under(&base);
         let original = mesh.manifest().clone();
@@ -1522,9 +1519,7 @@ mod tests {
 
     #[test]
     fn open_refuses_unknown_schema_version() {
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::daemon::ENV_LOCK.blocking_lock();
         let base = scratch("schema-mismatch");
         let mesh = init_under(&base);
         let path = mesh.root().join(MANIFEST_FILE_NAME);
@@ -1577,9 +1572,7 @@ mod tests {
 
     #[test]
     fn commit_all_records_a_commit_and_author() {
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::daemon::ENV_LOCK.blocking_lock();
         let base = scratch("commit");
         let mesh = init_under(&base);
 
@@ -1607,9 +1600,7 @@ mod tests {
 
     #[test]
     fn push_and_pull_between_two_checkouts() {
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::daemon::ENV_LOCK.blocking_lock();
         let base = scratch("sync");
         let remote = base.join("remote.git");
         let out = Command::new("git")
@@ -1690,9 +1681,7 @@ mod tests {
 
     #[test]
     fn push_without_remote_errors() {
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::daemon::ENV_LOCK.blocking_lock();
         let base = scratch("no-remote");
         let mesh = init_under(&base);
         assert!(mesh.manifest().remote.is_none());
@@ -1711,9 +1700,7 @@ mod tests {
 
     #[test]
     fn commit_all_never_stages_or_commits_the_signing_key() {
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::daemon::ENV_LOCK.blocking_lock();
         let base = scratch("signing-key");
         let mesh = init_under(&base);
 
@@ -1760,9 +1747,7 @@ mod tests {
 
     #[test]
     fn init_ignores_drain_bundles_and_never_duplicates_the_rule() {
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::daemon::ENV_LOCK.blocking_lock();
         let base = scratch("bundles-ignored");
         let mesh = init_under(&base);
 
@@ -1823,9 +1808,7 @@ mod tests {
     /// scratch repo carrying the old pattern).
     #[test]
     fn a_namespace_named_bundles_still_publishes_its_records() {
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::daemon::ENV_LOCK.blocking_lock();
         let base = scratch("bundles-namespace");
         let mesh = init_under(&base);
 
@@ -1884,9 +1867,7 @@ mod tests {
         use super::git_test_support::{assert_reaped, read_pid, EnvRestore, GitShim};
         use std::time::{Duration, Instant};
 
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::daemon::ENV_LOCK.blocking_lock();
         let root = scratch("git-hang");
         let pid_file = root.join("git.pid");
         let shim = GitShim::install("hang", &pid_file);
@@ -1905,7 +1886,7 @@ mod tests {
         // Independent ceiling (K17): literal cap, not derived from the constant, so a
         // drifted constant cannot silently raise its own test ceiling.
         const INDEPENDENT_TIMEOUT_CEILING_MS: u64 = 8_000;
-        assert!(
+        const _: () = assert!(
             1_000 + GIT_WORST_CASE_OVERHEAD_MS + 2_000 <= INDEPENDENT_TIMEOUT_CEILING_MS,
             "derived budget must remain within the independent ceiling (K17)"
         );
@@ -1938,9 +1919,7 @@ mod tests {
         use super::git_test_support::{read_pid, EnvRestore, GitShim};
         use std::time::{Duration, Instant};
 
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::daemon::ENV_LOCK.blocking_lock();
         let root = scratch("git-hangtree");
         let pid_file = root.join("git.pid");
         let shim = GitShim::install("hangtree", &pid_file);
@@ -1983,9 +1962,7 @@ mod tests {
         use super::git_test_support::{assert_reaped, read_pid, EnvRestore, GitShim};
         use std::time::Duration;
 
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::daemon::ENV_LOCK.blocking_lock();
         let root = scratch("git-termtrap");
         let pid_file = root.join("git.pid");
         let shim = GitShim::install("termtrap", &pid_file);
@@ -2036,9 +2013,7 @@ mod tests {
         use super::git_test_support::{EnvRestore, GitShim};
         use std::time::{Duration, Instant};
 
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::daemon::ENV_LOCK.blocking_lock();
         let root = scratch("git-flood");
         let pid_file = root.join("git.pid");
         let shim = GitShim::install("flood", &pid_file);
@@ -2078,9 +2053,7 @@ mod tests {
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
 
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::daemon::ENV_LOCK.blocking_lock();
         let root = scratch("git-grandchild");
         let pid_file = root.join("git.pid");
         let shim = GitShim::install("grandchild", &pid_file);
@@ -2132,9 +2105,7 @@ mod tests {
         use super::git_test_support::{EnvRestore, GitShim};
         use std::sync::mpsc;
 
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::daemon::ENV_LOCK.blocking_lock();
         let root = scratch("git-append-race");
         let pid_file = root.join("git.pid");
         let shim = GitShim::install("append-race", &pid_file);
@@ -2173,9 +2144,7 @@ mod tests {
             std::fs::read_dir("/proc/self/fd").unwrap().count()
         }
 
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::daemon::ENV_LOCK.blocking_lock();
         let root = scratch("git-drain-cancel");
         let pid_file = root.join("git.pid");
         let shim = GitShim::install("grandchild", &pid_file);
@@ -2388,10 +2357,7 @@ mod tests {
             !helper_wait_should_poll(
                 Duration::ZERO,
                 grace,
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "taskkill stalled"
-                ))
+                Err(std::io::Error::other("taskkill stalled"))
             ),
             "a stalled helper must not extend the wait"
         );
@@ -2413,9 +2379,7 @@ mod tests {
     fn windows_tree_kill_terminates_child_within_bound() {
         use std::time::{Duration, Instant};
 
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::daemon::ENV_LOCK.lock().await;
         let mut child = Command::new("cmd")
             .args(["/C", "ping -n 60 127.0.0.1"])
             .stdin(Stdio::null())
@@ -2435,9 +2399,7 @@ mod tests {
 
     #[test]
     fn git_failure_surfaces_stderr() {
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::daemon::ENV_LOCK.blocking_lock();
         let root = scratch("git-stderr");
         let init = Command::new("git")
             .args(["init", "-q"])
@@ -2473,9 +2435,7 @@ mod tests {
     /// same stdout bytes, empty stderr, exit status preserved.
     #[test]
     fn git_success_path_unchanged() {
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::daemon::ENV_LOCK.blocking_lock();
         let base = scratch("git-success");
         let mesh = init_under(&base);
 
@@ -2530,9 +2490,7 @@ mod tests {
         use super::git_test_support::EnvRestore;
         use std::time::Duration;
 
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::daemon::ENV_LOCK.blocking_lock();
         assert_eq!(GIT_COMMAND_TIMEOUT_SECS, 30, "documented default");
 
         {
@@ -2566,9 +2524,7 @@ mod tests {
     fn git_huge_timeout_does_not_panic() {
         use super::git_test_support::EnvRestore;
 
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::daemon::ENV_LOCK.blocking_lock();
         let _timeout = EnvRestore::set("NEUROSTRATA_GIT_TIMEOUT_SECS", u64::MAX.to_string());
         let root = scratch("git-huge-timeout");
         let init = Command::new("git")
@@ -2588,9 +2544,7 @@ mod tests {
         use super::git_test_support::EnvRestore;
         use std::time::Duration;
 
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::daemon::ENV_LOCK.blocking_lock();
         for (raw, secs) in [("1", 1), ("45", 45), (" 7 ", 7)] {
             let _set = EnvRestore::set("NEUROSTRATA_GIT_TIMEOUT_SECS", raw);
             assert_eq!(

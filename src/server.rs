@@ -169,53 +169,34 @@ pub(crate) fn resolve_request_principal(client_requested_principal: Option<&str>
     )
 }
 
+/// The per-request handles and services the MCP request funnel needs.
+#[derive(Clone)]
+pub struct McpRequestDeps {
+    pub emb: Arc<dyn Embedder>,
+    pub store: Arc<dyn VectorStore>,
+    pub ingests: Arc<crate::ingest_jobs::IngestJobs>,
+    pub deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
+    pub bus: Arc<crate::events::ThalamicBus>,
+    pub watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
+    pub delivered: crate::context::delivered::DeliveredLedger,
+}
+
+#[cfg(test)]
 pub async fn process_mcp_request_with_watch(
     request: JsonRpcRequest,
-    emb: Arc<dyn Embedder>,
-    store: Arc<dyn VectorStore>,
-    ingests: Arc<crate::ingest_jobs::IngestJobs>,
-    deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
-    bus: Arc<crate::events::ThalamicBus>,
-    watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
-    delivered: crate::context::delivered::DeliveredLedger,
+    deps: McpRequestDeps,
 ) -> Value {
-    _with_watch(
-        request,
-        emb,
-        store,
-        ingests,
-        deduplication_checker,
-        bus,
-        watch,
-        delivered,
-    )
-    .await
+    _with_watch(request, deps).await
 }
 
 pub async fn process_mcp_request_with_watch_and_principal(
     request: JsonRpcRequest,
-    emb: Arc<dyn Embedder>,
-    store: Arc<dyn VectorStore>,
-    ingests: Arc<crate::ingest_jobs::IngestJobs>,
-    deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
-    bus: Arc<crate::events::ThalamicBus>,
-    watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
-    delivered: crate::context::delivered::DeliveredLedger,
+    deps: McpRequestDeps,
     authenticated_principal: String,
 ) -> Value {
     REQUEST_AUTHENTICATED_PRINCIPAL
         .scope(authenticated_principal, async move {
-            _with_watch(
-                request,
-                emb,
-                store,
-                ingests,
-                deduplication_checker,
-                bus,
-                watch,
-                delivered,
-            )
-            .await
+            _with_watch(request, deps).await
         })
         .await
 }
@@ -233,14 +214,16 @@ pub async fn process_mcp_request(
 ) -> Value {
     _with_watch(
         request,
-        emb,
-        store,
-        ingests,
-        deduplication_checker,
-        bus,
-        None,
-        // No daemon behind this wrapper, so nothing outlives the call.
-        crate::context::delivered::DeliveredLedger::default(),
+        McpRequestDeps {
+            emb,
+            store,
+            ingests,
+            deduplication_checker,
+            bus,
+            watch: None,
+            // No daemon behind this wrapper, so nothing outlives the call.
+            delivered: crate::context::delivered::DeliveredLedger::default(),
+        },
     )
     .await
 }
@@ -304,45 +287,22 @@ mod store_caller_tests {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn _with_watch(
-    request: JsonRpcRequest,
-    emb: Arc<dyn Embedder>,
-    store: Arc<dyn VectorStore>,
-    ingests: Arc<crate::ingest_jobs::IngestJobs>,
-    deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
-    bus: Arc<crate::events::ThalamicBus>,
-    watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
-    delivered: crate::context::delivered::DeliveredLedger,
-) -> Value {
+async fn _with_watch(request: JsonRpcRequest, deps: McpRequestDeps) -> Value {
     let (label, namespace) = mcp_store_caller(&request);
-    crate::store::ladybug::with_store_caller(
-        label,
-        namespace,
-        _with_watch_inner(
-            request,
-            emb,
-            store,
-            ingests,
-            deduplication_checker,
-            bus,
-            watch,
-            delivered,
-        ),
-    )
-    .await
+    crate::store::ladybug::with_store_caller(label, namespace, _with_watch_inner(request, deps))
+        .await
 }
 
-async fn _with_watch_inner(
-    request: JsonRpcRequest,
-    emb: Arc<dyn Embedder>,
-    store: Arc<dyn VectorStore>,
-    ingests: Arc<crate::ingest_jobs::IngestJobs>,
-    deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
-    bus: Arc<crate::events::ThalamicBus>,
-    watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
-    delivered: crate::context::delivered::DeliveredLedger,
-) -> Value {
+async fn _with_watch_inner(request: JsonRpcRequest, deps: McpRequestDeps) -> Value {
+    let McpRequestDeps {
+        emb,
+        store,
+        ingests,
+        deduplication_checker,
+        bus,
+        watch,
+        delivered,
+    } = deps;
     let id = request.id.clone();
     // Echo the negotiated JSON-RPC version so a malformed envelope is visible
     // at the seam rather than silently accepted.
@@ -813,7 +773,7 @@ async fn _with_watch_inner(
                                 "include_done": { "type": "boolean", "description": "Include finished tasks in the unfiltered listing." },
                                 "include_retired": { "type": "boolean", "description": "Include retired rows (superseded or expired) in the listing. They come back labelled retired: true -- history, not work." },
                                 "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count. Defaults to false." },
-                                "include_prompt_injection": { "type": "boolean", "description": "Defaults to false: the rows only, with no search. Left out of a status: in_progress listing, it counts as true, because that is the call an older plugin sends for a subagent's Golden Rules. Pass true to have each in_progress row carry subagent_prompt_injection, rebuilt from current memories with one search per task: the way to get a claimed task's brief again (a new subagent, or after a compaction), since a repeat claim and task_get do not return it. Add query with the task id, or every active task's brief comes back." }
+                                "include_prompt_injection": { "type": "boolean", "description": "Defaults to false: the rows only, with no search. Left out or null on a status: in_progress listing, it counts as true, because that is the call an older plugin sends for a subagent's Golden Rules. Only an explicit false keeps that listing short. Pass true to have each in_progress row carry subagent_prompt_injection, rebuilt from current memories with one search per task: the way to get a claimed task's brief again (a new subagent, or after a compaction), since a repeat claim and task_get do not return it. Add query with the task id, or every active task's brief comes back." }
                             },
                             "required": ["namespace"]
                         }
@@ -3524,8 +3484,8 @@ async fn file_touch_plan(
         for (n, rows) in per_file.iter().enumerate() {
             if let Some(row) = rows.get(turn) {
                 let id = row["id"].as_str().unwrap_or_default().to_string();
-                if !owner.contains_key(&id) {
-                    owner.insert(id, n);
+                if let std::collections::hash_map::Entry::Vacant(e) = owner.entry(id) {
+                    e.insert(n);
                     dealt.push(row.clone());
                 }
             }
@@ -7427,6 +7387,7 @@ async fn snapshot_migration_notice(
     }
 }
 
+#[cfg(test)]
 async fn handle_get_snapshot(
     arguments: Value,
     store: Arc<dyn VectorStore>,
@@ -7447,6 +7408,7 @@ async fn get_snapshot_with_delivery(
     get_snapshot_reading_with_delivery(arguments, store, SnapshotRead::Narrow, delivered).await
 }
 
+#[cfg(test)]
 async fn get_snapshot_reading(
     arguments: Value,
     store: Arc<dyn VectorStore>,
@@ -7471,9 +7433,7 @@ async fn get_snapshot_reading_with_delivery(
         .get("namespace")
         .and_then(|n| n.as_str())
         .ok_or_else(|| "Missing 'namespace' parameter.".to_string())?;
-    if let Err(e) = check_namespace_arg(namespace) {
-        return Err(e);
-    }
+    check_namespace_arg(namespace)?;
     // Before the first store read, so a clear or compact during any of them
     // ends this epoch. A scope folds case, so the raw name finds it.
     let reply_lease = delivered.open_reply(&arguments, namespace)?;
@@ -15685,9 +15645,7 @@ mod tests {
     // Moved here from rebac.rs tests because integration-test shims compile rebac.rs without mod server.
     #[test]
     fn resolve_request_principal_uses_env_principal() {
-        let _lock = crate::rebac::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::rebac::ENV_LOCK.blocking_lock();
         let _home = crate::rebac::tests::HomeGuard::empty();
         {
             let _p = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
@@ -15715,9 +15673,7 @@ mod tests {
     /// #683/#672 P1-1: strict mode overrides a config-file default principal.
     #[test]
     fn strict_mode_overrides_config_default_principal() {
-        let _lock = crate::rebac::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::rebac::ENV_LOCK.blocking_lock();
         let _home = crate::rebac::tests::HomeGuard::with_default_principal("config-admin");
         let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
         let _s = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
@@ -15731,20 +15687,20 @@ mod tests {
     /// tests that own the sites (a `#[test]` fn is an ordinary fn), so this
     /// test executes the real lock acquisition, not a copy of it.
     #[test]
-    fn env_lock_poison_does_not_cascade_to_resolve_request_principal() {
-        let poisoned = std::panic::catch_unwind(|| {
-            let _g = crate::rebac::ENV_LOCK.lock().unwrap();
-            panic!("poison env lock");
+    fn env_lock_panic_does_not_cascade_to_resolve_request_principal() {
+        // A panic while the env lock is held unwinds the guard; a tokio mutex
+        // has no poison state, so later holders must still acquire it.
+        let panicked = std::panic::catch_unwind(|| {
+            let _g = crate::rebac::ENV_LOCK.blocking_lock();
+            panic!("panic while holding env lock");
         });
-        assert!(poisoned.is_err(), "the lock must actually be poisoned");
+        assert!(panicked.is_err(), "the guard must be dropped by the panic");
         crate::rebac::tests::current_authenticated_principal_trims_and_ignores_empty();
         crate::rebac::tests::default_principal_without_config_or_env_is_not_admin();
         resolve_request_principal_uses_env_principal();
         strict_mode_overrides_config_default_principal();
         // And the request-path resolver itself still answers.
-        let _lock = crate::rebac::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::rebac::ENV_LOCK.blocking_lock();
         let _home = crate::rebac::tests::HomeGuard::empty();
         let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
         let _s = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
@@ -16043,13 +15999,15 @@ mod tests {
             };
             process_mcp_request_with_watch(
                 request,
-                Arc::new(StubEmbedder),
-                store,
-                ingests,
-                None,
-                bus,
-                watch,
-                crate::context::delivered::DeliveredLedger::default(),
+                McpRequestDeps {
+                    emb: Arc::new(StubEmbedder),
+                    store,
+                    ingests,
+                    deduplication_checker: None,
+                    bus,
+                    watch,
+                    delivered: crate::context::delivered::DeliveredLedger::default(),
+                },
             )
             .await
         }
@@ -16073,13 +16031,15 @@ mod tests {
             };
             let response = process_mcp_request_with_watch(
                 request,
-                Arc::new(StubEmbedder),
-                store,
-                ingests,
-                None,
-                bus,
-                None,
-                crate::context::delivered::DeliveredLedger::default(),
+                McpRequestDeps {
+                    emb: Arc::new(StubEmbedder),
+                    store,
+                    ingests,
+                    deduplication_checker: None,
+                    bus,
+                    watch: None,
+                    delivered: crate::context::delivered::DeliveredLedger::default(),
+                },
             )
             .await;
             let tools = response["result"]["tools"]
@@ -29573,7 +29533,7 @@ mod tests {
     /// a release has dropped the worktree mark from the task row.
     #[tokio::test]
     async fn ending_a_task_clears_the_session_file_in_its_worktree() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         for release in [false, true] {
             let (store, _) = store_with_one_rule("probe").await;
             let registered = tempfile::tempdir().unwrap();
@@ -31061,13 +31021,15 @@ mod tests {
     ) -> Value {
         process_mcp_request_with_watch_and_principal(
             request,
-            emb,
-            store,
-            ingests,
-            None,
-            bus,
-            None,
-            crate::context::delivered::DeliveredLedger::default(),
+            McpRequestDeps {
+                emb,
+                store,
+                ingests,
+                deduplication_checker: None,
+                bus,
+                watch: None,
+                delivered: crate::context::delivered::DeliveredLedger::default(),
+            },
             principal.to_string(),
         )
         .await

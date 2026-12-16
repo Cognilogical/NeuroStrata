@@ -1384,12 +1384,12 @@ mod tests {
     /// consumes it, so a request there would be an orphaned write. Both the
     /// project root and the learning dir are watched to prove neither grows
     /// one.
-    #[test]
-    fn revert_hook_writes_no_contradiction_queue() {
+    #[tokio::test]
+    async fn revert_hook_writes_no_contradiction_queue() {
         /// Restores both variables on drop, so a panic inside the hook run
         /// cannot leave them pointing at temp dirs for later tests.
         struct RootEnvGuard {
-            _lock: std::sync::MutexGuard<'static, ()>,
+            _lock: tokio::sync::MutexGuard<'static, ()>,
             previous: [(&'static str, Option<std::ffi::OsString>); 2],
         }
         impl Drop for RootEnvGuard {
@@ -1407,7 +1407,7 @@ mod tests {
         let learning_dir = tmp_dir("revert-learning-dir");
         std::fs::create_dir_all(&project_root).unwrap();
         let _env = RootEnvGuard {
-            _lock: crate::daemon::project_root_env_test_lock(),
+            _lock: crate::daemon::project_root_env_test_lock().await,
             previous: [
                 (
                     "NEUROSTRATA_PROJECT_ROOT",
@@ -1422,52 +1422,49 @@ mod tests {
         std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &project_root);
         std::env::set_var("NEUROSTRATA_LEARNING_DIR", &learning_dir);
 
-        let rep = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let dir = tmp_dir("revert-hook-prod");
-                let store = LadybugStore::for_testing(&dir, 4).expect("store");
-                store.init("ns-e").await.unwrap();
-                let mut reverted = receipt_row("apply-1", "t1", "do-thing", true);
-                if let Some(ar) = reverted.payload.metadata.get_mut("action_receipt") {
-                    ar["governs"] = j!(["rule-gov"]);
-                }
-                seed(
-                    &store,
-                    "ns-e",
-                    vec![reverted, memory("rule-gov", "rule", j!({}))],
-                )
-                .await;
-                let outcome = ActionRevertOutcome {
-                    reverted_receipt_id: "apply-1".to_string(),
-                    active_receipt_version_id: "apply-1-v2".to_string(),
-                    revert_receipt_id: "revert-1".to_string(),
-                    revert_receipt: ActionReceiptPayload {
-                        receipt_id: "revert-1".to_string(),
-                        action_slug: "revert-do-thing".to_string(),
-                        principal: "agent".to_string(),
-                        executed_at: 1_700_000_010,
-                        params: Default::default(),
-                        target_pointer_id: None,
-                        target_pool_id: None,
-                        superseded_pairs: vec![],
-                        created_ids: vec![],
-                        twin_deltas: vec![],
-                        edge_deltas: vec![],
-                        row_deltas: vec![],
-                        task_deltas: vec![],
-                        reverted_at: None,
-                        reverted_by_receipt_id: None,
-                        reverts_receipt_id: Some("apply-1".to_string()),
-                        forced_by: None,
-                        forced_at: None,
-                    },
-                    forced: false,
-                };
-                on_action_reverted(&store, "ns-e", &outcome).await
-            });
+        let rep = async {
+            let dir = tmp_dir("revert-hook-prod");
+            let store = LadybugStore::for_testing(&dir, 4).expect("store");
+            store.init("ns-e").await.unwrap();
+            let mut reverted = receipt_row("apply-1", "t1", "do-thing", true);
+            if let Some(ar) = reverted.payload.metadata.get_mut("action_receipt") {
+                ar["governs"] = j!(["rule-gov"]);
+            }
+            seed(
+                &store,
+                "ns-e",
+                vec![reverted, memory("rule-gov", "rule", j!({}))],
+            )
+            .await;
+            let outcome = ActionRevertOutcome {
+                reverted_receipt_id: "apply-1".to_string(),
+                active_receipt_version_id: "apply-1-v2".to_string(),
+                revert_receipt_id: "revert-1".to_string(),
+                revert_receipt: ActionReceiptPayload {
+                    receipt_id: "revert-1".to_string(),
+                    action_slug: "revert-do-thing".to_string(),
+                    principal: "agent".to_string(),
+                    executed_at: 1_700_000_010,
+                    params: Default::default(),
+                    target_pointer_id: None,
+                    target_pool_id: None,
+                    superseded_pairs: vec![],
+                    created_ids: vec![],
+                    twin_deltas: vec![],
+                    edge_deltas: vec![],
+                    row_deltas: vec![],
+                    task_deltas: vec![],
+                    reverted_at: None,
+                    reverted_by_receipt_id: None,
+                    reverts_receipt_id: Some("apply-1".to_string()),
+                    forced_by: None,
+                    forced_at: None,
+                },
+                forced: false,
+            };
+            on_action_reverted(&store, "ns-e", &outcome).await
+        }
+        .await;
 
         assert!(
             rep.errors.is_empty(),

@@ -140,10 +140,10 @@ pub fn extract_visible_to(metadata: &Value) -> Vec<String> {
                 .filter_map(|v| {
                     if let Some(s) = v.as_str() {
                         Some(s.to_string())
-                    } else if let Some(p) = v.get("principal").and_then(|p| p.as_str()) {
-                        Some(p.to_string())
                     } else {
-                        None
+                        v.get("principal")
+                            .and_then(|p| p.as_str())
+                            .map(|p| p.to_string())
                     }
                 })
                 .collect();
@@ -364,9 +364,11 @@ pub fn can_publish_to_mesh(metadata: &Value, peer_principals: &[String]) -> bool
 
 /// Shared lock for tests that mutate process-global env vars (`NEUROSTRATA_*`,
 /// `HOME`/`USERPROFILE`). Daemon tests also take this lock so env-mutating
-/// principal tests do not race across modules.
+/// principal tests do not race across modules. Async-aware so a test may hold
+/// the guard across await points; synchronous tests take it with
+/// [`ENV_LOCK`]'s `blocking_lock`.
 #[cfg(test)]
-pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -534,10 +536,10 @@ pub(crate) mod tests {
         }
     }
 
-    // Called by the ENV_LOCK poison regression test in src/server.rs.
+    // Called by the ENV_LOCK panic regression test in src/server.rs.
     #[test]
     pub(crate) fn current_authenticated_principal_trims_and_ignores_empty() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = ENV_LOCK.blocking_lock();
         let _home = HomeGuard::empty();
         let _p = EnvGuard::set("NEUROSTRATA_PRINCIPAL", "  alice  ");
         let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
@@ -548,7 +550,7 @@ pub(crate) mod tests {
     /// principal env var -- an override to "admin" included.
     #[test]
     fn strict_mode_overrides_the_env_principal() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = ENV_LOCK.blocking_lock();
         let _home = HomeGuard::empty();
         let _p = EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
         let _s = EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
@@ -561,10 +563,10 @@ pub(crate) mod tests {
     // (kept out of rebac.rs because integration-test shims compile this module without mod server).
 
     /// #683: when nothing is configured, the default is non-privileged.
-    // Called by the ENV_LOCK poison regression test in src/server.rs.
+    // Called by the ENV_LOCK panic regression test in src/server.rs.
     #[test]
     pub(crate) fn default_principal_without_config_or_env_is_not_admin() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = ENV_LOCK.blocking_lock();
         let _home = HomeGuard::empty();
         let _p = EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
         let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");

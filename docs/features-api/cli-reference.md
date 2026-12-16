@@ -374,6 +374,11 @@ naming the site. This policy does not yet cover the daemon's other shared-state 
 `src/buffer.rs`, the lexical index, and `TimeSeriesStore`), which still recover the guarded payload
 via `into_inner()`; converting them is follow-up work, not a guarantee this page makes today. (neurostrata-k02x).
 
+The process-wide environment lock that serializes tests mutating `RUST_LOG`, `HOME`, and the
+namespace/model variables is a `tokio` mutex instead: it has no poison state, so a panic while it is
+held releases it for the next waiter rather than wedging the suite. The regression test in
+`src/server.rs` pins that a panicked holder does not cascade into later acquisitions.
+
 ### `workflow`
 
 Queries and manipulates the pluggable workflow lifecycle state machine and connector (`GitWorkflowConnector`, `ManifestWorkflowConnector`).
