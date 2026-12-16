@@ -8600,9 +8600,14 @@ mod tests {
             after_payload: task("blocked"),
         };
         let staged = |p: MemoryPayload| BTreeMap::from([("task-1".to_string(), p)]);
-        refuse_task_rows_outside_task_step(&store, ns, &staged(task("blocked")), &[step.clone()])
-            .await
-            .expect("the step's own row passes");
+        refuse_task_rows_outside_task_step(
+            &store,
+            ns,
+            &staged(task("blocked")),
+            std::slice::from_ref(&step),
+        )
+        .await
+        .expect("the step's own row passes");
         let mut changed = task("blocked");
         changed.metadata["task"]["priority"] = json!(0);
         let err = refuse_task_rows_outside_task_step(&store, ns, &staged(changed), &[step])

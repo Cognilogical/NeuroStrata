@@ -274,6 +274,45 @@ impl ScenarioRegistry {
         true
     }
 
+    /// After a commit of `committed` that kept its scenario because more was
+    /// staged meanwhile: takes out what the commit wrote, and bases anything
+    /// staged again over a committed row on `fresh`, that row's fingerprint
+    /// as committed. A scenario created again under the id is left alone.
+    pub fn forget_committed(
+        &self,
+        committed: &ScenarioState,
+        fresh: BTreeMap<String, String>,
+        now_ts: i64,
+    ) {
+        let as_json = |p: Option<&MemoryPayload>| p.map(|p| serde_json::to_value(p).ok());
+        let _ = self.update(
+            &committed.namespace,
+            &committed.scenario_id,
+            now_ts,
+            |kept| {
+                if kept.created_at != committed.created_at {
+                    return Ok(());
+                }
+                for (id, fp) in fresh {
+                    let unchanged = as_json(kept.staged_upserts.get(&id))
+                        == as_json(committed.staged_upserts.get(&id))
+                        && kept.staged_retirements.contains(&id)
+                            == committed.staged_retirements.contains(&id);
+                    if unchanged {
+                        kept.staged_upserts.remove(&id);
+                        kept.staged_retirements.remove(&id);
+                        kept.base_fingerprints.remove(&id);
+                    } else {
+                        kept.base_fingerprints.insert(id, fp);
+                    }
+                }
+                kept.staged_edges
+                    .retain(|e| !committed.staged_edges.contains(e));
+                Ok(())
+            },
+        );
+    }
+
     pub fn remove(&self, namespace: &str, scenario_id: &str) -> bool {
         let _guard = self.write_guard.lock().unwrap_or_else(|e| e.into_inner());
         let cur = self.by_namespace.load();
@@ -2009,9 +2048,27 @@ pub async fn commit_scenario(
         store.refresh_ontology(namespace).await;
     }
 
-    store
+    if !store
         .scenarios()
-        .remove_at(namespace, scenario_id, scenario.revision);
+        .remove_at(namespace, scenario_id, scenario.revision)
+    {
+        // Something was staged while this commit ran. Keep it, but take out
+        // what this commit wrote, and base anything staged again over a
+        // committed row on that row as it is now, so the next commit can go.
+        let ids: BTreeSet<&String> = scenario
+            .staged_upserts
+            .keys()
+            .chain(scenario.staged_retirements.iter())
+            .collect();
+        let mut fresh = BTreeMap::new();
+        for id in ids {
+            fresh.insert(
+                id.clone(),
+                current_live_fingerprint(store, namespace, id, now_ts).await?,
+            );
+        }
+        store.scenarios().forget_committed(&scenario, fresh, now_ts);
+    }
 
     Ok(ScenarioCommitOutcome::Committed {
         scenario_id: scenario_id.to_string(),
@@ -2216,6 +2273,44 @@ mod tests {
             "a recreated scenario survives"
         );
         assert_eq!(reg.get("ns", "sc", 0).unwrap().title, "new");
+
+        // A kept scenario can be committed again: what the commit wrote is
+        // taken out, and a row staged again is based on the committed row.
+        let fact = |c: &str| MemoryPayload {
+            content: c.to_string(),
+            user_id: "admin".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({}),
+        };
+        reg.update("ns", "sc", 0, |s| {
+            s.staged_upserts.insert("a".into(), fact("a1"));
+            s.staged_upserts.insert("b".into(), fact("b1"));
+            s.base_fingerprints.insert("a".into(), "fa0".into());
+            s.base_fingerprints.insert("b".into(), "fb0".into());
+            Ok(())
+        })
+        .unwrap();
+        let committed = (*reg.get("ns", "sc", 0).unwrap()).clone();
+        reg.update("ns", "sc", 0, |s| {
+            s.staged_upserts.insert("b".into(), fact("b2"));
+            s.staged_upserts.insert("c".into(), fact("c1"));
+            Ok(())
+        })
+        .unwrap();
+        reg.forget_committed(
+            &committed,
+            BTreeMap::from([("a".into(), "fa1".into()), ("b".into(), "fb1".into())]),
+            0,
+        );
+        let kept = reg.get("ns", "sc", 0).unwrap();
+        let ids: Vec<&String> = kept.staged_upserts.keys().collect();
+        assert_eq!(ids, vec!["b", "c"]);
+        assert_eq!(kept.staged_upserts["b"].content, "b2");
+        assert!(!kept.base_fingerprints.contains_key("a"));
+        assert_eq!(kept.base_fingerprints["b"], "fb1");
     }
 
     #[tokio::test]
