@@ -5393,11 +5393,6 @@ mod tests {
             RDFS_SUBCLASS_OF,
             "http://ex.org/b",
         ));
-        let eqc = nt_triple(&ex_tb(
-            "http://ex.org/a",
-            OWL_EQUIV_CLASS,
-            "http://ex.org/b",
-        ));
         let same = nt_triple(&ex_tb("http://ex.org/a", OWL_SAME_AS, "http://ex.org/b"));
         let type_c = nt_triple(&ex_tb("http://ex.org/x", RDF_TYPE, "http://ex.org/c"));
         let spo = nt_triple(&ex_tb(
@@ -6050,7 +6045,7 @@ mod tests {
             }
             Ok(out) => {
                 assert!(out.truncated, "a short cap must never look complete");
-                assert!(out.inferred_triples.len() <= full_len - 1);
+                assert!(out.inferred_triples.len() < full_len);
                 all_inferred_are_certified(&out);
             }
             Err(other) => panic!("unexpected error below the full closure: {other:?}"),
