@@ -23323,46 +23323,6 @@ exit 0
         serde_json::to_value(&*state).unwrap()
     }
 
-    /// Every row a scenario action writes gets a base fingerprint, a new row
-    /// included, so a commit is refused when that row changed live since.
-    #[tokio::test]
-    async fn a_scenario_action_bases_every_row_it_writes() {
-        let store = store_with_namespace("MyProj").await;
-        let out = run_action(
-            &store,
-            json!({ "namespace": "MyProj", "action": "define", "definition": {
-                "slug": "jot", "title": "jot", "description": "jot",
-                "required_role": "editor",
-                "parameters": { "note": { "param_type": "string", "required": true } },
-                "submission_criteria": [],
-                "effects": [{ "op": "upsert_memory", "memory_type": "fact",
-                    "content_template": "{{note}}", "metadata_template": {} }]
-            } }),
-        )
-        .await;
-        assert_eq!(out["ok"], true, "define: {out}");
-        for args in [
-            json!({ "namespace": "MyProj", "action": "create", "scenario_id": "sc", "title": "sc" }),
-            json!({ "namespace": "MyProj", "action": "apply_action", "scenario_id": "sc",
-                    "slug": "jot", "params": { "note": "hi" } }),
-        ] {
-            let out =
-                crate::server::handle_scenario_with_auth(&args, "admin", emb(), store.clone())
-                    .await;
-            let out: Value = serde_json::from_str(&out).unwrap();
-            assert_eq!(out["ok"], true, "{out}");
-        }
-        let state = overlay(&store, "sc");
-        let staged = state["staged_upserts"].as_object().unwrap();
-        assert!(!staged.is_empty(), "{state}");
-        for id in staged.keys() {
-            assert!(
-                state["base_fingerprints"].get(id).is_some(),
-                "{id}: {state}"
-            );
-        }
-    }
-
     /// A scenario refuses, when staged, an action that would change a task,
     /// whoever stages it, the holder included, and for a note-only action
     /// too. The overlay stays exactly as it was, and so does the task.

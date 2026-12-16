@@ -38,16 +38,6 @@ pub struct ScenarioState {
     pub staged_retirements: BTreeSet<String>,
     pub staged_edges: Vec<StagedEdge>,
     pub applied_actions: Vec<String>,
-    /// Changes on every stage, and differs for a scenario created again
-    /// under the same id: a commit removes the scenario only at the
-    /// revision it read, so work staged meanwhile is not lost.
-    #[serde(default)]
-    pub revision: u64,
-}
-
-fn next_revision() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,8 +207,6 @@ impl ScenarioRegistry {
                 state.namespace
             ));
         }
-        let mut state = state;
-        state.revision = next_revision();
         let summary = ScenarioSummary::from(&state);
         ns_map.insert(state.scenario_id.clone(), Arc::new(state));
         self.by_namespace.store(Arc::new(next));
@@ -247,31 +235,9 @@ impl ScenarioRegistry {
         })?;
         let mut cloned = (**arc_state).clone();
         let res = f(&mut cloned)?;
-        cloned.revision = next_revision();
         *arc_state = Arc::new(cloned);
         self.by_namespace.store(Arc::new(next));
         Ok(res)
-    }
-
-    /// Removes the scenario only if it is still at `revision`: a commit
-    /// leaves in place work staged after it read the scenario, and a
-    /// scenario created again under the same id.
-    pub fn remove_at(&self, namespace: &str, scenario_id: &str, revision: u64) -> bool {
-        let _guard = self.write_guard.lock().unwrap_or_else(|e| e.into_inner());
-        let cur = self.by_namespace.load();
-        if cur
-            .get(namespace)
-            .and_then(|m| m.get(scenario_id))
-            .is_none_or(|s| s.revision != revision)
-        {
-            return false;
-        }
-        let mut next = (**cur).clone();
-        if let Some(m) = next.get_mut(namespace) {
-            m.remove(scenario_id);
-        }
-        self.by_namespace.store(Arc::new(next));
-        true
     }
 
     pub fn remove(&self, namespace: &str, scenario_id: &str) -> bool {
@@ -619,7 +585,6 @@ pub fn create_scenario(
         staged_retirements: BTreeSet::new(),
         staged_edges: Vec::new(),
         applied_actions: Vec::new(),
-        revision: 0,
     };
 
     store.scenarios().insert_new(state, now_ts)
@@ -702,7 +667,6 @@ pub async fn stage_scenario_memory(
     let updated_state = store
         .scenarios()
         .update(namespace, scenario_id, now_ts, |scen| {
-            same_scenario(scen, current_state.revision)?;
             for (k, v) in new_fps {
                 scen.base_fingerprints.entry(k).or_insert(v);
             }
@@ -931,7 +895,6 @@ pub async fn stage_scenario_twin(
     let updated_state = store
         .scenarios()
         .update(namespace, scenario_id, now_ts, |scen| {
-            same_scenario(scen, current_state.revision)?;
             if let Some(fp) = live_fp {
                 scen.base_fingerprints
                     .entry(target_row_id.clone())
@@ -1510,22 +1473,10 @@ pub async fn apply_action_in_scenario(
             }])
         })?;
 
-    // Every row the action writes gets a base, an absent row included, so a
-    // commit is refused when that row changed live since it was staged.
-    for id in staged_upserts_patch.keys() {
-        if !scenario.base_fingerprints.contains_key(id) && !touched_live_fps.contains_key(id) {
-            let fp = current_live_fingerprint(store, namespace, id, now_ts)
-                .await
-                .map_err(ActionError::Storage)?;
-            touched_live_fps.insert(id.clone(), fp);
-        }
-    }
-
     let retired_row_ids: Vec<String> = staged_retirements_patch.iter().cloned().collect();
     let updated_state = store
         .scenarios()
         .update(namespace, scenario_id, now_ts, |scen| {
-            same_scenario(scen, scenario.revision)?;
             for (k, v) in touched_live_fps {
                 scen.base_fingerprints.entry(k).or_insert(v);
             }
@@ -1800,17 +1751,6 @@ fn scenario_task_refusal(
 /// each row id with the payload staged under it, `None` for a retirement.
 /// The check reads only stored rows and the proposed payloads, never the
 /// overlay, so a refusal leaves the overlay exactly as it was.
-/// A stage publishes only into the scenario as it read it: another stage,
-/// or the scenario dropped and created again under the same id, while this
-/// one ran refuses it, so no stage writes over one it did not see.
-fn same_scenario(scen: &ScenarioState, revision: u64) -> Result<(), String> {
-    if scen.revision == revision {
-        Ok(())
-    } else {
-        Err("the scenario changed while this change was staged: stage it again".to_string())
-    }
-}
-
 async fn refuse_task_staging(
     store: &crate::store::ladybug::LadybugStore,
     namespace: &str,
@@ -2034,12 +1974,7 @@ pub async fn commit_scenario(
         store.refresh_ontology(namespace).await;
     }
 
-    // Something staged while this commit ran keeps the scenario as it is.
-    // It still holds the rows written here on their old base, so its next
-    // commit is refused as a conflict, never written over this one.
-    store
-        .scenarios()
-        .remove_at(namespace, scenario_id, scenario.revision);
+    store.scenarios().remove(namespace, scenario_id);
 
     Ok(ScenarioCommitOutcome::Committed {
         scenario_id: scenario_id.to_string(),
@@ -2200,78 +2135,6 @@ mod tests {
             authenticated_principal: "admin".to_string(),
             requested_principal: Some("bosun".to_string()),
         }
-    }
-
-    /// A commit removes its scenario only at the revision it read: a stage
-    /// made while it wrote stays staged, and a scenario created again under
-    /// the same id is not deleted.
-    #[test]
-    fn a_commit_keeps_work_staged_after_it_read_the_scenario() {
-        let reg = ScenarioRegistry::new();
-        let state = |title: &str| ScenarioState {
-            scenario_id: "sc".to_string(),
-            namespace: "ns".to_string(),
-            title: title.to_string(),
-            owner_principal: "admin".to_string(),
-            created_at: 0,
-            expires_at: i64::MAX,
-            base_fingerprints: BTreeMap::new(),
-            staged_upserts: BTreeMap::new(),
-            staged_retirements: BTreeSet::new(),
-            staged_edges: Vec::new(),
-            applied_actions: Vec::new(),
-            revision: 0,
-        };
-        reg.insert_new(state("first"), 0).unwrap();
-        let read = reg.get("ns", "sc", 0).unwrap().revision;
-        reg.update("ns", "sc", 0, |s| {
-            s.applied_actions.push("later stage".to_string());
-            Ok(())
-        })
-        .unwrap();
-        assert!(!reg.remove_at("ns", "sc", read), "a later stage survives");
-        let later = reg.get("ns", "sc", 0).unwrap();
-        assert_eq!(later.applied_actions, vec!["later stage".to_string()]);
-        assert!(reg.remove_at("ns", "sc", later.revision));
-        assert!(reg.get("ns", "sc", 0).is_err());
-
-        // A stage that read the scenario before another stage, or before
-        // it was dropped and created again, publishes nothing.
-        let late_stage = |read: u64| {
-            reg.update("ns", "sc", 0, |s| {
-                same_scenario(s, read)?;
-                s.applied_actions.push("late stage".to_string());
-                Ok(())
-            })
-        };
-        reg.insert_new(state("before"), 0).unwrap();
-        let read = reg.get("ns", "sc", 0).unwrap().revision;
-        reg.update("ns", "sc", 0, |s| {
-            s.applied_actions.push("other stage".to_string());
-            Ok(())
-        })
-        .unwrap();
-        assert!(late_stage(read).is_err());
-        assert_eq!(
-            reg.get("ns", "sc", 0).unwrap().applied_actions,
-            vec!["other stage".to_string()]
-        );
-        let read = reg.get("ns", "sc", 0).unwrap().revision;
-        assert!(reg.remove("ns", "sc"));
-        reg.insert_new(state("again"), 0).unwrap();
-        assert!(late_stage(read).is_err());
-        assert!(reg.get("ns", "sc", 0).unwrap().applied_actions.is_empty());
-        assert!(reg.remove("ns", "sc"));
-
-        reg.insert_new(state("old"), 0).unwrap();
-        let read = reg.get("ns", "sc", 0).unwrap().revision;
-        assert!(reg.remove("ns", "sc"));
-        reg.insert_new(state("new"), 0).unwrap();
-        assert!(
-            !reg.remove_at("ns", "sc", read),
-            "a recreated scenario survives"
-        );
-        assert_eq!(reg.get("ns", "sc", 0).unwrap().title, "new");
     }
 
     #[tokio::test]
