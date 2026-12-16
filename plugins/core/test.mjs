@@ -9685,7 +9685,7 @@ describe('working-set GC decision and strict state', () => {
     }
   })
 
-  it('persistWorkingSet restarts a malformed newer-epoch working set as blank', async () => {
+  it('persistWorkingSet leaves a malformed newer-epoch working set untouched and warns', async () => {
     const root = canonicalTempDir('ns-core-ws-persist-malformed-')
     try {
       const scope = wsScope(root)
@@ -9693,6 +9693,7 @@ describe('working-set GC decision and strict state', () => {
         root,
         wsState(scope, { epoch: 1, roots: 'not-an-array' })
       )
+      const before = readFileSync(path, 'utf8')
       const warnings = []
       const original = console.error
       console.error = (...args) => warnings.push(args.join(' '))
@@ -9701,20 +9702,55 @@ describe('working-set GC decision and strict state', () => {
       } finally {
         console.error = original
       }
-      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
-      assert.equal(saved.epoch, 0)
-      assert.deepEqual(saved.roots, [])
-      assert.equal(saved.turn_seq, 9)
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) => line.includes('newer epoch')),
+        `expected a newer-epoch warning, got ${JSON.stringify(warnings)}`
+      )
       assert.ok(
         !warnings.some((line) =>
           line.includes('another project, namespace or session')
         ),
-        `malformed same-identity state must not be called foreign: ${warnings.join('\n')}`
+        `a newer-epoch state must not be called foreign: ${warnings.join('\n')}`
       )
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
   })
+
+  for (const [label, held] of [
+    ['a non-record working set', () => 'not-a-record'],
+    [
+      'a working set with a mistyped namespace identity',
+      (scope) => wsState(scope, { namespace: 7 })
+    ]
+  ]) {
+    it(`persistWorkingSet leaves ${label} untouched and warns`, async () => {
+      const root = canonicalTempDir('ns-core-ws-persist-unowned-')
+      try {
+        const scope = wsScope(root)
+        const path = wsParent(root, wsState(scope), {
+          working_set: held(scope)
+        })
+        const before = readFileSync(path, 'utf8')
+        const warnings = []
+        const original = console.error
+        console.error = (...args) => warnings.push(args.join(' '))
+        try {
+          await persistWorkingSet(scope, { ...wsState(scope), turn_seq: 5 })
+        } finally {
+          console.error = original
+        }
+        assert.equal(readFileSync(path, 'utf8'), before)
+        assert.ok(
+          warnings.some((line) => line.includes('leaving it untouched')),
+          `expected a leave-untouched warning, got ${JSON.stringify(warnings)}`
+        )
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+  }
 
   it('persistWorkingSet contends on the session-file lock', async () => {
     const root = canonicalTempDir('ns-core-ws-lock-')
@@ -10730,11 +10766,15 @@ describe('working-set read record and recall dehydration', () => {
     }
   })
 
-  it('restarts a malformed newer-epoch same-scope working set without an identity warning', async () => {
+  it('leaves a malformed newer-epoch same-scope working set untouched when recording a read', async () => {
     const root = canonicalTempDir('ns-core-ws-malformed-newer-read-')
     try {
       const scope = wsScope(root)
-      wsParent(root, wsState(scope, { epoch: 1, roots: 'not-an-array' }))
+      const path = wsParent(
+        root,
+        wsState(scope, { epoch: 1, roots: 'not-an-array' })
+      )
+      const before = readFileSync(path, 'utf8')
       const warnings = []
       const original = console.error
       console.error = (...args) => warnings.push(args.join(' '))
@@ -10743,15 +10783,16 @@ describe('working-set read record and recall dehydration', () => {
       } finally {
         console.error = original
       }
-      const state = await loadWorkingSet(scope)
-      assert.equal(state.epoch, 0)
-      assert.deepEqual(state.roots, [])
-      assert.equal(state.tool_output_digests.length, 1)
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) => line.includes('newer epoch')),
+        `expected a newer-epoch warning, got ${JSON.stringify(warnings)}`
+      )
       assert.ok(
         !warnings.some((line) =>
           line.includes('another project, namespace or session')
         ),
-        `malformed same-identity state must not be called foreign: ${warnings.join('\n')}`
+        `a newer-epoch state must not be called foreign: ${warnings.join('\n')}`
       )
     } finally {
       rmSync(root, { recursive: true, force: true })
@@ -11732,7 +11773,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     }
   })
 
-  it('persistInjectionMarks restarts a malformed newer-epoch working set as blank', async () => {
+  it('persistInjectionMarks leaves a malformed newer-epoch working set untouched and warns', async () => {
     const root = canonicalTempDir('ns-core-ws-mark-malformed-')
     try {
       const scope = wsScope(root)
@@ -11740,6 +11781,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         root,
         wsState(scope, { epoch: 1, roots: 'not-an-array' })
       )
+      const before = readFileSync(path, 'utf8')
       const warnings = []
       const origError = console.error
       console.error = (...args) => warnings.push(args.join(' '))
@@ -11748,15 +11790,22 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       } finally {
         console.error = origError
       }
-      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
-      assert.equal(saved.epoch, 0)
-      assert.deepEqual(saved.roots, [])
-      assert.equal(saved.golden_injected_fingerprint, 'a'.repeat(64))
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) => line.includes('newer epoch')),
+        `expected a newer-epoch warning, got ${JSON.stringify(warnings)}`
+      )
       assert.ok(
         !warnings.some((line) =>
           line.includes('another project, namespace or session')
         ),
-        `malformed same-identity state must not be called foreign: ${warnings.join('\n')}`
+        `a newer-epoch state must not be called foreign: ${warnings.join('\n')}`
+      )
+      assert.ok(
+        !warnings.some((line) =>
+          line.includes('rejected by working-set validation')
+        ),
+        `must not mislabel a held newer epoch as validation rejection: ${warnings.join('\n')}`
       )
     } finally {
       rmSync(root, { recursive: true, force: true })

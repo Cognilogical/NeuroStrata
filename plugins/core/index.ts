@@ -4285,32 +4285,49 @@ function wsAdoptPersistedWorkingSet(
   adopted.golden_injected_fingerprint = wsEmptyFingerprint()
   return adopted
 }
+type WsHeldRefusal = 'foreign' | 'newer_epoch' | 'unidentified'
 /**
- * Resolve a persisted working set for this scope, or null when it names a
- * different project, namespace or session: such a state must be left
- * untouched, never overwritten with a blank one. A same-identity state that is
- * malformed or written under an older epoch resolves to a blank state; a
- * newer epoch is adopted without its epoch-derived bookkeeping, and a newer
- * epoch that cannot be adopted is malformed, so it also restarts blank.
+ * A held working set is either usable, or refused with the reason its bytes
+ * must be left exactly as they are.
+ */
+type WsHeldWorkingSet =
+  | { state: WorkingSetState; refusal: null }
+  | { state: null; refusal: WsHeldRefusal }
+/**
+ * Resolve a persisted working set for this scope. A state that names a
+ * different project, namespace or session is refused: it must be left
+ * untouched, never overwritten with a blank one. A non-record cannot prove
+ * whose state it is, so it is refused too. A same-identity state that is
+ * malformed at this or an older epoch resolves to a blank state; a newer epoch
+ * is adopted without its epoch-derived bookkeeping. A newer epoch that cannot
+ * be adopted is refused: it belongs to the live owner, so an older caller must
+ * never blank or downgrade it.
  */
 function wsHeldWorkingSet(
   raw: unknown,
   active: WorkingSetScope
-): WorkingSetState | null {
+): WsHeldWorkingSet {
   const exact = wsValidateState(raw, active)
-  if (exact !== null) return exact
+  if (exact !== null) return { state: exact, refusal: null }
   const persisted = wsRecord(raw)
-  if (persisted !== null && !wsSameWorkingSetIdentity(persisted, active))
-    return null
-  if (
-    persisted === null ||
-    !wsU32(persisted.epoch) ||
-    persisted.epoch <= active.epoch
-  )
-    return wsBlankState(active)
-  return (
-    wsAdoptPersistedWorkingSet(raw, active, persisted) ?? wsBlankState(active)
-  )
+  if (persisted === null) return { state: null, refusal: 'unidentified' }
+  if (!wsSameWorkingSetIdentity(persisted, active))
+    return { state: null, refusal: 'foreign' }
+  if (!wsU32(persisted.epoch) || persisted.epoch <= active.epoch)
+    return { state: wsBlankState(active), refusal: null }
+  const adopted = wsAdoptPersistedWorkingSet(raw, active, persisted)
+  if (adopted === null) return { state: null, refusal: 'newer_epoch' }
+  return { state: adopted, refusal: null }
+}
+function wsHeldRefusalWarning(
+  sessionPath: string,
+  refusal: WsHeldRefusal
+): string {
+  if (refusal === 'newer_epoch')
+    return `${sessionPath} holds a working set written under a newer epoch that this build cannot adopt; leaving it untouched`
+  if (refusal === 'unidentified')
+    return `${sessionPath} holds a working set that does not name this project, namespace or session; leaving it untouched`
+  return `${sessionPath} holds a working set for another project, namespace or session; leaving it untouched`
 }
 function wsReadBounded(path: string): string | null {
   let fd: number | null = null
@@ -4489,7 +4506,7 @@ export async function loadWorkingSet(
   )
     return clean
   const raw = loaded.parent!.working_set
-  return wsHeldWorkingSet(raw, active) ?? clean
+  return wsHeldWorkingSet(raw, active).state ?? clean
 }
 
 /** Merge only working_set into a valid parent session file, best effort. */
@@ -4522,23 +4539,23 @@ export async function persistWorkingSet(
         return parent
       }
       const held = wsHeldWorkingSet(parent.working_set, scope)
-      if (held === null) {
-        // Another project, namespace or session owns this working set: keep
-        // its bytes exactly as they are.
+      if (held.state === null) {
+        // Another identity owns this working set, or a newer epoch cannot be
+        // adopted by this build: keep its bytes exactly as they are.
         warnSessionFile(
           `working-set:${sessionPath}`,
-          `${sessionPath} holds a working set for another project, namespace or session; leaving it untouched`
+          wsHeldRefusalWarning(sessionPath, held.refusal)
         )
         return undefined
       }
       // A valid newer epoch belongs to the live owner. This caller's state is
       // an older view of the same session, so adopt the newer resolution by
       // leaving it in place instead of overwriting it.
-      if (held.epoch !== scope.epoch) return undefined
+      if (held.state.epoch !== scope.epoch) return undefined
       parent.working_set = {
         ...state,
-        tool_output_stubs: held.tool_output_stubs,
-        tool_output_digests: held.tool_output_digests
+        tool_output_stubs: held.state.tool_output_stubs,
+        tool_output_digests: held.state.tool_output_digests
       }
       return parent
     },
@@ -5350,22 +5367,25 @@ export async function recordReadOutput(
     sessionPath,
     (current) => {
       const parent = current ?? {}
-      const held = Object.hasOwn(parent, 'working_set')
+      const held: WsHeldWorkingSet = Object.hasOwn(parent, 'working_set')
         ? wsHeldWorkingSet(parent.working_set, scope)
-        : wsBlankState(scope)
-      if (held === null) {
-        // Another project, namespace or session owns this working set. Do not
-        // overwrite it with a blank state: say so and leave the file untouched.
+        : { state: wsBlankState(scope), refusal: null }
+      if (held.state === null) {
+        // Another identity owns this working set, or a newer epoch cannot be
+        // adopted by this build. Do not overwrite it with a blank state: say
+        // so and leave the file untouched.
         warnSessionFile(
           `working-set:${sessionPath}`,
-          `${sessionPath} holds a working set for another project, namespace or session; leaving it untouched`
+          wsHeldRefusalWarning(sessionPath, held.refusal)
         )
         return undefined
       }
       // A held state can carry a newer epoch than this caller; its digest and
       // stub bookkeeping must be stamped in the epoch the state lives in.
       const heldScope =
-        held.epoch === scope.epoch ? scope : { ...scope, epoch: held.epoch }
+        held.state.epoch === scope.epoch
+          ? scope
+          : { ...scope, epoch: held.state.epoch }
       const heldOutput =
         heldScope === scope
           ? output
@@ -5377,8 +5397,8 @@ export async function recordReadOutput(
               governingIds
             )
       if (heldOutput === null) return undefined
-      wsRecordToolOutput(held, heldScope, heldOutput)
-      const next = wsValidateState(sweepWorkingSet(held), heldScope)
+      wsRecordToolOutput(held.state, heldScope, heldOutput)
+      const next = wsValidateState(sweepWorkingSet(held.state), heldScope)
       if (next === null) return undefined
       parent.working_set = next
       return parent
@@ -7023,7 +7043,7 @@ export async function persistInjectionMarks(
   // failure mode is a duplicate resend, never a lost rule (#706 F2).
   let ran = false
   let validated = false
-  let foreign = false
+  let leftUntouched = false
   const sessionPath = join(
     active.projectRoot,
     '.NeuroStrata',
@@ -7038,29 +7058,26 @@ export async function persistInjectionMarks(
       let base: WorkingSetState
       let baseScope = active
       if (Object.hasOwn(parent, 'working_set')) {
-        const heldRecord = wsRecord(parent.working_set)
-        if (
-          heldRecord !== null &&
-          !wsSameWorkingSetIdentity(heldRecord, active)
-        ) {
-          // Another project, namespace or session owns this working set.
-          foreign = true
+        const held = wsHeldWorkingSet(parent.working_set, active)
+        if (held.state === null) {
+          // Another identity owns this working set, or a newer epoch cannot
+          // be adopted by this build: leave its bytes exactly as they are.
+          leftUntouched = true
           warnSessionFile(
             `working-set:${sessionPath}`,
-            `${sessionPath} holds a working set for another project, namespace or session; leaving it untouched`
+            wsHeldRefusalWarning(sessionPath, held.refusal)
           )
           return undefined
         }
-        const held = wsHeldWorkingSet(parent.working_set, active)
-        if (held !== null && held.epoch !== active.epoch) {
+        if (held.state.epoch !== active.epoch) {
           // A valid newer epoch keeps its own state and bookkeeping; only the
           // injection marks are stamped into that epoch.
-          baseScope = { ...active, epoch: held.epoch }
-          base = wsValidateState(parent.working_set, baseScope) ?? held
+          baseScope = { ...active, epoch: held.state.epoch }
+          base = wsValidateState(parent.working_set, baseScope) ?? held.state
         } else {
           // Exact, older or malformed same-identity state: use it when valid,
           // otherwise restart blank in this caller's epoch.
-          base = held ?? wsBlankState(active)
+          base = held.state
         }
       } else {
         const fallbackScope = {
@@ -7095,7 +7112,7 @@ export async function persistInjectionMarks(
       `persistInjectionMarks:unavailable:${active.projectRoot}`,
       'Golden Rule injection marks could not be persisted because the session state could not be locked/read; the rules may be sent again.'
     )
-  else if (!validated && !foreign)
+  else if (!validated && !leftUntouched)
     warnSessionFile(
       `persistInjectionMarks:invalid:${active.projectRoot}`,
       'Golden Rule injection marks were rejected by working-set validation; the rules may be sent again.'
