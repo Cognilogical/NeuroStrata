@@ -35,9 +35,10 @@ model-driven compaction, the Context Graph projects state across three
 cache-aligned tiers:
 
 - **Tier 0 (Frozen Immortal Prefix)**: On hosts exposing a system-prompt channel
-  (`event.system`), Golden Rules are projected in canonical ID order with zero
-  turn counters, epoch counters, or volatile task fields so the system prefix
-  remains byte-identical across turns.
+  (`event.system`), Golden Rules are projected in the daemon's stable list order
+  (pinned first, then guard rules, then id) with zero turn counters, epoch
+  counters, or volatile task fields so the system prefix remains byte-identical
+  across turns.
 - **Tier 1 (Quantized Stride Message Folding)**: On hosts exposing mutable
   per-call `event.messages`, historical messages before the quantized stride
   frontier (`hot_tail_count = 12`, `stride = 8`) are folded into deterministic
@@ -337,7 +338,8 @@ markWorkingSetTouches(
 renderWorkingSetTier0Prefix(
   state: WorkingSetState,
   activeSession?: ActiveSessionState | null
-) -> { text: string, usedBytes: number, fingerprint: string }
+) -> { text: string, usedBytes: number, fingerprint: string,
+     goldenFingerprint: string, rulesLeftOut: boolean }
 
 renderWorkingSetDeltaFrame(
   state: WorkingSetState,
@@ -1068,10 +1070,15 @@ state (`task_header`, `PinnedRoot`, `YoungGen`, `edges`, `EvictedStub`,
   header values are bounded after escaping, so an escape-heavy header cannot
   spend the handoff's share. Roots, young gen, edges and stubs get what is
   left, which can be nothing.
-- Each rule is shown whole, in list order. One line names those that do not fit:
-  `[NeuroStrata Golden Rules Not Shown] count=<N> | ids:<id>,... |
-expand:neurostrata_get_memory (namespace <ns>, else global)`. The choice does
-  not rotate, so the text stays identical between calls.
+- Each rule is shown whole, in list order, and the choice does not rotate, so
+  the text stays identical between calls. One line names those that do not fit:
+  `[NeuroStrata Golden Rules Not Shown] count=<N> | ids:<id>,... | expand:<...>`.
+  The `ids:` manifest is capped at `GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES = 512`
+  UTF-8 bytes and ends with `...` when capped. `expand:` names
+  `neurostrata_get_memory (namespace <ns>, else global)` when every listed id is
+  a fetchable memory id, `neurostrata_get_snapshot` when every listed id is
+  opaque (or the manifest is capped), and both with per-tool counts when the
+  manifest mixes fetchable memory ids and ids only a snapshot explains.
 
 2. **`renderWorkingSetDeltaFrame(state, activeSession, options)`**:
    - Canonical layout when `omitImmortalRules: true`:
