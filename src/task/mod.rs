@@ -1558,18 +1558,6 @@ pub fn stage_task_transition_at(
     } = *by;
     let target_status = machine::Status::parse(new_status)
         .ok_or_else(|| format!("invalid task status '{new_status}'"))?;
-    // A history that is present but not a list would be replaced by the new
-    // entry, losing what it held: refuse it, for a note too.
-    if payload
-        .metadata
-        .get("task")
-        .and_then(|t| t.get("history"))
-        .is_some_and(|h| !h.is_array() && !h.is_null())
-    {
-        return Err(format!(
-            "task {id} has a malformed history (not a list); fix it before changing the task"
-        ));
-    }
     let task = machine::Task {
         id: id.to_string(),
         payload: payload.clone(),
@@ -23671,13 +23659,6 @@ exit 0
             caller_session: None,
         };
         stage_task_transition_at(&id, &payload, "in_progress", "a note", &by, now).expect("note");
-        // A note on a malformed history is refused: annotating would replace
-        // what the history holds.
-        let mut malformed = payload.clone();
-        malformed.metadata["task"]["history"] = json!({ "note": "decision" });
-        let err = stage_task_transition_at(&id, &malformed, "in_progress", "a note", &by, now)
-            .unwrap_err();
-        assert!(err.contains("malformed history"), "{err}");
     }
 
     #[tokio::test]

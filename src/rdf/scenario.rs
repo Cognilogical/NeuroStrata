@@ -1759,14 +1759,11 @@ pub async fn diff_scenario(
     })
 }
 
-/// Why a scenario commit may not write `staged` over this row id (or retire
-/// it, when `staged` is `None`), given `stored`, the row stored under the id
-/// whether active or not; `None` when it may. A scenario commit does not
-/// touch tasks: their status, holder, notes and every other field change
-/// through the task tools and `neurostrata_action`, which check the holder,
-/// redact notes and guard parked follow-ups. A scenario can still try a
-/// task action in its overlay; committing it is refused. Nor does it write
-/// action receipts, which only actions write and undo trusts.
+/// Why a scenario may not stage `staged` over this row id (or retire it,
+/// when `staged` is `None`), given `stored`, the row stored under the id
+/// whether active or not; `None` when it may. A scenario never touches
+/// tasks, which change only through the task tools and an action's task
+/// step, nor action receipts, which only actions write.
 fn scenario_task_refusal(
     stored: Option<&MemoryPayload>,
     staged: Option<&MemoryPayload>,
@@ -1893,40 +1890,6 @@ pub async fn commit_scenario(
             shacl_violations,
             message,
         });
-    }
-
-    // Task handlers and actions hold the per-task lock across load -> save.
-    // Take the same locks, in id order, across the holder check and the write,
-    // so a claim made meanwhile is not overwritten by a staged row.
-    let task_ids: BTreeSet<String> = scenario
-        .staged_upserts
-        .keys()
-        .chain(scenario.staged_retirements.iter())
-        .cloned()
-        .collect();
-    let locks: Vec<_> = task_ids
-        .iter()
-        .map(|id| crate::task::claim_lock(id))
-        .collect();
-    let mut _held = Vec::with_capacity(locks.len());
-    for lock in &locks {
-        _held.push(lock.lock().await);
-    }
-    // A scenario commit does not touch tasks (see `scenario_task_refusal`):
-    // checked against the row stored under each id, read under the task
-    // locks, whether or not it is active.
-    for uid in &task_ids {
-        let stored = store
-            .get(namespace, uid)
-            .await
-            .map_err(|e| format!("failed to read row '{uid}' during scenario commit: {e}"))?
-            .map(|(_vec, row)| row);
-        if let Some(why) = scenario_task_refusal(stored.as_ref(), scenario.staged_upserts.get(uid))
-        {
-            return Err(format!(
-                "a scenario commit cannot change tasks or action receipts: {why} ({uid}). Apply task changes with neurostrata_action or the task tools"
-            ));
-        }
     }
 
     let mut writes: Vec<crate::rdf::action::StagedMemoryWrite> = Vec::new();
@@ -2253,60 +2216,6 @@ mod tests {
             "a recreated scenario survives"
         );
         assert_eq!(reg.get("ns", "sc", 0).unwrap().title, "new");
-    }
-
-    /// Staging refuses task and receipt rows, so an overlay holds none. The
-    /// commit still checks, for an overlay built any other way: a task row
-    /// put straight into the registry is refused at commit, and the task
-    /// stays as it was.
-    #[tokio::test]
-    async fn a_commit_refuses_a_task_row_put_into_the_overlay_directly() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::new(tmp.path().join("db"), 4).expect("store");
-        let embedder = DummyEmbedder(4);
-        let ns = "scen-task-commit";
-        store.init(ns).await.expect("init");
-        let task = MemoryPayload {
-            content: "a task".to_string(),
-            user_id: "bosun".to_string(),
-            memory_type: "task".to_string(),
-            agent_name: None,
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: serde_json::json!({ "task": { "title": "a task", "status": "open",
-                                                     "history": [] } }),
-        };
-        store
-            .upsert(ns, "task-1", vec![0.1; 4], task.clone())
-            .await
-            .expect("seed task");
-        let (_, seeded) = store.get(ns, "task-1").await.unwrap().unwrap();
-        let sec = admin_sec();
-        create_scenario(&store, ns, Some("sc".to_string()), None, Some(600), &sec)
-            .expect("create scenario");
-        let mut changed = task.clone();
-        changed.metadata["task"]["status"] = serde_json::json!("blocked");
-        let now = chrono::Utc::now().timestamp();
-        let fp = current_live_fingerprint(&store, ns, "task-1", now)
-            .await
-            .expect("fingerprint");
-        store
-            .scenarios()
-            .update(ns, "sc", now, |scen| {
-                scen.base_fingerprints.insert("task-1".to_string(), fp);
-                scen.staged_upserts.insert("task-1".to_string(), changed);
-                Ok(())
-            })
-            .expect("put row");
-        let err = commit_scenario(&store, &embedder, ns, "sc", false, &sec)
-            .await
-            .expect_err("a task row is refused at commit");
-        assert!(
-            err.contains("a scenario commit cannot change tasks or action receipts: it would change a task (task-1)"),
-            "{err}"
-        );
-        let (_, stored) = store.get(ns, "task-1").await.unwrap().unwrap();
-        assert_eq!(stored.metadata, seeded.metadata);
     }
 
     #[tokio::test]

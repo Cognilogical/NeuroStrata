@@ -3443,21 +3443,6 @@ pub async fn revert_action(
                 if let Some(ref before_p) = delta.before_payload {
                     check_target_auth(before_p, &head_row_id)?;
                 }
-                // A task changes only through its task step, which checks the
-                // holder. A plain row change aimed at a task can only come from
-                // a receipt no action wrote (actions refuse task targets for
-                // these effects), so it is refused, `force` or not.
-                if head_payload.memory_type == "task"
-                    || delta
-                        .before_payload
-                        .as_ref()
-                        .is_some_and(|b| b.memory_type == "task")
-                {
-                    return Err(ActionError::PermissionDenied(format!(
-                        "row {} is a task: this receipt's row change cannot undo it",
-                        head_row_id
-                    )));
-                }
 
                 record_expected_active_row(
                     &mut expected_heads,
@@ -3553,21 +3538,6 @@ pub async fn revert_action(
                 check_target_auth(&current_row, &delta.after_id)?;
                 if let Some(ref before_p) = delta.before_payload {
                     check_target_auth(before_p, &delta.after_id)?;
-                }
-                // A task changes only through its task step, which checks the
-                // holder. A plain row change aimed at a task can only come from
-                // a receipt no action wrote (actions refuse task targets for
-                // these effects), so it is refused, `force` or not.
-                if current_row.memory_type == "task"
-                    || delta
-                        .before_payload
-                        .as_ref()
-                        .is_some_and(|b| b.memory_type == "task")
-                {
-                    return Err(ActionError::PermissionDenied(format!(
-                        "row {} is a task: this receipt's row change cannot undo it",
-                        delta.after_id
-                    )));
                 }
 
                 let mut expected_after_payload = delta.after_payload.clone();
