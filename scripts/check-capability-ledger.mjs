@@ -400,7 +400,9 @@ function resolveBase(root, baseArg) {
   if (up.status === 0 && up.stdout.trim()) return up.stdout.trim()
   const om = git(['rev-parse', '--verify', 'origin/main'], root)
   if (om.status === 0) return 'origin/main'
-  return 'HEAD^'
+  const prev = git(['rev-parse', '--verify', 'HEAD^'], root)
+  if (prev.status === 0) return 'HEAD^'
+  return 'HEAD'
 }
 export function parseReleaseNoteDiff(diffText) {
   const items = []
@@ -640,6 +642,106 @@ function validateReleaseNotes(root, base, head, knownIds) {
   return { errors, governed: items.length }
 }
 
+function witnessKey(runner, target, testName) {
+  return JSON.stringify([runner, target, testName])
+}
+
+function runWitness(root, capability, kind, testName) {
+  const w = capability.witness
+  const runner = w.runner
+  const target = w.target
+  let cmd
+  let args
+  if (runner === 'rust-bin') {
+    cmd = 'cargo'
+    args = [
+      'test',
+      '--bin',
+      target,
+      testName,
+      '--',
+      '--exact',
+      '--test-threads=1'
+    ]
+  } else if (runner === 'node-test') {
+    cmd = 'npm'
+    args = ['--prefix', target, 'test', '--', '--test-name-pattern', testName]
+  } else {
+    console.error(err(CAPABILITIES_FILE, `unknown witness runner: ${runner}`))
+    process.exit(1)
+  }
+  console.error(
+    `capability-ledger: witness capability=${capability.id} kind=${kind} test=${testName}`
+  )
+  const r = spawnSync(cmd, args, { cwd: root, encoding: 'utf8' })
+  const out = (r.stdout || '') + (r.stderr || '')
+  if (r.error) {
+    console.error(
+      err(
+        CAPABILITIES_FILE,
+        `capability ${capability.id} test ${testName} failed to start: ${r.error.message}`
+      )
+    )
+    if (out) console.error(out)
+    process.exit(1)
+  }
+  if (r.status !== 0) {
+    console.error(
+      err(
+        CAPABILITIES_FILE,
+        `capability ${capability.id} test ${testName} failed (exit ${r.status})`
+      )
+    )
+    if (out) console.error(out)
+    process.exit(1)
+  }
+  if (out) process.stderr.write(out)
+}
+
+function cmdWitness(args) {
+  const root = path.resolve(getArg(args, '--root', '.'))
+  const ledgerRes = loadLedger(root)
+  if (!ledgerRes.ok) {
+    for (const e of ledgerRes.errors) console.error(e)
+    process.exit(1)
+  }
+  // full validation first (fail closed)
+  const head = getArg(args, '--head', 'HEAD')
+  const baseArg = getArg(args, '--base', null)
+  const base = resolveBase(root, baseArg)
+  const allErrors = []
+  const ledger = ledgerRes.value
+  allErrors.push(...collectAnchorErrors(ledger, root))
+  allErrors.push(...collectWitnessErrors(ledger, root))
+  allErrors.push(...collectDocErrors(ledger, root))
+  allErrors.push(...collectMutationErrors(ledger, root))
+  const knownIds = new Set((ledger.capabilities || []).map((c) => c.id))
+  const rn = validateReleaseNotes(root, base, head, knownIds)
+  allErrors.push(...rn.errors)
+  if (allErrors.length > 0) {
+    for (const e of allErrors) console.error(e)
+    process.exit(1)
+  }
+
+  const seen = new Set()
+  for (const cap of ledger.capabilities) {
+    const w = cap.witness
+    const k = witnessKey(w.runner, w.target, w.test)
+    if (!seen.has(k)) {
+      seen.add(k)
+      runWitness(root, cap, 'witness', w.test)
+    }
+    if (cap.persistence && cap.persistence.probe_test) {
+      const pk = witnessKey(w.runner, w.target, cap.persistence.probe_test)
+      if (!seen.has(pk)) {
+        seen.add(pk)
+        runWitness(root, cap, 'persistence', cap.persistence.probe_test)
+      }
+    }
+  }
+  console.log(`capability-ledger: witness ok (${seen.size} run(s))`)
+}
+
 function cmdValidate(args) {
   const root = path.resolve(getArg(args, '--root', '.'))
   const head = getArg(args, '--head', 'HEAD')
@@ -686,7 +788,7 @@ function getArg(args, name, def) {
 
 function usage() {
   console.error(
-    'usage: check-capability-ledger.mjs validate [--root <dir>] [--base <sha>] [--head <ref>]'
+    'usage: check-capability-ledger.mjs <validate|witness> [--root <dir>] [--base <sha>] [--head <ref>]'
   )
 }
 
@@ -694,6 +796,10 @@ export async function main(argv = process.argv.slice(2)) {
   const [cmd, ...rest] = argv
   if (cmd === 'validate') {
     cmdValidate(rest)
+    return
+  }
+  if (cmd === 'witness') {
+    cmdWitness(rest)
     return
   }
   console.error(`capability-ledger: unknown command: ${cmd ?? ''}`)

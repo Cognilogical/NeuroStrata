@@ -297,7 +297,7 @@ test('mutation patch that does not apply fails', () => {
 test('unknown subcommands fail closed', () => {
   const repo = mkrepo()
   writeFixtureRepo(repo)
-  for (const cmd of ['witness', 'mutate', 'nope']) {
+  for (const cmd of ['mutate', 'nope']) {
     const r = run(
       [cmd, '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
       repo.dir
@@ -317,4 +317,118 @@ test('no governed changes returns explicit zero result', () => {
   )
   assert.equal(r.status, 0, r.stderr + r.stdout)
   assert.match(r.stdout + r.stderr, /governed changes: 0/)
+})
+
+test('witness runs rust and node commands from typed fields', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  // fake cargo/npm that record args
+  const bin = path.join(repo.dir, 'bin')
+  fs.mkdirSync(bin)
+  fs.writeFileSync(
+    path.join(bin, 'cargo'),
+    '#!/usr/bin/env bash\necho "$@" >> "$FAKE_LOG"\nexit 0\n'
+  )
+  fs.writeFileSync(
+    path.join(bin, 'npm'),
+    '#!/usr/bin/env bash\necho "$@" >> "$FAKE_LOG"\nexit 0\n'
+  )
+  fs.chmodSync(path.join(bin, 'cargo'), 0o755)
+  fs.chmodSync(path.join(bin, 'npm'), 0o755)
+  const log = path.join(repo.dir, 'fake.log')
+  const res = spawnSync(process.execPath, [script, 'witness', '--root', '.'], {
+    cwd: repo.dir,
+    encoding: 'utf8',
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FAKE_LOG: log }
+  })
+  assert.equal(res.status, 0, res.stderr + res.stdout)
+  const logged = fs.readFileSync(log, 'utf8')
+  assert.match(
+    logged,
+    /test --bin demo t::it_works -- --exact --test-threads=1/
+  )
+})
+
+test('witness runs node command from typed fields', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  const ledger = baseLedger()
+  ledger.capabilities[0].witness = {
+    runner: 'node-test',
+    target: 'web-ui',
+    test: 'cap fixture'
+  }
+  ledger.capabilities[0].persistence = null
+  fs.mkdirSync(path.join(repo.dir, 'web-ui'), { recursive: true })
+  writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)
+  repo.runGit('add', '.')
+  repo.runGit('commit', '-m', 'node')
+  const bin = path.join(repo.dir, 'bin')
+  fs.mkdirSync(bin)
+  fs.writeFileSync(
+    path.join(bin, 'cargo'),
+    '#!/usr/bin/env bash\necho "$@" >> "$FAKE_LOG"\nexit 0\n'
+  )
+  fs.writeFileSync(
+    path.join(bin, 'npm'),
+    '#!/usr/bin/env bash\necho "$@" >> "$FAKE_LOG"\nexit 0\n'
+  )
+  fs.chmodSync(path.join(bin, 'cargo'), 0o755)
+  fs.chmodSync(path.join(bin, 'npm'), 0o755)
+  const log = path.join(repo.dir, 'fake.log')
+  const res = spawnSync(process.execPath, [script, 'witness', '--root', '.'], {
+    cwd: repo.dir,
+    encoding: 'utf8',
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FAKE_LOG: log }
+  })
+  assert.equal(res.status, 0, res.stderr + res.stdout)
+  const logged = fs.readFileSync(log, 'utf8')
+  assert.match(
+    logged,
+    /--prefix web-ui test -- --test-name-pattern cap fixture/
+  )
+})
+
+test('failing witness reports capability id and test name', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  const bin = path.join(repo.dir, 'bin')
+  fs.mkdirSync(bin)
+  fs.writeFileSync(
+    path.join(bin, 'cargo'),
+    '#!/usr/bin/env bash\necho "FAIL BOOM" >&2\nexit 1\n'
+  )
+  fs.chmodSync(path.join(bin, 'cargo'), 0o755)
+  const res = spawnSync(process.execPath, [script, 'witness', '--root', '.'], {
+    cwd: repo.dir,
+    encoding: 'utf8',
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }
+  })
+  assert.notEqual(res.status, 0)
+  const out = res.stderr + res.stdout
+  assert.match(out, /fixture-memory-roundtrip/)
+  assert.match(out, /t::it_works/)
+})
+
+test('witness dedupes identical runs across witness and persistence probe', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  const bin = path.join(repo.dir, 'bin')
+  fs.mkdirSync(bin)
+  fs.writeFileSync(
+    path.join(bin, 'cargo'),
+    '#!/usr/bin/env bash\necho "$@" >> "$FAKE_LOG"\nexit 0\n'
+  )
+  fs.chmodSync(path.join(bin, 'cargo'), 0o755)
+  const log = path.join(repo.dir, 'fake.log')
+  const res = spawnSync(process.execPath, [script, 'witness', '--root', '.'], {
+    cwd: repo.dir,
+    encoding: 'utf8',
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FAKE_LOG: log }
+  })
+  assert.equal(res.status, 0, res.stderr + res.stdout)
+  const logged = fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean)
+  // witness and persistence.probe_test are identical in fixture -> one run
+  assert.equal(logged.length, 1)
+  assert.match(logged[0], /--bin demo t::it_works -- --exact --test-threads=1/)
 })
