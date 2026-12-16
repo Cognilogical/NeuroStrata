@@ -13075,6 +13075,42 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     assert.ok(line.includes('neurostrata_get_snapshot for the rest'))
   })
 
+  it('caps the manifest by UTF-8 bytes for non-ASCII rule ids', () => {
+    const scope = wsScope(REPO_ROOT)
+    // 100 CJK characters are 100 characters but 300 UTF-8 bytes, so a
+    // character-count cap would overshoot the byte contract by 3x.
+    const multibyte = '规则'.repeat(50)
+    const roots = Array.from({ length: 8 }, (_, i) =>
+      wsNode(`rule:${multibyte}-${i}`, 'golden_rule', {
+        summary: 's'.repeat(512)
+      })
+    )
+    const tier0 = renderWorkingSetTier0Prefix(wsState(scope, { roots }), {
+      namespace: scope.namespace
+    })
+    const line = tier0.text
+      .split('\n')
+      .find((entry) => entry.includes('Not Shown'))
+    assert.ok(line, tier0.text)
+    const ids = line.slice(
+      line.indexOf('| ids:') + 6,
+      line.indexOf(' | expand:')
+    )
+    assert.ok(
+      Buffer.byteLength(ids) <= GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES,
+      `${Buffer.byteLength(ids)} bytes`
+    )
+    assert.equal(
+      Buffer.from(ids, 'utf8').toString('utf8'),
+      ids,
+      'a capped manifest never splits a UTF-8 character'
+    )
+    assert.ok(ids.includes('规则'), ids)
+    assert.ok(ids.endsWith('...'), ids)
+    // One 306-byte id is all the cap holds; a character-count cap would fit two.
+    assert.equal(ids.slice(0, -4).split(',').length, 1, ids)
+  })
+
   it('escapes the manifest delimiters in a literal rule id', () => {
     const scope = wsScope(REPO_ROOT)
     const crafted = 'rule:a,b|c%d'
@@ -13125,41 +13161,67 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     assert.ok(line.includes('neurostrata_get_snapshot for the rest'), line)
   })
 
-  it('keeps the handoff when the delta falls back under a tight budget', () => {
+  it('keeps the handoff when a near-cap tier 0 forces the delta fallback', () => {
     const scope = wsScope(REPO_ROOT)
+    // Six whole 512-byte Golden Rules fill tier 0 to near its 3,072-byte cap,
+    // so the delta budget is the remaining ~1,000 bytes and the fallback is
+    // reached with a real rule set, not an empty tier 0.
+    const rules = Array.from({ length: 6 }, (_, i) =>
+      wsNode(`rule:near-${i}`, 'golden_rule', { summary: 'g'.repeat(512) })
+    )
     const state = wsState(scope, {
-      roots: [wsNode('file:src/a.ts', 'file', { path: 'src/a.ts' })]
+      epoch: 4294967295,
+      turn_seq: 4294967295,
+      roots: [...rules, wsNode('file:src/a.ts', 'file', { path: 'src/a.ts' })]
     })
     const parent = {
       namespace: 'n'.repeat(128),
       task_id: 't'.repeat(128),
       status: 'in_progress',
-      handoff_note: '%'.repeat(2000)
+      handoff_note: 'h'.repeat(2000)
     }
-    const delta = renderWorkingSetDeltaFrame(state, parent, {
-      omitImmortalRules: true,
-      maxBytes: 700
-    })
-    assert.ok(delta.usedBytes <= 700)
-    const line = delta.text
-      .split('\n')
-      .find((entry) => entry.startsWith('[NeuroStrata Handoff] '))
-    assert.ok(line, 'the fallback must keep the handoff, not drop it')
-    const payload = line.slice('[NeuroStrata Handoff] '.length)
-    assert.ok(Buffer.byteLength(payload) > 0)
-    assert.ok(!/%[0-9A-F]?$/u.test(payload), 'no partial escape')
-    // The production shape (no maxBytes) still gives the handoff its 512-byte
-    // share next to a near-cap tier 0.
+    const tier0 = renderWorkingSetTier0Prefix(state, parent)
+    assert.equal(tier0.rulesLeftOut, true)
+    assert.ok(tier0.usedBytes > WORKING_SET_TIER0_MAX_BYTES - 512)
     const production = renderWorkingSetDeltaFrame(state, parent, {
       omitImmortalRules: true
     })
-    assert.ok(production.text.includes('[NeuroStrata Handoff] '))
     assert.ok(production.usedBytes <= WORKING_SET_MAX_FRAME_BYTES)
-    assert.ok(
-      renderWorkingSetTier0Prefix(state, parent).usedBytes +
-        production.usedBytes <=
-        WORKING_SET_MAX_FRAME_BYTES
+    assert.ok(production.text.endsWith(`${WORKING_SET_FRAME_CLOSE}\n`))
+    const line = production.text
+      .split('\n')
+      .find((entry) => entry.startsWith('[NeuroStrata Handoff] '))
+    assert.ok(line, 'the handoff survives next to a near-cap tier 0')
+    assert.equal(
+      Buffer.byteLength(line.slice('[NeuroStrata Handoff] '.length)),
+      WORKING_SET_SUMMARY_MAX_BYTES
     )
+    // The same fixture under a budget below the fixed frame runs the oversize
+    // fallback: the handoff is kept, clamped, and the frame close survives.
+    const noCandidates = renderWorkingSetDeltaFrame(
+      { ...state, roots: rules },
+      parent,
+      { omitImmortalRules: true }
+    )
+    const tightBudget = noCandidates.usedBytes - 40
+    const tight = renderWorkingSetDeltaFrame(state, parent, {
+      omitImmortalRules: true,
+      maxBytes: tightBudget
+    })
+    assert.ok(tight.usedBytes <= tightBudget)
+    assert.equal(tight.usedBytes, tightBudget)
+    assert.ok(
+      !tight.text.includes('[Root] '),
+      'the fallback drops working lines'
+    )
+    assert.ok(tight.text.endsWith(`${WORKING_SET_FRAME_CLOSE}\n`))
+    const kept = tight.text
+      .split('\n')
+      .find((entry) => entry.startsWith('[NeuroStrata Handoff] '))
+    assert.ok(kept, 'the fallback must keep the handoff, not drop it')
+    const payload = kept.slice('[NeuroStrata Handoff] '.length)
+    assert.equal(Buffer.byteLength(payload), WORKING_SET_SUMMARY_MAX_BYTES - 40)
+    assert.ok(!/%[0-9A-F]?$/u.test(payload), 'no partial escape')
   })
 
   it('caps the oversize-fallback handoff at its 512-byte contract', () => {
@@ -13230,6 +13292,20 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     )
     assert.ok(plain.text.includes(`Namespace: ${'n'.repeat(128)}`), plain.text)
     assert.ok(plain.text.includes(`Active Task: ${'t'.repeat(128)}`))
+    // The room <= 0 boundary a tight budget can still reach: no handoff, but
+    // the frame close is never cut and nothing is emitted past the budget.
+    const fixed = renderWorkingSetDeltaFrame(
+      state,
+      { ...parent, handoff_note: '' },
+      { omitImmortalRules: true }
+    ).usedBytes
+    const tight = renderWorkingSetDeltaFrame(state, parent, {
+      omitImmortalRules: true,
+      maxBytes: fixed + '[NeuroStrata Handoff] '.length - 1
+    })
+    assert.equal(tight.usedBytes, fixed)
+    assert.ok(!tight.text.includes('[NeuroStrata Handoff]'))
+    assert.ok(tight.text.endsWith(`${WORKING_SET_FRAME_CLOSE}\n`))
   })
 
   it('builds the not-shown reserve as a view, not a per-rule suffix copy', () => {
@@ -13307,39 +13383,48 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     )
   })
 
-  it('charges the full frame close once, so a line that exactly fits is kept', () => {
+  it('charges the frame close once, so an exactly-fitting stub line is kept', () => {
     const scope = wsScope(REPO_ROOT)
     const parent = {
       namespace: scope.namespace,
       task_id: 'task-5',
       status: 'in_progress'
     }
-    // With no candidates the frame is exactly its fixed furniture: header,
-    // handoff, headings and the close. What is left is the whole room a
-    // candidate may use, close included.
-    const empty = renderWorkingSetFrame(wsState(scope), parent)
-    const target = WORKING_SET_MAX_FRAME_BYTES - empty.usedBytes
-    // An evicted stub renders as `[Stub] <pointer>\n`, so pad the pointer to
-    // make that line exactly the remaining room.
+    // A stub wsValidateStub accepts: the pointer sits at its 192-byte cap and
+    // byte_cost is exactly the rendered line.
+    const pointer = 'p'.repeat(WORKING_SET_STUB_MAX_BYTES)
     const stub = {
       id: 'mem:exact',
       kind: 'memory',
-      pointer: 'p'.repeat(target - Buffer.byteLength('[Stub] \n')),
-      byte_cost: 0,
+      pointer,
+      byte_cost: Buffer.byteLength(`${pointer}\n`),
       last_touched_turn: 0,
       governing_ids: []
     }
     const state = wsState(scope, { evicted_stubs: [stub] })
     const frame = renderWorkingSetFrame(state, parent)
-    assert.equal(
-      frame.usedBytes,
-      WORKING_SET_MAX_FRAME_BYTES,
-      'the exact-fit stub must fill the frame to the cap'
-    )
+    assert.ok(frame.text.includes(`[Stub] ${pointer}`))
+    // The exact-fit boundary: one byte less than the rendered frame defers
+    // the stub, the frame's own size keeps it. A second close charge would
+    // push the exactly-fitting line out.
+    const delta = renderWorkingSetDeltaFrame(state, parent, {
+      omitImmortalRules: true
+    })
+    assert.ok(delta.text.includes(`[Stub] ${pointer}`))
+    const exact = renderWorkingSetDeltaFrame(state, parent, {
+      omitImmortalRules: true,
+      maxBytes: delta.usedBytes
+    })
+    assert.equal(exact.usedBytes, delta.usedBytes)
     assert.ok(
-      frame.text.includes('[Stub] '),
-      'a candidate that exactly fits the frame must not be deferred by a second close charge'
+      exact.text.includes(`[Stub] ${pointer}`),
+      'a candidate that exactly fits the budget must not be deferred by a second close charge'
     )
+    const short = renderWorkingSetDeltaFrame(state, parent, {
+      omitImmortalRules: true,
+      maxBytes: delta.usedBytes - 1
+    })
+    assert.ok(!short.text.includes('[Stub] '), 'one byte less defers it')
   })
 
   it('renders a deterministic bounded compaction summary', async () => {
