@@ -6839,7 +6839,9 @@ export async function resolveActiveTaskFromDaemon(namespace, preferredTaskId,
 // row's prompt block with a search per in-progress task, which outlasts the
 // request limit when many tasks are in progress; the pre-edit guard does not
 // read the block. Nothing is cached then, so a later subagent call asks again.
-withPromptInjection = true) {
+// Required, not defaulted: every caller states whether it wants the block,
+// so the type checker, not a textual count, enumerates them.
+withPromptInjection) {
     if (!mcpClient) {
         return {
             taskId: activeTaskId,
@@ -6972,8 +6974,10 @@ withPromptInjection = true) {
                 taskId: preferredTaskId ?? taskId ?? null,
                 sessionId: sessionId ?? activeSessionId,
                 promptInjection: effectiveInjection,
+                // A whitespace-only block is not available: the launch guard
+                // requires a non-empty trimmed block, so the state must agree.
                 promptInjectionState: withPromptInjection
-                    ? effectiveInjection
+                    ? effectiveInjection?.trim()
                         ? 'available'
                         : 'missing'
                     : 'not_requested'
@@ -7036,12 +7040,12 @@ export async function enrichAndInjectSubagentPrompt(target, namespace, taskId) {
     let effectiveTaskId = taskId ?? null;
     let injection = null;
     if (!effectiveTaskId) {
-        const resolved = await resolveActiveTaskFromDaemon(namespace);
+        const resolved = await resolveActiveTaskFromDaemon(namespace, null, true);
         effectiveTaskId = resolved.taskId;
         injection = resolved.promptInjection;
     }
     else if (!cachedTaskInjection.has(effectiveTaskId)) {
-        const resolved = await resolveActiveTaskFromDaemon(namespace, effectiveTaskId);
+        const resolved = await resolveActiveTaskFromDaemon(namespace, effectiveTaskId, true);
         injection =
             cachedTaskInjection.get(effectiveTaskId) ??
                 resolved.promptInjection ??
@@ -7130,6 +7134,19 @@ export async function guardSubagentPromptInjection(targets, namespace, taskId) {
     const resolved = await resolveSubagentPromptInjection(namespace, taskId);
     if (!resolved.ok)
         return resolved;
+    // A marker alone proves nothing: the current block itself must be in the
+    // prompt. A marker-only prompt (stale, carried over, or spoofed) denies
+    // the launch instead of passing on the strength of the heading.
+    for (const target of promptTargets) {
+        const prompt = target.prompt;
+        if (prompt.includes(SUBAGENT_CONTEXT_MARKER) &&
+            !prompt.includes(resolved.injection)) {
+            return {
+                ok: false,
+                reason: 'the prompt already carries the NeuroStrata subagent marker but not the current Golden Rules block; refresh the prompt before launching a subagent'
+            };
+        }
+    }
     for (const target of unmarked) {
         injectSubagentPrompt(target, namespace, resolved.taskId, await collectSubagentExtraContext(target.prompt, namespace, resolved.injection), {
             agentId: resolveSubagentAgentId(target),

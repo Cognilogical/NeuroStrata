@@ -388,15 +388,24 @@ function createMockDaemonServer({
                             ]
                           : taskListMode === 'empty'
                             ? []
-                            : (returnTask ?? [
-                                {
-                                  id: 'task-d1',
-                                  session_id: 'sess-d1',
-                                  status: 'in_progress',
-                                  subagent_prompt_injection:
-                                    '### Injected daemon context'
-                                }
-                              ])
+                            : taskListMode === 'whitespace-injection'
+                              ? [
+                                  {
+                                    id: 'task-d1',
+                                    session_id: 'sess-d1',
+                                    status: 'in_progress',
+                                    subagent_prompt_injection: '  \n  '
+                                  }
+                                ]
+                              : (returnTask ?? [
+                                  {
+                                    id: 'task-d1',
+                                    session_id: 'sess-d1',
+                                    status: 'in_progress',
+                                    subagent_prompt_injection:
+                                      '### Injected daemon context'
+                                  }
+                                ])
                     })
             respond({ content: [{ type: 'text', text }] })
             return
@@ -1440,7 +1449,7 @@ describe('handleHookEvent / handleClaudeHookEvent alias', () => {
 describe('resolveActiveTaskFromDaemon', () => {
   it('returns nulls without an MCP client (fail-soft)', async () => {
     resetClientForTesting()
-    const res = await resolveActiveTaskFromDaemon('ns')
+    const res = await resolveActiveTaskFromDaemon('ns', null, true)
     assert.equal(res.taskId, null)
     assert.equal(res.sessionId, null)
     assert.equal(res.promptInjection, null)
@@ -1470,7 +1479,7 @@ describe('resolveActiveTaskFromDaemon', () => {
         hooks: {}
       }
       await initialize(ctx)
-      const res = await resolveActiveTaskFromDaemon('ns')
+      const res = await resolveActiveTaskFromDaemon('ns', null, true)
       assert.equal(res.taskId, 'task-d1')
       assert.equal(res.sessionId, 'sess-d1')
       assert.equal(res.promptInjection, '### Injected daemon context')
@@ -1646,8 +1655,9 @@ describe('resolveActiveTaskFromDaemon', () => {
       }
     }
 
-    // Every explicit caller is listed above; the strict resolver adds one more
-    // call site (it always requests the block). A new one needs a case above.
+    // The required flag is the real guard: TypeScript refuses a call that
+    // omits it, so a new or dynamic call site cannot bypass the enumeration
+    // above. These textual counts are a census, not the guard.
     const sites = readdirSync(join(REPO_ROOT, 'plugins'))
       .flatMap((dir) =>
         ['index.ts', 'cli-hook.mjs'].map((f) =>
@@ -1668,6 +1678,11 @@ describe('resolveActiveTaskFromDaemon', () => {
     )
     const lookups = source.match(/await resolveActiveTaskFromDaemon\(/g) ?? []
     assert.equal(lookups.length, 5)
+    assert.doesNotMatch(
+      source,
+      /withPromptInjection\s*=/,
+      'the block flag must have no default, so the type checker enumerates every caller'
+    )
   })
 })
 
@@ -1698,7 +1713,12 @@ describe('subagent launch fails closed without the Golden Rules', () => {
       'missing-injection',
       /no subagent prompt injection/i
     ],
-    ['no in-progress task', 'empty', /no subagent prompt injection/i]
+    ['no in-progress task', 'empty', /no subagent prompt injection/i],
+    [
+      'whitespace-only block',
+      'whitespace-injection',
+      /no subagent prompt injection/i
+    ]
   ]
 
   for (const [label, taskListMode, reason] of denialCases) {
@@ -1780,7 +1800,10 @@ describe('subagent launch fails closed without the Golden Rules', () => {
     const { server, url, counters } = await createMockDaemonServer()
     try {
       await start(url)
-      const target = { prompt: markedPrompt() }
+      // Marked AND carrying the current block: validated, left alone.
+      const target = {
+        prompt: `${markedPrompt()}\n### Injected daemon context`
+      }
       const out = await handleHookEvent({
         hook_event_name: 'PreToolUse',
         tool_name: 'Task',
@@ -1793,7 +1816,40 @@ describe('subagent launch fails closed without the Golden Rules', () => {
         1,
         'an already marked prompt must not get a second block'
       )
-      assert.equal(target.prompt.includes('### Injected daemon context'), false)
+      assert.ok(
+        target.prompt.includes('### Injected daemon context'),
+        'the block already present is the daemon block that was validated'
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('PreToolUse subagent denies a marker-only prompt even when the daemon is healthy', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    try {
+      await start(url)
+      // Marker from a stale, carried-over, or spoofed prompt: the daemon
+      // block is available but is not in this prompt, so the marker alone
+      // must not pass the launch.
+      const target = { prompt: markedPrompt() }
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Task',
+        tool_input: target
+      })
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+      assert.match(
+        out.hookSpecificOutput.permissionDecisionReason,
+        /marker but not the current Golden Rules/
+      )
+      assert.equal(counters.taskListArgs[0].include_prompt_injection, true)
+      assert.equal(
+        target.prompt,
+        markedPrompt(),
+        'a denial leaves the prompt alone'
+      )
     } finally {
       server.close()
       resetModuleState()
@@ -2108,7 +2164,7 @@ describe('enrichAndInjectSubagentPrompt', () => {
       }
       await initialize(ctx)
       // Prime the cache via resolveActiveTaskFromDaemon.
-      await resolveActiveTaskFromDaemon('ns')
+      await resolveActiveTaskFromDaemon('ns', null, true)
       const callsBefore = counters.taskList
       const target = { prompt: 'hello' }
       const changed = await enrichAndInjectSubagentPrompt(
@@ -6176,7 +6232,7 @@ describe('round-7: memory mutation tools clear caches while preserving activeTas
       )
 
       // Prime the cache via resolveActiveTaskFromDaemon
-      await resolveActiveTaskFromDaemon('r7-ns')
+      await resolveActiveTaskFromDaemon('r7-ns', null, true)
       assert.ok(
         cachedTaskInjection.has('task-1'),
         'cachedTaskInjection should have task-1'
@@ -6247,7 +6303,7 @@ describe('round-7: memory mutation tools clear caches while preserving activeTas
       )
 
       // Prime the cache via resolveActiveTaskFromDaemon
-      await resolveActiveTaskFromDaemon('r7-ns')
+      await resolveActiveTaskFromDaemon('r7-ns', null, true)
       assert.ok(
         cachedTaskInjection.has('task-1'),
         'cachedTaskInjection should have task-1'
@@ -6319,7 +6375,7 @@ describe('round-6: task_update title invalidation, AST summary formatting, dev s
       await initialize(ctx)
 
       // Prime the cache via resolveActiveTaskFromDaemon
-      await resolveActiveTaskFromDaemon('r6-ns')
+      await resolveActiveTaskFromDaemon('r6-ns', null, true)
       assert.equal(
         cachedTaskInjection.get('task-update-title'),
         '### Original daemon injection'
@@ -8603,7 +8659,7 @@ describe('resolveActiveTaskFromDaemon session/worktree scoping', () => {
     ]
     await withDaemon(tasks, async () => {
       await seedSession('ses-mine')
-      const res = await resolveActiveTaskFromDaemon('scope-ns')
+      const res = await resolveActiveTaskFromDaemon('scope-ns', null, true)
       assert.equal(res.taskId, 'exact', 'session+worktree exact match wins')
       assert.equal(res.promptInjection, 'EXACT')
       assert.equal(getTrackingState().activeSessionId, 'ses-mine')
@@ -8633,7 +8689,7 @@ describe('resolveActiveTaskFromDaemon session/worktree scoping', () => {
     ]
     await withDaemon(tasks, async () => {
       await seedSession('ses-mine')
-      const res = await resolveActiveTaskFromDaemon('scope-ns')
+      const res = await resolveActiveTaskFromDaemon('scope-ns', null, true)
       assert.equal(
         res.taskId,
         'same-session',
@@ -8666,7 +8722,7 @@ describe('resolveActiveTaskFromDaemon session/worktree scoping', () => {
     ]
     await withDaemon(tasks, async () => {
       await seedSession('ses-mine')
-      const res = await resolveActiveTaskFromDaemon('scope-ns')
+      const res = await resolveActiveTaskFromDaemon('scope-ns', null, true)
       assert.equal(
         res.taskId,
         'mine-redacted',
@@ -8688,7 +8744,7 @@ describe('resolveActiveTaskFromDaemon session/worktree scoping', () => {
     ]
     await withDaemon(tasks, async () => {
       await seedSession('ses-mine')
-      await resolveActiveTaskFromDaemon('scope-ns')
+      await resolveActiveTaskFromDaemon('scope-ns', null, true)
       assert.equal(
         getTrackingState().activeSessionId,
         'ses-mine',
@@ -8715,7 +8771,11 @@ describe('resolveActiveTaskFromDaemon session/worktree scoping', () => {
     ]
     await withDaemon(tasks, async () => {
       await seedSession('ses-mine')
-      const res = await resolveActiveTaskFromDaemon('scope-ns', 'preferred')
+      const res = await resolveActiveTaskFromDaemon(
+        'scope-ns',
+        'preferred',
+        true
+      )
       assert.equal(res.taskId, 'preferred')
       assert.equal(res.sessionId, 'ses-preferred')
       assert.equal(
