@@ -619,7 +619,7 @@ pub fn seen_at_due(claim: &Claim, now: i64) -> bool {
         // repair is not a revival: a future-dated `SessionEnded` still
         // fails [`revive_due`]'s `0..=` age range and is refused. (A
         // missing or unreadable stamp is likewise due at once.)
-        .is_none_or(|age| age < 0 || age >= SEEN_AT_REFRESH_SECS)
+        .is_none_or(|age| !(0..SEEN_AT_REFRESH_SECS).contains(&age))
 }
 
 /// Relation of the caller's session to the holder; the agent id is ignored so
@@ -1677,6 +1677,11 @@ mod tests {
             "src/synaptic_mesh/attention.rs",
             r#"arguments.get("session_id")"#,
             "tool arguments of a recorded MCP call",
+        ),
+        (
+            "src/task/mod.rs",
+            r#"args.get("assignee")"#,
+            "tool arguments (task_list's assignee filter), not a task row",
         ),
         (
             "src/task/mod.rs",
