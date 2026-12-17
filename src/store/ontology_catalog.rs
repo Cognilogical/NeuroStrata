@@ -5,7 +5,7 @@
 //! memory rows.
 
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::domain::validate_namespace;
@@ -436,6 +436,225 @@ pub fn managed_projection_transition(
         transition.writes.push(write);
     }
     Ok(transition)
+}
+
+/// The managed-graph transition for one row write inside a batch.
+///
+/// Differs from [`managed_projection_transition`] in one way: a post-image
+/// that is no longer active (retired, superseded, archived, conflicting) owns
+/// no projection. Re-projecting the retired document would resurrect a graph
+/// the row no longer authorizes, so the pre-image's graphs are removed
+/// instead. An active post-image keeps the plain replacement semantics.
+pub fn managed_batch_row_transition(
+    namespace: &str,
+    effective_id: &str,
+    pre: Option<&MemoryPayload>,
+    post: &MemoryPayload,
+    active_post: bool,
+) -> Result<ManagedProjectionTransition, OntologyCatalogError> {
+    if active_post {
+        return managed_projection_transition(namespace, effective_id, pre, post);
+    }
+    let drops = match pre {
+        Some(pre) => {
+            managed_source_graphs(namespace, effective_id, &pre.memory_type, &pre.metadata)?
+        }
+        None => Vec::new(),
+    };
+    Ok(ManagedProjectionTransition {
+        drops,
+        writes: Vec::new(),
+    })
+}
+
+/// The final managed-graph changes of a multi-row batch: graphs to remove and
+/// graphs to project, the latter in dependency order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManagedBatchProjection {
+    pub drops: Vec<ManagedOntologyGraphId>,
+    pub writes: Vec<ManagedProjectionWrite>,
+}
+
+/// Folds row transitions into one batch plan.
+///
+/// Rows are applied in write order, so the last row that names a graph wins:
+/// a graph written and then retired is dropped, one retired and then recreated
+/// is written with its newest document. One graph therefore never appears in
+/// both the drop and the write set.
+#[derive(Debug, Default)]
+pub struct ManagedBatchAccumulator {
+    slots: BTreeMap<String, (ManagedOntologyGraphId, Option<ManagedProjectionWrite>)>,
+}
+
+impl ManagedBatchAccumulator {
+    pub fn apply(&mut self, transition: ManagedProjectionTransition) {
+        for graph in transition.drops {
+            self.slots
+                .insert(graph.graph_iri().to_string(), (graph, None));
+        }
+        for write in transition.writes {
+            self.slots.insert(
+                write.graph.graph_iri().to_string(),
+                (write.graph.clone(), Some(write)),
+            );
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Finish the plan: split last-wins slots into drops and writes, then order
+    /// the writes so every intra-batch import comes after the graph it names.
+    ///
+    /// `registered` maps every catalog identity (graph IRI and ontology IRI) to
+    /// the graph IRI that owns it. An import satisfied only by a graph this
+    /// same plan removes fails closed instead of projecting a dangling import.
+    pub fn finish(
+        self,
+        registered: &BTreeMap<String, String>,
+    ) -> Result<ManagedBatchProjection, OntologyCatalogError> {
+        let mut drops = Vec::new();
+        let mut writes = Vec::new();
+        for (_, (graph, slot)) in self.slots {
+            match slot {
+                Some(write) => writes.push(write),
+                None => drops.push(graph),
+            }
+        }
+        let dropped_graphs: BTreeSet<String> = drops
+            .iter()
+            .map(|graph| graph.graph_iri().to_string())
+            .collect();
+        let dropped: BTreeSet<String> = registered
+            .iter()
+            .filter(|(_, owner)| dropped_graphs.contains(*owner))
+            .map(|(identity, _)| identity.clone())
+            .chain(dropped_graphs.iter().cloned())
+            .collect();
+        let writes = order_batch_projection_writes(writes, registered, &dropped)?;
+        Ok(ManagedBatchProjection { drops, writes })
+    }
+}
+
+/// Order batch ontology writes dependency-first after proving every import
+/// resolves inside the batch or the catalog.
+///
+/// Fails closed on an ambiguous identity (two graphs projecting the same
+/// ontology IRI), a missing import, or an import cycle. Deterministic: ready
+/// graphs are emitted in graph-IRI order.
+fn order_batch_projection_writes(
+    writes: Vec<ManagedProjectionWrite>,
+    registered: &BTreeMap<String, String>,
+    dropped: &BTreeSet<String>,
+) -> Result<Vec<ManagedProjectionWrite>, OntologyCatalogError> {
+    struct Node {
+        write: ManagedProjectionWrite,
+        imports: Vec<String>,
+    }
+
+    // Identity -> graph IRI. An identity is anything an `owl:imports` object
+    // may name and `SchemaGraph::is_named` would match: the graph IRI, the
+    // declared ontology IRI and every `a owl:Ontology` subject.
+    let mut identity_owner: BTreeMap<String, String> = BTreeMap::new();
+    let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
+    for write in writes {
+        let graph = write.graph.graph_iri().to_string();
+        let mut identities = vec![graph.clone()];
+        let mut imports = Vec::new();
+        if let Some(metadata) = &write.ontology {
+            let triples = parse_ontology_source(&write.document)?;
+            imports = effective_imports(metadata, &triples);
+            if let Some(iri) = &metadata.ontology_iri {
+                identities.push(iri.clone());
+            }
+            for triple in &triples {
+                if triple.predicate.as_str() == ontobug::registry::RDF_TYPE {
+                    if let oxrdf::Term::NamedNode(object) = &triple.object {
+                        if object.as_str() == ontobug::registry::owl::ONTOLOGY {
+                            if let oxrdf::NamedOrBlankNode::NamedNode(subject) = &triple.subject {
+                                identities.push(subject.as_str().to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for identity in identities {
+            if let Some(previous) = identity_owner.insert(identity.clone(), graph.clone()) {
+                if previous != graph {
+                    return Err(OntologyCatalogError::new(
+                        "DUPLICATE_ONTOLOGY_IDENTITY",
+                        format!(
+                            "duplicate ontology identity '{identity}' in one batch: graphs <{previous}> and <{graph}> would project the same ontology"
+                        ),
+                    ));
+                }
+            }
+        }
+        nodes.insert(graph, Node { write, imports });
+    }
+
+    let mut dependencies: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (graph, node) in &nodes {
+        let mut required = BTreeSet::new();
+        for import in &node.imports {
+            if let Some(target) = identity_owner.get(import) {
+                required.insert(target.clone());
+            } else if dropped.contains(import)
+                || registered
+                    .get(import)
+                    .is_some_and(|owner| dropped.contains(owner))
+            {
+                return Err(OntologyCatalogError::new(
+                    "MISSING_ONTOLOGY_IMPORT",
+                    format!(
+                        "missing import: ontology graph <{graph}> imports <{import}>, which this batch removes"
+                    ),
+                ));
+            } else if !registered.contains_key(import) {
+                return Err(OntologyCatalogError::new(
+                    "MISSING_ONTOLOGY_IMPORT",
+                    format!(
+                        "missing import: ontology graph <{graph}> imports <{import}>, which is neither registered nor part of this batch"
+                    ),
+                ));
+            }
+        }
+        dependencies.insert(graph.clone(), required);
+    }
+
+    let mut ordered = Vec::with_capacity(nodes.len());
+    let mut emitted: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let ready: Vec<String> = dependencies
+            .iter()
+            .filter(|(_, required)| required.iter().all(|dep| emitted.contains(dep)))
+            .map(|(graph, _)| graph.clone())
+            .collect();
+        if ready.is_empty() {
+            break;
+        }
+        for graph in ready {
+            dependencies.remove(&graph);
+            emitted.insert(graph.clone());
+            ordered.push(nodes.remove(&graph).expect("ready node exists").write);
+        }
+    }
+    if !dependencies.is_empty() {
+        return Err(OntologyCatalogError::new(
+            "ONTOLOGY_IMPORT_CYCLE",
+            format!(
+                "import cycle among ontology graphs {}",
+                dependencies
+                    .keys()
+                    .map(|graph| format!("<{graph}>"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ));
+    }
+    Ok(ordered)
 }
 
 /// The authoritative projection document for an ontology memory row, if the

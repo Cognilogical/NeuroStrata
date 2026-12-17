@@ -10,8 +10,9 @@ use oxrdf::{GraphName, GraphNameRef, NamedNode};
 
 use crate::parser::ingest::{is_unpinned_own_target, split_scoped_id};
 use crate::store::ontology_catalog::{
-    managed_projection_transition, validate_managed_payload, ManagedOntologyGraphId,
-    NamespaceProjectionScope, OntologyMetadata, ONTOLOGY_MEMORY_TYPE,
+    managed_batch_row_transition, managed_projection_transition, validate_managed_payload,
+    ManagedBatchAccumulator, ManagedOntologyGraphId, NamespaceProjectionScope, OntologyMetadata,
+    ONTOLOGY_MEMORY_TYPE,
 };
 use crate::traits::{
     DomainMatchMode, DomainSearchOutcome, GraphMatchKind, GraphRead, MemoryHit, MemoryPayload,
@@ -16970,6 +16971,67 @@ fn ontology_projection_options(metadata: &OntologyMetadata) -> ontobug::AddOptio
     }
 }
 
+/// Test-only instrumentation at the real managed-projection helper: how many
+/// graphs a namespace projected, and in what order. Keyed by the projection
+/// scope's namespace key so concurrently running tests never share a counter.
+/// Production builds compile this out entirely.
+#[cfg(test)]
+pub(crate) mod managed_projection_probe {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    #[derive(Default)]
+    struct Probe {
+        count: AtomicUsize,
+        order: Mutex<Vec<String>>,
+    }
+
+    static PROBES: OnceLock<Mutex<HashMap<String, Arc<Probe>>>> = OnceLock::new();
+
+    fn probe(namespace_key: &str) -> Arc<Probe> {
+        let mut probes = PROBES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .expect("managed projection probe map");
+        Arc::clone(probes.entry(namespace_key.to_string()).or_default())
+    }
+
+    pub(crate) fn record(namespace_key: &str, graph_iri: &str) {
+        let probe = probe(namespace_key);
+        probe.count.fetch_add(1, Ordering::SeqCst);
+        probe
+            .order
+            .lock()
+            .expect("managed projection probe order")
+            .push(graph_iri.to_string());
+    }
+
+    pub(crate) fn count_for_namespace(namespace: &str) -> usize {
+        probe(&ontobug::ladybug::encode_namespace(namespace))
+            .count
+            .load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn order_for_namespace(namespace: &str) -> Vec<String> {
+        probe(&ontobug::ladybug::encode_namespace(namespace))
+            .order
+            .lock()
+            .expect("managed projection probe order")
+            .clone()
+    }
+
+    pub(crate) fn reset(namespace: &str) {
+        let probe = probe(&ontobug::ladybug::encode_namespace(namespace));
+        probe.count.store(0, Ordering::SeqCst);
+        probe
+            .order
+            .lock()
+            .expect("managed projection probe order")
+            .clear();
+    }
+}
+
 /// Drop one managed graph inside the caller's transaction. The test fault is
 /// checked after the drop so a rollback must restore the projection too.
 fn drop_managed_ontology_graph_on_conn(
@@ -17010,6 +17072,8 @@ fn add_managed_ontology_graph_on_conn(
         options,
         scope,
     )?;
+    #[cfg(test)]
+    managed_projection_probe::record(&scope.namespace_key, graph.graph_iri());
     // ontobug's registration writes empty provenance defaults. The store owns
     // the source identity (§6.2), so it stamps the columns here, inside the
     // same transaction as the registration it describes.
@@ -58442,6 +58506,17 @@ impl LadybugStore {
                 QUARANTINE_NAMESPACE
             )));
         }
+        // §8.2 before the write lock: a managed ontology/registry payload is
+        // parsed and bounded here, so a malformed source never holds a turn.
+        // The transaction repeats the check against each resolved row id.
+        for (index, write) in batch.writes.iter().enumerate() {
+            let address = id_pairs
+                .get(index)
+                .map(|pair| pair.canonical.as_str())
+                .unwrap_or(write.id.as_str());
+            validate_managed_payload(&ns, address, &write.payload)
+                .map_err(|e| ActionError::Storage(e.to_string()))?;
+        }
         self.guard_first_write()
             .map_err(|e| ActionError::Storage(e.to_string()))?;
         // Metadata-only batches embed nothing and bypass identity checks.
@@ -58501,6 +58576,22 @@ impl LadybugStore {
             lexical_docs.push(Self::lexical_doc(&ns, &w.id, &w.payload));
         }
 
+        // A managed post-image needs the catalog tables before BEGIN: DDL is
+        // not allowed inside the transaction. Any other write may still
+        // retire or retype a managed pre-image, so a plain probe decides
+        // whether drops are possible; an ordinary fresh batch pays one
+        // metadata read and no DDL.
+        let post_managed = batch.writes.iter().enumerate().any(|(index, write)| {
+            write.payload.memory_type == ONTOLOGY_MEMORY_TYPE
+                || crate::registry::is_registry_row(&write.payload.metadata)
+                || write.id == rid
+                || id_pairs
+                    .get(index)
+                    .is_some_and(|pair| pair.canonical == rid)
+        });
+        let probe_catalog = !batch.writes.is_empty();
+        let catalog_context = self.ontobug_catalog_on_conn();
+
         let fail_after = self.action_batch_fail_limit();
         let ns_for_tx = ns.clone();
         let expected_heads = batch.expected_heads;
@@ -58513,6 +58604,23 @@ impl LadybugStore {
                 "committing a kinetic action batch",
                 Some(incoming_bytes),
                 move |conn| {
+                // `CALL table_info` is a catalog read that ends an explicit
+                // transaction, so the probe and any DDL happen before BEGIN.
+                let catalog_tables = if post_managed {
+                    let catalog = ontobug::Catalog::from_database_uninitialized(
+                        Arc::clone(&catalog_context.db),
+                        &catalog_context.local_path,
+                    );
+                    catalog
+                        .ensure_table_on(conn)
+                        .map_err(|error| ActionError::Storage(error.to_string()))?;
+                    true
+                } else if probe_catalog {
+                    table_exists_checked(conn, "SchemaEntry")
+                        .map_err(|error| ActionError::Storage(error.to_string()))?
+                } else {
+                    false
+                };
                 conn.query("BEGIN TRANSACTION")?;
 
                 let inner: std::result::Result<Vec<String>, ActionError> = (|| {
@@ -58978,6 +59086,9 @@ impl LadybugStore {
                     // 3. Apply staged memory writes inside the transaction.
                     let mut writes_done = 0usize;
                     let mut touches_taxonomy = false;
+                    // Managed-graph changes of this batch, folded per graph and
+                    // applied once before COMMIT.
+                    let mut projection = ManagedBatchAccumulator::default();
                     // `Some(0)` is the pre-commit fault: fail before the first
                     // row is written so the transaction aborts with zero rows.
                     if fail_after == Some(0) {
@@ -59003,15 +59114,19 @@ impl LadybugStore {
                         // Decide update-vs-create from the transaction's own
                         // view: a same-id row owned by another namespace was
                         // refused above, so this only asks whether this
-                        // namespace already owns the resolved address.
-                        let row_exists = conn
-                            .query(&format!(
-                                "MATCH (m:Memory {{id: '{}', namespace: '{safe_ns}'}}) RETURN m.id LIMIT 1",
-                                escape_ladybug_string(&w.id)
-                            ))
-                            .map_err(|e| ActionError::Storage(e.to_string()))?
-                            .next()
-                            .is_some();
+                        // namespace already owns the resolved address. The
+                        // pre-image is also what a managed projection must
+                        // diff against, and it must be read before the row
+                        // write overwrites it.
+                        let pre_image = memory_payload_in_conn(conn, &ns_for_tx, &w.id)
+                            .map_err(|e| ActionError::Storage(e.to_string()))?;
+                        let row_exists = pre_image.is_some();
+                        if catalog_tables {
+                            // The final id decides managed validation:
+                            // resolution can rewrite the caller's spelling.
+                            validate_managed_payload(&ns_for_tx, &w.id, &w.payload)
+                                .map_err(|e| ActionError::Storage(e.to_string()))?;
+                        }
                         conn_upsert_action_row(
                             conn,
                             &ns_for_tx,
@@ -59023,6 +59138,17 @@ impl LadybugStore {
                         )
                         .map_err(|e| ActionError::Storage(e.to_string()))?;
                         writes_done += 1;
+                        if catalog_tables {
+                            let transition = managed_batch_row_transition(
+                                &ns_for_tx,
+                                &w.id,
+                                pre_image.as_ref(),
+                                &w.payload,
+                                crate::rdf::action::is_active_payload(&w.payload, now_ts),
+                            )
+                            .map_err(|e| ActionError::Storage(e.to_string()))?;
+                            projection.apply(transition);
+                        }
                         if fail_after == Some(writes_done) {
                             return Err(ActionError::Storage(format!(
                                 "injected action batch fault after {writes_done} writes"
@@ -59146,6 +59272,74 @@ impl LadybugStore {
                                     .map_err(|e| ActionError::Storage(e.to_string()))?;
                             }
                         }
+                    }
+
+                    // 5. Project the managed ontology/registry graphs once for
+                    // the whole batch, inside this transaction: imports are
+                    // ordered dependencies-first, and a failed projection
+                    // rolls every row and edge above back with it.
+                    if catalog_tables && !projection.is_empty() {
+                        let scope =
+                            crate::store::ontology_catalog::namespace_projection_scope(
+                                &ns_for_tx,
+                            )
+                            .map_err(|e| ActionError::Storage(e.to_string()))?;
+                        LadybugStore::with_ontobug_catalog_on_conn(
+                            &catalog_context,
+                            conn,
+                            &scope,
+                            |catalog, conn, scope| {
+                                let entries = catalog.list_on(conn)?;
+                                let mut registered: std::collections::BTreeMap<String, String> =
+                                    std::collections::BTreeMap::new();
+                                for entry in &entries {
+                                    let GraphName::NamedNode(node) = &entry.graph else {
+                                        continue;
+                                    };
+                                    let graph = node.as_str().to_string();
+                                    registered.insert(graph.clone(), graph.clone());
+                                    if let Some(iri) = &entry.iri {
+                                        registered.insert(iri.as_str().to_string(), graph);
+                                    }
+                                }
+                                let plan = projection
+                                    .finish(&registered)
+                                    .map_err(|e| ontobug::Error::Other(e.to_string()))?;
+                                for graph in &plan.drops {
+                                    ensure_no_dependent_managed_imports_on_conn(
+                                        catalog, conn, scope, graph, &[],
+                                    )?;
+                                }
+                                for graph in &plan.drops {
+                                    drop_managed_ontology_graph_on_conn(
+                                        catalog, conn, scope, graph,
+                                    )?;
+                                }
+                                for write in &plan.writes {
+                                    let (role, options) = match &write.ontology {
+                                        Some(metadata) => (
+                                            ontology_projection_role(metadata),
+                                            ontology_projection_options(metadata),
+                                        ),
+                                        None => (
+                                            ontobug::SchemaRole::Shacl,
+                                            ontobug::AddOptions::default(),
+                                        ),
+                                    };
+                                    add_managed_ontology_graph_on_conn(
+                                        catalog,
+                                        conn,
+                                        scope,
+                                        &write.graph,
+                                        &write.document,
+                                        role,
+                                        &options,
+                                    )?;
+                                }
+                                Ok(())
+                            },
+                        )
+                        .map_err(|e| ActionError::Storage(e.to_string()))?;
                     }
 
                     Ok(effective_write_ids)
@@ -70679,5 +70873,321 @@ mod ontology_projection_tx_tests {
                 "the managed-source detector refuses the quarantine"
             );
         }
+    }
+
+    fn action_batch(writes: Vec<(&str, MemoryPayload)>) -> crate::rdf::action::ActionWriteSet {
+        crate::rdf::action::ActionWriteSet {
+            expected_heads: Vec::new(),
+            writes: writes
+                .into_iter()
+                .map(|(id, payload)| crate::rdf::action::StagedMemoryWrite {
+                    id: id.to_string(),
+                    // A zero vector keeps the batch metadata-only: these tests
+                    // exercise projection, not embedding identity.
+                    vector: vec![0.0; 4],
+                    payload,
+                })
+                .collect(),
+            edge_deltas: Vec::new(),
+        }
+    }
+
+    fn plain_payload(content: &str) -> MemoryPayload {
+        MemoryPayload {
+            content: content.to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_action_batch_projects_ontology_rows_once_before_commit() {
+        let (_dir, store) = test_store().await;
+        let ns = "batch-project-once";
+        store.init(ns).await.expect("init");
+        let iri = "http://example.org/onto/batch-a";
+        let ttl = format!("@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n");
+        managed_projection_probe::reset(ns);
+
+        store
+            .commit_action_batch(
+                ns,
+                action_batch(vec![
+                    (
+                        "onto-a",
+                        ontology_payload(&ttl, ontology_metadata(iri, &[])),
+                    ),
+                    ("plain-a", plain_payload("ordinary row")),
+                ]),
+            )
+            .await
+            .expect("the batch commits its ontology row and its ordinary row together");
+
+        let effective = "onto-a";
+        assert!(
+            store
+                .get(ns, effective)
+                .await
+                .expect("read ontology row")
+                .is_some(),
+            "the ontology row is committed"
+        );
+        assert!(
+            store
+                .get(ns, "plain-a")
+                .await
+                .expect("read plain row")
+                .is_some(),
+            "the ordinary row is committed"
+        );
+        let graph = ManagedOntologyGraphId::memory(ns, effective).expect("graph id");
+        let (registered, triples) = graph_state(&store, ns, graph.graph_iri()).await;
+        assert!(
+            registered && triples > 0,
+            "the ontology graph is projected: registered={registered} triples={triples}"
+        );
+        assert_eq!(
+            managed_projection_probe::count_for_namespace(ns),
+            1,
+            "one projection pass for the whole batch"
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_action_batch_rolls_back_all_writes_when_projection_fails() {
+        let (_dir, store) = test_store().await;
+        let ns = "batch-rollback-ns";
+        store.init(ns).await.expect("init");
+        let iri = "http://example.org/onto/batch-rb";
+        let ttl = format!("@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n");
+        let _faults = FaultGuard::arm(&store, &[fault_injection::Fault::OntologyProjectionSync]);
+
+        let error = store
+            .commit_action_batch(
+                ns,
+                action_batch(vec![
+                    (
+                        "onto-rb",
+                        ontology_payload(&ttl, ontology_metadata(iri, &[])),
+                    ),
+                    (
+                        "plain-rb",
+                        plain_payload("must roll back with the projection"),
+                    ),
+                ]),
+            )
+            .await
+            .expect_err("the injected projection failure must fail the batch");
+
+        assert!(
+            error
+                .to_string()
+                .contains("injected ontology projection sync"),
+            "{error}"
+        );
+        assert!(
+            store
+                .get(ns, "onto-rb")
+                .await
+                .expect("read ontology row")
+                .is_none(),
+            "the ontology row rolls back with the failed projection"
+        );
+        assert!(
+            store
+                .get(ns, "plain-rb")
+                .await
+                .expect("read plain row")
+                .is_none(),
+            "the ordinary row rolls back with the failed projection"
+        );
+        let graph = ManagedOntologyGraphId::memory(ns, "onto-rb").expect("graph id");
+        assert_eq!(
+            graph_state(&store, ns, graph.graph_iri()).await,
+            (false, 0),
+            "no partial projection survives the rollback"
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_action_batch_orders_intra_batch_ontology_import_dependencies() {
+        let (_dir, store) = test_store().await;
+        let ns = "batch-topo-ns";
+        store.init(ns).await.expect("init");
+        let a_iri = "http://example.org/onto/topo-a";
+        let b_iri = "http://example.org/onto/topo-b";
+        let b_ttl = format!("@prefix owl: <{OWL}> .\n<{b_iri}> a owl:Ontology .\n");
+        let a_ttl =
+            format!("@prefix owl: <{OWL}> .\n<{a_iri}> a owl:Ontology ; owl:imports <{b_iri}> .\n");
+        managed_projection_probe::reset(ns);
+
+        store
+            .commit_action_batch(
+                ns,
+                action_batch(vec![
+                    // A is listed first on purpose: only dependency order succeeds.
+                    (
+                        "onto-a",
+                        ontology_payload(&a_ttl, ontology_metadata(a_iri, &[b_iri])),
+                    ),
+                    (
+                        "onto-b",
+                        ontology_payload(&b_ttl, ontology_metadata(b_iri, &[])),
+                    ),
+                ]),
+            )
+            .await
+            .expect("the importer is projected after the graph it imports");
+
+        let a_graph = ManagedOntologyGraphId::memory(ns, "onto-a").expect("a graph");
+        let b_graph = ManagedOntologyGraphId::memory(ns, "onto-b").expect("b graph");
+        assert_eq!(
+            managed_projection_probe::order_for_namespace(ns),
+            vec![
+                b_graph.graph_iri().to_string(),
+                a_graph.graph_iri().to_string()
+            ],
+            "the imported graph is projected before its importer"
+        );
+        assert!(graph_state(&store, ns, a_graph.graph_iri()).await.0);
+        assert!(graph_state(&store, ns, b_graph.graph_iri()).await.0);
+
+        // An import cycle fails closed and rolls the whole batch back.
+        let c_iri = "http://example.org/onto/topo-c";
+        let d_iri = "http://example.org/onto/topo-d";
+        let c_ttl =
+            format!("@prefix owl: <{OWL}> .\n<{c_iri}> a owl:Ontology ; owl:imports <{d_iri}> .\n");
+        let d_ttl =
+            format!("@prefix owl: <{OWL}> .\n<{d_iri}> a owl:Ontology ; owl:imports <{c_iri}> .\n");
+        let cycle_error = store
+            .commit_action_batch(
+                ns,
+                action_batch(vec![
+                    (
+                        "onto-c",
+                        ontology_payload(&c_ttl, ontology_metadata(c_iri, &[d_iri])),
+                    ),
+                    (
+                        "onto-d",
+                        ontology_payload(&d_ttl, ontology_metadata(d_iri, &[c_iri])),
+                    ),
+                ]),
+            )
+            .await
+            .expect_err("an import cycle fails closed");
+        assert!(cycle_error.to_string().contains("cycle"), "{cycle_error}");
+        assert!(
+            store.get(ns, "onto-c").await.expect("read c").is_none(),
+            "a cycle writes nothing"
+        );
+        assert!(
+            store.get(ns, "onto-d").await.expect("read d").is_none(),
+            "a cycle writes nothing"
+        );
+
+        // A dependency neither registered nor in the batch fails closed.
+        let e_iri = "http://example.org/onto/topo-e";
+        let missing_iri = "http://example.org/onto/topo-missing";
+        let e_ttl = format!(
+            "@prefix owl: <{OWL}> .\n<{e_iri}> a owl:Ontology ; owl:imports <{missing_iri}> .\n"
+        );
+        let missing_error = store
+            .commit_action_batch(
+                ns,
+                action_batch(vec![(
+                    "onto-e",
+                    ontology_payload(&e_ttl, ontology_metadata(e_iri, &[missing_iri])),
+                )]),
+            )
+            .await
+            .expect_err("a missing import fails closed");
+        assert!(
+            missing_error.to_string().contains("missing import"),
+            "{missing_error}"
+        );
+        assert!(
+            store.get(ns, "onto-e").await.expect("read e").is_none(),
+            "a missing dependency writes nothing"
+        );
+    }
+
+    struct ScenarioEmbedder(usize);
+
+    #[async_trait]
+    impl crate::traits::Embedder for ScenarioEmbedder {
+        async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+            Ok(vec![0.1; self.0])
+        }
+        fn dimensions(&self) -> usize {
+            self.0
+        }
+    }
+
+    #[tokio::test]
+    async fn scenario_commit_does_not_double_project_catalog() {
+        use crate::rdf::scenario::{
+            commit_scenario, create_scenario, stage_scenario_memory, ScenarioCommitOutcome,
+        };
+
+        let (_dir, store) = test_store().await;
+        let embedder = ScenarioEmbedder(4);
+        let ns = "scenario-single-projection";
+        store.init(ns).await.expect("init");
+        let security = crate::rdf::action::ActionSecurityContext {
+            authenticated_principal: "admin".to_string(),
+            requested_principal: Some("bosun".to_string()),
+        };
+        create_scenario(
+            &store,
+            ns,
+            Some("scen-projection".to_string()),
+            None,
+            None,
+            &security,
+        )
+        .expect("create scenario");
+        let ontology_iri = "http://example.org/scenario/ontology";
+        let ttl = format!("@prefix owl: <{OWL}> .\n<{ontology_iri}> a owl:Ontology .\n");
+        stage_scenario_memory(
+            &store,
+            ns,
+            "scen-projection",
+            Some("scen-onto".to_string()),
+            "ontology",
+            &ttl,
+            ontology_metadata(ontology_iri, &[]),
+            None,
+            Vec::new(),
+            &security,
+        )
+        .await
+        .expect("stage ontology row");
+
+        managed_projection_probe::reset(ns);
+        let outcome = commit_scenario(&store, &embedder, ns, "scen-projection", false, &security)
+            .await
+            .expect("commit scenario");
+        assert!(
+            matches!(outcome, ScenarioCommitOutcome::Committed { .. }),
+            "{outcome:?}"
+        );
+
+        assert_eq!(
+            managed_projection_probe::count_for_namespace(ns),
+            1,
+            "the scenario commit projects its managed source exactly once, through the batch transaction"
+        );
+        assert!(
+            store
+                .get(ns, "scen-onto")
+                .await
+                .expect("read committed row")
+                .is_some(),
+            "the scenario's ontology row is committed"
+        );
     }
 }
