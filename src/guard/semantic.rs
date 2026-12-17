@@ -6,6 +6,7 @@
 //! reads rules by listing them (see `candidate_rules`), not by vector search.
 
 use crate::guard::models::BehavioralRule;
+use crate::store::ladybug::{is_store_busy, BusyRetry};
 use crate::traits::{Embedder, MemoryPayload, SearchResult, VectorStore};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
@@ -168,9 +169,8 @@ impl SemanticEvaluator {
     /// to see. Archived rows are still candidates, as they were before: that
     /// call asked for them.
     ///
-    /// A store failure listing this namespace is an error, so the validator
-    /// rejects instead of passing with fewer rules than exist. A failure
-    /// listing `global` is logged and the namespace's own rules still apply.
+    /// A store failure listing this namespace or `global` is an error, so the
+    /// validator rejects instead of passing with fewer rules than exist.
     ///
     /// Before listing, one existence query asks the store whether any rule
     /// row in these namespaces carries `trigger_pattern` in its metadata. A
@@ -183,27 +183,45 @@ impl SemanticEvaluator {
     /// the answer is the same empty list. What the skip also drops is the
     /// per-row "missing required metadata field" warning `rules_from_rows`
     /// logs for each of those rule rows on every call. If the store cannot
-    /// answer, or the query fails, the guard lists as before.
-    pub async fn candidate_rules(&self) -> Result<Vec<BehavioralRule>> {
+    /// answer, or the query fails for a reason other than a busy turn, the
+    /// guard lists as before.
+    ///
+    /// A read that finds the store turn busy is retried within `retry`, the
+    /// window the caller shares with its other reads. Still busy after that
+    /// is an error: the validator rejects on it.
+    pub async fn candidate_rules_within(&self, retry: BusyRetry) -> Result<Vec<BehavioralRule>> {
         let namespaces = self.rule_namespaces();
         #[cfg(test)]
         let probe = !self.list_only;
         #[cfg(not(test))]
         let probe = true;
         if probe {
-            match self
-                .store
-                .any_metadata_contains(&namespaces, &RULE_MEMORY_TYPES, GUARD_RULE_KEY)
+            match retry
+                .read("guard rule check", || {
+                    self.store.any_metadata_contains(
+                        &namespaces,
+                        &RULE_MEMORY_TYPES,
+                        GUARD_RULE_KEY,
+                    )
+                })
                 .await
             {
                 Ok(Some(false)) => return Ok(Vec::new()),
                 Ok(_) => {}
+                // A busy turn would make the listings wait out the same
+                // holder again, so report it.
+                Err(e) if is_store_busy(&e) => return Err(e),
                 Err(e) => {
                     tracing::debug!("guard rule existence check failed, listing instead: {e}");
                 }
             }
         }
-        self.candidate_rules_by_listing(&namespaces).await
+        self.candidate_rules_by_listing(&namespaces, retry).await
+    }
+
+    /// `candidate_rules_within`, for a call with no other reads to retry.
+    pub async fn candidate_rules(&self) -> Result<Vec<BehavioralRule>> {
+        self.candidate_rules_within(BusyRetry::start()).await
     }
 
     /// This namespace, then `global` (once, when they are the same).
@@ -217,7 +235,11 @@ impl SemanticEvaluator {
     }
 
     /// The listing behind `candidate_rules`, without the existence check.
-    async fn candidate_rules_by_listing(&self, namespaces: &[&str]) -> Result<Vec<BehavioralRule>> {
+    async fn candidate_rules_by_listing(
+        &self,
+        namespaces: &[&str],
+        retry: BusyRetry,
+    ) -> Result<Vec<BehavioralRule>> {
         let now = chrono::Utc::now().timestamp();
         let own = self.namespace.as_str();
 
@@ -225,20 +247,16 @@ impl SemanticEvaluator {
         let mut seen_ids: HashSet<String> = HashSet::new();
         for &namespace in namespaces {
             for memory_type in RULE_MEMORY_TYPES {
-                let listed = match self.store.list(namespace, None, Some(memory_type)).await {
-                    Ok(listed) => listed,
-                    Err(e) if namespace == own => {
-                        return Err(e.context(format!(
-                            "could not list {memory_type} rows in '{namespace}'"
-                        )));
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "guard could not list {memory_type} rows in '{namespace}': {e}"
-                        );
-                        continue;
-                    }
-                };
+                // Any failure is an error, for `global` too: skipping it would
+                // drop that namespace's blocking rules from this evaluation.
+                let listed = retry
+                    .read("guard rule listing", || {
+                        self.store.list(namespace, None, Some(memory_type))
+                    })
+                    .await
+                    .with_context(|| {
+                        format!("could not list {memory_type} rows in '{namespace}'")
+                    })?;
                 for row in listed {
                     // The replaced `search` call dropped retired, conflicting
                     // and registry rows before returning them, so `rule` rows
@@ -677,6 +695,149 @@ mod tests {
             .collect();
         let err = rules_within_cap("probe", rows).expect_err("over the cap must refuse");
         assert!(err.to_string().contains("exceed the"), "{err}");
+    }
+
+    /// A store with one blocking guard rule triggered by `docker`.
+    async fn store_with_blocking_rule() -> (
+        Arc<crate::store::ladybug::LadybugStore>,
+        crate::guard::GuardValidator,
+        tempfile::TempDir,
+    ) {
+        use crate::guard::testkit::StubEmbedder;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(dir.path().join("db"), 4)
+                .expect("open temp database"),
+        );
+        store.init("guard").await.expect("init");
+        store
+            .upsert(
+                "guard",
+                "rule-docker",
+                vec![0.0; 4],
+                rule_row("rule-docker", 1.0, "guard_rule").payload,
+            )
+            .await
+            .expect("seed the rule");
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let validator =
+            crate::guard::GuardValidator::new(dyn_store, Arc::new(StubEmbedder), "guard").await;
+        (store, validator, dir)
+    }
+
+    /// Another caller holds the store turn past the 250 ms read wait while
+    /// the guard loads its rules. The listing is retried, and the blocking
+    /// rule is still enforced once the turn frees.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rule_loading_waits_out_a_briefly_busy_store() {
+        use crate::guard::models::ValidateVerdict;
+        let (store, validator, _dir) = store_with_blocking_rule().await;
+
+        let held = store.hold_turn_for_tests().await;
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            drop(held);
+        });
+        let (verdict, fired) = validator
+            .validate("bash", "docker run alpine", "", false)
+            .await;
+        release.await.expect("release task");
+
+        match verdict {
+            ValidateVerdict::DeterministicReject { reasons, .. } => assert!(
+                reasons.iter().any(|r| r.contains("Action violates rule")),
+                "{reasons:?}"
+            ),
+            other => panic!("the blocking rule must fire after the retry: {other:?}"),
+        }
+        assert_eq!(fired, vec!["rule-docker".to_string()]);
+    }
+
+    /// A store still busy after every try rejects the action with the rule
+    /// loading error, and the rule listing tool reports busy: neither passes
+    /// with fewer rules than exist.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rule_loading_fails_closed_when_the_store_stays_busy() {
+        use crate::guard::models::ValidateVerdict;
+        let (store, validator, _dir) = store_with_blocking_rule().await;
+
+        let held = store.hold_turn_for_tests().await;
+        let (verdict, _) = validator.validate("bash", "echo hi", "", false).await;
+        let listed = validator.list_rules().await;
+        drop(held);
+
+        match verdict {
+            ValidateVerdict::DeterministicReject { reasons, .. } => assert!(
+                reasons
+                    .iter()
+                    .any(|r| r.contains("Semantic evaluation error") && r.contains("busy")),
+                "{reasons:?}"
+            ),
+            other => panic!("a busy store must reject, got {other:?}"),
+        }
+        let err = listed.expect_err("listing a busy store fails");
+        assert!(err.contains("busy"), "{err}");
+    }
+
+    /// A mock with one rule triggered by `docker` in `guard`, and an
+    /// evaluator for that namespace.
+    async fn mock_with_rule() -> (Arc<crate::guard::testkit::MockStore>, SemanticEvaluator) {
+        use crate::guard::testkit::{MockStore, StubEmbedder};
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let fields = guard_fields("seeded-rule", "docker");
+        seed(&store, "guard", "seeded-rule", "rule", fields).await;
+        let evaluator = SemanticEvaluator::new(store, Arc::new(StubEmbedder), "guard");
+        (mock, evaluator)
+    }
+
+    /// A failed `global` listing rejects like one of the guard's own
+    /// namespace, busy or not: skipping it would drop global blocking rules.
+    /// Only a busy one is retried.
+    #[tokio::test]
+    async fn a_failed_global_rule_listing_fails_closed() {
+        use crate::guard::testkit::ListFailure;
+        use crate::store::ladybug::BUSY_READ_ATTEMPTS;
+        for (failure, tries) in [
+            (ListFailure::Busy, BUSY_READ_ATTEMPTS as usize),
+            (ListFailure::Other, 1),
+        ] {
+            let (mock, evaluator) = mock_with_rule().await;
+            mock.fail_list("global", "rule", failure, usize::MAX);
+            let before = mock.list_calls();
+            let retry = BusyRetry::with_window(std::time::Duration::from_secs(3600));
+
+            let err = evaluator
+                .candidate_rules_within(retry)
+                .await
+                .expect_err("a failed global listing must not pass with fewer rules");
+            assert!(format!("{err:#}").contains("'global'"), "{err:#}");
+            assert_eq!(is_store_busy(&err), failure == ListFailure::Busy, "{err:#}");
+            // Two listings of `guard`, then the tries of the failing one.
+            assert_eq!(mock.list_calls() - before, 2 + tries, "{failure:?}");
+        }
+    }
+
+    /// A busy last listing is retried on its own: the listings that finished
+    /// before it are not read again.
+    #[tokio::test]
+    async fn a_busy_last_listing_is_retried_alone() {
+        use crate::guard::testkit::ListFailure;
+        let (mock, evaluator) = mock_with_rule().await;
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let fields = guard_fields("last-rule", "podman");
+        seed(&store, "global", "last-rule", "guard_rule", fields).await;
+        mock.fail_list("global", "guard_rule", ListFailure::Busy, 1);
+        let before = mock.list_calls();
+        let retry = BusyRetry::with_window(std::time::Duration::from_secs(3600));
+
+        let rules = evaluator
+            .candidate_rules_within(retry)
+            .await
+            .expect("the retry lists the last type");
+        let ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["seeded-rule", "last-rule"]);
+        assert_eq!(mock.list_calls() - before, 5, "four listings and one retry");
     }
 
     /// Retry budget for a concurrent hit-count write. The store's write-queue
