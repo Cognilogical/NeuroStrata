@@ -65,13 +65,31 @@ pub enum ManagedOntologySourceKind {
 }
 
 /// A managed ontology graph IRI and the source identity behind it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// Equality and hashing are the graph identity (its IRI) only: the same graph
+/// built from a row id and parsed from its IRI must not split a set or defeat
+/// a `contains`, even though `parse` cannot recover the row id.
+#[derive(Debug, Clone)]
 pub struct ManagedOntologyGraphId {
     graph_iri: String,
     source_kind: ManagedOntologySourceKind,
     namespace_key: String,
     graph_key: String,
     source_id: String,
+}
+
+impl PartialEq for ManagedOntologyGraphId {
+    fn eq(&self, other: &Self) -> bool {
+        self.graph_iri == other.graph_iri
+    }
+}
+
+impl Eq for ManagedOntologyGraphId {}
+
+impl std::hash::Hash for ManagedOntologyGraphId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.graph_iri, state);
+    }
 }
 
 impl ManagedOntologyGraphId {
@@ -841,6 +859,49 @@ mod tests {
         let scope = namespace_projection_scope("team.alpha").expect("valid namespace");
         assert_eq!(scope.graph_prefix, "urn:neurostrata:ontology:team.alpha:");
         assert_eq!(scope.embedded_prefix, EMBEDDED_GRAPH_PREFIX);
+    }
+
+    #[test]
+    fn managed_graph_identity_ignores_the_source_id() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::collections::HashSet;
+        use std::hash::{Hash, Hasher};
+
+        fn identity_hash(id: &ManagedOntologyGraphId) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            id.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        let memory =
+            ManagedOntologyGraphId::memory("team.alpha", "row-effective-id").expect("valid id");
+        let parsed = ManagedOntologyGraphId::parse(memory.graph_iri()).expect("managed IRI parses");
+        // One graph, two ways to know it: the IRI cannot carry the row id.
+        assert_ne!(
+            memory.source_id(),
+            parsed.source_id(),
+            "the parsed id can only carry the graph hash"
+        );
+        assert_eq!(
+            memory, parsed,
+            "equality is graph identity, never provenance"
+        );
+        assert_eq!(
+            identity_hash(&memory),
+            identity_hash(&parsed),
+            "equal ids must hash equally"
+        );
+        let mut set = HashSet::new();
+        set.insert(memory.clone());
+        assert!(
+            set.contains(&parsed),
+            "a set must not split one graph by provenance"
+        );
+        assert_ne!(
+            memory,
+            ManagedOntologyGraphId::memory("team.alpha", "other-effective-id").unwrap(),
+            "different graphs stay different"
+        );
     }
 
     #[test]
