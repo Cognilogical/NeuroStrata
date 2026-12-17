@@ -128,6 +128,27 @@ impl ManagedOntologyGraphId {
         })
     }
 
+    /// The namespace-scoped registry graph carrying the registry row's actual
+    /// effective id as its source identity.
+    ///
+    /// The graph stays keyed by namespace (the row keeps its id when it
+    /// moves), but `SchemaEntry.sourceId` must name the row that was really
+    /// written, not the namespace-derived formula (§6.2).
+    pub fn registry_with_source(
+        namespace: &str,
+        effective_id: &str,
+    ) -> Result<Self, OntologyCatalogError> {
+        if effective_id.trim().is_empty() {
+            return Err(OntologyCatalogError::new(
+                "INVALID_ONTOLOGY_SOURCE_ID",
+                "a registry graph id requires a non-empty effective row id",
+            ));
+        }
+        let mut id = Self::registry(namespace)?;
+        id.source_id = effective_id.to_string();
+        Ok(id)
+    }
+
     /// The namespace-scoped graph for one stored ontology memory row.
     ///
     /// `effective_id` is the id the row actually stores inside the write
@@ -263,7 +284,7 @@ pub fn managed_source_graphs(
         graphs.push(ManagedOntologyGraphId::memory(namespace, effective_id)?);
     }
     if effective_id == registry_row_id(namespace) || crate::registry::is_registry_row(metadata) {
-        let registry = ManagedOntologyGraphId::registry(namespace)?;
+        let registry = ManagedOntologyGraphId::registry_with_source(namespace, effective_id)?;
         if !graphs.contains(&registry) {
             graphs.push(registry);
         }
@@ -309,7 +330,7 @@ pub fn validate_managed_payload(
     if effective_id == registry_row_id(namespace)
         || crate::registry::is_registry_row(&payload.metadata)
     {
-        validate_registry_shacl_source(namespace, &payload.metadata)?;
+        validate_registry_shacl_source(namespace, effective_id, &payload.metadata)?;
     }
     Ok(())
 }
@@ -337,7 +358,10 @@ fn projection_source_graphs(
             .and_then(Value::as_str)
             .is_some()
     {
-        graphs.push(ManagedOntologyGraphId::registry(namespace)?);
+        graphs.push(ManagedOntologyGraphId::registry_with_source(
+            namespace,
+            effective_id,
+        )?);
     }
     Ok(graphs)
 }
@@ -372,13 +396,14 @@ pub fn managed_projection_transition(
                 }
             }
             ManagedOntologySourceKind::RegistryShacl => {
-                let (_, document) = registry_projection_document(namespace, &post.metadata)?
-                    .ok_or_else(|| {
-                        OntologyCatalogError::new(
-                            "INVALID_REGISTRY_SOURCE",
-                            "the registry graph is projected only from metadata.shacl_shapes",
-                        )
-                    })?;
+                let (_, document) =
+                    registry_projection_document(namespace, effective_id, &post.metadata)?
+                        .ok_or_else(|| {
+                            OntologyCatalogError::new(
+                                "INVALID_REGISTRY_SOURCE",
+                                "the registry graph is projected only from metadata.shacl_shapes",
+                            )
+                        })?;
                 ManagedProjectionWrite {
                     graph,
                     document,
@@ -414,12 +439,13 @@ pub fn ontology_projection_document(
 /// `None` means the registry carries no shapes document to project.
 pub fn registry_projection_document(
     namespace: &str,
+    effective_id: &str,
     metadata: &Value,
 ) -> Result<Option<(ManagedOntologyGraphId, Vec<u8>)>, OntologyCatalogError> {
     let Some(source) = metadata.get("shacl_shapes").and_then(Value::as_str) else {
         return Ok(None);
     };
-    let graph = ManagedOntologyGraphId::registry(namespace)?;
+    let graph = ManagedOntologyGraphId::registry_with_source(namespace, effective_id)?;
     Ok(Some((graph, source.as_bytes().to_vec())))
 }
 
@@ -750,9 +776,10 @@ pub fn validate_ontology_memory_source(
 /// Validate the registry's SHACL document when the registry row carries one.
 pub fn validate_registry_shacl_source(
     namespace: &str,
+    effective_id: &str,
     registry_metadata: &Value,
 ) -> Result<Option<ManagedOntologySource>, OntologyCatalogError> {
-    let graph = ManagedOntologyGraphId::registry(namespace)?;
+    let graph = ManagedOntologyGraphId::registry_with_source(namespace, effective_id)?;
     let Some(source) = registry_metadata
         .get("shacl_shapes")
         .and_then(Value::as_str)
@@ -1050,7 +1077,7 @@ mod tests {
     #[test]
     fn registry_shacl_source_uses_the_registry_graph() {
         let metadata = json!({"domain_registry": {"domains": []}, "shacl_shapes": "@prefix ex: <https://example.org/> .\nex:a ex:b ex:c ."});
-        let source = validate_registry_shacl_source("team.alpha", &metadata)
+        let source = validate_registry_shacl_source("team.alpha", "actual-registry-id", &metadata)
             .expect("valid registry shapes")
             .expect("a document is present");
         assert_eq!(
@@ -1061,16 +1088,22 @@ mod tests {
             source.graph.source_kind(),
             ManagedOntologySourceKind::RegistryShacl
         );
+        assert_eq!(
+            source.graph.source_id(),
+            "actual-registry-id",
+            "the source identity is the row id, not the namespace formula"
+        );
         assert_eq!(source.triple_count, 1);
 
         assert_eq!(
-            validate_registry_shacl_source("team.alpha", &json!({})).unwrap(),
+            validate_registry_shacl_source("team.alpha", "actual-registry-id", &json!({})).unwrap(),
             None,
             "a registry row without a shapes document has nothing to project"
         );
 
         let err = validate_registry_shacl_source(
             "team.alpha",
+            "actual-registry-id",
             &json!({"shacl_shapes": "not turtle @@@"}),
         )
         .unwrap_err();

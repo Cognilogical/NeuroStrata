@@ -670,9 +670,11 @@ pub(crate) async fn write_registry_locked(
         // shapes source: refuse the refresh rather than persist one the catalog
         // cannot parse within bounds. The row is a cache, so a refused write
         // leaves the previous row intact and the next write reconciles it.
-        if let Err(err) =
-            crate::store::ontology_catalog::validate_registry_shacl_source(namespace, &meta)
-        {
+        if let Err(err) = crate::store::ontology_catalog::validate_registry_shacl_source(
+            namespace,
+            &registry_id,
+            &meta,
+        ) {
             return Some(format!(
                 "ERROR [ONTOLOGY]: the registry SHACL document is invalid ({}): {}. The registry row was not updated.",
                 err.code, err.message

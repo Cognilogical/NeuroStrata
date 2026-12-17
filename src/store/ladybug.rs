@@ -22739,6 +22739,7 @@ impl VectorStore for LadybugStore {
                 let destination_registry =
                     crate::store::ontology_catalog::registry_projection_document(
                         &to,
+                        &id,
                         &moved_payload.metadata,
                     )?;
 
@@ -70014,14 +70015,79 @@ mod ontology_projection_tx_tests {
         );
     }
 
+    #[tokio::test]
+    async fn registry_projection_stamps_the_actual_row_id_as_source_id() {
+        let (_dir, store) = test_store().await;
+        // A registry row id is not always the namespace-derived formula (a
+        // relocated or externally seeded registry row): provenance follows the
+        // row, not the formula.
+        let id = "probe::custom-registry";
+        assert_ne!(id, crate::registry::registry_row_id("probe"));
+        let ttl = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/shape> a sh:NodeShape .\n";
+        let mut metadata = crate::registry::registry_metadata(&["auth".to_string()]);
+        metadata["shacl_shapes"] = json!(ttl);
+        let mut payload = ordinary_payload("fact");
+        payload.metadata = metadata;
+        store
+            .upsert("probe", id, vec![], payload)
+            .await
+            .expect("upsert the registry row");
+        let graph = ManagedOntologyGraphId::registry("probe").expect("registry graph");
+        let entry = schema_entry(&store, graph.graph_iri())
+            .await
+            .expect("the registry graph has a SchemaEntry");
+        assert_eq!(
+            entry.2, id,
+            "sourceId is the stored row id, never the namespace formula"
+        );
+    }
+
+    #[tokio::test]
+    async fn relocated_registry_projection_keeps_the_moved_row_id_as_source_id() {
+        let (_dir, store) = test_store().await;
+        let id = crate::registry::registry_row_id("probe");
+        let ttl = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/shape> a sh:NodeShape .\n";
+        let mut metadata = crate::registry::registry_metadata(&["auth".to_string()]);
+        metadata["shacl_shapes"] = json!(ttl);
+        let mut payload = ordinary_payload("fact");
+        payload.metadata = metadata;
+        store
+            .upsert("probe", &id, vec![], payload)
+            .await
+            .expect("upsert the registry row");
+        assert_eq!(
+            store
+                .relocate(&id, "probe", "other")
+                .await
+                .expect("relocate the registry row"),
+            RelocateOutcome::Moved
+        );
+        let destination = ManagedOntologyGraphId::registry("other").expect("dest registry graph");
+        let entry = schema_entry(&store, destination.graph_iri())
+            .await
+            .expect("the destination registry graph has a SchemaEntry");
+        assert_eq!(
+            entry.2, id,
+            "the moved row keeps its id; the destination graph must not claim the destination formula"
+        );
+        assert_ne!(entry.2, crate::registry::registry_row_id("other"));
+    }
+
     #[test]
     fn managed_source_graphs_tracks_registry_namespace_and_ontology_id() {
         let registry = crate::registry::registry_row_id("probe");
         let registry_metadata = crate::registry::registry_metadata(&["auth".to_string()]);
-        assert_eq!(
+        let registry_graphs =
             managed_source_graphs("probe", &registry, "context", &registry_metadata)
-                .expect("registry graphs"),
+                .expect("registry graphs");
+        assert_eq!(
+            registry_graphs,
             vec![ManagedOntologyGraphId::registry("probe").expect("registry graph")]
+        );
+        assert_eq!(
+            registry_graphs[0].source_id(),
+            registry,
+            "the source identity is the actual row id"
         );
         assert_eq!(
             managed_source_graphs("probe", "probe::onto", "ontology", &json!({}))
