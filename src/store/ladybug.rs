@@ -21339,6 +21339,10 @@ impl VectorStore for LadybugStore {
             }
             let row_exists = write_owner.is_some();
             let id = write_id;
+            // The final id decides managed validation: alias/staging/legacy
+            // precedence can rewrite the caller's spelling, so the pre-turn
+            // fail-fast check is repeated against the id this turn stores.
+            validate_managed_payload(&namespace, &id, &payload)?;
             // Legacy-shaped rows remain updatable only when they already
             // exist: the recheck lives in this turn so a row deleted after the
             // preflight read is not recreated by the write.
@@ -70081,6 +70085,44 @@ mod ontology_projection_tx_tests {
             "the moved row keeps its id; the destination graph must not claim the destination formula"
         );
         assert_ne!(entry.2, crate::registry::registry_row_id("other"));
+    }
+
+    #[tokio::test]
+    async fn upsert_revalidates_the_managed_payload_against_the_final_alias_id() {
+        let (_dir, store) = test_store().await;
+        let registry_id = crate::registry::registry_row_id("probe");
+        // Seed the registry row so the alias below is honored, not retired. No
+        // `eligibility: private`, so the legacy-alias protection does not
+        // refuse the alias before the id is resolved.
+        let valid = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/shape> a sh:NodeShape .\n";
+        let mut seed = ordinary_payload("fact");
+        seed.metadata = json!({"domain_registry": {"domains": []}, "shacl_shapes": valid});
+        store
+            .upsert("probe", &registry_id, vec![], seed)
+            .await
+            .expect("seed the registry row");
+        // A legacy alias rewrites the caller's spelling to the registry id.
+        let alias_target = registry_id.clone();
+        store
+            .with_conn(move |conn| {
+                conn.query(&format!(
+                    "MERGE (a:LegacyIdAlias {{canonical_id: 'probe::alias-request'}}) SET a.id = '{}', a.namespace = 'probe'",
+                    escape_ladybug_string(&alias_target)
+                ))?;
+                Ok(())
+            })
+            .await
+            .expect("record the alias");
+        let mut payload = ordinary_payload("fact");
+        payload.metadata = json!({"shacl_shapes": "not turtle @@@"});
+        let error = store
+            .upsert("probe", "alias-request", vec![], payload)
+            .await
+            .expect_err("the final id is the registry row: its managed payload must validate");
+        assert!(
+            error.to_string().contains("INVALID_ONTOLOGY_SYNTAX"),
+            "the final-id validation reports the catalog error, not a projection-time parse: {error}"
+        );
     }
 
     #[test]
