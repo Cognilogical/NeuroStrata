@@ -2236,15 +2236,41 @@ impl StoreCaller {
 /// The longest tag shown, in characters.
 const MAX_TAG_CHARS: usize = 200;
 
-/// Escapes control characters, Unicode line separators and direction marks,
-/// and the backslash that marks an escape, and cuts an overlong tag. The
-/// namespace is the request's raw argument, tagged before any handler
-/// validates it, so a newline in it could otherwise start a forged log line.
+/// Escapes control characters, Unicode line separators, direction/format marks,
+/// invisible zero-width characters, non-ASCII whitespace, and the backslash
+/// that marks an escape, and cuts an overlong tag. The namespace is the
+/// request's raw argument, tagged before any handler validates it, so a crafted
+/// value could otherwise forge a log line or spoof field structure.
 fn one_line(tag: String) -> String {
     let escaped = |c: char| {
         c.is_control()
-            || matches!(c, '\\' | '\u{61c}' | '\u{200e}' | '\u{200f}')
-            || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            || matches!(c, '\\')
+            || (c.is_whitespace() && c != ' ')
+            || matches!(
+                c,
+                '\u{00ad}'
+                    | '\u{034f}'
+                    | '\u{061c}'
+                    | '\u{115f}'
+                    | '\u{1160}'
+                    | '\u{17b4}'
+                    | '\u{17b5}'
+                    | '\u{3164}'
+                    | '\u{feff}'
+                    | '\u{ffa0}'
+            )
+            || matches!(
+                c,
+                '\u{180b}'..='\u{180f}'
+                    | '\u{2000}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202f}'
+                    | '\u{205f}'..='\u{206f}'
+                    | '\u{fe00}'..='\u{fe0f}'
+                    | '\u{fff0}'..='\u{fff8}'
+                    | '\u{1bca0}'..='\u{1bca3}'
+                    | '\u{1d173}'..='\u{1d17a}'
+                    | '\u{e0000}'..='\u{e0fff}'
+            )
     };
     if !tag.contains(escaped) && tag.chars().nth(MAX_TAG_CHARS).is_none() {
         return tag;
@@ -54878,6 +54904,24 @@ mod turn_holder_tests {
         // So do other line breaks, direction marks and a literal backslash.
         let odd = caller("mcp:x", Some("a\u{2028}b\u{202e}c\\n")).expect("a caller");
         assert_eq!(odd.full(), r"mcp:x ns=a\u{2028}b\u{202e}c\\n");
+        // Invisible format/zero-width chars are escaped so they cannot spoof fields.
+        let invis =
+            caller("mcp:x", Some("a\u{200b}b\u{2060}c\u{00a0}d\u{feff}e")).expect("a caller");
+        assert_eq!(
+            invis.full(),
+            r"mcp:x ns=a\u{200b}b\u{2060}c\u{a0}d\u{feff}e"
+        );
+        // Every Default_Ignorable range is covered, including variation selectors,
+        // tag characters, and the supplementary-plane format blocks.
+        let invis_ranges = caller(
+            "mcp:x",
+            Some("a\u{180b}b\u{fe0f}c\u{fff0}d\u{1bca0}e\u{1d173}f\u{e0001}g\u{e0100}h\u{e0fff}"),
+        )
+        .expect("a caller");
+        assert_eq!(
+            invis_ranges.full(),
+            r"mcp:x ns=a\u{180b}b\u{fe0f}c\u{fff0}d\u{1bca0}e\u{1d173}f\u{e0001}g\u{e0100}h\u{e0fff}"
+        );
         let long = caller("mcp:x", Some(&"n".repeat(5_000))).expect("a caller");
         assert_eq!(long.full().chars().count(), MAX_TAG_CHARS + 3);
     }
