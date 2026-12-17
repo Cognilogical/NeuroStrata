@@ -196,8 +196,14 @@ impl ManagedOntologyGraphId {
         if namespace_key.is_empty() {
             return None;
         }
+        // A managed IRI for a reserved namespace must not parse back into a
+        // usable identity: projection never targets migration quarantine, and
+        // the encoded spelling can hide the reserved literal.
+        let namespace = percent_decode(namespace_key)?;
+        if is_reserved_projection_namespace(&namespace) {
+            return None;
+        }
         if graph_key == "registry:shacl" {
-            let namespace = percent_decode(namespace_key)?;
             return Some(Self {
                 graph_iri: graph_iri.to_string(),
                 source_kind: ManagedOntologySourceKind::RegistryShacl,
@@ -911,6 +917,33 @@ mod tests {
         let scope = namespace_projection_scope("team.alpha").expect("valid namespace");
         assert_eq!(scope.graph_prefix, "urn:neurostrata:ontology:team.alpha:");
         assert_eq!(scope.embedded_prefix, EMBEDDED_GRAPH_PREFIX);
+    }
+
+    #[test]
+    fn managed_graph_parse_rejects_reserved_namespaces() {
+        let hash = sha256_hex(b"row");
+        for reserved in [crate::store::ladybug::QUARANTINE_NAMESPACE, "_quarantine"] {
+            assert!(
+                ManagedOntologyGraphId::parse(&format!(
+                    "urn:neurostrata:ontology:{reserved}:registry:shacl"
+                ))
+                .is_none(),
+                "registry graph of reserved namespace '{reserved}' must not parse"
+            );
+            assert!(
+                ManagedOntologyGraphId::parse(&format!(
+                    "urn:neurostrata:ontology:{reserved}:memory:{hash}"
+                ))
+                .is_none(),
+                "memory graph of reserved namespace '{reserved}' must not parse"
+            );
+        }
+        // The percent-encoded spelling hides the same reserved literal.
+        assert!(
+            ManagedOntologyGraphId::parse("urn:neurostrata:ontology:_%71uarantine:registry:shacl")
+                .is_none(),
+            "percent-decoding exposes the reserved literal"
+        );
     }
 
     #[test]
