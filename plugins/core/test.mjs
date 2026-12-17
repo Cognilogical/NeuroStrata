@@ -10966,6 +10966,98 @@ describe('working-set read record and recall dehydration', () => {
     }
   })
 
+  it('views a malformed newer-epoch working set as blank without touching it', async () => {
+    const root = canonicalTempDir('ns-core-ws-load-malformed-newer-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(
+        root,
+        wsState(scope, { epoch: 1, roots: 'not-an-array' })
+      )
+      const before = readFileSync(path, 'utf8')
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      let state
+      try {
+        state = await loadWorkingSet(scope)
+      } finally {
+        console.error = original
+      }
+      // The raw newer-epoch object is unvalidated: returning it would make
+      // every render/touch/mark call site throw on its malformed fields.
+      assert.deepEqual(state, wsState(scope))
+      assert.ok(Array.isArray(state.roots))
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) => line.includes('newer epoch')),
+        `expected a newer-epoch warning, got ${JSON.stringify(warnings)}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('warns instead of dropping a read record when the swept working set fails validation', async () => {
+    const root = canonicalTempDir('ns-core-ws-sweep-invalid-')
+    try {
+      const scope = wsScope(root)
+      const id = `tool:${'a'.repeat(64)}`
+      const sha = 'b'.repeat(12)
+      const pointer = `[NeuroStrata GC Stub -> path=src/a.ts | sha256=${sha} | bytes=10 | governing_ids=[]]`
+      const digest = {
+        id,
+        project_id: scope.projectId,
+        path_key: 'src/a.ts',
+        tool_name: 'read',
+        sha256: sha,
+        bytes: 10,
+        epoch: scope.epoch,
+        last_touched_turn: 0,
+        read_count: 1
+      }
+      const stub = {
+        id,
+        tool_name: 'read',
+        rel_path: 'src/a.ts',
+        sha256: sha,
+        bytes: 10,
+        epoch: scope.epoch,
+        last_touched_turn: 0,
+        governing_ids: [],
+        pointer,
+        byte_cost: Buffer.byteLength(`${pointer}\n`)
+      }
+      // Strict validation accepts a duplicated pair, but the tool-pair cap
+      // collapses digests by id without deduplicating stubs: recording one
+      // more read leaves more stubs than digests, which the post-sweep
+      // validation refuses.
+      const path = wsParent(
+        root,
+        wsState(scope, {
+          tool_output_digests: [digest, digest],
+          tool_output_stubs: [stub, stub]
+        })
+      )
+      const before = readFileSync(path, 'utf8')
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await recordReadOutput(scope, 'read text', 'read', 'src/b.ts', [])
+      } finally {
+        console.error = original
+      }
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) => line.includes('failed validation')),
+        `expected a post-sweep validation warning, got ${JSON.stringify(warnings)}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   for (const [label, overrides] of [
     ['project', { project_id: 'f'.repeat(64) }],
     ['namespace', { namespace: 'Other' }],

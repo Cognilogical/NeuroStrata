@@ -4317,13 +4317,6 @@ function wsInspectWorkingSet(
     ? { state: null, refusal: 'newer' }
     : { state: adopted, refusal: null }
 }
-/** Read-path view: a refused state is viewed as blank, never returned. */
-function wsHeldWorkingSet(
-  raw: unknown,
-  active: WorkingSetScope
-): WorkingSetState | null {
-  return wsInspectWorkingSet(raw, active).state
-}
 /**
  * Writer policy: only a state that is this session's at this epoch may be
  * mutated. Anything else is named in a warning and left byte-identical, so an
@@ -4549,7 +4542,11 @@ export async function loadWorkingSet(
       `${loaded.path} holds a working set from a newer epoch that could not be` +
         ` adopted; leaving it untouched`
     )
-    return (inspected.state ?? raw) as WorkingSetState
+    // The raw state is unvalidated (the inspection refused it), so it must
+    // never reach a caller as a WorkingSetState: render, touch and mark code
+    // walks its fields and would throw. View it as blank at this epoch; the
+    // file itself stays byte-identical.
+    return inspected.state ?? clean
   }
   return inspected.state ?? clean
 }
