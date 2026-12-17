@@ -12033,6 +12033,7 @@ impl LadybugStore {
         protect_previous: bool,
     ) -> Result<usize> {
         reject_quarantine_namespace(namespace, "deleting a generation")?;
+        reject_embedded_namespace(namespace, "deleting a generation")?;
         if generation == 0 {
             anyhow::bail!("generation 0 is not generation-scoped");
         }
@@ -12107,6 +12108,7 @@ impl LadybugStore {
     #[cfg(test)]
     pub async fn prune_generations(&self, namespace: &str, keep: usize) -> Result<usize> {
         reject_quarantine_namespace(namespace, "pruning generations")?;
+        reject_embedded_namespace(namespace, "pruning generations")?;
         let keep = keep.max(2);
         // A failed pointer read must fail the prune, not read as "nothing
         // active" (which would make every generation look superseded).
@@ -12699,6 +12701,7 @@ impl LadybugStore {
     /// retried.
     pub async fn repair_namespace_hygiene(&self, namespace: &str) -> Result<(usize, usize)> {
         reject_quarantine_namespace(namespace, "namespace hygiene repair")?;
+        reject_embedded_namespace(namespace, "namespace hygiene repair")?;
         const PAGE: usize = 500;
         self.repair_namespace_hygiene_with_page(namespace, PAGE)
             .await
@@ -19743,6 +19746,7 @@ impl LadybugStore {
         if namespace == QUARANTINE_NAMESPACE {
             anyhow::bail!("namespace '{QUARANTINE_NAMESPACE}' is reserved for store migration");
         }
+        reject_embedded_namespace(namespace, "updating a legacy row")?;
         crate::domain::validate_namespace(namespace)?;
         if crate::domain::validate_id(id).is_ok() {
             anyhow::bail!("refusing to bypass DR-2 for the valid id '{id}'");
@@ -22065,6 +22069,7 @@ impl VectorStore for LadybugStore {
     /// separate get and upsert.
     async fn increment_metadata_counter(&self, namespace: &str, id: &str, key: &str) -> Result<()> {
         reject_quarantine_namespace(namespace, "a metadata counter increment")?;
+        reject_embedded_namespace(namespace, "a metadata counter increment")?;
         let namespace = namespace.to_string();
         let id = id.to_string();
         let key = key.to_string();
@@ -22507,6 +22512,7 @@ impl VectorStore for LadybugStore {
 
     async fn delete(&self, namespace: &str, id: &str) -> Result<()> {
         reject_quarantine_namespace(namespace, "a delete")?;
+        reject_embedded_namespace(namespace, "a delete")?;
         // A namespace that no release would have written is refused before
         // the write turn, so a malformed scope cannot reach a Cypher match.
         crate::domain::validate_namespace_legacy(namespace)?;
@@ -22736,7 +22742,9 @@ impl VectorStore for LadybugStore {
         // A quarantined row is not tenant data in any direction: neither its
         // source nor its destination may be the reserved namespace (#7).
         reject_quarantine_namespace(from, "relocating out of the namespace")?;
+        reject_embedded_namespace(from, "relocating out of the namespace")?;
         reject_quarantine_namespace(to, "relocating into the namespace")?;
+        reject_embedded_namespace(to, "relocating into the namespace")?;
         if !legacy_source && from == to {
             // A strict id in its own namespace is a no-op: no store read.
             return Ok(RelocateOutcome::SameNamespace);
@@ -23079,6 +23087,7 @@ impl VectorStore for LadybugStore {
         keep: &[String],
     ) -> Result<usize> {
         reject_quarantine_namespace(namespace, "declared-edge reconciliation")?;
+        reject_embedded_namespace(namespace, "declared-edge reconciliation")?;
         let namespace = namespace.to_string();
         let id = id.to_string();
         let rel_type = rel_type.to_string();
@@ -23106,6 +23115,7 @@ impl VectorStore for LadybugStore {
         keep: &[String],
     ) -> Result<usize> {
         reject_quarantine_namespace(namespace, "declared-edge rebinding")?;
+        reject_embedded_namespace(namespace, "declared-edge rebinding")?;
         if !is_valid_relation_name(rel_type) {
             anyhow::bail!("invalid relation name for edge rebind: {rel_type}");
         }
@@ -23285,6 +23295,7 @@ impl VectorStore for LadybugStore {
 
     async fn relink_edges(&self, namespace: &str, source_key: &str) -> Result<usize> {
         reject_quarantine_namespace(namespace, "edge relinking")?;
+        reject_embedded_namespace(namespace, "edge relinking")?;
         // Declarations live in each memory's metadata, which survives ingestion;
         // only the edges themselves are lost with the nodes. Replaying them is
         // therefore a read of what is already stored, not a guess.
@@ -23812,6 +23823,7 @@ impl VectorStore for LadybugStore {
 
     async fn clear_ingested(&self, namespace: &str) -> Result<()> {
         reject_quarantine_namespace(namespace, "clearing ingested rows")?;
+        reject_embedded_namespace(namespace, "clearing ingested rows")?;
         let namespace = namespace.to_string();
         let index_namespace = namespace.clone();
         let safe_ns = escape_ladybug_string(&namespace);
@@ -23842,6 +23854,7 @@ impl VectorStore for LadybugStore {
 
     async fn begin_generation(&self, namespace: &str, source_key: &str) -> Result<u64> {
         reject_quarantine_namespace(namespace, "beginning a generation")?;
+        reject_embedded_namespace(namespace, "beginning a generation")?;
         let namespace = namespace.to_string();
         let source_key = source_key.to_string();
         // #453: a begin creates the generation and pointer rows, so it is a
@@ -23939,6 +23952,7 @@ impl VectorStore for LadybugStore {
         generation: u64,
     ) -> Result<()> {
         reject_quarantine_namespace(namespace, "publishing a generation")?;
+        reject_embedded_namespace(namespace, "publishing a generation")?;
         #[cfg(test)]
         publication_phase_barrier("staged", generation);
         let namespace = namespace.to_string();
@@ -24152,6 +24166,7 @@ impl VectorStore for LadybugStore {
         target: u64,
         pending: bool,
     ) -> Result<Option<(u64, u64)>> {
+        reject_embedded_namespace(namespace, "publishing a generation")?;
         #[cfg(test)]
         publication_phase_barrier("staged", target);
         let namespace = namespace.to_string();
@@ -24313,6 +24328,7 @@ impl VectorStore for LadybugStore {
     }
 
     async fn recover_pending_relink(&self, namespace: &str, source_key: &str) -> Result<usize> {
+        reject_embedded_namespace(namespace, "recovering a pending relink")?;
         let namespace = namespace.to_string();
         let source_key = source_key.to_string();
         let pointer_id = escape_ladybug_string(&crate::parser::ingest::generation_key(
@@ -24390,6 +24406,7 @@ impl VectorStore for LadybugStore {
         generation: u64,
     ) -> Result<()> {
         reject_quarantine_namespace(namespace, "aborting a generation")?;
+        reject_embedded_namespace(namespace, "aborting a generation")?;
         let namespace = namespace.to_string();
         let refresh_ns = namespace.clone();
         let source_key = source_key.to_string();
@@ -25073,6 +25090,7 @@ impl VectorStore for LadybugStore {
     /// takes none (bead neurostrata-3fi.6). Touch one column instead.
     async fn increment_access_count(&self, namespace: &str, id: &str) -> Result<()> {
         reject_quarantine_namespace(namespace, "an access-count increment")?;
+        reject_embedded_namespace(namespace, "an access-count increment")?;
         let namespace = namespace.to_string();
         let id = id.to_string();
         // #453: retrieval rewrites a metadata column, so this is a metered
@@ -59530,6 +59548,12 @@ impl LadybugStore {
         // batch, so a transaction never begins with a malformed address.
         crate::domain::validate_namespace(namespace)
             .map_err(|e| ActionError::Storage(e.to_string()))?;
+        // A batch stages arbitrary MemoryPayload rows under one namespace:
+        // `_embedded` stores the shared embedded graphs, so committing tenant
+        // rows there would recreate the scope collision refused everywhere
+        // else. Checked before any read, identity gate or write turn.
+        reject_embedded_namespace(namespace, "a kinetic action batch")
+            .map_err(|e| ActionError::Storage(e.to_string()))?;
         // Store-boundary vault provenance, as in `upsert`: a staged write
         // may not mint vault stamps unless it comes from the trusted vault
         // importer or updates a row that is already vault-owned.
@@ -74297,6 +74321,304 @@ mod ontology_projection_tx_tests {
         assert!(
             format!("{error}").contains("cannot reconcile"),
             "the reconcile error is returned: {error}"
+        );
+    }
+
+    async fn stored_row_count(store: &LadybugStore, namespace: &str) -> i64 {
+        let namespace = namespace.to_string();
+        store
+            .with_conn(move |conn| {
+                let mut rows = conn.query(&format!(
+                    "MATCH (m:Memory) WHERE m.namespace = '{}' RETURN count(*)",
+                    escape_ladybug_string(&namespace)
+                ))?;
+                let row = rows
+                    .next()
+                    .expect("count query returns one row")
+                    .row_result()?;
+                Ok(catalog_column_value(&row, 0)
+                    .parse::<i64>()
+                    .expect("count is an integer"))
+            })
+            .await
+            .expect("count stored rows")
+    }
+
+    async fn stored_metadata(store: &LadybugStore, namespace: &str, id: &str) -> String {
+        let namespace = namespace.to_string();
+        let id = id.to_string();
+        store
+            .with_conn(move |conn| {
+                let mut rows = conn.query(&format!(
+                    "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{}' RETURN m.metadata",
+                    escape_ladybug_string(&id),
+                    escape_ladybug_string(&namespace)
+                ))?;
+                let row = rows.next().expect("the seeded row exists").row_result()?;
+                Ok(catalog_column_value(&row, 0))
+            })
+            .await
+            .expect("read stored metadata")
+    }
+
+    async fn generation_row_count(store: &LadybugStore, namespace: &str) -> i64 {
+        let namespace = namespace.to_string();
+        store
+            .with_conn(move |conn| {
+                let mut rows = conn.query(&format!(
+                    "MATCH (g:IngestGeneration) WHERE g.namespace = '{}' RETURN count(*)",
+                    escape_ladybug_string(&namespace)
+                ))?;
+                let row = rows
+                    .next()
+                    .expect("count query returns one row")
+                    .row_result()?;
+                Ok(catalog_column_value(&row, 0)
+                    .parse::<i64>()
+                    .expect("count is an integer"))
+            })
+            .await
+            .expect("count generation rows")
+    }
+
+    /// F1: a public batch write path must refuse the shared embedded scope
+    /// before it stages anything, while an ordinary namespace still commits.
+    #[tokio::test]
+    async fn task11_review2_commit_action_batch_refuses_embedded_namespace() {
+        let (_dir, store) = test_store().await;
+        let embedded = crate::store::ontology_catalog::EMBEDDED_NAMESPACE;
+        let error = store
+            .commit_action_batch(
+                embedded,
+                action_batch(vec![("batch-row", plain_payload("shared scope collision"))]),
+            )
+            .await
+            .expect_err("a kinetic batch never stages Memory rows into the shared scope");
+        assert!(
+            matches!(
+                error,
+                crate::rdf::action::ActionError::Storage(ref message)
+                    if message.contains("_embedded")
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            stored_row_count(&store, embedded).await,
+            0,
+            "the refused batch lands no row in the shared scope"
+        );
+
+        store
+            .commit_action_batch(
+                "probe",
+                action_batch(vec![("batch-row", plain_payload("ordinary row"))]),
+            )
+            .await
+            .expect("an ordinary namespace batch still commits");
+        assert_eq!(
+            stored_row_count(&store, "probe").await,
+            1,
+            "the positive control row lands"
+        );
+    }
+
+    #[tokio::test]
+    async fn task11_review2_delete_refuses_embedded_namespace() {
+        let (_dir, store) = test_store().await;
+        let embedded = crate::store::ontology_catalog::EMBEDDED_NAMESPACE;
+        seed_row(
+            &store,
+            embedded,
+            "embedded-row",
+            &plain_payload("shared scope row"),
+        )
+        .await;
+
+        let error = store
+            .delete(embedded, "embedded-row")
+            .await
+            .expect_err("a delete never removes a row from the shared scope");
+        assert!(format!("{error}").contains("_embedded"), "{error}");
+        assert_eq!(
+            stored_row_count(&store, embedded).await,
+            1,
+            "the refused delete changes nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn task11_review2_counter_writes_refuse_embedded_namespace() {
+        let (_dir, store) = test_store().await;
+        let embedded = crate::store::ontology_catalog::EMBEDDED_NAMESPACE;
+        let id = "embedded-row";
+        seed_row(&store, embedded, id, &plain_payload("shared scope row")).await;
+        let before = stored_metadata(&store, embedded, id).await;
+
+        let access = store
+            .increment_access_count(embedded, id)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let counter = store
+            .increment_metadata_counter(embedded, id, "hits")
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        for (name, result) in [("access-count", access), ("metadata-counter", counter)] {
+            let error = result.expect_err("a counter never rewrites a shared-scope row");
+            assert!(error.contains("_embedded"), "{name}: {error}");
+        }
+        assert_eq!(
+            stored_metadata(&store, embedded, id).await,
+            before,
+            "no counter changed the shared-scope row"
+        );
+    }
+
+    #[tokio::test]
+    async fn task11_review2_relocate_refuses_embedded_namespace() {
+        let (_dir, store) = test_store().await;
+        let embedded = crate::store::ontology_catalog::EMBEDDED_NAMESPACE;
+        seed_row(
+            &store,
+            embedded,
+            "embedded-row",
+            &plain_payload("shared scope row"),
+        )
+        .await;
+        seed_row(&store, "probe", "probe-row", &plain_payload("tenant row")).await;
+
+        let out = store
+            .relocate("embedded-row", embedded, "probe")
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let into = store
+            .relocate("probe-row", "probe", embedded)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        for (name, result) in [("out of", out), ("into", into)] {
+            let error = result.expect_err("a relocate never crosses the shared scope");
+            assert!(error.contains("_embedded"), "{name}: {error}");
+        }
+        assert_eq!(stored_row_count(&store, embedded).await, 1);
+        assert_eq!(stored_row_count(&store, "probe").await, 1);
+    }
+
+    #[tokio::test]
+    async fn task11_review2_maintenance_refuses_embedded_namespace() {
+        let (_dir, store) = test_store().await;
+        let embedded = crate::store::ontology_catalog::EMBEDDED_NAMESPACE;
+        let mut payload = plain_payload("ingested row");
+        payload.user_id = "auto-ingestor".to_string();
+        seed_row(&store, embedded, "ingested-row", &payload).await;
+
+        let clear = store
+            .clear_ingested(embedded)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let prune = store
+            .prune_generations(embedded, 2)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let repair = store
+            .repair_namespace_hygiene(embedded)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        for (name, result) in [("clear", clear), ("prune", prune), ("repair", repair)] {
+            let error = result.expect_err("maintenance never rewrites the shared scope");
+            assert!(error.contains("_embedded"), "{name}: {error}");
+        }
+        assert_eq!(stored_row_count(&store, embedded).await, 1);
+    }
+
+    #[tokio::test]
+    async fn task11_review2_generation_lifecycle_refuses_embedded_namespace() {
+        let (_dir, store) = test_store().await;
+        let embedded = crate::store::ontology_catalog::EMBEDDED_NAMESPACE;
+
+        let begin = store
+            .begin_generation(embedded, "src")
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let publish = store
+            .publish_generation(embedded, "src", 1)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let abort = store
+            .abort_generation(embedded, "src", 1)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let cas = store
+            .publish_generation_cas(embedded, "src", 0, 1, false)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let recover = store
+            .recover_pending_relink(embedded, "src")
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        for (name, result) in [
+            ("begin", begin),
+            ("publish", publish),
+            ("abort", abort),
+            ("cas", cas),
+            ("recover", recover),
+        ] {
+            let error = result.expect_err("a generation write never targets the shared scope");
+            assert!(error.contains("_embedded"), "{name}: {error}");
+        }
+        assert_eq!(generation_row_count(&store, embedded).await, 0);
+    }
+
+    #[tokio::test]
+    async fn task11_review2_declared_edge_paths_refuse_embedded_namespace() {
+        let (_dir, store) = test_store().await;
+        let embedded = crate::store::ontology_catalog::EMBEDDED_NAMESPACE;
+        seed_row(
+            &store,
+            embedded,
+            "edge-row",
+            &plain_payload("shared scope edge row"),
+        )
+        .await;
+        let before = stored_metadata(&store, embedded, "edge-row").await;
+
+        let reconcile = store
+            .reconcile_declared_edges(embedded, "edge-row", "GOVERNS", &[])
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let rebind = store
+            .rebind_declared_edges(embedded, "edge-row", "GOVERNS", &[], &[])
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let relink = store
+            .relink_edges(embedded, "src")
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        for (name, result) in [
+            ("reconcile", reconcile),
+            ("rebind", rebind),
+            ("relink", relink),
+        ] {
+            let error = result.expect_err("an edge path never rewrites the shared scope");
+            assert!(error.contains("_embedded"), "{name}: {error}");
+        }
+        assert_eq!(
+            stored_metadata(&store, embedded, "edge-row").await,
+            before,
+            "no edge path changed the shared-scope row"
         );
     }
 }
