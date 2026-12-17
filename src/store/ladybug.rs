@@ -19970,27 +19970,29 @@ impl LadybugStore {
         };
         self.write_with_deadline(what, move |conn| {
             // The target row may already own a managed projection even when
-            // this record's own payload is ordinary (a retype-out): refuse it
-            // before any mutation, with the path that maintains the projection.
+            // this record's own payload is ordinary (a retype-out), and ids are
+            // globally unique: probe by id alone so a managed row in ANOTHER
+            // namespace gets the same actionable refusal instead of a raw
+            // primary-key violation. Ordinary cross-namespace collisions keep
+            // their existing handling below.
             let target = conn
                 .query(&format!(
-                    "MATCH (m:Memory {{id: '{safe_id}', namespace: '{safe_ns}'}}) RETURN m.memory_type, m.metadata LIMIT 1"
+                    "MATCH (m:Memory {{id: '{safe_id}'}}) RETURN m.namespace, m.memory_type, m.metadata LIMIT 1"
                 ))?
                 .next()
                 .map(|row| row.row_result())
                 .transpose()?;
             if let Some(row) = target {
-                let target_type = row
+                let target_namespace = row
                     .first()
                     .map(|value| format!("{value}"))
                     .unwrap_or_default();
-                if target_type == ONTOLOGY_MEMORY_TYPE {
-                    anyhow::bail!(
-                        "memory '{id_for_turn}' is an ontology row; its managed projection is refreshed only by upsert -- use upsert"
-                    );
-                }
-                let target_metadata = row
+                let target_type = row
                     .get(1)
+                    .map(|value| format!("{value}"))
+                    .unwrap_or_default();
+                let target_metadata = row
+                    .get(2)
                     .map(|value| format!("{value}"))
                     .unwrap_or_default();
                 // Fail closed on unreadable metadata: defaulting it to `{}`
@@ -20005,9 +20007,19 @@ impl LadybugStore {
                         )
                     })?
                 };
+                let where_clause = if target_namespace == namespace_owned {
+                    String::new()
+                } else {
+                    format!(" in namespace '{target_namespace}'")
+                };
+                if target_type == ONTOLOGY_MEMORY_TYPE {
+                    anyhow::bail!(
+                        "memory '{id_for_turn}' is an ontology row{where_clause}; its managed projection is refreshed only by upsert -- use upsert"
+                    );
+                }
                 if crate::registry::is_registry_row(&target_metadata) {
                     anyhow::bail!(
-                        "memory '{id_for_turn}' is a registry row; its managed projection is refreshed only by upsert -- use upsert"
+                        "memory '{id_for_turn}' is a registry row{where_clause}; its managed projection is refreshed only by upsert -- use upsert"
                     );
                 }
             }
@@ -70580,6 +70592,63 @@ mod ontology_projection_tx_tests {
             .await
             .expect_err("unreadable metadata is refused, never read as empty");
         assert!(error.to_string().contains("unreadable metadata"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn machine_record_refuses_a_cross_namespace_managed_target() {
+        let (_dir, store) = test_store().await;
+        // Ids are globally unique: a managed row in another namespace must get
+        // the actionable upsert refusal, not a raw primary-key violation.
+        let ontology_id = "shared-ontology-id";
+        let iri = "http://example.org/onto/shared";
+        let ttl = format!("@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n");
+        store
+            .upsert(
+                "probe",
+                ontology_id,
+                vec![],
+                ontology_payload(&ttl, ontology_metadata(iri, &[])),
+            )
+            .await
+            .expect("seed the ontology row");
+        let registry_id = "shared-registry-id";
+        let mut registry_payload = ordinary_payload("fact");
+        registry_payload.metadata = crate::registry::registry_metadata(&["auth".to_string()]);
+        store
+            .upsert("probe", registry_id, vec![], registry_payload)
+            .await
+            .expect("seed the registry row");
+        for (id, kind) in [(ontology_id, "ontology"), (registry_id, "registry")] {
+            for error in [
+                store
+                    .append_record("other", id, vec![], ordinary_payload("fact"))
+                    .await
+                    .expect_err("append refuses a cross-namespace managed target"),
+                store
+                    .put_record("other", id, vec![], ordinary_payload("fact"))
+                    .await
+                    .expect_err("put refuses a cross-namespace managed target"),
+            ] {
+                let message = error.to_string();
+                assert!(message.contains("use upsert"), "{message}");
+                assert!(
+                    message.contains(kind) && message.contains("namespace 'probe'"),
+                    "the refusal names the managed kind and its real namespace: {message}"
+                );
+            }
+        }
+        // Ordinary cross-namespace collisions keep their existing handling.
+        store
+            .append_record("probe", "ordinary-shared", vec![], ordinary_payload("fact"))
+            .await
+            .expect("seed an ordinary row");
+        assert!(
+            store
+                .append_record("other", "ordinary-shared", vec![], ordinary_payload("fact"))
+                .await
+                .is_err(),
+            "an ordinary cross-namespace collision still errors"
+        );
     }
 
     #[tokio::test]
