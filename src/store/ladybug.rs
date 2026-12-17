@@ -57789,6 +57789,16 @@ fn active_index_row(
     Some((valid_from, id, payload))
 }
 
+/// Revalidate a stored registry SHACL document before it can mutate the index.
+/// The registry row is historical input like an ontology row, so the same byte
+/// and triple bounds plus Turtle syntax gate applies.
+fn prevalidate_registry_shacl(ttl: &str) -> anyhow::Result<()> {
+    check_ontology_source_bounds(ttl.as_bytes(), 0)?;
+    let triples = parse_ontology_source(ttl.as_bytes())?;
+    check_ontology_source_bounds(ttl.as_bytes(), triples.len())?;
+    Ok(())
+}
+
 /// Load one stored ontology row into the in-memory index. Bounds and Turtle
 /// syntax are rechecked here because historical rows predate the write gate.
 fn load_ontology_row_into_index(
@@ -58018,12 +58028,26 @@ impl LadybugStore {
                 idx.overlay_higher_priority(&registry_vocab, &registry_id);
             }
             if let Some(ttl) = m.get("shacl_shapes").and_then(|v| v.as_str()) {
-                if let Err(error) = idx.merge_shacl_document(ttl, &registry_id) {
-                    tracing::warn!(
-                        "skipping registry SHACL shapes in namespace '{}': {}",
+                // Pre-validate before any index mutation: an oversize or
+                // malformed historical registry document must warn and skip,
+                // naming its source row, not allocate or panic mid-merge.
+                match prevalidate_registry_shacl(ttl) {
+                    Ok(()) => {
+                        if let Err(error) = idx.merge_shacl_document(ttl, &registry_id) {
+                            tracing::warn!(
+                                "skipping registry SHACL shapes from '{}' in namespace '{}': {}",
+                                registry_id,
+                                namespace,
+                                error
+                            );
+                        }
+                    }
+                    Err(error) => tracing::warn!(
+                        "skipping registry SHACL shapes from '{}' in namespace '{}': {}",
+                        registry_id,
                         namespace,
                         error
-                    );
+                    ),
                 }
             }
             if let Some(extra_dom) = m.get("default_domain").and_then(|v| v.as_str()) {
@@ -71713,6 +71737,148 @@ mod ontology_projection_tx_tests {
                 .iter()
                 .any(|v| v.why.contains("row mentions required")),
             "SHACL rows are additive in deterministic order: {after:?}"
+        );
+    }
+
+    fn rule_shape(shape_iri: &str, path: &str, message: &str) -> String {
+        format!(
+            "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
+             <{shape_iri}> a sh:NodeShape ;\n\
+                 sh:targetClass <https://neurostrata.org/vocab#Rule> ;\n\
+                 sh:property [ sh:path <{path}> ; sh:minCount 1 ; sh:message \"{message}\" ] .\n"
+        )
+    }
+
+    async fn seed_registry_row(store: &LadybugStore, shacl: &str, vocabulary: Value) {
+        let mut metadata = crate::registry::registry_metadata(&[]);
+        metadata["vocabulary"] = vocabulary;
+        metadata["shacl_shapes"] = json!(shacl);
+        let payload = MemoryPayload {
+            content: crate::registry::registry_content("probe"),
+            user_id: "owner".to_string(),
+            memory_type: "context".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        seed_row(
+            &store,
+            "probe",
+            &crate::registry::registry_row_id("probe"),
+            &payload,
+        )
+        .await;
+    }
+
+    fn rule_payload() -> MemoryPayload {
+        MemoryPayload {
+            content: "rule body".to_string(),
+            user_id: "u1".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"source": "owner", "enforcement": "ENFORCED"}),
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_ontology_skips_oversize_registry_shacl_without_partial_mutation() {
+        let (_dir, store) = test_store().await;
+        let thing = "https://example.org/Thing";
+        let registry_target = "https://example.org/RegistryTarget";
+        let oversize = format!(
+            "{}\n# {}\n",
+            rule_shape(
+                "https://example.org/OversizeRegistryShape",
+                "https://neurostrata.org/vocab#domain",
+                "oversize registry shape must not load",
+            ),
+            "x".repeat(crate::store::ontology_catalog::MAX_ONTOLOGY_BYTES),
+        );
+        seed_registry_row(
+            &store,
+            &oversize,
+            json!({"equivalents": [[thing, registry_target]]}),
+        )
+        .await;
+        seed_row(
+            &store,
+            "probe",
+            "onto-oversize-registry",
+            &ontology_payload(
+                &rule_shape(
+                    "https://example.org/RowShape",
+                    "https://neurostrata.org/vocab#mentions",
+                    "row shape still loads",
+                ),
+                ontology_row_metadata(1, Some("shacl")),
+            ),
+        )
+        .await;
+
+        store.refresh_ontology("probe").await;
+        let idx = store.get_ontology("probe");
+        assert_eq!(
+            idx.equivalent_of(thing),
+            Some(registry_target.to_string()),
+            "registry vocabulary still applies when its SHACL document is skipped"
+        );
+        let violations = idx.validate_strict_post_image(&rule_payload());
+        assert!(
+            !violations
+                .iter()
+                .any(|v| v.why.contains("oversize registry shape must not load")),
+            "an oversize registry SHACL document must be skipped, not loaded: {violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.why.contains("row shape still loads")),
+            "skipping registry SHACL must not poison ontology row shapes: {violations:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_ontology_skips_malformed_registry_shacl_without_partial_mutation() {
+        let (_dir, store) = test_store().await;
+        let thing = "https://example.org/Thing";
+        let registry_target = "https://example.org/RegistryTarget";
+        seed_registry_row(
+            &store,
+            "<https://example.org/BrokenShape> a sh:NodeShape ;",
+            json!({"equivalents": [[thing, registry_target]]}),
+        )
+        .await;
+        seed_row(
+            &store,
+            "probe",
+            "onto-malformed-registry",
+            &ontology_payload(
+                &rule_shape(
+                    "https://example.org/RowShape",
+                    "https://neurostrata.org/vocab#mentions",
+                    "row shape still loads",
+                ),
+                ontology_row_metadata(1, Some("shacl")),
+            ),
+        )
+        .await;
+
+        store.refresh_ontology("probe").await;
+        let idx = store.get_ontology("probe");
+        assert_eq!(
+            idx.equivalent_of(thing),
+            Some(registry_target.to_string()),
+            "registry vocabulary still applies when its SHACL document is malformed"
+        );
+        let violations = idx.validate_strict_post_image(&rule_payload());
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.why.contains("row shape still loads")),
+            "a malformed registry SHACL document must be skipped without partial mutation: {violations:?}"
         );
     }
 }
