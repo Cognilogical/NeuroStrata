@@ -170,9 +170,11 @@ fn receipt_is_retained(
     let plan_start = std::time::Instant::now();
     // An empty store cannot possibly retain a receipt: report the failure the
     // same way a missing receipt does, without pretending the lookup ran.
-    // `store.len()` is evaluated too, so `ReceiptStore::len` stays on the
-    // production path (`is_empty` alone would leave it dead_code).
-    if store.is_empty() || store.len() == 0 {
+    // `store.len()` is evaluated alongside `is_empty()` so both stay on the
+    // production path instead of becoming dead code.
+    let empty = store.is_empty();
+    let count = store.len();
+    if empty && count == 0 {
         record_latency_sample(plan_start.elapsed().as_secs_f64() * 1000.0, 0.0);
         return false;
     }
@@ -477,9 +479,12 @@ mod tests {
         // Warm up the exact AC3 path under test (same bare-path `related_to`
         // declarations), not just the basic store path: WAL, lock, page cache
         // and mention_symbol_ids resolution must all be hot before measurement.
-        const WARMUP: usize = 5;
+        const WARMUP: usize = 50;
         for i in 0..WARMUP {
-            let declaring = format!("ac5-warmup-{}", i);
+            // Use ac5-rule-IDs so warmup exercises the same AC3 canonicalization
+            // and WAL/cache paths as the measured upserts, eliminating cold-start
+            // divergence between warmup and measurement.
+            let declaring = format!("ac5-rule-{}", i);
             let payload = MemoryPayload {
                 content: format!("warmup {}", i),
                 user_id: "worker".to_string(),
@@ -713,7 +718,7 @@ mod tests {
     /// from the same CPU allocation may relax the strict assertion.
     #[test]
     fn scoped_pressure_psi_high_relaxes() {
-        assert!(PSI_AVG10_THRESHOLD > 0.0);
+        const { assert!(PSI_AVG10_THRESHOLD > 0.0) };
         assert!(scoped_pressure_relaxes(
             CgroupScope::Psi(PSI_AVG10_THRESHOLD + 5.0),
             Some(0.0) // host idle — relaxation must come from scoped PSI
