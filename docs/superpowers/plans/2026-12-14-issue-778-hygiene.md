@@ -42,16 +42,19 @@
 - `cargo test --bin neurostrata-mcp task_update_reply_leaves_out_the_description`
 - `cargo test --bin neurostrata-mcp claim_sends_a_related_ruling_once_per_context`
   (RED before the fix, GREEN after)
+- `cargo test --bin neurostrata-mcp claim_restores_rulings_when_epoch_changes_before_finalize`
 - `cargo test --bin neurostrata-mcp claim_and_get_list_ruling_notes_from_related_tasks`
 - `cargo test --bin neurostrata-mcp related_ruling`
 - `cargo fmt --check`, `cargo check`
 
 ## Evidence trail
 
-- CI on `c1a00b2c`: 20 of 20 checks pass. The macOS build was first
-  cancelled because no hosted runner was acquired (job `152059449528`,
-  "The job was not acquired by Runner of type hosted"); the re-attempt
-  passed (job `152083003209`).
+- CI at head `a6039a24`: every check passes except the `Proof` check,
+  which skips. macOS has been flaky on runner capacity, not code: the
+  first run cancelled the macOS build because no hosted runner was
+  acquired (job `152059449528`, "The job was not acquired by Runner of
+  type hosted"), a re-attempt passed (job `152083003209`), and another
+  run hit the same capacity limit (jobs `152168575791`, `152168575356`).
 - The first commit and push used `--no-verify` and
   `NEUROSTRATA_SKIP_GATE=1` (pre-existing Clippy diagnostics in the
   staged `src/task/mod.rs`; the NeuroStrata daemon was unreachable).
