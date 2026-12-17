@@ -10,8 +10,9 @@ use oxrdf::{GraphName, GraphNameRef, NamedNode};
 
 use crate::parser::ingest::{is_unpinned_own_target, split_scoped_id};
 use crate::store::ontology_catalog::{
-    managed_batch_row_transition, managed_projection_transition, validate_managed_payload,
-    ManagedBatchAccumulator, ManagedOntologyGraphId, NamespaceProjectionScope, OntologyMetadata,
+    check_ontology_source_bounds, managed_batch_row_transition, managed_projection_transition,
+    parse_ontology_source, source_bytes, validate_managed_payload, ManagedBatchAccumulator,
+    ManagedOntologyGraphId, NamespaceProjectionScope, OntologyMetadata, OntologySchemaRole,
     ONTOLOGY_MEMORY_TYPE,
 };
 use crate::traits::{
@@ -57751,12 +57752,67 @@ impl LadybugStore {
 }
 
 /// The ontology inputs a refresh reads in one store turn: the registry
-/// metadata and the two payload sets (domain rows and ontology rows).
+/// metadata and the three payload sets (action, concept, and ontology rows).
 type OntologyLoad = (
     Option<serde_json::Value>,
     Vec<(String, MemoryPayload)>,
     Vec<(String, MemoryPayload)>,
+    Vec<(String, MemoryPayload)>,
 );
+
+/// Shared active-row filter for the ontology index: archived, retired
+/// (`valid_to`), and mesh-conflicting rows never load. Sorted callers use the
+/// returned `(valid_from, id)` prefix.
+fn active_index_row(
+    id: String,
+    payload: MemoryPayload,
+    now_ts: i64,
+) -> Option<(i64, String, MemoryPayload)> {
+    let archived = payload
+        .metadata
+        .get("archived")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let retired = match payload.metadata.get("valid_to") {
+        Some(v) if !v.is_null() => v.as_i64().map(|ts| ts > 0 && ts <= now_ts).unwrap_or(true),
+        _ => false,
+    };
+    let conflicting = crate::synaptic_mesh::conflict::is_conflicting_metadata(&payload.metadata);
+    if archived || retired || conflicting {
+        return None;
+    }
+    let valid_from = payload
+        .metadata
+        .get("valid_from")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    Some((valid_from, id, payload))
+}
+
+/// Load one stored ontology row into the in-memory index. Bounds and Turtle
+/// syntax are rechecked here because historical rows predate the write gate.
+fn load_ontology_row_into_index(
+    idx: &mut crate::rdf::OntologyIndex,
+    row_id: &str,
+    payload: &MemoryPayload,
+) -> anyhow::Result<()> {
+    let metadata = OntologyMetadata::from_metadata(&payload.metadata)?;
+    let source = source_bytes(payload);
+    check_ontology_source_bounds(source, 0)?;
+    let triples = parse_ontology_source(source)?;
+    check_ontology_source_bounds(source, triples.len())?;
+    match metadata.schema_role {
+        OntologySchemaRole::Shacl => {
+            idx.merge_shacl_document(&payload.content, row_id)?;
+        }
+        OntologySchemaRole::Ontology => {
+            let mut row_idx = crate::rdf::OntologyIndex::default();
+            row_idx.load_ontology_assertions(&triples, row_id);
+            idx.overlay_higher_priority(&row_idx, row_id);
+        }
+    }
+    Ok(())
+}
 
 impl LadybugStore {
     pub async fn refresh_ontology(&self, namespace: &str) {
@@ -57765,12 +57821,13 @@ impl LadybugStore {
             return;
         }
         let namespace_owned = namespace.to_string();
+        let registry_id = crate::registry::registry_row_id(namespace);
+        let registry_id_owned = registry_id.clone();
         let loaded = self
             .with_conn(
                 move |conn: &Connection| -> Result<OntologyLoad> {
                     let safe_ns = escape_ladybug_string(&namespace_owned);
-                    let rid = crate::registry::registry_row_id(&namespace_owned);
-                    let safe_id = escape_ladybug_string(&rid);
+                    let safe_id = escape_ladybug_string(&registry_id_owned);
                     let query = format!(
                         "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{}' RETURN m.metadata",
                         safe_id, safe_ns
@@ -57862,11 +57919,50 @@ impl LadybugStore {
                         }
                     }
 
-                    Ok((reg_meta, actions, concepts))
+                    // Ontology rows are authoritative index input: a failed
+                    // read keeps the last good cache instead of silently
+                    // refreshing as if the namespace had no ontology rows.
+                    let mut ontologies = Vec::new();
+                    let ontology_query = format!(
+                        "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.memory_type = '{}' RETURN m.id, m.content, m.user_id, m.agent_name, m.location, m.location_lines, m.metadata",
+                        safe_ns, ONTOLOGY_MEMORY_TYPE
+                    );
+                    for row in conn.query(&ontology_query)? {
+                        let row = row.row_result()?;
+                        let id = format!("{}", row[0]);
+                        let content = format!("{}", row[1]);
+                        let user_id = format!("{}", row[2]);
+                        let agent_name_str = format!("{}", row[3]);
+                        let location = format!("{}", row[4]);
+                        let location_lines = format!("{}", row[5]);
+                        let meta_str = format!("{}", row[6]);
+                        let metadata = serde_json::from_str::<serde_json::Value>(&meta_str)
+                            .unwrap_or_else(|_| serde_json::json!({}));
+                        ontologies.push((
+                            id,
+                            MemoryPayload {
+                                content,
+                                user_id,
+                                memory_type: ONTOLOGY_MEMORY_TYPE.to_string(),
+                                agent_name: if agent_name_str.is_empty()
+                                    || agent_name_str == "unknown"
+                                {
+                                    None
+                                } else {
+                                    Some(agent_name_str)
+                                },
+                                location,
+                                location_lines,
+                                metadata,
+                            },
+                        ));
+                    }
+
+                    Ok((reg_meta, actions, concepts, ontologies))
                 },
             )
             .await;
-        let (metadata, action_rows, concept_rows) = match loaded {
+        let (metadata, action_rows, concept_rows, ontology_rows) = match loaded {
             Ok(loaded) => loaded,
             Err(error) => {
                 // A busy or failed read must leave the last good index in
@@ -57881,22 +57977,54 @@ impl LadybugStore {
                 return;
             }
         };
+        let now_ts = chrono::Utc::now().timestamp();
         let mut idx = metadata
             .as_ref()
             .map(crate::rdf::OntologyIndex::from_registry_metadata)
             .unwrap_or_default();
         // The shipped vocabulary relations (sub-classes, equivalences,
         // sub-properties, symmetric/transitive properties...) are always in
-        // the index; a registry row may refine or extend them.
+        // the index; ontology rows and the registry may refine or extend them.
         idx.load_vocabulary_value(crate::traits::memory_vocabulary());
+
+        // Ontology rows load in deterministic (valid_from, id) order. Each
+        // row overlays the previous one, so the later row wins on a conflicting
+        // term or shape definition.
+        let mut active_ontology: Vec<(i64, String, MemoryPayload)> = ontology_rows
+            .into_iter()
+            .filter_map(|(id, payload)| active_index_row(id, payload, now_ts))
+            .collect();
+        active_ontology.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_vf, row_id, payload) in active_ontology {
+            if let Err(error) = load_ontology_row_into_index(&mut idx, &row_id, &payload) {
+                // A stored historical row can be malformed even though the
+                // write path refuses new ones: warn with the row id and skip
+                // it for index load only.
+                tracing::warn!(
+                    "skipping ontology row '{}' in namespace '{}': {}",
+                    row_id,
+                    namespace,
+                    error
+                );
+            }
+        }
+
+        // Registry metadata is the namespace control plane and loads last:
+        // its vocabulary and SHACL shapes outrank every ontology row.
         if let Some(ref m) = metadata {
             if let Some(v) = m.get("vocabulary") {
-                idx.load_vocabulary_value(v);
+                let mut registry_vocab = crate::rdf::OntologyIndex::default();
+                registry_vocab.load_vocabulary_value(v);
+                idx.overlay_higher_priority(&registry_vocab, &registry_id);
             }
             if let Some(ttl) = m.get("shacl_shapes").and_then(|v| v.as_str()) {
-                let _ = idx.load_shacl_shapes(ttl);
-            } else {
-                idx.clear_shacl_shapes();
+                if let Err(error) = idx.merge_shacl_document(ttl, &registry_id) {
+                    tracing::warn!(
+                        "skipping registry SHACL shapes in namespace '{}': {}",
+                        namespace,
+                        error
+                    );
+                }
             }
             if let Some(extra_dom) = m.get("default_domain").and_then(|v| v.as_str()) {
                 idx.add_domain(crate::rdf::ontology::DomainEntry {
@@ -57909,36 +58037,12 @@ impl LadybugStore {
         }
 
         // Hydrate concept taxonomy rows into the OntologyIndex cache.
-        let now_ts = chrono::Utc::now().timestamp();
         idx.load_concept_rows(&concept_rows, now_ts);
 
         // Compile active action_type rows in deterministic (valid_from, id) order.
         let mut active_actions: Vec<(i64, String, MemoryPayload)> = action_rows
             .into_iter()
-            .filter_map(|(id, payload)| {
-                let archived = payload
-                    .metadata
-                    .get("archived")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let retired = match payload.metadata.get("valid_to") {
-                    Some(v) if !v.is_null() => {
-                        v.as_i64().map(|ts| ts > 0 && ts <= now_ts).unwrap_or(true)
-                    }
-                    _ => false,
-                };
-                let conflicting =
-                    crate::synaptic_mesh::conflict::is_conflicting_metadata(&payload.metadata);
-                if archived || retired || conflicting {
-                    return None;
-                }
-                let vf = payload
-                    .metadata
-                    .get("valid_from")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                Some((vf, id, payload))
-            })
+            .filter_map(|(id, payload)| active_index_row(id, payload, now_ts))
             .collect();
         active_actions.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         for (_vf, row_id, payload) in active_actions {
@@ -71325,6 +71429,290 @@ mod ontology_projection_tx_tests {
                 .expect("read foreign importer")
                 .is_none(),
             "the refused import writes nothing"
+        );
+    }
+
+    fn ontology_row_metadata(valid_from: i64, schema_role: Option<&str>) -> Value {
+        let mut metadata = json!({
+            "ontology": {
+                "format": "turtle",
+                "ontology_iri": "https://example.org/onto/refresh",
+            },
+            "valid_from": valid_from,
+        });
+        if let Some(role) = schema_role {
+            metadata["ontology"]["schema_role"] = json!(role);
+        }
+        metadata
+    }
+
+    #[tokio::test]
+    async fn refresh_ontology_loads_active_ontology_rows_deterministically() {
+        let (_dir, store) = test_store().await;
+        let thing = "https://example.org/Thing";
+        let row_ttl = |target: &str, child: &str| {
+            format!(
+                "@prefix owl: <{OWL}> .\n\
+                 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+                 <{thing}> owl:equivalentClass <{target}> .\n\
+                 <https://example.org/{child}> rdfs:subClassOf <https://example.org/Parent> .\n"
+            )
+        };
+
+        let mut early = ontology_row_metadata(10, None);
+        early["ontology"]["ontology_iri"] = json!("https://example.org/onto/early");
+        seed_row(
+            &store,
+            "probe",
+            "onto-early",
+            &ontology_payload(&row_ttl("https://example.org/Early", "EarlyChild"), early),
+        )
+        .await;
+
+        // Same valid_from: the id breaks the tie, so onto-late-b is last.
+        for (id, target, child) in [
+            ("onto-late-a", "https://example.org/LateA", "LateAChild"),
+            ("onto-late-b", "https://example.org/LateB", "LateBChild"),
+        ] {
+            seed_row(
+                &store,
+                "probe",
+                id,
+                &ontology_payload(&row_ttl(target, child), ontology_row_metadata(20, None)),
+            )
+            .await;
+        }
+
+        let mut archived = ontology_row_metadata(30, None);
+        archived["archived"] = json!(true);
+        seed_row(
+            &store,
+            "probe",
+            "onto-archived",
+            &ontology_payload(
+                &row_ttl("https://example.org/Archived", "ArchivedChild"),
+                archived,
+            ),
+        )
+        .await;
+
+        let mut expired = ontology_row_metadata(40, None);
+        expired["valid_to"] = json!(1);
+        seed_row(
+            &store,
+            "probe",
+            "onto-expired",
+            &ontology_payload(
+                &row_ttl("https://example.org/Expired", "ExpiredChild"),
+                expired,
+            ),
+        )
+        .await;
+
+        let mut conflicting = ontology_row_metadata(50, None);
+        conflicting["mesh"] = json!({"conflict": true});
+        seed_row(
+            &store,
+            "probe",
+            "onto-conflicting",
+            &ontology_payload(
+                &row_ttl("https://example.org/Conflicting", "ConflictingChild"),
+                conflicting,
+            ),
+        )
+        .await;
+
+        store.refresh_ontology("probe").await;
+        let idx = store.get_ontology("probe");
+        assert_eq!(
+            idx.equivalent_of(thing),
+            Some("https://example.org/LateB".to_string()),
+            "rows apply in (valid_from, id) order: the last active row wins"
+        );
+        for child in ["EarlyChild", "LateAChild", "LateBChild"] {
+            assert!(
+                idx.super_classes(&format!("https://example.org/{child}"))
+                    .contains("https://example.org/Parent"),
+                "active ontology row '{child}' must contribute its subClassOf assertion"
+            );
+        }
+        for child in ["ArchivedChild", "ExpiredChild", "ConflictingChild"] {
+            assert!(
+                idx.super_classes(&format!("https://example.org/{child}"))
+                    .is_empty(),
+                "archived, expired, and conflicting row '{child}' must not load"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_ontology_registry_metadata_wins_over_ontology_rows() {
+        let (_dir, store) = test_store().await;
+        let thing = "https://example.org/Thing";
+        let row_only = "https://example.org/RowOnly";
+        let registry_target = "https://example.org/RegistryTarget";
+        let row_target = "https://example.org/RowTarget";
+        let row_only_target = "https://example.org/RowOnlyTarget";
+        let shape_iri = "https://example.org/PrecedenceShape";
+        let rule_class = "https://neurostrata.org/vocab#Rule";
+        let domain_path = "https://neurostrata.org/vocab#domain";
+
+        let registry_shape = format!(
+            "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
+             <{shape_iri}> a sh:NodeShape ;\n\
+                 sh:targetClass <{rule_class}> ;\n\
+                 sh:property [ sh:path <{domain_path}> ; sh:minCount 1 ; sh:message \"registry shape wins\" ] .\n"
+        );
+        let mut registry_metadata = crate::registry::registry_metadata(&[]);
+        registry_metadata["vocabulary"] = json!({
+            "equivalents": [[thing, registry_target]]
+        });
+        registry_metadata["shacl_shapes"] = json!(registry_shape);
+        let registry_id = crate::registry::registry_row_id("probe");
+        let registry_payload = MemoryPayload {
+            content: crate::registry::registry_content("probe"),
+            user_id: "owner".to_string(),
+            memory_type: "context".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: registry_metadata,
+        };
+        seed_row(&store, "probe", &registry_id, &registry_payload).await;
+
+        let row_shape = format!(
+            "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
+             <{shape_iri}> a sh:NodeShape ;\n\
+                 sh:targetClass <{rule_class}> ;\n\
+                 sh:property [ sh:path <{domain_path}> ; sh:minCount 2 ; sh:message \"row shape loses\" ] .\n"
+        );
+        let row_vocabulary_ttl = format!(
+            "@prefix owl: <{OWL}> .\n\
+             <{thing}> owl:equivalentClass <{row_target}> .\n\
+             <{row_only}> owl:equivalentClass <{row_only_target}> .\n"
+        );
+        seed_row(
+            &store,
+            "probe",
+            "onto-precedence-vocabulary",
+            &ontology_payload(
+                &row_vocabulary_ttl,
+                ontology_row_metadata(1, Some("ontology")),
+            ),
+        )
+        .await;
+        seed_row(
+            &store,
+            "probe",
+            "onto-precedence-shape",
+            &ontology_payload(&row_shape, ontology_row_metadata(2, Some("shacl"))),
+        )
+        .await;
+
+        store.refresh_ontology("probe").await;
+        let idx = store.get_ontology("probe");
+        assert_eq!(
+            idx.equivalent_of(thing),
+            Some(registry_target.to_string()),
+            "registry vocabulary outranks an ontology row for the same term"
+        );
+        assert_eq!(
+            idx.equivalent_of(row_only),
+            Some(row_only_target.to_string()),
+            "the ontology row still extends terms the registry does not define"
+        );
+
+        let payload = MemoryPayload {
+            content: "rule body".to_string(),
+            user_id: "u1".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"source": "owner", "enforcement": "ENFORCED"}),
+        };
+        let violations = idx.validate_strict_post_image(&payload);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.why.contains("registry shape wins")),
+            "the registry shape must be the active definition: {violations:?}"
+        );
+        assert!(
+            !violations.iter().any(|v| v.why.contains("row shape loses")),
+            "a lower-priority ontology row shape must not survive the registry shape: {violations:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ontology_row_shapes_affect_strict_post_image_validation() {
+        let (_dir, store) = test_store().await;
+        let rule_class = "https://neurostrata.org/vocab#Rule";
+        let payload = MemoryPayload {
+            content: "rule body".to_string(),
+            user_id: "u1".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"source": "owner", "enforcement": "ENFORCED"}),
+        };
+        let before = store
+            .get_ontology("probe")
+            .validate_strict_post_image(&payload);
+        assert!(
+            !before.iter().any(|v| v.why.contains("row domain required")),
+            "without a refresh no ontology-row shape is loaded: {before:?}"
+        );
+        assert!(
+            !before
+                .iter()
+                .any(|v| v.why.contains("row mentions required")),
+            "without a refresh no ontology-row shape is loaded: {before:?}"
+        );
+
+        for (id, vf, path, message) in [
+            (
+                "onto-shape-domain",
+                10,
+                "https://neurostrata.org/vocab#domain",
+                "row domain required",
+            ),
+            (
+                "onto-shape-mentions",
+                20,
+                "https://neurostrata.org/vocab#mentions",
+                "row mentions required",
+            ),
+        ] {
+            let ttl = format!(
+                "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
+                 <https://example.org/{id}> a sh:NodeShape ;\n\
+                     sh:targetClass <{rule_class}> ;\n\
+                     sh:property [ sh:path <{path}> ; sh:minCount 1 ; sh:message \"{message}\" ] .\n"
+            );
+            seed_row(
+                &store,
+                "probe",
+                id,
+                &ontology_payload(&ttl, ontology_row_metadata(vf, Some("shacl"))),
+            )
+            .await;
+        }
+
+        store.refresh_ontology("probe").await;
+        let after = store
+            .get_ontology("probe")
+            .validate_strict_post_image(&payload);
+        assert!(
+            after.iter().any(|v| v.why.contains("row domain required")),
+            "the refreshed SHACL row must gate strict post-image validation: {after:?}"
+        );
+        assert!(
+            after
+                .iter()
+                .any(|v| v.why.contains("row mentions required")),
+            "SHACL rows are additive in deterministic order: {after:?}"
         );
     }
 }
