@@ -1947,8 +1947,13 @@ pub struct LadybugStore {
     /// Whether `legacy_aliases` has been read from the store this process.
     legacy_aliases_loaded: std::sync::atomic::AtomicBool,
     /// The publication epoch this handle last loaded its alias map at. A
-    /// different process-wide epoch means another handle repointed aliases.
+    /// different epoch for this database means another handle repointed
+    /// aliases.
     legacy_alias_epoch_loaded: std::sync::atomic::AtomicU64,
+    /// Publication epoch shared by every handle of this database. Keyed per
+    /// database path, never process-wide: a publication on one store must not
+    /// invalidate another store's cached alias map.
+    legacy_alias_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Test-only: bump the publication epoch once after the alias read so the
     /// stale-load rejection path can be exercised deterministically.
     #[cfg(test)]
@@ -2183,6 +2188,11 @@ struct DbAliasState {
     /// Who holds `write_lock` right now. Shared exactly like the lock, so
     /// every alias of one file reports the same holder.
     turn_holder: HolderSlot,
+    /// Bumped by every alias rewrite on this database, so each handle can
+    /// detect that its cached alias map predates a publication on a sibling
+    /// handle. Shared exactly like `write_lock`; a different database has its
+    /// own epoch.
+    legacy_alias_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// The request that is using the store: a label such as
@@ -2576,6 +2586,7 @@ fn db_alias_state(path: &std::path::Path) -> Arc<DbAliasState> {
                 write_lock: Arc::new(tokio::sync::Mutex::new(())),
                 write_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 turn_holder: HolderSlot::default(),
+                legacy_alias_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             })
         })
         .clone()
@@ -7432,6 +7443,7 @@ impl LadybugStore {
             legacy_aliases: std::sync::RwLock::new(HashMap::new()),
             legacy_aliases_loaded: std::sync::atomic::AtomicBool::new(false),
             legacy_alias_epoch_loaded: std::sync::atomic::AtomicU64::new(0),
+            legacy_alias_epoch: Arc::clone(&alias_state.legacy_alias_epoch),
             #[cfg(test)]
             legacy_alias_load_race: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -7559,7 +7571,9 @@ impl LadybugStore {
             namespace,
             logical_path_in_namespace(requested_id, namespace),
         );
-        let epoch = LEGACY_ALIAS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        let epoch = self
+            .legacy_alias_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
         if !self
             .legacy_aliases_loaded
             .load(std::sync::atomic::Ordering::Acquire)
@@ -7603,7 +7617,10 @@ impl LadybugStore {
     /// The next lookup re-derives the map from the store — the cache is a
     /// denormalization, never the source of truth.
     fn invalidate_legacy_aliases(&self) {
-        let epoch = LEGACY_ALIAS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let epoch = self
+            .legacy_alias_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
         self.legacy_alias_epoch_loaded
             .store(epoch, std::sync::atomic::Ordering::Release);
         self.legacy_aliases_loaded
@@ -7692,7 +7709,9 @@ impl LadybugStore {
         // Snapshot the epoch before reading. If a publication repoints aliases
         // while this read is in flight, the map describes a state that no
         // longer exists and must not be installed as current.
-        let epoch_at_start = LEGACY_ALIAS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        let epoch_at_start = self
+            .legacy_alias_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         struct AliasLoadDecision {
@@ -7832,9 +7851,14 @@ impl LadybugStore {
         {
             self.legacy_alias_load_race
                 .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            LEGACY_ALIAS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.legacy_alias_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
-        if epoch_at_start != LEGACY_ALIAS_EPOCH.load(std::sync::atomic::Ordering::Acquire) {
+        if epoch_at_start
+            != self
+                .legacy_alias_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
             // A publication won the race. Leave the cache unloaded so the next
             // lookup re-reads the store instead of serving the stale map.
             return Ok(());
@@ -14066,9 +14090,6 @@ fn memory_table_ddl(dimensions: usize) -> (String, [&'static str; 5]) {
 /// Quarantine is a namespace, not a separate table: the row keeps its id,
 /// content and edges, and every ordinary read stays scoped away from it. No
 /// row is ever deleted by the store-open migration.
-/// Bumped by every alias rewrite so every open handle can detect that its
-/// cached alias map predates a publication on a different handle.
-static LEGACY_ALIAS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static LEGACY_ALIAS_EPOCH_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -60239,7 +60260,9 @@ mod store_migration {
             .unwrap()
             .insert("alpha::src/main.rs".to_string(), "src/main.rs".to_string());
         store.legacy_alias_epoch_loaded.store(
-            LEGACY_ALIAS_EPOCH.load(std::sync::atomic::Ordering::Acquire),
+            store
+                .legacy_alias_epoch
+                .load(std::sync::atomic::Ordering::Acquire),
             std::sync::atomic::Ordering::Release,
         );
         store
@@ -64204,6 +64227,43 @@ mod store_migration {
         assert_eq!(payload.content, "updated");
     }
 
+    /// A publication on another database must not invalidate this store's
+    /// cached alias map: the publication epoch is keyed per database path, not
+    /// shared process-wide.
+    #[tokio::test]
+    async fn an_alias_epoch_bump_on_another_database_does_not_invalidate_this_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row("src/main.rs", Some("alpha"), "{}")],
+        );
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        store.load_legacy_aliases().await.expect("cache the alias");
+        assert!(store
+            .legacy_aliases_loaded
+            .load(std::sync::atomic::Ordering::Acquire));
+
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = open(&other_dir.path().join("other.lbug"));
+        other.invalidate_legacy_aliases();
+
+        // A reload would hit the injected failure; a cache hit resolves.
+        store
+            .legacy_alias_load_failures
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            store
+                .resolve_legacy_alias("alpha", "alpha::src/main.rs")
+                .await
+                .expect("the other database's publication leaves this cache valid")
+                .as_deref(),
+            Some("src/main.rs")
+        );
+    }
+
     #[tokio::test]
     async fn a_cached_alias_is_revalidated_after_another_handle_publishes() {
         let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK.lock().await;
@@ -64237,7 +64297,9 @@ mod store_migration {
             })
             .await
             .expect("alias repointed");
-        LEGACY_ALIAS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        store
+            .legacy_alias_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         assert_eq!(
             store
                 .resolve_legacy_alias("alpha", "alpha::src/main.rs")
@@ -64305,9 +64367,9 @@ mod store_migration {
             .legacy_aliases_loaded
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            // A parallel test bumped the process-global LEGACY_ALIAS_EPOCH via a
-            // delete/publish path, so this load refused to publish a map that may
-            // be stale. The migration work already ran; reload to publish.
+            // A publication on this database bumped its alias epoch while this
+            // load was in flight, so it refused to publish a map that may be
+            // stale. The migration work already ran; reload to publish.
             store
                 .load_legacy_aliases()
                 .await
@@ -68739,7 +68801,9 @@ mod store_identity {
         // The alias map is cached per process and loaded at init, before the
         // row above existed; bump the epoch as another handle's publication
         // would, so the next lookup revalidates instead of trusting the cache.
-        LEGACY_ALIAS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        store
+            .legacy_alias_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 
         let (before_vector, before_payload) = store
             .get("probe", "legacy-row")
