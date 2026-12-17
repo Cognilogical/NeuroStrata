@@ -10,7 +10,8 @@ use oxrdf::{GraphName, GraphNameRef, NamedNode};
 
 use crate::parser::ingest::{is_unpinned_own_target, split_scoped_id};
 use crate::store::ontology_catalog::{
-    ManagedOntologyGraphId, NamespaceProjectionScope, OntologyMetadata,
+    managed_projection_transition, validate_managed_payload, ManagedOntologyGraphId,
+    NamespaceProjectionScope, OntologyMetadata, ONTOLOGY_MEMORY_TYPE,
 };
 use crate::traits::{
     DomainMatchMode, DomainSearchOutcome, GraphMatchKind, GraphRead, MemoryHit, MemoryPayload,
@@ -17009,6 +17010,18 @@ fn add_managed_ontology_graph_on_conn(
         options,
         scope,
     )?;
+    // ontobug's registration writes empty provenance defaults. The store owns
+    // the source identity (§6.2), so it stamps the columns here, inside the
+    // same transaction as the registration it describes.
+    let provenance = format!(
+        "MATCH (e:SchemaEntry) WHERE e.graph = '{}' SET e.sourceKind = '{}', e.sourceId = '{}', e.projectorVersion = '{}'",
+        escape_ladybug_string(graph.graph_iri()),
+        escape_ladybug_string(graph.source_kind().as_str()),
+        escape_ladybug_string(graph.source_id()),
+        ontobug::ladybug::PROJECTOR_VERSION,
+    );
+    conn.query(&provenance)
+        .map_err(|error| ontobug::Error::Other(format!("stamp SchemaEntry provenance: {error}")))?;
     if fault_injected!(OntologyProjectionSync) {
         return Err(ontobug::Error::Other(
             "injected ontology projection sync failure".to_string(),
@@ -19845,6 +19858,14 @@ impl LadybugStore {
         if namespace == QUARANTINE_NAMESPACE {
             anyhow::bail!("namespace '_quarantine' is reserved for store migration");
         }
+        // An ontology row owns a managed projection that only the upsert path
+        // validates and synchronizes; a machine record would desynchronize it.
+        if payload.memory_type == ONTOLOGY_MEMORY_TYPE {
+            anyhow::bail!("an ontology row owns a managed projection; use upsert");
+        }
+        if crate::registry::is_registry_row(&payload.metadata) {
+            anyhow::bail!("a registry row owns a managed projection; use upsert");
+        }
         if let Some(key) = [
             "related_to",
             "contained_by",
@@ -19941,12 +19962,45 @@ impl LadybugStore {
             "MATCH (a:Memory {{id: '{safe_id}'}})-[r:RELATES_TO]->(b:Memory) WHERE r.extractor = 'mention-detector' DELETE r"
         );
         let namespace_owned = namespace.to_string();
+        let id_for_turn = id.clone();
         let what = if replace {
             "writing a record"
         } else {
             "appending a record"
         };
         self.write_with_deadline(what, move |conn| {
+            // The target row may already own a managed projection even when
+            // this record's own payload is ordinary (a retype-out): refuse it
+            // before any mutation, with the path that maintains the projection.
+            let target = conn
+                .query(&format!(
+                    "MATCH (m:Memory {{id: '{safe_id}', namespace: '{safe_ns}'}}) RETURN m.memory_type, m.metadata LIMIT 1"
+                ))?
+                .next()
+                .map(|row| row.row_result())
+                .transpose()?;
+            if let Some(row) = target {
+                let target_type = row
+                    .first()
+                    .map(|value| format!("{value}"))
+                    .unwrap_or_default();
+                if target_type == ONTOLOGY_MEMORY_TYPE {
+                    anyhow::bail!(
+                        "memory '{id_for_turn}' is an ontology row; its managed projection is refreshed only by upsert -- use upsert"
+                    );
+                }
+                let target_metadata = row
+                    .get(1)
+                    .map(|value| format!("{value}"))
+                    .unwrap_or_default();
+                let target_metadata: Value = serde_json::from_str(&target_metadata)
+                    .unwrap_or_else(|_| serde_json::json!({}));
+                if crate::registry::is_registry_row(&target_metadata) {
+                    anyhow::bail!(
+                        "memory '{id_for_turn}' is a registry row; its managed projection is refreshed only by upsert -- use upsert"
+                    );
+                }
+            }
             if replace {
                 let owner = conn
                     .query(&owner_query)?
@@ -21095,6 +21149,12 @@ impl VectorStore for LadybugStore {
         // Snapshot provenance before the write turn so the unverified-open
         // guard below never observes a later state change.
         let open_verified = self.open_provenance.is_verified();
+        // Managed ontology/registry payloads are parsed and bounded before the
+        // write turn: a malformed document is refused before anything is
+        // locked or mutated (spec §8.2).
+        validate_managed_payload(&namespace, &id, &payload)?;
+        // Catalog handle for the managed-projection sync inside the row tx.
+        let catalog_context = self.ontobug_catalog_on_conn();
         let outcome = self.write_with_deadline_within_cap("writing a memory", Some(incoming_bytes), move |conn| {
             // `#8`/`#15`: an unverified recovery open must fail closed before
             // touching `Memory` when a qualified write would depend on migration
@@ -21282,6 +21342,31 @@ impl VectorStore for LadybugStore {
                     ),
                 });
             }
+            // Managed-source writes need the catalog tables. DDL runs before
+            // the row transaction (spec §7.1): `CALL table_info` ends an
+            // explicit transaction. The pre- and post-images decide whether
+            // the tables must exist; without them no managed projection can
+            // exist to drop either, so an ordinary write pays no catalog probe.
+            let pre_image = memory_payload_in_conn(conn, &namespace, &id)?;
+            let pre_managed = pre_image.as_ref().is_some_and(|pre| {
+                pre.memory_type == ONTOLOGY_MEMORY_TYPE
+                    || crate::registry::is_registry_row(&pre.metadata)
+            });
+            let post_managed = payload.memory_type == ONTOLOGY_MEMORY_TYPE
+                || id == crate::registry::registry_row_id(&namespace)
+                || crate::registry::is_registry_row(&payload.metadata);
+            let catalog_tables = if pre_managed || post_managed {
+                let catalog = ontobug::Catalog::from_database_uninitialized(
+                    std::sync::Arc::clone(&catalog_context.db),
+                    &catalog_context.local_path,
+                );
+                catalog
+                    .ensure_table_on(conn)
+                    .map_err(|error| anyhow::anyhow!(error))?;
+                true
+            } else {
+                false
+            };
             let safe_id = escape_ladybug_string(&id);
             let safe_ns = escape_ladybug_string(&namespace);
             let safe_content = escape_ladybug_string(&payload.content);
@@ -21354,6 +21439,73 @@ impl VectorStore for LadybugStore {
                         safe_id, safe_ns, safe_content, safe_user_id, safe_memory_type, safe_agent_name, safe_location, safe_location_lines, safe_metadata, vec_str
                     );
                     conn.query(&insert_query)?;
+                }
+                // Project the managed ontology/registry graphs from the
+                // post-image and drop those the pre-image owned but the
+                // post-image no longer does, in this same transaction: a
+                // failed projection rolls the row write back with it.
+                if catalog_tables {
+                    let transition = managed_projection_transition(
+                        &namespace,
+                        &id,
+                        pre_image.as_ref(),
+                        &payload,
+                    )?;
+                    if !transition.is_empty() {
+                        let scope =
+                            crate::store::ontology_catalog::namespace_projection_scope(&namespace)?;
+                        let extra_identities: Vec<String> = pre_image
+                            .as_ref()
+                            .and_then(|payload| {
+                                OntologyMetadata::from_metadata(&payload.metadata).ok()
+                            })
+                            .and_then(|metadata| metadata.ontology_iri)
+                            .into_iter()
+                            .collect();
+                        Self::with_ontobug_catalog_on_conn(
+                            &catalog_context,
+                            conn,
+                            &scope,
+                            |catalog, conn, scope| {
+                                for graph in &transition.drops {
+                                    ensure_no_dependent_managed_imports_on_conn(
+                                        catalog,
+                                        conn,
+                                        scope,
+                                        graph,
+                                        &extra_identities,
+                                    )?;
+                                }
+                                for graph in &transition.drops {
+                                    drop_managed_ontology_graph_on_conn(
+                                        catalog, conn, scope, graph,
+                                    )?;
+                                }
+                                for write in &transition.writes {
+                                    let (role, options) = match &write.ontology {
+                                        Some(metadata) => (
+                                            ontology_projection_role(metadata),
+                                            ontology_projection_options(metadata),
+                                        ),
+                                        None => (
+                                            ontobug::SchemaRole::Shacl,
+                                            ontobug::AddOptions::default(),
+                                        ),
+                                    };
+                                    add_managed_ontology_graph_on_conn(
+                                        catalog,
+                                        conn,
+                                        scope,
+                                        &write.graph,
+                                        &write.document,
+                                        role,
+                                        &options,
+                                    )?;
+                                }
+                                Ok(())
+                            },
+                        )?;
+                    }
                 }
                 Ok(())
             })();
@@ -69471,6 +69623,9 @@ mod ontology_projection_tx_tests {
         let path = store.local_path.clone();
         store
             .with_conn(move |conn| {
+                if !table_exists_checked(conn, "SchemaEntry")? {
+                    return Ok((false, 0));
+                }
                 let catalog = ontobug::Catalog::from_database_uninitialized(db, &path);
                 let token = format!("<{graph_iri}>");
                 let registered = catalog
@@ -69883,6 +70038,430 @@ mod ontology_projection_tx_tests {
                 .expect("registry metadata"),
             vec![ManagedOntologyGraphId::registry("probe").expect("registry graph")],
             "registry metadata names the registry graph even under another id"
+        );
+    }
+
+    fn ordinary_payload(memory_type: &str) -> MemoryPayload {
+        MemoryPayload {
+            content: "ordinary content".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: memory_type.to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        }
+    }
+
+    /// `(sha256, sourceKind, sourceId, projectorVersion)` of the SchemaEntry
+    /// registered for `graph_iri`, or `None` when the graph is not registered.
+    async fn schema_entry(
+        store: &LadybugStore,
+        graph_iri: &str,
+    ) -> Option<(String, String, String, String)> {
+        let graph = graph_iri.to_string();
+        store
+            .with_conn(move |conn| {
+                let mut rows = conn.query(&format!(
+                    "MATCH (e:SchemaEntry) WHERE e.graph = '{}' RETURN e.sha256, e.sourceKind, e.sourceId, e.projectorVersion LIMIT 1",
+                    escape_ladybug_string(&graph)
+                ))?;
+                Ok(rows
+                    .next()
+                    .map(|row| row.row_result())
+                    .transpose()?
+                    .map(|row| {
+                        (
+                            format!("{}", row[0]),
+                            format!("{}", row[1]),
+                            format!("{}", row[2]),
+                            format!("{}", row[3]),
+                        )
+                    }))
+            })
+            .await
+            .expect("read the schema entry")
+    }
+
+    /// Ids of projected content rows of `table` in one managed graph.
+    async fn projected_ids(
+        store: &LadybugStore,
+        table: &'static str,
+        graph_iri: &str,
+    ) -> Vec<String> {
+        let graph = graph_iri.to_string();
+        store
+            .with_conn(move |conn| {
+                let rows = conn.query(&format!(
+                    "MATCH (n:{table}) WHERE n.graph = '{}' RETURN n.id ORDER BY n.id",
+                    escape_ladybug_string(&graph)
+                ))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let row = row.row_result()?;
+                    out.push(format!("{}", row[0]));
+                }
+                Ok(out)
+            })
+            .await
+            .expect("read the projected rows")
+    }
+
+    #[tokio::test]
+    async fn upsert_ontology_memory_projects_schema_entry_and_graph() {
+        let (_dir, store) = test_store().await;
+        let id = "probe::onto-a";
+        let iri = "http://example.org/onto/a";
+        let ttl = format!(
+            "@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n<http://example.org/A> a owl:Class .\n"
+        );
+        let payload = ontology_payload(&ttl, ontology_metadata(iri, &[]));
+        store
+            .upsert("probe", id, vec![], payload)
+            .await
+            .expect("upsert the ontology row");
+        let graph = ManagedOntologyGraphId::memory("probe", id).expect("memory graph");
+
+        let (registered, triples) = graph_state(&store, "probe", graph.graph_iri()).await;
+        assert!(registered, "the managed graph is registered");
+        assert_eq!(
+            triples,
+            crate::store::ontology_catalog::parse_ontology_source(ttl.as_bytes())
+                .expect("valid Turtle")
+                .len(),
+            "every source triple is projected"
+        );
+        let entry = schema_entry(&store, graph.graph_iri())
+            .await
+            .expect("the managed graph has a SchemaEntry");
+        assert_eq!(
+            entry.0,
+            crate::store::ontology_catalog::sha256_hex(ttl.as_bytes()),
+            "SchemaEntry.sha256 records the source document"
+        );
+        assert_eq!(entry.1, "ontology_memory", "sourceKind");
+        assert_eq!(
+            entry.2, id,
+            "sourceId is the stored effective memory id, never the graph hash"
+        );
+        assert_eq!(entry.3, ontobug::ladybug::PROJECTOR_VERSION);
+        assert!(
+            !projected_ids(&store, "OntologyClass", graph.graph_iri())
+                .await
+                .is_empty(),
+            "the class is projected as a content node"
+        );
+    }
+
+    #[tokio::test]
+    async fn upsert_ontology_memory_replaces_projection_on_changed_sha256() {
+        let (_dir, store) = test_store().await;
+        let id = "probe::onto-a";
+        let iri = "http://example.org/onto/a";
+        let first = format!(
+            "@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n<http://example.org/First> a owl:Class .\n"
+        );
+        let second = format!(
+            "@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n<http://example.org/Second> a owl:Class .\n"
+        );
+        store
+            .upsert(
+                "probe",
+                id,
+                vec![],
+                ontology_payload(&first, ontology_metadata(iri, &[])),
+            )
+            .await
+            .expect("first ontology upsert");
+        let graph = ManagedOntologyGraphId::memory("probe", id).expect("memory graph");
+        let first_classes = projected_ids(&store, "OntologyClass", graph.graph_iri()).await;
+        assert_eq!(first_classes.len(), 1, "{first_classes:?}");
+
+        store
+            .upsert(
+                "probe",
+                id,
+                vec![],
+                ontology_payload(&second, ontology_metadata(iri, &[])),
+            )
+            .await
+            .expect("replacing ontology upsert");
+
+        let second_classes = projected_ids(&store, "OntologyClass", graph.graph_iri()).await;
+        assert_eq!(
+            second_classes.len(),
+            1,
+            "the replaced graph keeps no stale projected rows: {second_classes:?}"
+        );
+        assert_ne!(first_classes, second_classes, "the projection changed");
+        let entry = schema_entry(&store, graph.graph_iri())
+            .await
+            .expect("schema entry after replace");
+        assert_eq!(
+            entry.0,
+            crate::store::ontology_catalog::sha256_hex(second.as_bytes()),
+            "SchemaEntry.sha256 tracks the replaced source"
+        );
+        let (_, triples) = graph_state(&store, "probe", graph.graph_iri()).await;
+        assert_eq!(
+            triples,
+            crate::store::ontology_catalog::parse_ontology_source(second.as_bytes())
+                .expect("valid Turtle")
+                .len(),
+            "the graph holds exactly the replaced document"
+        );
+    }
+
+    #[tokio::test]
+    async fn upsert_rejects_malformed_ontology_ttl_without_mutating_source_or_projection() {
+        let (_dir, store) = test_store().await;
+        let id = "probe::onto-a";
+        let iri = "http://example.org/onto/a";
+        let valid = format!("@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n");
+        store
+            .upsert(
+                "probe",
+                id,
+                vec![],
+                ontology_payload(&valid, ontology_metadata(iri, &[])),
+            )
+            .await
+            .expect("seed the valid ontology row");
+        let graph = ManagedOntologyGraphId::memory("probe", id).expect("memory graph");
+        let before = graph_state(&store, "probe", graph.graph_iri()).await;
+        let entry_before = schema_entry(&store, graph.graph_iri()).await;
+        assert!(before.0 && entry_before.is_some());
+
+        let error = store
+            .upsert(
+                "probe",
+                id,
+                vec![],
+                ontology_payload("not turtle @@@", ontology_metadata(iri, &[])),
+            )
+            .await
+            .expect_err("malformed ontology Turtle is refused");
+        assert!(
+            error.to_string().contains("INVALID_ONTOLOGY_SYNTAX"),
+            "{error}"
+        );
+        assert_eq!(
+            store
+                .get("probe", id)
+                .await
+                .expect("read the source row")
+                .expect("the row still exists")
+                .1
+                .content,
+            valid,
+            "the stored source is unchanged"
+        );
+        assert_eq!(
+            graph_state(&store, "probe", graph.graph_iri()).await,
+            before,
+            "the stored projection is unchanged"
+        );
+        assert_eq!(
+            schema_entry(&store, graph.graph_iri()).await,
+            entry_before,
+            "the SchemaEntry is unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn upsert_rolls_back_when_projection_fails_after_row_write() {
+        let (_dir, store) = test_store().await;
+        let id = "probe::onto-a";
+        let iri = "http://example.org/onto/a";
+        let ttl = format!("@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n");
+        let graph = ManagedOntologyGraphId::memory("probe", id).expect("memory graph");
+
+        let _faults = FaultGuard::arm(&store, &[fault_injection::Fault::OntologyProjectionSync]);
+        let error = store
+            .upsert(
+                "probe",
+                id,
+                vec![],
+                ontology_payload(&ttl, ontology_metadata(iri, &[])),
+            )
+            .await
+            .expect_err("the injected projection failure fails the upsert");
+        assert!(
+            error
+                .to_string()
+                .contains("injected ontology projection sync"),
+            "{error}"
+        );
+        assert!(
+            store
+                .get("probe", id)
+                .await
+                .expect("read the row")
+                .is_none(),
+            "the source row rolls back with the failed projection"
+        );
+        assert_eq!(
+            graph_state(&store, "probe", graph.graph_iri()).await,
+            (false, 0),
+            "no partial projection survives the rollback"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_machine_record_refuses_ontology_rows() {
+        let (_dir, store) = test_store().await;
+        let id = "probe::onto-a";
+        let iri = "http://example.org/onto/a";
+        let ttl = format!("@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n");
+        let payload = ontology_payload(&ttl, ontology_metadata(iri, &[]));
+
+        let append = store
+            .append_record("probe", id, vec![], payload.clone())
+            .await
+            .expect_err("append_record refuses an ontology row");
+        assert!(append.to_string().contains("use upsert"), "{append}");
+        let put = store
+            .put_record("probe", id, vec![], payload)
+            .await
+            .expect_err("put_record refuses an ontology row");
+        assert!(put.to_string().contains("use upsert"), "{put}");
+        assert!(
+            store
+                .get("probe", id)
+                .await
+                .expect("read the row")
+                .is_none(),
+            "a refused machine record writes nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn retype_into_or_out_of_ontology_updates_projection_by_post_image() {
+        let (_dir, store) = test_store().await;
+        let id = "probe::row";
+        let iri = "http://example.org/onto/a";
+        let ttl = format!("@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n");
+        let graph = ManagedOntologyGraphId::memory("probe", id).expect("memory graph");
+
+        store
+            .upsert("probe", id, vec![], ordinary_payload("fact"))
+            .await
+            .expect("seed an ordinary row");
+        assert_eq!(
+            graph_state(&store, "probe", graph.graph_iri()).await,
+            (false, 0)
+        );
+
+        store
+            .upsert(
+                "probe",
+                id,
+                vec![],
+                ontology_payload(&ttl, ontology_metadata(iri, &[])),
+            )
+            .await
+            .expect("retype into ontology");
+        assert!(
+            graph_state(&store, "probe", graph.graph_iri()).await.0,
+            "the post-image projects the graph"
+        );
+
+        store
+            .upsert("probe", id, vec![], ordinary_payload("fact"))
+            .await
+            .expect("retype out of ontology");
+        assert_eq!(
+            graph_state(&store, "probe", graph.graph_iri()).await,
+            (false, 0),
+            "the post-image drops the graph"
+        );
+        assert_eq!(
+            store
+                .get("probe", id)
+                .await
+                .expect("read the row")
+                .expect("the row exists")
+                .1
+                .memory_type,
+            "fact"
+        );
+    }
+
+    #[tokio::test]
+    async fn append_record_and_put_record_refuse_ontology_rows_and_targets() {
+        let (_dir, store) = test_store().await;
+        let id = "probe::onto-a";
+        let iri = "http://example.org/onto/a";
+        let ttl = format!("@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n");
+        store
+            .upsert(
+                "probe",
+                id,
+                vec![],
+                ontology_payload(&ttl, ontology_metadata(iri, &[])),
+            )
+            .await
+            .expect("seed the ontology row");
+
+        for error in [
+            store
+                .append_record("probe", id, vec![], ordinary_payload("fact"))
+                .await
+                .expect_err("append refuses an existing ontology target"),
+            store
+                .put_record("probe", id, vec![], ordinary_payload("fact"))
+                .await
+                .expect_err("put refuses an existing ontology target"),
+        ] {
+            assert!(error.to_string().contains("use upsert"), "{error}");
+        }
+        assert_eq!(
+            store
+                .get("probe", id)
+                .await
+                .expect("read the row")
+                .expect("the row exists")
+                .1
+                .memory_type,
+            "ontology",
+            "a refused retype leaves the ontology row untouched"
+        );
+
+        // Control: an ordinary row still flows through both surfaces.
+        let plain = "probe::plain";
+        store
+            .append_record("probe", plain, vec![], ordinary_payload("fact"))
+            .await
+            .expect("append an ordinary row");
+        store
+            .put_record("probe", plain, vec![], ordinary_payload("fact"))
+            .await
+            .expect("put an ordinary row");
+    }
+
+    #[tokio::test]
+    async fn ontology_projection_refuses_quarantine_namespace() {
+        let quarantine = QUARANTINE_NAMESPACE;
+        let error = namespace_projection_scope(quarantine)
+            .expect_err("the migration quarantine is not a projection namespace");
+        assert_eq!(error.code, "QUARANTINE_NAMESPACE_REFUSED");
+        assert!(
+            ManagedOntologyGraphId::registry(quarantine).is_err(),
+            "a quarantined registry graph is refused"
+        );
+        assert!(
+            ManagedOntologyGraphId::memory(quarantine, "row").is_err(),
+            "a quarantined memory graph is refused"
+        );
+        assert!(
+            managed_source_graphs(
+                quarantine,
+                &crate::registry::registry_row_id(quarantine),
+                "context",
+                &json!({})
+            )
+            .is_err(),
+            "the managed-source detector refuses the quarantine"
         );
     }
 }

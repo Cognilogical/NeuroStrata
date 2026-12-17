@@ -124,12 +124,17 @@ impl ManagedOntologyGraphId {
         let scope = namespace_projection_scope(namespace)?;
         let hash = sha256_hex(effective_id.as_bytes());
         let graph_iri = format!("{}memory:{hash}", scope.graph_prefix);
-        Self::parse(&graph_iri).ok_or_else(|| {
+        let mut id = Self::parse(&graph_iri).ok_or_else(|| {
             OntologyCatalogError::new(
                 "INVALID_NAMESPACE",
                 format!("'{namespace}' cannot address an ontology memory graph"),
             )
-        })
+        })?;
+        // The IRI only carries the hash, so `parse` cannot recover the row id.
+        // The effective id is the real source identity (§6.2) and is known
+        // here: keep it instead of the hash.
+        id.source_id = effective_id.to_string();
+        Ok(id)
     }
 
     /// Parse a managed graph IRI back into its identity, or `None` when the IRI
@@ -193,7 +198,8 @@ impl ManagedOntologyGraphId {
     }
 
     /// The addressable source identity: embedded slug, registry row id, or the
-    /// memory graph hash.
+    /// ontology memory id. An id parsed from a memory graph IRI can only carry
+    /// the graph hash; [`Self::memory`] keeps the effective row id instead.
     pub fn source_id(&self) -> &str {
         &self.source_id
     }
@@ -203,8 +209,24 @@ impl ManagedOntologyGraphId {
 pub fn namespace_projection_scope(
     namespace: &str,
 ) -> Result<NamespaceProjectionScope, OntologyCatalogError> {
-    validate_namespace(namespace)?;
+    validate_projection_namespace(namespace)?;
     Ok(NamespaceProjectionScope::new(namespace))
+}
+
+/// Validate a namespace as a projection target: a real tenant namespace,
+/// never the store-migration quarantine. Quarantine rows are recovery
+/// evidence and are readable only through the explicit recovery path.
+fn validate_projection_namespace(namespace: &str) -> Result<(), OntologyCatalogError> {
+    validate_namespace(namespace)?;
+    if namespace == crate::store::ladybug::QUARANTINE_NAMESPACE {
+        return Err(OntologyCatalogError::new(
+            "QUARANTINE_NAMESPACE_REFUSED",
+            format!(
+                "namespace '{namespace}' is reserved for store migration; ontology projection is refused"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Every managed graph a memory row can own a projection for.
@@ -229,6 +251,127 @@ pub fn managed_source_graphs(
         }
     }
     Ok(graphs)
+}
+
+/// One managed graph to (re)project from its authoritative source document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedProjectionWrite {
+    pub graph: ManagedOntologyGraphId,
+    pub document: Vec<u8>,
+    /// Parsed ontology contract for a memory row; `None` for the registry
+    /// SHACL graph, which is always projected in the SHACL role with defaults.
+    pub ontology: Option<OntologyMetadata>,
+}
+
+/// The managed graph changes one memory-row upsert implies, from its
+/// pre-image to its post-image. A graph in both images is replaced rather than
+/// dropped first: replacement must not trip the import-dependency refusal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManagedProjectionTransition {
+    pub drops: Vec<ManagedOntologyGraphId>,
+    pub writes: Vec<ManagedProjectionWrite>,
+}
+
+impl ManagedProjectionTransition {
+    pub fn is_empty(&self) -> bool {
+        self.drops.is_empty() && self.writes.is_empty()
+    }
+}
+
+/// Parse/validate the managed ontology and registry payloads of one upsert
+/// before it takes the write lock or mutates anything (§8.2).
+pub fn validate_managed_payload(
+    namespace: &str,
+    effective_id: &str,
+    payload: &MemoryPayload,
+) -> Result<(), OntologyCatalogError> {
+    if payload.memory_type == ONTOLOGY_MEMORY_TYPE {
+        validate_ontology_memory_source(namespace, effective_id, payload)?;
+    }
+    if effective_id == registry_row_id(namespace)
+        || crate::registry::is_registry_row(&payload.metadata)
+    {
+        validate_registry_shacl_source(namespace, &payload.metadata)?;
+    }
+    Ok(())
+}
+
+/// Graphs a row projects in one image: an ontology row owns its memory graph,
+/// a registry row owns the registry graph while it carries a SHACL document.
+/// Unlike [`managed_source_graphs`] (which answers "what may exist for
+/// delete"), this answers "what must exist for this image", so an image
+/// without a shapes document schedules no write and a removed one a drop.
+fn projection_source_graphs(
+    namespace: &str,
+    effective_id: &str,
+    payload: &MemoryPayload,
+) -> Result<Vec<ManagedOntologyGraphId>, OntologyCatalogError> {
+    let mut graphs = Vec::new();
+    if payload.memory_type == ONTOLOGY_MEMORY_TYPE {
+        graphs.push(ManagedOntologyGraphId::memory(namespace, effective_id)?);
+    }
+    let registry_row = effective_id == registry_row_id(namespace)
+        || crate::registry::is_registry_row(&payload.metadata);
+    if registry_row
+        && payload
+            .metadata
+            .get("shacl_shapes")
+            .and_then(Value::as_str)
+            .is_some()
+    {
+        graphs.push(ManagedOntologyGraphId::registry(namespace)?);
+    }
+    Ok(graphs)
+}
+
+/// The managed graph changes an upsert from `pre` to `post` must apply in the
+/// same transaction as the row write.
+pub fn managed_projection_transition(
+    namespace: &str,
+    effective_id: &str,
+    pre: Option<&MemoryPayload>,
+    post: &MemoryPayload,
+) -> Result<ManagedProjectionTransition, OntologyCatalogError> {
+    let pre_graphs = match pre {
+        Some(payload) => projection_source_graphs(namespace, effective_id, payload)?,
+        None => Vec::new(),
+    };
+    let post_graphs = projection_source_graphs(namespace, effective_id, post)?;
+    let mut transition = ManagedProjectionTransition::default();
+    for graph in &pre_graphs {
+        if !post_graphs.contains(graph) {
+            transition.drops.push(graph.clone());
+        }
+    }
+    for graph in post_graphs {
+        let write = match graph.source_kind() {
+            ManagedOntologySourceKind::OntologyMemory => {
+                let source = validate_ontology_memory_source(namespace, effective_id, post)?;
+                ManagedProjectionWrite {
+                    document: source_bytes(post).to_vec(),
+                    ontology: Some(source.metadata),
+                    graph,
+                }
+            }
+            ManagedOntologySourceKind::RegistryShacl => {
+                let (_, document) = registry_projection_document(namespace, &post.metadata)?
+                    .ok_or_else(|| {
+                        OntologyCatalogError::new(
+                            "INVALID_REGISTRY_SOURCE",
+                            "the registry graph is projected only from metadata.shacl_shapes",
+                        )
+                    })?;
+                ManagedProjectionWrite {
+                    graph,
+                    document,
+                    ontology: None,
+                }
+            }
+            ManagedOntologySourceKind::EmbeddedShacl => continue,
+        };
+        transition.writes.push(write);
+    }
+    Ok(transition)
 }
 
 /// The authoritative projection document for an ontology memory row, if the
@@ -673,13 +816,22 @@ mod tests {
         );
 
         for id in [&registry, &embedded, &memory] {
-            assert_eq!(
-                &ManagedOntologyGraphId::parse(id.graph_iri()).expect("managed IRI parses"),
-                id,
-                "parser round-trips {}",
-                id.graph_iri()
-            );
+            let parsed = ManagedOntologyGraphId::parse(id.graph_iri()).expect("managed IRI parses");
+            assert_eq!(parsed.graph_iri(), id.graph_iri());
+            assert_eq!(parsed.source_kind(), id.source_kind());
+            assert_eq!(parsed.namespace_key(), id.namespace_key());
+            assert_eq!(parsed.graph_key(), id.graph_key());
         }
+        // A memory graph IRI carries only the id hash, so parsing cannot
+        // recover the effective row id; the writer that built it keeps the id
+        // as the source identity (§6.2).
+        assert_eq!(memory.source_id(), "row-effective-id");
+        assert_eq!(
+            ManagedOntologyGraphId::parse(memory.graph_iri())
+                .expect("managed IRI parses")
+                .source_id(),
+            hash
+        );
         assert_eq!(
             ManagedOntologyGraphId::parse("urn:neurostrata:ontology:team.alpha:other:x"),
             None
