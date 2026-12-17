@@ -3490,6 +3490,34 @@ fn functional_pair_count(n: usize) -> usize {
     n.saturating_mul(n)
 }
 
+/// Insert one value into a functional/inverse-functional group, charging the
+/// group's `n^2` pair count as its size grows. Rejecting here keeps the group
+/// maps bounded by `max_inferred_triples` instead of expanding every target
+/// before checking the accumulated cap.
+fn insert_functional_group(
+    groups: &mut BTreeMap<(String, String), BTreeSet<String>>,
+    key: (String, String),
+    value: String,
+    total_pairs: &mut usize,
+    max_inferred_triples: usize,
+) -> Result<(), ReasoningMaterializeError> {
+    let values = groups.entry(key).or_default();
+    let old_len = values.len();
+    if !values.insert(value) {
+        return Ok(());
+    }
+    let old_pairs = functional_pair_count(old_len);
+    let new_pairs = functional_pair_count(values.len());
+    *total_pairs = (*total_pairs).saturating_sub(old_pairs).saturating_add(new_pairs);
+    if *total_pairs > max_inferred_triples {
+        return Err(ReasoningMaterializeError::InferredLimitExceeded {
+            max: max_inferred_triples,
+            actual: *total_pairs,
+        });
+    }
+    Ok(())
+}
+
 fn preflight_functional_cross_product(
     base_triples: &[oxrdf::Triple],
     max_inferred_triples: usize,
@@ -3582,35 +3610,33 @@ fn preflight_functional_cross_product(
 
     let mut values_by_subject: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     let mut subjects_by_value: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut total_pairs: usize = 0;
     for t in base_triples {
         let p = t.predicate.as_str();
         if let Some(targets) = entails_functional.get(p) {
+            let subject = nt_subject(&t.subject);
+            let object = nt_term(&t.object);
             for q in targets {
-                values_by_subject
-                    .entry((q.clone(), nt_subject(&t.subject)))
-                    .or_default()
-                    .insert(nt_term(&t.object));
+                insert_functional_group(
+                    &mut values_by_subject,
+                    (q.clone(), subject.clone()),
+                    object.clone(),
+                    &mut total_pairs,
+                    max_inferred_triples,
+                )?;
             }
         }
         if let Some(targets) = entails_inverse.get(p) {
+            let subject = nt_subject(&t.subject);
+            let object = nt_term(&t.object);
             for q in targets {
-                subjects_by_value
-                    .entry((q.clone(), nt_term(&t.object)))
-                    .or_default()
-                    .insert(nt_subject(&t.subject));
-            }
-        }
-    }
-
-    let mut total_pairs: usize = 0;
-    for groups in [&values_by_subject, &subjects_by_value] {
-        for values in groups.values() {
-            total_pairs = total_pairs.saturating_add(functional_pair_count(values.len()));
-            if total_pairs > max_inferred_triples {
-                return Err(ReasoningMaterializeError::InferredLimitExceeded {
-                    max: max_inferred_triples,
-                    actual: total_pairs,
-                });
+                insert_functional_group(
+                    &mut subjects_by_value,
+                    (q.clone(), object.clone()),
+                    subject.clone(),
+                    &mut total_pairs,
+                    max_inferred_triples,
+                )?;
             }
         }
     }
@@ -4424,7 +4450,8 @@ mod tests {
         // prp-fp emits sameAs for every ordered value pair on one subject
         // (reflexive pairs included, so n^2). A 5,000-value group would
         // allocate 25,000,000 triples inside reason_full() before the inferred
-        // cap was consulted. The pre-flight guard must reject first.
+        // cap was consulted. The pre-flight guard fails during insertion at
+        // the 224th value (224^2 = 50,176 > 50,000).
         let mut base = vec![ex_tb(
             "http://ex.org/p",
             RDF_TYPE,
@@ -4440,16 +4467,15 @@ mod tests {
             .expect_err("oversized functional group must fail closed before reason_full()");
         assert_eq!(
             err.to_string(),
-            "inferred triple count 25000000 exceeds max_inferred_triples 50000"
+            "inferred triple count 50176 exceeds max_inferred_triples 50000"
         );
     }
 
     #[test]
     fn preflight_functional_cross_product_accumulates_across_groups() {
-        // Three groups of five values produce 25 directed pairs each. No
-        // single group exceeds a cap of 25, but the accumulated count reaches
-        // 50 on the second group: the guard must sum across groups and fail
-        // fast rather than let reason_full() materialize them all.
+        // Three groups of five values produce 25 directed pairs each. The
+        // first group fills a cap of 25; the second group's first value raises
+        // the accumulated count to 26 and the guard fails during insertion.
         let mut base = Vec::new();
         for p in 0..3 {
             let prop = format!("http://ex.org/p{p}");
@@ -4467,7 +4493,7 @@ mod tests {
             .expect_err("cross products must accumulate across groups");
         assert_eq!(
             err.to_string(),
-            "inferred triple count 50 exceeds max_inferred_triples 25"
+            "inferred triple count 26 exceeds max_inferred_triples 25"
         );
     }
 
@@ -4535,6 +4561,85 @@ mod tests {
         // 3^2 == 9: at the cap is accepted, one below is rejected.
         assert!(preflight_functional_cross_product(&base, 9).is_ok());
         assert!(preflight_functional_cross_product(&base, 8).is_err());
+    }
+
+    #[test]
+    fn preflight_functional_multi_target_expansion_stops_at_budget() {
+        // Each assertion on p joins every functional superproperty's group. The
+        // guard must reject while groups grow, not allocate every target group
+        // before checking the pair budget.
+        let targets = 50usize;
+        let values = 100usize;
+        let mut base = vec![ex_tb(
+            "http://ex.org/p",
+            RDF_TYPE,
+            "http://www.w3.org/2002/07/owl#FunctionalProperty",
+        )];
+        for t in 0..targets {
+            let q = format!("http://ex.org/q{t}");
+            base.push(ex_tb(
+                &q,
+                RDF_TYPE,
+                "http://www.w3.org/2002/07/owl#FunctionalProperty",
+            ));
+            base.push(ex_tb("http://ex.org/p", RDFS_SUBPROP_OF, &q));
+        }
+        for i in 0..values {
+            base.push(ex_tb(
+                "http://ex.org/x",
+                "http://ex.org/p",
+                &format!("http://ex.org/v{i}"),
+            ));
+        }
+        match preflight_functional_cross_product(&base, 50_000) {
+            Err(ReasoningMaterializeError::InferredLimitExceeded { max, actual }) => {
+                assert_eq!(max, 50_000);
+                assert!(
+                    actual <= max + 2 * values,
+                    "budget must stop during insertion, got actual {actual}"
+                );
+            }
+            other => panic!("expected InferredLimitExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn preflight_inverse_functional_multi_target_expansion_stops_at_budget() {
+        // Inverse-functional superproperties expand one shared value across
+        // every target group; the budget must stop insertion just the same.
+        let targets = 50usize;
+        let subjects = 100usize;
+        let mut base = vec![ex_tb(
+            "http://ex.org/p",
+            RDF_TYPE,
+            "http://www.w3.org/2002/07/owl#InverseFunctionalProperty",
+        )];
+        for t in 0..targets {
+            let q = format!("http://ex.org/q{t}");
+            base.push(ex_tb(
+                &q,
+                RDF_TYPE,
+                "http://www.w3.org/2002/07/owl#InverseFunctionalProperty",
+            ));
+            base.push(ex_tb("http://ex.org/p", RDFS_SUBPROP_OF, &q));
+        }
+        for i in 0..subjects {
+            base.push(ex_tb(
+                &format!("http://ex.org/s{i}"),
+                "http://ex.org/p",
+                "http://ex.org/shared",
+            ));
+        }
+        match preflight_functional_cross_product(&base, 50_000) {
+            Err(ReasoningMaterializeError::InferredLimitExceeded { max, actual }) => {
+                assert_eq!(max, 50_000);
+                assert!(
+                    actual <= max + 2 * subjects,
+                    "budget must stop during insertion, got actual {actual}"
+                );
+            }
+            other => panic!("expected InferredLimitExceeded, got {other:?}"),
+        }
     }
 
     #[test]
