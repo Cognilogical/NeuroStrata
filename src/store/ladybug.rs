@@ -16868,14 +16868,24 @@ fn finish_write_tx<T>(conn: &Connection<'_>, result: Result<T>) -> Result<T> {
         Ok(value) => match conn.query("COMMIT") {
             Ok(_) => Ok(value),
             Err(error) => {
-                let _ = conn.query("ROLLBACK");
-                Err(anyhow::anyhow!("transaction commit failed: {error}"))
+                let error = anyhow::anyhow!("transaction commit failed: {error}");
+                Err(rollback_or_report(conn, error))
             }
         },
-        Err(error) => {
-            let _ = conn.query("ROLLBACK");
-            Err(error)
-        }
+        Err(error) => Err(rollback_or_report(conn, error)),
+    }
+}
+
+/// Roll back after a failed write and never swallow the rollback's own
+/// failure: a transaction left open (or half-rolled-back) is exactly the
+/// state an operator needs to hear about, so it is attached as context to
+/// the primary error instead of being dropped.
+fn rollback_or_report(conn: &Connection<'_>, error: anyhow::Error) -> anyhow::Error {
+    match conn.query("ROLLBACK") {
+        Ok(_) => error,
+        Err(rollback_error) => error.context(format!(
+            "transaction rollback also failed: {rollback_error}"
+        )),
     }
 }
 
@@ -69365,6 +69375,21 @@ mod ontology_projection_tx_tests {
         fn drop(&mut self) {
             fault_injection::disarm(self.key);
         }
+    }
+
+    #[test]
+    fn finish_write_tx_reports_a_failed_rollback_instead_of_ignoring_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store =
+            LadybugStore::for_testing(dir.path().join("db"), 4).expect("open temp database");
+        let conn = Connection::new(&store.db).expect("connection");
+        // No transaction is open, so the engine refuses ROLLBACK: that refusal
+        // must reach the caller, chained behind the primary failure.
+        let error = finish_write_tx::<()>(&conn, Err(anyhow::anyhow!("projection failed")))
+            .expect_err("the primary error is returned");
+        let chain = format!("{error:#}");
+        assert!(chain.contains("projection failed"), "{chain}");
+        assert!(chain.contains("rollback also failed"), "{chain}");
     }
 
     #[test]
