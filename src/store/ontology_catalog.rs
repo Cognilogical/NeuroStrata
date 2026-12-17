@@ -1,0 +1,812 @@
+//! Store-side ontology catalog domain (persistent ontology catalog, Task 5).
+//!
+//! Owns the managed-graph identities, the `metadata.ontology` memory contract,
+//! source bounds and the local-only sharing policy for first-class `ontology`
+//! memory rows.
+
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::fmt;
+
+use crate::domain::validate_namespace;
+use crate::rdf::shacl::embedded_ttl_shapes;
+use crate::registry::registry_row_id;
+use crate::traits::MemoryPayload;
+
+pub use ontobug::ladybug::NamespaceProjectionScope;
+
+/// Maximum Turtle source bytes for one managed ontology/registry document.
+pub const MAX_ONTOLOGY_BYTES: usize = 262_144;
+/// Maximum triples accepted from one managed document parse/projection input.
+pub const MAX_ONTOLOGY_TRIPLES: usize = 10_000;
+/// The first-class memory type carrying a managed ontology or SHACL document.
+pub const ONTOLOGY_MEMORY_TYPE: &str = "ontology";
+/// Shared read-only embedded SHACL graph prefix.
+pub const EMBEDDED_GRAPH_PREFIX: &str = NamespaceProjectionScope::EMBEDDED_PREFIX;
+/// Prefix shared by every managed ontology graph IRI.
+pub const MANAGED_GRAPH_PREFIX: &str = NamespaceProjectionScope::GRAPH_PREFIX;
+
+/// A typed, actionable refusal from the ontology catalog domain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OntologyCatalogError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl OntologyCatalogError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for OntologyCatalogError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for OntologyCatalogError {}
+
+impl From<crate::domain::ValidationError> for OntologyCatalogError {
+    fn from(err: crate::domain::ValidationError) -> Self {
+        Self::new("INVALID_NAMESPACE", err.to_string())
+    }
+}
+
+/// The three authoritative sources a managed ontology graph can project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ManagedOntologySourceKind {
+    EmbeddedShacl,
+    RegistryShacl,
+    OntologyMemory,
+}
+
+/// A managed ontology graph IRI and the source identity behind it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ManagedOntologyGraphId {
+    graph_iri: String,
+    source_kind: ManagedOntologySourceKind,
+    namespace_key: String,
+    graph_key: String,
+    source_id: String,
+}
+
+impl ManagedOntologyGraphId {
+    /// The shared embedded SHACL graph for one shipped document.
+    pub fn embedded(doc_name: &str) -> Result<Self, OntologyCatalogError> {
+        let canonical = embedded_ttl_shapes()
+            .iter()
+            .map(|(name, _)| *name)
+            .find(|name| name.eq_ignore_ascii_case(doc_name))
+            .ok_or_else(|| {
+                OntologyCatalogError::new(
+                    "UNKNOWN_EMBEDDED_SHACL",
+                    format!("'{doc_name}' is not an embedded SHACL document"),
+                )
+            })?;
+        let basename = canonical.strip_suffix(".ttl").unwrap_or(canonical);
+        let slug = embedded_doc_slug(basename);
+        Ok(Self {
+            graph_iri: format!("{EMBEDDED_GRAPH_PREFIX}{slug}"),
+            source_kind: ManagedOntologySourceKind::EmbeddedShacl,
+            namespace_key: "_embedded".to_string(),
+            source_id: slug.clone(),
+            graph_key: slug,
+        })
+    }
+
+    /// The namespace-scoped singleton registry SHACL graph.
+    pub fn registry(namespace: &str) -> Result<Self, OntologyCatalogError> {
+        let scope = namespace_projection_scope(namespace)?;
+        let graph_iri = format!("{}registry:shacl", scope.graph_prefix);
+        Self::parse(&graph_iri).ok_or_else(|| {
+            OntologyCatalogError::new(
+                "INVALID_NAMESPACE",
+                format!("'{namespace}' cannot address a registry SHACL graph"),
+            )
+        })
+    }
+
+    /// The namespace-scoped graph for one stored ontology memory row.
+    ///
+    /// `effective_id` is the id the row actually stores inside the write
+    /// transaction, never the caller's pre-turn spelling.
+    pub fn memory(namespace: &str, effective_id: &str) -> Result<Self, OntologyCatalogError> {
+        if effective_id.trim().is_empty() {
+            return Err(OntologyCatalogError::new(
+                "INVALID_ONTOLOGY_SOURCE_ID",
+                "an ontology memory graph id requires a non-empty effective row id",
+            ));
+        }
+        let scope = namespace_projection_scope(namespace)?;
+        let hash = sha256_hex(effective_id.as_bytes());
+        let graph_iri = format!("{}memory:{hash}", scope.graph_prefix);
+        Self::parse(&graph_iri).ok_or_else(|| {
+            OntologyCatalogError::new(
+                "INVALID_NAMESPACE",
+                format!("'{namespace}' cannot address an ontology memory graph"),
+            )
+        })
+    }
+
+    /// Parse a managed graph IRI back into its identity, or `None` when the IRI
+    /// is not a managed ontology graph.
+    pub fn parse(graph_iri: &str) -> Option<Self> {
+        let rest = graph_iri.strip_prefix(MANAGED_GRAPH_PREFIX)?;
+        if let Some(slug) = rest.strip_prefix("_embedded:") {
+            let canonical = embedded_ttl_shapes()
+                .iter()
+                .map(|(name, _)| *name)
+                .find(|name| {
+                    embedded_doc_slug(name.strip_suffix(".ttl").unwrap_or(name)) == slug
+                })?;
+            let id = Self::embedded(canonical).ok()?;
+            return (id.graph_iri == graph_iri).then_some(id);
+        }
+        let (namespace_key, graph_key) = rest.split_once(':')?;
+        if namespace_key.is_empty() {
+            return None;
+        }
+        if graph_key == "registry:shacl" {
+            let namespace = percent_decode(namespace_key)?;
+            return Some(Self {
+                graph_iri: graph_iri.to_string(),
+                source_kind: ManagedOntologySourceKind::RegistryShacl,
+                namespace_key: namespace_key.to_string(),
+                graph_key: graph_key.to_string(),
+                source_id: registry_row_id(&namespace),
+            });
+        }
+        if let Some(hash) = graph_key.strip_prefix("memory:") {
+            if is_sha256_hex(hash) {
+                return Some(Self {
+                    graph_iri: graph_iri.to_string(),
+                    source_kind: ManagedOntologySourceKind::OntologyMemory,
+                    namespace_key: namespace_key.to_string(),
+                    graph_key: graph_key.to_string(),
+                    source_id: hash.to_string(),
+                });
+            }
+        }
+        None
+    }
+
+    pub fn graph_iri(&self) -> &str {
+        &self.graph_iri
+    }
+
+    pub fn source_kind(&self) -> ManagedOntologySourceKind {
+        self.source_kind
+    }
+
+    /// The percent-encoded namespace key (`_embedded` for shared graphs).
+    pub fn namespace_key(&self) -> &str {
+        &self.namespace_key
+    }
+
+    /// The graph-local key: embedded slug, `registry:shacl`, or `memory:<hash>`.
+    pub fn graph_key(&self) -> &str {
+        &self.graph_key
+    }
+
+    /// The addressable source identity: embedded slug, registry row id, or the
+    /// memory graph hash.
+    pub fn source_id(&self) -> &str {
+        &self.source_id
+    }
+}
+
+/// Store-side adapter over the shared managed-graph scope.
+pub fn namespace_projection_scope(
+    namespace: &str,
+) -> Result<NamespaceProjectionScope, OntologyCatalogError> {
+    validate_namespace(namespace)?;
+    Ok(NamespaceProjectionScope::new(namespace))
+}
+
+fn embedded_doc_slug(basename: &str) -> String {
+    let lower = basename.to_ascii_lowercase();
+    let mut out = String::with_capacity(lower.len());
+    for byte in lower.bytes() {
+        match byte {
+            b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn percent_decode(encoded: &str) -> Option<String> {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_value(bytes[i + 1])?;
+            let lo = hex_value(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// Deterministic SHA-256 hex digest (lowercase, 64 characters).
+pub fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+
+    let digest = Sha256::digest(data);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        write!(out, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    out
+}
+
+/// The Turtle source bytes of an ontology row: `payload.content`.
+pub fn source_bytes(payload: &MemoryPayload) -> &[u8] {
+    payload.content.as_bytes()
+}
+
+/// Parse ontology source as Turtle, rejecting invalid UTF-8/syntax.
+pub fn parse_ontology_source(source: &[u8]) -> Result<Vec<oxrdf::Triple>, OntologyCatalogError> {
+    let mut triples = Vec::new();
+    for triple in oxttl::TurtleParser::new().for_slice(source) {
+        let triple = triple.map_err(|err| {
+            OntologyCatalogError::new(
+                "INVALID_ONTOLOGY_SYNTAX",
+                format!("invalid Turtle ontology source: {err}"),
+            )
+        })?;
+        triples.push(triple);
+    }
+    Ok(triples)
+}
+
+/// Fail-closed size/triple-count bounds for one managed document.
+pub fn check_ontology_source_bounds(
+    source: &[u8],
+    triple_count: usize,
+) -> Result<(), OntologyCatalogError> {
+    if source.len() > MAX_ONTOLOGY_BYTES {
+        return Err(OntologyCatalogError::new(
+            "ONTOLOGY_TOO_LARGE",
+            format!(
+                "ontology source is {} bytes; the maximum is {MAX_ONTOLOGY_BYTES} (256 KiB)",
+                source.len()
+            ),
+        ));
+    }
+    if triple_count > MAX_ONTOLOGY_TRIPLES {
+        return Err(OntologyCatalogError::new(
+            "ONTOLOGY_TOO_MANY_TRIPLES",
+            format!(
+                "ontology source has {triple_count} triples; the maximum is {MAX_ONTOLOGY_TRIPLES}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The effective import set: `metadata.ontology.imports` unioned with parsed
+/// `owl:imports` IRIs, deduplicated in deterministic sorted order.
+pub fn effective_imports(metadata: &OntologyMetadata, triples: &[oxrdf::Triple]) -> Vec<String> {
+    let mut imports: BTreeSet<String> = metadata.imports.iter().cloned().collect();
+    for triple in triples {
+        if triple.predicate.as_str() == OWL_IMPORTS {
+            if let oxrdf::Term::NamedNode(node) = &triple.object {
+                imports.insert(node.as_str().to_string());
+            }
+        }
+    }
+    imports.into_iter().collect()
+}
+
+const OWL_IMPORTS: &str = "http://www.w3.org/2002/07/owl#imports";
+
+impl ManagedOntologySourceKind {
+    /// The stable wire name used by catalog reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EmbeddedShacl => "embedded_shacl",
+            Self::RegistryShacl => "registry_shacl",
+            Self::OntologyMemory => "ontology_memory",
+        }
+    }
+}
+
+/// Supported source formats for an ontology memory row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OntologyFormat {
+    Turtle,
+}
+
+impl OntologyFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Turtle => "turtle",
+        }
+    }
+}
+
+/// Whether the row contributes OWL/RDFS assertions or SHACL shapes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OntologySchemaRole {
+    Ontology,
+    Shacl,
+}
+
+impl OntologySchemaRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ontology => "ontology",
+            Self::Shacl => "shacl",
+        }
+    }
+}
+
+/// Parsed `metadata.ontology` contract. Unknown extra keys are ignored (and
+/// left untouched in the stored metadata) for forward compatibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OntologyMetadata {
+    pub format: OntologyFormat,
+    pub schema_role: OntologySchemaRole,
+    pub ontology_iri: Option<String>,
+    pub version: Option<String>,
+    pub imports: Vec<String>,
+    pub applies_to: Vec<String>,
+}
+
+impl Default for OntologyMetadata {
+    fn default() -> Self {
+        Self {
+            format: OntologyFormat::Turtle,
+            schema_role: OntologySchemaRole::Ontology,
+            ontology_iri: None,
+            version: None,
+            imports: Vec::new(),
+            applies_to: Vec::new(),
+        }
+    }
+}
+
+impl OntologyMetadata {
+    /// Parse and validate `metadata.ontology`; absent means all defaults.
+    pub fn from_metadata(metadata: &Value) -> Result<Self, OntologyCatalogError> {
+        let Some(envelope) = metadata.get("ontology") else {
+            return Ok(Self::default());
+        };
+        let envelope = envelope.as_object().ok_or_else(|| {
+            OntologyCatalogError::new(
+                "INVALID_ONTOLOGY_METADATA",
+                "metadata.ontology must be an object",
+            )
+        })?;
+        let mut out = Self::default();
+        if let Some(value) = envelope.get("format") {
+            let raw = value.as_str().ok_or_else(|| {
+                OntologyCatalogError::new(
+                    "INVALID_ONTOLOGY_FORMAT",
+                    "metadata.ontology.format must be a string",
+                )
+            })?;
+            if !raw.eq_ignore_ascii_case("turtle") && !raw.eq_ignore_ascii_case("ttl") {
+                return Err(OntologyCatalogError::new(
+                    "INVALID_ONTOLOGY_FORMAT",
+                    format!("unsupported ontology format '{raw}'; supported: turtle, ttl"),
+                ));
+            }
+            out.format = OntologyFormat::Turtle;
+        }
+        if let Some(value) = envelope.get("schema_role") {
+            let raw = value.as_str().ok_or_else(|| {
+                OntologyCatalogError::new(
+                    "INVALID_ONTOLOGY_SCHEMA_ROLE",
+                    "metadata.ontology.schema_role must be a string",
+                )
+            })?;
+            out.schema_role = match raw {
+                "ontology" => OntologySchemaRole::Ontology,
+                "shacl" => OntologySchemaRole::Shacl,
+                other => {
+                    return Err(OntologyCatalogError::new(
+                        "INVALID_ONTOLOGY_SCHEMA_ROLE",
+                        format!(
+                            "unsupported ontology schema_role '{other}'; supported: ontology, shacl"
+                        ),
+                    ))
+                }
+            };
+        }
+        out.ontology_iri = optional_string(envelope, "ontology_iri")?;
+        out.version = optional_string(envelope, "version")?;
+        out.imports = string_array(envelope, "imports")?;
+        out.applies_to = string_array(envelope, "applies_to")?;
+        Ok(out)
+    }
+}
+
+fn optional_string(
+    envelope: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, OntologyCatalogError> {
+    match envelope.get(key) {
+        None => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(OntologyCatalogError::new(
+            "INVALID_ONTOLOGY_METADATA",
+            format!("metadata.ontology.{key} must be a string"),
+        )),
+    }
+}
+
+fn string_array(
+    envelope: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Vec<String>, OntologyCatalogError> {
+    match envelope.get(key) {
+        None => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str().map(str::to_string).ok_or_else(|| {
+                    OntologyCatalogError::new(
+                        "INVALID_ONTOLOGY_METADATA",
+                        format!("metadata.ontology.{key} must be an array of strings"),
+                    )
+                })
+            })
+            .collect(),
+        Some(_) => Err(OntologyCatalogError::new(
+            "INVALID_ONTOLOGY_METADATA",
+            format!("metadata.ontology.{key} must be an array of strings"),
+        )),
+    }
+}
+
+/// A managed ontology document that passed the memory contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedOntologySource {
+    pub graph: ManagedOntologyGraphId,
+    pub metadata: OntologyMetadata,
+    pub sha256: String,
+    pub triple_count: usize,
+    pub imports: Vec<String>,
+}
+
+/// Validate one ontology memory row end to end and return its managed graph
+/// identity plus the parsed document facts.
+pub fn validate_ontology_memory_source(
+    namespace: &str,
+    effective_id: &str,
+    payload: &MemoryPayload,
+) -> Result<ManagedOntologySource, OntologyCatalogError> {
+    let metadata = OntologyMetadata::from_metadata(&payload.metadata)?;
+    let source = source_bytes(payload);
+    let triples = parse_ontology_source(source)?;
+    check_ontology_source_bounds(source, triples.len())?;
+    let imports = effective_imports(&metadata, &triples);
+    Ok(ManagedOntologySource {
+        graph: ManagedOntologyGraphId::memory(namespace, effective_id)?,
+        metadata,
+        sha256: sha256_hex(source),
+        triple_count: triples.len(),
+        imports,
+    })
+}
+
+/// Validate the registry's SHACL document when the registry row carries one.
+pub fn validate_registry_shacl_source(
+    namespace: &str,
+    registry_metadata: &Value,
+) -> Result<Option<ManagedOntologySource>, OntologyCatalogError> {
+    let graph = ManagedOntologyGraphId::registry(namespace)?;
+    let Some(source) = registry_metadata
+        .get("shacl_shapes")
+        .and_then(Value::as_str)
+    else {
+        return Ok(None);
+    };
+    let source = source.as_bytes();
+    let triples = parse_ontology_source(source)?;
+    check_ontology_source_bounds(source, triples.len())?;
+    let metadata = OntologyMetadata::from_metadata(registry_metadata)?;
+    Ok(Some(ManagedOntologySource {
+        graph,
+        imports: effective_imports(&metadata, &triples),
+        metadata,
+        sha256: sha256_hex(source),
+        triple_count: triples.len(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ontology_graph_ids_are_deterministic_and_percent_encoded() {
+        assert_eq!(
+            NamespaceProjectionScope::new("team/alpha").namespace_key,
+            "team%2Falpha"
+        );
+
+        let registry = ManagedOntologyGraphId::registry("team.alpha").expect("valid namespace");
+        assert_eq!(
+            registry.graph_iri(),
+            "urn:neurostrata:ontology:team.alpha:registry:shacl"
+        );
+        assert_eq!(
+            registry.source_kind(),
+            ManagedOntologySourceKind::RegistryShacl
+        );
+        assert_eq!(registry.namespace_key(), "team.alpha");
+        assert_eq!(registry.graph_key(), "registry:shacl");
+        assert_eq!(registry.source_id(), registry_row_id("team.alpha"));
+        assert_eq!(
+            ManagedOntologyGraphId::registry("team.alpha").unwrap(),
+            registry,
+            "same input must build the same id"
+        );
+
+        let embedded =
+            ManagedOntologyGraphId::embedded("Memory-Shapes.V1.TTL").expect("known embedded doc");
+        assert_eq!(
+            embedded.graph_iri(),
+            "urn:neurostrata:ontology:_embedded:memory-shapes.v1"
+        );
+        assert_eq!(
+            embedded.source_kind(),
+            ManagedOntologySourceKind::EmbeddedShacl
+        );
+
+        let memory =
+            ManagedOntologyGraphId::memory("team.alpha", "row-effective-id").expect("valid id");
+        let hash = sha256_hex(b"row-effective-id");
+        assert_eq!(hash.len(), 64);
+        assert_eq!(
+            memory.graph_iri(),
+            format!("urn:neurostrata:ontology:team.alpha:memory:{hash}")
+        );
+        assert_eq!(
+            memory,
+            ManagedOntologyGraphId::memory("team.alpha", "row-effective-id").unwrap()
+        );
+        assert_ne!(
+            memory,
+            ManagedOntologyGraphId::memory("team.alpha", "other-effective-id").unwrap()
+        );
+
+        for id in [&registry, &embedded, &memory] {
+            assert_eq!(
+                &ManagedOntologyGraphId::parse(id.graph_iri()).expect("managed IRI parses"),
+                id,
+                "parser round-trips {}",
+                id.graph_iri()
+            );
+        }
+        assert_eq!(
+            ManagedOntologyGraphId::parse("urn:neurostrata:ontology:team.alpha:other:x"),
+            None
+        );
+        assert_eq!(ManagedOntologyGraphId::parse("https://example.org/"), None);
+
+        let scope = namespace_projection_scope("team.alpha").expect("valid namespace");
+        assert_eq!(scope.graph_prefix, "urn:neurostrata:ontology:team.alpha:");
+        assert_eq!(scope.embedded_prefix, EMBEDDED_GRAPH_PREFIX);
+    }
+
+    #[test]
+    fn ontology_metadata_contract_defaults_and_rejects_invalid_known_fields() {
+        let defaults = OntologyMetadata::from_metadata(&json!({})).expect("absent is defaulted");
+        assert_eq!(defaults.format, OntologyFormat::Turtle);
+        assert_eq!(defaults.schema_role, OntologySchemaRole::Ontology);
+        assert!(defaults.imports.is_empty());
+        assert!(defaults.applies_to.is_empty());
+        assert_eq!(defaults.ontology_iri, None);
+        assert_eq!(defaults.version, None);
+
+        let alias =
+            OntologyMetadata::from_metadata(&json!({"ontology": {"format": "TTL"}})).unwrap();
+        assert_eq!(alias.format, OntologyFormat::Turtle);
+
+        let full = OntologyMetadata::from_metadata(&json!({"ontology": {
+            "format": "turtle",
+            "schema_role": "shacl",
+            "ontology_iri": "https://example.org/o",
+            "version": "1.2",
+            "imports": ["urn:a"],
+            "applies_to": ["urn:g"],
+            "future_key": {"kept": true}
+        }}))
+        .expect("unknown keys are ignored for forward compatibility");
+        assert_eq!(full.schema_role, OntologySchemaRole::Shacl);
+        assert_eq!(full.ontology_iri.as_deref(), Some("https://example.org/o"));
+        assert_eq!(full.version.as_deref(), Some("1.2"));
+        assert_eq!(full.imports, vec!["urn:a"]);
+        assert_eq!(full.applies_to, vec!["urn:g"]);
+
+        for bad in [
+            json!({"ontology": "turtle"}),
+            json!({"ontology": {"format": "jsonld"}}),
+            json!({"ontology": {"schema_role": "data"}}),
+            json!({"ontology": {"ontology_iri": 7}}),
+            json!({"ontology": {"version": false}}),
+            json!({"ontology": {"imports": "urn:a"}}),
+            json!({"ontology": {"imports": ["urn:a", 1]}}),
+            json!({"ontology": {"applies_to": {}}}),
+        ] {
+            let err = OntologyMetadata::from_metadata(&bad)
+                .expect_err(&format!("{bad} must be rejected"));
+            assert!(!err.message.is_empty(), "{bad}");
+        }
+        let format_err =
+            OntologyMetadata::from_metadata(&json!({"ontology": {"format": "jsonld"}}))
+                .unwrap_err();
+        assert_eq!(format_err.code, "INVALID_ONTOLOGY_FORMAT");
+    }
+
+    #[test]
+    fn ontology_source_bounds_reject_oversize_and_over_triple_count() {
+        let ttl = b"@prefix ex: <https://example.org/> .\nex:a ex:b ex:c .\n";
+        let triples = parse_ontology_source(ttl).expect("valid Turtle");
+        assert_eq!(triples.len(), 1);
+        check_ontology_source_bounds(ttl, triples.len()).expect("within bounds");
+
+        let oversize = vec![b' '; MAX_ONTOLOGY_BYTES + 1];
+        let err = check_ontology_source_bounds(&oversize, 0).unwrap_err();
+        assert_eq!(err.code, "ONTOLOGY_TOO_LARGE");
+        assert!(err.message.contains("262144"), "{}", err.message);
+
+        let err = check_ontology_source_bounds(ttl, MAX_ONTOLOGY_TRIPLES + 1).unwrap_err();
+        assert_eq!(err.code, "ONTOLOGY_TOO_MANY_TRIPLES");
+        assert!(err.message.contains("10000"), "{}", err.message);
+
+        check_ontology_source_bounds(&vec![b' '; MAX_ONTOLOGY_BYTES], MAX_ONTOLOGY_TRIPLES)
+            .expect("a document exactly at both limits is allowed");
+
+        let syntax = parse_ontology_source(b"not turtle @@@").unwrap_err();
+        assert_eq!(syntax.code, "INVALID_ONTOLOGY_SYNTAX");
+
+        let payload = MemoryPayload {
+            content: String::from_utf8(ttl.to_vec()).unwrap(),
+            user_id: "u".to_string(),
+            memory_type: ONTOLOGY_MEMORY_TYPE.to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"ontology": {}}),
+        };
+        assert_eq!(source_bytes(&payload), ttl);
+    }
+
+    #[test]
+    fn ontology_memory_source_validates_the_full_contract() {
+        let metadata = json!({"ontology": {"imports": ["urn:c"], "schema_role": "shacl"}});
+        let content = "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+                       <urn:o> owl:imports <urn:b> .\n\
+                       <urn:o> owl:imports <urn:a> .\n";
+        let payload = payload_with_content(ONTOLOGY_MEMORY_TYPE, content, metadata.clone());
+
+        let source =
+            validate_ontology_memory_source("team.alpha", "row-1", &payload).expect("valid");
+        assert_eq!(
+            source.graph,
+            ManagedOntologyGraphId::memory("team.alpha", "row-1").unwrap()
+        );
+        assert_eq!(
+            source.graph.source_kind(),
+            ManagedOntologySourceKind::OntologyMemory
+        );
+        assert_eq!(source.sha256, sha256_hex(content.as_bytes()));
+        assert_eq!(source.triple_count, 2);
+        assert_eq!(source.imports, vec!["urn:a", "urn:b", "urn:c"]);
+        assert_eq!(source.metadata.schema_role, OntologySchemaRole::Shacl);
+
+        let bad_syntax = payload_with_content(ONTOLOGY_MEMORY_TYPE, "not turtle @@@", json!({}));
+        let err = validate_ontology_memory_source("team.alpha", "row-1", &bad_syntax).unwrap_err();
+        assert_eq!(err.code, "INVALID_ONTOLOGY_SYNTAX");
+
+        let oversize = payload_with_content(
+            ONTOLOGY_MEMORY_TYPE,
+            " ".repeat(MAX_ONTOLOGY_BYTES + 1),
+            json!({}),
+        );
+        let err = validate_ontology_memory_source("team.alpha", "row-1", &oversize).unwrap_err();
+        assert_eq!(err.code, "ONTOLOGY_TOO_LARGE");
+
+        let bad_metadata =
+            payload_with_content(ONTOLOGY_MEMORY_TYPE, "", json!({"ontology": "turtle"}));
+        let err =
+            validate_ontology_memory_source("team.alpha", "row-1", &bad_metadata).unwrap_err();
+        assert_eq!(err.code, "INVALID_ONTOLOGY_METADATA");
+    }
+
+    #[test]
+    fn registry_shacl_source_uses_the_registry_graph() {
+        let metadata = json!({"domain_registry": {"domains": []}, "shacl_shapes": "@prefix ex: <https://example.org/> .\nex:a ex:b ex:c ."});
+        let source = validate_registry_shacl_source("team.alpha", &metadata)
+            .expect("valid registry shapes")
+            .expect("a document is present");
+        assert_eq!(
+            source.graph.graph_iri(),
+            "urn:neurostrata:ontology:team.alpha:registry:shacl"
+        );
+        assert_eq!(
+            source.graph.source_kind(),
+            ManagedOntologySourceKind::RegistryShacl
+        );
+        assert_eq!(source.triple_count, 1);
+
+        assert_eq!(
+            validate_registry_shacl_source("team.alpha", &json!({})).unwrap(),
+            None,
+            "a registry row without a shapes document has nothing to project"
+        );
+
+        let err = validate_registry_shacl_source(
+            "team.alpha",
+            &json!({"shacl_shapes": "not turtle @@@"}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "INVALID_ONTOLOGY_SYNTAX");
+    }
+
+    fn payload_with_content(
+        memory_type: &str,
+        content: impl Into<String>,
+        metadata: Value,
+    ) -> MemoryPayload {
+        MemoryPayload {
+            content: content.into(),
+            user_id: "u".to_string(),
+            memory_type: memory_type.to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        }
+    }
+
+    #[test]
+    fn ontology_import_union_is_deterministic() {
+        let ttl = b"@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+                    <urn:o> owl:imports <urn:b> .\n\
+                    <urn:o> owl:imports <urn:a> .\n";
+        let triples = parse_ontology_source(ttl).expect("valid Turtle");
+        let metadata =
+            OntologyMetadata::from_metadata(&json!({"ontology": {"imports": ["urn:c", "urn:a"]}}))
+                .unwrap();
+        assert_eq!(
+            effective_imports(&metadata, &triples),
+            vec!["urn:a", "urn:b", "urn:c"]
+        );
+    }
+}

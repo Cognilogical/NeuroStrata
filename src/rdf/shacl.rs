@@ -391,6 +391,12 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
     if payload.memory_type.eq_ignore_ascii_case("task") {
         triples.push("ns:focus a ns:Task .".to_string());
     }
+    if payload
+        .memory_type
+        .eq_ignore_ascii_case(crate::store::ontology_catalog::ONTOLOGY_MEMORY_TYPE)
+    {
+        triples.push("ns:focus a ns:Ontology .".to_string());
+    }
     let has_attempt = payload
         .metadata
         .get("attempt")
@@ -523,6 +529,30 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
             triples.push("ns:focus ns:task ns:task_node .".to_string());
             if let Some(st) = task.get("status").and_then(|v| v.as_str()) {
                 triples.push(format!("ns:task_node ns:status {} .", ttl_string(st)));
+            }
+        }
+        if let Some(ontology) = meta.get("ontology").and_then(|v| v.as_object()) {
+            for key in ["format", "schema_role"] {
+                if let Some(s) = ontology.get(key).and_then(|v| v.as_str()) {
+                    emit_str(
+                        &mut triples,
+                        &format!("ontology_{key}"),
+                        &s.to_ascii_lowercase(),
+                    );
+                }
+            }
+            if let Some(s) = ontology.get("ontology_iri").and_then(|v| v.as_str()) {
+                emit_str(&mut triples, "ontology_iri", s);
+            }
+            if let Some(s) = ontology.get("version").and_then(|v| v.as_str()) {
+                emit_str(&mut triples, "ontology_version", s);
+            }
+            for key in ["imports", "applies_to"] {
+                if let Some(arr) = ontology.get(key).and_then(|v| v.as_array()) {
+                    for value in arr.iter().filter_map(|v| v.as_str()) {
+                        emit_str(&mut triples, &format!("ontology_{key}"), value);
+                    }
+                }
             }
         }
         if let Some(topo) = meta.get("topology").and_then(|v| v.as_object()) {
@@ -1159,6 +1189,16 @@ pub fn validate_memory(payload: &MemoryPayload) -> Vec<ShaclViolation> {
                 why: "concept object is required for a concept memory".to_string(),
             }),
         },
+        "ontology" => {
+            if let Err(err) =
+                crate::store::ontology_catalog::OntologyMetadata::from_metadata(&payload.metadata)
+            {
+                out.push(ShaclViolation {
+                    field: "metadata.ontology".to_string(),
+                    why: err.to_string(),
+                });
+            }
+        }
         _ => {}
     }
 
@@ -1492,6 +1532,59 @@ mod tests {
             v.iter().all(|vi| vi.field != "content"),
             "structural file with empty content must not emit content violation: got {:?}",
             v
+        );
+    }
+
+    fn ontology_payload(metadata: Value) -> MemoryPayload {
+        MemoryPayload {
+            content: "@prefix ex: <https://example.org/> .\nex:a ex:b ex:c .".to_string(),
+            user_id: "u1".to_string(),
+            memory_type: "ontology".to_string(),
+            agent_name: None,
+            location: "".to_string(),
+            location_lines: "".to_string(),
+            metadata,
+        }
+    }
+
+    #[test]
+    fn ontology_memory_projects_type_and_metadata_contract() {
+        let payload = ontology_payload(json!({"ontology": {
+            "format": "TTL",
+            "schema_role": "shacl",
+            "ontology_iri": "https://example.org/o",
+            "version": "1.2",
+            "imports": ["urn:a"],
+            "applies_to": ["urn:g"]
+        }}));
+        let ttl = project_memory_payload_to_turtle(&payload);
+        assert!(ttl.contains("ns:focus a ns:Ontology"), "{ttl}");
+        assert!(ttl.contains("ns:ontology_format \"ttl\""), "{ttl}");
+        assert!(ttl.contains("ns:ontology_schema_role \"shacl\""), "{ttl}");
+        assert!(
+            ttl.contains("ns:ontology_iri \"https://example.org/o\""),
+            "{ttl}"
+        );
+        assert!(ttl.contains("ns:ontology_version \"1.2\""), "{ttl}");
+        assert!(ttl.contains("ns:ontology_imports \"urn:a\""), "{ttl}");
+        assert!(ttl.contains("ns:ontology_applies_to \"urn:g\""), "{ttl}");
+
+        let v = validate_memory(&payload);
+        assert!(
+            v.iter().all(|vi| vi.field != "metadata.ontology"),
+            "valid ontology metadata must not violate: {v:?}"
+        );
+        assert!(!is_structural("ontology"), "ontology is semantic content");
+    }
+
+    #[test]
+    fn ontology_memory_rejects_invalid_known_metadata_fields() {
+        let payload = ontology_payload(json!({"ontology": {"imports": "urn:a"}}));
+        let v = validate_memory(&payload);
+        assert!(
+            v.iter()
+                .any(|vi| vi.field == "metadata.ontology" && vi.why.contains("imports")),
+            "invalid imports type must be rejected: {v:?}"
         );
     }
 
