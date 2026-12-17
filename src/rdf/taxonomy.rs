@@ -28,7 +28,7 @@ use crate::rdf::action::{
     is_active_payload, ActionError, ActionSecurityContext, ActionWriteSet, EdgeDelta,
     EdgeMutationOp, ExpectedHead, StagedMemoryWrite,
 };
-use crate::store::ladybug::LadybugStore;
+use crate::store::ladybug::{DomainQuery, LadybugStore, SearchVisibility};
 use crate::traits::{Embedder, MemoryPayload, SearchResult, VectorStore};
 
 fn default_realization_status() -> String {
@@ -672,7 +672,7 @@ fn collect_active_interface_names(active_rows: &[(String, MemoryPayload)]) -> BT
                 let is_iface = ts
                     .get("kind")
                     .and_then(|v| v.as_str())
-                    .map_or(false, |k| k == "interface");
+                    .is_some_and(|k| k == "interface");
                 if is_iface {
                     if let Some(s) = ts.get("interface_slug").and_then(|v| v.as_str()) {
                         out.insert(s.trim().to_string());
@@ -793,7 +793,7 @@ pub fn build_principal_taxonomy_view(
                     .unwrap_or(0);
                 let replace = all_concepts_latest
                     .get(&spec.slug)
-                    .map_or(true, |(old_vf, old_id, _)| (vf, id) >= (*old_vf, old_id));
+                    .is_none_or(|(old_vf, old_id, _)| (vf, id) >= (*old_vf, old_id));
                 if replace {
                     all_concepts_latest
                         .insert(spec.slug.clone(), (vf, id.clone(), payload.clone()));
@@ -825,7 +825,7 @@ pub fn build_principal_taxonomy_view(
                 let is_pub = is_public_access_policy(&payload.metadata);
                 if latest_thesis
                     .as_ref()
-                    .map_or(true, |(old_vf, old_id, _, _)| (vf, id) >= (*old_vf, old_id))
+                    .is_none_or(|(old_vf, old_id, _, _)| (vf, id) >= (*old_vf, old_id))
                 {
                     latest_thesis = Some((vf, id.clone(), t, is_pub));
                 }
@@ -851,7 +851,7 @@ pub fn build_principal_taxonomy_view(
                     .unwrap_or(0);
                 let replace = visible_concepts_raw
                     .get(&spec.slug)
-                    .map_or(true, |(old_vf, old_id, _, _)| (vf, id) >= (*old_vf, old_id));
+                    .is_none_or(|(old_vf, old_id, _, _)| (vf, id) >= (*old_vf, old_id));
                 if replace {
                     visible_concepts_raw
                         .insert(spec.slug.clone(), (vf, id.clone(), payload.clone(), spec));
@@ -1027,12 +1027,12 @@ pub fn build_principal_taxonomy_view(
                 .get("concept_slug")
                 .and_then(|v| v.as_str())
                 .and_then(domain::normalize_domain_slug)
-                .map_or(false, |s| &s == slug)
+                .is_some_and(|s| &s == slug)
                 || norm_pl
                     .metadata
                     .get("concepts")
                     .and_then(|v| v.as_array())
-                    .map_or(false, |arr| {
+                    .is_some_and(|arr| {
                         arr.iter()
                             .filter_map(|v| v.as_str())
                             .filter_map(domain::normalize_domain_slug)
@@ -1042,7 +1042,7 @@ pub fn build_principal_taxonomy_view(
                     .metadata
                     .get("related_to")
                     .and_then(|v| v.as_array())
-                    .map_or(false, |arr| {
+                    .is_some_and(|arr| {
                         arr.iter()
                             .filter_map(|v| v.as_str())
                             .any(|s| s == row_id || s == slug)
@@ -1066,12 +1066,12 @@ pub fn build_principal_taxonomy_view(
         let grounding_count =
             verified_grounding_ids.len() + valid_iface_count + valid_action_count + locations.len();
 
-        let is_core_pillar_root = thesis.as_ref().map_or(false, |t| {
+        let is_core_pillar_root = thesis.as_ref().is_some_and(|t| {
             t.core_pillars.contains(slug)
                 || spec
                     .domain
                     .as_ref()
-                    .map_or(false, |d| t.core_pillars.contains(d))
+                    .is_some_and(|d| t.core_pillars.contains(d))
         });
 
         let has_definition = !spec.definition.trim().is_empty();
@@ -1079,7 +1079,7 @@ pub fn build_principal_taxonomy_view(
             || !narrower.is_empty()
             || !related_concepts.is_empty()
             || is_core_pillar_root
-            || spec.domain.as_ref().map_or(false, |d| !d.trim().is_empty());
+            || spec.domain.as_ref().is_some_and(|d| !d.trim().is_empty());
         let has_synthesis = !spec.tradeoffs.is_empty()
             && (!contrasts_with.is_empty()
                 || !spec.references.is_empty()
@@ -1180,7 +1180,7 @@ fn compute_axis_alignment_bps(scores: &BTreeMap<String, u32>, thesis: Option<&Th
                 }
             }
             if count > 0 {
-                return ((sum / count) as u32).min(10000);
+                return (sum.checked_div(count).unwrap_or(0) as u32).min(10000);
             }
         }
     }
@@ -2438,7 +2438,7 @@ async fn execute_tree(
         allowed_slugs
             .iter()
             .filter(|slug| {
-                view.concepts.get(*slug).map_or(false, |c| {
+                view.concepts.get(*slug).is_some_and(|c| {
                     c.broader.is_empty() || !c.broader.iter().any(|p| allowed_slugs.contains(p))
                 })
             })
@@ -2578,13 +2578,17 @@ async fn execute_briefing(
                     namespace,
                     q_vec,
                     limit.saturating_mul(2).max(10),
+                    SearchVisibility {
+                        include_tasks: false,
+                        include_archived: false,
+                    },
                     false,
-                    false,
-                    false,
-                    &[],
-                    Some(query_str),
-                    false,
-                    crate::traits::SearchMode::Hybrid,
+                    DomainQuery {
+                        domains: &[],
+                        query_text: Some(query_str),
+                        exact: false,
+                        search_mode: crate::traits::SearchMode::Hybrid,
+                    },
                 )
                 .await
             {
@@ -2705,7 +2709,7 @@ async fn execute_briefing(
             let has_active_grounding = view
                 .concepts
                 .get(slug)
-                .map_or(false, |c| !c.verified_grounding_ids.is_empty());
+                .is_some_and(|c| !c.verified_grounding_ids.is_empty());
             if deg <= 1 && !has_active_grounding {
                 pruned_outer_slugs.insert(slug.clone());
             }
@@ -3199,7 +3203,7 @@ pub fn compute_gaps_from_view(view: &PrincipalTaxonomyView) -> Value {
         let is_pillar = core_pillars_set.contains(slug)
             || c.domain
                 .as_ref()
-                .map_or(false, |d| core_pillars_set.contains(d));
+                .is_some_and(|d| core_pillars_set.contains(d));
         if c.broader.is_empty()
             && c.narrower.is_empty()
             && c.related_concepts.is_empty()
@@ -3727,6 +3731,7 @@ async fn probe_autobriefing_taxonomy_rows(
 /// (or conservatively `true` when the narrow typed probe fails). Reading by type keeps
 /// `get_snapshot` and every task block from listing the whole namespace (code rows included)
 /// and all its edges when no visible taxonomy rows exist.
+#[cfg(test)]
 async fn namespace_has_taxonomy_rows(store: &LadybugStore, namespace: &str) -> bool {
     let now_ts = chrono::Utc::now().timestamp();
     !matches!(
@@ -3776,6 +3781,7 @@ async fn load_autobriefing_taxonomy_view(
 
 /// Render the context-budgeted `### Project Thesis & Domain Expertise:` section (`<= 800` chars)
 /// for `neurostrata_get_snapshot`. Only includes unrestricted (`is_public_access_policy`) rows.
+#[cfg(test)]
 pub async fn render_snapshot_taxonomy_section(store: &LadybugStore, namespace: &str) -> String {
     match load_autobriefing_taxonomy_view(store, namespace).await {
         Some(view) => render_taxonomy_section_from_view(&view),
@@ -3901,7 +3907,7 @@ fn render_taxonomy_section_from_view(view: &PrincipalTaxonomyView) -> String {
     // Capability C: surface bounded/deprecated concepts in the snapshot strip.
     // The autobriefing view already excludes restricted rows, so this adds no
     // new privacy exposure. Kept compact to respect the 800-char budget.
-    let annotations = concept_deprecation_and_boundaries(&view);
+    let annotations = concept_deprecation_and_boundaries(view);
     if !annotations.is_empty() {
         let summary: Vec<String> = annotations
             .iter()
@@ -5546,7 +5552,7 @@ mod tests {
     #[tokio::test]
     async fn legacy_tilde_taxonomy_rows_upgrade_to_canonical_successors() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
         let ns = "team.proj";
         store.init(ns).await.expect("init");
@@ -5630,7 +5636,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_taxonomy_row_ids_migrates_active_rows_idempotently() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -5705,7 +5711,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_taxonomy_row_ids_binds_nested_concept_slug_to_id_segment() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -5756,7 +5762,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_taxonomy_row_ids_handles_dotted_and_hyphen_namespaces() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "a-b.c";
         store.init(ns).await.expect("init");
         // legacy tilde-escaped namespace token for a-b.c -> a~2db~2ec
@@ -5792,7 +5798,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_taxonomy_row_ids_dry_run_and_canonical_active_conflict() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
         let legacy_id = "thesis-team~2eproj--v1";
@@ -5851,7 +5857,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_taxonomy_row_ids_uses_activity_predicate_not_valid_to_alone() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -5917,7 +5923,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_taxonomy_row_ids_skips_foreign_mesh_rows() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -5960,7 +5966,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_taxonomy_ids_rejects_foreign_canonical_target() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
         let legacy_id = "thesis-team~2eproj--v1";
@@ -5997,7 +6003,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_taxonomy_ids_rejects_wrong_type_canonical_target() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
         let legacy_id = "thesis-team~2eproj--v1";
@@ -6033,7 +6039,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_taxonomy_row_ids_rejects_non_dr2_concept_slug() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -6063,7 +6069,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_taxonomy_row_ids_migrates_pre_namespace_thesis_ids() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -6092,7 +6098,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_taxonomy_row_ids_supersedes_older_concept_versions() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -6146,7 +6152,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_taxonomy_row_ids_preserves_skos_links_and_guards_non_row_refs() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -6222,7 +6228,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_taxonomy_row_ids_rewrites_incoming_edges() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -6258,7 +6264,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_taxonomy_row_ids_skips_restricted_rows() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -6300,7 +6306,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_taxonomy_row_ids_concurrent_runs_migrate_once() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = Arc::new(LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store"));
+        let store = Arc::new(LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store"));
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -6346,7 +6352,7 @@ mod tests {
     #[tokio::test]
     async fn new_concept_beside_a_tilde_sibling_stays_canonical() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
         let ns = "team.proj";
         store.init(ns).await.expect("init");
@@ -6390,7 +6396,7 @@ mod tests {
     #[tokio::test]
     async fn valid_legacy_token_and_tilde_namespace_upgrade_without_collision() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
         let literal_ns = "team-2e-proj";
         let dotted_ns = "team.proj";
@@ -6468,7 +6474,7 @@ mod tests {
     #[tokio::test]
     async fn legacy_tilde_taxonomy_write_cannot_overwrite_another_namespace() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let owner = "tax-legacy-owner";
         let intruder = "tax-legacy-intruder";
         store.init(owner).await.expect("init owner");
@@ -6520,7 +6526,7 @@ mod tests {
     #[tokio::test]
     async fn new_legacy_tilde_taxonomy_row_is_never_created() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "tax-no-tilde-create";
         store.init(ns).await.expect("init");
         let err = store
@@ -6560,7 +6566,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_distinct_ids_for_one_slug_commit_once() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "tax-concurrent-slug";
         store.init(ns).await.expect("init");
         let first_id = concept_row_id(ns, "race-concept", 1);
@@ -6595,7 +6601,7 @@ mod tests {
     #[tokio::test]
     async fn sequential_distinct_ids_for_one_slug_roll_back_duplicate() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "tax-sequential-slug";
         store.init(ns).await.expect("init");
         let first_id = concept_row_id(ns, "race-concept", 1);
@@ -6734,7 +6740,7 @@ mod tests {
     #[tokio::test]
     async fn singleton_set_thesis_and_unique_upsert_concept_supersede_atomically_under_cas() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
         let ns = "tax-cas-ns";
         store.init(ns).await.expect("init");
@@ -6887,7 +6893,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_dag_cycles_and_transitive_skos_s27_disjointness_violations() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
         let ns = "tax-skos-s27-ns";
         store.init(ns).await.expect("init");
@@ -7015,7 +7021,7 @@ mod tests {
     #[tokio::test]
     async fn dynamic_read_time_epistemic_status_recomputes_when_governing_rule_archived() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
         let ns = "tax-dynamic-epistemic-ns";
         store.init(ns).await.expect("init");
@@ -7100,7 +7106,7 @@ mod tests {
     #[tokio::test]
     async fn two_principal_rebac_prevents_private_concept_leakage_across_all_read_ops() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
         let ns = "tax-rebac-ns";
         store.init(ns).await.expect("init");
@@ -7221,7 +7227,7 @@ mod tests {
     async fn briefing_forward_expand_backward_prune_removes_ungrounded_outer_leaves_but_keeps_bridges(
     ) {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
         let ns = "tax-prune-ns";
         store.init(ns).await.expect("init");
@@ -7308,7 +7314,7 @@ mod tests {
     async fn compare_and_advise_rank_frontier_leverage_and_report_insufficient_evidence_and_non_goals(
     ) {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
         let ns = "tax-advise-ns";
         store.init(ns).await.expect("init");
@@ -7492,7 +7498,7 @@ mod tests {
     #[tokio::test]
     async fn auto_briefing_skips_namespaces_without_taxonomy_rows() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
         let ns = "tax-autobrief-none";
         store.init(ns).await.expect("init");
@@ -7548,7 +7554,7 @@ mod tests {
     #[tokio::test]
     async fn auto_briefing_probe_error_falls_back_to_full_read() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
         let ns = "tax-autobrief-probe-err";
         store.init(ns).await.expect("init");
@@ -7631,7 +7637,7 @@ mod tests {
     #[tokio::test]
     async fn auto_briefing_probe_skips_non_visible_rows_and_avoids_redundant_reads() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
 
         // 1. Namespace with ONLY non-visible (restricted, retired, conflicting) thesis/concept rows
@@ -7863,7 +7869,7 @@ mod tests {
     #[tokio::test]
     async fn auto_briefing_enforces_character_budgets_and_excludes_restricted_concepts() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
         let ns = "tax-autobrief-test";
         store.init(ns).await.expect("init");
@@ -7949,7 +7955,7 @@ mod tests {
     #[tokio::test]
     async fn set_thesis_registers_core_pillars_atomically_so_check_registry_accepts_memories() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = Arc::new(LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store"));
+        let store = Arc::new(LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store"));
         let embedder = DummyEmbedder(4);
         let ns = "tax-reg-test";
         store.init(ns).await.expect("init");
@@ -7993,7 +7999,7 @@ mod tests {
     #[tokio::test]
     async fn commit_action_batch_enforces_post_image_taxonomy_dag_and_singleton_thesis() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
         let ns = "tax-postimage-cas";
         store.init(ns).await.expect("init");
@@ -8119,7 +8125,7 @@ mod tests {
     #[tokio::test]
     async fn sparql_and_rows_to_quads_reconcile_epistemic_status_and_symmetry_with_taxonomy_view() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
         let ns = "tax-sparql-parity";
         store.init(ns).await.expect("init");
@@ -8267,9 +8273,9 @@ mod tests {
         // End-to-end ThalamicBus + CLI outbox tee -> drain_once -> apply_changed round-trip
         let tmp = tempfile::tempdir().expect("tempdir");
         let src_store: Arc<dyn VectorStore> =
-            Arc::new(LadybugStore::for_testing(&tmp.path().join("src_db"), 4).expect("src_store"));
+            Arc::new(LadybugStore::for_testing(tmp.path().join("src_db"), 4).expect("src_store"));
         let peer_lb =
-            Arc::new(LadybugStore::for_testing(&tmp.path().join("peer_db"), 4).expect("peer_lb"));
+            Arc::new(LadybugStore::for_testing(tmp.path().join("peer_db"), 4).expect("peer_lb"));
         let peer_store: Arc<dyn VectorStore> = peer_lb.clone();
         let emb: Arc<dyn Embedder> = Arc::new(DummyEmbedder(4));
         let ns = "tax-mesh-rt";
@@ -8514,7 +8520,7 @@ mod tests {
     #[tokio::test]
     async fn concept_boundary_and_deprecation_reach_briefing_compare_gaps_advise_and_snapshot() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
         let ns = "tax-capc-ns";
         store.init(ns).await.expect("init");
@@ -8945,7 +8951,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_taxonomy_row_ids_preserves_future_valid_to() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
         let now = std::time::SystemTime::now()
@@ -9002,7 +9008,7 @@ mod tests {
         use crate::graph_read::object_view::{hydrate_object_view, ObjectViewRequest};
 
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -9063,7 +9069,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_taxonomy_row_ids_rewrites_ref_key_and_object_refs() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
         let legacy = "concept-team~2eproj--core-concept-v1";
@@ -9103,7 +9109,7 @@ mod tests {
         use crate::rdf::action::{ActionWriteSet, EdgeDelta, EdgeMutationOp};
 
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -9157,7 +9163,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_ids_preserves_incoming_edges_from_foreign_and_restricted_sources() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -9281,7 +9287,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_ids_rejects_spoofed_nested_concept_slug_mismatching_id() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -9371,7 +9377,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_ids_rejects_noncanonical_id_segment_slug_spoof() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -9440,7 +9446,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_ids_does_not_rewrite_refs_to_uncreated_inactive_canonical() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -9520,7 +9526,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_ids_moves_incoming_edges_when_canonical_already_active() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -9582,7 +9588,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_ids_leaves_edges_from_unmigrated_legacy_sources_untouched() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -9769,7 +9775,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_ids_rewrites_object_shaped_metadata_refs() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -9906,7 +9912,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_taxonomy_row_ids_reports_duplicate_canonical_conflict_end_to_end() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -9945,7 +9951,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_taxonomy_row_ids_aborts_when_list_edges_table_scan_fails() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -9997,7 +10003,7 @@ mod tests {
     #[tokio::test]
     async fn load_active_rows_and_edges_propagates_list_edges_failure() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
         store
@@ -10023,7 +10029,7 @@ mod tests {
     #[tokio::test]
     async fn upsert_concept_post_commit_hydration_failure_reports_committed_write() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
         let ns = "tax-hydration-ns";
         store.init(ns).await.expect("init");
@@ -10145,7 +10151,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_ids_normalizes_canonical_slug_metadata() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 
@@ -10182,7 +10188,7 @@ mod tests {
     #[tokio::test]
     async fn migrate_legacy_ids_keeps_outgoing_refs_to_existing_non_taxonomy_rows() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
 

@@ -1389,7 +1389,7 @@ mod tests {
         /// Restores both variables on drop, so a panic inside the hook run
         /// cannot leave them pointing at temp dirs for later tests.
         struct RootEnvGuard {
-            _lock: std::sync::MutexGuard<'static, ()>,
+            _lock: tokio::sync::MutexGuard<'static, ()>,
             previous: [(&'static str, Option<std::ffi::OsString>); 2],
         }
         impl Drop for RootEnvGuard {
@@ -1407,7 +1407,7 @@ mod tests {
         let learning_dir = tmp_dir("revert-learning-dir");
         std::fs::create_dir_all(&project_root).unwrap();
         let _env = RootEnvGuard {
-            _lock: crate::daemon::project_root_env_test_lock(),
+            _lock: crate::daemon::project_root_env_test_lock_blocking(),
             previous: [
                 (
                     "NEUROSTRATA_PROJECT_ROOT",

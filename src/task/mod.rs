@@ -27,6 +27,7 @@ use crate::formal_kernel::{
     evaluate_claim_decision, KernelClaimDecision, KernelClaimState, KernelHolderRelation,
 };
 use crate::judgment::DeduplicationChecker;
+use crate::store::ladybug::{DomainQuery, SearchVisibility};
 use crate::store::LadybugStore;
 use crate::traits::{Embedder, GraphRead, MemoryPayload, SearchResult, VectorStore};
 use intake::undisposed_high_confidence_obligations;
@@ -282,13 +283,17 @@ async fn ruling_search_round(
                 namespace,
                 vector,
                 fetch,
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
                 false,
-                false,
-                false,
-                &[],
-                Some(note),
-                false,
-                crate::traits::SearchMode::Hybrid,
+                DomainQuery {
+                    domains: &[],
+                    query_text: Some(note),
+                    exact: false,
+                    search_mode: crate::traits::SearchMode::Hybrid,
+                },
             )
             .await?
             .results)
@@ -678,7 +683,7 @@ pub fn pack_golden_rules(
             dropped += golden_rules.len().saturating_sub(idx);
             break;
         }
-        let fits = |line: &str| line.len() + 1 <= room;
+        let fits = |line: &str| line.len() < room;
         let whole = render(rule, &content);
         let line = if fits(&whole) {
             Some(whole)
@@ -733,7 +738,7 @@ pub fn session_start_sections(
         let mut used = used + golden.iter().map(|line| line.len() + 1).sum::<usize>();
         loop {
             let notice = golden_rules_dropped_notice(dropped);
-            if used + notice.len() + 1 <= SESSION_START_SECTION_MAX_BYTES {
+            if used + notice.len() < SESSION_START_SECTION_MAX_BYTES {
                 golden.push(notice);
                 break;
             }
@@ -1615,7 +1620,7 @@ pub fn stage_task_transition_at(
 /// must refuse *before* any setup (namespace init, marker or plugin setup,
 /// an import batch's first write) judge the identical payload.
 fn scan_task_row_payload(
-    content: &str,
+    _content: &str,
     user_id: &str,
     agent_name: Option<&str>,
     task_meta: &Map<String, Value>,
@@ -2516,10 +2521,10 @@ pub(crate) async fn task_payload_without_retired_entries(
     // exist once in the task's namespace and once in `global`. Golden entries
     // are held to the test that picked them (`collect_golden_rules`), the
     // others to the retirement checks search applies.
-    fn retired_by<'a>(
-        rows: &'a [(String, MemoryPayload)],
+    fn retired_by(
+        rows: &[(String, MemoryPayload)],
         passes: impl Fn(&MemoryPayload) -> bool,
-    ) -> HashSet<&'a str> {
+    ) -> HashSet<&str> {
         let passing: HashSet<&str> = rows
             .iter()
             .filter(|(_, row)| passes(row))
@@ -2683,9 +2688,12 @@ fn persist_active_session_file_with_home(
         namespace,
         golden_rules,
         active_task,
-        &[],
-        None,
-        &std::collections::HashSet::new(),
+        SessionEvidence {
+            stale_claims: &[],
+            stale_observed_at: None,
+            verified_live: &std::collections::HashSet::new(),
+            unverified: &std::collections::HashSet::new(),
+        },
         homes,
     );
 }
@@ -2975,9 +2983,7 @@ fn persist_session_file_dropping_stale(
     namespace: &str,
     golden_rules: &[SearchResult],
     active_task: Option<(&str, &MemoryPayload)>,
-    stale_session_claims: &[(String, String)],
-    stale_observed_at: Option<i64>,
-    verified_live_sessions: &std::collections::HashSet<String>,
+    evidence: SessionEvidence<'_>,
     homes: &[std::path::PathBuf],
 ) {
     persist_session_file_classified(
@@ -2985,12 +2991,26 @@ fn persist_session_file_dropping_stale(
         namespace,
         golden_rules,
         active_task,
-        stale_session_claims,
-        stale_observed_at,
-        verified_live_sessions,
-        &std::collections::HashSet::new(),
+        evidence,
         homes,
     );
+}
+
+/// Session rows a persist pass reads before taking the file lock: the
+/// stale-claim scan and the two live/unreadable verdict sets.
+struct SessionEvidence<'a> {
+    stale_claims: &'a [(String, String)],
+    stale_observed_at: Option<i64>,
+    verified_live: &'a std::collections::HashSet<String>,
+    unverified: &'a std::collections::HashSet<String>,
+}
+
+/// [`SessionEvidence`] owned across the blocking pool.
+struct OwnedSessionEvidence {
+    stale_claims: Vec<(String, String)>,
+    stale_observed_at: Option<i64>,
+    verified_live: std::collections::HashSet<String>,
+    unverified: std::collections::HashSet<String>,
 }
 
 fn persist_session_file_classified(
@@ -2998,12 +3018,15 @@ fn persist_session_file_classified(
     namespace: &str,
     golden_rules: &[SearchResult],
     active_task: Option<(&str, &MemoryPayload)>,
-    stale_session_claims: &[(String, String)],
-    stale_observed_at: Option<i64>,
-    verified_live_sessions: &std::collections::HashSet<String>,
-    unverified_sessions: &std::collections::HashSet<String>,
+    evidence: SessionEvidence<'_>,
     homes: &[std::path::PathBuf],
 ) {
+    let SessionEvidence {
+        stale_claims: stale_session_claims,
+        stale_observed_at,
+        verified_live: verified_live_sessions,
+        unverified: unverified_sessions,
+    } = evidence;
     if let Some(reason) = session_root_denied(project_root, namespace, None, homes) {
         tracing::warn!(
             operation = "persist_active_session",
@@ -3548,7 +3571,10 @@ fn seed_expand_next_hops(namespace: &str, seeds: &[String], edges: &[Value]) -> 
             }),
             reason: "Seed has a real related edge; expand two hops before editing.".to_string(),
         };
-        actions.push(crate::task::routing::next_action(&trigger, &[seed.clone()]));
+        actions.push(crate::task::routing::next_action(
+            &trigger,
+            std::slice::from_ref(seed),
+        ));
         if actions.len() >= 3 {
             break;
         }
@@ -4760,10 +4786,7 @@ async fn persist_active_session_file_async(
     namespace: &str,
     golden_rules: &[SearchResult],
     active_task: Option<(String, MemoryPayload)>,
-    stale_session_claims: Vec<(String, String)>,
-    stale_observed_at: Option<i64>,
-    verified_live_sessions: std::collections::HashSet<String>,
-    unverified_sessions: std::collections::HashSet<String>,
+    evidence: OwnedSessionEvidence,
 ) {
     let root = project_root.to_path_buf();
     let namespace = namespace.to_string();
@@ -4776,10 +4799,12 @@ async fn persist_active_session_file_async(
             active_task
                 .as_ref()
                 .map(|(id, payload)| (id.as_str(), payload)),
-            &stale_session_claims,
-            stale_observed_at,
-            &verified_live_sessions,
-            &unverified_sessions,
+            SessionEvidence {
+                stale_claims: &evidence.stale_claims,
+                stale_observed_at: evidence.stale_observed_at,
+                verified_live: &evidence.verified_live,
+                unverified: &evidence.unverified,
+            },
             &session_home_dirs(),
         );
     })
@@ -4884,10 +4909,12 @@ pub(crate) async fn refresh_active_session_file(
                 namespace,
                 golden_rules,
                 Some((claimed_id.to_string(), payload)),
-                stale,
-                stale_observed_at,
-                verified_live,
-                unverified,
+                OwnedSessionEvidence {
+                    stale_claims: stale,
+                    stale_observed_at,
+                    verified_live,
+                    unverified,
+                },
             )
             .await;
         }
@@ -4977,10 +5004,12 @@ pub(crate) async fn refresh_active_session_file(
         namespace,
         golden_rules,
         fresh,
-        stale,
-        stale_observed_at,
-        verified_live,
-        unverified,
+        OwnedSessionEvidence {
+            stale_claims: stale,
+            stale_observed_at,
+            verified_live,
+            unverified,
+        },
     )
     .await;
 }
@@ -5123,8 +5152,10 @@ async fn classify_session_claims(
 /// machinery, labeled by call site so a test can tell the pre-lock
 /// stale-claim scan from the guarded revalidations apart.
 #[cfg(test)]
-static STALE_READ_HOOK: std::sync::Mutex<Option<Box<dyn Fn(&'static str) + Send + Sync>>> =
-    std::sync::Mutex::new(None);
+type StaleReadHook = Box<dyn Fn(&'static str) + Send + Sync>;
+
+#[cfg(test)]
+static STALE_READ_HOOK: std::sync::Mutex<Option<StaleReadHook>> = std::sync::Mutex::new(None);
 
 #[cfg(test)]
 fn run_stale_read_hook(site: &'static str) {
@@ -5610,7 +5641,7 @@ pub async fn build_task_graph_context_with_delivery(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        let rule_bytes = final_snippet.as_bytes().len();
+        let rule_bytes = final_snippet.len();
         let meta_key =
             crate::context::delivered::delivery_key(&r.id, &metadata_fingerprint(&entry));
         // The fingerprint alone: a rule sent short is held unchanged in full,
@@ -5648,13 +5679,17 @@ pub async fn build_task_graph_context_with_delivery(
             namespace,
             vector.to_vec(),
             12,
-            false,
-            false,
+            SearchVisibility {
+                include_tasks: false,
+                include_archived: false,
+            },
             true,
-            &[],
-            Some(&payload.content),
-            false,
-            crate::traits::SearchMode::Hybrid,
+            DomainQuery {
+                domains: &[],
+                query_text: Some(&payload.content),
+                exact: false,
+                search_mode: crate::traits::SearchMode::Hybrid,
+            },
         )
         .await
         .map(|o| o.results)
@@ -6513,7 +6548,7 @@ pub fn resolve_session_root_dir(dir: &std::path::Path) -> std::path::PathBuf {
 static TEST_HOME_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
 /// Also treat `home` as a home folder until the guard drops. Hold
-/// `daemon::project_root_env_test_lock()` while the guard lives.
+/// `daemon::project_root_env_test_lock().await` while the guard lives.
 #[cfg(test)]
 pub(crate) fn override_home_dir_for_test(home: &std::path::Path) -> impl Drop {
     struct Reset;
@@ -6556,6 +6591,7 @@ fn is_any_home_folder(dir: &std::path::Path, homes: &[std::path::PathBuf]) -> bo
 /// folder beneath it (issue #322). Ignore that marker only when it is an
 /// *ancestor* of the walk's start; a caller naming the temp root itself keeps
 /// its own marker.
+#[cfg(test)]
 fn is_shared_temp_ancestor(dir: &std::path::Path, start: &std::path::Path) -> bool {
     is_shared_temp_ancestor_with(dir, start, &std::env::temp_dir())
 }
@@ -6632,7 +6668,7 @@ fn walk_to_session_marker_with_temp(
             _ => return SessionMarkerWalk::NotFound,
         }
     };
-    let is_home = |dir: &std::path::Path| is_any_home_folder(dir, &homes);
+    let is_home = |dir: &std::path::Path| is_any_home_folder(dir, homes);
     let mut cur = Some(start);
     while let Some(dir) = cur {
         if dir.join(".git").exists() {
@@ -7536,6 +7572,7 @@ fn completion_event_outbox_id(task_id: &str) -> String {
 /// parent save that commits it. The bus is in-memory and cannot replay; the
 /// store can. A stop between commit and emit is recovered by
 /// `replay_pending_completion_events`.
+#[cfg(test)]
 async fn stage_completion_event(
     store: &Arc<dyn VectorStore>,
     emb: &Arc<dyn Embedder>,
@@ -7737,9 +7774,7 @@ pub async fn replay_pending_completion_events(
                 // An untrusted row is never emitted from; do not retain it
                 // indefinitely. Retain only while fresh (in-flight), otherwise
                 // delete (#672 F9/F23).
-                if fresh {
-                    pending = true;
-                } else if store.delete(&namespace, &row.id).await.is_err() {
+                if fresh || store.delete(&namespace, &row.id).await.is_err() {
                     pending = true;
                 }
                 continue;
@@ -7772,9 +7807,7 @@ pub async fn replay_pending_completion_events(
             }
             if !committed {
                 // A reopened task must not re-pulse as completed (#672 F10).
-                if fresh {
-                    pending = true;
-                } else if store.delete(&namespace, &row.id).await.is_err() {
+                if fresh || store.delete(&namespace, &row.id).await.is_err() {
                     pending = true;
                 }
                 continue;
@@ -7960,7 +7993,6 @@ pub(crate) async fn claim_into(
     };
     // The session the owner declared gone must still be the holder: a late
     // or retried takeover must not evict a session that took the claim since.
-    let current_holder = claim::claim_holder(current.as_ref(), &row_holder);
     let names_holder = claim::names_holder(
         current.as_ref(),
         &row_holder,
@@ -8278,35 +8310,6 @@ fn scan_resolved_scope(scope: &gate::GateScope, surface: &str) -> Option<String>
         .map(|rejection| rejection.to_string())
 }
 
-/// Keys whose string values are free text under the amendment to #411: a
-/// secret there is replaced with `[REDACTED:<category>]` and the write still
-/// happens. Keys themselves are never rewritten -- a secret-shaped key is a
-/// credential the value scan would never see, so it still refuses the write.
-/// Everything else (identity, scope, structured lists, memory content) stays
-/// under the whole-write refusal.
-fn redact_free_text_fields(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            for (key, val) in map.iter_mut() {
-                if FREE_TEXT_KEYS.contains(&key.as_str()) {
-                    if let Value::String(text) = val {
-                        *text = crate::secrets::redact(text).0;
-                        continue;
-                    }
-                }
-                redact_free_text_fields(val);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                redact_free_text_fields(item);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Judge the caller's raw payload before namespace normalization: secrets in structured
 /// Keys whose string values are free text under the amendment to #411: a
 /// secret there is replaced with `[REDACTED:<category>]` and the write still
 /// happens. Keys themselves are never rewritten -- a secret-shaped key is a
@@ -8941,7 +8944,7 @@ pub async fn handle_task_update(
     if let Some(rejection) = scan_raw_task_args(&args, "task_update") {
         return rejection;
     }
-    let namespace = crate::server::resolve_namespace(&store, &namespace).await;
+    let namespace = crate::server::resolve_namespace(&store, namespace).await;
     if let Err(e) = check_namespace(&namespace) {
         return e;
     }
@@ -9977,7 +9980,6 @@ pub async fn handle_task_complete(
             "ERROR: resolution 'wont_do' requires a non-empty 'reason' (or 'close_reason') explaining why the task is being dropped.".to_string(),
         );
     }
-    let link_memory_id = arg_str(&args, "link_memory_id").map(|s| s.to_string());
     let memory = args.get("memory").cloned();
 
     let mut complete_scan = Map::new();
@@ -10273,9 +10275,11 @@ pub async fn handle_task_complete(
                 // store predicate reads any non-blank value), but there is
                 // no successor id to name - record that shape once in the
                 // log instead of falling through silently.
-                if payload.metadata.get("superseded_by").is_some_and(|v| {
-                    !v.is_null() && v.as_str().map_or(true, |s| s.trim().is_empty())
-                }) {
+                if payload
+                    .metadata
+                    .get("superseded_by")
+                    .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| s.trim().is_empty()))
+                {
                     tracing::warn!(
                         "Lock 2: retired linked memory carries a non-string superseded_by; no successor to name"
                     );
@@ -11198,7 +11202,7 @@ pub async fn handle_task_complete(
             for w in &batch_writes {
                 all_known_ids.insert(w.id.as_str());
             }
-            let known = crate::store::ladybug::KnownIds::new(all_known_ids.into_iter());
+            let known = crate::store::ladybug::KnownIds::new(all_known_ids);
             let staged_ids: std::collections::BTreeSet<&str> =
                 batch_writes.iter().map(|w| w.id.as_str()).collect();
             let staged_known = crate::store::ladybug::KnownIds::new(staged_ids.iter().copied());
@@ -11278,7 +11282,7 @@ pub async fn handle_task_complete(
                 let effective_is_own = effective.as_ref().is_some_and(|candidate| {
                     candidate
                         .split_once(crate::domain::NAMESPACE_SEPARATOR)
-                        .map_or(true, |(prefix, _)| prefix.eq_ignore_ascii_case(&namespace))
+                        .is_none_or(|(prefix, _)| prefix.eq_ignore_ascii_case(&namespace))
                 });
                 if !is_staged && !effective_is_own {
                     if let Some(owner) = foreign_owner {
@@ -13169,7 +13173,7 @@ fn hook_hygiene_files(root: &std::path::Path) -> String {
                     match replace_stale_hook(
                         &pre_commit_target,
                         &pc_content,
-                        &SCAFFOLDED_PRE_COMMIT_HOOK,
+                        SCAFFOLDED_PRE_COMMIT_HOOK,
                         HookKind::PreCommit,
                     ) {
                         Ok(bak) => statuses.push(format!(
@@ -13251,7 +13255,7 @@ fn hook_hygiene_files(root: &std::path::Path) -> String {
         match replace_stale_hook(
             &target,
             &content,
-            &SCAFFOLDED_PRE_PUSH_HOOK,
+            SCAFFOLDED_PRE_PUSH_HOOK,
             HookKind::PrePush,
         ) {
             Ok(bak) => statuses.push(format!(
@@ -14448,11 +14452,7 @@ pub async fn import_beads(
         .await
         .map_err(|e| format!("ERROR: could not initialize '{}': {}", namespace, e))?;
 
-    for ((p, allocation), task_meta) in pending
-        .iter()
-        .zip(allocations.iter())
-        .zip(assembled.into_iter())
-    {
+    for ((p, allocation), task_meta) in pending.iter().zip(allocations.iter()).zip(assembled) {
         let (Some(id), Some(task_meta)) = (allocation, task_meta) else {
             continue;
         };
@@ -18330,11 +18330,11 @@ exit 0
             .expect("ruling note");
         let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
         assert!(
-            !ids.iter().any(|id| *id == empty_id.as_str()),
+            !ids.contains(&empty_id.as_str()),
             "empty row must not be named: {ids:?}"
         );
         assert!(
-            !ids.iter().any(|id| *id == private_id.as_str()),
+            !ids.contains(&private_id.as_str()),
             "private row must not be named: {ids:?}"
         );
     }
@@ -19533,7 +19533,7 @@ exit 0
 
     #[test]
     fn claim_stamps_the_current_branch_and_worktree() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock_blocking();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let store = store_with_namespace("MyProj").await;
@@ -19558,7 +19558,7 @@ exit 0
 
     #[tokio::test]
     async fn claim_resolves_scope_from_registry_project_root_and_explicit_worktree() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let non_git = tempfile::tempdir().unwrap();
         let git_wt = tempfile::tempdir().unwrap();
         let status = std::process::Command::new("git")
@@ -19642,7 +19642,7 @@ exit 0
     /// worktree's branch and worktree.
     #[tokio::test]
     async fn claim_from_a_linked_worktree_of_a_marked_namespace_keeps_its_scope_with_worktree() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(tmp.path()).unwrap();
         let main = base.join("example-project");
@@ -19748,7 +19748,7 @@ exit 0
 
     #[tokio::test]
     async fn claim_from_linked_worktree_keeps_worktree_scope() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(tmp.path()).unwrap();
         let main = base.join("main");
@@ -19929,7 +19929,7 @@ exit 0
     /// neither root resolution nor a session writer may adopt it.
     #[test]
     fn markerless_scratch_under_home_gets_no_session_state() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock_blocking();
         let (_tmp, home, _top, _nowhere) = home_test_layout();
         let _home = override_home_dir_for_test(&home);
         let scratch = home.join("scratch");
@@ -19945,7 +19945,7 @@ exit 0
             "example-project",
             &[],
             None,
-            &[home.clone()],
+            std::slice::from_ref(&home),
         );
         assert!(!scratch.join(".NeuroStrata/active_session.json").exists());
     }
@@ -19977,7 +19977,7 @@ exit 0
 
     #[tokio::test]
     async fn ledger_hint_walk_keeps_ancestor_neurostrata_except_home() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let (_tmp, home, top, nowhere) = home_test_layout();
         let _home = override_home_dir_for_test(&home);
         std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &nowhere);
@@ -20004,7 +20004,7 @@ exit 0
 
     #[tokio::test]
     async fn ledger_hint_under_home_writes_nothing() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let (_tmp, home, top, nowhere) = home_test_layout();
         let _home = override_home_dir_for_test(&home);
         // A registry root that would otherwise catch it. The daemon root is
@@ -20045,7 +20045,7 @@ exit 0
 
     #[tokio::test]
     async fn daemon_root_walk_skips_home_but_keeps_ancestor_neurostrata() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let (_tmp, home, top, nowhere) = home_test_layout();
         let _home = override_home_dir_for_test(&home);
         let store = store_with_namespace("example-project").await;
@@ -20075,7 +20075,7 @@ exit 0
 
     #[tokio::test]
     async fn receipt_ledger_root_never_answers_home() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let (_tmp, home, top, nowhere) = home_test_layout();
         let _home = override_home_dir_for_test(&home);
         let store = temp_store().await;
@@ -20131,7 +20131,7 @@ exit 0
     /// ledger through the registry or daemon-root fallbacks.
     #[tokio::test]
     async fn receipt_root_stops_at_a_non_git_home_hint() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let (_tmp, home, top, nowhere) = home_test_layout();
         let _home = override_home_dir_for_test(&home);
         let project = top.join("example-project");
@@ -20156,7 +20156,7 @@ exit 0
 
     #[tokio::test]
     async fn claim_from_home_keeps_its_worktree_stamp() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let (_tmp, home, _top, nowhere) = home_test_layout();
         let _home = override_home_dir_for_test(&home);
         std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &nowhere);
@@ -20192,7 +20192,7 @@ exit 0
 
     #[tokio::test]
     async fn claim_writes_active_session_to_explicit_cwd_not_registry_root() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
         // A marked project: on Windows the temp folder is under the home
@@ -20482,7 +20482,7 @@ exit 0
     async fn every_task_write_path_stores_text_redacted() {
         // Bootstrap checks project_root against NEUROSTRATA_PROJECT_ROOT when
         // it is set; sibling tests set it under this lock.
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let key = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef123456";
         let store = temp_store().await;
         // Bootstrap's description is free text: the secret is redacted in the
@@ -20773,7 +20773,7 @@ exit 0
 
     #[test]
     fn task_update_claim_stamps_scope_for_the_strict_gate() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock_blocking();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let store = store_with_namespace("MyProj").await;
@@ -21081,7 +21081,7 @@ exit 0
 
     #[test]
     fn same_session_reclaim_backfills_missing_legacy_attribution_and_preserves_existing() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock_blocking();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let store = store_with_namespace("MyProj").await;
@@ -21850,7 +21850,7 @@ exit 0
         // Tie-break at same timestamp: task_id asc, then note asc.
         // Generated IDs are random, so derive the expected order from the
         // actual IDs using the same (task_id, note) ordering.
-        let mut expected = vec![
+        let mut expected = [
             (a.clone(), "Owner: decided to allow canary rollout"),
             (a.clone(), "Owner: decided to keep the old wire format"),
             (b.clone(), "Owner: decided to keep the old wire format"),
@@ -22484,7 +22484,7 @@ exit 0
         }
 
         let reason = "owner: session A's process was killed";
-        let principal = crate::test_support::base_principal("admin");
+        let principal = crate::test_support::base_principal_async("admin").await;
         let took = claim_with(
             &store,
             &id,
@@ -22528,7 +22528,7 @@ exit 0
         claim_as(&store, &id, "ses_a").await;
 
         // (a) unprivileged caller guessing the holder id is refused.
-        let principal = crate::test_support::base_principal("anonymous");
+        let principal = crate::test_support::base_principal_async("anonymous").await;
         let refused = claim_with(
             &store,
             &id,
@@ -22547,7 +22547,7 @@ exit 0
 
         // (b) authorized principal with the same args succeeds.
         drop(principal);
-        let principal = crate::test_support::base_principal("admin");
+        let principal = crate::test_support::base_principal_async("admin").await;
         let took = claim_with(
             &store,
             &id,
@@ -22567,9 +22567,7 @@ exit 0
     /// principal rather than the process/config one.
     #[tokio::test]
     async fn delegated_principal_cannot_take_over_a_live_claim() {
-        let _env = crate::rebac::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::rebac::ENV_LOCK.lock().await;
         let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
         std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
         let store = store_with_namespace("MyProj").await;
@@ -22612,7 +22610,7 @@ exit 0
         claim_as(&store, &id, "ses_a").await;
         let replace_a = json!({ "takeover": true, "reason": "owner: A was killed",
                                 "holder_session_id": "ses_a" });
-        let principal = crate::test_support::base_principal("admin");
+        let principal = crate::test_support::base_principal_async("admin").await;
         let first = claim_with(&store, &id, "ses_b", replace_a.clone()).await;
         drop(principal);
         assert!(!first.starts_with("ERROR"), "{first}");
@@ -22654,7 +22652,7 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_as(&store, &id, "ses_a").await;
         let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
-        let principal = crate::test_support::base_principal("admin");
+        let principal = crate::test_support::base_principal_async("admin").await;
         let took = claim_with(
             &store,
             &id,
@@ -23309,7 +23307,7 @@ exit 0
         assert_eq!(last["note"], "starting", "{task}");
 
         let without = create_task(&store, "MyProj", "moved without a session", 2).await;
-        let reply = handle_task_update(
+        handle_task_update(
             json!({ "namespace": "MyProj", "id": without, "status": "in_progress",
                     "assignee": "agent-v" }),
             emb(),
@@ -23994,7 +23992,7 @@ exit 0
     /// the latest claim. Ending one task removes only its session's entry.
     #[tokio::test]
     async fn two_sessions_in_one_folder_each_keep_their_own_claim() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let store = store_with_namespace("MyProj").await;
         let root = git_checkout();
         let t1 = create_task(&store, "MyProj", "first session's work", 2).await;
@@ -24065,7 +24063,7 @@ exit 0
     /// last holder left for the next one.
     #[tokio::test]
     async fn session_handoff_survives_a_claim_after_a_real_note() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let store = store_with_namespace("MyProj").await;
         let root = git_checkout();
         let id = create_task(&store, "MyProj", "the work", 2).await;
@@ -24093,7 +24091,7 @@ exit 0
 
     #[tokio::test]
     async fn session_handoff_is_absent_when_a_task_has_only_automatic_notes() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let store = store_with_namespace("MyProj").await;
         let root = git_checkout();
         let id = create_task(&store, "MyProj", "the work", 2).await;
@@ -24125,7 +24123,7 @@ exit 0
     /// every session, so another session's note counts too.
     #[tokio::test]
     async fn session_handoff_follows_an_update_note_on_the_active_task() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let store = store_with_namespace("MyProj").await;
         let root = git_checkout();
         let id = create_task(&store, "MyProj", "the work", 2).await;
@@ -24158,7 +24156,7 @@ exit 0
     /// without rules: the next session start would show none.
     #[tokio::test]
     async fn session_handoff_refresh_keeps_the_rules_when_they_cannot_be_read() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let store = store_with_namespace("MyProj").await;
         let rule = "Run the parser tests before a push.";
         let payload = MemoryPayload {
@@ -24207,7 +24205,7 @@ exit 0
     /// task its top level names, whatever the other session does.
     #[tokio::test]
     async fn session_handoff_of_another_sessions_task_is_not_overwritten() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let store = store_with_namespace("MyProj").await;
         let root = git_checkout();
         let t1 = create_task(&store, "MyProj", "first session's work", 2).await;
@@ -24237,7 +24235,7 @@ exit 0
     /// top-level fields.
     #[tokio::test]
     async fn blocking_a_task_removes_its_sessions_entry() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let store = store_with_namespace("MyProj").await;
         let root = git_checkout();
         let t1 = create_task(&store, "MyProj", "first session's work", 2).await;
@@ -24306,7 +24304,7 @@ exit 0
     /// one that is.
     #[tokio::test]
     async fn a_snapshot_drops_entries_whose_task_is_no_longer_held() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let store = store_with_namespace("MyProj").await;
         let root = git_checkout();
         let t1 = create_task(&store, "MyProj", "held work", 2).await;
@@ -24340,7 +24338,7 @@ exit 0
     /// between the phases from being overwritten by a stale snapshot.
     #[tokio::test]
     async fn the_stale_entry_check_reads_rows_outside_the_session_file_lock() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let store = store_with_namespace("MyProj").await;
         let root = git_checkout();
         let t1 = create_task(&store, "MyProj", "held work", 2).await;
@@ -24503,9 +24501,12 @@ exit 0
             "MyProj",
             &[],
             Some(("MyProj-told", &older)),
-            &[],
-            None,
-            &std::collections::HashSet::new(),
+            SessionEvidence {
+                stale_claims: &[],
+                stale_observed_at: None,
+                verified_live: &std::collections::HashSet::new(),
+                unverified: &std::collections::HashSet::new(),
+            },
             &session_home_dirs(),
         );
         let entry = stored_session(root.path())["sessions"]["ses_1"].clone();
@@ -24547,9 +24548,12 @@ exit 0
             "MyProj",
             &[],
             Some(("MyProj-t1", &task_with_note)),
-            &[],
-            None,
-            &std::collections::HashSet::new(),
+            SessionEvidence {
+                stale_claims: &[],
+                stale_observed_at: None,
+                verified_live: &std::collections::HashSet::new(),
+                unverified: &std::collections::HashSet::new(),
+            },
             &session_home_dirs(),
         );
         let after_first = stored_session(root.path());
@@ -24582,9 +24586,12 @@ exit 0
             "MyProj",
             &[],
             Some(("MyProj-t2", &task_without_note)),
-            &[],
-            None,
-            &std::collections::HashSet::new(),
+            SessionEvidence {
+                stale_claims: &[],
+                stale_observed_at: None,
+                verified_live: &std::collections::HashSet::new(),
+                unverified: &std::collections::HashSet::new(),
+            },
             &session_home_dirs(),
         );
         let after_second = stored_session(root.path());
@@ -24622,9 +24629,12 @@ exit 0
             "MyProj",
             &[],
             Some(("MyProj-t1", &task_with_note)),
-            &[],
-            None,
-            &std::collections::HashSet::new(),
+            SessionEvidence {
+                stale_claims: &[],
+                stale_observed_at: None,
+                verified_live: &std::collections::HashSet::new(),
+                unverified: &std::collections::HashSet::new(),
+            },
             &session_home_dirs(),
         );
         assert_eq!(
@@ -24656,9 +24666,12 @@ exit 0
             "MyProj",
             &[],
             Some(("MyProj-t2", &task_whitespace_note)),
-            &[],
-            None,
-            &std::collections::HashSet::new(),
+            SessionEvidence {
+                stale_claims: &[],
+                stale_observed_at: None,
+                verified_live: &std::collections::HashSet::new(),
+                unverified: &std::collections::HashSet::new(),
+            },
             &session_home_dirs(),
         );
         let after_second = stored_session(root.path());
@@ -24726,9 +24739,12 @@ exit 0
                 "MyProj",
                 &[],
                 Some((reclaim_id.as_str(), &payload)),
-                &[],
-                None,
-                &std::collections::HashSet::new(),
+                SessionEvidence {
+                    stale_claims: &[],
+                    stale_observed_at: None,
+                    verified_live: &std::collections::HashSet::new(),
+                    unverified: &std::collections::HashSet::new(),
+                },
                 &session_home_dirs(),
             );
         })));
@@ -24756,7 +24772,7 @@ exit 0
     /// instead of a second store read under the lock (#517).
     #[tokio::test]
     async fn a_reclaim_between_scan_and_write_survives_the_stale_drop() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let store = store_with_namespace("MyProj").await;
         let root = git_checkout();
         let id = create_task(&store, "MyProj", "the work", 2).await;
@@ -24830,9 +24846,12 @@ exit 0
                     "MyProj",
                     &[],
                     Some((hook_id.as_str(), &payload)),
-                    &[],
-                    None,
-                    &std::collections::HashSet::new(),
+                    SessionEvidence {
+                        stale_claims: &[],
+                        stale_observed_at: None,
+                        verified_live: &std::collections::HashSet::new(),
+                        unverified: &std::collections::HashSet::new(),
+                    },
                     &session_home_dirs(),
                 );
             }));
@@ -24924,7 +24943,7 @@ exit 0
     /// cleanup of a finished task that is not theirs.
     #[tokio::test]
     async fn snapshot_and_cleanup_keep_other_sessions_entries() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let store = store_with_namespace("MyProj").await;
         let root = git_checkout();
         let t1 = create_task(&store, "MyProj", "first session's work", 2).await;
@@ -24967,7 +24986,7 @@ exit 0
     /// write is a read-modify-write under the session-file locks.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_claims_from_two_sessions_both_keep_their_entry() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let store = store_with_namespace("MyProj").await;
         for iteration in 0..6 {
             let root = git_checkout();
@@ -25088,7 +25107,7 @@ exit 0
     /// namespace's session file, or a different git checkout than the registry.
     #[tokio::test]
     async fn session_writes_refuse_a_root_that_belongs_to_another_project() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let store = store_with_namespace("MyProj").await;
 
         // 1. A root marked for another namespace.
@@ -25176,7 +25195,7 @@ exit 0
     /// session file, including a non-git explicit root with no registry.
     #[tokio::test]
     async fn task_update_writes_a_marked_root_or_an_explicit_safe_root() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let store = store_with_namespace("MyProj").await;
 
         let marked_root = tempfile::tempdir().unwrap();
@@ -25220,7 +25239,7 @@ exit 0
     /// same checkout: an update may write the worktree's session file.
     #[tokio::test]
     async fn task_update_accepts_a_worktree_of_the_registry_checkout() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let store = store_with_namespace("MyProj").await;
         let repo = git_checkout_with_commit();
         crate::registry::cache_project_root(
@@ -25260,7 +25279,7 @@ exit 0
     /// worktree of the same repository is still allowed.
     #[tokio::test]
     async fn refresh_refuses_a_checkout_other_than_the_registry_root() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let store = store_with_namespace("MyProj").await;
         let repo = git_checkout_with_commit();
         crate::registry::cache_project_root(
@@ -25314,7 +25333,7 @@ exit 0
     /// than shadow it with an unusable path, in claim and update alike.
     #[tokio::test]
     async fn a_blank_worktree_falls_through_to_cwd() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let store = store_with_namespace("MyProj").await;
 
         let update_root = git_checkout();
@@ -25353,7 +25372,7 @@ exit 0
     /// fall back to the daemon's own checkout.
     #[tokio::test]
     async fn task_update_without_a_root_never_writes_the_daemon_checkout() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let daemon = git_checkout();
         std::env::set_var("NEUROSTRATA_PROJECT_ROOT", daemon.path());
         let store = store_with_namespace("MyProj").await;
@@ -25380,7 +25399,7 @@ exit 0
     /// write, and the completion's cleanup still clears the file.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_completion_during_a_claimed_refresh_never_leaves_it_active() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let base = store_with_namespace("MyProj").await;
         let root = git_checkout();
         let id = create_task(&base, "MyProj", "race the claim", 2).await;
@@ -25458,7 +25477,7 @@ exit 0
     /// filtering must clear the task fields rather than re-announce it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_completion_or_archive_during_a_snapshot_refresh_clears_the_task() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let base = store_with_namespace("MyProj").await;
 
         for finish in ["done", "archived"] {
@@ -25524,7 +25543,7 @@ exit 0
     /// it is instead of clearing a claim that is still in progress here.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_double_injection_change_leaves_the_snapshot_file_alone() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let base = store_with_namespace("MyProj").await;
         let root = git_checkout();
         let id = create_task(&base, "MyProj", "churn the injection", 2).await;
@@ -25586,7 +25605,7 @@ exit 0
     /// runs under the race.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_update_and_complete_leave_a_consistent_session_file() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let store = store_with_namespace("MyProj").await;
         for iteration in 0..6 {
             let root = git_checkout();
@@ -27198,9 +27217,12 @@ exit 0
                 "MyProj",
                 &[],
                 Some(("t-1", &payload)),
-                &[],
-                None,
-                &std::collections::HashSet::new(),
+                SessionEvidence {
+                    stale_claims: &[],
+                    stale_observed_at: None,
+                    verified_live: &std::collections::HashSet::new(),
+                    unverified: &std::collections::HashSet::new(),
+                },
                 &[],
             );
 
@@ -27282,9 +27304,12 @@ exit 0
             "NeuroStrata",
             &[],
             Some(("neurostrata-real", &active)),
-            &[],
-            None,
-            &std::collections::HashSet::new(),
+            SessionEvidence {
+                stale_claims: &[],
+                stale_observed_at: None,
+                verified_live: &std::collections::HashSet::new(),
+                unverified: &std::collections::HashSet::new(),
+            },
             &session_home_dirs(),
         );
 
@@ -27378,9 +27403,12 @@ exit 0
             "NeuroStrata",
             &[],
             Some(("neurostrata-a", &active_a)),
-            &[],
-            None,
-            &live,
+            SessionEvidence {
+                stale_claims: &[],
+                stale_observed_at: None,
+                verified_live: &live,
+                unverified: &std::collections::HashSet::new(),
+            },
             &session_home_dirs(),
         );
         let stored = stored_session(root.path());
@@ -27410,9 +27438,12 @@ exit 0
             "NeuroStrata",
             &[],
             Some(("neurostrata-b", &active_b)),
-            &[],
-            None,
-            &live,
+            SessionEvidence {
+                stale_claims: &[],
+                stale_observed_at: None,
+                verified_live: &live,
+                unverified: &std::collections::HashSet::new(),
+            },
             &session_home_dirs(),
         );
         let stored2 = stored_session(root.path());
@@ -27463,9 +27494,12 @@ exit 0
             "NeuroStrata",
             &[],
             None,
-            &[],
-            None,
-            &live,
+            SessionEvidence {
+                stale_claims: &[],
+                stale_observed_at: None,
+                verified_live: &live,
+                unverified: &std::collections::HashSet::new(),
+            },
             &session_home_dirs(),
         );
         let stored = stored_session(root.path());
@@ -27515,9 +27549,13 @@ exit 0
             "NeuroStrata",
             &[],
             None,
-            &[("ses-b".to_string(), "neurostrata-b".to_string())],
-            Some(observed_at),
-            &std::collections::HashSet::new(), // not verified live (scan said stale)
+            SessionEvidence {
+                stale_claims: &[("ses-b".to_string(), "neurostrata-b".to_string())],
+                stale_observed_at: Some(observed_at),
+                verified_live: &std::collections::HashSet::new(),
+                unverified: &std::collections::HashSet::new(),
+            },
+            // not verified live (scan said stale)
             &session_home_dirs(),
         );
         let stored = stored_session(root.path());
@@ -27591,9 +27629,12 @@ exit 0
                 "NeuroStrata",
                 &[],
                 Some(("neurostrata-c", &older_claim)),
-                &[("ses-b".to_string(), "neurostrata-b".to_string())],
-                Some(observed_at),
-                &std::collections::HashSet::new(),
+                SessionEvidence {
+                    stale_claims: &[("ses-b".to_string(), "neurostrata-b".to_string())],
+                    stale_observed_at: Some(observed_at),
+                    verified_live: &std::collections::HashSet::new(),
+                    unverified: &std::collections::HashSet::new(),
+                },
                 &session_home_dirs(),
             );
         };
@@ -27665,10 +27706,12 @@ exit 0
             "NeuroStrata",
             &[],
             None,
-            &[],
-            None,
-            &std::collections::HashSet::new(),
-            &unverified,
+            SessionEvidence {
+                stale_claims: &[],
+                stale_observed_at: None,
+                verified_live: &std::collections::HashSet::new(),
+                unverified: &unverified,
+            },
             &session_home_dirs(),
         );
         let stored = stored_session(root.path());
@@ -27770,9 +27813,12 @@ exit 0
             "NeuroStrata",
             &[],
             Some(("neurostrata-live", &active)),
-            &[("ses-stale".to_string(), "neurostrata-old".to_string())],
-            Some(2_000),
-            &live,
+            SessionEvidence {
+                stale_claims: &[("ses-stale".to_string(), "neurostrata-old".to_string())],
+                stale_observed_at: Some(2_000),
+                verified_live: &live,
+                unverified: &std::collections::HashSet::new(),
+            },
             &session_home_dirs(),
         );
         let stored = stored_session(root.path());
@@ -27847,9 +27893,12 @@ exit 0
             "NeuroStrata",
             &[],
             Some(("neurostrata-x", &holderless)),
-            &[],
-            Some(2_000),
-            &std::collections::HashSet::new(),
+            SessionEvidence {
+                stale_claims: &[],
+                stale_observed_at: Some(2_000),
+                verified_live: &std::collections::HashSet::new(),
+                unverified: &std::collections::HashSet::new(),
+            },
             &session_home_dirs(),
         );
         let stored = stored_session(root.path());
@@ -27876,9 +27925,12 @@ exit 0
             "NeuroStrata",
             &[],
             Some(("neurostrata-x", &holderless)),
-            &[],
-            Some(2_000),
-            &live,
+            SessionEvidence {
+                stale_claims: &[],
+                stale_observed_at: Some(2_000),
+                verified_live: &live,
+                unverified: &std::collections::HashSet::new(),
+            },
             &session_home_dirs(),
         );
         let stored = stored_session(root.path());
@@ -27992,9 +28044,12 @@ exit 0
                 "NeuroStrata",
                 &[],
                 Some(("neurostrata-live", &active)),
-                &[],
-                None,
-                &live,
+                SessionEvidence {
+                    stale_claims: &[],
+                    stale_observed_at: None,
+                    verified_live: &live,
+                    unverified: &std::collections::HashSet::new(),
+                },
                 &session_home_dirs(),
             );
         });
@@ -28061,9 +28116,12 @@ exit 0
             "NeuroStrata",
             &[],
             Some(("neurostrata-old", &older)),
-            &[],
-            None,
-            &live,
+            SessionEvidence {
+                stale_claims: &[],
+                stale_observed_at: None,
+                verified_live: &live,
+                unverified: &std::collections::HashSet::new(),
+            },
             &session_home_dirs(),
         );
         let stored = stored_session(root.path());
@@ -28142,9 +28200,12 @@ exit 0
             "MyProj",
             &[],
             Some(("t-1", &payload)),
-            &[],
-            None,
-            &std::collections::HashSet::new(),
+            SessionEvidence {
+                stale_claims: &[],
+                stale_observed_at: None,
+                verified_live: &std::collections::HashSet::new(),
+                unverified: &std::collections::HashSet::new(),
+            },
             &[],
         );
         let session_path = dir.path().join(".NeuroStrata").join("active_session.json");
@@ -30657,7 +30718,7 @@ exit 0
     async fn secret_in_bootstrap_description_is_redacted() {
         // Bootstrap checks project_root against NEUROSTRATA_PROJECT_ROOT when
         // it is set; sibling tests set it under this lock.
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let root =
             std::env::temp_dir().join(format!("ns-bootstrap-secret-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -32586,7 +32647,7 @@ exit 0
     async fn bootstrap_creates_the_first_task_and_returns_the_instructions() {
         // Bootstrap checks project_root against NEUROSTRATA_PROJECT_ROOT when
         // it is set; sibling tests set it under this lock.
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let store = temp_store().await;
         let reply = handle_bootstrap(
             json!({ "namespace": "MyProj", "project_root": "/tmp" }),
@@ -32886,7 +32947,7 @@ exit 0
     async fn setup_detects_a_legacy_hook_and_beads_and_creates_the_migration_tasks() {
         // Setup checks project_root against NEUROSTRATA_PROJECT_ROOT when it is
         // set; sibling tests set it under this lock.
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let root = std::env::temp_dir().join(format!("ns-setup-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
         std::fs::create_dir_all(root.join(".beads")).unwrap();
@@ -33000,7 +33061,7 @@ exit 0
     async fn setup_on_a_clean_project_suggests_the_plain_hook_and_flags_the_seeded_overlap() {
         // Setup checks project_root against NEUROSTRATA_PROJECT_ROOT when it is
         // set; sibling tests set it under this lock.
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let root = std::env::temp_dir().join(format!("ns-setup-clean-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
         std::fs::write(root.join("package.json"), "{}").unwrap();
@@ -33856,9 +33917,9 @@ exit 0
             .expect("ladybug");
         ladybug
             .with_conn(move |conn| {
-                conn.query(&format!(
+                conn.query(
                     "MERGE (a:Memory {{id: 'mem-a'}}), (b:Memory {{id: 'mem-b'}}) MERGE (a)-[r:GOVERNS {{source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}}]->(b)"
-                ))?;
+                )?;
                 Ok(())
             })
             .await
@@ -33932,7 +33993,7 @@ exit 0
         let mut total: usize = 0;
         for g in golden {
             let snippet = g["snippet"].as_str().expect("snippet str");
-            total += snippet.as_bytes().len();
+            total += snippet.len();
             // Whole content: every shown rule keeps its full decorated content.
             let id = g["id"].as_str().unwrap();
             let n = match id {
@@ -35417,8 +35478,7 @@ exit 0
         let store2 = store.clone();
         let ledger2 = ledger.clone();
         let main2 = main.clone();
-        let mut second =
-            tokio::spawn(async move { once_call(&store2, &ledger2, None, main2).await });
+        let second = tokio::spawn(async move { once_call(&store2, &ledger2, None, main2).await });
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         assert!(
             !second.is_finished(),
@@ -35452,9 +35512,10 @@ exit 0
         let store2 = store.clone();
         let ledger2 = ledger.clone();
         let main2 = main.clone();
-        let mut handle =
-            tokio::spawn(async move { once_call(&store2, &ledger2, None, main2).await });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let handle = tokio::spawn(async move { once_call(&store2, &ledger2, None, main2).await });
+        // The std guard must stay alive across the wait, so block this test
+        // thread instead of awaiting: the spawned call runs on another worker.
+        std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(
             !handle.is_finished(),
             "create must wait for reply_turn before recording/planning"
@@ -36055,7 +36116,7 @@ exit 0
         // The marker-writing call consults NEUROSTRATA_PROJECT_ROOT when it is
         // set, and sibling tests set it under this lock. Take the same lock so
         // a concurrent test cannot hand this caller another test's boundary.
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(tmp.path()).unwrap();
         let repo = base.join("example-project");
@@ -36347,7 +36408,8 @@ exit 0
             None,
             quiet_bus(),
         )
-        .await;
+        .await
+        .expect("completion records its outbox event");
         let lesson_id = store
             .list("MyProj", None, None)
             .await
@@ -36762,12 +36824,11 @@ exit 0
             None,
             quiet_bus(),
         ));
-        match tokio::time::timeout(std::time::Duration::from_secs(10), &mut completion).await {
-            Ok(result) => panic!(
-                "the variant completion finished while the canonical lock was held: {result:?}"
-            ),
-            Err(_) => {} // still blocked on the canonical lock, as required
-        }
+        if let Ok(result) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), &mut completion).await
+        {
+            panic!("the variant completion finished while the canonical lock was held: {result:?}");
+        } // otherwise still blocked on the canonical lock, as required
         drop(held);
         let reply = tokio::time::timeout(std::time::Duration::from_secs(30), completion)
             .await

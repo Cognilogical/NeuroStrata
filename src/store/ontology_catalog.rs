@@ -207,6 +207,61 @@ pub fn namespace_projection_scope(
     Ok(NamespaceProjectionScope::new(namespace))
 }
 
+/// Every managed graph a memory row can own a projection for.
+///
+/// The registry graph is keyed by the row's namespace, not by the row id: a
+/// registry row keeps its UUID when it moves, so a relocate must drop the
+/// source namespace's graph and add the destination's.
+pub fn managed_source_graphs(
+    namespace: &str,
+    effective_id: &str,
+    memory_type: &str,
+    metadata: &Value,
+) -> Result<Vec<ManagedOntologyGraphId>, OntologyCatalogError> {
+    let mut graphs = Vec::new();
+    if memory_type == ONTOLOGY_MEMORY_TYPE {
+        graphs.push(ManagedOntologyGraphId::memory(namespace, effective_id)?);
+    }
+    if effective_id == registry_row_id(namespace) || crate::registry::is_registry_row(metadata) {
+        let registry = ManagedOntologyGraphId::registry(namespace)?;
+        if !graphs.contains(&registry) {
+            graphs.push(registry);
+        }
+    }
+    Ok(graphs)
+}
+
+/// The authoritative projection document for an ontology memory row, if the
+/// row is one. `None` means the row owns no managed ontology projection.
+pub fn ontology_projection_document(
+    namespace: &str,
+    effective_id: &str,
+    payload: &MemoryPayload,
+) -> Result<Option<(ManagedOntologyGraphId, Vec<u8>, OntologyMetadata)>, OntologyCatalogError> {
+    if payload.memory_type != ONTOLOGY_MEMORY_TYPE {
+        return Ok(None);
+    }
+    let source = validate_ontology_memory_source(namespace, effective_id, payload)?;
+    Ok(Some((
+        source.graph,
+        source_bytes(payload).to_vec(),
+        source.metadata,
+    )))
+}
+
+/// The authoritative projection document for a registry row's SHACL source.
+/// `None` means the registry carries no shapes document to project.
+pub fn registry_projection_document(
+    namespace: &str,
+    metadata: &Value,
+) -> Result<Option<(ManagedOntologyGraphId, Vec<u8>)>, OntologyCatalogError> {
+    let Some(source) = metadata.get("shacl_shapes").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let graph = ManagedOntologyGraphId::registry(namespace)?;
+    Ok(Some((graph, source.as_bytes().to_vec())))
+}
+
 fn embedded_doc_slug(basename: &str) -> String {
     let lower = basename.to_ascii_lowercase();
     let mut out = String::with_capacity(lower.len());

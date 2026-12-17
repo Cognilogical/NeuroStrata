@@ -21,6 +21,7 @@ use crate::semantic_eval::metrics::{
     recall_at, relative_gain, summarize_arm, validate_arm_metrics, ArmMetrics, GateReport,
     QueryCategory, QueryMetrics, RelevanceLabel, RetrievalArm,
 };
+use crate::store::ladybug::{DomainQuery, SearchVisibility};
 use crate::store::LadybugStore;
 use crate::traits::{Embedder, MemoryPayload, SearchMode, VectorStore};
 
@@ -548,13 +549,17 @@ async fn search_arm(
             NAMESPACE,
             vector,
             TOP_K,
-            false,
-            false,
+            SearchVisibility {
+                include_tasks: false,
+                include_archived: false,
+            },
             true,
-            &[query.domain.clone()],
-            Some(query.text.as_str()),
-            exact,
-            SearchMode::Default,
+            DomainQuery {
+                domains: std::slice::from_ref(&query.domain),
+                query_text: Some(query.text.as_str()),
+                exact,
+                search_mode: SearchMode::Default,
+            },
         )
         .await?;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -774,8 +779,6 @@ pub async fn run_ablation(
 mod tests {
     use super::*;
     use serde_json::{json, Value};
-
-    const NS: &str = "semantic-eval-ablation-test";
 
     fn bundled_path() -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("eval/semantic/retrieval.json")

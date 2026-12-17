@@ -638,7 +638,7 @@ fn depth_below(dir: &Path, top: &Path) -> usize {
 }
 
 /// How deep `root show` looks below its folder for other markers. Gate and
-/// duplicate checks call [`nested_markers_up_to`] with no cap instead.
+/// duplicate checks call [`nested_markers_up_to_report`] with no cap instead.
 pub const NESTED_MARKER_MAX_DEPTH: usize = 8;
 
 /// Folders below `dir` (not `dir` itself) holding a marker, valid or not,
@@ -663,19 +663,6 @@ pub fn nested_markers(dir: &Path) -> Vec<(PathBuf, MarkerRead)> {
 pub fn nested_markers_uncapped(dir: &Path) -> Vec<(PathBuf, MarkerRead)> {
     let mut truncated = false;
     nested_markers_up_to_report(dir, usize::MAX, &mut truncated)
-}
-
-/// The gate's walk: every marker below `dir`, including unreadable ones. An
-/// unreadable marker is returned as `MarkerRead::Unreadable` so callers can
-/// fail closed instead of treating the folder as unmarked.
-pub fn nested_markers_for_gate(dir: &Path) -> Vec<(PathBuf, MarkerRead)> {
-    nested_markers_uncapped(dir)
-}
-
-/// Folders below `dir` holding a marker, down to `max_depth` levels.
-pub fn nested_markers_up_to(dir: &Path, max_depth: usize) -> Vec<(PathBuf, MarkerRead)> {
-    let mut truncated = false;
-    nested_markers_up_to_report(dir, max_depth, &mut truncated)
 }
 
 fn nested_markers_up_to_report(
@@ -1489,7 +1476,7 @@ pub async fn ensure_marker_with(
     // namespace. Writing the checkout top's marker would split the namespace
     // across two roots; send the caller to `root set --replace` instead.
     let elsewhere = other_markers_for(&target, &namespace);
-    if elsewhere.first().is_some() {
+    if !elsewhere.is_empty() {
         return SetupMarker::Refused(
             "another marker for this namespace exists in a subfolder; run `neurostrata-mcp root set <dir> --namespace <ns> --replace` to move it here",
         );
@@ -3183,7 +3170,7 @@ mod tests {
 
     #[tokio::test]
     async fn hooks_install_without_explicit_namespace_asks_and_still_installs_hooks() {
-        let _env = crate::daemon::project_root_env_test_lock();
+        let _env = crate::daemon::project_root_env_test_lock().await;
         std::env::remove_var("NEUROSTRATA_NAMESPACE");
         let tmp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(tmp.path()).unwrap();
@@ -3229,7 +3216,7 @@ mod tests {
 
     #[tokio::test]
     async fn hooks_install_with_namespace_flag_writes() {
-        let _env = crate::daemon::project_root_env_test_lock();
+        let _env = crate::daemon::project_root_env_test_lock().await;
         std::env::remove_var("NEUROSTRATA_NAMESPACE");
         let tmp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(tmp.path()).unwrap();

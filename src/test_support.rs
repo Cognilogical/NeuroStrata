@@ -33,12 +33,22 @@ pub(crate) use crate::daemon::ENV_LOCK;
 pub(crate) struct BasePrincipal {
     _strict: crate::rebac::tests::EnvGuard,
     _principal: crate::rebac::tests::EnvGuard,
-    _env: std::sync::MutexGuard<'static, ()>,
+    _env: tokio::sync::MutexGuard<'static, ()>,
 }
 
 pub(crate) fn base_principal(base: &str) -> BasePrincipal {
     use crate::rebac::tests::EnvGuard;
-    let env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let env = ENV_LOCK.blocking_lock();
+    BasePrincipal {
+        _strict: EnvGuard::unset("NEUROSTRATA_STRICT_REBAC"),
+        _principal: EnvGuard::set("NEUROSTRATA_PRINCIPAL", base),
+        _env: env,
+    }
+}
+
+pub(crate) async fn base_principal_async(base: &str) -> BasePrincipal {
+    use crate::rebac::tests::EnvGuard;
+    let env = ENV_LOCK.lock().await;
     BasePrincipal {
         _strict: EnvGuard::unset("NEUROSTRATA_STRICT_REBAC"),
         _principal: EnvGuard::set("NEUROSTRATA_PRINCIPAL", base),

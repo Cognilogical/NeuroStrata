@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use crate::formal_kernel::allocate_hybrid_slots;
 use crate::graph_read::hybrid::{compute_symbol_match, SymbolMatchGrade};
 use crate::rebac::{can_read_memory, resolve_principal};
+use crate::store::ladybug::{CallerScope, DomainQuery, SearchVisibility};
 use crate::traits::{Embedder, GraphRead, SearchMode, SearchResult, VectorStore};
 
 fn rrf_gain(rank: usize) -> f32 {
@@ -685,7 +686,7 @@ pub async fn execute_locate(
         if let Some(raw_calls) = row.payload.metadata.get("calls").and_then(|v| v.as_array()) {
             for c in raw_calls.iter().filter_map(|v| v.as_str()) {
                 let terminal = c
-                    .rsplit(|ch: char| ch == ':' || ch == '.')
+                    .rsplit([':', '.'])
                     .next()
                     .unwrap_or(c)
                     .to_ascii_lowercase();
@@ -744,10 +745,14 @@ pub async fn execute_locate(
                 &namespace,
                 &query,
                 fetch_limit,
-                false,
-                false,
-                &[],
-                &principal,
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: &principal,
+                },
                 true,
             )
             .await
@@ -772,13 +777,17 @@ pub async fn execute_locate(
                         &namespace,
                         vec,
                         hyb_limit.max(fetch_limit),
-                        false,
-                        false,
+                        SearchVisibility {
+                            include_tasks: false,
+                            include_archived: false,
+                        },
                         true,
-                        &[],
-                        Some(&query),
-                        false,
-                        SearchMode::Hybrid,
+                        DomainQuery {
+                            domains: &[],
+                            query_text: Some(&query),
+                            exact: false,
+                            search_mode: SearchMode::Hybrid,
+                        },
                     )
                     .await
                 {

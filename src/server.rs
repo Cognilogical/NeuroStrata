@@ -35,6 +35,7 @@ use uuid::Uuid;
 
 use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
 use crate::guard::{BehavioralRule, GuardValidator, ValidateResponse};
+use crate::store::ladybug::{CallerScope, DomainQuery, SearchPage, SearchVisibility};
 use crate::task::intake::{
     undisposed_high_confidence_obligations, CreateReceiptRequest, Disposition,
     ListCandidatesRequest, ProvenanceSpan, ResolveCandidateRequest, ReviewState, SourceKind,
@@ -180,63 +181,39 @@ pub(crate) fn resolve_request_principal(client_requested_principal: Option<&str>
     )
 }
 
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub async fn process_mcp_request_with_watch(
-    request: JsonRpcRequest,
-    emb: Arc<dyn Embedder>,
-    store: Arc<dyn VectorStore>,
-    ingests: Arc<crate::ingest_jobs::IngestJobs>,
-    deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
-    bus: Arc<crate::events::ThalamicBus>,
-    watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
-    delivered: crate::context::delivered::DeliveredLedger,
-) -> Value {
-    _with_watch(
-        request,
-        emb,
-        store,
-        ingests,
-        deduplication_checker,
-        bus,
-        watch,
-        delivered,
-    )
-    .await
+/// Everything one MCP request needs besides its authenticated principal:
+/// the request and the long-lived services behind it.
+pub struct McpRequestParts {
+    pub request: JsonRpcRequest,
+    pub emb: Arc<dyn Embedder>,
+    pub store: Arc<dyn VectorStore>,
+    pub ingests: Arc<crate::ingest_jobs::IngestJobs>,
+    pub deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
+    pub bus: Arc<crate::events::ThalamicBus>,
+    pub watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
+    pub delivered: crate::context::delivered::DeliveredLedger,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+pub async fn process_mcp_request_with_watch(parts: McpRequestParts) -> Value {
+    _with_watch(parts).await
+}
+
 pub async fn process_mcp_request_with_watch_and_principal(
-    request: JsonRpcRequest,
-    emb: Arc<dyn Embedder>,
-    store: Arc<dyn VectorStore>,
-    ingests: Arc<crate::ingest_jobs::IngestJobs>,
-    deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
-    bus: Arc<crate::events::ThalamicBus>,
-    watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
-    delivered: crate::context::delivered::DeliveredLedger,
+    parts: McpRequestParts,
     authenticated_principal: String,
 ) -> Value {
     REQUEST_AUTHENTICATED_PRINCIPAL
-        .scope(authenticated_principal, async move {
-            _with_watch(
-                request,
-                emb,
-                store,
-                ingests,
-                deduplication_checker,
-                bus,
-                watch,
-                delivered,
-            )
-            .await
-        })
+        .scope(
+            authenticated_principal,
+            async move { _with_watch(parts).await },
+        )
         .await
 }
 
 // Compatibility wrapper retained for existing callers and tests; the daemon
 // uses `process_mcp_request_with_watch` to pass its watch service.
-#[allow(dead_code)]
+#[cfg(test)]
 pub async fn process_mcp_request(
     request: JsonRpcRequest,
     emb: Arc<dyn Embedder>,
@@ -245,17 +222,17 @@ pub async fn process_mcp_request(
     deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
     bus: Arc<crate::events::ThalamicBus>,
 ) -> Value {
-    _with_watch(
+    _with_watch(McpRequestParts {
         request,
         emb,
         store,
         ingests,
         deduplication_checker,
         bus,
-        None,
+        watch: None,
         // No daemon behind this wrapper, so nothing outlives the call.
-        crate::context::delivered::DeliveredLedger::default(),
-    )
+        delivered: crate::context::delivered::DeliveredLedger::default(),
+    })
     .await
 }
 
@@ -318,46 +295,23 @@ mod store_caller_tests {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn _with_watch(
-    request: JsonRpcRequest,
-    emb: Arc<dyn Embedder>,
-    store: Arc<dyn VectorStore>,
-    ingests: Arc<crate::ingest_jobs::IngestJobs>,
-    deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
-    bus: Arc<crate::events::ThalamicBus>,
-    watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
-    delivered: crate::context::delivered::DeliveredLedger,
-) -> Value {
-    let (label, namespace) = mcp_store_caller(&request);
-    crate::store::ladybug::with_store_caller(
-        label,
-        namespace,
-        _with_watch_inner(
-            request,
-            emb,
-            store,
-            ingests,
-            deduplication_checker,
-            bus,
-            watch,
-            delivered,
-        ),
-    )
-    .await
+async fn _with_watch(parts: McpRequestParts) -> Value {
+    let request = &parts.request;
+    let (label, namespace) = mcp_store_caller(request);
+    crate::store::ladybug::with_store_caller(label, namespace, _with_watch_inner(parts)).await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn _with_watch_inner(
-    request: JsonRpcRequest,
-    emb: Arc<dyn Embedder>,
-    store: Arc<dyn VectorStore>,
-    ingests: Arc<crate::ingest_jobs::IngestJobs>,
-    deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
-    bus: Arc<crate::events::ThalamicBus>,
-    watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
-    delivered: crate::context::delivered::DeliveredLedger,
-) -> Value {
+async fn _with_watch_inner(parts: McpRequestParts) -> Value {
+    let McpRequestParts {
+        request,
+        emb,
+        store,
+        ingests,
+        deduplication_checker,
+        bus,
+        watch,
+        delivered,
+    } = parts;
     let id = request.id.clone();
     // Echo the negotiated JSON-RPC version so a malformed envelope is visible
     // at the seam rather than silently accepted.
@@ -13941,12 +13895,18 @@ async fn handle_search_memory(
                     ls.search_tantivy_lexical_paged(
                         namespace,
                         &query,
-                        0,
-                        LEXICAL_SNAPSHOT_ROWS,
-                        include_tasks,
-                        include_archived,
-                        &slugs,
-                        principal,
+                        SearchPage {
+                            offset: 0,
+                            limit: LEXICAL_SNAPSHOT_ROWS,
+                        },
+                        SearchVisibility {
+                            include_tasks,
+                            include_archived,
+                        },
+                        CallerScope {
+                            domains: &slugs,
+                            principal,
+                        },
                         search_filters.include_code_ast,
                     )
                     .await
@@ -14251,13 +14211,17 @@ async fn handle_search_memory(
             namespace,
             vec,
             FETCH_LIMIT,
-            include_tasks,
-            include_archived,
+            SearchVisibility {
+                include_tasks,
+                include_archived,
+            },
             search_filters.include_code_ast,
-            &slugs,
-            Some(query),
-            exact,
-            store_mode,
+            DomainQuery {
+                domains: &slugs,
+                query_text: Some(query),
+                exact,
+                search_mode: store_mode,
+            },
         )
         .await
     } else {
@@ -15718,9 +15682,7 @@ mod tests {
     // Moved here from rebac.rs tests because integration-test shims compile rebac.rs without mod server.
     #[test]
     fn resolve_request_principal_uses_env_principal() {
-        let _lock = crate::rebac::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::rebac::ENV_LOCK.blocking_lock();
         let _home = crate::rebac::tests::HomeGuard::empty();
         {
             let _p = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
@@ -15748,9 +15710,7 @@ mod tests {
     /// #683/#672 P1-1: strict mode overrides a config-file default principal.
     #[test]
     fn strict_mode_overrides_config_default_principal() {
-        let _lock = crate::rebac::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::rebac::ENV_LOCK.blocking_lock();
         let _home = crate::rebac::tests::HomeGuard::with_default_principal("config-admin");
         let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
         let _s = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
@@ -15766,7 +15726,7 @@ mod tests {
     #[test]
     fn env_lock_poison_does_not_cascade_to_resolve_request_principal() {
         let poisoned = std::panic::catch_unwind(|| {
-            let _g = crate::rebac::ENV_LOCK.lock().unwrap();
+            let _g = crate::rebac::ENV_LOCK.blocking_lock();
             panic!("poison env lock");
         });
         assert!(poisoned.is_err(), "the lock must actually be poisoned");
@@ -15775,9 +15735,7 @@ mod tests {
         resolve_request_principal_uses_env_principal();
         strict_mode_overrides_config_default_principal();
         // And the request-path resolver itself still answers.
-        let _lock = crate::rebac::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::rebac::ENV_LOCK.blocking_lock();
         let _home = crate::rebac::tests::HomeGuard::empty();
         let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
         let _s = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
@@ -16074,16 +16032,16 @@ mod tests {
                     "arguments": args,
                 })),
             };
-            process_mcp_request_with_watch(
+            process_mcp_request_with_watch(McpRequestParts {
                 request,
-                Arc::new(StubEmbedder),
+                emb: Arc::new(StubEmbedder),
                 store,
                 ingests,
-                None,
+                deduplication_checker: None,
                 bus,
                 watch,
-                crate::context::delivered::DeliveredLedger::default(),
-            )
+                delivered: crate::context::delivered::DeliveredLedger::default(),
+            })
             .await
         }
 
@@ -16104,16 +16062,16 @@ mod tests {
                 method: "tools/list".to_string(),
                 params: Some(serde_json::json!({})),
             };
-            let response = process_mcp_request_with_watch(
+            let response = process_mcp_request_with_watch(McpRequestParts {
                 request,
-                Arc::new(StubEmbedder),
+                emb: Arc::new(StubEmbedder),
                 store,
                 ingests,
-                None,
+                deduplication_checker: None,
                 bus,
-                None,
-                crate::context::delivered::DeliveredLedger::default(),
-            )
+                watch: None,
+                delivered: crate::context::delivered::DeliveredLedger::default(),
+            })
             .await;
             let tools = response["result"]["tools"]
                 .as_array()
@@ -17939,7 +17897,7 @@ mod tests {
     #[tokio::test]
     async fn add_write_half_in_same_process_after_pick_refuses() {
         use crate::store::LadybugStore;
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
 
@@ -18019,7 +17977,7 @@ mod tests {
     #[tokio::test]
     async fn add_write_half_refusal_reaches_caller_with_restart_to_apply_text() {
         use crate::store::LadybugStore;
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
 
@@ -18096,7 +18054,7 @@ mod tests {
     #[tokio::test]
     async fn add_write_half_non_guard_upsert_error_keeps_generic_message() {
         use crate::store::LadybugStore;
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
 
@@ -18150,7 +18108,7 @@ mod tests {
     #[tokio::test]
     async fn add_write_half_init_identity_refusal_reaches_caller_verbatim() {
         use crate::store::LadybugStore;
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
 
@@ -29770,7 +29728,7 @@ mod tests {
     /// a release has dropped the worktree mark from the task row.
     #[tokio::test]
     async fn ending_a_task_clears_the_session_file_in_its_worktree() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::project_root_env_test_lock().await;
         for release in [false, true] {
             let (store, _) = store_with_one_rule("probe").await;
             let registered = tempfile::tempdir().unwrap();
@@ -31257,14 +31215,16 @@ mod tests {
         bus: Arc<ThalamicBus>,
     ) -> Value {
         process_mcp_request_with_watch_and_principal(
-            request,
-            emb,
-            store,
-            ingests,
-            None,
-            bus,
-            None,
-            crate::context::delivered::DeliveredLedger::default(),
+            McpRequestParts {
+                request,
+                emb,
+                store,
+                ingests,
+                deduplication_checker: None,
+                bus,
+                watch: None,
+                delivered: crate::context::delivered::DeliveredLedger::default(),
+            },
             principal.to_string(),
         )
         .await

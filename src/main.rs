@@ -4353,8 +4353,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn cli_root_registry_refuses_a_pristine_store_without_an_embedder() {
-        let _model_env = crate::model_choice::model_env_test_lock();
-        let _env = crate::daemon::project_root_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
+        let _env = crate::daemon::project_root_env_test_lock().await;
         let old_home = std::env::var_os("HOME");
         let old_model = std::env::var_os("NEUROSTRATA_MODEL");
         let old_key = std::env::var_os("NS_TEST_MISSING_KEY");
@@ -7082,7 +7082,7 @@ mod tests {
     /// guard's restart guidance forever.
     #[tokio::test]
     async fn fallback_add_on_pristine_store_adopts_configured_model_and_writes() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
         let root =
@@ -7186,7 +7186,7 @@ mod tests {
     /// the pristine record is adopted.
     #[tokio::test]
     async fn fallback_edit_on_pristine_labelled_store_adopts_and_edits() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
         let root =
@@ -7314,7 +7314,7 @@ mod tests {
     /// as ingest performs it.
     #[tokio::test]
     async fn fallback_ingest_on_pristine_store_adopts_configured_model_and_writes() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
         let root =
@@ -7418,7 +7418,7 @@ mod tests {
     /// arms perform them.
     #[tokio::test]
     async fn fallback_write_arms_prepare_store_before_mutating() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
         let root =
@@ -8362,7 +8362,7 @@ mod tests {
 
     #[tokio::test]
     async fn hooks_install_ask_namespace_still_installs_hooks() {
-        let _env = crate::daemon::project_root_env_test_lock();
+        let _env = crate::daemon::project_root_env_test_lock().await;
         std::env::remove_var("NEUROSTRATA_NAMESPACE");
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
@@ -8395,7 +8395,7 @@ mod tests {
 
     #[tokio::test]
     async fn hooks_install_after_hook_hygiene_on_a_fresh_clone_still_asks() {
-        let _env = crate::daemon::project_root_env_test_lock();
+        let _env = crate::daemon::project_root_env_test_lock().await;
         std::env::remove_var("NEUROSTRATA_NAMESPACE");
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
@@ -8481,7 +8481,7 @@ mod tests {
     /// marker for the folder name.
     #[tokio::test]
     async fn hooks_install_twice_without_a_namespace_still_asks() {
-        let _env = crate::daemon::project_root_env_test_lock();
+        let _env = crate::daemon::project_root_env_test_lock().await;
         std::env::remove_var("NEUROSTRATA_NAMESPACE");
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
@@ -8516,7 +8516,7 @@ mod tests {
     /// step could not run.
     #[tokio::test]
     async fn hooks_install_namespace_flag_reaches_the_harness_configs() {
-        let _env = crate::daemon::project_root_env_test_lock();
+        let _env = crate::daemon::project_root_env_test_lock().await;
         std::env::remove_var("NEUROSTRATA_NAMESPACE");
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
@@ -8563,7 +8563,7 @@ mod tests {
     /// suggests replacing a marker.
     #[tokio::test]
     async fn hooks_install_inside_another_namespace_split_refuses() {
-        let _env = crate::daemon::project_root_env_test_lock();
+        let _env = crate::daemon::project_root_env_test_lock().await;
         std::env::remove_var("NEUROSTRATA_NAMESPACE");
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
@@ -8666,12 +8666,12 @@ mod tests {
     /// process-global) and restores the caller's prior value on drop.
     struct RustLogRestore {
         prior: Option<std::ffi::OsString>,
-        _lock: std::sync::MutexGuard<'static, ()>,
+        _lock: tokio::sync::MutexGuard<'static, ()>,
     }
 
     impl RustLogRestore {
         fn set(value: Option<&str>) -> Self {
-            let lock = crate::daemon::project_root_env_test_lock();
+            let lock = crate::daemon::project_root_env_test_lock_blocking();
             let prior = std::env::var_os("RUST_LOG");
             match value {
                 Some(v) => std::env::set_var("RUST_LOG", v),
