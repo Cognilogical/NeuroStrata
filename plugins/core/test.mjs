@@ -11004,6 +11004,70 @@ describe('working-set read record and recall dehydration', () => {
     })
   }
 
+  it('leaves an unreadable working set untouched when recording a read', async () => {
+    const root = canonicalTempDir('ns-core-ws-unreadable-read-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(root, wsState(scope, { epoch: 4294967296 }))
+      const before = readFileSync(path, 'utf8')
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await recordReadOutput(scope, 'read text', 'read', 'src/a.ts', [])
+      } finally {
+        console.error = original
+      }
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) =>
+          line.includes('holds a working set with no verifiable owner or epoch')
+        ),
+        `expected an unreadable warning, got ${JSON.stringify(warnings)}`
+      )
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(saved.epoch, 4294967296)
+      assert.equal(saved.golden_injected_fingerprint, '0'.repeat(64))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: read rejection does not persist golden mark', async () => {
+    const root = canonicalTempDir('ns-core-ws-foreign-golden-read-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(
+        root,
+        wsState(scope, {
+          namespace: 'Other',
+          golden_injected_fingerprint: 'a'.repeat(64)
+        })
+      )
+      const before = readFileSync(path, 'utf8')
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await recordReadOutput(scope, 'read text', 'read', 'src/a.ts', [])
+      } finally {
+        console.error = original
+      }
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) =>
+          line.includes('another project, namespace or session')
+        ),
+        `expected an identity warning, got ${JSON.stringify(warnings)}`
+      )
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(saved.golden_injected_fingerprint, 'a'.repeat(64))
+      assert.equal(saved.tool_output_digests.length, 0)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('records each read once and counts repeats, without its text', async () => {
     const root = canonicalTempDir('ns-core-ws-tool-')
     try {
