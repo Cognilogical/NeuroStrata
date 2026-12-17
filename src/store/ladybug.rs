@@ -19993,8 +19993,18 @@ impl LadybugStore {
                     .get(1)
                     .map(|value| format!("{value}"))
                     .unwrap_or_default();
-                let target_metadata: Value = serde_json::from_str(&target_metadata)
-                    .unwrap_or_else(|_| serde_json::json!({}));
+                // Fail closed on unreadable metadata: defaulting it to `{}`
+                // would silently bypass the registry-target refusal below.
+                // Empty metadata is absence (legacy rows), not malformed JSON.
+                let target_metadata: Value = if target_metadata.trim().is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_str(&target_metadata).map_err(|error| {
+                        anyhow::anyhow!(
+                            "memory '{id_for_turn}' has unreadable metadata ({error}); refusing the machine-record write"
+                        )
+                    })?
+                };
                 if crate::registry::is_registry_row(&target_metadata) {
                     anyhow::bail!(
                         "memory '{id_for_turn}' is a registry row; its managed projection is refreshed only by upsert -- use upsert"
@@ -70503,6 +70513,31 @@ mod ontology_projection_tx_tests {
             .put_record("probe", plain, vec![], ordinary_payload("fact"))
             .await
             .expect("put an ordinary row");
+    }
+
+    #[tokio::test]
+    async fn machine_record_refuses_unreadable_target_metadata_instead_of_defaulting() {
+        let (_dir, store) = test_store().await;
+        let id = "probe::corrupt-metadata";
+        store
+            .append_record("probe", id, vec![], ordinary_payload("fact"))
+            .await
+            .expect("seed an ordinary row");
+        store
+            .with_conn(|conn| {
+                conn.query(&format!(
+                    "MATCH (m:Memory {{id: '{}'}}) SET m.metadata = 'not json'",
+                    escape_ladybug_string(id)
+                ))?;
+                Ok(())
+            })
+            .await
+            .expect("corrupt the stored metadata");
+        let error = store
+            .append_record("probe", id, vec![], ordinary_payload("fact"))
+            .await
+            .expect_err("unreadable metadata is refused, never read as empty");
+        assert!(error.to_string().contains("unreadable metadata"), "{error}");
     }
 
     #[tokio::test]
