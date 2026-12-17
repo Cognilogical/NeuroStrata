@@ -10474,6 +10474,25 @@ fn main() -> anyhow::Result<()> {
     runtime.block_on(run())
 }
 
+/// The daemon's pre-serving startup order: attest the store with `init`,
+/// eagerly reconcile the ontology catalog, then run `serve`.
+///
+/// Any failure before `serve` returns it without starting a listener, so a
+/// daemon never serves a store whose schema or ontology projections are
+/// half-ready. Extracted so the order itself is testable over a real store.
+pub(crate) async fn start_store_before_serving<T, F, Fut>(
+    store: &LadybugStore,
+    serve: F,
+) -> anyhow::Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    store.init("global").await?;
+    store.reconcile_ontology_catalog_on_startup().await?;
+    serve().await
+}
+
 async fn run() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let cli = Cli::parse();
@@ -10810,19 +10829,22 @@ async fn run() -> anyhow::Result<()> {
                     )?
                     .with_serving_descriptor(Some(embedder.embedding_descriptor())),
                 );
-                store.init("global").await?;
-                // Eager reconcile after init attested the store and before the
-                // daemon serves: a discovery or reconcile error fails startup.
-                store.reconcile_ontology_catalog_on_startup().await?;
-                let vector_store: Arc<dyn VectorStore> = store;
-                let outcome = daemon::start_daemon(
-                    embedder,
-                    vector_store,
-                    Some(config.deduplication.clone()),
-                )
-                .await;
-                record_final_checkpoint(&config.db_path, &outcome);
-                outcome?;
+                // Init attests the store, the eager reconcile repairs the
+                // ontology catalog, and only then does the daemon serve: a
+                // discovery or reconcile error fails startup with no listener.
+                start_store_before_serving(&store, || async {
+                    let store_handle: Arc<LadybugStore> = Arc::clone(&store);
+                    let vector_store: Arc<dyn VectorStore> = store_handle;
+                    let outcome = daemon::start_daemon(
+                        embedder,
+                        vector_store,
+                        Some(config.deduplication.clone()),
+                    )
+                    .await;
+                    record_final_checkpoint(&config.db_path, &outcome);
+                    outcome
+                })
+                .await?;
             }
             Commands::Laya { model, out_dir } => {
                 let model_id = model.unwrap_or_else(|| "v1.11.1".to_string());

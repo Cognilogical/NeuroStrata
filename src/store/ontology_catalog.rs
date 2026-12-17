@@ -23,6 +23,9 @@ pub const MAX_ONTOLOGY_TRIPLES: usize = 10_000;
 pub const ONTOLOGY_MEMORY_TYPE: &str = "ontology";
 /// Shared read-only embedded SHACL graph prefix.
 pub const EMBEDDED_GRAPH_PREFIX: &str = NamespaceProjectionScope::EMBEDDED_PREFIX;
+/// The internal storage scope of the shared embedded SHACL graphs. It is never
+/// a tenant namespace: tenant projection and Memory writes refuse it.
+pub const EMBEDDED_NAMESPACE: &str = "_embedded";
 /// Prefix shared by every managed ontology graph IRI.
 pub const MANAGED_GRAPH_PREFIX: &str = NamespaceProjectionScope::GRAPH_PREFIX;
 
@@ -110,7 +113,7 @@ impl ManagedOntologyGraphId {
         Ok(Self {
             graph_iri: format!("{EMBEDDED_GRAPH_PREFIX}{slug}"),
             source_kind: ManagedOntologySourceKind::EmbeddedShacl,
-            namespace_key: "_embedded".to_string(),
+            namespace_key: EMBEDDED_NAMESPACE.to_string(),
             // Spec §6.2: the embedded source id is the document's canonical
             // name, not the lowercased graph slug.
             source_id: canonical.to_string(),
@@ -271,8 +274,10 @@ pub fn namespace_projection_scope(
 }
 
 /// Validate a namespace as a projection target: a real tenant namespace,
-/// never the store-migration quarantine. Quarantine rows are recovery
-/// evidence and are readable only through the explicit recovery path.
+/// never a store-internal one (the migration quarantine or the shared
+/// embedded storage scope). Quarantine rows are recovery evidence and are
+/// readable only through the explicit recovery path; `_embedded` belongs to
+/// the shared embedded SHACL graphs, which every tenant sees but none owns.
 ///
 /// Compatibility boundary: this refuses PROJECTION only. General legacy rows
 /// in a tenant literally named `_quarantine` stay readable through the
@@ -284,18 +289,22 @@ fn validate_projection_namespace(namespace: &str) -> Result<(), OntologyCatalogE
         return Err(OntologyCatalogError::new(
             "QUARANTINE_NAMESPACE_REFUSED",
             format!(
-                "namespace '{namespace}' is reserved for store migration; ontology projection is refused"
+                "namespace '{namespace}' is reserved for store-internal use; ontology projection is refused"
             ),
         ));
     }
     Ok(())
 }
 
-/// Namespaces reserved for store migration: the canonical quarantine and the
+/// Namespaces reserved for store-internal use: the canonical quarantine, the
 /// legacy literal `_quarantine` (§13/§14 refuse `_quarantine` across
-/// projection/reconcile/API). One predicate so `parse` and the scope agree.
+/// projection/reconcile/API), and `_embedded`, which is the storage scope of
+/// the shared embedded SHACL graphs. A tenant may not own any of them. One
+/// predicate so `parse` and the scope agree.
 pub(crate) fn is_reserved_projection_namespace(namespace: &str) -> bool {
-    namespace == crate::store::ladybug::QUARANTINE_NAMESPACE || namespace == "_quarantine"
+    namespace == crate::store::ladybug::QUARANTINE_NAMESPACE
+        || namespace == "_quarantine"
+        || namespace == EMBEDDED_NAMESPACE
 }
 
 /// Every managed graph a memory row can own a projection for.
@@ -785,6 +794,49 @@ pub fn parse_ontology_source(source: &[u8]) -> Result<Vec<oxrdf::Triple>, Ontolo
         }
     }
     Ok(triples)
+}
+
+/// The number of lossless `Statement` rows one Turtle document projects into
+/// its managed graph.
+///
+/// The parser is configured exactly like the projection: the graph IRI is the
+/// base IRI, so relative IRIs resolve to the same terms `add_on` stores. Rows
+/// are deduplicated by the projection's own `(subject, predicate, object)`
+/// identity, so a document that repeats a triple expects one row, not two.
+/// Zero is a legitimate answer for a document with no triples.
+pub fn projected_statement_count(
+    graph_iri: &str,
+    source: &[u8],
+) -> Result<usize, OntologyCatalogError> {
+    let parser = oxttl::TurtleParser::new()
+        .with_base_iri(graph_iri)
+        .map_err(|error| {
+            OntologyCatalogError::new(
+                "INVALID_ONTOLOGY_GRAPH",
+                format!("invalid ontology graph IRI '{graph_iri}': {error}"),
+            )
+        })?;
+    let mut statements = BTreeSet::new();
+    for triple in parser.for_slice(source) {
+        let triple = triple.map_err(|err| {
+            OntologyCatalogError::new(
+                "INVALID_ONTOLOGY_SYNTAX",
+                format!("invalid Turtle ontology source: {err}"),
+            )
+        })?;
+        statements.insert((
+            triple.subject.to_string(),
+            triple.predicate.to_string(),
+            triple.object.to_string(),
+        ));
+        if statements.len() > MAX_ONTOLOGY_TRIPLES {
+            return Err(OntologyCatalogError::new(
+                "ONTOLOGY_TOO_MANY_TRIPLES",
+                format!("ontology source exceeds {MAX_ONTOLOGY_TRIPLES} triples during parsing"),
+            ));
+        }
+    }
+    Ok(statements.len())
 }
 
 /// Fail-closed size/triple-count bounds for one managed document.
@@ -1453,7 +1505,11 @@ mod tests {
     #[test]
     fn managed_graph_parse_rejects_reserved_namespaces() {
         let hash = sha256_hex(b"row");
-        for reserved in [crate::store::ladybug::QUARANTINE_NAMESPACE, "_quarantine"] {
+        for reserved in [
+            crate::store::ladybug::QUARANTINE_NAMESPACE,
+            "_quarantine",
+            EMBEDDED_NAMESPACE,
+        ] {
             assert!(
                 ManagedOntologyGraphId::parse(&format!(
                     "urn:neurostrata:ontology:{reserved}:registry:shacl"
