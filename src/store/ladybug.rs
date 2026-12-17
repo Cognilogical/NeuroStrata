@@ -57845,6 +57845,191 @@ fn load_authoritative_catalog_sources(
     Ok(sources)
 }
 
+/// Namespace keys read per discovery page. The batch size is fixed at 256;
+/// keyset pagination means there is no total-row cap.
+const CATALOG_DISCOVERY_PAGE_SIZE: usize = 256;
+
+/// The authoritative sources a startup reconcile should project for one
+/// namespace: the registry SHACL row and every active ontology memory row.
+///
+/// Unlike the read/project loader this treats inactive (archived, retired or
+/// mesh-conflicting) ontology rows as non-authoritative: their managed graphs
+/// are omitted here and therefore become deterministic drop targets. A source
+/// that exists but cannot be projected fails the reconcile; it is reported,
+/// never destructively dropped.
+fn load_reconcile_authoritative_sources(
+    conn: &Connection<'_>,
+    namespace: &str,
+) -> Result<Vec<AuthoritativeCatalogSource>> {
+    use crate::store::ontology_catalog as catalog_surface;
+    let mut sources = Vec::new();
+
+    let registry_id = crate::registry::registry_row_id(namespace);
+    if let Some(payload) = memory_payload_in_conn(conn, namespace, &registry_id)? {
+        match catalog_surface::registry_projection_document(
+            namespace,
+            &registry_id,
+            &payload.metadata,
+        ) {
+            Ok(Some((graph, document))) => {
+                sources.push(AuthoritativeCatalogSource::shacl(graph, document));
+            }
+            Ok(None) => {}
+            Err(error) => anyhow::bail!(
+                "cannot reconcile invalid registry SHACL in namespace '{namespace}': {error}"
+            ),
+        }
+    }
+
+    let query = format!(
+        "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.memory_type = '{}' RETURN m.id",
+        escape_ladybug_string(namespace),
+        escape_ladybug_string(ONTOLOGY_MEMORY_TYPE)
+    );
+    let mut ids = Vec::new();
+    for row in conn.query(&query)? {
+        let row = row.row_result()?;
+        ids.push(catalog_column_value(&row, 0));
+    }
+    ids.sort();
+    ids.dedup();
+    let now_ts = chrono::Utc::now().timestamp();
+    for id in ids {
+        let Some(payload) = memory_payload_in_conn(conn, namespace, &id)? else {
+            continue;
+        };
+        if payload.memory_type != ONTOLOGY_MEMORY_TYPE {
+            continue;
+        }
+        if active_index_row(id.clone(), payload.clone(), now_ts).is_none() {
+            continue;
+        }
+        match catalog_surface::ontology_projection_document(namespace, &id, &payload) {
+            Ok(Some((graph, document, metadata))) => sources.push(AuthoritativeCatalogSource {
+                graph,
+                document: Ok(document),
+                role: ontology_projection_role(&metadata),
+                options: ontology_projection_options(&metadata),
+            }),
+            Ok(None) => {}
+            Err(error) => anyhow::bail!(
+                "cannot reconcile invalid ontology source '{id}' in namespace '{namespace}': {error}"
+            ),
+        }
+    }
+    sources.sort_by(|a, b| a.graph.graph_iri().cmp(b.graph.graph_iri()));
+    Ok(sources)
+}
+
+/// One scope's deterministic reconcile inside the caller's transaction.
+///
+/// For every managed graph in scope: skip when source kind, source id,
+/// projector version, SHA-256 and projection presence all match; replace
+/// otherwise; drop a managed graph whose authoritative source was removed or
+/// went inactive. Only managed NeuroStrata graph IRIs owned by this scope are
+/// ever considered, so unmanaged graphs survive untouched.
+fn reconcile_managed_graphs_in_tx(
+    catalog: &ontobug::Catalog,
+    conn: &Connection<'_>,
+    scope: &NamespaceProjectionScope,
+    namespace: &str,
+    embedded_only: bool,
+) -> Result<()> {
+    use crate::store::ontology_catalog as catalog_surface;
+
+    let mut desired: Vec<AuthoritativeCatalogSource> = if embedded_only {
+        catalog_surface::embedded_manifest()
+            .into_iter()
+            .map(|(graph, document)| AuthoritativeCatalogSource::shacl(graph, document))
+            .collect()
+    } else {
+        load_reconcile_authoritative_sources(conn, namespace)?
+    };
+    desired.sort_by(|a, b| a.graph.graph_iri().cmp(b.graph.graph_iri()));
+    // Fail closed on any invalid source before the first mutation: no partial
+    // managed set.
+    for source in &desired {
+        if let Err(error) = &source.document {
+            anyhow::bail!("cannot reconcile {}: {error}", source.graph.graph_iri());
+        }
+    }
+
+    let entries = stored_catalog_entries(conn, catalog)?;
+    let owned: Vec<&StoredCatalogEntry> = entries
+        .iter()
+        .filter(|entry| {
+            ManagedOntologyGraphId::parse(&entry.graph_iri).is_some_and(|graph| {
+                graph.namespace_key() == scope.namespace_key
+                    && if embedded_only {
+                        graph.source_kind()
+                            == catalog_surface::ManagedOntologySourceKind::EmbeddedShacl
+                    } else {
+                        graph.source_kind()
+                            != catalog_surface::ManagedOntologySourceKind::EmbeddedShacl
+                    }
+            })
+        })
+        .collect();
+    let stored: HashMap<&str, &StoredCatalogEntry> = owned
+        .iter()
+        .map(|entry| (entry.graph_iri.as_str(), *entry))
+        .collect();
+
+    let mut desired_iris: BTreeSet<&str> = BTreeSet::new();
+    for source in &desired {
+        let graph_iri = source.graph.graph_iri();
+        desired_iris.insert(graph_iri);
+        let document = source
+            .document
+            .as_ref()
+            .expect("invalid sources were refused above");
+        // The projection is the Statement rows; a document with no triples
+        // legitimately projects none, so registration alone is its presence.
+        let expected_triples = catalog_surface::parse_ontology_source(document)
+            .map_err(|error| anyhow::anyhow!("cannot reconcile {graph_iri}: {error}"))?
+            .len();
+        let existing = stored.get(graph_iri).copied();
+        let present = match existing {
+            None => false,
+            Some(_) if expected_triples == 0 => true,
+            Some(_) => catalog_projection_present(conn, graph_iri)?,
+        };
+        let matching = existing.is_some_and(|entry| {
+            entry.sha256 == catalog_surface::sha256_hex(document)
+                && entry.source_kind == source.graph.source_kind().as_str()
+                && entry.source_id == source.graph.source_id()
+                && entry.projector_version == ontobug::ladybug::PROJECTOR_VERSION
+                && present
+        });
+        if matching {
+            continue;
+        }
+        if existing.is_some() {
+            drop_managed_ontology_graph_on_conn(catalog, conn, scope, &source.graph)?;
+        }
+        add_managed_ontology_graph_on_conn(
+            catalog,
+            conn,
+            scope,
+            &source.graph,
+            document,
+            source.role,
+            &source.options,
+        )?;
+    }
+
+    for entry in &owned {
+        if desired_iris.contains(entry.graph_iri.as_str()) {
+            continue;
+        }
+        let Some(graph) = ManagedOntologyGraphId::parse(&entry.graph_iri) else {
+            continue;
+        };
+        drop_managed_ontology_graph_on_conn(catalog, conn, scope, &graph)?;
+    }
+    Ok(())
+}
+
 impl LadybugStore {
     /// Snapshot the store state
     /// [`Self::with_ontobug_catalog_on_conn`] needs for a caller-owned
@@ -58300,6 +58485,164 @@ impl LadybugStore {
                 }))
             },
         )
+        .await
+    }
+
+    /// Discover every namespace that owns catalog state: registry rows,
+    /// ontology rows, and managed `SchemaEntry` graph IRIs, paged by namespace
+    /// key in batches of 256 with no total-row cap.
+    pub(crate) async fn discover_ontology_catalog_namespaces(&self) -> Result<Vec<String>> {
+        let mut namespaces: BTreeSet<String> = BTreeSet::new();
+        let registry_marker = escape_ladybug_string("\"domain_registry\"");
+        let registry_pages = self
+            .catalog_discovery_page(|after| match after {
+                Some(after) => format!(
+                    "MATCH (m:Memory) WHERE m.metadata CONTAINS '{}' AND m.namespace > '{}' \
+                     RETURN DISTINCT m.namespace ORDER BY m.namespace LIMIT {}",
+                    registry_marker,
+                    escape_ladybug_string(after),
+                    CATALOG_DISCOVERY_PAGE_SIZE
+                ),
+                None => format!(
+                    "MATCH (m:Memory) WHERE m.metadata CONTAINS '{}' \
+                     RETURN DISTINCT m.namespace ORDER BY m.namespace LIMIT {}",
+                    registry_marker, CATALOG_DISCOVERY_PAGE_SIZE
+                ),
+            })
+            .await?;
+        namespaces.extend(registry_pages);
+
+        let ontology_type = escape_ladybug_string(ONTOLOGY_MEMORY_TYPE);
+        let ontology_pages = self
+            .catalog_discovery_page(|after| match after {
+                Some(after) => format!(
+                    "MATCH (m:Memory) WHERE m.memory_type = '{}' AND m.namespace > '{}' \
+                     RETURN DISTINCT m.namespace ORDER BY m.namespace LIMIT {}",
+                    ontology_type,
+                    escape_ladybug_string(after),
+                    CATALOG_DISCOVERY_PAGE_SIZE
+                ),
+                None => format!(
+                    "MATCH (m:Memory) WHERE m.memory_type = '{}' \
+                     RETURN DISTINCT m.namespace ORDER BY m.namespace LIMIT {}",
+                    ontology_type, CATALOG_DISCOVERY_PAGE_SIZE
+                ),
+            })
+            .await?;
+        namespaces.extend(ontology_pages);
+
+        // A namespace whose Memory rows are already gone survives only as its
+        // managed SchemaEntry graphs; discovering them is what lets reopen
+        // reconcile drop the stale projection.
+        let schema_entries_present = self
+            .with_conn(|conn| table_exists_checked(conn, "SchemaEntry"))
+            .await?;
+        if schema_entries_present {
+            let graph_pages = self
+                .catalog_discovery_page(|after| match after {
+                    Some(after) => format!(
+                        "MATCH (e:SchemaEntry) WHERE e.graph > '{}' RETURN e.graph \
+                         ORDER BY e.graph LIMIT {}",
+                        escape_ladybug_string(after),
+                        CATALOG_DISCOVERY_PAGE_SIZE
+                    ),
+                    None => format!(
+                        "MATCH (e:SchemaEntry) RETURN e.graph ORDER BY e.graph LIMIT {}",
+                        CATALOG_DISCOVERY_PAGE_SIZE
+                    ),
+                })
+                .await?;
+            for graph_iri in graph_pages {
+                if let Some(namespace) =
+                    ManagedOntologyGraphId::parse(&graph_iri).and_then(|graph| graph.namespace())
+                {
+                    namespaces.insert(namespace);
+                }
+            }
+        }
+
+        Ok(namespaces.into_iter().collect())
+    }
+
+    /// Page one keyset query by its string key until a short page. The query
+    /// builder receives the last key of the previous page, so rows are never
+    /// skipped or repeated and there is no total-row cap.
+    async fn catalog_discovery_page<F>(&self, query: F) -> Result<BTreeSet<String>>
+    where
+        F: Fn(Option<&str>) -> String,
+    {
+        let mut found = BTreeSet::new();
+        let mut after: Option<String> = None;
+        loop {
+            let statement = query(after.as_deref());
+            let page: Vec<String> = self
+                .with_conn(move |conn| {
+                    let mut values = Vec::new();
+                    for row in conn.query(&statement)? {
+                        let row = row.row_result()?;
+                        values.push(catalog_column_value(&row, 0));
+                    }
+                    Ok(values)
+                })
+                .await?;
+            let short = page.len() < CATALOG_DISCOVERY_PAGE_SIZE;
+            for value in page {
+                after = Some(value.clone());
+                found.insert(value);
+            }
+            if short {
+                return Ok(found);
+            }
+        }
+    }
+
+    /// Eagerly reconcile every managed ontology projection before the daemon
+    /// serves. Runs only after `VectorStore::init` attested the store, takes one
+    /// write turn and one transaction per scope, and never touches an
+    /// authoritative `Memory` row.
+    pub(crate) async fn reconcile_ontology_catalog_on_startup(&self) -> Result<()> {
+        if !self.schema_ready.load(std::sync::atomic::Ordering::Acquire) {
+            anyhow::bail!(
+                "ontology catalog reconcile requires a completed VectorStore::init attestation \
+                 before it may run catalog DDL; call init first"
+            );
+        }
+        let namespaces = self.discover_ontology_catalog_namespaces().await?;
+        // Shared embedded graphs are physically singular: reconcile them once
+        // in their own storage scope before any namespace page.
+        self.reconcile_ontology_catalog_scope("_embedded", true)
+            .await?;
+        for namespace in namespaces {
+            if crate::store::ontology_catalog::is_reserved_projection_namespace(&namespace) {
+                // Migration quarantine is recovery evidence, never a
+                // projection target; startup does not fail because such rows
+                // exist, and it never projects them.
+                continue;
+            }
+            self.reconcile_ontology_catalog_scope(&namespace, false)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Reconcile one scope in one write turn and one transaction.
+    async fn reconcile_ontology_catalog_scope(
+        &self,
+        namespace: &str,
+        embedded_only: bool,
+    ) -> Result<()> {
+        let namespace = namespace.to_string();
+        self.with_ontobug_catalog(move |catalog| {
+            let scope = NamespaceProjectionScope::new(&namespace);
+            let conn = catalog.connect()?;
+            conn.query("BEGIN TRANSACTION").map_err(|error| {
+                ontobug::Error::Other(format!("begin ontology catalog reconcile: {error}"))
+            })?;
+            let outcome =
+                reconcile_managed_graphs_in_tx(catalog, &conn, &scope, &namespace, embedded_only);
+            finish_write_tx(&conn, outcome)
+                .map_err(|error| ontobug::Error::Other(format!("{error:#}")))
+        })
         .await
     }
 
@@ -72865,5 +73208,659 @@ mod ontology_projection_tx_tests {
             .expect("fresh status");
         assert_eq!(absent["initialized"], json!(false));
         assert_eq!(absent["graphs"], json!([]));
+    }
+
+    /// Every authoritative row's stored fields, ordered by id: reconcile may
+    /// rewrite derived catalog state, never a source row.
+    async fn authoritative_rows(store: &LadybugStore, namespace: &str) -> Vec<String> {
+        let namespace = namespace.to_string();
+        store
+            .with_conn(move |conn| {
+                let query = format!(
+                    "MATCH (m:Memory) WHERE m.namespace = '{}' RETURN m.id, m.content, m.user_id, \
+                     m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata \
+                     ORDER BY m.id",
+                    escape_ladybug_string(&namespace)
+                );
+                let mut rows = Vec::new();
+                for row in conn.query(&query)? {
+                    let row = row.row_result()?;
+                    let fields: Vec<String> = (0..8)
+                        .map(|index| catalog_column_value(&row, index))
+                        .collect();
+                    rows.push(fields.join("\u{1f}"));
+                }
+                Ok(rows)
+            })
+            .await
+            .expect("read authoritative rows")
+    }
+
+    /// Delete one managed graph's derived registration, triples and content
+    /// projection, leaving every authoritative row untouched.
+    async fn drop_projection(
+        store: &LadybugStore,
+        namespace: &str,
+        graph: &ManagedOntologyGraphId,
+    ) {
+        let scope = namespace_projection_scope(namespace).expect("scope");
+        let graph_iri = graph.graph_iri().to_string();
+        let db = store.db.clone();
+        let path = store.local_path.clone();
+        store
+            .with_conn(move |conn| {
+                let catalog = ontobug::Catalog::from_database_uninitialized(db, &path);
+                let named = NamedNode::new(&graph_iri)?;
+                catalog.drop_graph_on(conn, GraphNameRef::NamedNode(named.as_ref()), &scope)?;
+                Ok(())
+            })
+            .await
+            .expect("drop the derived projection");
+    }
+
+    /// `(sha256, sourceKind, sourceId, projectorVersion)` of the one stored
+    /// entry for `graph_iri`.
+    async fn schema_entry_fields(
+        store: &LadybugStore,
+        graph_iri: &str,
+    ) -> Option<(String, String, String, String)> {
+        let graph_iri = graph_iri.to_string();
+        store
+            .with_conn(move |conn| {
+                if !table_exists_checked(conn, "SchemaEntry")? {
+                    return Ok(None);
+                }
+                let query = format!(
+                    "MATCH (e:SchemaEntry) WHERE e.graph = '{}' RETURN e.sha256, e.sourceKind, \
+                     e.sourceId, e.projectorVersion",
+                    escape_ladybug_string(&graph_iri)
+                );
+                let mut rows = conn.query(&query)?;
+                let Some(row) = rows.next().map(|row| row.row_result()).transpose()? else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    catalog_column_value(&row, 0),
+                    catalog_column_value(&row, 1),
+                    catalog_column_value(&row, 2),
+                    catalog_column_value(&row, 3),
+                )))
+            })
+            .await
+            .expect("read schema entry")
+    }
+
+    /// Stored `SchemaEntry` graphs starting with `prefix`, in graph order.
+    async fn registered_graphs_with_prefix(store: &LadybugStore, prefix: &str) -> Vec<String> {
+        let prefix = prefix.to_string();
+        store
+            .with_conn(move |conn| {
+                if !table_exists_checked(conn, "SchemaEntry")? {
+                    return Ok(Vec::new());
+                }
+                let query = format!(
+                    "MATCH (e:SchemaEntry) WHERE e.graph STARTS WITH '{}' RETURN e.graph ORDER BY e.graph",
+                    escape_ladybug_string(&prefix)
+                );
+                let mut graphs = Vec::new();
+                for row in conn.query(&query)? {
+                    let row = row.row_result()?;
+                    graphs.push(catalog_column_value(&row, 0));
+                }
+                Ok(graphs)
+            })
+            .await
+            .expect("read registered graphs")
+    }
+
+    /// The cached store-state classification as a comparable string.
+    fn store_state_fingerprint(store: &LadybugStore) -> String {
+        match store.cached_store_state() {
+            CachedStoreState::Recorded(recorded) => format!("recorded:{}", recorded.has_data),
+            CachedStoreState::LockedUnknown => "locked-unknown".to_string(),
+            CachedStoreState::FreshUnrecorded => "fresh-unrecorded".to_string(),
+            CachedStoreState::Unparseable(reason) => format!("unparseable:{reason}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn reopen_reconcile_repairs_missing_or_stale_projection_without_mutating_authoritative_rows(
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("db");
+        let namespace = "probe";
+        let store = LadybugStore::for_testing(path.clone(), 4).expect("open database");
+        store.init(namespace).await.expect("create schema");
+        let memory_id = "probe::onto-repair";
+        let ontology = format!(
+            "@prefix owl: <{OWL}> .\n<http://example.org/onto/repair> a owl:Ontology .\n<http://example.org/onto/repair#Class> a owl:Class .\n"
+        );
+        store
+            .upsert(
+                namespace,
+                memory_id,
+                vec![],
+                ontology_payload(
+                    &ontology,
+                    ontology_metadata("http://example.org/onto/repair", &[]),
+                ),
+            )
+            .await
+            .expect("seed the ontology row");
+        let shape = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/Shape> a sh:NodeShape .\n";
+        store
+            .upsert(
+                namespace,
+                &crate::registry::registry_row_id(namespace),
+                vec![0.1, 0.2, 0.3, 0.4],
+                registry_payload("registry-owner", Some(shape), None),
+            )
+            .await
+            .expect("seed the registry row");
+        let memory_graph = ManagedOntologyGraphId::memory(namespace, memory_id).expect("graph");
+        let registry_graph = ManagedOntologyGraphId::registry(namespace).expect("graph");
+
+        // Missing: the derived projection vanished under a live source.
+        drop_projection(&store, namespace, &memory_graph).await;
+        assert_eq!(
+            graph_state(&store, namespace, memory_graph.graph_iri()).await,
+            (false, 0),
+            "the projection was really deleted"
+        );
+
+        // Stale: the authoritative source changed without its projection.
+        let changed = format!(
+            "@prefix owl: <{OWL}> .\n<http://example.org/onto/repair> a owl:Ontology .\n<http://example.org/onto/repair#Class> a owl:Class .\n<http://example.org/onto/repair#Other> a owl:Class .\n"
+        );
+        let content = changed.clone();
+        store
+            .with_conn(move |conn| {
+                conn.query(&format!(
+                    "MATCH (m:Memory) WHERE m.id = '{}' SET m.content = '{}'",
+                    escape_ladybug_string(memory_id),
+                    escape_ladybug_string(&content)
+                ))?;
+                Ok(())
+            })
+            .await
+            .expect("change the source behind the projection's back");
+        let before = authoritative_rows(&store, namespace).await;
+
+        // Reopen: a new process over the same database.
+        drop(store);
+        let store = LadybugStore::for_testing(path, 4).expect("reopen database");
+        store.init(namespace).await.expect("re-init");
+        assert_eq!(
+            graph_state(&store, namespace, memory_graph.graph_iri()).await,
+            (false, 0),
+            "the reopen starts with the missing projection"
+        );
+
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("startup reconcile");
+
+        let (registered, triples) = graph_state(&store, namespace, memory_graph.graph_iri()).await;
+        assert!(
+            registered && triples > 0,
+            "the missing projection is rebuilt from its source"
+        );
+        let entry = schema_entry_fields(&store, memory_graph.graph_iri())
+            .await
+            .expect("memory entry");
+        assert_eq!(
+            entry.0,
+            crate::store::ontology_catalog::sha256_hex(changed.as_bytes()),
+            "the stale hash is replaced by the source's"
+        );
+        let (registered, triples) =
+            graph_state(&store, namespace, registry_graph.graph_iri()).await;
+        assert!(
+            registered && triples > 0,
+            "the matching registry projection stays healthy"
+        );
+        assert_eq!(
+            authoritative_rows(&store, namespace).await,
+            before,
+            "reconcile never mutates authoritative rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_reconcile_is_eager_for_existing_registry_and_ontology_namespaces() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("db");
+        let store = LadybugStore::for_testing(path.clone(), 4).expect("open database");
+        store.init("alpha").await.expect("create schema");
+        let shape = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/Shape> a sh:NodeShape .\n";
+        let ontology =
+            format!("@prefix owl: <{OWL}> .\n<http://example.org/onto/eager> a owl:Ontology .\n");
+        store
+            .upsert(
+                "alpha",
+                &crate::registry::registry_row_id("alpha"),
+                vec![0.1, 0.2, 0.3, 0.4],
+                registry_payload("registry-owner", Some(shape), None),
+            )
+            .await
+            .expect("seed alpha's registry row");
+        store
+            .upsert(
+                "beta",
+                "beta::onto",
+                vec![],
+                ontology_payload(
+                    &ontology,
+                    ontology_metadata("http://example.org/onto/eager", &[]),
+                ),
+            )
+            .await
+            .expect("seed beta's ontology row");
+        store
+            .upsert(
+                "gamma",
+                "gamma::onto",
+                vec![],
+                ontology_payload(
+                    &ontology,
+                    ontology_metadata("http://example.org/onto/eager", &[]),
+                ),
+            )
+            .await
+            .expect("seed gamma's ontology row");
+        let alpha_graph = ManagedOntologyGraphId::registry("alpha").expect("graph");
+        let beta_graph = ManagedOntologyGraphId::memory("beta", "beta::onto").expect("graph");
+        let gamma_graph = ManagedOntologyGraphId::memory("gamma", "gamma::onto").expect("graph");
+        // An unmanaged registration in the store: reconcile must never drop it.
+        store
+            .with_conn(|conn| {
+                conn.query(
+                    "CREATE (:SchemaEntry {id: 'https://example.org/unmanaged|shacl', graph: 'https://example.org/unmanaged', role: 'shacl', ontologyIri: '', version: '', sha256: 'unmanaged-sha', active: true, loadedAt: '', appliesTo: '[]', imports: '[]', sourceKind: 'unmanaged', sourceId: 'unmanaged', projectorVersion: 'v0'})",
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed an unmanaged graph");
+
+        // Remove gamma's source row: only its SchemaEntry can still name it.
+        store
+            .with_conn(|conn| {
+                conn.query("MATCH (m:Memory) WHERE m.namespace = 'gamma' DETACH DELETE m")?;
+                Ok(())
+            })
+            .await
+            .expect("remove gamma's source");
+        drop_projection(&store, "alpha", &alpha_graph).await;
+        drop_projection(&store, "beta", &beta_graph).await;
+
+        drop(store);
+        let store = LadybugStore::for_testing(path, 4).expect("reopen database");
+        store.init("alpha").await.expect("re-init");
+        // One eager pass repairs every discovered namespace before serving.
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("startup reconcile");
+
+        let (registered, triples) = graph_state(&store, "alpha", alpha_graph.graph_iri()).await;
+        assert!(
+            registered && triples > 0,
+            "alpha is discovered from its registry row and repaired"
+        );
+        let (registered, triples) = graph_state(&store, "beta", beta_graph.graph_iri()).await;
+        assert!(
+            registered && triples > 0,
+            "beta is discovered from its ontology row and repaired"
+        );
+        let (registered, _) = graph_state(&store, "gamma", gamma_graph.graph_iri()).await;
+        assert!(
+            !registered,
+            "gamma is discovered from its SchemaEntry alone, and its removed source's graph is dropped"
+        );
+        assert!(
+            schema_entry_fields(&store, "https://example.org/unmanaged")
+                .await
+                .is_some(),
+            "an unmanaged graph IRI is never dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_never_projects_quarantine_rows_and_respects_attestation_order() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = LadybugStore::for_testing(dir.path().join("db"), 4).expect("open database");
+
+        // Attestation order: before init the reconcile refuses and performs no
+        // DDL and no identity change.
+        let before_state = store_state_fingerprint(&store);
+        let before_marker = store
+            .read_store_identity_marker()
+            .await
+            .expect("read the marker before init");
+        let error = store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect_err("reconcile before init is refused");
+        assert!(
+            format!("{error}").contains("init"),
+            "the refusal names the missing attestation: {error}"
+        );
+        let catalog_table_created = store
+            .with_conn(|conn| table_exists_checked(conn, "SchemaEntry"))
+            .await
+            .expect("probe tables");
+        assert!(
+            !catalog_table_created,
+            "a refused reconcile must not run catalog DDL"
+        );
+        assert_eq!(store_state_fingerprint(&store), before_state);
+        assert_eq!(
+            store
+                .read_store_identity_marker()
+                .await
+                .expect("read the marker after the refusal"),
+            before_marker
+        );
+
+        store.init("probe").await.expect("create schema");
+        let after_init_state = store_state_fingerprint(&store);
+        let after_init_marker = store
+            .read_store_identity_marker()
+            .await
+            .expect("read the marker after init");
+
+        let shape = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/Shape> a sh:NodeShape .\n";
+        let ontology =
+            format!("@prefix owl: <{OWL}> .\n<http://example.org/onto/tenant> a owl:Ontology .\n");
+        seed_row(
+            &store,
+            QUARANTINE_NAMESPACE,
+            "quarantine-registry",
+            &registry_payload("owner", Some(shape), None),
+        )
+        .await;
+        seed_row(
+            &store,
+            QUARANTINE_NAMESPACE,
+            "quarantine-onto",
+            &ontology_payload(
+                &ontology,
+                ontology_metadata("http://example.org/onto/tenant", &[]),
+            ),
+        )
+        .await;
+        // A real tenant row proves the same pass did run.
+        seed_row(
+            &store,
+            "tenant",
+            "tenant::onto",
+            &ontology_payload(
+                &ontology,
+                ontology_metadata("http://example.org/onto/tenant", &[]),
+            ),
+        )
+        .await;
+
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("startup reconcile skips reserved namespaces");
+
+        let tenant_graph = ManagedOntologyGraphId::memory("tenant", "tenant::onto").expect("graph");
+        assert!(
+            graph_state(&store, "tenant", tenant_graph.graph_iri())
+                .await
+                .0,
+            "the tenant's managed graph is projected"
+        );
+        let graphs = registered_graphs_with_prefix(&store, "urn:neurostrata:ontology:").await;
+        assert!(
+            !graphs.iter().any(|graph| graph.contains("quarantine")),
+            "quarantine rows are never projected: {graphs:?}"
+        );
+        assert!(
+            graphs.iter().any(|graph| graph == tenant_graph.graph_iri()),
+            "the tenant graph is part of the same reconcile: {graphs:?}"
+        );
+        assert_eq!(
+            store_state_fingerprint(&store),
+            after_init_state,
+            "reconcile must not flip the first-write store state"
+        );
+        assert_eq!(
+            store
+                .read_store_identity_marker()
+                .await
+                .expect("read the marker after reconcile"),
+            after_init_marker,
+            "reconcile must not flip the store identity"
+        );
+    }
+
+    #[tokio::test]
+    async fn embedded_shacl_graphs_are_projected_once_and_shared_across_namespaces() {
+        let (_dir, store) = test_store().await;
+        let ontology =
+            format!("@prefix owl: <{OWL}> .\n<http://example.org/onto/shared> a owl:Ontology .\n");
+        seed_row(
+            &store,
+            "alpha",
+            "alpha::onto",
+            &ontology_payload(
+                &ontology,
+                ontology_metadata("http://example.org/onto/shared", &[]),
+            ),
+        )
+        .await;
+        seed_row(
+            &store,
+            "beta",
+            "beta::onto",
+            &ontology_payload(
+                &ontology,
+                ontology_metadata("http://example.org/onto/shared", &[]),
+            ),
+        )
+        .await;
+
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("startup reconcile");
+        let manifest = crate::store::ontology_catalog::embedded_manifest();
+        assert_eq!(
+            manifest.len(),
+            8,
+            "the shipped embedded manifest holds eight documents"
+        );
+        let registered = registered_graphs_with_prefix(
+            &store,
+            crate::store::ontology_catalog::EMBEDDED_GRAPH_PREFIX,
+        )
+        .await;
+        assert_eq!(
+            registered.len(),
+            manifest.len(),
+            "each embedded graph is registered exactly once: {registered:?}"
+        );
+        for (graph, _) in &manifest {
+            assert_eq!(
+                registered
+                    .iter()
+                    .filter(|iri| *iri == graph.graph_iri())
+                    .count(),
+                1,
+                "{} is stored once",
+                graph.graph_iri()
+            );
+            for namespace in ["alpha", "beta", "gamma"] {
+                let (visible, triples) = graph_state(&store, namespace, graph.graph_iri()).await;
+                assert!(
+                    visible && triples > 0,
+                    "{} must be visible from namespace scope {namespace}",
+                    graph.graph_iri()
+                );
+            }
+        }
+
+        // A second reconcile skips matching graphs instead of re-projecting:
+        // a sentinel loadedAt survives only if `add_on` never runs again, in
+        // the embedded pass or any namespace pass.
+        store
+            .with_conn(|conn| {
+                conn.query(
+                    "MATCH (e:SchemaEntry) WHERE e.graph STARTS WITH 'urn:neurostrata:ontology:_embedded:' SET e.loadedAt = 'sentinel'",
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("stamp the sentinel");
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("second reconcile");
+        let sentinels = store
+            .with_conn(|conn| {
+                let mut kept = 0i64;
+                for row in conn.query(
+                    "MATCH (e:SchemaEntry) WHERE e.graph STARTS WITH 'urn:neurostrata:ontology:_embedded:' AND e.loadedAt = 'sentinel' RETURN count(e)",
+                )? {
+                    let row = row.row_result()?;
+                    kept = catalog_column_value(&row, 0).parse().unwrap_or(0);
+                }
+                Ok(kept)
+            })
+            .await
+            .expect("count the sentinels");
+        assert_eq!(
+            sentinels,
+            manifest.len() as i64,
+            "matching embedded graphs are skipped on reopen"
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_reconcile_restamps_mismatched_source_identity() {
+        let (_dir, store) = test_store().await;
+        let namespace = "probe";
+        let shape = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/Shape> a sh:NodeShape .\n";
+        store
+            .upsert(
+                namespace,
+                &crate::registry::registry_row_id(namespace),
+                vec![0.1, 0.2, 0.3, 0.4],
+                registry_payload("registry-owner", Some(shape), None),
+            )
+            .await
+            .expect("seed the registry row");
+        let registry_graph = ManagedOntologyGraphId::registry(namespace).expect("graph");
+        // The helper registers without the store-owned provenance: same
+        // document, but no source identity and no projector version.
+        project_registry(&store, namespace, shape.as_bytes()).await;
+        let entry = schema_entry_fields(&store, registry_graph.graph_iri())
+            .await
+            .expect("registry entry");
+        assert_eq!((entry.1.as_str(), entry.3.as_str()), ("", ""));
+
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("startup reconcile");
+
+        let entry = schema_entry_fields(&store, registry_graph.graph_iri())
+            .await
+            .expect("registry entry");
+        assert_eq!(entry.1, "registry_shacl");
+        assert_eq!(entry.2, crate::registry::registry_row_id(namespace));
+        assert_eq!(entry.3, ontobug::ladybug::PROJECTOR_VERSION);
+    }
+
+    /// An invalid authoritative source fails the reconcile before any
+    /// mutation: no partial managed set survives in that namespace.
+    #[tokio::test]
+    async fn catalog_reconcile_fails_closed_on_invalid_source_without_partial_projection() {
+        let (_dir, store) = test_store().await;
+        let namespace = "probe";
+        let valid =
+            format!("@prefix owl: <{OWL}> .\n<http://example.org/onto/valid> a owl:Ontology .\n");
+        seed_row(
+            &store,
+            namespace,
+            "probe::valid",
+            &ontology_payload(
+                &valid,
+                ontology_metadata("http://example.org/onto/valid", &[]),
+            ),
+        )
+        .await;
+        seed_row(
+            &store,
+            namespace,
+            "probe::broken",
+            &ontology_payload(
+                "this is not turtle",
+                ontology_metadata("http://example.org/onto/broken", &[]),
+            ),
+        )
+        .await;
+
+        let error = store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect_err("an invalid source fails the reconcile");
+        assert!(
+            format!("{error}").contains("probe::broken"),
+            "the error names the invalid source: {error}"
+        );
+        let valid_graph = ManagedOntologyGraphId::memory(namespace, "probe::valid").expect("graph");
+        assert_eq!(
+            graph_state(&store, namespace, valid_graph.graph_iri()).await,
+            (false, 0),
+            "the namespace transaction rolled back instead of leaving a partial managed set"
+        );
+        let embedded = registered_graphs_with_prefix(
+            &store,
+            crate::store::ontology_catalog::EMBEDDED_GRAPH_PREFIX,
+        )
+        .await;
+        assert_eq!(
+            embedded.len(),
+            crate::store::ontology_catalog::embedded_manifest().len(),
+            "the committed shared embedded pass survives a later namespace failure"
+        );
+    }
+
+    /// Discovery pages by namespace key in batches of 256 and has no total-row
+    /// cap: every namespace past the first page is still found.
+    #[tokio::test]
+    async fn catalog_discovery_pages_past_the_batch_size_without_a_total_cap() {
+        let (_dir, store) = test_store().await;
+        let total = 300;
+        let metadata = crate::registry::registry_metadata(&[]).to_string();
+        store
+            .with_conn(move |conn| {
+                for index in 0..total {
+                    conn.query(&format!(
+                        "CREATE (:Memory {{id: 'ns-{index:03}::registry', namespace: 'ns-{index:03}', content: '', user_id: 'owner', memory_type: 'context', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
+                        escape_ladybug_string(&metadata)
+                    ))?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("seed many registry namespaces");
+
+        let discovered = store
+            .discover_ontology_catalog_namespaces()
+            .await
+            .expect("discover namespaces");
+        let expected: Vec<String> = (0..total).map(|index| format!("ns-{index:03}")).collect();
+        for namespace in &expected {
+            assert!(
+                discovered.contains(namespace),
+                "{namespace} is discovered past the first page"
+            );
+        }
     }
 }

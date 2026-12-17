@@ -10803,14 +10803,18 @@ async fn run() -> anyhow::Result<()> {
                     tracing::debug!("DAEMON_LOCK was already initialized");
                 }
                 let embedder = build_embedder()?;
-                let vector_store: Arc<dyn VectorStore> = Arc::new(
+                let store = Arc::new(
                     LadybugStore::new(
                         config.db_path.to_string_lossy().to_string(),
                         embedder.dimensions(),
                     )?
                     .with_serving_descriptor(Some(embedder.embedding_descriptor())),
                 );
-                vector_store.init("global").await?;
+                store.init("global").await?;
+                // Eager reconcile after init attested the store and before the
+                // daemon serves: a discovery or reconcile error fails startup.
+                store.reconcile_ontology_catalog_on_startup().await?;
+                let vector_store: Arc<dyn VectorStore> = store;
                 let outcome = daemon::start_daemon(
                     embedder,
                     vector_store,

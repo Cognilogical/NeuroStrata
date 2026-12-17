@@ -239,6 +239,15 @@ impl ManagedOntologyGraphId {
         &self.namespace_key
     }
 
+    /// The tenant namespace this graph belongs to, decoded; `None` for the
+    /// shared embedded graphs, which belong to no tenant.
+    pub fn namespace(&self) -> Option<String> {
+        if self.source_kind == ManagedOntologySourceKind::EmbeddedShacl {
+            return None;
+        }
+        percent_decode(&self.namespace_key)
+    }
+
     /// The graph-local key: embedded slug, `registry:shacl`, or `memory:<hash>`.
     pub fn graph_key(&self) -> &str {
         &self.graph_key
