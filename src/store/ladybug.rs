@@ -69339,6 +69339,39 @@ mod ontology_projection_tx_tests {
             .expect("project ontology graph");
     }
 
+    async fn project_registry(store: &LadybugStore, namespace: &str, document: &[u8]) {
+        let graph = ManagedOntologyGraphId::registry(namespace).expect("registry graph");
+        let graph_iri = graph.graph_iri().to_string();
+        let scope = namespace_projection_scope(namespace).expect("scope");
+        let document = document.to_vec();
+        let db = store.db.clone();
+        let path = store.local_path.clone();
+        store
+            .with_conn(move |conn| {
+                let catalog = ontobug::Catalog::from_database_uninitialized(db, &path);
+                catalog
+                    .ensure_table_on(conn)
+                    .map_err(|error| anyhow::anyhow!(error))?;
+                conn.query("BEGIN TRANSACTION")?;
+                let projected = (|| -> ontobug::Result<()> {
+                    let named = NamedNode::new(&graph_iri)?;
+                    catalog.add_on(
+                        conn,
+                        ontobug::SchemaRole::Shacl,
+                        GraphNameRef::NamedNode(named.as_ref()),
+                        document.as_slice(),
+                        ontobug::oxigraph::io::RdfFormat::Turtle,
+                        &ontobug::AddOptions::default(),
+                        &scope,
+                    )?;
+                    Ok(())
+                })();
+                finish_write_tx(conn, projected.map_err(|error| anyhow::anyhow!(error)))
+            })
+            .await
+            .expect("project registry graph");
+    }
+
     async fn graph_state(store: &LadybugStore, namespace: &str, graph_iri: &str) -> (bool, usize) {
         let scope = namespace_projection_scope(namespace).expect("scope");
         let graph_iri = graph_iri.to_string();
@@ -69588,6 +69621,103 @@ mod ontology_projection_tx_tests {
             graph_state(&store, "probe", b_graph.graph_iri()).await,
             b_before
         );
+        assert_eq!(
+            graph_state(&store, "other", destination.graph_iri()).await,
+            (false, 0),
+            "the refused relocate adds no destination projection"
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_row_imported_by_an_ontology_delete_or_relocate_is_refused_without_mutation() {
+        let (_dir, store) = test_store().await;
+        let registry_id = crate::registry::registry_row_id("probe");
+        let registry_graph = ManagedOntologyGraphId::registry("probe").expect("registry graph");
+        let registry_ttl = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/Shape> a sh:NodeShape .\n";
+        let mut registry_metadata = crate::registry::registry_metadata(&["auth".to_string()]);
+        registry_metadata["shacl_shapes"] = json!(registry_ttl);
+        let registry_payload = MemoryPayload {
+            content: crate::registry::registry_content("probe"),
+            user_id: "owner".to_string(),
+            memory_type: "context".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: registry_metadata,
+        };
+        seed_row(&store, "probe", &registry_id, &registry_payload).await;
+        project_registry(&store, "probe", registry_ttl.as_bytes()).await;
+
+        let importer_id = "onto-b";
+        let importer_iri = "http://example.org/onto/b";
+        let imported = registry_graph.graph_iri().to_string();
+        let importer_ttl = format!(
+            "@prefix owl: <{OWL}> .\n<{importer_iri}> a owl:Ontology ; owl:imports <{imported}> .\n"
+        );
+        let importer_payload =
+            ontology_payload(&importer_ttl, ontology_metadata(importer_iri, &[&imported]));
+        seed_row(&store, "probe", importer_id, &importer_payload).await;
+        project_ontology(&store, "probe", importer_id, &importer_payload).await;
+        let importer_graph =
+            ManagedOntologyGraphId::memory("probe", importer_id).expect("importer graph");
+        let registry_before = graph_state(&store, "probe", registry_graph.graph_iri()).await;
+        let importer_before = graph_state(&store, "probe", importer_graph.graph_iri()).await;
+
+        let delete_error = store
+            .delete("probe", &registry_id)
+            .await
+            .expect_err("a still-imported registry row cannot be deleted");
+        assert!(
+            delete_error.to_string().contains("still imported"),
+            "{delete_error}"
+        );
+        assert!(
+            store
+                .get("probe", &registry_id)
+                .await
+                .expect("read registry")
+                .is_some(),
+            "the refused delete leaves the registry row"
+        );
+        assert_eq!(
+            graph_state(&store, "probe", registry_graph.graph_iri()).await,
+            registry_before
+        );
+        assert_eq!(
+            graph_state(&store, "probe", importer_graph.graph_iri()).await,
+            importer_before
+        );
+
+        let relocate_error = store
+            .relocate(&registry_id, "probe", "other")
+            .await
+            .expect_err("a still-imported registry row cannot be relocated");
+        assert!(
+            relocate_error.to_string().contains("still imported"),
+            "{relocate_error}"
+        );
+        assert!(
+            store
+                .get("probe", &registry_id)
+                .await
+                .expect("read registry")
+                .is_some(),
+            "the refused relocate leaves the registry row in its namespace"
+        );
+        assert!(store
+            .get("other", &registry_id)
+            .await
+            .expect("read dest")
+            .is_none());
+        assert_eq!(
+            graph_state(&store, "probe", registry_graph.graph_iri()).await,
+            registry_before
+        );
+        assert_eq!(
+            graph_state(&store, "probe", importer_graph.graph_iri()).await,
+            importer_before
+        );
+        let destination = ManagedOntologyGraphId::registry("other").expect("dest registry graph");
         assert_eq!(
             graph_state(&store, "other", destination.graph_iri()).await,
             (false, 0),
