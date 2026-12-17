@@ -3623,7 +3623,17 @@ export async function loadWorkingSet(scopeInput) {
         !Object.hasOwn(loaded.parent, 'working_set'))
         return clean;
     const raw = loaded.parent.working_set;
-    return wsHeldWorkingSet(raw, active) ?? clean;
+    const inspected = wsInspectWorkingSet(raw, active);
+    if (inspected.refusal === 'newer') {
+        // A newer-epoch working set that this build cannot adopt is refused:
+        // leave it untouched instead of replacing it with a blank state, and warn
+        // the operator. A same-epoch malformed or older state still resolves to a
+        // blank state below.
+        warnSessionFile(`working-set-newer-read:${loaded.path}`, `${loaded.path} holds a working set from a newer epoch that could not be` +
+            ` adopted; leaving it untouched`);
+        return (inspected.state ?? raw);
+    }
+    return inspected.state ?? clean;
 }
 /** Merge only working_set into a valid parent session file, best effort. */
 export async function persistWorkingSet(scopeInput, stateInput) {
@@ -4337,8 +4347,10 @@ export async function recordReadOutput(scopeInput, rawText, toolName, filePath, 
         const held = Object.hasOwn(parent, 'working_set')
             ? wsWritableWorkingSet(sessionPath, scope, parent.working_set)
             : wsBlankState(scope);
-        if (held === null)
+        if (held === null) {
+            warnSessionFile(`working-set-sweep:${sessionPath}`, `${sessionPath}: the read record was not persisted because the working set refused update`);
             return undefined;
+        }
         wsRecordToolOutput(held, scope, output);
         const next = wsValidateState(sweepWorkingSet(held), scope);
         if (next === null) {
