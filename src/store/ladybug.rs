@@ -16900,6 +16900,31 @@ fn rollback_or_report(conn: &Connection<'_>, error: anyhow::Error) -> anyhow::Er
     }
 }
 
+/// Roll back a failed action write without swallowing the rollback's own
+/// failure. `ActionError` is a closed vocabulary, so the primary variant is
+/// preserved: a `Storage` message carries the appended rollback failure, and
+/// any other variant is reported through the log instead of being rewritten.
+fn rollback_or_report_action(
+    conn: &Connection<'_>,
+    error: crate::rdf::action::ActionError,
+) -> crate::rdf::action::ActionError {
+    use crate::rdf::action::ActionError;
+    match conn.query("ROLLBACK") {
+        Ok(_) => error,
+        Err(rollback_error) => match error {
+            ActionError::Storage(message) => ActionError::Storage(format!(
+                "{message}; transaction rollback also failed: {rollback_error}"
+            )),
+            other => {
+                tracing::error!(
+                    "action transaction rollback also failed after '{other}': {rollback_error}"
+                );
+                other
+            }
+        },
+    }
+}
+
 fn strip_iri_token(value: &str) -> &str {
     value
         .strip_prefix('<')
@@ -21335,13 +21360,14 @@ impl VectorStore for LadybugStore {
             match write {
                 Ok(()) => {
                     if let Err(error) = conn.query("COMMIT") {
-                        let _ = conn.query("ROLLBACK");
-                        return Err(anyhow::anyhow!("transaction commit failed: {error}"));
+                        return Err(rollback_or_report(
+                            conn,
+                            anyhow::anyhow!("transaction commit failed: {error}"),
+                        ));
                     }
                 }
                 Err(error) => {
-                    let _ = conn.query("ROLLBACK");
-                    return Err(error);
+                    return Err(rollback_or_report(conn, error));
                 }
             }
 
@@ -23353,10 +23379,12 @@ impl VectorStore for LadybugStore {
                 format!("{}", row[1]) == namespace_owned && format!("{}", row[2]) == source_key_owned
             });
             if current != active_gen || !owner_matches {
-                let _ = conn.query("ROLLBACK");
-                anyhow::bail!(
-                    "stale relink plan: generation {active_gen} no longer owns this pointer; refusing to apply its edges"
-                );
+                return Err(rollback_or_report(
+                    conn,
+                    anyhow::anyhow!(
+                        "stale relink plan: generation {active_gen} no longer owns this pointer; refusing to apply its edges"
+                    ),
+                ));
             }
             let inner: Result<usize> = (|| {
             // Update only mentions metadata rows that actually changed, batched
@@ -23514,8 +23542,7 @@ impl VectorStore for LadybugStore {
                     Ok(created)
                 }
                 Err(e) => {
-                    let _ = conn.query("ROLLBACK");
-                    Err(e)
+                    Err(rollback_or_report(conn, e))
                 }
             }
         })
@@ -58948,17 +58975,18 @@ impl LadybugStore {
                 match inner {
                     Ok(effective_write_ids) => {
                         if let Err(e) = conn.query("COMMIT") {
-                            let _ = conn.query("ROLLBACK");
-                            return Ok(Err(ActionError::Storage(format!(
-                                "transaction commit failed: {e}"
-                            ))));
+                            return Ok(Err(rollback_or_report_action(
+                                conn,
+                                ActionError::Storage(format!(
+                                    "transaction commit failed: {e}"
+                                )),
+                            )));
                         }
                         first_write_flip.flip_store_state_to_data(false);
                         Ok(Ok(effective_write_ids))
                     }
                     Err(action_err) => {
-                        let _ = conn.query("ROLLBACK");
-                        Ok(Err(action_err))
+                        Ok(Err(rollback_or_report_action(conn, action_err)))
                     }
                 }
             })
@@ -69487,6 +69515,48 @@ mod ontology_projection_tx_tests {
         let chain = format!("{error:#}");
         assert!(chain.contains("projection failed"), "{chain}");
         assert!(chain.contains("rollback also failed"), "{chain}");
+    }
+
+    #[test]
+    fn rollback_or_report_action_preserves_the_primary_variant() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store =
+            LadybugStore::for_testing(dir.path().join("db"), 4).expect("open temp database");
+        let conn = Connection::new(&store.db).expect("connection");
+        // No transaction is open, so the engine refuses ROLLBACK: that refusal
+        // is appended to the Storage message, never dropped.
+        let reported = rollback_or_report_action(
+            &conn,
+            crate::rdf::action::ActionError::Storage("primary action failure".to_string()),
+        );
+        match reported {
+            crate::rdf::action::ActionError::Storage(message) => {
+                assert!(message.contains("primary action failure"), "{message}");
+                assert!(message.contains("rollback also failed"), "{message}");
+            }
+            other => panic!("Storage must stay Storage, got {other:?}"),
+        }
+        // A variant without a string payload keeps its identity: the rollback
+        // failure is reported through the log, never folded into the primary.
+        let preserved = rollback_or_report_action(
+            &conn,
+            crate::rdf::action::ActionError::PermissionDenied("not yours".to_string()),
+        );
+        assert!(matches!(
+            preserved,
+            crate::rdf::action::ActionError::PermissionDenied(ref message) if message == "not yours"
+        ));
+        // With an open transaction the rollback succeeds and the primary error
+        // is returned untouched.
+        conn.query("BEGIN TRANSACTION").expect("begin");
+        let unchanged = rollback_or_report_action(
+            &conn,
+            crate::rdf::action::ActionError::Storage("primary".to_string()),
+        );
+        match unchanged {
+            crate::rdf::action::ActionError::Storage(message) => assert_eq!(message, "primary"),
+            other => panic!("expected the untouched Storage variant, got {other:?}"),
+        }
     }
 
     #[test]
