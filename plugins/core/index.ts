@@ -4538,7 +4538,20 @@ export async function loadWorkingSet(
   )
     return clean
   const raw = loaded.parent!.working_set
-  return wsHeldWorkingSet(raw, active) ?? clean
+  const inspected = wsInspectWorkingSet(raw, active)
+  if (inspected.refusal === 'newer') {
+    // A newer-epoch working set that this build cannot adopt is refused:
+    // leave it untouched instead of replacing it with a blank state, and warn
+    // the operator. A same-epoch malformed or older state still resolves to a
+    // blank state below.
+    warnSessionFile(
+      `working-set-newer-read:${loaded.path}`,
+      `${loaded.path} holds a working set from a newer epoch that could not be` +
+        ` adopted; leaving it untouched`
+    )
+    return (inspected.state ?? raw) as WorkingSetState
+  }
+  return inspected.state ?? clean
 }
 
 /** Merge only working_set into a valid parent session file, best effort. */
