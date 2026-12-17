@@ -419,6 +419,19 @@ neurostrata-mcp taxonomy advise [--top-k 5]
 neurostrata-mcp taxonomy validate-dag
 ```
 
+### `ontology-catalog`
+
+Inspects, verifies and reconciles the persistent ontology catalog (MCP `neurostrata_ontology_catalog`, daemon `POST /ontology-catalog`).
+
+```bash
+neurostrata-mcp ontology-catalog status <namespace> [--include-graphs] [--limit <n>] [--principal <p>]
+neurostrata-mcp ontology-catalog verify <namespace> [--graph-iri <iri>] [--source-id <id>] [--principal <p>]
+neurostrata-mcp ontology-catalog project <namespace> [--mode reconcile|rebuild] [--source all|embedded|registry|ontology_memory] [--principal <p>]
+neurostrata-mcp ontology-catalog graphs <namespace> [--prefix <iri-prefix>] [--limit <n>] [--principal <p>]
+```
+
+Prints the JSON reply and exits nonzero unless `ok` is true, so a `verify` that reports drift exits 1. `status`, `verify` and `graphs` are read-only and offline-capable: they never mint a database. When a daemon holds the database lock the CLI forwards the same JSON body to `POST /ontology-catalog`.
+
 ### `migrate-taxonomy-ids`
 
 Offline, idempotent migration for legacy tilde-escaped taxonomy thesis/concept row IDs (#468).
