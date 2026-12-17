@@ -70653,27 +70653,31 @@ mod ontology_projection_tx_tests {
 
     #[tokio::test]
     async fn ontology_projection_refuses_quarantine_namespace() {
-        let quarantine = QUARANTINE_NAMESPACE;
-        let error = namespace_projection_scope(quarantine)
-            .expect_err("the migration quarantine is not a projection namespace");
-        assert_eq!(error.code, "QUARANTINE_NAMESPACE_REFUSED");
-        assert!(
-            ManagedOntologyGraphId::registry(quarantine).is_err(),
-            "a quarantined registry graph is refused"
-        );
-        assert!(
-            ManagedOntologyGraphId::memory(quarantine, "row").is_err(),
-            "a quarantined memory graph is refused"
-        );
-        assert!(
-            managed_source_graphs(
-                quarantine,
-                &crate::registry::registry_row_id(quarantine),
-                "context",
-                &json!({})
-            )
-            .is_err(),
-            "the managed-source detector refuses the quarantine"
-        );
+        // Both reserved forms: the canonical quarantine constant and the legacy
+        // literal the spec names. General legacy rows of a tenant named
+        // `_quarantine` stay readable elsewhere; projection refuses both.
+        for quarantine in [QUARANTINE_NAMESPACE, "_quarantine"] {
+            let error = namespace_projection_scope(quarantine)
+                .expect_err("the migration quarantine is not a projection namespace");
+            assert_eq!(error.code, "QUARANTINE_NAMESPACE_REFUSED");
+            assert!(
+                ManagedOntologyGraphId::registry(quarantine).is_err(),
+                "a quarantined registry graph is refused"
+            );
+            assert!(
+                ManagedOntologyGraphId::memory(quarantine, "row").is_err(),
+                "a quarantined memory graph is refused"
+            );
+            assert!(
+                managed_source_graphs(
+                    quarantine,
+                    &crate::registry::registry_row_id(quarantine),
+                    "context",
+                    &json!({})
+                )
+                .is_err(),
+                "the managed-source detector refuses the quarantine"
+            );
+        }
     }
 }

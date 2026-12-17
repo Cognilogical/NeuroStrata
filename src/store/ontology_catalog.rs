@@ -258,9 +258,14 @@ pub fn namespace_projection_scope(
 /// Validate a namespace as a projection target: a real tenant namespace,
 /// never the store-migration quarantine. Quarantine rows are recovery
 /// evidence and are readable only through the explicit recovery path.
+///
+/// Compatibility boundary: this refuses PROJECTION only. General legacy rows
+/// in a tenant literally named `_quarantine` stay readable through the
+/// ordinary store paths (`a_tenant_named_like_the_old_quarantine_literal_keeps_its_rows`);
+/// what they cannot do is own or refresh a managed ontology graph.
 fn validate_projection_namespace(namespace: &str) -> Result<(), OntologyCatalogError> {
     validate_namespace(namespace)?;
-    if namespace == crate::store::ladybug::QUARANTINE_NAMESPACE {
+    if is_reserved_projection_namespace(namespace) {
         return Err(OntologyCatalogError::new(
             "QUARANTINE_NAMESPACE_REFUSED",
             format!(
@@ -269,6 +274,13 @@ fn validate_projection_namespace(namespace: &str) -> Result<(), OntologyCatalogE
         ));
     }
     Ok(())
+}
+
+/// Namespaces reserved for store migration: the canonical quarantine and the
+/// legacy literal `_quarantine` (§13/§14 refuse `_quarantine` across
+/// projection/reconcile/API). One predicate so `parse` and the scope agree.
+fn is_reserved_projection_namespace(namespace: &str) -> bool {
+    namespace == crate::store::ladybug::QUARANTINE_NAMESPACE || namespace == "_quarantine"
 }
 
 /// Every managed graph a memory row can own a projection for.
