@@ -1280,6 +1280,7 @@ pub fn catalog_read_reply(
     namespace: &str,
     entries: &[CatalogGraphEntry],
     drift: &[CatalogDriftFinding],
+    include_graphs: bool,
 ) -> Value {
     let ok = action != CatalogAction::Verify || drift.is_empty();
     let mut reply = serde_json::json!({
@@ -1291,7 +1292,10 @@ pub fn catalog_read_reply(
     match action {
         CatalogAction::Status => {
             reply["graph_count"] = serde_json::json!(entries.len());
-            if !entries.is_empty() {
+            // Present exactly when requested, even for an empty page: a
+            // caller that asked for graphs must not have to tell "none" from
+            // "field missing".
+            if include_graphs {
                 reply["graphs"] =
                     Value::Array(entries.iter().map(CatalogGraphEntry::to_json).collect());
             }

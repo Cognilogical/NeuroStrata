@@ -57983,15 +57983,24 @@ impl LadybugStore {
             // A namespace-scoped graph is readable through its own source row's
             // policy; when the row is gone, only the namespace registry policy
             // can speak for it. Missing or unreadable rows never become visible.
-            let readable = |graph: &ManagedOntologyGraphId| -> Result<bool> {
+            //
+            // `effective_source_id` is the identity the catalog stored beside
+            // the graph. Parsing a graph IRI cannot recover it: a memory IRI
+            // carries only a hash and a relocated registry IRI the namespace
+            // formula. Authoritative sources already carry their effective id,
+            // so they pass `None`; entries pass their stored `sourceId`.
+            let readable = |graph: &ManagedOntologyGraphId,
+                            effective_source_id: Option<&str>|
+             -> Result<bool> {
                 if graph.source_kind()
                     == crate::store::ontology_catalog::ManagedOntologySourceKind::EmbeddedShacl
                 {
                     return Ok(true);
                 }
-                if let Some(payload) =
-                    memory_payload_in_conn(conn, &namespace_owned, graph.source_id())?
-                {
+                let source_id = effective_source_id
+                    .filter(|id| !id.trim().is_empty())
+                    .unwrap_or_else(|| graph.source_id());
+                if let Some(payload) = memory_payload_in_conn(conn, &namespace_owned, source_id)? {
                     return Ok(crate::rebac::can_read_memory(
                         &principal_owned,
                         &payload.user_id,
@@ -58010,7 +58019,7 @@ impl LadybugStore {
             let sources = load_authoritative_catalog_sources(conn, &namespace_owned)?;
             let mut source_map: HashMap<String, &AuthoritativeCatalogSource> = HashMap::new();
             for source in &sources {
-                if readable(&source.graph)? {
+                if readable(&source.graph, None)? {
                     source_map.insert(source.graph.graph_iri().to_string(), source);
                 }
             }
@@ -58021,7 +58030,7 @@ impl LadybugStore {
                 let Some(graph) = ManagedOntologyGraphId::parse(&entry.graph_iri) else {
                     continue;
                 };
-                if !in_scope(&graph) || !readable(&graph)? {
+                if !in_scope(&graph) || !readable(&graph, Some(entry.source_id.as_str()))? {
                     continue;
                 }
                 let mut drift = Vec::new();
@@ -58052,18 +58061,25 @@ impl LadybugStore {
 
             if request.action == catalog_surface::CatalogAction::Verify {
                 let mut findings: Vec<catalog_surface::CatalogDriftFinding> = Vec::new();
-                let matches_filter = |graph: &ManagedOntologyGraphId| {
-                    request
-                        .graph_iri
-                        .as_deref()
-                        .is_none_or(|iri| iri == graph.graph_iri())
-                        && request
-                            .source_id
+                // Like `readable`, the filter compares the effective source id
+                // when the caller has it (entries) and the graph's own id
+                // otherwise (authoritative sources).
+                let matches_filter =
+                    |graph: &ManagedOntologyGraphId, effective_source_id: Option<&str>| {
+                        let source_id = effective_source_id
+                            .filter(|id| !id.trim().is_empty())
+                            .unwrap_or_else(|| graph.source_id());
+                        request
+                            .graph_iri
                             .as_deref()
-                            .is_none_or(|id| id == graph.source_id())
-                };
+                            .is_none_or(|iri| iri == graph.graph_iri())
+                            && request
+                                .source_id
+                                .as_deref()
+                                .is_none_or(|id| id == source_id)
+                    };
                 for source in &sources {
-                    if !readable(&source.graph)? || !matches_filter(&source.graph) {
+                    if !readable(&source.graph, None)? || !matches_filter(&source.graph, None) {
                         continue;
                     }
                     let stored = entries
@@ -58100,8 +58116,8 @@ impl LadybugStore {
                         continue;
                     };
                     if !in_scope(&graph)
-                        || !readable(&graph)?
-                        || !matches_filter(&graph)
+                        || !readable(&graph, Some(entry.source_id.as_str()))?
+                        || !matches_filter(&graph, Some(entry.source_id.as_str()))
                         || sources
                             .iter()
                             .any(|source| source.graph.graph_iri() == entry.graph_iri)
@@ -58125,6 +58141,7 @@ impl LadybugStore {
                     &namespace_owned,
                     &[],
                     &findings,
+                    request.include_graphs,
                 ));
             }
 
@@ -58141,8 +58158,13 @@ impl LadybugStore {
             } else {
                 &visible_entries
             };
-            let mut reply =
-                catalog_surface::catalog_read_reply(request.action, &namespace_owned, shown, &[]);
+            let mut reply = catalog_surface::catalog_read_reply(
+                request.action,
+                &namespace_owned,
+                shown,
+                &[],
+                request.include_graphs,
+            );
             if request.action == catalog_surface::CatalogAction::Status {
                 reply["graph_count"] = serde_json::json!(total);
             }
@@ -72488,5 +72510,360 @@ mod ontology_projection_tx_tests {
                 .any(|v| v.why.contains("row shape still loads")),
             "a malformed registry SHACL document must be skipped without partial mutation: {violations:?}"
         );
+    }
+
+    fn registry_payload(
+        owner: &str,
+        shacl: Option<&str>,
+        restricted_to: Option<&str>,
+    ) -> MemoryPayload {
+        let mut metadata = crate::registry::registry_metadata(&["auth".to_string()]);
+        if let Some(shacl) = shacl {
+            metadata["shacl_shapes"] = json!(shacl);
+        }
+        if let Some(restricted) = restricted_to {
+            metadata["visible_to"] = json!([{ "principal": restricted, "role": "owner" }]);
+        }
+        MemoryPayload {
+            content: crate::registry::registry_content("probe"),
+            user_id: owner.to_string(),
+            memory_type: "context".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        }
+    }
+
+    fn graph_entries(reply: &Value) -> Vec<(String, String, String)> {
+        reply["graphs"]
+            .as_array()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| {
+                        (
+                            entry["graph_iri"].as_str().unwrap_or_default().to_string(),
+                            entry["sourceKind"].as_str().unwrap_or_default().to_string(),
+                            entry["sourceId"].as_str().unwrap_or_default().to_string(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn drift_findings(reply: &Value) -> Vec<(String, String, String)> {
+        reply["drift"]
+            .as_array()
+            .map(|findings| {
+                findings
+                    .iter()
+                    .map(|finding| {
+                        (
+                            finding["graph_iri"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_string(),
+                            finding["sourceId"].as_str().unwrap_or_default().to_string(),
+                            finding["drift"].as_str().unwrap_or_default().to_string(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A principal who can read the namespace but not a graph's owning row must
+    /// not see that graph's metadata. Parsing a graph IRI cannot recover the
+    /// effective row id (a memory graph carries only a hash, a relocated
+    /// registry graph the namespace formula), so the read must authorize with
+    /// the stored `SchemaEntry.sourceId`.
+    #[tokio::test]
+    async fn catalog_read_hides_metadata_of_unreadable_source_rows() {
+        let (_dir, store) = test_store().await;
+        let namespace = "probe";
+        let canonical_registry = crate::registry::registry_row_id(namespace);
+        let legacy_registry = "legacy-registry-row";
+        let memory_id = "probe::onto-secret";
+        let shape = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/Shape> a sh:NodeShape .\n";
+        let ontology =
+            format!("@prefix owl: <{OWL}> .\n<http://example.org/onto/secret> a owl:Ontology .\n");
+
+        // The canonical registry row is unrestricted, so every principal can
+        // read the namespace through it.
+        store
+            .upsert(
+                namespace,
+                &canonical_registry,
+                vec![0.1, 0.2, 0.3, 0.4],
+                registry_payload("registry-owner", None, None),
+            )
+            .await
+            .expect("seed the canonical registry row");
+        // A relocated registry row owns the same registry graph under an
+        // effective id the IRI cannot recover. Only its owner may read it.
+        store
+            .upsert(
+                namespace,
+                legacy_registry,
+                vec![0.1, 0.2, 0.3, 0.4],
+                registry_payload("registry-owner", Some(shape), Some("registry-owner")),
+            )
+            .await
+            .expect("seed the relocated registry row");
+        // A projectable ontology memory row, private to onto-owner.
+        let mut memory_metadata = ontology_metadata("http://example.org/onto/secret", &[]);
+        memory_metadata["visible_to"] = json!([{ "principal": "onto-owner", "role": "owner" }]);
+        store
+            .upsert(
+                namespace,
+                memory_id,
+                vec![],
+                ontology_payload(&ontology, memory_metadata),
+            )
+            .await
+            .expect("seed the private ontology memory row");
+
+        // Project the shared embedded manifest so its public behavior is real.
+        store
+            .ontology_catalog_project(
+                namespace,
+                crate::store::ontology_catalog::CatalogProjectMode::Reconcile,
+                crate::store::ontology_catalog::CatalogProjectSource::Embedded,
+                "admin",
+            )
+            .await
+            .expect("project the embedded manifest");
+        let registry_iri = ManagedOntologyGraphId::registry(namespace)
+            .expect("registry graph")
+            .graph_iri()
+            .to_string();
+        let memory_iri = ManagedOntologyGraphId::memory(namespace, memory_id)
+            .expect("memory graph")
+            .graph_iri()
+            .to_string();
+        let read = |principal: &'static str| {
+            let store = &store;
+            async move {
+                store
+                    .ontology_catalog_read(
+                        namespace,
+                        crate::store::ontology_catalog::CatalogReadRequest::status(true, None),
+                        principal,
+                    )
+                    .await
+                    .expect("catalog status")
+            }
+        };
+
+        let outsider = graph_entries(&read("outsider").await);
+        assert!(
+            !outsider.iter().any(|(iri, _, _)| iri == &registry_iri),
+            "an unreadable relocated registry row hides its graph: {outsider:?}"
+        );
+        assert!(
+            !outsider.iter().any(|(iri, _, _)| iri == &memory_iri),
+            "an unreadable ontology row hides its graph: {outsider:?}"
+        );
+        assert!(
+            outsider.iter().any(|(_, kind, _)| kind == "embedded_shacl"),
+            "the shared embedded manifest stays readable by everyone: {outsider:?}"
+        );
+
+        let registry_reader = graph_entries(&read("registry-owner").await);
+        assert!(
+            registry_reader
+                .iter()
+                .any(|(iri, _, source)| iri == &registry_iri && source == legacy_registry),
+            "the owning row's reader sees the graph under its effective id: {registry_reader:?}"
+        );
+
+        let memory_reader = graph_entries(&read("onto-owner").await);
+        assert!(
+            memory_reader
+                .iter()
+                .any(|(iri, _, source)| iri == &memory_iri && source == memory_id),
+            "the owning row's reader sees the graph under its effective id: {memory_reader:?}"
+        );
+    }
+
+    /// `verify`'s `source_id` filter must match the stored effective id, not
+    /// the identity a graph IRI can be parsed back into.
+    #[tokio::test]
+    async fn catalog_verify_source_id_filter_matches_stored_effective_ids() {
+        let (_dir, store) = test_store().await;
+        let namespace = "probe";
+        let canonical_registry = crate::registry::registry_row_id(namespace);
+        let legacy_registry = "legacy-registry-row";
+        let memory_id = "probe::onto-orphan";
+        let shape = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/Shape> a sh:NodeShape .\n";
+        let ontology =
+            format!("@prefix owl: <{OWL}> .\n<http://example.org/onto/orphan> a owl:Ontology .\n");
+
+        // A readable canonical registry row keeps the namespace readable; it
+        // carries no shapes, so the registry graph below has no source.
+        store
+            .upsert(
+                namespace,
+                &canonical_registry,
+                vec![0.1, 0.2, 0.3, 0.4],
+                registry_payload("registry-owner", None, None),
+            )
+            .await
+            .expect("seed the canonical registry row");
+        store
+            .upsert(
+                namespace,
+                legacy_registry,
+                vec![0.1, 0.2, 0.3, 0.4],
+                registry_payload("registry-owner", Some(shape), None),
+            )
+            .await
+            .expect("seed the relocated registry row");
+        store
+            .upsert(
+                namespace,
+                memory_id,
+                vec![],
+                ontology_payload(
+                    &ontology,
+                    ontology_metadata("http://example.org/onto/orphan", &[]),
+                ),
+            )
+            .await
+            .expect("seed the ontology memory row");
+
+        // Simulate the rows vanishing after projection: the catalog keeps the
+        // registrations and their stored source ids, the sources are gone.
+        store
+            .with_conn(|conn| -> Result<()> {
+                conn.query(
+                    "MATCH (m:Memory) WHERE m.id = 'legacy-registry-row' AND m.namespace = 'probe' DETACH DELETE m",
+                )?;
+                conn.query(
+                    "MATCH (m:Memory) WHERE m.id = 'probe::onto-orphan' AND m.namespace = 'probe' DETACH DELETE m",
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("remove the source rows");
+
+        let verify = |source_id: &str| {
+            let store = &store;
+            let source_id = source_id.to_string();
+            async move {
+                store
+                    .ontology_catalog_read(
+                        namespace,
+                        crate::store::ontology_catalog::CatalogReadRequest::verify(
+                            None,
+                            Some(source_id),
+                        ),
+                        "admin",
+                    )
+                    .await
+                    .expect("catalog verify")
+            }
+        };
+
+        let memory_findings = drift_findings(&verify(memory_id).await);
+        assert!(
+            memory_findings
+                .iter()
+                .any(|(_, source, code)| source == memory_id && code == "missing_source"),
+            "the stored effective id selects the ontology entry: {memory_findings:?}"
+        );
+        let registry_findings = drift_findings(&verify(legacy_registry).await);
+        assert!(
+            registry_findings
+                .iter()
+                .any(|(_, source, code)| source == legacy_registry && code == "missing_source"),
+            "the stored effective id selects the registry entry: {registry_findings:?}"
+        );
+
+        // The parsed identities are not the effective ones: filtering by them
+        // must select nothing.
+        let parsed_memory = ManagedOntologyGraphId::memory(namespace, memory_id)
+            .expect("memory graph")
+            .graph_iri()
+            .to_string();
+        let parsed_memory = ManagedOntologyGraphId::parse(&parsed_memory)
+            .expect("parsed memory graph")
+            .source_id()
+            .to_string();
+        assert!(
+            drift_findings(&verify(&parsed_memory).await).is_empty(),
+            "the memory graph's parsed hash is not its stored source id"
+        );
+        let parsed_registry = ManagedOntologyGraphId::registry(namespace)
+            .expect("registry graph")
+            .source_id()
+            .to_string();
+        assert!(
+            drift_findings(&verify(&parsed_registry).await).is_empty(),
+            "the registry graph's namespace formula is not its stored source id"
+        );
+    }
+
+    /// `status` carries `graphs` exactly when `include_graphs` asks for it,
+    /// including the empty page an unreadable namespace produces.
+    #[tokio::test]
+    async fn catalog_status_reports_graphs_exactly_when_requested() {
+        let (_dir, store) = test_store().await;
+        let namespace = "probe";
+        let shape = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/Shape> a sh:NodeShape .\n";
+        store
+            .upsert(
+                namespace,
+                &crate::registry::registry_row_id(namespace),
+                vec![0.1, 0.2, 0.3, 0.4],
+                registry_payload("registry-owner", Some(shape), Some("registry-owner")),
+            )
+            .await
+            .expect("seed a private registry row");
+
+        let requested = store
+            .ontology_catalog_read(
+                namespace,
+                crate::store::ontology_catalog::CatalogReadRequest::status(true, None),
+                "outsider",
+            )
+            .await
+            .expect("status with graphs");
+        assert_eq!(requested["initialized"], json!(true));
+        assert_eq!(
+            requested["graphs"],
+            json!([]),
+            "include_graphs=true always carries the field: {requested}"
+        );
+
+        let omitted = store
+            .ontology_catalog_read(
+                namespace,
+                crate::store::ontology_catalog::CatalogReadRequest::status(false, None),
+                "outsider",
+            )
+            .await
+            .expect("status without graphs");
+        assert!(
+            omitted.get("graphs").is_none(),
+            "graphs is omitted unless requested: {omitted}"
+        );
+
+        // The uninitialized shape keeps its spec-mandated graphs: [].
+        let fresh_dir = tempfile::tempdir().expect("temp dir");
+        let fresh =
+            LadybugStore::for_testing(fresh_dir.path().join("db"), 4).expect("open fresh database");
+        let absent = fresh
+            .ontology_catalog_read(
+                namespace,
+                crate::store::ontology_catalog::CatalogReadRequest::status(true, None),
+                "admin",
+            )
+            .await
+            .expect("fresh status");
+        assert_eq!(absent["initialized"], json!(false));
+        assert_eq!(absent["graphs"], json!([]));
     }
 }
