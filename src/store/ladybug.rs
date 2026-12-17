@@ -29838,6 +29838,75 @@ eurostrata\src\daemon.rs",
         );
     }
 
+    #[tokio::test]
+    async fn ontobug_catalog_read_does_not_acquire_write_turn_or_run_ddl() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store =
+            LadybugStore::for_testing(dir.path().join("db"), 4).expect("open temp database");
+        let _ = store.dirty.take();
+        let namespace = "probe";
+
+        let status = store
+            .ontology_catalog_read(
+                namespace,
+                crate::store::ontology_catalog::CatalogReadRequest::status(false, None),
+                "admin",
+            )
+            .await
+            .expect("the fresh read answers");
+        assert_eq!(status["action"], json!("status"));
+        assert_eq!(status["namespace"], json!(namespace));
+        assert_eq!(status["initialized"], json!(false));
+        assert_eq!(status["ok"], json!(true));
+        assert_eq!(status["graphs"], json!([]));
+
+        let verify = store
+            .ontology_catalog_read(
+                namespace,
+                crate::store::ontology_catalog::CatalogReadRequest::verify(None, None),
+                "admin",
+            )
+            .await
+            .expect("the fresh verify answers");
+        assert_eq!(verify["initialized"], json!(false));
+        assert_eq!(verify["ok"], json!(false));
+        assert_eq!(verify["drift"], json!([]));
+        assert_eq!(
+            verify["error"]["code"],
+            json!(crate::store::ontology_catalog::CATALOG_UNINITIALIZED)
+        );
+
+        let graphs = store
+            .ontology_catalog_read(
+                namespace,
+                crate::store::ontology_catalog::CatalogReadRequest::graphs(None, None),
+                "admin",
+            )
+            .await
+            .expect("the fresh graphs read answers");
+        assert_eq!(graphs["initialized"], json!(false));
+        assert_eq!(graphs["ok"], json!(true));
+        assert_eq!(graphs["graphs"], json!([]));
+
+        assert!(
+            !store.dirty.is_set(),
+            "a catalog read must not mark the store dirty for a checkpoint"
+        );
+        // No DDL ran: the catalog tables are still absent after all three reads.
+        store
+            .with_conn(|conn| -> Result<()> {
+                for table in ["SchemaEntry", "ManagedNamespace", "Statement"] {
+                    assert!(
+                        !table_exists_checked(conn, table)?,
+                        "a read must not create the {table} table"
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .expect("probe the catalog tables");
+    }
+
     #[test]
     fn a_first_read_starts_the_count_at_one() {
         assert_eq!(
@@ -57584,6 +57653,198 @@ pub(crate) struct OntobugCatalogOnConn {
     local_path: PathBuf,
 }
 
+/// One managed `SchemaEntry` row as the catalog read surface reports it.
+#[derive(Debug, Clone)]
+struct StoredCatalogEntry {
+    graph_iri: String,
+    sha256: String,
+    source_kind: String,
+    source_id: String,
+    projector_version: String,
+}
+
+/// One authoritative managed source the catalog should be projecting.
+struct AuthoritativeCatalogSource {
+    graph: ManagedOntologyGraphId,
+    document: std::result::Result<Vec<u8>, String>,
+    role: ontobug::SchemaRole,
+    options: ontobug::AddOptions,
+}
+
+impl AuthoritativeCatalogSource {
+    fn shacl(graph: ManagedOntologyGraphId, document: Vec<u8>) -> Self {
+        Self {
+            graph,
+            document: Ok(document),
+            role: ontobug::SchemaRole::Shacl,
+            options: ontobug::AddOptions::default(),
+        }
+    }
+}
+
+fn catalog_column_value(row: &[lbug::Value], index: usize) -> String {
+    match row.get(index) {
+        Some(value) => {
+            let text = format!("{value}");
+            if text == "null" {
+                String::new()
+            } else {
+                text
+            }
+        }
+        None => String::new(),
+    }
+}
+
+/// Every registered graph with its stored provenance, in graph order. The
+/// registrations come from the schema catalog itself (a read, never DDL); the
+/// provenance columns are the store-owned fields stamped beside them.
+fn stored_catalog_entries(
+    conn: &Connection<'_>,
+    catalog: &ontobug::Catalog,
+) -> Result<Vec<StoredCatalogEntry>> {
+    let registered = catalog.list_on(conn)?;
+    let mut metadata: HashMap<String, (String, String, String)> = HashMap::new();
+    let rows = conn.query(
+        "MATCH (e:SchemaEntry) RETURN e.graph, e.sourceKind, e.sourceId, e.projectorVersion",
+    )?;
+    for row in rows {
+        let row = row.row_result()?;
+        metadata.insert(
+            catalog_column_value(&row, 0),
+            (
+                catalog_column_value(&row, 1),
+                catalog_column_value(&row, 2),
+                catalog_column_value(&row, 3),
+            ),
+        );
+    }
+    let mut entries = Vec::new();
+    for entry in registered {
+        let graph_iri = match entry.graph {
+            GraphName::NamedNode(node) => node.as_str().to_string(),
+            _ => continue,
+        };
+        let (source_kind, source_id, projector_version) =
+            metadata.remove(&graph_iri).unwrap_or_default();
+        entries.push(StoredCatalogEntry {
+            graph_iri,
+            sha256: entry.sha256.unwrap_or_default(),
+            source_kind,
+            source_id,
+            projector_version,
+        });
+    }
+    entries.sort_by(|a, b| a.graph_iri.cmp(&b.graph_iri));
+    Ok(entries)
+}
+
+/// Whether a managed graph has any projected triple rows. The lossless
+/// `Statement` table is written for every ingested triple, so an empty count
+/// means the registration exists without its projection.
+fn catalog_projection_present(conn: &Connection<'_>, graph_iri: &str) -> Result<bool> {
+    if !table_exists_checked(conn, "Statement")? {
+        return Ok(false);
+    }
+    let token = format!("<{graph_iri}>");
+    let query = format!(
+        "MATCH (a:RdfNode)-[s:Statement]->(b:RdfNode) WHERE s.graph = '{}' RETURN count(*)",
+        escape_ladybug_string(&token)
+    );
+    let mut rows = conn.query(&query)?;
+    let Some(row) = rows.next().map(|row| row.row_result()).transpose()? else {
+        return Ok(false);
+    };
+    Ok(catalog_column_value(&row, 0).parse::<i64>().unwrap_or(0) > 0)
+}
+
+/// The authoritative managed sources for one namespace: the shared embedded
+/// manifest, the registry SHACL row, and every ontology memory row. A source
+/// that cannot be projected is returned as an error so callers can report
+/// `invalid_source` (verify) or fail closed (project).
+fn load_authoritative_catalog_sources(
+    conn: &Connection<'_>,
+    namespace: &str,
+) -> Result<Vec<AuthoritativeCatalogSource>> {
+    let mut sources: Vec<AuthoritativeCatalogSource> =
+        crate::store::ontology_catalog::embedded_manifest()
+            .into_iter()
+            .map(|(graph, document)| AuthoritativeCatalogSource::shacl(graph, document))
+            .collect();
+
+    let registry_id = crate::registry::registry_row_id(namespace);
+    if let Some(payload) = memory_payload_in_conn(conn, namespace, &registry_id)? {
+        match crate::store::ontology_catalog::registry_projection_document(
+            namespace,
+            &registry_id,
+            &payload.metadata,
+        ) {
+            Ok(Some((graph, document))) => {
+                sources.push(AuthoritativeCatalogSource::shacl(graph, document));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if let Ok(graph) =
+                    ManagedOntologyGraphId::registry_with_source(namespace, &registry_id)
+                {
+                    sources.push(AuthoritativeCatalogSource {
+                        graph,
+                        document: Err(error.to_string()),
+                        role: ontobug::SchemaRole::Shacl,
+                        options: ontobug::AddOptions::default(),
+                    });
+                }
+            }
+        }
+    }
+
+    let query = format!(
+        "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.memory_type = '{}' RETURN m.id",
+        escape_ladybug_string(namespace),
+        escape_ladybug_string(ONTOLOGY_MEMORY_TYPE)
+    );
+    let rows = conn.query(&query)?;
+    let mut ids = Vec::new();
+    for row in rows {
+        let row = row.row_result()?;
+        ids.push(catalog_column_value(&row, 0));
+    }
+    ids.sort();
+    ids.dedup();
+    for id in ids {
+        let Some(payload) = memory_payload_in_conn(conn, namespace, &id)? else {
+            continue;
+        };
+        if payload.memory_type != ONTOLOGY_MEMORY_TYPE {
+            continue;
+        }
+        match crate::store::ontology_catalog::ontology_projection_document(namespace, &id, &payload)
+        {
+            Ok(Some((graph, document, metadata))) => {
+                sources.push(AuthoritativeCatalogSource {
+                    graph,
+                    document: Ok(document),
+                    role: ontology_projection_role(&metadata),
+                    options: ontology_projection_options(&metadata),
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if let Ok(graph) = ManagedOntologyGraphId::memory(namespace, &id) {
+                    sources.push(AuthoritativeCatalogSource {
+                        graph,
+                        document: Err(error.to_string()),
+                        role: ontobug::SchemaRole::Shacl,
+                        options: ontobug::AddOptions::default(),
+                    });
+                }
+            }
+        }
+    }
+    sources.sort_by(|a, b| a.graph.graph_iri().cmp(b.graph.graph_iri()));
+    Ok(sources)
+}
+
 impl LadybugStore {
     /// Snapshot the store state
     /// [`Self::with_ontobug_catalog_on_conn`] needs for a caller-owned
@@ -57598,7 +57859,10 @@ impl LadybugStore {
 
     /// Executes `f` against an `ontobug::Catalog` while holding `self.write_lock`
     /// across both schema initialization and the caller's catalog operation.
-    #[cfg(test)]
+    ///
+    /// Only the explicit catalog `project` operator command uses this wrapper:
+    /// ordinary reads use [`Self::ontology_catalog_read`] and ordinary source
+    /// mutations use [`Self::with_ontobug_catalog_on_conn`].
     pub async fn with_ontobug_catalog<F, R>(&self, f: F) -> anyhow::Result<R>
     where
         F: FnOnce(&mut ontobug::Catalog) -> ontobug::Result<R>,
@@ -57671,6 +57935,350 @@ impl LadybugStore {
         dirty.mark();
         let catalog = ontobug::Catalog::from_database_uninitialized(db, &local_path);
         f(&catalog, conn, scope).map_err(|e| anyhow::anyhow!(e))
+    }
+
+    /// Answer one `status`/`verify`/`graphs` catalog read.
+    ///
+    /// The caller validates the namespace and resolves the principal. This
+    /// method never takes the catalog write wrapper, runs DDL or marks the
+    /// store dirty: after a schema-ready probe it reads over the ordinary read
+    /// connection, so a fresh or absent catalog is answered, never created.
+    /// Namespace-scoped entries are filtered by ReBAC here; the shared
+    /// embedded manifest stays readable by everyone.
+    pub async fn ontology_catalog_read(
+        &self,
+        namespace: &str,
+        request: crate::store::ontology_catalog::CatalogReadRequest,
+        principal: &str,
+    ) -> Result<Value> {
+        use crate::store::ontology_catalog as catalog_surface;
+        if catalog_surface::is_reserved_projection_namespace(namespace) {
+            return Ok(catalog_surface::catalog_refused_reply(
+                request.action,
+                namespace,
+                "QUARANTINE_NAMESPACE",
+                "the migration quarantine namespace has no ontology catalog",
+            ));
+        }
+        let namespace_owned = namespace.to_string();
+        let principal_owned = principal.to_string();
+        let db = Arc::clone(&self.db);
+        let local_path = self.local_path.clone();
+        self.with_conn(move |conn: &Connection| -> Result<Value> {
+            if !table_exists_checked(conn, "SchemaEntry")? {
+                return Ok(catalog_surface::catalog_uninitialized_reply(
+                    request.action,
+                    &namespace_owned,
+                ));
+            }
+            let catalog =
+                ontobug::Catalog::from_database_uninitialized(Arc::clone(&db), &local_path);
+            let scope = catalog_surface::namespace_projection_scope(&namespace_owned)
+                .map_err(|error| anyhow::anyhow!(error))?;
+            let registry_id = crate::registry::registry_row_id(&namespace_owned);
+            let registry = memory_payload_in_conn(conn, &namespace_owned, &registry_id)?;
+            let namespace_readable = registry.as_ref().is_some_and(|payload| {
+                crate::rebac::can_read_memory(&principal_owned, &payload.user_id, &payload.metadata)
+            });
+            // A namespace-scoped graph is readable through its own source row's
+            // policy; when the row is gone, only the namespace registry policy
+            // can speak for it. Missing or unreadable rows never become visible.
+            let readable = |graph: &ManagedOntologyGraphId| -> Result<bool> {
+                if graph.source_kind()
+                    == crate::store::ontology_catalog::ManagedOntologySourceKind::EmbeddedShacl
+                {
+                    return Ok(true);
+                }
+                if let Some(payload) =
+                    memory_payload_in_conn(conn, &namespace_owned, graph.source_id())?
+                {
+                    return Ok(crate::rebac::can_read_memory(
+                        &principal_owned,
+                        &payload.user_id,
+                        &payload.metadata,
+                    ));
+                }
+                Ok(namespace_readable)
+            };
+            let in_scope = |graph: &ManagedOntologyGraphId| {
+                graph.source_kind()
+                    == crate::store::ontology_catalog::ManagedOntologySourceKind::EmbeddedShacl
+                    || graph.namespace_key() == scope.namespace_key
+            };
+
+            let entries = stored_catalog_entries(conn, &catalog)?;
+            let sources = load_authoritative_catalog_sources(conn, &namespace_owned)?;
+            let mut source_map: HashMap<String, &AuthoritativeCatalogSource> = HashMap::new();
+            for source in &sources {
+                if readable(&source.graph)? {
+                    source_map.insert(source.graph.graph_iri().to_string(), source);
+                }
+            }
+
+            let mut visible_entries: Vec<crate::store::ontology_catalog::CatalogGraphEntry> =
+                Vec::new();
+            for entry in &entries {
+                let Some(graph) = ManagedOntologyGraphId::parse(&entry.graph_iri) else {
+                    continue;
+                };
+                if !in_scope(&graph) || !readable(&graph)? {
+                    continue;
+                }
+                let mut drift = Vec::new();
+                match source_map.get(entry.graph_iri.as_str()) {
+                    None => drift.push(catalog_surface::DRIFT_MISSING_SOURCE.to_string()),
+                    Some(source) => match &source.document {
+                        Err(_) => drift.push(catalog_surface::DRIFT_INVALID_SOURCE.to_string()),
+                        Ok(document) => {
+                            if entry.sha256 != catalog_surface::sha256_hex(document) {
+                                drift.push(catalog_surface::DRIFT_STALE_HASH.to_string());
+                            }
+                            if !catalog_projection_present(conn, &entry.graph_iri)? {
+                                drift.push(catalog_surface::DRIFT_MISSING_PROJECTION.to_string());
+                            }
+                        }
+                    },
+                }
+                visible_entries.push(catalog_surface::CatalogGraphEntry {
+                    graph_iri: entry.graph_iri.clone(),
+                    source_kind: entry.source_kind.clone(),
+                    source_id: entry.source_id.clone(),
+                    projector_version: entry.projector_version.clone(),
+                    sha256: entry.sha256.clone(),
+                    drift,
+                });
+            }
+            visible_entries.sort_by(|a, b| a.graph_iri.cmp(&b.graph_iri));
+
+            if request.action == catalog_surface::CatalogAction::Verify {
+                let mut findings: Vec<catalog_surface::CatalogDriftFinding> = Vec::new();
+                let matches_filter = |graph: &ManagedOntologyGraphId| {
+                    request
+                        .graph_iri
+                        .as_deref()
+                        .is_none_or(|iri| iri == graph.graph_iri())
+                        && request
+                            .source_id
+                            .as_deref()
+                            .is_none_or(|id| id == graph.source_id())
+                };
+                for source in &sources {
+                    if !readable(&source.graph)? || !matches_filter(&source.graph) {
+                        continue;
+                    }
+                    let stored = entries
+                        .iter()
+                        .find(|entry| entry.graph_iri == source.graph.graph_iri());
+                    let code = match &source.document {
+                        Err(_) => Some(catalog_surface::DRIFT_INVALID_SOURCE),
+                        Ok(document) => match stored {
+                            None => Some(catalog_surface::DRIFT_MISSING_PROJECTION),
+                            Some(entry)
+                                if entry.sha256 != catalog_surface::sha256_hex(document) =>
+                            {
+                                Some(catalog_surface::DRIFT_STALE_HASH)
+                            }
+                            Some(_)
+                                if !catalog_projection_present(conn, source.graph.graph_iri())? =>
+                            {
+                                Some(catalog_surface::DRIFT_MISSING_PROJECTION)
+                            }
+                            Some(_) => None,
+                        },
+                    };
+                    if let Some(code) = code {
+                        findings.push(catalog_surface::CatalogDriftFinding {
+                            graph_iri: source.graph.graph_iri().to_string(),
+                            source_kind: source.graph.source_kind().as_str().to_string(),
+                            source_id: source.graph.source_id().to_string(),
+                            code: code.to_string(),
+                        });
+                    }
+                }
+                for entry in &entries {
+                    let Some(graph) = ManagedOntologyGraphId::parse(&entry.graph_iri) else {
+                        continue;
+                    };
+                    if !in_scope(&graph)
+                        || !readable(&graph)?
+                        || !matches_filter(&graph)
+                        || sources
+                            .iter()
+                            .any(|source| source.graph.graph_iri() == entry.graph_iri)
+                    {
+                        continue;
+                    }
+                    findings.push(catalog_surface::CatalogDriftFinding {
+                        graph_iri: entry.graph_iri.clone(),
+                        source_kind: entry.source_kind.clone(),
+                        source_id: entry.source_id.clone(),
+                        code: catalog_surface::DRIFT_MISSING_SOURCE.to_string(),
+                    });
+                }
+                findings.sort_by(|a, b| {
+                    (a.graph_iri.as_str(), a.code.as_str())
+                        .cmp(&(b.graph_iri.as_str(), b.code.as_str()))
+                });
+                findings.dedup_by(|a, b| a.graph_iri == b.graph_iri && a.code == b.code);
+                return Ok(catalog_surface::catalog_read_reply(
+                    request.action,
+                    &namespace_owned,
+                    &[],
+                    &findings,
+                ));
+            }
+
+            let total = visible_entries.len();
+            if let Some(prefix) = &request.prefix {
+                visible_entries.retain(|entry| entry.graph_iri.starts_with(prefix.as_str()));
+            }
+            visible_entries.truncate(request.graph_limit());
+            let shown: &[crate::store::ontology_catalog::CatalogGraphEntry] = if request.action
+                == catalog_surface::CatalogAction::Status
+                && !request.include_graphs
+            {
+                &[]
+            } else {
+                &visible_entries
+            };
+            let mut reply =
+                catalog_surface::catalog_read_reply(request.action, &namespace_owned, shown, &[]);
+            if request.action == catalog_surface::CatalogAction::Status {
+                reply["graph_count"] = serde_json::json!(total);
+            }
+            Ok(reply)
+        })
+        .await
+    }
+
+    /// Reconcile or rebuild the managed catalog from authoritative sources.
+    ///
+    /// `project` is the one catalog operation that may run DDL: it takes the
+    /// write turn through [`Self::with_ontobug_catalog`], marks the store dirty
+    /// and mutates inside that turn. Authorization is decided before the turn,
+    /// so a denied request creates nothing.
+    pub async fn ontology_catalog_project(
+        &self,
+        namespace: &str,
+        mode: crate::store::ontology_catalog::CatalogProjectMode,
+        source: crate::store::ontology_catalog::CatalogProjectSource,
+        principal: &str,
+    ) -> Result<Value> {
+        use crate::store::ontology_catalog as catalog_surface;
+        if catalog_surface::is_reserved_projection_namespace(namespace) {
+            return Ok(catalog_surface::catalog_refused_reply(
+                catalog_surface::CatalogAction::Project,
+                namespace,
+                "QUARANTINE_NAMESPACE",
+                "the migration quarantine namespace has no ontology catalog",
+            ));
+        }
+        let namespace_owned = namespace.to_string();
+        let principal_owned = principal.to_string();
+        let registry = {
+            let namespace_for_read = namespace_owned.clone();
+            self.with_conn(move |conn: &Connection| -> Result<Option<MemoryPayload>> {
+                let registry_id = crate::registry::registry_row_id(&namespace_for_read);
+                memory_payload_in_conn(conn, &namespace_for_read, &registry_id)
+            })
+            .await?
+        };
+        let authorized = match registry {
+            Some(payload) => crate::rebac::can_write_memory(
+                &principal_owned,
+                &payload.user_id,
+                &payload.metadata,
+            ),
+            None => crate::rebac::can_write_namespace(self, namespace, Some(&principal_owned)),
+        };
+        if !authorized {
+            return Ok(catalog_surface::catalog_refused_reply(
+                catalog_surface::CatalogAction::Project,
+                namespace,
+                "FORBIDDEN",
+                "project requires an editor or admin role",
+            ));
+        }
+
+        self.with_ontobug_catalog(
+            move |catalog: &mut ontobug::Catalog| -> ontobug::Result<Value> {
+                let conn = catalog.connect()?;
+                let scope = catalog_surface::namespace_projection_scope(&namespace_owned)
+                    .map_err(|error| ontobug::Error::Other(error.to_string()))?;
+                let sources = load_authoritative_catalog_sources(&conn, &namespace_owned)
+                    .map_err(|error| ontobug::Error::Other(error.to_string()))?;
+                let selected: Vec<AuthoritativeCatalogSource> = sources
+                    .into_iter()
+                    .filter(|candidate| source.includes(candidate.graph.source_kind()))
+                    .collect();
+                for candidate in &selected {
+                    if let Err(error) = &candidate.document {
+                        return Err(ontobug::Error::Other(format!(
+                            "cannot project {}: {error}",
+                            candidate.graph.graph_iri()
+                        )));
+                    }
+                }
+                let entries = stored_catalog_entries(&conn, catalog)
+                    .map_err(|error| ontobug::Error::Other(error.to_string()))?;
+                let mut projected = Vec::new();
+                let mut skipped = Vec::new();
+                let mut dropped = Vec::new();
+                for candidate in selected {
+                    let document = candidate
+                        .document
+                        .expect("invalid selected sources were refused above");
+                    let graph_iri = candidate.graph.graph_iri().to_string();
+                    let existing = entries.iter().find(|entry| entry.graph_iri == graph_iri);
+                    let present = if existing.is_some() {
+                        catalog_projection_present(&conn, &graph_iri)
+                            .map_err(|error| ontobug::Error::Other(error.to_string()))?
+                    } else {
+                        false
+                    };
+                    let matching = existing.is_some_and(|entry| {
+                        entry.sha256 == catalog_surface::sha256_hex(&document)
+                            && entry.projector_version == ontobug::ladybug::PROJECTOR_VERSION
+                            && present
+                    });
+                    if mode == catalog_surface::CatalogProjectMode::Reconcile && matching {
+                        skipped.push(graph_iri);
+                        continue;
+                    }
+                    if existing.is_some() {
+                        drop_managed_ontology_graph_on_conn(
+                            catalog,
+                            &conn,
+                            &scope,
+                            &candidate.graph,
+                        )?;
+                        dropped.push(graph_iri.clone());
+                    }
+                    add_managed_ontology_graph_on_conn(
+                        catalog,
+                        &conn,
+                        &scope,
+                        &candidate.graph,
+                        &document,
+                        candidate.role,
+                        &candidate.options,
+                    )?;
+                    projected.push(graph_iri);
+                }
+                Ok(serde_json::json!({
+                    "action": "project",
+                    "namespace": namespace_owned,
+                    "initialized": true,
+                    "ok": true,
+                    "mode": mode.as_str(),
+                    "source": source.as_str(),
+                    "projected": projected,
+                    "skipped": skipped,
+                    "dropped": dropped,
+                }))
+            },
+        )
+        .await
     }
 
     pub async fn list_edges(&self, namespace: &str) -> Result<Vec<EdgeRow>> {
@@ -71763,7 +72371,7 @@ mod ontology_projection_tx_tests {
             metadata,
         };
         seed_row(
-            &store,
+            store,
             "probe",
             &crate::registry::registry_row_id("probe"),
             &payload,

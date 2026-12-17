@@ -1705,6 +1705,27 @@ async fn _with_watch_inner(parts: McpRequestParts) -> Value {
                     }
                 ,
                 {
+                    "name": "neurostrata_ontology_catalog",
+                    "description": "Inspect, verify or reconcile the persistent ontology catalog that projects the shared embedded SHACL documents, the namespace registry shapes and ontology memory rows. 'status' summarizes, 'verify' reports drift, 'graphs' pages managed graph IRIs, and 'project' reconciles or rebuilds the selected authoritative inputs (editor/admin only).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "namespace": { "type": "string", "description": "Project namespace." },
+                            "action": { "type": "string", "enum": ["status", "verify", "project", "graphs"], "description": "Catalog operation to execute." },
+                            "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." },
+                            "include_graphs": { "type": "boolean", "default": false, "description": "status: include the managed graph entries." },
+                            "limit": { "type": "integer", "description": "status/graphs page size (default 100, maximum 1000)." },
+                            "graph_iri": { "type": "string", "description": "verify: restrict to one managed graph IRI." },
+                            "source_id": { "type": "string", "description": "verify: restrict to one authoritative source id." },
+                            "prefix": { "type": "string", "description": "graphs: literal stored graph-IRI prefix filter." },
+                            "mode": { "type": "string", "enum": ["reconcile", "rebuild"], "default": "reconcile", "description": "project: skip matching graphs or drop and rebuild them." },
+                            "source": { "type": "string", "enum": ["all", "embedded", "registry", "ontology_memory"], "default": "all", "description": "project: authoritative inputs to reconcile." }
+                        },
+                        "required": ["namespace", "action"]
+                    }
+                }
+                ,
+                {
                     "name": "neurostrata_unwatch",
                     "description": "Remove a previously registered watch root for a namespace and canonical path. This unwatch persists to the watch registry and is idempotent on re-registration.",
                     "inputSchema": {
@@ -2277,6 +2298,14 @@ async fn _with_watch_inner(parts: McpRequestParts) -> Value {
                                 Some(bus.clone()),
                             )
                             .await;
+                        }
+                        "neurostrata_ontology_catalog" => {
+                            result_text =
+                                crate::handlers::ontology_catalog::handle_ontology_catalog(
+                                    &arguments,
+                                    store.clone(),
+                                )
+                                .await;
                         }
                         "neurostrata_unwatch" => {
                             if let Some(watch) = watch.clone() {
@@ -36416,5 +36445,153 @@ mod snapshot_narrow_read_tests {
         }
         // Not asserted: this probe only reports the differences it finds.
         println!("DIFFER_BEYOND_LINE_ORDER {failures:?}");
+    }
+}
+
+#[cfg(test)]
+mod ontology_catalog_read_path_tests {
+    //! The read paths (search/get/related/context-plan and the unified catalog
+    //! read itself) must never create or update catalog state: no `SchemaEntry`,
+    //! no managed projection row, no DDL. The oracle seeds a real managed
+    //! projection, drives every read, and compares the catalog row counts.
+    use super::*;
+    use crate::store::ladybug::LadybugStore;
+
+    const NS: &str = "probe";
+
+    struct StubEmbedder;
+
+    #[async_trait::async_trait]
+    impl crate::traits::Embedder for StubEmbedder {
+        async fn embed(&self, text: &str) -> anyhow::Result<Vec<f32>> {
+            let mut vector = vec![0.0f32; 4];
+            for (index, byte) in text.bytes().enumerate() {
+                vector[index % 4] += byte as f32;
+            }
+            Ok(vector)
+        }
+        fn dimensions(&self) -> usize {
+            4
+        }
+    }
+
+    async fn catalog_counts(store: &LadybugStore) -> (i64, i64, i64) {
+        store
+            .with_conn(|conn| {
+                let count = |table: &str| -> i64 {
+                    conn.query(&format!("MATCH (n:{table}) RETURN count(n)"))
+                        .ok()
+                        .and_then(|mut rows| rows.next())
+                        .and_then(|row| row.ok())
+                        .map(|row| format!("{}", row[0]).parse::<i64>().unwrap_or(0))
+                        .unwrap_or(0)
+                };
+                let statements = conn
+                    .query("MATCH ()-[s:Statement]->() RETURN count(s)")
+                    .ok()
+                    .and_then(|mut rows| rows.next())
+                    .and_then(|row| row.ok())
+                    .map(|row| format!("{}", row[0]).parse::<i64>().unwrap_or(0))
+                    .unwrap_or(0);
+                Ok((count("SchemaEntry"), count("ManagedNamespace"), statements))
+            })
+            .await
+            .expect("read catalog counts")
+    }
+
+    #[tokio::test]
+    async fn search_get_related_context_plan_do_not_project_catalog() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(
+            LadybugStore::for_testing(dir.path().join("db"), 4).expect("open temp database"),
+        );
+        store.init(NS).await.expect("create the schema");
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+
+        // A real managed projection to disturb: the registry SHACL graph.
+        let shapes = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/Shape> a sh:NodeShape .\n";
+        let mut registry_metadata = crate::registry::registry_metadata(&["auth".to_string()]);
+        registry_metadata["shacl_shapes"] = serde_json::json!(shapes);
+        let registry = MemoryPayload {
+            content: crate::registry::registry_content(NS),
+            user_id: "owner".to_string(),
+            memory_type: "context".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: registry_metadata,
+        };
+        dyn_store
+            .upsert(
+                NS,
+                &crate::registry::registry_row_id(NS),
+                vec![0.1, 0.2, 0.3, 0.4],
+                registry,
+            )
+            .await
+            .expect("seed the registry projection");
+        let rule = MemoryPayload {
+            content: "a rule that search can find".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: "src/probe.rs".to_string(),
+            location_lines: "1-2".to_string(),
+            metadata: serde_json::json!({"domain": "auth"}),
+        };
+        dyn_store
+            .upsert(NS, "rule-1", vec![0.4, 0.3, 0.2, 0.1], rule)
+            .await
+            .expect("seed a searchable rule");
+
+        let before = catalog_counts(&store).await;
+        assert!(
+            before.0 > 0,
+            "the seeded registry must own a catalog registration"
+        );
+        assert!(
+            before.2 > 0,
+            "the seeded registry must own projected triple rows"
+        );
+
+        let embedder: Arc<dyn crate::traits::Embedder> = Arc::new(StubEmbedder);
+        let _ = handle_search_memory(
+            serde_json::json!({"namespace": NS, "query": "rule"}),
+            embedder.clone(),
+            dyn_store.clone(),
+        )
+        .await;
+        let _ = handle_get_memory(
+            serde_json::json!({"namespace": NS, "id": "rule-1"}),
+            dyn_store.clone(),
+        )
+        .await;
+        let _ = handle_related(
+            serde_json::json!({"namespace": NS, "id": "rule-1"}),
+            dyn_store.clone(),
+        )
+        .await;
+        let _ = handle_context_plan(
+            &serde_json::json!({"namespace": NS, "query": "rule"}),
+            embedder,
+            dyn_store.clone(),
+        )
+        .await;
+        let _ = crate::handlers::ontology_catalog::handle_ontology_catalog_with_principal(
+            &serde_json::json!({
+                "namespace": NS,
+                "action": "status",
+                "include_graphs": true
+            }),
+            "owner",
+            dyn_store.clone(),
+        )
+        .await;
+
+        assert_eq!(
+            catalog_counts(&store).await,
+            before,
+            "a read path must not create or update SchemaEntry or projection rows"
+        );
     }
 }

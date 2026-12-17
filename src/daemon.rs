@@ -1611,6 +1611,7 @@ pub(crate) async fn start_daemon_on(
         .route("/diff-tour", post(handle_http_diff_tour))
         .route("/insights", post(handle_http_insights))
         .route("/taxonomy", post(handle_http_taxonomy))
+        .route("/ontology-catalog", post(handle_http_ontology_catalog))
         .route("/data-connector", post(handle_http_data_connector))
         .route("/vault-sync", post(handle_http_vault_sync))
         .route("/shutdown", post(handle_shutdown))
@@ -3254,6 +3255,24 @@ async fn handle_http_taxonomy(
         state.embedder.clone(),
         state.vector_store.clone(),
         Some(state.bus.clone()),
+    )
+    .await;
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+}
+
+async fn handle_http_ontology_catalog(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<serde_json::Value>,
+) -> impl axum::response::IntoResponse {
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::handlers::ontology_catalog::handle_ontology_catalog_with_principal(
+        &req,
+        &principal,
+        state.vector_store.clone(),
     )
     .await;
     (

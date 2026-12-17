@@ -634,6 +634,13 @@ enum Commands {
         taxonomy: TaxonomyCommands,
     },
 
+    /// Inspect, verify or reconcile the persistent ontology catalog
+    #[command(name = "ontology-catalog")]
+    OntologyCatalog {
+        #[command(subcommand)]
+        catalog: OntologyCatalogCommands,
+    },
+
     /// Validate the 3-tier Documentation Manifest and surface-diff gate
     #[command(name = "doc-gate")]
     DocGate {
@@ -1732,6 +1739,149 @@ enum TaxonomyCommands {
     },
 }
 
+#[derive(Subcommand, Debug, Clone, PartialEq)]
+enum OntologyCatalogCommands {
+    /// Summarize the managed catalog for a namespace
+    Status {
+        /// Target namespace
+        namespace: String,
+        /// Include the managed graph entries
+        #[arg(long)]
+        include_graphs: bool,
+        /// Page size for included graphs (default 100, max 1000)
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Optional requested principal
+        #[arg(long)]
+        principal: Option<String>,
+    },
+    /// Report drift between authoritative sources and the catalog
+    Verify {
+        /// Target namespace
+        namespace: String,
+        /// Restrict to one managed graph IRI
+        #[arg(long)]
+        graph_iri: Option<String>,
+        /// Restrict to one authoritative source id
+        #[arg(long)]
+        source_id: Option<String>,
+        /// Optional requested principal
+        #[arg(long)]
+        principal: Option<String>,
+    },
+    /// Reconcile or rebuild the catalog from authoritative sources
+    Project {
+        /// Target namespace
+        namespace: String,
+        /// reconcile (repair drift) or rebuild (drop then project)
+        #[arg(long, default_value = "reconcile")]
+        mode: String,
+        /// all, embedded, registry or ontology_memory
+        #[arg(long, default_value = "all")]
+        source: String,
+        /// Optional requested principal
+        #[arg(long)]
+        principal: Option<String>,
+    },
+    /// List managed graph IRIs for a namespace
+    Graphs {
+        /// Target namespace
+        namespace: String,
+        /// Literal stored graph-IRI prefix filter
+        #[arg(long)]
+        prefix: Option<String>,
+        /// Page size (default 100, max 1000)
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Optional requested principal
+        #[arg(long)]
+        principal: Option<String>,
+    },
+}
+
+fn ontology_catalog_command_to_json(catalog: &OntologyCatalogCommands) -> serde_json::Value {
+    match catalog {
+        OntologyCatalogCommands::Status {
+            namespace,
+            include_graphs,
+            limit,
+            principal,
+        } => {
+            let mut body = serde_json::json!({
+                "namespace": namespace,
+                "action": "status",
+                "include_graphs": include_graphs,
+            });
+            if let Some(limit) = limit {
+                body["limit"] = serde_json::json!(limit);
+            }
+            if let Some(principal) = principal {
+                body["principal"] = serde_json::json!(principal);
+            }
+            body
+        }
+        OntologyCatalogCommands::Verify {
+            namespace,
+            graph_iri,
+            source_id,
+            principal,
+        } => {
+            let mut body = serde_json::json!({
+                "namespace": namespace,
+                "action": "verify",
+            });
+            if let Some(graph_iri) = graph_iri {
+                body["graph_iri"] = serde_json::json!(graph_iri);
+            }
+            if let Some(source_id) = source_id {
+                body["source_id"] = serde_json::json!(source_id);
+            }
+            if let Some(principal) = principal {
+                body["principal"] = serde_json::json!(principal);
+            }
+            body
+        }
+        OntologyCatalogCommands::Project {
+            namespace,
+            mode,
+            source,
+            principal,
+        } => {
+            let mut body = serde_json::json!({
+                "namespace": namespace,
+                "action": "project",
+                "mode": mode,
+                "source": source,
+            });
+            if let Some(principal) = principal {
+                body["principal"] = serde_json::json!(principal);
+            }
+            body
+        }
+        OntologyCatalogCommands::Graphs {
+            namespace,
+            prefix,
+            limit,
+            principal,
+        } => {
+            let mut body = serde_json::json!({
+                "namespace": namespace,
+                "action": "graphs",
+            });
+            if let Some(prefix) = prefix {
+                body["prefix"] = serde_json::json!(prefix);
+            }
+            if let Some(limit) = limit {
+                body["limit"] = serde_json::json!(limit);
+            }
+            if let Some(principal) = principal {
+                body["principal"] = serde_json::json!(principal);
+            }
+            body
+        }
+    }
+}
+
 fn parse_inline_or_file_json(raw: &str) -> anyhow::Result<serde_json::Value> {
     let trimmed = raw.trim();
     let content = if let Some(path) = trimmed.strip_prefix('@') {
@@ -2563,6 +2713,13 @@ fn store_path_present(db_path: &std::path::Path) -> bool {
     std::fs::symlink_metadata(db_path).is_ok()
 }
 
+/// The #390 no-open guard: a read-only fallback command with no store on
+/// disk is answered without constructing one, because construction would
+/// mint a bare `ladybug.db` that voids the pending setup-time model choice.
+fn answers_without_opening_store(db_path: &std::path::Path, cmd: &Commands) -> bool {
+    !store_path_present(db_path) && fallback_read_only_command(cmd)
+}
+
 /// Commands whose daemon-stopped fallback only reads the store.
 ///
 /// On a fresh install they have nothing to read. Constructing a store for
@@ -2585,6 +2742,11 @@ fn fallback_read_only_command(cmd: &Commands) -> bool {
             taxonomy,
             TaxonomyCommands::SetThesis { .. } | TaxonomyCommands::UpsertConcept { .. }
         ),
+        // The three catalog reads answer without opening a fresh store; the
+        // explicit project operator command must open (and may create) it.
+        Commands::OntologyCatalog { catalog } => {
+            !matches!(catalog, OntologyCatalogCommands::Project { .. })
+        }
         Commands::Chat { .. }
         | Commands::Metrics { .. }
         | Commands::Graphql { .. }
@@ -4321,6 +4483,69 @@ mod tests {
                 "expected write fallback for {argv:?}"
             );
         }
+    }
+
+    #[test]
+    fn fallback_read_only_command_includes_ontology_catalog_reads_only() {
+        let parsed = |argv: &[&str]| -> Commands {
+            let cli = Cli::try_parse_from(argv).expect("valid CLI surface");
+            cli.command.expect("a command")
+        };
+        for argv in [
+            &["neurostrata-mcp", "ontology-catalog", "status", "ns"][..],
+            &["neurostrata-mcp", "ontology-catalog", "verify", "ns"][..],
+            &["neurostrata-mcp", "ontology-catalog", "graphs", "ns"][..],
+        ] {
+            let cmd = parsed(argv);
+            assert!(
+                fallback_read_only_command(&cmd),
+                "expected read-only fallback for {argv:?}"
+            );
+        }
+        // Explicit project is the one catalog action that mutates: it must
+        // open the store so the write is actually applied.
+        assert!(!fallback_read_only_command(&parsed(&[
+            "neurostrata-mcp",
+            "ontology-catalog",
+            "project",
+            "ns"
+        ])));
+    }
+
+    #[tokio::test]
+    async fn ontology_catalog_status_verify_graphs_do_not_mint_ladybug_db() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("ladybug.db");
+        let parsed = |argv: &[&str]| -> Commands {
+            let cli = Cli::try_parse_from(argv).expect("valid CLI surface");
+            cli.command.expect("a command")
+        };
+        for argv in [
+            &["neurostrata-mcp", "ontology-catalog", "status", "ns"][..],
+            &["neurostrata-mcp", "ontology-catalog", "verify", "ns"][..],
+            &["neurostrata-mcp", "ontology-catalog", "graphs", "ns"][..],
+        ] {
+            let cmd = parsed(argv);
+            assert!(
+                answers_without_opening_store(&db, &cmd),
+                "a fresh path must answer {argv:?} without opening the store"
+            );
+            assert!(
+                !store_path_present(&db),
+                "no catalog read may mint a bare ladybug.db"
+            );
+        }
+        assert!(
+            !db.exists(),
+            "the read fallback leaves the database path absent"
+        );
+        assert!(
+            !answers_without_opening_store(
+                &db,
+                &parsed(&["neurostrata-mcp", "ontology-catalog", "project", "ns"])
+            ),
+            "project is a mutation: it must open (and may create) the store"
+        );
     }
 
     #[tokio::test]
@@ -12146,6 +12371,25 @@ async fn run() -> anyhow::Result<()> {
                             }
                             std::process::exit(1);
                         }
+                        Commands::OntologyCatalog { catalog } => {
+                            let req_body = ontology_catalog_command_to_json(catalog);
+                            let res = daemon_http_client()
+                                .post(format!("http://{DAEMON_ADDR}/ontology-catalog"))
+                                .json(&req_body)
+                                .send()
+                                .await
+                                .map_err(|e| {
+                                    anyhow::anyhow!("ontology-catalog request failed: {e}")
+                                })?;
+                            let body = res.text().await.unwrap_or_default();
+                            println!("{}", body);
+                            let parsed: serde_json::Value =
+                                serde_json::from_str(&body).unwrap_or_default();
+                            if parsed.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                return Ok(());
+                            }
+                            std::process::exit(1);
+                        }
                         _ => {}
                     }
                     eprintln!("CRITICAL ERROR: The NeuroStrata daemon is currently running (likely via OpenCode) and holds the database lock.");
@@ -12166,7 +12410,7 @@ async fn run() -> anyhow::Result<()> {
                 // interactive command reads that bare file as "has data"
                 // and voids the pending setup-time model choice. Doctor is
                 // the one read arm with its own no-open diagnostics.
-                if !store_path_present(&config.db_path) && fallback_read_only_command(&other) {
+                if answers_without_opening_store(&config.db_path, &other) {
                     if matches!(&other, Commands::Doctor { .. }) {
                         let status = crate::storage::compute_storage_status(
                             &config.db_path,
@@ -12709,6 +12953,20 @@ async fn run() -> anyhow::Result<()> {
                         let out = crate::server::handle_taxonomy(
                             &args,
                             embedder.clone(),
+                            vector_store.clone(),
+                        )
+                        .await;
+                        println!("{}", out);
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(&out).unwrap_or_default();
+                        if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                            std::process::exit(1);
+                        }
+                    }
+                    Commands::OntologyCatalog { catalog } => {
+                        let args = ontology_catalog_command_to_json(&catalog);
+                        let out = crate::handlers::ontology_catalog::handle_ontology_catalog(
+                            &args,
                             vector_store.clone(),
                         )
                         .await;

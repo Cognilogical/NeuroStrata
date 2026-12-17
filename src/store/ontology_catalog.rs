@@ -285,7 +285,7 @@ fn validate_projection_namespace(namespace: &str) -> Result<(), OntologyCatalogE
 /// Namespaces reserved for store migration: the canonical quarantine and the
 /// legacy literal `_quarantine` (§13/§14 refuse `_quarantine` across
 /// projection/reconcile/API). One predicate so `parse` and the scope agree.
-fn is_reserved_projection_namespace(namespace: &str) -> bool {
+pub(crate) fn is_reserved_projection_namespace(namespace: &str) -> bool {
     namespace == crate::store::ladybug::QUARANTINE_NAMESPACE || namespace == "_quarantine"
 }
 
@@ -1040,6 +1040,305 @@ pub fn validate_registry_shacl_source(
         sha256: sha256_hex(source),
         triple_count: triples.len(),
     }))
+}
+
+/// Error code for every catalog read answered before the catalog exists.
+pub const CATALOG_UNINITIALIZED: &str = "CATALOG_UNINITIALIZED";
+/// The authoritative source exists but no `SchemaEntry`/projection does.
+pub const DRIFT_MISSING_PROJECTION: &str = "missing_projection";
+/// The stored digest differs from the authoritative source's digest.
+pub const DRIFT_STALE_HASH: &str = "stale_hash";
+/// A projection is registered but its authoritative source is gone.
+pub const DRIFT_MISSING_SOURCE: &str = "missing_source";
+/// The authoritative source exists but cannot be projected (bad syntax/bounds).
+pub const DRIFT_INVALID_SOURCE: &str = "invalid_source";
+
+/// Default and maximum page size for `graphs` and `status.include_graphs`.
+pub const DEFAULT_CATALOG_GRAPH_LIMIT: u32 = 100;
+pub const MAX_CATALOG_GRAPH_LIMIT: u32 = 1000;
+
+/// One of the four unified catalog actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogAction {
+    Status,
+    Verify,
+    Project,
+    Graphs,
+}
+
+impl CatalogAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Verify => "verify",
+            Self::Project => "project",
+            Self::Graphs => "graphs",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "status" => Some(Self::Status),
+            "verify" => Some(Self::Verify),
+            "project" => Some(Self::Project),
+            "graphs" => Some(Self::Graphs),
+            _ => None,
+        }
+    }
+}
+
+/// How an explicit `project` treats already-matching managed graphs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogProjectMode {
+    /// Skip matching SHA-256/projector versions, repair drift only.
+    Reconcile,
+    /// Drop the selected managed graphs before rebuilding them.
+    Rebuild,
+}
+
+impl CatalogProjectMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reconcile => "reconcile",
+            Self::Rebuild => "rebuild",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "reconcile" => Some(Self::Reconcile),
+            "rebuild" => Some(Self::Rebuild),
+            _ => None,
+        }
+    }
+}
+
+/// The authoritative inputs an explicit `project` reconciles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogProjectSource {
+    All,
+    Embedded,
+    Registry,
+    OntologyMemory,
+}
+
+impl CatalogProjectSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Embedded => "embedded",
+            Self::Registry => "registry",
+            Self::OntologyMemory => "ontology_memory",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "embedded" => Some(Self::Embedded),
+            "registry" => Some(Self::Registry),
+            "ontology_memory" => Some(Self::OntologyMemory),
+            _ => None,
+        }
+    }
+
+    pub fn includes(self, kind: ManagedOntologySourceKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Embedded => kind == ManagedOntologySourceKind::EmbeddedShacl,
+            Self::Registry => kind == ManagedOntologySourceKind::RegistryShacl,
+            Self::OntologyMemory => kind == ManagedOntologySourceKind::OntologyMemory,
+        }
+    }
+}
+
+/// Bounded arguments of one `status`/`verify`/`graphs` read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogReadRequest {
+    pub action: CatalogAction,
+    pub include_graphs: bool,
+    pub limit: Option<u32>,
+    pub graph_iri: Option<String>,
+    pub source_id: Option<String>,
+    pub prefix: Option<String>,
+}
+
+impl CatalogReadRequest {
+    pub fn status(include_graphs: bool, limit: Option<u32>) -> Self {
+        Self {
+            action: CatalogAction::Status,
+            include_graphs,
+            limit,
+            graph_iri: None,
+            source_id: None,
+            prefix: None,
+        }
+    }
+
+    pub fn verify(graph_iri: Option<String>, source_id: Option<String>) -> Self {
+        Self {
+            action: CatalogAction::Verify,
+            include_graphs: false,
+            limit: None,
+            graph_iri,
+            source_id,
+            prefix: None,
+        }
+    }
+
+    pub fn graphs(prefix: Option<String>, limit: Option<u32>) -> Self {
+        Self {
+            action: CatalogAction::Graphs,
+            include_graphs: true,
+            limit,
+            graph_iri: None,
+            source_id: None,
+            prefix,
+        }
+    }
+
+    /// Default 100, maximum 1000; a zero or oversize request is clamped so the
+    /// page size is always bounded and never empty by accident.
+    pub fn graph_limit(&self) -> usize {
+        self.limit
+            .unwrap_or(DEFAULT_CATALOG_GRAPH_LIMIT)
+            .clamp(1, MAX_CATALOG_GRAPH_LIMIT) as usize
+    }
+}
+
+/// One managed graph as `status`/`graphs` report it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogGraphEntry {
+    pub graph_iri: String,
+    pub source_kind: String,
+    pub source_id: String,
+    pub projector_version: String,
+    pub sha256: String,
+    pub drift: Vec<String>,
+}
+
+impl CatalogGraphEntry {
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "graph_iri": self.graph_iri,
+            "sourceKind": self.source_kind,
+            "sourceId": self.source_id,
+            "projectorVersion": self.projector_version,
+            "sha256": self.sha256,
+            "drift": self.drift,
+        })
+    }
+}
+
+/// One `verify` finding: a graph and exactly one drift code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogDriftFinding {
+    pub graph_iri: String,
+    pub source_kind: String,
+    pub source_id: String,
+    pub code: String,
+}
+
+impl CatalogDriftFinding {
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "graph_iri": self.graph_iri,
+            "sourceKind": self.source_kind,
+            "sourceId": self.source_id,
+            "drift": self.code,
+        })
+    }
+}
+
+/// The exact absent-catalog reply for a read action (spec §11.5): the fresh
+/// path answers truthfully and creates no database, lock, table or projection.
+pub fn catalog_uninitialized_reply(action: CatalogAction, namespace: &str) -> Value {
+    match action {
+        CatalogAction::Verify => serde_json::json!({
+            "action": action.as_str(),
+            "namespace": namespace,
+            "initialized": false,
+            "ok": false,
+            "drift": [],
+            "error": {
+                "code": CATALOG_UNINITIALIZED,
+            },
+        }),
+        _ => serde_json::json!({
+            "action": action.as_str(),
+            "namespace": namespace,
+            "initialized": false,
+            "ok": true,
+            "graphs": [],
+        }),
+    }
+}
+
+/// The initialized read reply shared by all three surfaces.
+pub fn catalog_read_reply(
+    action: CatalogAction,
+    namespace: &str,
+    entries: &[CatalogGraphEntry],
+    drift: &[CatalogDriftFinding],
+) -> Value {
+    let ok = action != CatalogAction::Verify || drift.is_empty();
+    let mut reply = serde_json::json!({
+        "action": action.as_str(),
+        "namespace": namespace,
+        "initialized": true,
+        "ok": ok,
+    });
+    match action {
+        CatalogAction::Status => {
+            reply["graph_count"] = serde_json::json!(entries.len());
+            if !entries.is_empty() {
+                reply["graphs"] =
+                    Value::Array(entries.iter().map(CatalogGraphEntry::to_json).collect());
+            }
+        }
+        CatalogAction::Graphs => {
+            reply["graphs"] =
+                Value::Array(entries.iter().map(CatalogGraphEntry::to_json).collect());
+        }
+        CatalogAction::Verify => {
+            reply["drift"] = Value::Array(drift.iter().map(CatalogDriftFinding::to_json).collect());
+        }
+        CatalogAction::Project => {}
+    }
+    reply
+}
+
+/// The uniform refusal reply: every action answers it before touching the
+/// catalog, so a refused request creates no `SchemaEntry` or projection row.
+pub fn catalog_refused_reply(
+    action: CatalogAction,
+    namespace: &str,
+    code: &str,
+    message: &str,
+) -> Value {
+    serde_json::json!({
+        "action": action.as_str(),
+        "namespace": namespace,
+        "initialized": false,
+        "ok": false,
+        "error": {
+            "code": code,
+            "message": message,
+        },
+    })
+}
+
+/// Every shared embedded SHACL graph with its shipped document, in manifest
+/// order. Embedded graphs are stored once and readable from every namespace.
+pub fn embedded_manifest() -> Vec<(ManagedOntologyGraphId, Vec<u8>)> {
+    embedded_ttl_shapes()
+        .iter()
+        .filter_map(|(name, ttl)| {
+            ManagedOntologyGraphId::embedded(name)
+                .ok()
+                .map(|graph| (graph, ttl.as_bytes().to_vec()))
+        })
+        .collect()
 }
 
 #[cfg(test)]
