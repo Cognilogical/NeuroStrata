@@ -7268,6 +7268,48 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn task_gate_request_waits_past_the_old_ten_second_bound() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let stub = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/tasks/gate",
+                axum::routing::post(|| async {
+                    tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+                    axum::Json(serde_json::json!({ "violations": [] }))
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let started = std::time::Instant::now();
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            request_task_gate(
+                &reqwest::Client::new(),
+                &addr,
+                "test",
+                true,
+                &crate::task::gate::GateScope::default(),
+            ),
+        )
+        .await
+        .expect("the gate request must finish within the test's outer bound");
+        assert!(
+            reply.is_ok(),
+            "a healthy daemon replying after eleven seconds must not time out: {:?}",
+            reply
+        );
+        assert!(started.elapsed() >= std::time::Duration::from_secs(11));
+        assert_eq!(
+            task_gate_timeout(),
+            std::time::Duration::from_secs(60),
+            "gate timeout must stay above observed busy-gate latency with margin"
+        );
+        stub.abort();
+    }
+
     /// An embedder serving GTEBaseENV15 at the fixture width: its descriptor
     /// is the shape `FastEmbedder::embedding_descriptor` produces for
     /// the GTEBaseENV15 entry, matching the descriptor the store synthesizes
@@ -9215,6 +9257,39 @@ fn daemon_operator_client() -> reqwest::Client {
 /// this machine hangs rather than refuses: untimed, this command can hang with
 /// no output at all instead of reporting a daemon that is not there.
 const BUS_METRICS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A gate scan reads the shared store and can exceed ten seconds under load.
+/// Keep the request bounded without treating a slow healthy daemon as absent.
+fn task_gate_timeout() -> std::time::Duration {
+    std::time::Duration::from_secs(60)
+}
+
+async fn request_task_gate(
+    client: &reqwest::Client,
+    daemon_addr: &str,
+    namespace: &str,
+    strict: bool,
+    scope: &crate::task::gate::GateScope,
+) -> Result<serde_json::Value, String> {
+    match client
+        .post(format!("http://{}/tasks/gate", daemon_addr))
+        .json(&task_gate_request(namespace, strict, scope))
+        .timeout(task_gate_timeout())
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.text().await {
+            Ok(body) => serde_json::from_str::<serde_json::Value>(&body)
+                .map_err(|e| format!("the daemon's gate reply could not be read: {}", e)),
+            Err(e) => Err(format!("the daemon's gate reply could not be read: {}", e)),
+        },
+        Ok(resp) => Err(format!(
+            "the daemon answered {} on /tasks/gate",
+            resp.status()
+        )),
+        Err(e) => Err(format!("the request to the daemon failed: {}", e)),
+    }
+}
 
 /// The exit code both refusal paths use. Non-zero so `bus-metrics | jq` and any
 /// `set -e` script see the failure rather than reading absence of data as
@@ -11400,32 +11475,16 @@ async fn run() -> anyhow::Result<()> {
                             daemon::exe_fingerprint(),
                         ) {
                             Err(e) => Err(e),
-                            Ok(()) => match daemon_http_client()
-                                .post("http://127.0.0.1:34343/tasks/gate")
-                                .json(&task_gate_request(&namespace, strict, &scope))
-                                .timeout(std::time::Duration::from_secs(10))
-                                .send()
+                            Ok(()) => {
+                                request_task_gate(
+                                    &daemon_http_client(),
+                                    DAEMON_ADDR,
+                                    &namespace,
+                                    strict,
+                                    &scope,
+                                )
                                 .await
-                            {
-                                Ok(resp) if resp.status().is_success() => match resp.text().await {
-                                    Ok(body) => serde_json::from_str::<serde_json::Value>(&body)
-                                        .map_err(|e| {
-                                            format!(
-                                                "the daemon's gate reply could not be read: {}",
-                                                e
-                                            )
-                                        }),
-                                    Err(e) => Err(format!(
-                                        "the daemon's gate reply could not be read: {}",
-                                        e
-                                    )),
-                                },
-                                Ok(resp) => Err(format!(
-                                    "the daemon answered {} on /tasks/gate",
-                                    resp.status()
-                                )),
-                                Err(e) => Err(format!("the request to the daemon failed: {}", e)),
-                            },
+                            }
                         }
                     } else {
                         match Config::from_default_path() {

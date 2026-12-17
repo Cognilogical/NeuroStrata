@@ -155,7 +155,7 @@ neurostrata-mcp export-graph [output_json_path] [--source-id <id>] [--exclude-su
 
 ### `task gate`
 
-Runs the Central Executive enforcement check over a namespace. Executed automatically by `.git/hooks/pre-push`; a missing checker or non-zero gate result now blocks the push.
+Runs the Central Executive enforcement check over a namespace. Executed automatically by `.git/hooks/pre-push`; a missing checker or non-zero gate result now blocks the push. The CLI's daemon request has a 60-second timeout so a healthy but busy shared store can finish; a timeout remains an infrastructure error and blocks under `--strict`.
 
 ```bash
 neurostrata-mcp task gate <namespace> [--strict] [--self-test]
