@@ -3508,7 +3508,9 @@ fn insert_functional_group(
     }
     let old_pairs = functional_pair_count(old_len);
     let new_pairs = functional_pair_count(values.len());
-    *total_pairs = (*total_pairs).saturating_sub(old_pairs).saturating_add(new_pairs);
+    *total_pairs = (*total_pairs)
+        .saturating_sub(old_pairs)
+        .saturating_add(new_pairs);
     if *total_pairs > max_inferred_triples {
         return Err(ReasoningMaterializeError::InferredLimitExceeded {
             max: max_inferred_triples,
