@@ -22225,9 +22225,7 @@ impl VectorStore for LadybugStore {
             format!("m.namespace = '{safe_ns_for_estimate}' AND m.id = '{safe_id_for_estimate}'");
         let (rows, edges) = self.count_delete_targets(&predicate).await?;
         let incoming = estimate_bulk_delete_bytes(&[&namespace, id], rows, edges);
-        let catalog_db = self.db.clone();
-        let catalog_path = self.local_path.clone();
-        let catalog_dirty = Arc::clone(&self.dirty);
+        let catalog_context = self.ontobug_catalog_on_conn();
         let outcome =
             self.write_with_deadline_recovery("deleting a memory", incoming, move |conn| {
 
@@ -22297,8 +22295,8 @@ impl VectorStore for LadybugStore {
             let catalog_tables = table_exists_checked(conn, "SchemaEntry")?;
             if catalog_tables {
                 let catalog = ontobug::Catalog::from_database_uninitialized(
-                    catalog_db.clone(),
-                    &catalog_path,
+                    Arc::clone(&catalog_context.db),
+                    &catalog_context.local_path,
                 );
                 catalog
                     .ensure_table_on(conn)
@@ -22331,10 +22329,8 @@ impl VectorStore for LadybugStore {
                         .and_then(|metadata| metadata.ontology_iri)
                         .into_iter()
                         .collect();
-                    Self::with_ontobug_catalog_on_conn_inner(
-                        Arc::clone(&catalog_dirty),
-                        catalog_db.clone(),
-                        catalog_path.clone(),
+                    Self::with_ontobug_catalog_on_conn(
+                        &catalog_context,
                         conn,
                         &scope,
                         |catalog, conn, scope| {
@@ -22459,9 +22455,7 @@ impl VectorStore for LadybugStore {
             == crate::store::ontology_catalog::ONTOLOGY_MEMORY_TYPE
             || crate::registry::is_registry_row(&payload.metadata)
             || effective_id == crate::registry::registry_row_id(from);
-        let catalog_db = self.db.clone();
-        let catalog_path = self.local_path.clone();
-        let catalog_dirty = Arc::clone(&self.dirty);
+        let catalog_context = self.ontobug_catalog_on_conn();
         let (id, from, to) = (effective_id, from.to_string(), to.to_string());
         let incoming = estimate_maintenance_wal_bytes(&[&id, &from, &to], 1);
         let outcome =
@@ -22490,8 +22484,8 @@ impl VectorStore for LadybugStore {
             // source projection was never created.
             let catalog_tables = if preflight_managed {
                 let catalog = ontobug::Catalog::from_database_uninitialized(
-                    catalog_db.clone(),
-                    &catalog_path,
+                    Arc::clone(&catalog_context.db),
+                    &catalog_context.local_path,
                 );
                 catalog
                     .ensure_table_on(conn)
@@ -22541,10 +22535,8 @@ impl VectorStore for LadybugStore {
                             .collect();
                     let source_scope =
                         crate::store::ontology_catalog::namespace_projection_scope(&from)?;
-                    Self::with_ontobug_catalog_on_conn_inner(
-                        Arc::clone(&catalog_dirty),
-                        catalog_db.clone(),
-                        catalog_path.clone(),
+                    Self::with_ontobug_catalog_on_conn(
+                        &catalog_context,
                         conn,
                         &source_scope,
                         |catalog, conn, scope| {
@@ -22567,10 +22559,8 @@ impl VectorStore for LadybugStore {
                     )?;
                     let destination_scope =
                         crate::store::ontology_catalog::namespace_projection_scope(&to)?;
-                    Self::with_ontobug_catalog_on_conn_inner(
-                        Arc::clone(&catalog_dirty),
-                        catalog_db.clone(),
-                        catalog_path.clone(),
+                    Self::with_ontobug_catalog_on_conn(
+                        &catalog_context,
                         conn,
                         &destination_scope,
                         |catalog, conn, scope| {
@@ -57269,7 +57259,30 @@ mod wal_preservation {
 /// provenance recorded on the relationship.
 type EdgeRow = (String, String, String, Option<crate::rdf::EdgeProvenance>);
 
+/// Store state a catalog write on a caller-owned connection needs.
+///
+/// Detached from `&LadybugStore` so it can be moved into the `'static` write
+/// closures that own the connection: it carries no connection and takes no
+/// write turn.
+#[derive(Clone)]
+pub(crate) struct OntobugCatalogOnConn {
+    dirty: Arc<Dirty>,
+    db: Arc<Database>,
+    local_path: PathBuf,
+}
+
 impl LadybugStore {
+    /// Snapshot the store state
+    /// [`Self::with_ontobug_catalog_on_conn`] needs for a caller-owned
+    /// connection.
+    pub(crate) fn ontobug_catalog_on_conn(&self) -> OntobugCatalogOnConn {
+        OntobugCatalogOnConn {
+            dirty: Arc::clone(&self.dirty),
+            db: Arc::clone(&self.db),
+            local_path: self.local_path.clone(),
+        }
+    }
+
     /// Executes `f` against an `ontobug::Catalog` while holding `self.write_lock`
     /// across both schema initialization and the caller's catalog operation.
     #[cfg(test)]
@@ -57300,9 +57313,8 @@ impl LadybugStore {
     /// owns. No write turn is taken here and no connection is opened: the
     /// helper only carries the store's database handle, path and dirty flag
     /// into the caller's existing write callback.
-    #[cfg(test)]
-    fn with_ontobug_catalog_on_conn<T, F>(
-        &self,
+    pub(crate) fn with_ontobug_catalog_on_conn<T, F>(
+        context: &OntobugCatalogOnConn,
         conn: &Connection<'_>,
         scope: &NamespaceProjectionScope,
         f: F,
@@ -57315,9 +57327,9 @@ impl LadybugStore {
         ) -> ontobug::Result<T>,
     {
         Self::with_ontobug_catalog_on_conn_inner(
-            Arc::clone(&self.dirty),
-            self.db.clone(),
-            self.local_path.clone(),
+            Arc::clone(&context.dirty),
+            Arc::clone(&context.db),
+            context.local_path.clone(),
             conn,
             scope,
             f,
@@ -69308,8 +69320,11 @@ mod ontology_projection_tx_tests {
             .to_string();
 
         conn.query("BEGIN TRANSACTION").expect("begin");
-        store
-            .with_ontobug_catalog_on_conn(&conn, &scope, |catalog, conn, scope| {
+        LadybugStore::with_ontobug_catalog_on_conn(
+            &store.ontobug_catalog_on_conn(),
+            &conn,
+            &scope,
+            |catalog, conn, scope| {
                 let named = NamedNode::new(&graph_iri)?;
                 catalog.add_on(
                     conn,
@@ -69321,8 +69336,9 @@ mod ontology_projection_tx_tests {
                     scope,
                 )?;
                 Ok(())
-            })
-            .expect("catalog work on the caller's connection");
+            },
+        )
+        .expect("catalog work on the caller's connection");
         conn.query("ROLLBACK").expect("rollback");
 
         assert!(
