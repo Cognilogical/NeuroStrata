@@ -24685,6 +24685,7 @@ impl VectorStore for LadybugStore {
     /// `serde_json` text of the row's metadata, which writes object keys
     /// unescaped, so a key's name is a substring of that text; `list_pinned`
     /// relies on the same property.
+    #[cfg(test)]
     async fn any_metadata_contains(
         &self,
         namespaces: &[&str],

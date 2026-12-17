@@ -940,6 +940,7 @@ pub trait VectorStore: Send + Sync + AsAny {
     /// answer, never a promise that a listing returns the row. `None` means
     /// the store cannot answer without listing, and the caller must list; that
     /// is the default.
+    #[cfg(test)]
     async fn any_metadata_contains(
         &self,
         _namespaces: &[&str],

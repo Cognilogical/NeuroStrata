@@ -1442,6 +1442,7 @@ impl OntologyIndex {
         result
     }
 
+    #[cfg(test)]
     pub fn load_shacl_shapes(&mut self, ttl: &str) -> anyhow::Result<usize> {
         self.shapes_ttl = Some(ttl.to_string());
         let extracted =
@@ -1681,6 +1682,7 @@ impl OntologyIndex {
     /// Drop loaded SHACL shapes (used when a registry row stops shipping shapes).
     /// Both the parsed shapes and the raw TTL must go: `validate_rdf_graph` reads
     /// `shapes_ttl`, so leaving it behind keeps validating against stale shapes.
+    #[cfg(test)]
     pub fn clear_shacl_shapes(&mut self) {
         self.shacl_shapes.clear();
         self.shapes_ttl = None;

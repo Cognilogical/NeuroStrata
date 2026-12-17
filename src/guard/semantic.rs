@@ -1024,6 +1024,14 @@ mod tests {
         .await;
         // Stale negative: the existence probe answers "no" while the rule row exists.
         mock.set_any_metadata_contains_result(Some(Some(false)));
+        assert_eq!(
+            store
+                .any_metadata_contains(&["proj"], &["guard_rule"], "trigger_pattern")
+                .await
+                .expect("probe must answer"),
+            Some(false),
+            "the mocked existence probe must answer negatively"
+        );
 
         let rules = SemanticEvaluator::new(store, Arc::new(StubEmbedder), "proj")
             .candidate_rules()
