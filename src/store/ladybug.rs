@@ -59293,6 +59293,14 @@ impl LadybugStore {
                                 let mut registered: std::collections::BTreeMap<String, String> =
                                     std::collections::BTreeMap::new();
                                 for entry in &entries {
+                                    // Only an active, in-scope graph can satisfy
+                                    // an import -- the same set the dependent-import
+                                    // refusal resolves over. An inactive or
+                                    // foreign-namespace registration would leave
+                                    // the importer with a dangling import.
+                                    if !entry.active || !graph_name_in_scope(scope, &entry.graph) {
+                                        continue;
+                                    }
                                     let GraphName::NamedNode(node) = &entry.graph else {
                                         continue;
                                     };
@@ -69769,11 +69777,25 @@ mod ontology_projection_tx_tests {
         id: &str,
         payload: &MemoryPayload,
     ) {
+        project_ontology_as(store, namespace, id, payload, false).await
+    }
+
+    /// Project an ontology row into the catalog, optionally registering the
+    /// graph inactive: the entry keeps its graph and triples but must stop
+    /// satisfying imports.
+    async fn project_ontology_as(
+        store: &LadybugStore,
+        namespace: &str,
+        id: &str,
+        payload: &MemoryPayload,
+        inactive: bool,
+    ) {
         let (graph, document, metadata) = ontology_projection_document(namespace, id, payload)
             .expect("valid ontology source")
             .expect("ontology row");
         let scope = namespace_projection_scope(namespace).expect("scope");
-        let options = ontology_projection_options(&metadata);
+        let mut options = ontology_projection_options(&metadata);
+        options.inactive = inactive;
         let role = ontology_projection_role(&metadata);
         let graph_iri = graph.graph_iri().to_string();
         let db = store.db.clone();
@@ -71188,6 +71210,121 @@ mod ontology_projection_tx_tests {
                 .expect("read committed row")
                 .is_some(),
             "the scenario's ontology row is committed"
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_action_batch_refuses_import_satisfied_only_by_inactive_catalog_entry() {
+        let (_dir, store) = test_store().await;
+        let ns = "batch-import-inactive-ns";
+        store.init(ns).await.expect("init");
+        let active_iri = "http://example.org/onto/active-entry";
+        let inactive_iri = "http://example.org/onto/inactive-entry";
+        let active_ttl = format!("@prefix owl: <{OWL}> .\n<{active_iri}> a owl:Ontology .\n");
+        let inactive_ttl = format!("@prefix owl: <{OWL}> .\n<{inactive_iri}> a owl:Ontology .\n");
+        project_ontology(
+            &store,
+            ns,
+            "seed-active",
+            &ontology_payload(&active_ttl, ontology_metadata(active_iri, &[])),
+        )
+        .await;
+        // The entry stays registered with its triples, but is inactive: it
+        // must not satisfy an import.
+        project_ontology_as(
+            &store,
+            ns,
+            "seed-inactive",
+            &ontology_payload(&inactive_ttl, ontology_metadata(inactive_iri, &[])),
+            true,
+        )
+        .await;
+
+        // An active in-scope registered import still resolves: the filter
+        // must not reject the healthy case.
+        let live_iri = "http://example.org/onto/live-importer";
+        let live_ttl = format!(
+            "@prefix owl: <{OWL}> .\n<{live_iri}> a owl:Ontology ; owl:imports <{active_iri}> .\n"
+        );
+        store
+            .commit_action_batch(
+                ns,
+                action_batch(vec![(
+                    "onto-live-importer",
+                    ontology_payload(&live_ttl, ontology_metadata(live_iri, &[active_iri])),
+                )]),
+            )
+            .await
+            .expect("an active in-scope registered import resolves");
+
+        let stale_iri = "http://example.org/onto/stale-importer";
+        let stale_ttl = format!(
+            "@prefix owl: <{OWL}> .\n<{stale_iri}> a owl:Ontology ; owl:imports <{inactive_iri}> .\n"
+        );
+        let error = store
+            .commit_action_batch(
+                ns,
+                action_batch(vec![(
+                    "onto-stale-importer",
+                    ontology_payload(&stale_ttl, ontology_metadata(stale_iri, &[inactive_iri])),
+                )]),
+            )
+            .await
+            .expect_err("an inactive catalog entry must not satisfy an import");
+        assert!(error.to_string().contains("missing import"), "{error}");
+        assert!(
+            store
+                .get(ns, "onto-stale-importer")
+                .await
+                .expect("read stale importer")
+                .is_none(),
+            "the refused import writes nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_action_batch_refuses_import_satisfied_only_by_out_of_scope_graph() {
+        let (_dir, store) = test_store().await;
+        let ns = "batch-import-scope-ns";
+        let other = "batch-import-other-ns";
+        store.init(ns).await.expect("init");
+        let foreign_iri = "http://example.org/onto/foreign-entry";
+        let foreign_ttl = format!("@prefix owl: <{OWL}> .\n<{foreign_iri}> a owl:Ontology .\n");
+        // Registered and active, but in another namespace: out of this
+        // namespace's projection scope.
+        project_ontology(
+            &store,
+            other,
+            "seed-foreign",
+            &ontology_payload(&foreign_ttl, ontology_metadata(foreign_iri, &[])),
+        )
+        .await;
+
+        let importer_iri = "http://example.org/onto/foreign-importer";
+        let importer_ttl = format!(
+            "@prefix owl: <{OWL}> .\n<{importer_iri}> a owl:Ontology ; owl:imports <{foreign_iri}> .\n"
+        );
+        let error = store
+            .commit_action_batch(
+                ns,
+                action_batch(vec![(
+                    "onto-foreign-importer",
+                    ontology_payload(
+                        &importer_ttl,
+                        ontology_metadata(importer_iri, &[foreign_iri]),
+                    ),
+                )]),
+            )
+            .await
+            .expect_err("a graph registered in another namespace must not satisfy an import");
+        assert!(error.to_string().contains("missing import"), "{error}");
+        assert!(
+            store
+                .get(ns, "onto-foreign-importer")
+                .await
+                .expect("read foreign importer")
+                .is_none(),
+            "the refused import writes nothing"
         );
     }
 }
