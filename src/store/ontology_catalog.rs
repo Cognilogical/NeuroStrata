@@ -275,8 +275,9 @@ pub fn source_bytes(payload: &MemoryPayload) -> &[u8] {
 }
 
 /// Parse ontology source as Turtle, rejecting invalid UTF-8/syntax.
+/// Enforces the triple-count bound during parsing to avoid unbounded allocation.
 pub fn parse_ontology_source(source: &[u8]) -> Result<Vec<oxrdf::Triple>, OntologyCatalogError> {
-    let mut triples = Vec::new();
+    let mut triples = Vec::with_capacity(32);
     for triple in oxttl::TurtleParser::new().for_slice(source) {
         let triple = triple.map_err(|err| {
             OntologyCatalogError::new(
@@ -285,6 +286,12 @@ pub fn parse_ontology_source(source: &[u8]) -> Result<Vec<oxrdf::Triple>, Ontolo
             )
         })?;
         triples.push(triple);
+        if triples.len() > MAX_ONTOLOGY_TRIPLES {
+            return Err(OntologyCatalogError::new(
+                "ONTOLOGY_TOO_MANY_TRIPLES",
+                format!("ontology source exceeds {MAX_ONTOLOGY_TRIPLES} triples during parsing"),
+            ));
+        }
     }
     Ok(triples)
 }
@@ -509,6 +516,9 @@ pub fn validate_ontology_memory_source(
 ) -> Result<ManagedOntologySource, OntologyCatalogError> {
     let metadata = OntologyMetadata::from_metadata(&payload.metadata)?;
     let source = source_bytes(payload);
+    // Enforce byte-bound before parsing: avoid allocating arbitrary-size input
+    // for oversize sources.
+    check_ontology_source_bounds(source, 0)?;
     let triples = parse_ontology_source(source)?;
     check_ontology_source_bounds(source, triples.len())?;
     let imports = effective_imports(&metadata, &triples);
@@ -534,6 +544,9 @@ pub fn validate_registry_shacl_source(
         return Ok(None);
     };
     let source = source.as_bytes();
+    // Enforce byte-bound before parsing: avoid allocating arbitrary-size input
+    // for oversize sources.
+    check_ontology_source_bounds(source, 0)?;
     let triples = parse_ontology_source(source)?;
     check_ontology_source_bounds(source, triples.len())?;
     let metadata = OntologyMetadata::from_metadata(registry_metadata)?;
@@ -694,6 +707,23 @@ mod tests {
 
         let syntax = parse_ontology_source(b"not turtle @@@").unwrap_err();
         assert_eq!(syntax.code, "INVALID_ONTOLOGY_SYNTAX");
+
+        let doc = |count: usize| {
+            (0..count)
+                .map(|i| format!("<urn:s{i}> <urn:p> <urn:o> .\n"))
+                .collect::<String>()
+        };
+        let at_limit = doc(MAX_ONTOLOGY_TRIPLES);
+        assert_eq!(
+            parse_ontology_source(at_limit.as_bytes())
+                .expect("a document exactly at the triple limit is allowed")
+                .len(),
+            MAX_ONTOLOGY_TRIPLES
+        );
+        let over_limit = doc(MAX_ONTOLOGY_TRIPLES + 1);
+        let err = parse_ontology_source(over_limit.as_bytes()).unwrap_err();
+        assert_eq!(err.code, "ONTOLOGY_TOO_MANY_TRIPLES");
+        assert!(err.message.contains("10000"), "{}", err.message);
 
         let payload = MemoryPayload {
             content: String::from_utf8(ttl.to_vec()).unwrap(),

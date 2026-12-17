@@ -61,6 +61,7 @@ pub struct MemoryPayload {
 
 /// One row of the task ledger as the executive port sees it: the task's id and
 /// its stored payload, without the surrounding vector or evidence paths.
+#[allow(dead_code)] // Public kernel port row type; only test targets construct it directly today.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskSummaryRow {
     pub id: String,
@@ -70,6 +71,7 @@ pub struct TaskSummaryRow {
 /// Read-side task ledger surface (spec §3.1). Separate from `VectorStore` so
 /// the central kernel's executive port can read tasks and count extractions
 /// without reaching into the concrete `LadybugStore`.
+#[allow(dead_code)] // Public kernel port trait; production reaches it through the concrete store today.
 #[async_trait]
 pub trait TaskStore: Send + Sync {
     /// Load one task row's payload by id, or `None` when it does not exist.
@@ -224,9 +226,9 @@ pub struct SearchEvidence {
 /// handler's access-count bump (server.rs). One definition, two callers,
 /// so they cannot drift.
 pub fn is_direct_match(evidence: &Option<Vec<SearchEvidence>>) -> bool {
-    evidence.as_ref().map_or(false, |evs| {
-        evs.iter().any(|e| e.kind == EvidenceKind::DirectMatch)
-    })
+    evidence
+        .as_ref()
+        .is_some_and(|evs| evs.iter().any(|e| e.kind == EvidenceKind::DirectMatch))
 }
 
 /// How the domain filter affected the search results.
@@ -279,6 +281,8 @@ pub struct LexicalSearchOutcome {
     /// `snapshot` token plus `offset`, which freezes page boundaries against
     /// concurrent writes and never advances past a candidate the caller did
     /// not receive.
+    #[allow(dead_code)]
+    // Diagnostic field on the public outcome; continuation uses the snapshot token.
     pub next_offset: usize,
 }
 
@@ -743,6 +747,7 @@ pub trait VectorStore: Send + Sync + AsAny {
     /// requires it again in rollback: a generation number can be restored by a
     /// later publisher, so the number alone cannot distinguish that ABA replay
     /// from the publication the rollback belongs to.
+    #[allow(dead_code)]
     async fn publication_version(&self, _namespace: &str, _source_key: &str) -> Result<u64> {
         Ok(0)
     }
@@ -1036,6 +1041,8 @@ pub trait VectorStore: Send + Sync + AsAny {
 
     /// Search with an optional domain key set. The default implementation ignores
     /// the key set and reports `Vector`, so a store that cannot filter stays honest.
+    // Public store-trait signature: grouping parameters would break every backend.
+    #[allow(clippy::too_many_arguments)]
     async fn search_with_domain(
         &self,
         namespace: &str,
@@ -1062,6 +1069,8 @@ pub trait VectorStore: Send + Sync + AsAny {
     /// The default implementation refuses instead of returning an empty list:
     /// a backend that cannot do lexical search must not look like a namespace
     /// with no matching memories.
+    // Public store-trait signature: grouping parameters would break every backend.
+    #[allow(clippy::too_many_arguments)]
     async fn search_lexical(
         &self,
         _namespace: &str,
@@ -1138,6 +1147,8 @@ pub trait GraphRead: Send + Sync {
     /// `MAX_LIMIT` by the implementation. `exclude_ids` names memory ids to
     /// drop, and is applied *before* `limit` so an excluded hit never crowds
     /// out a live one.
+    // Public store-trait signature: grouping parameters would break every backend.
+    #[allow(clippy::too_many_arguments)]
     async fn memories_for_file(
         &self,
         namespace: &str,
@@ -1159,6 +1170,8 @@ pub trait GraphRead: Send + Sync {
     /// the boundary policy: same-namespace hops are always allowed, and a
     /// cross-namespace hop requires an explicit opt-in (plus an optional
     /// target allowlist).
+    // Public store-trait signature: grouping parameters would break every backend.
+    #[allow(clippy::too_many_arguments)]
     async fn related(
         &self,
         namespace: &str,
@@ -1435,7 +1448,7 @@ mod tests {
     #[test]
     fn memory_vocabulary_v7_parses_and_has_exact_relations() {
         let v = memory_vocabulary();
-        assert_eq!(v["vocabulary_version"], 11);
+        assert_eq!(v["vocabulary_version"], 12);
         let rels = v["relations"].as_object().unwrap();
         assert!(rels.contains_key("GOVERNS"));
         assert!(rels.contains_key("CONTAINS"));
