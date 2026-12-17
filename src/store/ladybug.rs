@@ -7854,19 +7854,33 @@ impl LadybugStore {
             self.legacy_alias_epoch
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
+        // Publish (or discard) under the map lock so a racing load or
+        // invalidation cannot interleave between the epoch re-check and the
+        // flag stores: a reader must never see `loaded == true` beside a map
+        // from another epoch.
+        let mut aliases = self
+            .legacy_aliases
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if epoch_at_start
             != self
                 .legacy_alias_epoch
                 .load(std::sync::atomic::Ordering::Acquire)
         {
-            // A publication won the race. Leave the cache unloaded so the next
-            // lookup re-reads the store instead of serving the stale map.
+            // A publication won the race. Drop whatever map this handle had
+            // cached and leave the cache unloaded so the next lookup re-reads
+            // the store instead of serving the stale map. Poisoning
+            // `epoch_loaded` closes the window where a reader that saw the old
+            // `loaded == true` could attribute the cleared map to the current
+            // epoch.
+            aliases.clear();
+            self.legacy_alias_epoch_loaded
+                .store(0, std::sync::atomic::Ordering::Release);
+            self.legacy_aliases_loaded
+                .store(false, std::sync::atomic::Ordering::Release);
             return Ok(());
         }
-        *self
-            .legacy_aliases
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = loaded;
+        *aliases = loaded;
         self.legacy_alias_epoch_loaded
             .store(epoch_at_start, std::sync::atomic::Ordering::Release);
         self.legacy_aliases_loaded
@@ -64288,7 +64302,7 @@ mod store_migration {
         );
         // The engine forbids two `Database` handles in one process, so model
         // the other handle's publication by repointing the stored alias and
-        // bumping the process-wide epoch exactly as that handle would.
+        // bumping the per-database epoch exactly as that handle would.
         store
             .with_conn(|conn| {
                 conn.query(
@@ -64335,6 +64349,71 @@ mod store_migration {
                 .legacy_aliases_loaded
                 .load(std::sync::atomic::Ordering::Acquire),
             "a map that raced a publication stays unloaded"
+        );
+    }
+
+    /// A load that races a publication on a handle which already cached an
+    /// alias map must discard that map and mark the cache unloaded. Leaving
+    /// `loaded == true` beside the pre-race map would serve the stale target on
+    /// the next lookup.
+    #[tokio::test]
+    async fn an_alias_load_racing_a_publication_clears_an_already_loaded_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row("src/main.rs", Some("alpha"), "{}")],
+        );
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        store
+            .load_legacy_aliases()
+            .await
+            .expect("cache the pre-publication alias");
+        assert_eq!(
+            alias_target(&store, "alpha::src/main.rs").await.as_deref(),
+            Some("src/main.rs")
+        );
+
+        // The other handle's publication repoints the stored alias; this
+        // handle's in-flight load reads the new map but loses the race to
+        // install it.
+        store
+            .with_conn(|conn| {
+                conn.query(
+                    "MATCH (a:LegacyIdAlias {canonical_id: 'alpha::src/main.rs'}) \
+                     SET a.id = 'alpha::9::src/main.rs'",
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("alias repointed");
+        store
+            .legacy_alias_load_race
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        store
+            .load_legacy_aliases()
+            .await
+            .expect("the read itself succeeds");
+        assert!(
+            !store
+                .legacy_aliases_loaded
+                .load(std::sync::atomic::Ordering::Acquire),
+            "a raced load must not leave the pre-race map marked current"
+        );
+        assert!(
+            store
+                .legacy_aliases
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "the pre-race map is discarded"
+        );
+        assert_eq!(
+            alias_target(&store, "alpha::src/main.rs").await.as_deref(),
+            Some("alpha::9::src/main.rs"),
+            "the next lookup re-reads the repointed target"
         );
     }
 
