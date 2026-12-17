@@ -111,7 +111,9 @@ impl ManagedOntologyGraphId {
             graph_iri: format!("{EMBEDDED_GRAPH_PREFIX}{slug}"),
             source_kind: ManagedOntologySourceKind::EmbeddedShacl,
             namespace_key: "_embedded".to_string(),
-            source_id: slug.clone(),
+            // Spec §6.2: the embedded source id is the document's canonical
+            // name, not the lowercased graph slug.
+            source_id: canonical.to_string(),
             graph_key: slug,
         })
     }
@@ -236,9 +238,10 @@ impl ManagedOntologyGraphId {
         &self.graph_key
     }
 
-    /// The addressable source identity: embedded slug, registry row id, or the
-    /// ontology memory id. An id parsed from a memory graph IRI can only carry
-    /// the graph hash; [`Self::memory`] keeps the effective row id instead.
+    /// The addressable source identity: embedded document name, registry row
+    /// id, or the ontology memory id. An id parsed from a memory graph IRI can
+    /// only carry the graph hash; [`Self::memory`] keeps the effective row id
+    /// instead, and [`Self::registry_with_source`] the actual registry row id.
     pub fn source_id(&self) -> &str {
         &self.source_id
     }
@@ -841,6 +844,16 @@ mod tests {
         assert_eq!(
             embedded.source_kind(),
             ManagedOntologySourceKind::EmbeddedShacl
+        );
+        assert_eq!(
+            embedded.source_id(),
+            "memory-shapes.v1.ttl",
+            "the embedded source id is the canonical document name"
+        );
+        assert_eq!(
+            embedded.graph_key(),
+            "memory-shapes.v1",
+            "the graph key stays the slug"
         );
 
         let memory =
