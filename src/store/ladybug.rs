@@ -24166,6 +24166,7 @@ impl VectorStore for LadybugStore {
         target: u64,
         pending: bool,
     ) -> Result<Option<(u64, u64)>> {
+        reject_quarantine_namespace(namespace, "publishing a generation")?;
         reject_embedded_namespace(namespace, "publishing a generation")?;
         #[cfg(test)]
         publication_phase_barrier("staged", target);
@@ -24328,6 +24329,7 @@ impl VectorStore for LadybugStore {
     }
 
     async fn recover_pending_relink(&self, namespace: &str, source_key: &str) -> Result<usize> {
+        reject_quarantine_namespace(namespace, "recovering a pending relink")?;
         reject_embedded_namespace(namespace, "recovering a pending relink")?;
         let namespace = namespace.to_string();
         let source_key = source_key.to_string();
@@ -59548,6 +59550,15 @@ impl LadybugStore {
         // batch, so a transaction never begins with a malformed address.
         crate::domain::validate_namespace(namespace)
             .map_err(|e| ActionError::Storage(e.to_string()))?;
+        // Kinetic action batches are tenant writes: the recovery-only
+        // quarantine namespace is not addressable (#7). Refused here, before
+        // id validation, vault provenance or any other pre-turn work.
+        if namespace == QUARANTINE_NAMESPACE {
+            return Err(ActionError::Storage(format!(
+                "namespace '{}' is reserved for store migration; a kinetic action batch is refused",
+                QUARANTINE_NAMESPACE
+            )));
+        }
         // A batch stages arbitrary MemoryPayload rows under one namespace:
         // `_embedded` stores the shared embedded graphs, so committing tenant
         // rows there would recreate the scope collision refused everywhere
@@ -59672,14 +59683,6 @@ impl LadybugStore {
             }
         }
         let ns = namespace.to_string();
-        // Kinetic action batches are tenant writes: the recovery-only
-        // quarantine namespace is not addressable (#7).
-        if ns == QUARANTINE_NAMESPACE {
-            return Err(ActionError::Storage(format!(
-                "namespace '{}' is reserved for store migration; a kinetic action batch is refused",
-                QUARANTINE_NAMESPACE
-            )));
-        }
         // §8.2 before the write lock: a managed ontology/registry payload is
         // parsed and bounded here, so a malformed source never holds a turn.
         // The transaction repeats the check against each resolved row id.
@@ -74620,5 +74623,99 @@ mod ontology_projection_tx_tests {
             before,
             "no edge path changed the shared-scope row"
         );
+    }
+
+    /// F1: the pending-relink recovery reads generation state, so it must
+    /// refuse the recovery namespace before that read, like its siblings.
+    #[tokio::test]
+    async fn task11_review3_recover_pending_relink_refuses_quarantine() {
+        let (_dir, store) = test_store().await;
+        let error = store
+            .recover_pending_relink(QUARANTINE_NAMESPACE, "src")
+            .await
+            .expect_err("recovery never reads the quarantine namespace as a tenant");
+        assert!(
+            format!("{error}").contains("reserved for store migration"),
+            "{error}"
+        );
+        assert_eq!(
+            generation_row_count(&store, QUARANTINE_NAMESPACE).await,
+            0,
+            "the refused recovery creates no generation row"
+        );
+    }
+
+    /// F2: the CAS publish is a generation mutator like `publish_generation`,
+    /// so it refuses the recovery namespace before creating or flipping a
+    /// pointer there; a real namespace still publishes.
+    #[tokio::test]
+    async fn task11_review3_publish_generation_cas_refuses_quarantine() {
+        let (_dir, store) = test_store().await;
+        let error = store
+            .publish_generation_cas(QUARANTINE_NAMESPACE, "src", 0, 1, false)
+            .await
+            .expect_err("CAS publish never writes a pointer in the quarantine namespace");
+        assert!(
+            format!("{error}").contains("reserved for store migration"),
+            "{error}"
+        );
+        assert_eq!(
+            generation_row_count(&store, QUARANTINE_NAMESPACE).await,
+            0,
+            "the refused publish creates no pointer row"
+        );
+
+        let generation = store
+            .begin_generation("probe", "src")
+            .await
+            .expect("begin in a tenant namespace");
+        store
+            .publish_generation_cas("probe", "src", 0, generation, false)
+            .await
+            .expect("a tenant namespace still publishes");
+        assert_eq!(
+            store
+                .active_generation("probe", "src")
+                .await
+                .expect("active generation"),
+            generation
+        );
+    }
+
+    /// F3: the quarantine refusal precedes id validation, vault-provenance
+    /// reads and every other pre-turn step, so a malformed staged row cannot
+    /// change the refusal a quarantine batch gets.
+    #[tokio::test]
+    async fn task11_review3_commit_action_batch_refuses_quarantine_before_validation() {
+        let (_dir, store) = test_store().await;
+        let error = store
+            .commit_action_batch(
+                QUARANTINE_NAMESPACE,
+                action_batch(vec![("bad row id", plain_payload("never validated"))]),
+            )
+            .await
+            .expect_err("a batch never addresses the quarantine namespace");
+        assert!(
+            matches!(
+                error,
+                crate::rdf::action::ActionError::Storage(ref message)
+                    if message.contains("reserved for store migration")
+            ),
+            "the quarantine refusal wins over id validation: {error}"
+        );
+        assert_eq!(
+            stored_row_count(&store, QUARANTINE_NAMESPACE).await,
+            0,
+            "the refused batch lands no row"
+        );
+
+        store
+            .commit_action_batch(
+                "probe",
+                action_batch(vec![("batch-row", plain_payload("ordinary row"))]),
+            )
+            .await
+            .expect("a valid namespace batch still commits");
+        assert_eq!(stored_row_count(&store, "probe").await, 1);
     }
 }
