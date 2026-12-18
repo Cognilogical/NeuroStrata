@@ -656,13 +656,8 @@ function collectMutationErrors(ledger, root) {
     }
     const text = readText(abs)
     errors.push(...validateMutationPatchText(text, norm.value))
-    // apply check in a temp copy? The plan says "Run `git apply --check`..." in validate/mutate context.
-    // For validate, we do a check against a temp git worktree? Simpler: git apply --check --directory?
-    // We'll run in a temp clone/worktree-like dir: create temp dir, copy needed? Easier use git apply --check in root?
-    // But that would check against actual working tree; patch may not apply to current state.
-    // Plan says: "Run `git apply --check` and then `git apply` in the disposable worktree" for mutate.
-    // For validate it says "Validate every mutation patch path and patch contents." and "mutation patch that does not apply fails"
-    // So validate must also check apply-ability. Use a disposable worktree.
+    // Check apply-ability in a disposable detached worktree so validation works
+    // against HEAD rather than a potentially dirty working tree.
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cap-patch-'))
     try {
       const wt = git(
