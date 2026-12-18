@@ -5083,6 +5083,7 @@ async fn refresh_handoff_after_note(
     namespace: &str,
     task: &Task,
     roots: &[std::path::PathBuf],
+    candidates: &tokio::sync::OnceCell<GoldenRuleCandidates>,
 ) {
     let registry_root = registry_project_root(store, namespace).await;
     let homes = session_home_dirs();
@@ -5107,7 +5108,9 @@ async fn refresh_handoff_after_note(
     // The file's rules are replaced with these, so a failed read must not
     // pass for an empty list. The note is saved on the task either way, and
     // the next claim or snapshot here writes it to the file.
-    let candidates = GoldenRuleCandidates::read(store, namespace).await;
+    let candidates = candidates
+        .get_or_init(|| GoldenRuleCandidates::read(store, namespace))
+        .await;
     if let Some(err) = candidates.read_error() {
         tracing::warn!(
             operation = "refresh_handoff_after_note",
@@ -5650,8 +5653,25 @@ pub async fn build_task_graph_context(
     task_id: &str,
     vector: &[f32],
     payload: &MemoryPayload,
+    candidates: &GoldenRuleCandidates,
 ) -> (Value, String) {
-    build_task_graph_context_with_delivery(store, namespace, task_id, vector, payload, None).await
+    build_task_graph_context_with_delivery(
+        store, namespace, task_id, vector, payload, None, candidates,
+    )
+    .await
+}
+
+/// [`build_task_graph_context`] for a test that has no candidates of its own.
+#[cfg(test)]
+pub(crate) async fn build_context_reading_rules(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+    vector: &[f32],
+    payload: &MemoryPayload,
+) -> (Value, String) {
+    let candidates = GoldenRuleCandidates::read(store, namespace).await;
+    build_task_graph_context(store, namespace, task_id, vector, payload, &candidates).await
 }
 
 /// As [`build_task_graph_context`], but rules the session already holds do not
@@ -5668,8 +5688,8 @@ pub async fn build_task_graph_context_with_delivery(
         &crate::context::delivered::DeliveredLedger,
         &crate::context::delivered::SessionScope,
     )>,
+    candidates: &GoldenRuleCandidates,
 ) -> (Value, String) {
-    let candidates = GoldenRuleCandidates::read(store, namespace).await;
     let principal = crate::server::current_authenticated_principal();
     let golden_rules = candidates.rules(RuleAccess::Caller(&principal));
     let mut golden_json = Vec::new();
@@ -7378,6 +7398,7 @@ pub async fn task_create_with_delivery(
     {
         Ok((id, mut payload)) => {
             let vector = emb.embed(&payload.content).await.unwrap_or_default();
+            let candidates = GoldenRuleCandidates::read(&store, &namespace).await;
             let (mut hits_json, subagent_prompt) = build_task_graph_context_with_delivery(
                 &store,
                 &namespace,
@@ -7385,6 +7406,7 @@ pub async fn task_create_with_delivery(
                 &vector,
                 &payload,
                 reply_scope.as_ref().map(|rc| (delivered, &rc.scope)),
+                &candidates,
             )
             .await;
             // Re-read the freshest row under the task claim lock so a
@@ -8727,6 +8749,9 @@ pub async fn task_claim_with_delivery(
     // BEFORE the single save, while _claim_guard is still held, so a
     // concurrent claim cannot observe a row without the injection.
 
+    // The reply, the prompt and the session file all take their rules from
+    // this one read.
+    let candidates = GoldenRuleCandidates::read(&store, &namespace).await;
     let (mut hits_json, subagent_prompt) = build_task_graph_context_with_delivery(
         &store,
         &namespace,
@@ -8734,6 +8759,7 @@ pub async fn task_claim_with_delivery(
         &vector,
         &task.payload,
         reply_scope.as_ref().map(|rc| (delivered, &rc.scope)),
+        &candidates,
     )
     .await;
     {
@@ -8787,14 +8813,11 @@ pub async fn task_claim_with_delivery(
                 "refusing to write the session file into a root that does not belong to this namespace"
             );
         } else {
-            let golden = GoldenRuleCandidates::read(&store, &namespace)
-                .await
-                .rules(RuleAccess::Public);
             refresh_active_session_file(
                 &store,
                 &root,
                 &namespace,
-                &golden,
+                &candidates.rules(RuleAccess::Public),
                 Some((&id, &task.payload)),
                 None,
             )
@@ -9398,9 +9421,15 @@ pub async fn handle_task_update(
         }
     }
 
+    // Read on first use: most updates need no rules.
+    let candidates = tokio::sync::OnceCell::new();
     let refreshed_prompt = if rename_note.is_some() && task.status() == Status::InProgress {
+        let candidates = candidates
+            .get_or_init(|| GoldenRuleCandidates::read(&store, &namespace))
+            .await;
         let (_hits, prompt) =
-            build_task_graph_context(&store, &namespace, &id, &vector, &task.payload).await;
+            build_task_graph_context(&store, &namespace, &id, &vector, &task.payload, candidates)
+                .await;
         Some(prompt)
     } else {
         None
@@ -9513,7 +9542,8 @@ pub async fn handle_task_update(
                     "refusing to write the session file without positive proof that the root belongs to this namespace"
                 );
             } else {
-                let golden = GoldenRuleCandidates::read(&store, &namespace)
+                let golden = candidates
+                    .get_or_init(|| GoldenRuleCandidates::read(&store, &namespace))
                     .await
                     .rules(RuleAccess::Public);
                 refresh_active_session_file(
@@ -9528,7 +9558,7 @@ pub async fn handle_task_update(
             }
         }
     } else if note.is_some() && task.status() == Status::InProgress {
-        refresh_handoff_after_note(&store, &namespace, &task, &session_roots).await;
+        refresh_handoff_after_note(&store, &namespace, &task, &session_roots, &candidates).await;
     }
     drop(_claim_guard);
     let event_id = arg_str(&args, "event_id")
@@ -9851,6 +9881,7 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
     // standard header "### NeuroStrata Task & Graph Context", ALWAYS recompute
     // via build_task_graph_context (so archived rules / new rules are reflected).
     // If cached does NOT start with that header (synthetic test fixture), keep it.
+    let candidates = tokio::sync::OnceCell::new();
     for (i, m) in tasks.iter().enumerate() {
         if include_prompt_injection && gate::task_status(m) == Status::InProgress {
             let expected_goal = format!("| Goal: {}\n", m.payload.content);
@@ -9876,8 +9907,13 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
                 .await
                 .map(|(_task, vec)| vec)
                 .unwrap_or_default();
-            let (_hits, prompt) =
-                build_task_graph_context(&store, &namespace, &m.id, &vector, &m.payload).await;
+            let candidates = candidates
+                .get_or_init(|| GoldenRuleCandidates::read(&store, &namespace))
+                .await;
+            let (_hits, prompt) = build_task_graph_context(
+                &store, &namespace, &m.id, &vector, &m.payload, candidates,
+            )
+            .await;
             if let Some(obj) = summaries[i].as_object_mut() {
                 obj.insert("subagent_prompt_injection".to_string(), json!(prompt));
             }
@@ -33595,7 +33631,7 @@ exit 0
             metadata: json!({}),
         };
         let (ctx, prompt) =
-            build_task_graph_context(&store, "probe", "task-1", &[0.0f32; 4], &payload).await;
+            build_context_reading_rules(&store, "probe", "task-1", &[0.0f32; 4], &payload).await;
 
         let obj = ctx
             .as_object()
@@ -33715,7 +33751,7 @@ exit 0
         let pinned = json!({"pinned": true});
         seed("golden", "rule", "g".repeat(10), pinned.clone()).await;
         let (_ctx, prompt) =
-            build_task_graph_context(&store, "probe", "task-1", &[0.0f32; 4], &payload).await;
+            build_context_reading_rules(&store, "probe", "task-1", &[0.0f32; 4], &payload).await;
         for part in [code_row, TASK_BLOCK_BRIDGES_HEADER, background] {
             assert!(prompt.contains(part), "{prompt}");
         }
@@ -33741,7 +33777,8 @@ exit 0
             let note = left_out_line(rows, !bridges_stay, !background_stays).unwrap();
             seed("golden", "rule", "g".repeat(len), pinned.clone()).await;
             let (built, prompt) =
-                build_task_graph_context(&store, "probe", "task-1", &[0.0f32; 4], &payload).await;
+                build_context_reading_rules(&store, "probe", "task-1", &[0.0f32; 4], &payload)
+                    .await;
             assert!(!prompt.contains(code_row), "{prompt}");
             let notes: Vec<&str> = prompt
                 .lines()
@@ -33904,7 +33941,7 @@ exit 0
             metadata: json!({}),
         };
         let (ctx, prompt) =
-            build_task_graph_context(&store, "probe", "task-1", &[0.1f32; 4], &payload).await;
+            build_context_reading_rules(&store, "probe", "task-1", &[0.1f32; 4], &payload).await;
 
         assert!(
             prompt.contains("bf710e0e-a4b5-41cc-a8d7-e25fb14b12f8")
@@ -33978,7 +34015,7 @@ exit 0
             metadata: json!({}),
         };
         let (ctx, _prompt) =
-            build_task_graph_context(&store, "probe", "task-1", &[0.0f32; 4], &payload).await;
+            build_context_reading_rules(&store, "probe", "task-1", &[0.0f32; 4], &payload).await;
         let edges = ctx["related_edges"]
             .as_array()
             .expect("related_edges array");
@@ -34029,7 +34066,7 @@ exit 0
             metadata: json!({}),
         };
         let (ctx, _prompt) =
-            build_task_graph_context(&store, "probe", "task-1", &[0.1f32; 4], &payload).await;
+            build_context_reading_rules(&store, "probe", "task-1", &[0.1f32; 4], &payload).await;
         let golden = ctx["golden_rules"].as_array().expect("golden_rules array");
         assert!(!golden.is_empty(), "at least one rule shown");
         assert!(golden.len() < 3, "one rule must be deferred: {golden:?}");
@@ -34090,7 +34127,7 @@ exit 0
             metadata: json!({}),
         };
         let (ctx, prompt) =
-            build_task_graph_context(&store, "probe", "task-1", &[0.1f32; 4], &payload).await;
+            build_context_reading_rules(&store, "probe", "task-1", &[0.1f32; 4], &payload).await;
         let golden = ctx["golden_rules"].as_array().expect("golden_rules array");
         let golden_ids: Vec<&str> = golden.iter().filter_map(|g| g["id"].as_str()).collect();
         assert_eq!(
@@ -34161,7 +34198,7 @@ exit 0
             metadata: json!({}),
         };
         let (ctx, _prompt) =
-            build_task_graph_context(&store, "probe", "task-1", &[0.1f32; 4], &payload).await;
+            build_context_reading_rules(&store, "probe", "task-1", &[0.1f32; 4], &payload).await;
         let golden = ctx["golden_rules"].as_array().expect("golden_rules array");
         let ids: Vec<&str> = golden.iter().filter_map(|g| g["id"].as_str()).collect();
         assert!(
@@ -34214,7 +34251,7 @@ exit 0
             metadata: json!({}),
         };
         let (ctx, _prompt) =
-            build_task_graph_context(&store, "probe", "task-1", &[0.1f32; 4], &payload).await;
+            build_context_reading_rules(&store, "probe", "task-1", &[0.1f32; 4], &payload).await;
         let golden = ctx["golden_rules"].as_array().expect("golden_rules array");
         let shown: Vec<String> = golden
             .iter()
@@ -34316,6 +34353,7 @@ exit 0
             &[0.1f32; 4],
             &payload,
             None,
+            &GoldenRuleCandidates::read(&store, "probe").await,
         )
         .await;
         let first_ids = shown_ids(&first);
@@ -34344,6 +34382,7 @@ exit 0
             &[0.1f32; 4],
             &payload,
             Some((&ledger, &scope)),
+            &GoldenRuleCandidates::read(&store, "probe").await,
         )
         .await;
         let second_ids = shown_ids(&second);
@@ -34418,6 +34457,7 @@ exit 0
                 &[0.1f32; 4],
                 &payload,
                 Some((&ledger, &scope)),
+                &GoldenRuleCandidates::read(&store, "probe").await,
             )
             .await;
             let shown = ctx["golden_rules"].as_array().unwrap().len();
@@ -34865,6 +34905,7 @@ exit 0
             &[0.1f32; 4],
             &payload,
             None,
+            &GoldenRuleCandidates::read(&store, "probe").await,
         )
         .await;
         let first_ids = shown_ids(&first);
@@ -34887,6 +34928,7 @@ exit 0
             &[0.1f32; 4],
             &payload,
             Some((&ledger, &scope)),
+            &GoldenRuleCandidates::read(&store, "probe").await,
         )
         .await;
         let keys2 = leave_out_delivered(&mut second, true, &ledger, &scope);
@@ -34960,6 +35002,7 @@ exit 0
             &[0.1f32; 4],
             &payload,
             None,
+            &GoldenRuleCandidates::read(&store, "probe").await,
         )
         .await;
         let first_ids = shown_ids(&first);
@@ -34988,6 +35031,7 @@ exit 0
             &[0.1f32; 4],
             &payload,
             Some((&ledger, &scope)),
+            &GoldenRuleCandidates::read(&store, "probe").await,
         )
         .await;
         let second_ids = shown_ids(&second);
@@ -35781,7 +35825,7 @@ exit 0
             metadata: json!({}),
         };
         let (ctx, prompt) =
-            build_task_graph_context(&store, "probe", "task-1", &[0.5f32; 4], &payload).await;
+            build_context_reading_rules(&store, "probe", "task-1", &[0.5f32; 4], &payload).await;
         assert!(
             prompt.chars().count() <= 3500,
             "prompt too long: {}",
@@ -35834,7 +35878,8 @@ exit 0
             metadata: json!({}),
         };
         let (ctx, prompt) =
-            build_task_graph_context(&store, "probe", "task-bound", &[0.5f32; 4], &payload).await;
+            build_context_reading_rules(&store, "probe", "task-bound", &[0.5f32; 4], &payload)
+                .await;
         assert!(!prompt.contains(&"G".repeat(241)), "the goal is cut");
         assert!(prompt.chars().count() > 3500, "{prompt}");
         for (i, id) in ids.iter().enumerate() {
@@ -35893,7 +35938,7 @@ exit 0
         };
         let logs = crate::util::CapturedLogs::default();
         let guard = tracing::dispatcher::set_default(&logs.warn_dispatch());
-        let (ctx, prompt) = build_task_graph_context(
+        let (ctx, prompt) = build_context_reading_rules(
             &store,
             "OnceNs",
             "task-pathological",
@@ -35976,7 +36021,8 @@ exit 0
                 let pinned = json!({"pinned": true});
                 seed_once(&store, "golden", "rule", &"g".repeat(len), pinned).await;
                 let (ctx, prompt) =
-                    build_task_graph_context(&store, "OnceNs", "task-1", &[0.5f32; 4], &task).await;
+                    build_context_reading_rules(&store, "OnceNs", "task-1", &[0.5f32; 4], &task)
+                        .await;
                 let items = ctx["items"].as_array().unwrap();
                 assert_eq!(items.len(), 4, "{ctx}");
                 let ranked: Vec<String> = items
@@ -36534,7 +36580,8 @@ exit 0
     /// regression tests: `list` starts failing once the row named by
     /// `arm_list_failure_on_upsert` is upserted, `get` always fails for
     /// `fail_get_id`, and `list_namespaces` fails outright when
-    /// `fail_namespaces` is set. Everything else delegates.
+    /// `fail_namespaces` is set. `golden_reads` counts the reads of the global
+    /// Golden Rule rows. Everything else delegates.
     struct FaultStore {
         inner: Arc<dyn VectorStore>,
         arm_list_failure_on_upsert: Option<String>,
@@ -36543,6 +36590,7 @@ exit 0
         fail_list: bool,
         fail_get_id: Option<String>,
         fail_namespaces: bool,
+        golden_reads: std::sync::atomic::AtomicUsize,
         /// Clears this session's context while the namespaces are read.
         clear_on_namespaces: Option<(
             crate::context::delivered::DeliveredLedger,
@@ -36560,6 +36608,7 @@ exit 0
                 fail_list: false,
                 fail_get_id: None,
                 fail_namespaces: false,
+                golden_reads: std::sync::atomic::AtomicUsize::new(0),
                 clear_on_namespaces: None,
             }
         }
@@ -36623,6 +36672,19 @@ exit 0
                 anyhow::bail!("injected list failure");
             }
             self.inner.list(namespace, user_id, memory_type).await
+        }
+        async fn list_with_unreadable(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<crate::traits::ListedRows> {
+            if namespace == "global" {
+                self.golden_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(crate::traits::ListedRows {
+                rows: self.list(namespace, None, None).await?,
+                ..Default::default()
+            })
         }
         async fn commit_action_batch(
             &self,
@@ -38641,6 +38703,105 @@ exit 0
             !rules.iter().any(|id| id.starts_with("broken")),
             "{rules:?}"
         );
-        assert_hits(&reply, "open-fact", &["broken-rule", "broken-fact"]);
+        assert_hits(&reply, "open-fact", &["broken-fact", "broken-rule"]);
+    }
+
+    #[tokio::test]
+    async fn each_operation_reads_the_rule_candidates_once() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let fault = Arc::new(FaultStore::new(store_with_rules().await));
+        let store: Arc<dyn VectorStore> = fault.clone();
+        let root = git_checkout();
+        let reads = || {
+            fault
+                .golden_reads
+                .swap(0, std::sync::atomic::Ordering::SeqCst)
+        };
+        let update = |id: &str, extra: Value| {
+            let mut args = json!({ "namespace": "MyProj", "id": id, "session_id": "s1" });
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            handle_task_update(args, emb(), store.clone())
+        };
+        let list = |with_prompts: bool| {
+            let args = json!({
+                "namespace": "MyProj", "include_prompt_injection": with_prompts,
+            });
+            handle_task_list(args, store.clone())
+        };
+        // Compared as one list, so a wrong count does not hide the others.
+        let mut counts = Vec::new();
+
+        reads();
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        counts.push(("create", reads()));
+        claim_from(&store, &id, "s1", root.path()).await;
+        counts.push(("first claim", reads()));
+        assert!(stored_session(root.path())["golden_rules"].is_array());
+        let repeat = claim_from(&store, &id, "s1", root.path()).await;
+        counts.push(("repeat claim", reads()));
+        assert!(repeat.contains("already claimed"), "{repeat}");
+
+        let note = "Next: run the parser tests";
+        let renamed = update(&id, json!({ "title": "the real work", "note": note })).await;
+        counts.push(("rename with a note", reads()));
+        assert!(renamed.contains("the real work"), "{renamed}");
+        let file = stored_session(root.path());
+        assert_eq!(file["handoff_note"], json!(note), "{file}");
+        let prioritized = reply_json(&update(&id, json!({ "priority": 1 })).await);
+        counts.push(("priority", reads()));
+        assert_eq!(prioritized["id"], json!(id), "{prioritized}");
+
+        for (title, session) in [("second task", "s2"), ("third task", "s3")] {
+            let id = create_task(&store, "MyProj", title, 2).await;
+            claim_from(&store, &id, session, root.path()).await;
+        }
+        reads();
+        let listed = reply_json(&list(true).await);
+        counts.push(("listing", reads()));
+        for i in 0..3 {
+            let prompt = &listed["tasks"][i]["subagent_prompt_injection"];
+            assert_eq!(rules_in(&prompt.to_string()), OPEN_RULES, "{listed}");
+        }
+        list(false).await;
+        counts.push(("listing without prompts", reads()));
+
+        assert_eq!(
+            counts,
+            [
+                ("create", 1),
+                ("first claim", 1),
+                ("repeat claim", 1),
+                ("rename with a note", 1),
+                ("priority", 0),
+                ("listing", 1),
+                ("listing without prompts", 0),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rename_with_a_note_keeps_the_files_rules_when_they_cannot_be_read() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_rules().await;
+        let root = git_checkout();
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_from(&store, &id, "s1", root.path()).await;
+        let before = stored_session(root.path())["golden_rules"].clone();
+        assert_eq!(rules_in(&before.to_string()), OPEN_RULES, "{before}");
+
+        let mut fault = FaultStore::new(store.clone());
+        fault.fail_list = true;
+        let args = json!({
+            "namespace": "MyProj", "id": id, "session_id": "s1",
+            "title": "the real work", "note": "Next: run the parser tests",
+        });
+        let updated = reply_json(&handle_task_update(args, emb(), Arc::new(fault)).await);
+        assert_eq!(updated["id"], json!(id), "{updated}");
+        let (_, row) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(row.content, "the real work");
+        let file = stored_session(root.path());
+        assert_eq!(file["golden_rules"], before, "{file}");
     }
 }

@@ -34291,9 +34291,14 @@ mod context_plan_tests {
                 "worktree": proj_root_str,
             } }),
         );
-        let (_hits, cached) =
-            crate::task::build_task_graph_context(&store, "probe", "probe-t1", &[0.1f32; 4], &task)
-                .await;
+        let (_hits, cached) = crate::task::build_context_reading_rules(
+            &store,
+            "probe",
+            "probe-t1",
+            &[0.1f32; 4],
+            &task,
+        )
+        .await;
         for id in [
             "rule-old-deploy",
             "rule-old-release",
