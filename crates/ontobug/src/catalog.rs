@@ -52,6 +52,18 @@ pub struct AddOptions {
     pub inactive: bool,
 }
 
+/// One schema document to load through [`Catalog::add_on`]: the graph, its
+/// bytes, and the projection scope the write is confined to. The connection
+/// stays a separate argument because it is the transaction, not the request.
+pub struct AddOnRequest<'a> {
+    pub role: SchemaRole,
+    pub graph: GraphNameRef<'a>,
+    pub document: &'a [u8],
+    pub format: RdfFormat,
+    pub options: &'a AddOptions,
+    pub scope: &'a crate::ladybug::NamespaceProjectionScope,
+}
+
 /// How [`Catalog::validate`] picks shapes and data.
 #[derive(Debug, Clone)]
 pub struct ValidateOptions {
@@ -319,17 +331,19 @@ impl Catalog {
             .collect())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn add_on(
         &self,
         conn: &lbug::Connection<'_>,
-        role: SchemaRole,
-        graph: GraphNameRef<'_>,
-        document: &[u8],
-        format: RdfFormat,
-        options: &AddOptions,
-        scope: &crate::ladybug::NamespaceProjectionScope,
+        request: AddOnRequest<'_>,
     ) -> Result<SchemaGraph> {
+        let AddOnRequest {
+            role,
+            graph,
+            document,
+            format,
+            options,
+            scope,
+        } = request;
         reject_blank_graph(graph)?;
         // parse before mutating
         let items: Vec<(String, Triple)> = parse_document(graph, document, format)?

@@ -61,7 +61,6 @@ pub struct MemoryPayload {
 
 /// One row of the task ledger as the executive port sees it: the task's id and
 /// its stored payload, without the surrounding vector or evidence paths.
-#[allow(dead_code)] // Public kernel port row type; only test targets construct it directly today.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskSummaryRow {
     pub id: String,
@@ -71,7 +70,6 @@ pub struct TaskSummaryRow {
 /// Read-side task ledger surface (spec §3.1). Separate from `VectorStore` so
 /// the central kernel's executive port can read tasks and count extractions
 /// without reaching into the concrete `LadybugStore`.
-#[allow(dead_code)] // Public kernel port trait; production reaches it through the concrete store today.
 #[async_trait]
 pub trait TaskStore: Send + Sync {
     /// Load one task row's payload by id, or `None` when it does not exist.
@@ -258,6 +256,21 @@ pub struct DomainSearchOutcome {
     pub incomplete: bool,
 }
 
+/// The request one domain-filtered search carries. Borrowed so a caller keeps
+/// ownership of the vector and the domain keys, and grouped so the store port
+/// stays readable as it grows.
+#[derive(Debug)]
+pub struct DomainSearchRequest<'a> {
+    pub namespace: &'a str,
+    pub vector: Vec<f32>,
+    pub limit: usize,
+    pub include_tasks: bool,
+    pub include_archived: bool,
+    pub domains: &'a [String],
+    pub query_text: Option<&'a str>,
+    pub exact: bool,
+}
+
 /// The outcome of an in-house lexical search.
 ///
 /// `incomplete` and `next_offset` were added to make bounded scans honest.
@@ -281,8 +294,6 @@ pub struct LexicalSearchOutcome {
     /// `snapshot` token plus `offset`, which freezes page boundaries against
     /// concurrent writes and never advances past a candidate the caller did
     /// not receive.
-    #[allow(dead_code)]
-    // Diagnostic field on the public outcome; continuation uses the snapshot token.
     pub next_offset: usize,
 }
 
@@ -297,6 +308,20 @@ impl LexicalSearchOutcome {
             next_offset: 0,
         }
     }
+}
+
+/// The request one in-house lexical search carries. Borrowed so the caller
+/// keeps ownership of the query, the domain keys and the principal.
+#[derive(Debug)]
+pub struct LexicalSearchRequest<'a> {
+    pub namespace: &'a str,
+    pub query: &'a str,
+    pub limit: usize,
+    pub include_tasks: bool,
+    pub include_archived: bool,
+    pub domains: &'a [String],
+    pub principal: &'a str,
+    pub fuzzy_max_distance: usize,
 }
 
 /// What an attempt to move a memory between namespaces found.
@@ -491,6 +516,14 @@ pub trait VectorStore: Send + Sync + AsAny {
     /// Access store-specific intake capabilities without downcasting to a
     /// concrete type. Returns `None` for stores that do not support intake.
     fn as_intake_store(&self) -> Option<&dyn IntakeStore> {
+        None
+    }
+
+    /// The task-ledger port when this store implements one. Callers that need
+    /// task rows read them through this port instead of listing a namespace
+    /// and filtering by memory type themselves; `None` keeps a store without
+    /// a task ledger on its ordinary `list` path.
+    fn task_store(&self) -> Option<&dyn TaskStore> {
         None
     }
 
@@ -747,7 +780,6 @@ pub trait VectorStore: Send + Sync + AsAny {
     /// requires it again in rollback: a generation number can be restored by a
     /// later publisher, so the number alone cannot distinguish that ABA replay
     /// from the publication the rollback belongs to.
-    #[allow(dead_code)]
     async fn publication_version(&self, _namespace: &str, _source_key: &str) -> Result<u64> {
         Ok(0)
     }
@@ -1042,21 +1074,18 @@ pub trait VectorStore: Send + Sync + AsAny {
 
     /// Search with an optional domain key set. The default implementation ignores
     /// the key set and reports `Vector`, so a store that cannot filter stays honest.
-    // Public store-trait signature: grouping parameters would break every backend.
-    #[allow(clippy::too_many_arguments)]
     async fn search_with_domain(
         &self,
-        namespace: &str,
-        vector: Vec<f32>,
-        limit: usize,
-        include_tasks: bool,
-        include_archived: bool,
-        _domains: &[String],
-        _query_text: Option<&str>,
-        _exact: bool,
+        request: DomainSearchRequest<'_>,
     ) -> Result<DomainSearchOutcome> {
         let results = self
-            .search(namespace, vector, limit, include_tasks, include_archived)
+            .search(
+                request.namespace,
+                request.vector,
+                request.limit,
+                request.include_tasks,
+                request.include_archived,
+            )
             .await?;
         Ok(DomainSearchOutcome {
             results,
@@ -1070,18 +1099,9 @@ pub trait VectorStore: Send + Sync + AsAny {
     /// The default implementation refuses instead of returning an empty list:
     /// a backend that cannot do lexical search must not look like a namespace
     /// with no matching memories.
-    // Public store-trait signature: grouping parameters would break every backend.
-    #[allow(clippy::too_many_arguments)]
     async fn search_lexical(
         &self,
-        _namespace: &str,
-        _query: &str,
-        _limit: usize,
-        _include_tasks: bool,
-        _include_archived: bool,
-        _domains: &[String],
-        _principal: &str,
-        _fuzzy_max_distance: usize,
+        _request: LexicalSearchRequest<'_>,
     ) -> Result<LexicalSearchOutcome> {
         anyhow::bail!("lexical-inhouse search is not supported by this store")
     }
@@ -1130,6 +1150,35 @@ pub trait VectorStore: Send + Sync + AsAny {
     }
 }
 
+/// The request one file-scoped graph read carries: which node to resolve and
+/// which rows to drop before the limit is applied.
+#[derive(Debug)]
+pub struct MemoriesForFileRequest<'a> {
+    pub namespace: &'a str,
+    pub source: Option<&'a str>,
+    pub path: &'a str,
+    pub symbol: Option<&'a str>,
+    pub include_ancestors: bool,
+    pub memory_types: &'a [String],
+    pub exclude_ids: &'a [String],
+    pub limit: usize,
+}
+
+/// The request one bounded graph traversal carries: seed, relation and type
+/// filters, page controls, and the cross-namespace boundary policy.
+#[derive(Debug)]
+pub struct RelatedRequest<'a> {
+    pub namespace: &'a str,
+    pub seed: &'a str,
+    pub relations: &'a [String],
+    pub direction: RelatedDirection,
+    pub max_hops: usize,
+    pub memory_types: &'a [String],
+    pub limit: usize,
+    pub cursor: Option<&'a RelatedCursor>,
+    pub cross_namespace: &'a crate::graph_read::traversal::CrossNamespacePolicy,
+}
+
 /// Graph-read capability, exposed beside `VectorStore` rather than folded into
 /// it (spec §4.6): file nodes carry a zero vector, so any backend that only
 /// knows vector search cannot answer these and must say so. A backend that
@@ -1148,18 +1197,9 @@ pub trait GraphRead: Send + Sync {
     /// `MAX_LIMIT` by the implementation. `exclude_ids` names memory ids to
     /// drop, and is applied *before* `limit` so an excluded hit never crowds
     /// out a live one.
-    // Public store-trait signature: grouping parameters would break every backend.
-    #[allow(clippy::too_many_arguments)]
     async fn memories_for_file(
         &self,
-        namespace: &str,
-        source: Option<&str>,
-        path: &str,
-        symbol: Option<&str>,
-        include_ancestors: bool,
-        memory_types: &[String],
-        exclude_ids: &[String],
-        limit: usize,
+        request: MemoriesForFileRequest<'_>,
     ) -> Result<Vec<MemoryHit>>;
 
     /// Bounded 1–2 hop traversal from a seed node (spec §4.2). `relations`
@@ -1171,20 +1211,7 @@ pub trait GraphRead: Send + Sync {
     /// the boundary policy: same-namespace hops are always allowed, and a
     /// cross-namespace hop requires an explicit opt-in (plus an optional
     /// target allowlist).
-    // Public store-trait signature: grouping parameters would break every backend.
-    #[allow(clippy::too_many_arguments)]
-    async fn related(
-        &self,
-        namespace: &str,
-        seed: &str,
-        relations: &[String],
-        direction: RelatedDirection,
-        max_hops: usize,
-        memory_types: &[String],
-        limit: usize,
-        cursor: Option<&RelatedCursor>,
-        cross_namespace: &crate::graph_read::traversal::CrossNamespacePolicy,
-    ) -> Result<RelatedResult>;
+    async fn related(&self, request: RelatedRequest<'_>) -> Result<RelatedResult>;
 }
 
 /// Trait for durable task intake ledger operations (PQTH).

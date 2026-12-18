@@ -4126,12 +4126,14 @@ mod tests {
         let _entry = catalog
             .add_on(
                 &conn,
-                crate::registry::SchemaRole::Ontology,
-                graph,
-                doc,
-                oxrdfio::RdfFormat::Turtle,
-                &crate::AddOptions::default(),
-                &scope,
+                crate::AddOnRequest {
+                    role: crate::registry::SchemaRole::Ontology,
+                    graph,
+                    document: doc,
+                    format: oxrdfio::RdfFormat::Turtle,
+                    options: &crate::AddOptions::default(),
+                    scope: &scope,
+                },
             )
             .unwrap();
         let projected = catalog
@@ -4165,12 +4167,14 @@ mod tests {
         catalog
             .add_on(
                 &conn,
-                crate::registry::SchemaRole::Ontology,
-                base,
-                base_doc,
-                oxrdfio::RdfFormat::Turtle,
-                &crate::AddOptions::default(),
-                &scope,
+                crate::AddOnRequest {
+                    role: crate::registry::SchemaRole::Ontology,
+                    graph: base,
+                    document: base_doc,
+                    format: oxrdfio::RdfFormat::Turtle,
+                    options: &crate::AddOptions::default(),
+                    scope: &scope,
+                },
             )
             .unwrap();
         let child = oxrdf::GraphNameRef::NamedNode(
@@ -4186,12 +4190,14 @@ mod tests {
         catalog
             .add_on(
                 &conn,
-                crate::registry::SchemaRole::Ontology,
-                child,
-                child_doc,
-                oxrdfio::RdfFormat::Turtle,
-                &opts,
-                &scope,
+                crate::AddOnRequest {
+                    role: crate::registry::SchemaRole::Ontology,
+                    graph: child,
+                    document: child_doc,
+                    format: oxrdfio::RdfFormat::Turtle,
+                    options: &opts,
+                    scope: &scope,
+                },
             )
             .unwrap();
         let target = oxrdf::GraphNameRef::NamedNode(
@@ -4235,23 +4241,27 @@ mod tests {
         catalog
             .add_on(
                 &conn,
-                crate::registry::SchemaRole::Ontology,
-                ga,
-                doc,
-                oxrdfio::RdfFormat::Turtle,
-                &crate::AddOptions::default(),
-                &scope_a,
+                crate::AddOnRequest {
+                    role: crate::registry::SchemaRole::Ontology,
+                    graph: ga,
+                    document: doc,
+                    format: oxrdfio::RdfFormat::Turtle,
+                    options: &crate::AddOptions::default(),
+                    scope: &scope_a,
+                },
             )
             .unwrap();
         catalog
             .add_on(
                 &conn,
-                crate::registry::SchemaRole::Ontology,
-                gb,
-                doc,
-                oxrdfio::RdfFormat::Turtle,
-                &crate::AddOptions::default(),
-                &scope_b,
+                crate::AddOnRequest {
+                    role: crate::registry::SchemaRole::Ontology,
+                    graph: gb,
+                    document: doc,
+                    format: oxrdfio::RdfFormat::Turtle,
+                    options: &crate::AddOptions::default(),
+                    scope: &scope_b,
+                },
             )
             .unwrap();
         catalog.drop_graph_on(&conn, ga, &scope_a).unwrap();
@@ -4322,12 +4332,14 @@ ex:PersonShape a sh:NodeShape ;
         let entry = catalog
             .add_on(
                 &conn,
-                crate::registry::SchemaRole::Shacl,
-                graph,
-                doc,
-                oxrdfio::RdfFormat::Turtle,
-                &crate::AddOptions::default(),
-                &scope_a,
+                crate::AddOnRequest {
+                    role: crate::registry::SchemaRole::Shacl,
+                    graph,
+                    document: doc,
+                    format: oxrdfio::RdfFormat::Turtle,
+                    options: &crate::AddOptions::default(),
+                    scope: &scope_a,
+                },
             )
             .unwrap();
         assert_eq!(entry.role, crate::registry::SchemaRole::Shacl);
@@ -4380,12 +4392,14 @@ ex:PersonShape a sh:NodeShape ;
             catalog
                 .add_on(
                     &conn,
-                    crate::registry::SchemaRole::Ontology,
-                    graph,
-                    doc,
-                    oxrdfio::RdfFormat::Turtle,
-                    &crate::AddOptions::default(),
-                    &scope,
+                    crate::AddOnRequest {
+                        role: crate::registry::SchemaRole::Ontology,
+                        graph,
+                        document: doc,
+                        format: oxrdfio::RdfFormat::Turtle,
+                        options: &crate::AddOptions::default(),
+                        scope: &scope,
+                    },
                 )
                 .unwrap();
             let rows = catalog

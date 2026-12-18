@@ -788,7 +788,16 @@ async fn evaluate_custom_insight(
                     .downcast_ref::<crate::store::LadybugStore>()
                 {
                     if let Ok(hits) = ls
-                        .search_lexical(namespace, &def.query, 500, false, false, &[], "admin", 0)
+                        .search_lexical(crate::traits::LexicalSearchRequest {
+                            namespace,
+                            query: &def.query,
+                            limit: 500,
+                            include_tasks: false,
+                            include_archived: false,
+                            domains: &[],
+                            principal: "admin",
+                            fuzzy_max_distance: 0,
+                        })
                         .await
                     {
                         for hit in hits.results {
@@ -963,19 +972,37 @@ async fn evaluate_custom_insight(
     }
 }
 
-async fn build_series_report(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    name: &str,
-    title: &str,
+/// Everything one insight series is built from beyond the store and
+/// namespace: its identity, the rows it evaluates, and its bitemporal window.
+#[derive(Clone, Copy)]
+struct SeriesRequest<'a> {
+    name: &'a str,
+    title: &'a str,
     builtin: bool,
-    custom_def: Option<&InsightDefinition>,
-    visible_rows: &[SearchResult],
-    prefix_forms: &[String],
+    custom_def: Option<&'a InsightDefinition>,
+    visible_rows: &'a [SearchResult],
+    prefix_forms: &'a [String],
     from_ts: Option<i64>,
     to_ts: Option<i64>,
     backfill_points: Option<usize>,
+}
+
+async fn build_series_report(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    request: &SeriesRequest<'_>,
 ) -> InsightSeriesReport {
+    let SeriesRequest {
+        name,
+        title,
+        builtin,
+        custom_def,
+        visible_rows,
+        prefix_forms,
+        from_ts,
+        to_ts,
+        backfill_points,
+    } = *request;
     let (current_value, top_offenders) = evaluate_insight_value(
         store,
         namespace,
@@ -1037,7 +1064,9 @@ async fn build_series_report(
             let span = t_ts - f_ts;
             for i in 0..steps {
                 let step_ts = f_ts + ((span * (i as i64)) / ((steps - 1) as i64));
-                if !points_by_ts.contains_key(&step_ts) {
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    points_by_ts.entry(step_ts)
+                {
                     let (val, _) = evaluate_insight_value(
                         store,
                         namespace,
@@ -1048,14 +1077,11 @@ async fn build_series_report(
                         Some(step_ts),
                     )
                     .await;
-                    points_by_ts.insert(
-                        step_ts,
-                        InsightPoint {
-                            ts: step_ts,
-                            generation: None,
-                            value: val,
-                        },
-                    );
+                    entry.insert(InsightPoint {
+                        ts: step_ts,
+                        generation: None,
+                        value: val,
+                    });
                 }
             }
         }
@@ -1257,15 +1283,17 @@ pub async fn execute_insights(
             let report = build_series_report(
                 store,
                 &namespace,
-                &saved.name,
-                &saved.title,
-                false,
-                Some(&saved),
-                &visible_rows,
-                &prefix_forms,
-                request.from_ts,
-                request.to_ts,
-                request.backfill_points,
+                &SeriesRequest {
+                    name: &saved.name,
+                    title: &saved.title,
+                    builtin: false,
+                    custom_def: Some(&saved),
+                    visible_rows: &visible_rows,
+                    prefix_forms: &prefix_forms,
+                    from_ts: request.from_ts,
+                    to_ts: request.to_ts,
+                    backfill_points: request.backfill_points,
+                },
             )
             .await;
             Ok(InsightsResponse {
@@ -1313,15 +1341,17 @@ pub async fn execute_insights(
                 let report = build_series_report(
                     store,
                     &namespace,
-                    slug,
-                    title,
-                    true,
-                    None,
-                    &visible_rows,
-                    &no_prefix_forms,
-                    request.from_ts,
-                    request.to_ts,
-                    request.backfill_points,
+                    &SeriesRequest {
+                        name: slug,
+                        title,
+                        builtin: true,
+                        custom_def: None,
+                        visible_rows: &visible_rows,
+                        prefix_forms: &no_prefix_forms,
+                        from_ts: request.from_ts,
+                        to_ts: request.to_ts,
+                        backfill_points: request.backfill_points,
+                    },
                 )
                 .await;
                 series.push(report);
@@ -1341,15 +1371,17 @@ pub async fn execute_insights(
                 let report = build_series_report(
                     store,
                     &namespace,
-                    &def.name,
-                    &def.title,
-                    false,
-                    Some(def),
-                    &visible_rows,
-                    &prefix_forms,
-                    request.from_ts,
-                    request.to_ts,
-                    request.backfill_points,
+                    &SeriesRequest {
+                        name: &def.name,
+                        title: &def.title,
+                        builtin: false,
+                        custom_def: Some(def),
+                        visible_rows: &visible_rows,
+                        prefix_forms: &prefix_forms,
+                        from_ts: request.from_ts,
+                        to_ts: request.to_ts,
+                        backfill_points: request.backfill_points,
+                    },
                 )
                 .await;
                 series.push(report);

@@ -2140,11 +2140,28 @@ pub async fn ingest_directory(
     };
     let source_identity_json = serde_json::to_value(&source_identity)?;
 
-    // Previous active generation for this source (for incremental carry-forward).
-    let prev_gen = vector_store
-        .active_generation(namespace, &source_key)
-        .await
-        .unwrap_or(0);
+    // Previous active generation and publication stamp for this source (for
+    // incremental carry-forward and rollback binding), read from one
+    // row-pinned snapshot so the pair cannot straddle a concurrent
+    // publication. The first flip binds to this stamp before staging, so a
+    // concurrent publication that landed after the snapshot cannot be
+    // overwritten by a stale publisher, and a rollback can name the exact
+    // transition it undoes. Stores without generations or versioning answer
+    // absent/0, which keeps the generation-only contract.
+    let snapshot = match vector_store.active_generation_snapshot(namespace).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(
+                "could not read active-generation snapshot for namespace '{namespace}': {e}"
+            );
+            Vec::new()
+        }
+    };
+    let (prev_gen, prev_publication_version) = snapshot
+        .into_iter()
+        .find(|(key, _, _)| key == &source_key)
+        .map(|(_, generation, version)| (generation, version))
+        .unwrap_or((0, 0));
 
     // Build prev_file_map: node_path -> file_sha256 for files in prev gen.
     let mut prev_file_map: std::collections::HashMap<String, String> =
@@ -2784,7 +2801,7 @@ pub async fn ingest_directory(
             namespace,
             &source_key,
             expected,
-            0,
+            prev_publication_version,
             generation,
             true,
             prev_gen,
@@ -2820,12 +2837,20 @@ pub async fn ingest_directory(
                 let mut note: String;
                 match vector_store.active_generation(namespace, &source_key).await {
                     Ok(active) if active == generation => {
+                        // The flip committed before the error: bind the
+                        // restore to the pointer's current stamp. If reading
+                        // the stamp fails, the CAS guard still fails closed on
+                        // any mismatch with the captured pre-staging version.
+                        let restore_version = vector_store
+                            .publication_version(namespace, &source_key)
+                            .await
+                            .unwrap_or(prev_publication_version + 1);
                         match publish_for_ingest(
                             &vector_store,
                             namespace,
                             &source_key,
                             generation,
-                            0,
+                            restore_version,
                             prev_gen,
                             true,
                             generation,
@@ -4113,16 +4138,16 @@ mod tests {
             let source = source_key_for(root);
             async move {
                 let hits = ladybug
-                    .memories_for_file(
-                        "ns",
-                        Some(&source),
-                        "src/hello.rs",
-                        None,
-                        false,
-                        &[],
-                        &[],
-                        20,
-                    )
+                    .memories_for_file(crate::traits::MemoriesForFileRequest {
+                        namespace: "ns",
+                        source: Some(&source),
+                        path: "src/hello.rs",
+                        symbol: None,
+                        include_ancestors: false,
+                        memory_types: &[],
+                        exclude_ids: &[],
+                        limit: 20,
+                    })
                     .await
                     .expect("graph read succeeds");
                 hits.into_iter()
@@ -4191,16 +4216,16 @@ mod tests {
             let source = source_key_for(root);
             async move {
                 ladybug
-                    .memories_for_file(
-                        "ns",
-                        Some(&source),
-                        "src/hello.rs",
-                        None,
-                        false,
-                        &[],
-                        &[],
-                        20,
-                    )
+                    .memories_for_file(crate::traits::MemoriesForFileRequest {
+                        namespace: "ns",
+                        source: Some(&source),
+                        path: "src/hello.rs",
+                        symbol: None,
+                        include_ancestors: false,
+                        memory_types: &[],
+                        exclude_ids: &[],
+                        limit: 20,
+                    })
                     .await
                     .expect("graph read succeeds")
                     .into_iter()
@@ -4359,7 +4384,16 @@ mod tests {
         );
 
         let hit = ladybug
-            .memories_for_file("ns", Some(&source), "src/a.rs", None, false, &[], &[], 20)
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "ns",
+                source: Some(&source),
+                path: "src/a.rs",
+                symbol: None,
+                include_ancestors: false,
+                memory_types: &[],
+                exclude_ids: &[],
+                limit: 20,
+            })
             .await
             .expect("graph read succeeds")
             .into_iter()
@@ -4451,16 +4485,16 @@ mod tests {
             let source_a = source_a.clone();
             async move {
                 ladybug
-                    .memories_for_file(
-                        "ns",
-                        Some(&source_a),
-                        "src/only_a.rs",
-                        None,
-                        false,
-                        &[],
-                        &[],
-                        20,
-                    )
+                    .memories_for_file(crate::traits::MemoriesForFileRequest {
+                        namespace: "ns",
+                        source: Some(&source_a),
+                        path: "src/only_a.rs",
+                        symbol: None,
+                        include_ancestors: false,
+                        memory_types: &[],
+                        exclude_ids: &[],
+                        limit: 20,
+                    })
                     .await
                     .expect("graph read succeeds")
                     .into_iter()
@@ -6575,6 +6609,38 @@ use super::x;"#;
                 .await
         }
 
+        async fn publication_version(
+            &self,
+            namespace: &str,
+            source_key: &str,
+        ) -> anyhow::Result<u64> {
+            self.inner.publication_version(namespace, source_key).await
+        }
+
+        async fn publish_generation_cas_versioned(
+            &self,
+            namespace: &str,
+            source_key: &str,
+            expected: u64,
+            expected_version: u64,
+            target: u64,
+            pending: bool,
+        ) -> anyhow::Result<Option<(u64, u64)>> {
+            if self.legacy_publication {
+                anyhow::bail!("this backend has no atomic conditional publication");
+            }
+            self.inner
+                .publish_generation_cas_versioned(
+                    namespace,
+                    source_key,
+                    expected,
+                    expected_version,
+                    target,
+                    pending,
+                )
+                .await
+        }
+
         async fn abort_generation(
             &self,
             namespace: &str,
@@ -6798,6 +6864,35 @@ use super::x;"#;
                 .await
         }
 
+        async fn publication_version(
+            &self,
+            namespace: &str,
+            source_key: &str,
+        ) -> anyhow::Result<u64> {
+            self.inner.publication_version(namespace, source_key).await
+        }
+
+        async fn publish_generation_cas_versioned(
+            &self,
+            namespace: &str,
+            source_key: &str,
+            expected: u64,
+            expected_version: u64,
+            target: u64,
+            pending: bool,
+        ) -> anyhow::Result<Option<(u64, u64)>> {
+            self.inner
+                .publish_generation_cas_versioned(
+                    namespace,
+                    source_key,
+                    expected,
+                    expected_version,
+                    target,
+                    pending,
+                )
+                .await
+        }
+
         async fn abort_generation(
             &self,
             namespace: &str,
@@ -7006,6 +7101,38 @@ use super::x;"#;
             }
             self.inner
                 .publish_generation_cas(namespace, source_key, expected, target, pending)
+                .await
+        }
+
+        async fn publication_version(
+            &self,
+            namespace: &str,
+            source_key: &str,
+        ) -> anyhow::Result<u64> {
+            self.inner.publication_version(namespace, source_key).await
+        }
+
+        async fn publish_generation_cas_versioned(
+            &self,
+            namespace: &str,
+            source_key: &str,
+            expected: u64,
+            expected_version: u64,
+            target: u64,
+            pending: bool,
+        ) -> anyhow::Result<Option<(u64, u64)>> {
+            if target == 1 && self.fail_restore.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("injected rollback restore failure (test double)");
+            }
+            self.inner
+                .publish_generation_cas_versioned(
+                    namespace,
+                    source_key,
+                    expected,
+                    expected_version,
+                    target,
+                    pending,
+                )
                 .await
         }
 

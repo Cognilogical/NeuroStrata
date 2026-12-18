@@ -1513,6 +1513,51 @@ async fn load_task(
     }
 }
 
+/// The task row a caller's id addresses, read without its vector.
+///
+/// Read-only handlers (`task_get`) never write the row back, so the vector
+/// [`load_task`] carries for save paths is dead weight for them. The
+/// task-ledger port answers the payload directly when the store exposes one;
+/// a store without a ledger keeps the ordinary row read. Spellings are tried
+/// in [`crate::server::lookup_effective_row`]'s order: the canonical id this
+/// namespace writes first, then the raw id an older release stored.
+async fn load_task_for_read(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    id: &str,
+) -> Result<(String, MemoryPayload), String> {
+    let canonical = crate::domain::canonicalize_id_for_namespace(id, namespace)
+        .unwrap_or_else(|_| id.to_string());
+    let mut spellings = vec![canonical.clone()];
+    if canonical != id {
+        spellings.push(id.to_string());
+    }
+    for spelling in spellings {
+        let found = match store.task_store() {
+            Some(tasks) => tasks.load_task_row(namespace, &spelling).await,
+            None => store
+                .get(namespace, &spelling)
+                .await
+                .map(|opt| opt.map(|(_, payload)| payload)),
+        }
+        .map_err(|e| format!("Failed to read task '{}': {}", id, e))?;
+        let Some(payload) = found else { continue };
+        if payload.memory_type != "task" {
+            return Err(format!(
+                "ERROR: '{}' is a {} memory, not a task. Task tools only act on memory_type 'task' rows.",
+                spelling, payload.memory_type
+            ));
+        }
+        return Ok((spelling, payload));
+    }
+    Err(format!(
+        "ERROR: no task with id '{}' in namespace '{}'. List the work with neurostrata_task_list; ids look like '{}-xxxx'.",
+        id,
+        namespace,
+        ns_key(namespace)
+    ))
+}
+
 async fn save_task(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -5864,17 +5909,17 @@ pub async fn build_task_graph_context_with_delivery(
                 break;
             }
             match lb
-                .related(
+                .related(crate::traits::RelatedRequest {
                     namespace,
                     seed,
-                    &relations,
-                    crate::graph_read::related::Direction::Both,
-                    1,
-                    &[],
-                    MAX_RELATED_EDGES,
-                    None,
-                    &policy,
-                )
+                    relations: &relations,
+                    direction: crate::graph_read::related::Direction::Both,
+                    max_hops: 1,
+                    memory_types: &[],
+                    limit: MAX_RELATED_EDGES,
+                    cursor: None,
+                    cross_namespace: &policy,
+                })
                 .await
             {
                 Ok(res) => {
@@ -6345,17 +6390,17 @@ async fn synthesize_conceptual_bridges(
         let seed_location = item.get("location").and_then(|v| v.as_str()).unwrap_or("");
         let seed_tokens = feature_tokens(seed_metadata, seed_location);
         if let Ok(result) = ladybug
-            .related(
+            .related(crate::traits::RelatedRequest {
                 namespace,
-                &seed_id,
-                &relations,
-                crate::graph_read::related::Direction::Both,
-                2,
-                &[],
-                50,
-                None,
-                &policy,
-            )
+                seed: &seed_id,
+                relations: &relations,
+                direction: crate::graph_read::related::Direction::Both,
+                max_hops: 2,
+                memory_types: &[],
+                limit: 50,
+                cursor: None,
+                cross_namespace: &policy,
+            })
             .await
         {
             // hop1_ids: the via nodes reached from the seed (frontier depth 0).
@@ -9574,12 +9619,11 @@ pub async fn task_get_with_delivery(
         .get("include_history")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let task = match load_task(&store, &namespace, &id).await {
-        Ok((task, _)) => task,
+    let (id, payload) = match load_task_for_read(&store, &namespace, &id).await {
+        Ok(row) => row,
         Err(e) => return e,
     };
-    let id = task.id.clone();
-    let mut summary = task_summary(&task.id, &task.payload, true);
+    let mut summary = task_summary(&id, &payload, true);
     let notes = summary
         .get("history")
         .and_then(|h| h.as_array())
@@ -9594,12 +9638,9 @@ pub async fn task_get_with_delivery(
         }
         obj.insert("history_count".to_string(), json!(notes.len()));
     }
-    let retired = gate::is_retired(&task.payload.metadata, chrono::Utc::now().timestamp());
-    label_history_row(&mut summary, &task.payload, retired);
-    let lease = claim::view_of(
-        task.payload.metadata.get("task"),
-        chrono::Utc::now().timestamp(),
-    );
+    let retired = gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp());
+    label_history_row(&mut summary, &payload, retired);
+    let lease = claim::view_of(payload.metadata.get("task"), chrono::Utc::now().timestamp());
     let mut reply = json!({ "id": id, "namespace": namespace, "task": summary, "claim": lease });
     add_task_decisions(&mut reply, &store, &namespace, &id).await;
     add_related_rulings(&mut reply, &store, &namespace, &id).await;
@@ -9681,8 +9722,22 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
 
     // Task rows only: the listing and the blocker statuses both read tasks and
     // nothing else, and listing the whole namespace grew the daemon ~100 MB per
-    // call.
-    let memories = match store.list(&namespace, None, Some("task")).await {
+    // call. The task-ledger port performs exactly that read when the store
+    // exposes one; a store without a ledger keeps the typed list.
+    let listed: Result<Vec<SearchResult>, _> = match store.task_store() {
+        Some(tasks) => tasks.list_task_rows(&namespace).await.map(|rows| {
+            rows.into_iter()
+                .map(|row| SearchResult {
+                    id: row.id,
+                    score: 0.0,
+                    payload: row.payload,
+                    evidence: None,
+                })
+                .collect()
+        }),
+        None => store.list(&namespace, None, Some("task")).await,
+    };
+    let memories = match listed {
         Ok(m) => m,
         Err(e) => {
             return format!(
@@ -10825,7 +10880,26 @@ pub async fn handle_task_complete(
     }
 
     if !edge && resolution != "wont_do" {
-        return Err(blocked_message(&id));
+        // Lock 2: the snapshot above predates this completion's own writes, so
+        // a concurrent extraction could have landed after it. Before refusing a
+        // snapshot miss, confirm the live direct extraction count through the
+        // task ledger; a store without a ledger answers 0 here and relies on the
+        // fresh snapshot below. Because that count is direct-only, a zero direct
+        // count still gets the opening gate's lineage-aware check against fresh
+        // rows before the refusal stands.
+        let extracted = match store.task_store() {
+            Some(tasks) => tasks
+                .count_extracted_memories_for_task(&namespace, &id)
+                .await
+                .map_err(|e| format!("Failed to verify extracted memories for '{}': {}", id, e))?,
+            None => 0,
+        };
+        if extracted == 0 {
+            let fresh = list_now().await?;
+            if !gate::extraction_exists(&fresh, &id, chrono::Utc::now().timestamp()) {
+                return Err(blocked_message(&id));
+            }
+        }
     }
 
     // Emit site 3. "The task gave way to the lesson" -- the same `Superseded`

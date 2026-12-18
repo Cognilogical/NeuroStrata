@@ -1427,6 +1427,86 @@ CARGO_EOF
     rm -rf "$tmpdir"
 }
 
+test_production_pass_accepts_test_only_staged_file() {
+    local tmpdir repo bindir exit_code
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    cat > "$bindir/cargo" <<'CARGO_EOF'
+#!/usr/bin/env bash
+echo "cargo $*" >> "$FAKE_TOOL_LOG"
+if [[ "$*" == *"clippy"* ]] && [[ "$*" == *"--message-format=json"* ]]; then
+    mkdir -p "$CARGO_TARGET_DIR/debug/deps"
+    if [[ "$*" == *"--lib --bins"* ]]; then
+        printf 'fake-target: %s/src/lib.rs\n' "$PWD" > "$CARGO_TARGET_DIR/debug/deps/production.d"
+    else
+        printf 'fake-target: %s/src/lib.rs %s/src/test_support.rs\n' "$PWD" "$PWD" > "$CARGO_TARGET_DIR/debug/deps/tests.d"
+    fi
+    exit 0
+fi
+exit 1
+CARGO_EOF
+    chmod +x "$bindir/cargo"
+    mkdir -p "$repo/src"
+    printf 'pub fn demo() {}\n' > "$repo/src/lib.rs"
+    printf '#[cfg(test)]\nfn helper() {}\n' > "$repo/src/test_support.rs"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add src/lib.rs src/test_support.rs
+
+    PATH="$bindir:$PATH" bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1
+    exit_code=$?
+
+    [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    grep -Fq "cargo clippy --workspace --all-targets --locked --message-format=json" "$FAKE_TOOL_LOG" || { echo "existing all-targets pass missing" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    grep -Fq "cargo clippy --workspace --lib --bins --locked --message-format=json" "$FAKE_TOOL_LOG" || { echo "production-only pass missing" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    cd - >/dev/null
+    rm -rf "$tmpdir"
+}
+
+test_production_only_mode_accepts_test_only_staged_file() {
+    local tmpdir repo bindir exit_code
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    cat > "$bindir/cargo" <<'CARGO_EOF'
+#!/usr/bin/env bash
+echo "cargo $*" >> "$FAKE_TOOL_LOG"
+if [[ "$*" == *"clippy"* ]] && [[ "$*" == *"--message-format=json"* ]]; then
+    mkdir -p "$CARGO_TARGET_DIR/debug/deps"
+    printf 'fake-target: %s/src/lib.rs\n' "$PWD" > "$CARGO_TARGET_DIR/debug/deps/production.d"
+    exit 0
+fi
+exit 1
+CARGO_EOF
+    chmod +x "$bindir/cargo"
+    mkdir -p "$repo/src"
+    printf 'pub fn demo() {}\n' > "$repo/src/lib.rs"
+    printf '#[cfg(test)]\nfn helper() {}\n' > "$repo/src/test_support.rs"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add src/lib.rs src/test_support.rs
+
+    PATH="$bindir:$PATH" bash "$SCRIPT_PATH" --production-only > "$tmpdir/out.log" 2>&1
+    exit_code=$?
+
+    [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    grep -Fq "cargo clippy --workspace --lib --bins --locked --message-format=json" "$FAKE_TOOL_LOG" || { echo "production-only pass missing" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    if grep -Fq "cargo clippy --workspace --all-targets --locked --message-format=json" "$FAKE_TOOL_LOG"; then
+        echo "all-targets pass must not run in --production-only mode" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1;
+    fi
+    cd - >/dev/null
+    rm -rf "$tmpdir"
+}
+
 run_test "Staged routing table" test_staged_routing
 run_test "Whitespace-safe arguments" test_whitespace_safe_args
 run_test "Deleted and internal filtering" test_deleted_and_internal_filtering
@@ -1458,6 +1538,8 @@ run_test "Edition uses staged manifest" test_edition_uses_staged_manifest
 run_test "Production-only Clippy pass runs additive command" test_production_only_clippy_pass_runs_additive_command
 run_test "Production-only mode skips non-rust checks" test_production_only_mode_skips_non_rust_checks
 run_test "Production-only mode fails staged warning" test_production_only_mode_fails_staged_warning
+run_test "Production pass accepts test-only staged file" test_production_pass_accepts_test_only_staged_file
+run_test "Production-only mode accepts test-only staged file" test_production_only_mode_accepts_test_only_staged_file
 run_test "Outside a repo fails closed" test_outside_repo_fails_closed
 
 echo ""

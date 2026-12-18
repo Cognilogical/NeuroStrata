@@ -5407,17 +5407,17 @@ async fn handle_related(arguments: Value, store: Arc<dyn VectorStore>) -> String
     RELATED_TRAVERSAL_COUNTER.with(|c| c.set(c.get() + 1));
 
     match store
-        .related(
-            &namespace,
-            &traversal_seed,
-            &relations,
+        .related(crate::traits::RelatedRequest {
+            namespace: &namespace,
+            seed: &traversal_seed,
+            relations: &relations,
             direction,
             max_hops,
-            &memory_types,
+            memory_types: &memory_types,
             limit,
-            cursor.as_ref(),
-            &cross_namespace,
-        )
+            cursor: cursor.as_ref(),
+            cross_namespace: &cross_namespace,
+        })
         .await
     {
         Ok(mut result) => {
@@ -11988,13 +11988,15 @@ pub(crate) async fn handle_chat_ask(
         &namespace,
         principal,
         question,
-        top_k,
-        system,
-        cfg.max_context_chars,
-        provider,
-        false,
-        false,
-        cfg.remote_egress_allowed,
+        crate::rag_chat::AskOptions {
+            limit: top_k,
+            include_tasks: false,
+            include_archived: false,
+            system,
+            max_context_chars: cfg.max_context_chars,
+            provider,
+            remote_egress_allowed: cfg.remote_egress_allowed,
+        },
     )
     .await
     {
@@ -13902,78 +13904,65 @@ async fn handle_search_memory(
             .get("snapshot")
             .and_then(|v| v.as_str())
             .map(str::to_string);
-        let (ranked, domain_filter_applied, index_exhausted, mut token) = if let Some(token) =
-            token_arg.as_deref()
-        {
-            // Continuation: read the frozen ranking instead of re-querying
-            // the live index, so page boundaries cannot shift underneath
-            // the caller. This also serves generic (non-Ladybug) stores.
-            let Some((rows, applied, exhausted)) = lexical_load_snapshot(token, signature) else {
-                return finalize_search_report(
+        let (ranked, domain_filter_applied, index_exhausted, mut token, backend_next_offset) =
+            if let Some(token) = token_arg.as_deref() {
+                // Continuation: read the frozen ranking instead of re-querying
+                // the live index, so page boundaries cannot shift underneath
+                // the caller. This also serves generic (non-Ladybug) stores.
+                let Some((rows, applied, exhausted)) = lexical_load_snapshot(token, signature)
+                else {
+                    return finalize_search_report(
                         "ERROR [SNAPSHOT]: continuation token expired or belongs to a different search; restart without 'snapshot'.".to_string(),
                         &arguments,
                         &[],
                     );
-            };
-            (rows, applied, exhausted, Some(token.to_string()))
-        } else {
-            let outcome_res = if search_mode == "lexical" {
-                if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
-                    .downcast_ref::<crate::store::LadybugStore>()
-                {
-                    ls.search_tantivy_lexical_paged(
-                        namespace,
-                        &query,
-                        SearchPage {
-                            offset: 0,
-                            limit: LEXICAL_SNAPSHOT_ROWS,
-                        },
-                        SearchVisibility {
-                            include_tasks,
-                            include_archived,
-                        },
-                        CallerScope {
-                            domains: &slugs,
-                            principal,
-                        },
-                        search_filters.include_code_ast,
-                    )
-                    .await
-                } else {
-                    store
-                        .search_lexical(
+                };
+                (rows, applied, exhausted, Some(token.to_string()), None)
+            } else {
+                let outcome_res = if search_mode == "lexical" {
+                    if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
+                        .downcast_ref::<crate::store::LadybugStore>()
+                    {
+                        ls.search_tantivy_lexical_paged(
                             namespace,
                             &query,
-                            LEXICAL_SNAPSHOT_ROWS,
-                            include_tasks,
-                            include_archived,
-                            &slugs,
-                            principal,
-                            fuzzy_max_distance,
+                            SearchPage {
+                                offset: 0,
+                                limit: LEXICAL_SNAPSHOT_ROWS,
+                            },
+                            SearchVisibility {
+                                include_tasks,
+                                include_archived,
+                            },
+                            CallerScope {
+                                domains: &slugs,
+                                principal,
+                            },
+                            search_filters.include_code_ast,
                         )
                         .await
-                }
-            } else if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
-                .downcast_ref::<crate::store::LadybugStore>()
-            {
-                crate::store::ladybug::search_lexical_paged(
-                    ls,
-                    namespace,
-                    &query,
-                    0,
-                    LEXICAL_SNAPSHOT_ROWS,
-                    include_tasks,
-                    include_archived,
-                    &slugs,
-                    principal,
-                    fuzzy_max_distance,
-                )
-                .await
-            } else {
-                store
-                    .search_lexical(
+                    } else {
+                        store
+                            .search_lexical(crate::traits::LexicalSearchRequest {
+                                namespace,
+                                query: &query,
+                                limit: LEXICAL_SNAPSHOT_ROWS,
+                                include_tasks,
+                                include_archived,
+                                domains: &slugs,
+                                principal,
+                                fuzzy_max_distance,
+                            })
+                            .await
+                    }
+                } else if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
+                    .downcast_ref::<crate::store::LadybugStore>()
+                {
+                    crate::store::ladybug::search_lexical_paged(
+                        ls,
                         namespace,
                         &query,
+                        0,
                         LEXICAL_SNAPSHOT_ROWS,
                         include_tasks,
                         include_archived,
@@ -13982,44 +13971,64 @@ async fn handle_search_memory(
                         fuzzy_max_distance,
                     )
                     .await
-            };
-            let outcome = match outcome_res {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    return crate::search::append_search_contract_line(
-                        format!("Failed to search the lexical index: {error}"),
-                        &arguments,
-                        vec![],
-                    );
-                }
-            };
-            let mut rows = outcome.results;
-            rows.truncate(LEXICAL_SNAPSHOT_ROWS);
-            if let Some(q_ts) = crate::graph_read::temporal::extract_query_timestamp(&query) {
-                for r in &mut rows {
-                    let boost = crate::graph_read::temporal::temporal_proximity_boost(
-                        q_ts,
-                        &r.payload.metadata,
-                    );
-                    if boost > 0.0 {
-                        r.score = (r.score - boost).max(0.0);
+                } else {
+                    store
+                        .search_lexical(crate::traits::LexicalSearchRequest {
+                            namespace,
+                            query: &query,
+                            limit: LEXICAL_SNAPSHOT_ROWS,
+                            include_tasks,
+                            include_archived,
+                            domains: &slugs,
+                            principal,
+                            fuzzy_max_distance,
+                        })
+                        .await
+                };
+                let outcome = match outcome_res {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        return crate::search::append_search_contract_line(
+                            format!("Failed to search the lexical index: {error}"),
+                            &arguments,
+                            vec![],
+                        );
                     }
+                };
+                let mut rows = outcome.results;
+                rows.truncate(LEXICAL_SNAPSHOT_ROWS);
+                if let Some(q_ts) = crate::graph_read::temporal::extract_query_timestamp(&query) {
+                    for r in &mut rows {
+                        let boost = crate::graph_read::temporal::temporal_proximity_boost(
+                            q_ts,
+                            &r.payload.metadata,
+                        );
+                        if boost > 0.0 {
+                            r.score = (r.score - boost).max(0.0);
+                        }
+                    }
+                    rows.sort_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.id.cmp(&b.id)));
                 }
-                rows.sort_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.id.cmp(&b.id)));
-            }
-            let exhausted = !outcome.incomplete;
-            let token = if rows.len() > DEFAULT_LIMIT || !exhausted {
-                Some(lexical_store_snapshot(
-                    rows.clone(),
-                    signature,
+                let exhausted = !outcome.incomplete;
+                let next_offset = outcome.next_offset;
+                let token = if rows.len() > DEFAULT_LIMIT || !exhausted {
+                    Some(lexical_store_snapshot(
+                        rows.clone(),
+                        signature,
+                        outcome.domain_filter_applied,
+                        exhausted,
+                    ))
+                } else {
+                    None
+                };
+                (
+                    rows,
                     outcome.domain_filter_applied,
                     exhausted,
-                ))
-            } else {
-                None
+                    token,
+                    Some(next_offset),
+                )
             };
-            (rows, outcome.domain_filter_applied, exhausted, token)
-        };
 
         // Filter the frozen ranking before choosing the page. The cursor stops
         // at the last candidate actually shown, so rejected or truncated rows
@@ -14108,13 +14117,22 @@ async fn handle_search_memory(
         if !more_rows {
             token = None;
         }
+        // A page that cannot continue is reported by its examined position:
+        // when the bounded scan itself ended, the backend's `next_offset` is
+        // the honest prefix (handler filters and store vetoes make the frozen
+        // row count an understatement). While a continuation exists, the
+        // snapshot cursor stays the only public position.
+        let page_offset = match backend_next_offset {
+            Some(examined) if !more_rows => examined,
+            _ => lexical_next_offset,
+        };
 
         if results.is_empty() {
             return finalize_search_report(
                 append_lexical_page_line(
                     "No relevant memories found.".to_string(),
                     lexical_incomplete,
-                    lexical_next_offset,
+                    page_offset,
                     token.as_deref(),
                 ),
                 &arguments,
@@ -14173,12 +14191,7 @@ async fn handle_search_memory(
         }
         if !domain_requested {
             return finalize_search_report(
-                append_lexical_page_line(
-                    report,
-                    lexical_incomplete,
-                    lexical_next_offset,
-                    token.as_deref(),
-                ),
+                append_lexical_page_line(report, lexical_incomplete, page_offset, token.as_deref()),
                 &arguments,
                 &results,
             );
@@ -14194,12 +14207,7 @@ async fn handle_search_memory(
             "{}\n\n{}",
             mode_line,
             finalize_search_report(
-                append_lexical_page_line(
-                    report,
-                    lexical_incomplete,
-                    lexical_next_offset,
-                    token.as_deref(),
-                ),
+                append_lexical_page_line(report, lexical_incomplete, page_offset, token.as_deref()),
                 &arguments,
                 &results
             )
@@ -14255,16 +14263,16 @@ async fn handle_search_memory(
         .await
     } else {
         store
-            .search_with_domain(
+            .search_with_domain(crate::traits::DomainSearchRequest {
                 namespace,
-                vec,
-                FETCH_LIMIT,
+                vector: vec,
+                limit: FETCH_LIMIT,
                 include_tasks,
                 include_archived,
-                &slugs,
-                Some(query),
+                domains: &slugs,
+                query_text: Some(query),
                 exact,
-            )
+            })
             .await
     };
     if let Ok(outcome) = outcome_res {
@@ -14340,16 +14348,16 @@ async fn handle_search_memory(
         // expansion via RRF.
         if search_mode == "vector" || !is_ladybug_store {
             let lexical_outcome = store
-                .search_lexical(
+                .search_lexical(crate::traits::LexicalSearchRequest {
                     namespace,
-                    &query,
-                    FETCH_LIMIT,
+                    query: &query,
+                    limit: FETCH_LIMIT,
                     include_tasks,
                     include_archived,
-                    &slugs,
+                    domains: &slugs,
                     principal,
                     fuzzy_max_distance,
-                )
+                })
                 .await;
             if let Err(e) = &lexical_outcome {
                 tracing::warn!("search_lexical blend failed for '{namespace}': {e}");
@@ -20418,6 +20426,48 @@ mod tests {
             0,
             "format validation must run before resolve_namespace consults the store"
         );
+    }
+
+    #[tokio::test]
+    async fn capability_fixture_add_memory_survives_reopen() {
+        let dir = std::env::temp_dir().join(format!("ns-cap-fixture-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.expect("init schema");
+        let emb = Arc::new(StubEmbedder);
+        let reply = handle_add_memory(
+            serde_json::json!({
+                "content": "CAPABILITY_FIXTURE_SENTINEL",
+                "namespace": "probe",
+                "user_id": "tester",
+                "create_new_namespace": true
+            }),
+            emb.clone(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.contains("Memory ID:"), "{}", reply);
+        drop(store);
+
+        let reopened: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4)
+                .expect("reopen temp database"),
+        );
+        let search = handle_search_memory(
+            serde_json::json!({"query": "CAPABILITY_FIXTURE_SENTINEL", "namespace": "probe", "limit": 5}),
+            emb,
+            reopened,
+        )
+        .await;
+        assert!(
+            search.contains("CAPABILITY_FIXTURE_SENTINEL"),
+            "missing CAPABILITY_FIXTURE_SENTINEL in: {}",
+            search
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ── Capability C remediation: production presentation surfaces ────────
@@ -32715,16 +32765,16 @@ mod context_plan_tests {
             .downcast_ref::<crate::store::LadybugStore>()
             .expect("ladybug store");
         let lookup = ls
-            .memories_for_file(
-                "ns",
-                None,
-                "src/one.rs",
-                None,
-                true,
-                &["fact".to_string()],
-                &[],
-                20,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "ns",
+                source: None,
+                path: "src/one.rs",
+                symbol: None,
+                include_ancestors: true,
+                memory_types: &["fact".to_string()],
+                exclude_ids: &[],
+                limit: 20,
+            })
             .await
             .expect("file lookup");
         assert!(
@@ -33604,16 +33654,16 @@ mod context_plan_tests {
                             .expect("benchmark diagnostic lookup_path_for");
                     for form in forms {
                         let hits = store
-                            .memories_for_file(
-                                NAMESPACE,
-                                None,
-                                &form,
-                                None,
-                                true,
-                                &["rule".into(), "fact".into(), "procedure".into()],
-                                &[],
-                                1,
-                            )
+                            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                                namespace: NAMESPACE,
+                                source: None,
+                                path: &form,
+                                symbol: None,
+                                include_ancestors: true,
+                                memory_types: &["rule".into(), "fact".into(), "procedure".into()],
+                                exclude_ids: &[],
+                                limit: 1,
+                            })
                             .await;
                         let hit_count = hits.as_ref().map(|hits| hits.len()).unwrap_or(0);
                         let error = hits.err();

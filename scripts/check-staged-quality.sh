@@ -144,21 +144,40 @@ missing_tool() {
     exit 1
 }
 
+# Only the all-targets pass requires every staged `.rs` file to appear in a
+# Cargo dep-info set. Production targets omit test-only modules such as
+# `#[cfg(test)]` helpers, so the production pass still filters diagnostics to
+# staged files without rejecting staged files absent from production dep-info.
 run_clippy_pass() {
     local label="$1"; shift
+    local require_dep_info=0
+    # Options must precede cargo args.
+    while [ "${1:-}" = "--require-dep-info" ]; do
+        require_dep_info=1
+        shift
+    done
+    if [ "${#ClippyStaged[@]}" -eq 0 ]; then
+        echo "error: run_clippy_pass requires at least one staged Rust or Cargo manifest file" >&2
+        exit 1
+    fi
     local -a cargo_args=("$@")
     local clippy_stderr="$tmpdir/${label}-stderr.log"
     local filter_stderr="$tmpdir/${label}-filter-stderr.log"
     local clippy_target_dir="$tmpdir/${label}-target"
+    local -a filter_args=(--root "$CHECK_ROOT")
     mkdir -p "$clippy_target_dir"
+    if [ "$require_dep_info" -eq 1 ]; then
+        filter_args+=(--dep-info-root "$clippy_target_dir")
+    fi
+    filter_args+=(--staged "${ClippyStaged[@]}")
     local NODE
     NODE=$(resolve_tool node node_modules/.bin/node || true)
     if [ -z "$NODE" ]; then
         missing_tool node "install Node.js (https://nodejs.org)"
     fi
     set +e
-    (cd "$CHECK_ROOT" && CARGO_TARGET_DIR="$clippy_target_dir" "$CARGO" clippy "${cargo_args[@]}") 2>"$clippy_stderr" \
-        | "$NODE" "$CLIPPY_FILTER" --root "$CHECK_ROOT" --dep-info-root "$clippy_target_dir" --staged "${ClippyStaged[@]}" 2>"$filter_stderr"
+    (cd "$CHECK_ROOT" && CARGO_TARGET_DIR="$clippy_target_dir" "$CARGO" clippy ${cargo_args[@]+"${cargo_args[@]}"}) 2>"$clippy_stderr" \
+        | "$NODE" "$CLIPPY_FILTER" ${filter_args[@]+"${filter_args[@]}"} 2>"$filter_stderr"
     local statuses=("${PIPESTATUS[@]}")
     set -e
     local cargo_status=${statuses[0]:-0}
@@ -217,7 +236,7 @@ if [ ${#ClippyStaged[@]} -gt 0 ]; then
     if [ -z "$CARGO" ]; then
         missing_tool cargo "install the Rust toolchain via https://rustup.rs"
     fi
-    run_clippy_pass all-targets --workspace --all-targets --locked --message-format=json
+    run_clippy_pass all-targets --require-dep-info --workspace --all-targets --locked --message-format=json
     run_clippy_pass production --workspace --lib --bins --locked --message-format=json
 fi
 

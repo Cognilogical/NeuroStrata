@@ -7,9 +7,9 @@
 
 use crate::domain::domain_key;
 use crate::traits::{
-    DedupCandidateScope, DomainMatchMode, DomainSearchOutcome, Embedder, ExactContentCandidate,
-    MemoryPayload, RawDistanceCandidate, RawDistanceQuery, RelocateOutcome, SearchResult,
-    UpsertReport, VectorStore,
+    DedupCandidateScope, DomainMatchMode, DomainSearchOutcome, DomainSearchRequest, Embedder,
+    ExactContentCandidate, MemoryPayload, RawDistanceCandidate, RawDistanceQuery, RelocateOutcome,
+    SearchResult, UpsertReport, VectorStore,
 };
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
@@ -348,15 +348,14 @@ impl VectorStore for MockStore {
 
     async fn search_with_domain(
         &self,
-        namespace: &str,
-        _vector: Vec<f32>,
-        limit: usize,
-        _include_tasks: bool,
-        _include_archived: bool,
-        domains: &[String],
-        _query_text: Option<&str>,
-        _exact: bool,
+        request: DomainSearchRequest<'_>,
     ) -> Result<DomainSearchOutcome> {
+        let DomainSearchRequest {
+            namespace,
+            domains,
+            limit,
+            ..
+        } = request;
         if *self.search_fails.lock().expect("mock store lock") {
             return Err(anyhow::anyhow!(
                 "MockStore search_with_domain configured to fail"

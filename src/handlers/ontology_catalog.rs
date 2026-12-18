@@ -354,4 +354,65 @@ mod tests {
             assert!(mcp_reply.get("ok").is_some(), "{mcp_reply}");
         }
     }
+
+    /// Capability witness: the production `project` handler writes the
+    /// namespace-scoped managed graph, and the production `status` handler
+    /// still reports it after the store is dropped and reopened.
+    #[tokio::test]
+    async fn capability_fixture_ontology_catalog_survives_reopen() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("db");
+        {
+            let store: Arc<dyn VectorStore> =
+                Arc::new(LadybugStore::for_testing(db.clone(), 4).expect("open temp database"));
+            store.init(NS).await.expect("create the schema");
+            let shapes = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/Shape> a sh:NodeShape .\n";
+            put_registry(&store, "owner", Some(shapes)).await;
+
+            // Rebuild forces the write path: the seed upsert already
+            // projected the registry graph, so a reconcile would only skip it.
+            let projected = dispatch(
+                &json!({"namespace": NS, "action": "project", "source": "registry", "mode": "rebuild"}),
+                "owner",
+                &store,
+            )
+            .await;
+            assert_eq!(
+                projected["ok"],
+                json!(true),
+                "ONTOLOGY_CATALOG_FIXTURE_MISSING: project failed: {projected}"
+            );
+            let graphs = projected["projected"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                graphs.iter().any(|graph| graph
+                    .as_str()
+                    .is_some_and(|iri| iri.starts_with("urn:neurostrata:ontology:probe:"))),
+                "ONTOLOGY_CATALOG_FIXTURE_MISSING: project wrote no namespace-scoped graph: {projected}"
+            );
+        }
+
+        let reopened: Arc<dyn VectorStore> =
+            Arc::new(LadybugStore::for_testing(db.clone(), 4).expect("reopen temp database"));
+        let status = dispatch(
+            &json!({"namespace": NS, "action": "status", "include_graphs": true}),
+            "owner",
+            &reopened,
+        )
+        .await;
+        assert_eq!(
+            status["ok"],
+            json!(true),
+            "ONTOLOGY_CATALOG_FIXTURE_MISSING: status failed after reopen: {status}"
+        );
+        let graphs = status["graphs"].as_array().cloned().unwrap_or_default();
+        assert!(
+            graphs.iter().any(|entry| entry["graph_iri"]
+                .as_str()
+                .is_some_and(|iri| iri.starts_with("urn:neurostrata:ontology:probe:"))),
+            "ONTOLOGY_CATALOG_FIXTURE_MISSING: reopened status lost the namespace-scoped graph: {status}"
+        );
+    }
 }
