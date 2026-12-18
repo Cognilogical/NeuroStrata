@@ -135,6 +135,17 @@ pub(crate) fn current_authenticated_principal() -> String {
         .unwrap_or_else(|_| crate::rebac::current_authenticated_principal())
 }
 
+/// The principal the current request runs as, `None` outside a request.
+pub(crate) fn request_principal() -> Option<String> {
+    REQUEST_AUTHENTICATED_PRINCIPAL.try_with(Clone::clone).ok()
+}
+
+/// Runs `f` as `principal`: for a route that does not go through
+/// [`process_mcp_request_with_watch_and_principal`].
+pub(crate) fn as_principal<R>(principal: &str, f: impl FnOnce() -> R) -> R {
+    REQUEST_AUTHENTICATED_PRINCIPAL.sync_scope(principal.to_string(), f)
+}
+
 /// Production MCP/HTTP request-path principal resolver.
 ///
 /// Uses the request-scoped authenticated principal (`current_authenticated_principal`)
@@ -169,6 +180,8 @@ pub(crate) fn resolve_request_principal(client_requested_principal: Option<&str>
     )
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub async fn process_mcp_request_with_watch(
     request: JsonRpcRequest,
     emb: Arc<dyn Embedder>,
@@ -192,6 +205,7 @@ pub async fn process_mcp_request_with_watch(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn process_mcp_request_with_watch_and_principal(
     request: JsonRpcRequest,
     emb: Arc<dyn Embedder>,
@@ -333,6 +347,7 @@ async fn _with_watch(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn _with_watch_inner(
     request: JsonRpcRequest,
     emb: Arc<dyn Embedder>,
@@ -3498,7 +3513,7 @@ async fn file_touch_plan(
                         delivery_key(&hit.id, row["content"].as_str().unwrap_or(&hit.content));
                     if scope
                         .as_ref()
-                        .is_some_and(|scope| delivered.is_delivered(scope, &key))
+                        .is_some_and(|scope| delivered.suppresses_delivery(scope, &key))
                     {
                         if !already_delivered.contains(&hit.id) {
                             already_delivered.push(hit.id.clone());
@@ -3524,8 +3539,8 @@ async fn file_touch_plan(
         for (n, rows) in per_file.iter().enumerate() {
             if let Some(row) = rows.get(turn) {
                 let id = row["id"].as_str().unwrap_or_default().to_string();
-                if !owner.contains_key(&id) {
-                    owner.insert(id, n);
+                if let std::collections::hash_map::Entry::Vacant(entry) = owner.entry(id) {
+                    entry.insert(n);
                     dealt.push(row.clone());
                 }
             }
@@ -7427,6 +7442,7 @@ async fn snapshot_migration_notice(
     }
 }
 
+#[cfg(test)]
 async fn handle_get_snapshot(
     arguments: Value,
     store: Arc<dyn VectorStore>,
@@ -7447,6 +7463,7 @@ async fn get_snapshot_with_delivery(
     get_snapshot_reading_with_delivery(arguments, store, SnapshotRead::Narrow, delivered).await
 }
 
+#[cfg(test)]
 async fn get_snapshot_reading(
     arguments: Value,
     store: Arc<dyn VectorStore>,
@@ -7471,9 +7488,7 @@ async fn get_snapshot_reading_with_delivery(
         .get("namespace")
         .and_then(|n| n.as_str())
         .ok_or_else(|| "Missing 'namespace' parameter.".to_string())?;
-    if let Err(e) = check_namespace_arg(namespace) {
-        return Err(e);
-    }
+    check_namespace_arg(namespace)?;
     // Before the first store read, so a clear or compact during any of them
     // ends this epoch. A scope folds case, so the raw name finds it.
     let reply_lease = delivered.open_reply(&arguments, namespace)?;
@@ -15146,6 +15161,19 @@ async fn handle_guard_validate(
     embedder: Arc<dyn Embedder>,
     bus: Arc<ThalamicBus>,
 ) -> String {
+    let retry = crate::store::ladybug::BusyRetry::start();
+    handle_guard_validate_within(arguments, store, embedder, bus, retry).await
+}
+
+/// [`handle_guard_validate`] with `retry` as the one window for every busy
+/// read of the call, the task list and the rules.
+async fn handle_guard_validate_within(
+    arguments: Value,
+    store: Arc<dyn VectorStore>,
+    embedder: Arc<dyn Embedder>,
+    bus: Arc<ThalamicBus>,
+    retry: crate::store::ladybug::BusyRetry,
+) -> String {
     let action_type = match arguments.get("action_type").and_then(|v| v.as_str()) {
         Some(s) if !s.is_empty() => s,
         _ => return "ERROR: 'action_type' is required for guard_validate.".to_string(),
@@ -15190,12 +15218,19 @@ async fn handle_guard_validate(
         // matter here, so the type filter goes into the query: listing the
         // whole namespace (every AST symbol and doc section, with vectors)
         // on each mutating call grew the daemon by hundreds of MB and made
-        // the pre-edit hook time out.
-        let memories = match store.list(&namespace, None, Some("task")).await {
+        // the pre-edit hook time out. A busy turn that dispatched nothing is
+        // retried a few times first, so a short wait is not a refusal.
+        let listed = retry
+            .read("guard task list", || {
+                store.list(&namespace, None, Some("task"))
+            })
+            .await;
+        let memories = match listed {
             Ok(memories) => memories,
             Err(e) => {
                 // Fail closed: a store read error must never silently
-                // bypass Zero-Action Start for a mutating action.
+                // bypass Zero-Action Start for a mutating action. That
+                // includes a store still busy after the retries.
                 let trace_id = format!(
                     "guard-validate-{}-{}",
                     std::process::id(),
@@ -15388,7 +15423,7 @@ async fn handle_guard_validate(
         chrono::Utc::now().timestamp_millis()
     );
     let (verdict, rule_ids_triggered) = validator
-        .validate(action_type, payload, cwd, use_sandbox)
+        .validate_within(action_type, payload, cwd, use_sandbox, retry)
         .await;
 
     let response = ValidateResponse {
@@ -16573,6 +16608,155 @@ mod tests {
         assert!(
             reply.contains("Unpreflighted: claim task") && !reply.contains("task-A"),
             "an unrelated worktree's task must not satisfy the preflight: {reply}"
+        );
+    }
+
+    /// A store with one rule and one in_progress task for `ses_A` in `/wt/a`,
+    /// plus guard arguments for a write from that session.
+    async fn guard_store_with_claimed_task() -> (
+        Arc<crate::store::ladybug::LadybugStore>,
+        serde_json::Value,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(dir.path().join("db"), 4)
+                .expect("open temp database"),
+        );
+        store.init("probe").await.expect("create the schema");
+        let vector = StubEmbedder.embed("always use podman").await.unwrap();
+        store
+            .upsert(
+                "probe",
+                "rule-1",
+                vector.clone(),
+                payload("always use podman"),
+            )
+            .await
+            .expect("seed the rule");
+        let mut task = payload("task-A");
+        task.memory_type = "task".to_string();
+        task.metadata = serde_json::json!({
+            "task": { "status": "in_progress", "session_id": "ses_A", "worktree": "/wt/a" }
+        });
+        store
+            .upsert("probe", "task-A", vector, task)
+            .await
+            .expect("seed the task");
+        let args = serde_json::json!({
+            "namespace": "probe",
+            "action_type": "write",
+            "payload": "/tmp/scratch.txt",
+            "cwd": "/wt/a",
+            "session_id": "ses_A",
+            "worktree": "/wt/a",
+            "mutations_since_note": 0
+        });
+        (store, args, dir)
+    }
+
+    fn guard_bucket(reply: &str) -> String {
+        let body: Value = serde_json::from_str(reply.splitn(3, '\n').nth(2).expect("json body"))
+            .expect("the body is json");
+        body["verdict"]["bucket"]
+            .as_str()
+            .expect("a verdict bucket")
+            .to_string()
+    }
+
+    /// Another caller holds the store turn past the 250 ms read wait. The
+    /// guard retries the busy read and gives the verdict it gives on an idle
+    /// store, instead of refusing the tool call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn guard_validate_waits_out_a_briefly_busy_store() {
+        let (store, args, _dir) = guard_store_with_claimed_task().await;
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let idle = handle_guard_validate(
+            args.clone(),
+            dyn_store.clone(),
+            Arc::new(StubEmbedder),
+            recording_bus().0,
+        )
+        .await;
+
+        let held = store.hold_turn_for_tests().await;
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            drop(held);
+        });
+        let reply =
+            handle_guard_validate(args, dyn_store, Arc::new(StubEmbedder), recording_bus().0).await;
+        release.await.expect("release task");
+
+        // The idle call is allowed, so matching it means the busy call was
+        // allowed too, not that both rejected for some other reason.
+        let idle_bucket = guard_bucket(&idle);
+        assert!(
+            !matches!(
+                idle_bucket.as_str(),
+                "DeterministicReject" | "SandboxReject"
+            ),
+            "the idle call must be allowed: {idle}"
+        );
+        assert!(!reply.contains("busy"), "{reply}");
+        assert_eq!(guard_bucket(&reply), idle_bucket, "{reply}");
+    }
+
+    /// The rule reads use the call's window, not one of their own: with the
+    /// window over, a rule listing that is busy once rejects, and with time
+    /// left the same listing is retried and the call is allowed.
+    #[tokio::test]
+    async fn guard_validate_gives_its_retry_window_to_the_rule_reads() {
+        use crate::guard::testkit::{ListFailure, MockStore};
+        for (window_secs, rejected) in [(0, true), (3600, false)] {
+            let mock = Arc::new(MockStore::new());
+            let mut rule = payload("never use docker");
+            rule.memory_type = "guard_rule".to_string();
+            rule.metadata = serde_json::json!({
+                "id": "rule-1", "version": 1, "rule_class": "blocking",
+                "trigger_pattern": "docker", "hit_count": 0, "status": "active"
+            });
+            mock.upsert("probe", "rule-1", vec![0.0; 4], rule)
+                .await
+                .expect("seed the rule");
+            mock.fail_list("global", "guard_rule", ListFailure::Busy, 1);
+            let args = serde_json::json!({
+                "namespace": "probe", "action_type": "read", "payload": "/tmp/scratch.txt"
+            });
+            let window = std::time::Duration::from_secs(window_secs);
+            let reply = handle_guard_validate_within(
+                args,
+                mock,
+                Arc::new(StubEmbedder),
+                recording_bus().0,
+                crate::store::ladybug::BusyRetry::with_window(window),
+            )
+            .await;
+            assert_eq!(
+                guard_bucket(&reply) == "DeterministicReject",
+                rejected,
+                "{window:?}: {reply}"
+            );
+            assert_eq!(reply.contains("busy"), rejected, "{window:?}: {reply}");
+        }
+    }
+
+    /// A store that stays busy past the retries still rejects the mutating
+    /// call: a store read error never bypasses Zero-Action Start.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn guard_validate_fails_closed_when_the_store_stays_busy() {
+        let (store, args, _dir) = guard_store_with_claimed_task().await;
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+
+        let held = store.hold_turn_for_tests().await;
+        let reply =
+            handle_guard_validate(args, dyn_store, Arc::new(StubEmbedder), recording_bus().0).await;
+        drop(held);
+
+        assert_eq!(guard_bucket(&reply), "DeterministicReject", "{reply}");
+        assert!(
+            reply.contains("Zero-Action Start check failed") && reply.contains("busy"),
+            "{reply}"
         );
     }
 
@@ -25660,6 +25844,65 @@ mod tests {
             second.contains("### Already delivered (5):"),
             "second should report delivered keys: {second}"
         );
+    }
+
+    /// A snapshot that planned before End->Resume is stale: it re-sends
+    /// instead of recording into the resumed context, while file-touch
+    /// suppression still reflects only the sets the resumed context holds.
+    #[tokio::test]
+    async fn snapshot_lease_from_before_end_resume_stays_stateless_and_unrecorded() {
+        let (store, ids) = store_with_six_ranked_rows("probe", false).await;
+        let delivered = reported_ledger();
+        let args = serde_json::json!({"namespace": "probe", "session_id": "sess-a"});
+        let first = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
+            .await
+            .expect("first snapshot");
+        for id in &ids[..5] {
+            assert!(first.contains(&format!("\"id\": \"{id}\"")), "{first}");
+        }
+
+        let scope = crate::context::delivered::SessionScope::new("probe", "sess-a", None);
+        let hook_ledger = delivered.clone();
+        let hook_scope = scope.clone();
+        crate::task::set_task_delivery_after_plan_hook(move || {
+            hook_ledger.end_session(&hook_scope);
+            hook_ledger
+                .begin_session_epoch(&hook_scope, crate::context::delivered::EpochStart::Resume);
+        });
+        let second = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
+            .await
+            .expect("stale snapshot");
+        for id in &ids[..5] {
+            assert!(
+                second.contains(&format!("\"id\": \"{id}\"")),
+                "stale snapshot re-sends {id}: {second}"
+            );
+        }
+        assert!(!second.contains("### Already delivered"), "{second}");
+        let body = second
+            .rsplit_once("\n[\n")
+            .map(|(_, body)| body)
+            .unwrap_or(&second);
+        assert!(!body.contains("\"id\": \"6\""), "{second}");
+
+        for id in &ids[..5] {
+            let key = crate::context::delivered::delivery_key(id, &format!("row-{id}"));
+            assert!(
+                delivered.suppresses_delivery(&scope, &key),
+                "resumed file touch still suppresses delivered {id}"
+            );
+        }
+        let sixth = crate::context::delivered::delivery_key("6", "row-6");
+        assert!(
+            !delivered.suppresses_delivery(&scope, &sixth),
+            "stale snapshot must not record id 6"
+        );
+
+        let third = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("fresh snapshot");
+        assert!(third.contains("\"id\": \"6\""), "{third}");
+        assert!(third.contains("### Already delivered (5):"), "{third}");
     }
 
     #[tokio::test]
