@@ -7494,11 +7494,7 @@ async fn get_snapshot_reading_with_delivery(
     .await
     {
         Ok(v) => v,
-        Err(e) => {
-            return Err(format!(
-                "AMBIGUOUS_REGISTRY_ROWS: registry row ambiguous/unreadable for '{namespace}': {e}"
-            ));
-        }
+        Err(e) => return Err(crate::registry::registry_error_message(namespace, &e)),
     };
     let cached_root = if project_root_arg.is_none() {
         registry_row_active.as_ref().and_then(|(_, _, p)| {
@@ -12057,16 +12053,12 @@ pub(crate) async fn handle_export_wasm_snapshot(
 }
 
 fn domain_registry_read_error(namespace: &str, error: &anyhow::Error) -> serde_json::Value {
-    let (code, message) = if crate::registry::is_ambiguous_registry_error(error) {
-        (
-            "AMBIGUOUS_REGISTRY_ROWS",
-            format!("ambiguous registry rows for namespace '{namespace}'"),
-        )
-    } else {
-        (
-            "STORE_ERROR",
-            format!("registry read failed for namespace '{namespace}'"),
-        )
+    let code = crate::registry::registry_error_code(error);
+    let message = match code {
+        "AMBIGUOUS_REGISTRY_ROWS" => {
+            format!("ambiguous registry rows for namespace '{namespace}'")
+        }
+        _ => format!("registry read failed for namespace '{namespace}'"),
     };
     serde_json::json!({"ok":false,"error":{"code":code,"message":message},"warnings":[]})
 }
@@ -35448,6 +35440,28 @@ mod snapshot_narrow_read_tests {
         assert!(narrow.contains("MIGRATION NEEDED -- 2 of"), "{narrow}");
     }
 
+    #[test]
+    fn domain_registry_read_error_classifies_without_leak() {
+        let ambig = anyhow::Error::new(crate::registry::AmbiguousRegistryRows {
+            namespace: "ns".into(),
+            ids: vec!["a".into(), "b".into()],
+        })
+        .context("wrapper");
+        let v = domain_registry_read_error("ns", &ambig);
+        assert_eq!(v["error"]["code"], "AMBIGUOUS_REGISTRY_ROWS");
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(!msg.contains("SECRET_RAW_DETAIL"));
+        assert!(!msg.contains("wrapper"));
+
+        let other = anyhow::anyhow!("SECRET_RAW_DETAIL db exploded").context("wrapper");
+        let v2 = domain_registry_read_error("ns", &other);
+        assert_eq!(v2["error"]["code"], "STORE_ERROR");
+        let msg2 = v2["error"]["message"].as_str().unwrap();
+        assert!(!msg2.contains("SECRET_RAW_DETAIL"));
+        assert!(!msg2.contains("db exploded"));
+        assert!(!msg2.contains("wrapper"));
+    }
+
     #[tokio::test]
     async fn snapshot_refuses_ambiguous_registry_rows() {
         let store = test_store().await;
@@ -35462,10 +35476,10 @@ mod snapshot_narrow_read_tests {
         let err = handle_get_snapshot(json!({ "namespace": NS }), Arc::new(store))
             .await
             .unwrap_err();
-        assert!(
-            err.contains("AMBIGUOUS_REGISTRY_ROWS") || err.to_lowercase().contains("ambiguous"),
-            "{err}"
-        );
+        assert!(err.contains("AMBIGUOUS_REGISTRY_ROWS"), "{err}");
+        assert!(err.contains("ambiguous registry rows"), "{err}");
+        assert!(!err.contains("SECRET_RAW_DETAIL"), "{err}");
+        assert!(!err.contains("z-row,a-row"), "ids leaked: {err}");
     }
 
     #[tokio::test]
@@ -35556,6 +35570,18 @@ mod snapshot_narrow_read_tests {
                     lists, expected,
                     "{read:?} whole-namespace lists, args {args}"
                 );
+                let marked = store.marked_registry_lookups.load(Ordering::SeqCst);
+                if fresh_registry {
+                    assert_eq!(
+                        marked, 0,
+                        "{read:?} canonical-present snapshot must not do marked-registry miss lookup, args {args}"
+                    );
+                } else {
+                    assert!(
+                        (1..=2).contains(&marked),
+                        "{read:?} miss path should use bounded marked-registry lookup only, args {args}: {marked}"
+                    );
+                }
                 if !fresh_registry {
                     assert!(
                         reply.contains("DOCTOR REPORT:"),
@@ -35604,6 +35630,7 @@ mod snapshot_narrow_read_tests {
     struct CountingStore {
         inner: LadybugStore,
         full_lists: AtomicUsize,
+        marked_registry_lookups: AtomicUsize,
         fail_full_lists: std::sync::atomic::AtomicBool,
         /// The next N whole-namespace listings fail, then succeed. Lets a test
         /// script a transient row-read failure followed by recovery.
@@ -35723,7 +35750,16 @@ mod snapshot_narrow_read_tests {
             ns: &str,
             needle: &str,
         ) -> anyhow::Result<Vec<SearchResult>> {
+            self.full_lists.fetch_add(1, Ordering::SeqCst);
             self.inner.list_metadata_containing(ns, needle).await
+        }
+        async fn list_marked_registry_rows(
+            &self,
+            ns: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.marked_registry_lookups.fetch_add(1, Ordering::SeqCst);
+            self.inner.list_marked_registry_rows(ns, limit).await
         }
         async fn active_generations(
             &self,
@@ -35821,6 +35857,7 @@ mod snapshot_narrow_read_tests {
         Arc::new(CountingStore {
             inner,
             full_lists: AtomicUsize::new(0),
+            marked_registry_lookups: AtomicUsize::new(0),
             fail_full_lists: std::sync::atomic::AtomicBool::new(false),
             fail_full_lists_remaining: AtomicUsize::new(0),
             fail_unqualified: std::sync::atomic::AtomicBool::new(false),

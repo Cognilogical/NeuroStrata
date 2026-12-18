@@ -4698,7 +4698,7 @@ async fn registry_project_root(
     let now_ts = chrono::Utc::now().timestamp();
     let row = crate::registry::find_active_registry_row(store.as_ref(), namespace, now_ts)
         .await
-        .map_err(|e| anyhow::anyhow!("failed to read registry root for '{namespace}': {e}"))?;
+        .map_err(|e| crate::registry::sanitize_registry_error(namespace, e))?;
     Ok(row.and_then(|(_, _, reg_p)| {
         reg_p
             .metadata
@@ -8336,7 +8336,12 @@ async fn judged_scope(
 ) -> Result<(std::path::PathBuf, gate::GateScope), String> {
     let (root, scope) = resolve_task_scope(args, store, namespace)
         .await
-        .map_err(|e| format!("ERROR: could not resolve task scope: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "ERROR: could not resolve task scope: {}",
+                crate::registry::registry_error_message(namespace, &e)
+            )
+        })?;
     match scan_resolved_scope(&scope, surface) {
         Some(rejection) => Err(rejection),
         None => Ok((root, scope)),

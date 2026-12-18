@@ -24777,6 +24777,36 @@ impl VectorStore for LadybugStore {
         self.list_rows(namespace, None, None, Some(needle)).await
     }
 
+    async fn list_marked_registry_rows(
+        &self,
+        namespace: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchResult>> {
+        let namespace = namespace.to_string();
+        let lim = limit.saturating_add(1).max(2) as i64;
+        self.with_conn(move |conn| {
+            let safe_ns = escape_ladybug_string(&namespace);
+            let query = format!(
+                "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.metadata CONTAINS '\"domain_registry\"' RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata ORDER BY m.id LIMIT {lim}"
+            );
+            let rows = conn.query(&query).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let r = row.row_result().map_err(|e| anyhow::anyhow!("{e}"))?;
+                let id = r.first().map(|v| format!("{v}")).unwrap_or_default();
+                let payload = memory_payload_from_row(&r[1..]);
+                out.push(crate::traits::SearchResult {
+                    id,
+                    score: 0.0,
+                    payload,
+                    evidence: None,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// One query, at most one row back. Metadata is stored as the
     /// `serde_json` text of the row's metadata, which writes object keys
     /// unescaped, so a key's name is a substring of that text; `list_pinned`
@@ -60065,10 +60095,20 @@ impl LadybugStore {
                 slugs.sort();
                 slugs.dedup();
                 if !slugs.is_empty() {
-                    let reg_payload_opt = self
-                        .stored_registry_row(namespace)
-                        .await
-                        .unwrap_or_default();
+                    let reg_payload_opt = match self.stored_registry_row(namespace).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let reason = if crate::registry::is_ambiguous_registry_error(&e) {
+                                "ambiguous registry rows"
+                            } else {
+                                "store read failed"
+                            };
+                            tracing::warn!(
+                                "enrich_payload_for_batch registry read failed for '{namespace}': {reason}"
+                            );
+                            None
+                        }
+                    };
                     let mut iris: Vec<String> = Vec::new();
                     if let Some((_, reg_payload)) = &reg_payload_opt {
                         let entries =

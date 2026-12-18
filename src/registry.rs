@@ -33,7 +33,39 @@ impl std::fmt::Display for AmbiguousRegistryRows {
 impl std::error::Error for AmbiguousRegistryRows {}
 
 pub(crate) fn is_ambiguous_registry_error(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<AmbiguousRegistryRows>().is_some()
+    err.chain()
+        .any(|c| c.downcast_ref::<AmbiguousRegistryRows>().is_some())
+}
+
+/// Stable, client-safe classification for registry lookup/read failures.
+pub(crate) fn registry_error_code(err: &anyhow::Error) -> &'static str {
+    if is_ambiguous_registry_error(err) {
+        "AMBIGUOUS_REGISTRY_ROWS"
+    } else {
+        "STORE_ERROR"
+    }
+}
+
+pub(crate) fn registry_error_message(namespace: &str, err: &anyhow::Error) -> String {
+    if is_ambiguous_registry_error(err) {
+        format!("AMBIGUOUS_REGISTRY_ROWS: ambiguous registry rows for namespace '{namespace}'")
+    } else {
+        format!("STORE_ERROR: registry row unreadable for namespace '{namespace}'")
+    }
+}
+
+/// Preserve ambiguity classification but strip raw store/backend details.
+pub(crate) fn sanitize_registry_error(namespace: &str, err: anyhow::Error) -> anyhow::Error {
+    if let Some(ambig) = err
+        .chain()
+        .find_map(|c| c.downcast_ref::<AmbiguousRegistryRows>())
+    {
+        return anyhow::Error::new(AmbiguousRegistryRows {
+            namespace: ambig.namespace.clone(),
+            ids: ambig.ids.clone(),
+        });
+    }
+    anyhow::anyhow!("STORE_ERROR: registry row unreadable for namespace '{namespace}'")
 }
 
 /// One registry row per namespace. The id is a deterministic UUID because the
@@ -149,9 +181,9 @@ async fn find_registry_row_in_mode(
             return Ok(Some((id, vector, payload)));
         }
     }
-    let rows = store
-        .list_metadata_containing(namespace, "\"domain_registry\"")
-        .await?;
+    // Bounded miss lookup: scoped marked-registry query (no full namespace list).
+    // Limit 2 is enough to detect ambiguity deterministically; rows are ordered by id.
+    let rows = store.list_marked_registry_rows(namespace, 2).await?;
     let candidates = rows
         .into_iter()
         .filter(|row| row.id != canonical_id)
@@ -504,13 +536,14 @@ pub async fn check_domain(
         return Ok(ungoverned());
     }
 
-    let cached = match find_stored_registry_row(store.as_ref(), namespace).await {
+    let now_ts = chrono::Utc::now().timestamp();
+    let cached = match find_active_registry_row(store.as_ref(), namespace, now_ts).await {
         Ok(Some((_, _, payload))) => Some(registry_domains(&payload.metadata)),
         Ok(None) => None,
         Err(e) => {
             return Err(format!(
-                "ERROR [DOMAIN]: the registry row of namespace '{}' could not be read: {}. Nothing was written.",
-                namespace, e
+                "ERROR [DOMAIN]: {}. Nothing was written.",
+                registry_error_message(namespace, &e)
             ))
         }
     };
@@ -706,8 +739,8 @@ pub(crate) async fn write_registry_locked(
         Ok(row) => row,
         Err(e) => {
             return Some(format!(
-                "ERROR [DOMAIN]: the registry row of namespace '{}' could not be read: {}. Nothing was written.",
-                namespace, e
+                "ERROR [DOMAIN]: {}. Nothing was written.",
+                registry_error_message(namespace, &e)
             ))
         }
     };
@@ -881,10 +914,11 @@ async fn read_domains(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
 ) -> Result<Vec<String>, String> {
-    match find_stored_registry_row(store.as_ref(), namespace).await {
+    let now_ts = chrono::Utc::now().timestamp();
+    match find_active_registry_row(store.as_ref(), namespace, now_ts).await {
         Ok(Some((_, _, payload))) => Ok(registry_domains(&payload.metadata)),
         Ok(None) => Ok(Vec::new()),
-        Err(e) => Err(format!("the registry row could not be read: {}", e)),
+        Err(e) => Err(registry_error_message(namespace, &e)),
     }
 }
 
@@ -1147,24 +1181,19 @@ pub async fn cached_project_root(
     crate::server::context_plan_benchmark_instrumentation::record_registry_root_read();
 
     let now_ts = chrono::Utc::now().timestamp();
-    Ok(
-        match find_active_registry_row(store.as_ref(), namespace, now_ts)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "failed to read cached project_root for namespace '{namespace}': {e}"
-                )
-            })? {
-            Some((_, _, payload)) => payload
-                .metadata
-                .get("project_root")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            None => None,
-        },
-    )
+    match find_active_registry_row(store.as_ref(), namespace, now_ts)
+        .await
+        .map_err(|e| sanitize_registry_error(namespace, e))?
+    {
+        Some((_, _, payload)) => Ok(payload
+            .metadata
+            .get("project_root")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)),
+        None => Ok(None),
+    }
 }
 
 static ENRICHMENT_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -1547,6 +1576,39 @@ pub fn enrichment_state_record(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn registry_error_classification_survives_wrappers() {
+        let base = anyhow::Error::new(AmbiguousRegistryRows {
+            namespace: "ns".to_string(),
+            ids: vec!["a".to_string(), "b".to_string()],
+        });
+        let wrapped = base.context("outer").context("inner");
+        assert!(is_ambiguous_registry_error(&wrapped));
+        assert_eq!(registry_error_code(&wrapped), "AMBIGUOUS_REGISTRY_ROWS");
+        let msg = registry_error_message("ns", &wrapped);
+        assert!(msg.contains("AMBIGUOUS_REGISTRY_ROWS"));
+        assert!(!msg.contains("outer"));
+        assert!(!msg.contains("a, b"));
+
+        let other = anyhow::anyhow!("db exploded SECRET_RAW_DETAIL");
+        let wrapped_other = other.context("wrapper");
+        assert!(!is_ambiguous_registry_error(&wrapped_other));
+        assert_eq!(registry_error_code(&wrapped_other), "STORE_ERROR");
+        let msg2 = registry_error_message("ns", &wrapped_other);
+        assert_eq!(
+            msg2,
+            "STORE_ERROR: registry row unreadable for namespace 'ns'"
+        );
+        assert!(!msg2.contains("SECRET_RAW_DETAIL"));
+        assert!(!msg2.contains("db exploded"));
+
+        let sanitized = sanitize_registry_error("ns", anyhow::anyhow!("SECRET").context("x"));
+        assert_eq!(
+            sanitized.to_string(),
+            "STORE_ERROR: registry row unreadable for namespace 'ns'"
+        );
+    }
 
     fn write_marker(dir: &std::path::Path, ns: &str) {
         std::fs::create_dir_all(dir.join(".NeuroStrata")).unwrap();

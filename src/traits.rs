@@ -962,6 +962,17 @@ pub trait VectorStore: Send + Sync + AsAny {
         self.list(namespace, None, None).await
     }
 
+    /// Bounded, deterministic candidate lookup for relocated/marked registry rows.
+    /// Production stores MUST override with a scoped bounded query; default does not
+    /// silently fall back to a full namespace scan.
+    async fn list_marked_registry_rows(
+        &self,
+        _namespace: &str,
+        _limit: usize,
+    ) -> Result<Vec<SearchResult>> {
+        anyhow::bail!("list_marked_registry_rows not implemented for this store")
+    }
+
     /// Whether any row in one of `namespaces`, with one of `memory_types`, has
     /// stored metadata text that contains `needle`.
     ///

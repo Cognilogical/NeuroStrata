@@ -407,7 +407,8 @@ pub(crate) async fn handle_session_event_at(
     let registry_root = match super::registry_project_root(&store, &namespace).await {
         Ok(r) => r,
         Err(e) => {
-            tracing::warn!(namespace = %namespace, error = %e, "session event refused: registry root ambiguous/unreadable");
+            let msg = crate::registry::registry_error_message(&namespace, &e);
+            tracing::warn!(namespace = %namespace, error = %msg, "session event refused: registry root ambiguous/unreadable");
             return reply(vec![], Some("registry root ambiguous/unreadable"));
         }
     };
@@ -575,7 +576,8 @@ async fn replace_session(
     let registry_root = match super::registry_project_root(store, namespace).await {
         Ok(r) => r,
         Err(e) => {
-            tracing::warn!(namespace = %namespace, error = %e, "handover sweep refused: registry root ambiguous/unreadable");
+            let msg = crate::registry::registry_error_message(namespace, &e);
+            tracing::warn!(namespace = %namespace, error = %msg, "handover sweep refused: registry root ambiguous/unreadable");
             return;
         }
     };
