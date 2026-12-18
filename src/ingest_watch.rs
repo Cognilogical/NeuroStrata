@@ -35,6 +35,10 @@ pub const QUIET_PERIOD: Duration = Duration::from_millis(300);
 pub const MAX_WINDOW: Duration = Duration::from_secs(2);
 pub const BACKOFF_STEPS_SECS: &[u64] = &[1, 2, 4, 8, 16, 30];
 pub const MAX_RENAME_COOKIES: usize = 1024;
+/// An orphaned rename cookie -- a `From` whose `To` never arrived -- is
+/// pruned after this long, so the bounded map does not retain stale entries
+/// for the process lifetime (P3-4).
+pub const RENAME_COOKIE_TTL: Duration = Duration::from_secs(300);
 // Native events are staged in a bounded channel. Duplicate paths still in
 // flight are coalesced, so a burst of writes to one file cannot fill it.
 pub const MAX_QUEUED_EVENTS: usize = 4096;
@@ -55,17 +59,6 @@ fn enqueue_coalesced(
     event: WatchEvent,
 ) {
     let key = event_queue_key(&event);
-    let root = event.root.clone();
-    // A rename touches both sides and they may live in different (nested)
-    // watched roots. Resolve both roots before the event is moved so an
-    // overflow drop re-arms the source and the destination, whichever side
-    // `event.root` happens to name (A-N1).
-    let rename_roots = event.new_path.as_ref().map(|new_path| {
-        (
-            containing_watched_root(&event.path, watched_roots),
-            containing_watched_root(new_path, watched_roots),
-        )
-    });
     let mut queued = match queued.lock() {
         Ok(queued) => queued,
         Err(_) => return,
@@ -73,17 +66,42 @@ fn enqueue_coalesced(
     if !queued.insert(key.clone()) {
         return;
     }
-    if tx.try_send(event).is_err() {
-        queued.remove(&key);
-        // Durable overflow marker: the event loop folds these roots back in so
-        // a single dropped edit cannot leave its root stale indefinitely.
-        if let Ok(mut roots) = dropped_roots.lock() {
-            roots.insert(root);
-            if let Some((source_root, destination_root)) = rename_roots {
-                roots.insert(source_root);
-                roots.insert(destination_root);
-            }
-        }
+    let Err(err) = tx.try_send(event) else {
+        return;
+    };
+    let event = err.into_inner();
+    queued.remove(&key);
+    drop(queued);
+    // Durable overflow marker: the event loop folds these roots back in so a
+    // single dropped edit cannot leave its root stale indefinitely. Resolve the
+    // roots only now: overflow is rare, and canonicalization belongs neither on
+    // the common path (R20) nor under the dropped-roots lock (N1).
+    //
+    // A rename touches both sides and they may live in different (nested)
+    // watched roots, so both sides are resolved whichever one `event.root`
+    // names (A-N1); one snapshot serves them. The `/` no-match sentinel is
+    // never recorded as a root -- it would re-ingest nothing and hide the loss
+    // (R3) -- and neither is an unregistered root.
+    let registered: HashSet<PathBuf> = watched_roots
+        .lock()
+        .map(|roots| roots.clone())
+        .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+    let mut overflow_roots: Vec<PathBuf> = Vec::new();
+    if registered.contains(&event.root) {
+        overflow_roots.push(event.root.clone());
+    }
+    if let Some(new_path) = event.new_path.as_ref() {
+        overflow_roots.extend(
+            [
+                containing_watched_root_in(&event.path, &registered),
+                containing_watched_root_in(new_path, &registered),
+            ]
+            .into_iter()
+            .flatten(),
+        );
+    }
+    if let Ok(mut roots) = dropped_roots.lock() {
+        roots.extend(overflow_roots);
     }
 }
 
@@ -179,38 +197,154 @@ fn removed_file_for(kind: WatchEventKind, native: &EventKind, new_path: Option<&
 
 type PendingRenameMap = HashMap<(PathBuf, usize), (PathBuf, tokio::time::Instant)>;
 
-/// Normalize a watched root for identity/comparison. Canonicalize when the
-/// path exists (real watch roots do); fall back to the raw path for synthetic
-/// or already-deleted paths so matching stays best-effort.
-fn normalize_watch_path(path: &Path) -> PathBuf {
-    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+/// Least recently inserted pending key. Equal instants break on the full key
+/// so eviction never depends on HashMap iteration order (P3-8).
+fn oldest_pending_key(pending: &PendingRenameMap) -> Option<(PathBuf, usize)> {
+    pending
+        .iter()
+        .min_by(|a, b| {
+            a.1 .1
+                .cmp(&b.1 .1)
+                .then_with(|| a.0 .0.cmp(&b.0 .0))
+                .then_with(|| a.0 .1.cmp(&b.0 .1))
+        })
+        .map(|(key, _)| key.clone())
 }
 
-/// Resolve the watched root that contains `path` (choosing the longest
-/// matching root if nested), or `PathBuf::from("/")` when no watched root
-/// contains it -- including when the set is empty (unit tests that construct
-/// synthetic events directly).
+/// Insert a pending rename into the bounded map, evicting the oldest entry
+/// only when the key is new and the map is full (P3-9): re-inserting an
+/// existing key must never evict an unrelated pending rename.
+fn insert_pending_rename(
+    pending: &mut PendingRenameMap,
+    key: (PathBuf, usize),
+    path: PathBuf,
+    at: tokio::time::Instant,
+) {
+    // Prune orphaned cookies first: both halves of a rename arrive together,
+    // so an entry older than the TTL can no longer pair (P3-4).
+    pending.retain(|_, (_, inserted)| at.saturating_duration_since(*inserted) <= RENAME_COOKIE_TTL);
+    if !pending.contains_key(&key) && pending.len() >= MAX_RENAME_COOKIES {
+        if let Some(old_key) = oldest_pending_key(pending) {
+            pending.remove(&old_key);
+        }
+    }
+    pending.insert(key, (path, at));
+}
+
+/// Normalize a path for identity/comparison by resolving the longest existing
+/// prefix and appending the missing tail lexically.
+///
+/// This serves watched roots (which exist) and arbitrary event paths,
+/// including rename sources that are already gone (R23): a plain
+/// `canonicalize` refuses a missing path and would silently compare different
+/// spellings of the same location. Resolving only the existing prefix matches
+/// the service layer's `check_caller_path` policy instead of diverging from it
+/// on non-existent tails (R21).
+fn normalize_watch_path(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(mut base) = dunce::canonicalize(&existing) {
+            for component in tail.iter().rev() {
+                base.push(component);
+            }
+            return base;
+        }
+        if existing.is_absolute() && existing.ends_with("..") {
+            // A `..` in a missing tail is resolved lexically against the real
+            // prefix: for identity comparison `/a/missing/..` and `/a` name
+            // the same location, and echoing the raw spelling made the two
+            // compare unequal. This helper is infallible, so it cannot mirror
+            // `check_caller_path`'s refusal of a `..` remainder exactly; the
+            // service refuses such a raw path before it reaches here, so this
+            // branch only affects direct callers and tests (P3-4). A relative
+            // `..` is left as written: it is resolved against a caller working
+            // directory this helper does not know, and the service always
+            // passes absolute paths.
+            let Some(target) = existing.parent() else {
+                return path.to_path_buf();
+            };
+            let mut resolved = normalize_watch_path(target);
+            resolved.pop();
+            for component in tail.iter().rev() {
+                resolved.push(component);
+            }
+            return resolved;
+        }
+        match existing.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                existing.pop();
+            }
+            // Relative path with no existing prefix: keep the caller's
+            // spelling rather than inventing an absolute root.
+            None => return path.to_path_buf(),
+        }
+    }
+}
+
+/// Wire-level root field: the containing root, or `/` as the no-match
+/// sentinel. The sentinel is a display convention only -- internal decisions
+/// carry `Option<PathBuf>`, so a genuinely registered `/` root is never
+/// confused with "no root" (NF2, P2-7).
+fn root_or_sentinel(root: Option<&PathBuf>) -> PathBuf {
+    root.cloned().unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// Resolve the watched root that contains `path` from an already-snapshotted
+/// set. No lock is taken here: canonicalization must never run while the
+/// `watched_roots` mutex is held (N1). Returns `None` for no match; callers
+/// that need the wire-level field use [`root_or_sentinel`].
+///
+/// Matching is the union of two arms (R4): the canonicalized path against a
+/// stored canonical root, and the raw path against the stored spelling. The
+/// raw arm keeps best-effort attribution for gone sources; it never widens
+/// what is *registered*, only what an event is attributed to. The longest
+/// match wins; on equal length a normalized-arm match beats a raw-only one
+/// (R5), then the lexicographically smallest root decides (N2). Set iteration
+/// order never decides.
+fn containing_watched_root_in(path: &Path, roots: &HashSet<PathBuf>) -> Option<PathBuf> {
+    let normalized = normalize_watch_path(path);
+    let mut best: Option<(&PathBuf, bool)> = None;
+    for root in roots {
+        let normalized_match = normalized.starts_with(root);
+        if !(normalized_match || path.starts_with(root)) {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((candidate, candidate_normalized)) => {
+                root.as_os_str()
+                    .len()
+                    .cmp(&candidate.as_os_str().len())
+                    // Equal length: the canonical arm names the physical
+                    // container, the raw arm only a spelling.
+                    .then_with(|| normalized_match.cmp(&candidate_normalized))
+                    .then_with(|| candidate.cmp(root))
+                    == std::cmp::Ordering::Greater
+            }
+        };
+        if better {
+            best = Some((root, normalized_match));
+        }
+    }
+    best.map(|(root, _)| root.clone())
+}
+
+/// Lock-taking convenience wrapper for tests and non-hot-path callers.
 ///
 /// A poisoned lock still holds a readable set, so it is recovered rather than
 /// treated as "no roots watched": the fallback is about no match, not about a
-/// panic elsewhere (C-N2).
+/// panic elsewhere (C-N2). Production call sites snapshot the set first and use
+/// [`containing_watched_root_in`], so canonicalization never runs under the
+/// lock (N1).
+#[cfg(test)]
 fn containing_watched_root(path: &Path, watched_roots: &Mutex<HashSet<PathBuf>>) -> PathBuf {
     let roots = watched_roots
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let normalized = normalize_watch_path(path);
-    let mut best: Option<PathBuf> = None;
-    for root in roots.iter() {
-        let matches = normalized.starts_with(root) || path.starts_with(root);
-        if matches
-            && best
-                .as_ref()
-                .is_none_or(|b| root.as_os_str().len() > b.as_os_str().len())
-        {
-            best = Some(root.clone());
-        }
-    }
-    best.unwrap_or_else(|| PathBuf::from("/"))
+    let matched = containing_watched_root_in(path, &roots);
+    root_or_sentinel(matched.as_ref())
 }
 
 /// True when two watched roots share a path hierarchy (one contains the
@@ -221,19 +355,38 @@ fn roots_overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
+/// Total order over pending-rename candidates: larger is better. Most
+/// specific root first (byte length; for canonical prefix-related roots this
+/// equals component depth, P3-1), then most recent insertion, then the
+/// lexicographically smallest root.
+///
+/// Extracted so every leg has a direct oracle (NF1): two distinct overlapping
+/// roots can never tie on length, so recency and lexicographic legs are
+/// unreachable through the filter alone.
+fn pending_candidate_cmp(
+    a: (&(PathBuf, usize), &(PathBuf, tokio::time::Instant)),
+    b: (&(PathBuf, usize), &(PathBuf, tokio::time::Instant)),
+) -> std::cmp::Ordering {
+    a.0 .0
+        .as_os_str()
+        .len()
+        .cmp(&b.0 .0.as_os_str().len())
+        .then_with(|| a.1 .1.cmp(&b.1 .1))
+        .then_with(|| b.0 .0.cmp(&a.0 .0))
+}
+
 /// Choose which pending rename a reused tracker id consumes when its exact
 /// `(root, cookie)` key missed. Only candidates whose root overlaps the
 /// destination's root are eligible, and both roots must be registered: the
-/// no-match sentinel from [`containing_watched_root`] is `/`, which prefixes
-/// everything and must not make root scoping vacuous (NF2).
+/// no-match sentinel is `None` (wire-level `/`), which must not make root
+/// scoping vacuous (NF2).
 ///
-/// The choice is deterministic (NF1): the most specific (longest) root wins,
-/// then the most recent insertion, then the lexicographically smallest key.
-/// Iteration order of the pending map never decides.
+/// The choice is deterministic (NF1): see [`pending_candidate_cmp`]. HashMap
+/// iteration order never decides.
 fn most_specific_overlapping_pending<'a, I>(
     candidates: I,
     cookie: usize,
-    watch_root: &Path,
+    watch_root: Option<&Path>,
     registered: &HashSet<PathBuf>,
 ) -> Option<(PathBuf, usize)>
 where
@@ -243,18 +396,12 @@ where
         .into_iter()
         .filter(|((root, pending_cookie), _)| {
             *pending_cookie == cookie
-                && roots_overlap(root, watch_root)
+                && watch_root.is_some_and(|destination| {
+                    roots_overlap(root, destination) && registered.contains(destination)
+                })
                 && registered.contains(root)
-                && registered.contains(watch_root)
         })
-        .max_by(|((root_a, _), (_, at_a)), ((root_b, _), (_, at_b))| {
-            root_a
-                .as_os_str()
-                .len()
-                .cmp(&root_b.as_os_str().len())
-                .then_with(|| at_a.cmp(at_b))
-                .then_with(|| root_b.cmp(root_a))
-        })
+        .max_by(|a, b| pending_candidate_cmp(*a, *b))
         .map(|(key, _)| key.clone())
 }
 
@@ -267,7 +414,15 @@ fn translate_native_event(
     watched_roots: &Mutex<HashSet<PathBuf>>,
 ) -> Option<WatchEvent> {
     let path = event.paths.first().cloned().unwrap_or_default();
-    let watch_root = containing_watched_root(&path, watched_roots);
+    // One snapshot for the whole event: the root attributed to the path and
+    // the registered set consulted by the To fallback must agree, or a
+    // concurrent registration change skews them apart (P2-6). Poisoned locks
+    // still hold a readable set, so they are recovered (C-N2).
+    let registered: HashSet<PathBuf> = watched_roots
+        .lock()
+        .map(|roots| roots.clone())
+        .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+    let watch_root = containing_watched_root_in(&path, &registered);
     let (kind, new_path) = match &event.kind {
         EventKind::Access(_) => return None,
         EventKind::Modify(ModifyKind::Metadata(notify::event::MetadataKind::AccessTime)) => {
@@ -283,70 +438,62 @@ fn translate_native_event(
             }
         }
         EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
-            if let Some(cookie) = event.tracker() {
-                if let Ok(mut pending) = pending_renames.lock() {
-                    if pending.len() >= MAX_RENAME_COOKIES {
-                        // Evict the least recently inserted cookie, not an
-                        // arbitrary HashMap slot.
-                        if let Some(old_key) = pending
-                            .iter()
-                            .min_by_key(|(_, (_, at))| *at)
-                            .map(|(key, _)| key.clone())
-                        {
-                            pending.remove(&old_key);
-                        }
-                    }
-                    pending.insert(
-                        (watch_root.clone(), cookie),
-                        (path.clone(), tokio::time::Instant::now()),
-                    );
-                }
+            // Only a root we actually watch may enter the pending map: the
+            // no-match sentinel is not a root, and admitting it would let it
+            // occupy (and evict from) the bounded map (P2-5).
+            if let (Some(root), Some(cookie)) = (watch_root.as_ref(), event.tracker()) {
+                let mut pending = pending_renames
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                // Bounded insertion: oldest evicted first, deterministic on a
+                // tie (P3-8), and a re-insert of an existing key evicts
+                // nothing (P3-9).
+                insert_pending_rename(
+                    &mut pending,
+                    (root.clone(), cookie),
+                    path.clone(),
+                    tokio::time::Instant::now(),
+                );
             }
             (WatchEventKind::Remove, None)
         }
         EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
             let resolved_new = path.clone();
-            // Snapshot the registered roots before taking the pending lock:
-            // the fallback root (below) is a sentinel, not a watched root.
-            let registered: HashSet<PathBuf> = watched_roots
-                .lock()
-                .map(|roots| roots.clone())
-                .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
-            let paired = match pending_renames.lock() {
-                Ok(mut pending) => event.tracker().and_then(|cookie| {
-                    if let Some(pair) = pending.remove(&(watch_root.clone(), cookie)) {
-                        return Some(pair);
+            let paired = {
+                let mut pending = pending_renames
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                event.tracker().and_then(|cookie| {
+                    // The snapshot above is authoritative for this event:
+                    // `watch_root` is always a root from it, so an exact key
+                    // can never name a root that is no longer registered
+                    // (P2-2). Fallback candidates were inserted by earlier
+                    // events, so both of their sides are re-checked (NF2).
+                    if let Some(root) = watch_root.as_ref() {
+                        if let Some(pair) = pending.remove(&(root.clone(), cookie)) {
+                            return Some(pair);
+                        }
                     }
                     // A move across a watched-root boundary (outer <-> nested)
                     // is one rename whose two sides land in different
                     // containing roots. Pair a reused tracker id only when the
                     // roots overlap; unrelated roots must never exchange one.
-                    //
-                    // The choice is deterministic (NF1): HashMap iteration
-                    // order must not decide which pending rename a reused
-                    // cookie consumes. Prefer the most specific (longest)
-                    // overlapping root, then the most recent insertion, then
-                    // the lexicographically smallest key.
-                    //
-                    // Both sides must name a registered root (NF2):
-                    // `containing_watched_root` returns "/" as the no-match
-                    // sentinel, and "/" prefixes everything, so treating it
-                    // as a real root would make root scoping vacuous.
+                    // See `most_specific_overlapping_pending` for the order
+                    // and the NF2 registration filter.
                     let related = most_specific_overlapping_pending(
                         pending.iter(),
                         cookie,
-                        &watch_root,
+                        watch_root.as_deref(),
                         &registered,
                     );
                     related.and_then(|key| pending.remove(&key))
-                }),
-                Err(_) => None,
+                })
             };
             if let Some((old, _)) = paired {
                 let removed_file =
                     removed_file_for(WatchEventKind::Rename, &event.kind, Some(&resolved_new));
                 return Some(WatchEvent {
-                    root: watch_root,
+                    root: root_or_sentinel(watch_root.as_ref()),
                     path: old,
                     kind: WatchEventKind::Rename,
                     new_path: Some(resolved_new),
@@ -384,7 +531,7 @@ fn translate_native_event(
     // stat/TOCTOU uncertainty is handled inside the helpers above.
     let removed_file = removed_file_for(kind, &event.kind, new_path.as_deref());
     Some(WatchEvent {
-        root: watch_root,
+        root: root_or_sentinel(watch_root.as_ref()),
         path,
         kind,
         new_path,
@@ -601,6 +748,10 @@ pub struct NotifyEventSource {
     // dropped event can still force its root to be re-ingested.
     dropped_roots: Arc<Mutex<HashSet<PathBuf>>>,
     watched_roots: Arc<Mutex<HashSet<PathBuf>>>,
+    // Submitted spellings mapped to the canonical root actually watched, so
+    // an unwatch can still name its registration after an alias path is
+    // deleted (R6).
+    watch_aliases: Mutex<HashMap<PathBuf, PathBuf>>,
     // Shared with the notify callback; the field itself is never re-read here.
     #[allow(dead_code)]
     pending_renames: Arc<Mutex<PendingRenameMap>>,
@@ -642,6 +793,7 @@ impl NotifyEventSource {
             queued_paths,
             dropped_roots,
             watched_roots,
+            watch_aliases: Mutex::new(HashMap::new()),
             pending_renames,
         })
     }
@@ -669,33 +821,67 @@ impl WatchEventSource for NotifyEventSource {
         // Fail closed: a root we cannot actually watch must not be recorded
         // as active. Recursive mode covers nested source files. Never nest
         // the watcher and root-set guards — lock one at a time.
+        //
+        // Canonicalize first and hand the canonical path to the watcher (R9):
+        // watching the raw spelling and recording the canonical one let a
+        // pathname swap between the two name different objects.
+        let normalized = normalize_watch_path(root);
         {
             let mut watcher = self
                 .watcher
                 .lock()
                 .map_err(|_| "watch watcher mutex poisoned".to_string())?;
             watcher
-                .watch(root, notify::RecursiveMode::Recursive)
-                .map_err(|err| format!("could not watch {}: {err}", root.display()))?;
+                .watch(&normalized, notify::RecursiveMode::Recursive)
+                .map_err(|err| format!("could not watch {}: {err}", normalized.display()))?;
         }
-        let mut roots = self
-            .watched_roots
+        {
+            let mut roots = self
+                .watched_roots
+                .lock()
+                .map_err(|_| "watch roots mutex poisoned".to_string())?;
+            roots.insert(normalized.clone());
+        }
+        let mut aliases = self
+            .watch_aliases
             .lock()
-            .map_err(|_| "watch roots mutex poisoned".to_string())?;
-        roots.insert(normalize_watch_path(root));
+            .map_err(|_| "watch aliases mutex poisoned".to_string())?;
+        aliases.insert(normalized.clone(), normalized.clone());
+        aliases.insert(root.to_path_buf(), normalized);
         Ok(())
     }
 
     fn unwatch_root(&self, root: &Path) -> Result<(), String> {
         let normalized = normalize_watch_path(root);
-        let watched = {
+        // A deleted root cannot canonicalize back to the identity recorded at
+        // registration; the alias map remembers the submitted spelling so the
+        // entry is still found and removed instead of leaking (R6).
+        let alias_targets: HashSet<PathBuf> = {
+            let aliases = self
+                .watch_aliases
+                .lock()
+                .map_err(|_| "watch aliases mutex poisoned".to_string())?;
+            [normalized.clone(), root.to_path_buf()]
+                .iter()
+                .filter_map(|spelling| aliases.get(spelling).cloned())
+                .collect()
+        };
+        let targets: Vec<PathBuf> = {
             let roots = self
                 .watched_roots
                 .lock()
                 .map_err(|_| "watch roots mutex poisoned".to_string())?;
-            roots.contains(&normalized) || roots.contains(root)
+            roots
+                .iter()
+                .filter(|stored| {
+                    **stored == normalized
+                        || stored.as_path() == root
+                        || alias_targets.contains(*stored)
+                })
+                .cloned()
+                .collect()
         };
-        if !watched {
+        if targets.is_empty() {
             return Ok(());
         }
         {
@@ -703,16 +889,42 @@ impl WatchEventSource for NotifyEventSource {
                 .watcher
                 .lock()
                 .map_err(|_| "watch watcher mutex poisoned".to_string())?;
-            watcher
-                .unwatch(root)
-                .map_err(|err| format!("could not unwatch {}: {err}", root.display()))?;
+            for target in &targets {
+                match watcher.unwatch(target) {
+                    Ok(()) => {}
+                    // The root is already gone: there is no watch left to
+                    // remove, so the bookkeeping below is the whole cleanup.
+                    // Backends report this as PathNotFound (poll) or
+                    // WatchNotFound (a kernel-invalidated inotify watch, or a
+                    // kqueue watch the backend no longer tracks -- notify 9's
+                    // kqueue `unwatch` returns WatchNotFound for it). A
+                    // Generic error is not swallowed: it can hide a real
+                    // backend failure (P3-4).
+                    Err(err)
+                        if matches!(
+                            err.kind,
+                            notify::ErrorKind::PathNotFound | notify::ErrorKind::WatchNotFound
+                        ) => {}
+                    Err(err) => {
+                        return Err(format!("could not unwatch {}: {err}", target.display()))
+                    }
+                }
+            }
         }
-        let mut roots = self
-            .watched_roots
+        {
+            let mut roots = self
+                .watched_roots
+                .lock()
+                .map_err(|_| "watch roots mutex poisoned".to_string())?;
+            for target in &targets {
+                roots.remove(target);
+            }
+        }
+        let mut aliases = self
+            .watch_aliases
             .lock()
-            .map_err(|_| "watch roots mutex poisoned".to_string())?;
-        roots.remove(&normalized);
-        roots.remove(root);
+            .map_err(|_| "watch aliases mutex poisoned".to_string())?;
+        aliases.retain(|_, target| !targets.contains(target));
         Ok(())
     }
 }
@@ -1066,6 +1278,102 @@ struct BurstState {
     last: tokio::time::Instant,
 }
 
+/// Canonical acquisition order for the mutexes a scheduling snapshot touches:
+/// `state` -> `active` -> `retry_at` -> `bursts`. A total order is what rules
+/// out a lock cycle, so every acquisition goes through the `lock_*` helpers on
+/// [`IngestWatchService`]; a new nested site cannot silently invert it.
+/// `retry_at` precedes `bursts` because that is the order `fire`, `unregister`
+/// and `reconcile` already use. Test builds record the held ranks per thread
+/// and panic on the first inversion instead of deadlocking under contention.
+const RANK_STATE: u8 = 0;
+const RANK_ACTIVE: u8 = 1;
+const RANK_RETRY_AT: u8 = 2;
+const RANK_BURSTS: u8 = 3;
+
+/// Guard returned by the ranked lock helpers: dereferences to the payload and
+/// releases the recorded rank on drop. Guards are dropped LIFO in this module,
+/// so the rank stack stays balanced.
+struct OrderedGuard<'a, T> {
+    guard: std::sync::MutexGuard<'a, T>,
+}
+
+impl<T> std::ops::Deref for OrderedGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T> std::ops::DerefMut for OrderedGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for OrderedGuard<'_, T> {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        lock_order::release();
+    }
+}
+
+fn lock_ordered<'a, T>(
+    mutex: &'a Mutex<T>,
+    _rank: u8,
+) -> std::sync::LockResult<OrderedGuard<'a, T>> {
+    #[cfg(test)]
+    lock_order::acquire(_rank);
+    match mutex.lock() {
+        Ok(guard) => Ok(OrderedGuard { guard }),
+        // The poison error still owns the recovered guard, so its rank is
+        // released when the caller either recovers or drops it.
+        Err(poisoned) => Err(std::sync::PoisonError::new(OrderedGuard {
+            guard: poisoned.into_inner(),
+        })),
+    }
+}
+
+#[cfg(test)]
+mod lock_order {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HELD_RANKS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn rank_name(rank: u8) -> &'static str {
+        match rank {
+            super::RANK_STATE => "state",
+            super::RANK_ACTIVE => "active",
+            super::RANK_RETRY_AT => "retry_at",
+            super::RANK_BURSTS => "bursts",
+            _ => "unknown",
+        }
+    }
+
+    pub(super) fn acquire(rank: u8) {
+        HELD_RANKS.with(|held| {
+            let mut held = held.borrow_mut();
+            if let Some(&outer) = held.last() {
+                assert!(
+                    rank >= outer,
+                    "lock order inversion: {} requested while holding {}",
+                    rank_name(rank),
+                    rank_name(outer)
+                );
+            }
+            held.push(rank);
+        });
+    }
+
+    pub(super) fn release() {
+        HELD_RANKS.with(|held| {
+            held.borrow_mut().pop();
+        });
+    }
+}
+
 /// Client-agnostic watcher core: owns registrations, runtime state, and
 /// status behind the event source / store / trigger ports. Concrete adapters
 /// are wired only at the composition root.
@@ -1116,10 +1424,23 @@ impl IngestWatchService {
             .map_err(|err| anyhow::anyhow!("{err}"))
     }
 
-    fn lock_state(&self) -> anyhow::Result<std::sync::MutexGuard<'_, CoreState>> {
-        self.state
-            .lock()
+    fn lock_state(&self) -> anyhow::Result<OrderedGuard<'_, CoreState>> {
+        lock_ordered(&self.state, RANK_STATE)
             .map_err(|_| anyhow::anyhow!("watch state mutex poisoned"))
+    }
+
+    fn lock_active(&self) -> std::sync::LockResult<OrderedGuard<'_, HashSet<RootKey>>> {
+        lock_ordered(&self.active, RANK_ACTIVE)
+    }
+
+    fn lock_retry_at(
+        &self,
+    ) -> std::sync::LockResult<OrderedGuard<'_, HashMap<RootKey, tokio::time::Instant>>> {
+        lock_ordered(&self.retry_at, RANK_RETRY_AT)
+    }
+
+    fn lock_bursts(&self) -> std::sync::LockResult<OrderedGuard<'_, HashMap<RootKey, BurstState>>> {
+        lock_ordered(&self.bursts, RANK_BURSTS)
     }
 
     fn activate(&self, canonical: &Path) -> anyhow::Result<()> {
@@ -1134,6 +1455,59 @@ impl IngestWatchService {
             .map_err(|err| anyhow::anyhow!("{err}"))
     }
 
+    /// Registrations as the durable registry stores them: sorted by
+    /// `namespace/canonical_path` so the file is stable, minus `skip`.
+    fn registration_rows(state: &CoreState, skip: Option<&RootKey>) -> Vec<Registration> {
+        let mut regs: Vec<Registration> = state
+            .roots
+            .iter()
+            .filter(|(key, _)| skip != Some(*key))
+            .map(|(_, runtime)| runtime.registration.clone())
+            .collect();
+        regs.sort_by(|a, b| {
+            format!("{}/{}", a.namespace, a.canonical_path.display()).cmp(&format!(
+                "{}/{}",
+                b.namespace,
+                b.canonical_path.display()
+            ))
+        });
+        regs
+    }
+
+    /// After an ancestor root's OS watch is removed, re-arm every registered
+    /// descendant: a backend may reset or drop watches inherited from a
+    /// recursive ancestor (notify 9 preserves nested user watches, but that is
+    /// the backend's guarantee, not ours). A failed re-arm marks the
+    /// descendant inactive so `ensure_runtime` retries it.
+    fn rearm_nested_roots(&self, state: &mut CoreState, ancestor: &Path) {
+        let nested: Vec<RootKey> = state
+            .roots
+            .keys()
+            .filter(|key| {
+                let path = &key.1;
+                path.as_path() != ancestor && path.starts_with(ancestor)
+            })
+            .cloned()
+            .collect();
+        for key in nested {
+            let path = key.1.clone();
+            let active = match self.activate(&path) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(
+                        "could not re-arm nested watch {} after unwatching {}: {err}",
+                        path.display(),
+                        ancestor.display()
+                    );
+                    false
+                }
+            };
+            if let Some(runtime) = state.roots.get_mut(&key) {
+                runtime.watch_active = active;
+            }
+        }
+    }
+
     fn mark_watch_active(&self, key: &(String, PathBuf), active: bool) -> anyhow::Result<()> {
         let mut state = self.lock_state()?;
         if let Some(runtime) = state.roots.get_mut(key) {
@@ -1145,19 +1519,7 @@ impl IngestWatchService {
     fn persist_state(&self) -> anyhow::Result<()> {
         let regs = {
             let state = self.lock_state()?;
-            let mut regs: Vec<Registration> = state
-                .roots
-                .values()
-                .map(|runtime| runtime.registration.clone())
-                .collect();
-            regs.sort_by(|a, b| {
-                format!("{}/{}", a.namespace, a.canonical_path.display()).cmp(&format!(
-                    "{}/{}",
-                    b.namespace,
-                    b.canonical_path.display()
-                ))
-            });
-            regs
+            Self::registration_rows(&state, None)
         };
         self.store.save(&regs)?;
         Ok(())
@@ -1230,37 +1592,79 @@ impl IngestWatchService {
     pub fn unregister(&self, namespace: &str, raw: &Path) -> anyhow::Result<bool> {
         let canonical = self.canonical_or_err(raw)?;
         let key = (namespace.to_string(), canonical.clone());
+        // Hold `state` across the watcher change, the durable save and the
+        // in-memory removal: events cannot observe a root that is gone from
+        // memory but still in the registry (or the reverse), and a concurrent
+        // re-registration cannot interleave with the failure path (P3-3).
+        // Kernel-level events that arrive while the watch is removed are
+        // dropped by the backend, not by this core; on a failed persist the
+        // root is re-armed and its pending set and scheduling survive, so only
+        // events landing inside that window are lost.
         let mut state = self.lock_state()?;
-        let removed = state.roots.remove(&key).is_some();
-        let still_referenced = state.roots.values().any(|runtime| {
-            runtime.registration.namespace != namespace
-                && runtime.registration.canonical_path == canonical
-        });
-        drop(state);
-        if !removed {
+        if !state.roots.contains_key(&key) {
             return Ok(false);
         }
-        // Clear all pending scheduling for the key so an elapsed debounce or
-        // backoff deadline cannot re-arm a root that is no longer registered.
-        {
-            let mut bursts = self
-                .bursts
-                .lock()
-                .map_err(|_| anyhow::anyhow!("burst mutex poisoned"))?;
-            bursts.remove(&key);
-        }
-        {
-            let mut retries = self
-                .retry_at
-                .lock()
-                .map_err(|_| anyhow::anyhow!("retry mutex poisoned"))?;
-            retries.remove(&key);
-        }
-        self.persist_state()?;
+        // Another namespace may still own the same path; unwatch only when
+        // this was the last registration for it.
+        let still_referenced = state.roots.iter().any(|(other, runtime)| {
+            other != &key && runtime.registration.canonical_path == canonical
+        });
         if !still_referenced {
-            self.deactivate(&canonical)?;
+            // Deactivate before the durable removal (R10): a leaked watch must
+            // not outlive a removed registration. On failure nothing has been
+            // removed from memory or from the registry yet, so the runtime and
+            // its pending scheduling stay intact for the retry.
+            let deactivated = self.deactivate(&canonical);
+            // An ancestor unwatch can reset or drop watches inherited by a
+            // registered descendant, so re-arm them -- but only once the
+            // ancestor watch is really gone. A failed unwatch leaves the
+            // ancestor armed, so descendant watch state must stay untouched
+            // for the retry.
+            if deactivated.is_ok() {
+                self.rearm_nested_roots(&mut state, &canonical);
+            }
+            deactivated?;
         }
-        Ok(removed)
+        let registrations = Self::registration_rows(&state, Some(&key));
+        if let Err(err) = self.store.save(&registrations) {
+            if !still_referenced {
+                match self.activate(&canonical) {
+                    Ok(()) => {
+                        if let Some(runtime) = state.roots.get_mut(&key) {
+                            runtime.watch_active = true;
+                        }
+                    }
+                    Err(reactivate_err) => {
+                        // The watch is gone, so a true flag would make status
+                        // lie and make ensure_runtime skip the activation
+                        // retry (P3-3).
+                        if let Some(runtime) = state.roots.get_mut(&key) {
+                            runtime.watch_active = false;
+                        }
+                        return Err(anyhow::anyhow!(
+                            "{err}; could not re-activate watch after failed persist: {reactivate_err}"
+                        ));
+                    }
+                }
+            }
+            return Err(err);
+        }
+        state.roots.remove(&key);
+        // Clear scheduling only after the durable removal: every failure
+        // above returns with the runtime and its debounce/retry state intact
+        // (P3-3). `state` is still held so a concurrent re-registration of the
+        // same key cannot slot fresh scheduling under this removal. A poisoned
+        // lock still holds readable data, so recover it. The canonical order
+        // (retry_at, then bursts) is shared with `fire` and checked by the
+        // ranked guards.
+        self.lock_retry_at()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&key);
+        self.lock_bursts()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&key);
+        drop(state);
+        Ok(true)
     }
 
     pub fn on_ingest_success(&self, namespace: &str, canonical: &Path) -> anyhow::Result<()> {
@@ -1449,8 +1853,7 @@ impl IngestWatchService {
         let no_match = matched_keys.is_empty();
         {
             let mut bursts = self
-                .bursts
-                .lock()
+                .lock_bursts()
                 .map_err(|_| anyhow::anyhow!("burst mutex poisoned"))?;
             for key in matched_keys {
                 match bursts.get_mut(&key) {
@@ -1476,16 +1879,19 @@ impl IngestWatchService {
     /// Roots whose debounce window or backoff retry is ready to fire.
     /// A root with an in-flight trigger is never returned (no overlap).
     pub fn due_keys(&self, now: tokio::time::Instant) -> Vec<RootKey> {
-        let active = match self.active.lock() {
+        let active = match self.lock_active() {
             Ok(a) => a,
             Err(_) => return Vec::new(),
         };
-        let bursts = match self.bursts.lock() {
-            Ok(b) => b,
+        // Canonical order: retry_at before bursts. Taking bursts first here
+        // was the one nesting in this module that could close a lock cycle
+        // with `fire`/`unregister`/`reconcile`.
+        let retries = match self.lock_retry_at() {
+            Ok(r) => r,
             Err(_) => return Vec::new(),
         };
-        let retries = match self.retry_at.lock() {
-            Ok(r) => r,
+        let bursts = match self.lock_bursts() {
+            Ok(b) => b,
             Err(_) => return Vec::new(),
         };
         let mut due: Vec<RootKey> = Vec::new();
@@ -1523,23 +1929,23 @@ impl IngestWatchService {
 
     fn next_deadline_from(&self, now: tokio::time::Instant) -> tokio::time::Instant {
         let far_future = now + MAX_WINDOW + QUIET_PERIOD;
-        // Snapshot each map in turn — never hold two guards at once.
-        let active = match self.active.lock() {
+        let active = match self.lock_active() {
             Ok(active) => active,
             Err(_) => return far_future,
         };
+        // Same canonical order as `due_keys`: retry_at, then bursts.
+        let retries = match self.lock_retry_at() {
+            Ok(retries) => retries,
+            Err(_) => return far_future,
+        };
         let snapshots: Vec<(RootKey, tokio::time::Instant, tokio::time::Instant)> =
-            match self.bursts.lock() {
+            match self.lock_bursts() {
                 Ok(bursts) => bursts
                     .iter()
                     .map(|(key, burst)| (key.clone(), burst.first, burst.last))
                     .collect(),
                 Err(_) => return far_future,
             };
-        let retries = match self.retry_at.lock() {
-            Ok(retries) => retries,
-            Err(_) => return far_future,
-        };
         let mut earliest = far_future;
         for (key, first, last) in snapshots {
             // An in-flight root is driven by its firing task, not by a timer.
@@ -1570,8 +1976,7 @@ impl IngestWatchService {
     pub async fn fire(&self, key: &RootKey) -> anyhow::Result<()> {
         {
             let mut active = self
-                .active
-                .lock()
+                .lock_active()
                 .map_err(|_| anyhow::anyhow!("active mutex poisoned"))?;
             if !active.insert(key.clone()) {
                 return Ok(());
@@ -1580,8 +1985,7 @@ impl IngestWatchService {
         let started = tokio::time::Instant::now();
         {
             let mut retries = self
-                .retry_at
-                .lock()
+                .lock_retry_at()
                 .map_err(|_| anyhow::anyhow!("retry mutex poisoned"))?;
             retries.remove(key);
         }
@@ -1607,13 +2011,8 @@ impl IngestWatchService {
         };
         let finished = tokio::time::Instant::now();
         let mut retry_at: Option<tokio::time::Instant> = None;
-        // A root may be unregistered while the trigger is in flight. If so,
-        // do not re-arm any debounce/backoff scheduling below.
-        let root_exists = {
-            // One lock at a time throughout: no nested guards means no
-            // possible inversion with `ingest_event`'s state-then-burst path.
+        {
             let mut state = self.lock_state()?;
-            let root_exists = state.roots.contains_key(key);
             if let Some(runtime) = state.roots.get_mut(key) {
                 runtime.last_trigger_unix = Some(unix_now_secs());
                 runtime.last_outcome = Some(outcome.clone());
@@ -1629,38 +2028,34 @@ impl IngestWatchService {
                     retry_at = Some(finished + delay);
                 }
             }
-            root_exists
-        };
-        if root_exists {
-            if let Some(at) = retry_at {
-                let mut retries = self
-                    .retry_at
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("retry mutex poisoned"))?;
-                retries.insert(key.clone(), at);
-            }
         }
         {
             let mut active = self
-                .active
-                .lock()
+                .lock_active()
                 .map_err(|_| anyhow::anyhow!("active mutex poisoned"))?;
             active.remove(key);
         }
-        let events_during_run = {
-            let bursts = self
-                .bursts
-                .lock()
+        {
+            // Re-read the runtime under the state lock: an unregister may have
+            // landed while the trigger was in flight. Deciding burst removal
+            // from a stale existence read either deleted a restored burst or
+            // re-created one for a root that is already gone (P3-3).
+            let mut state = self.lock_state()?;
+            let root_exists = state.roots.contains_key(key);
+            if root_exists {
+                if let Some(at) = retry_at {
+                    self.lock_retry_at()
+                        .map_err(|_| anyhow::anyhow!("retry mutex poisoned"))?
+                        .insert(key.clone(), at);
+                }
+            }
+            let mut bursts = self
+                .lock_bursts()
                 .map_err(|_| anyhow::anyhow!("burst mutex poisoned"))?;
             let during = bursts
                 .get(key)
                 .map(|burst| burst.last >= started)
                 .unwrap_or(false);
-            drop(bursts);
-            let mut bursts = self
-                .bursts
-                .lock()
-                .map_err(|_| anyhow::anyhow!("burst mutex poisoned"))?;
             if !root_exists || (outcome.state == TriggerState::Finished && !during) {
                 bursts.remove(key);
             } else {
@@ -1674,15 +2069,12 @@ impl IngestWatchService {
                     },
                 );
             }
-            during
-        };
-        {
-            let mut state = self.lock_state()?;
+            drop(bursts);
             if let Some(runtime) = state.roots.get_mut(key) {
-                runtime.dirty = outcome.state == TriggerState::Failed || events_during_run;
+                runtime.dirty = outcome.state == TriggerState::Failed || during;
                 runtime.pending.clear();
             }
-        }
+        };
         Ok(())
     }
 
@@ -1796,15 +2188,13 @@ impl IngestWatchService {
                 let finished = tokio::time::Instant::now();
                 {
                     let mut retries = self
-                        .retry_at
-                        .lock()
+                        .lock_retry_at()
                         .map_err(|_| anyhow::anyhow!("retry mutex poisoned"))?;
                     retries.insert(key.clone(), finished + delay);
                 }
                 {
                     let mut bursts = self
-                        .bursts
-                        .lock()
+                        .lock_bursts()
                         .map_err(|_| anyhow::anyhow!("burst mutex poisoned"))?;
                     bursts.insert(
                         key,
@@ -1841,9 +2231,9 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let queued = Mutex::new(HashSet::new());
         let dropped = Mutex::new(HashSet::new());
-        let watched = Mutex::new(HashSet::new());
         let root_a = PathBuf::from("/tmp/root-a");
         let root_b = PathBuf::from("/tmp/root-b");
+        let watched = Mutex::new(HashSet::from([root_a.clone(), root_b.clone()]));
 
         // Fill the single slot with a distinct event from root A.
         enqueue_coalesced(
@@ -1883,6 +2273,67 @@ mod tests {
             !marked.contains(&root_a),
             "enqueued root must not be marked"
         );
+    }
+
+    /// R3/P2-5: the `/` no-match sentinel is never a root. An overflow drop of
+    /// an event outside every watched root must not record it (it would
+    /// re-ingest nothing and hide the loss), while a registered root still is.
+    #[test]
+    fn overflow_drop_never_records_the_unmatched_root_sentinel() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let queued = Mutex::new(HashSet::new());
+        let dropped = Mutex::new(HashSet::new());
+        let root = PathBuf::from("/tmp/watch-real");
+        let watched = Mutex::new(HashSet::from([root.clone()]));
+
+        // Fill the single slot.
+        enqueue_coalesced(
+            &tx,
+            &queued,
+            &dropped,
+            &watched,
+            WatchEvent {
+                root: root.clone(),
+                path: root.join("filler.rs"),
+                kind: WatchEventKind::Modify,
+                new_path: None,
+                removed_file: false,
+            },
+        );
+        // Outside every watched root: root field is the sentinel.
+        enqueue_coalesced(
+            &tx,
+            &queued,
+            &dropped,
+            &watched,
+            WatchEvent {
+                root: PathBuf::from("/"),
+                path: PathBuf::from("/elsewhere/outside.rs"),
+                kind: WatchEventKind::Modify,
+                new_path: None,
+                removed_file: false,
+            },
+        );
+        assert!(
+            dropped.lock().unwrap().is_empty(),
+            "the sentinel must never be recorded as a dropped root"
+        );
+
+        // A genuinely registered root is still recorded.
+        enqueue_coalesced(
+            &tx,
+            &queued,
+            &dropped,
+            &watched,
+            WatchEvent {
+                root: root.clone(),
+                path: root.join("dropped.rs"),
+                kind: WatchEventKind::Modify,
+                new_path: None,
+                removed_file: false,
+            },
+        );
+        assert_eq!(*dropped.lock().unwrap(), HashSet::from([root]));
     }
 
     /// A-N1: a rename spanning an outer and a nested watched root has two
@@ -2099,8 +2550,15 @@ mod tests {
         std::os::unix::fs::symlink(&target_dir, &link_to_dir).unwrap();
         let dangling = target_dir.join("dangling");
         std::os::unix::fs::symlink(root.join("missing"), &dangling).unwrap();
+        // The paired path can arrive after the destination is gone; the
+        // host-default rule then applies (file on non-Windows).
+        let absent = target_dir.join("absent");
         let roots = Mutex::new(HashSet::from([root.clone()]));
-        for dest in [&link_to_dir, &dangling] {
+        for (dest, expected) in [
+            (&link_to_dir, true),
+            (&dangling, true),
+            (&absent, cfg!(not(windows))),
+        ] {
             let both = Event {
                 kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
                 paths: vec![old.clone(), dest.clone()],
@@ -2109,9 +2567,10 @@ mod tests {
             let pending = Mutex::new(HashMap::new());
             let translated = translate_native_event(&both, &pending, &roots).unwrap();
             assert_eq!(translated.kind, WatchEventKind::Rename);
-            assert!(
-                translated.removed_file,
-                "a symlink destination is an entry (Both): {dest:?}"
+            assert_eq!(translated.new_path, Some(dest.clone()));
+            assert_eq!(
+                translated.removed_file, expected,
+                "destination entry classification (Both): {dest:?}"
             );
 
             let from = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
@@ -2120,13 +2579,16 @@ mod tests {
             let to = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
                 .add_path(dest.clone())
                 .set_tracker(3);
-            assert!(translate_native_event(&from, &pending, &roots).is_some());
+            let from_translated = translate_native_event(&from, &pending, &roots).unwrap();
+            assert_eq!(from_translated.kind, WatchEventKind::Remove);
+            assert_eq!(from_translated.path, old);
             let paired = translate_native_event(&to, &pending, &roots).unwrap();
             assert_eq!(paired.kind, WatchEventKind::Rename);
             assert_eq!(paired.path, old);
-            assert!(
-                paired.removed_file,
-                "a symlink destination is an entry (paired): {dest:?}"
+            assert_eq!(paired.new_path, Some(dest.clone()));
+            assert_eq!(
+                paired.removed_file, expected,
+                "destination entry classification (paired): {dest:?}"
             );
         }
     }
@@ -2174,9 +2636,17 @@ mod tests {
         let inner = outer.join("nested");
         let roots = Mutex::new(HashSet::from([outer.clone(), inner.clone()]));
 
-        for (old, new) in [
-            (inner.join("src/moved.rs"), outer.join("src/moved.rs")),
-            (outer.join("src/moved.rs"), inner.join("src/moved.rs")),
+        for (old, new, expected_root) in [
+            (
+                inner.join("src/moved.rs"),
+                outer.join("src/moved.rs"),
+                outer.clone(),
+            ),
+            (
+                outer.join("src/moved.rs"),
+                inner.join("src/moved.rs"),
+                inner.clone(),
+            ),
         ] {
             let pending = Mutex::new(HashMap::new());
             let from = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
@@ -2187,7 +2657,6 @@ mod tests {
                 .set_tracker(11);
             assert!(translate_native_event(&from, &pending, &roots).is_some());
             let paired = translate_native_event(&to, &pending, &roots).unwrap();
-            let expected_root = containing_watched_root(&new, &roots);
             assert_eq!(paired.kind, WatchEventKind::Rename, "{old:?} -> {new:?}");
             assert_eq!(paired.path, old);
             assert_eq!(paired.new_path, Some(new.clone()));
@@ -2205,7 +2674,7 @@ mod tests {
         let deeper = inner.join("deep");
         let registered = HashSet::from([outer.clone(), inner.clone(), deeper.clone()]);
         let at = tokio::time::Instant::now();
-        let candidates = vec![
+        let candidates = [
             ((outer.clone(), 7), (outer.join("old-outer.rs"), at)),
             ((inner.clone(), 7), (inner.join("old-inner.rs"), at)),
             ((deeper.clone(), 7), (deeper.join("old-deep.rs"), at)),
@@ -2219,7 +2688,7 @@ mod tests {
                 .map(|&i| (&candidates[i].0, &candidates[i].1))
                 .collect();
             assert_eq!(
-                most_specific_overlapping_pending(view, 7, &outer, &registered),
+                most_specific_overlapping_pending(view, 7, Some(&outer), &registered),
                 expected.clone(),
                 "order {order:?}"
             );
@@ -2259,6 +2728,283 @@ mod tests {
             .set_tracker(32);
         let translated = translate_native_event(&to_outside, &pending, &roots).unwrap();
         assert_eq!(translated.kind, WatchEventKind::Create);
+    }
+
+    /// NF2 (outside -> outside): neither side is inside a watched root, so the
+    /// no-match sentinel must not be admitted to the pending map (P2-5) nor
+    /// pair two unrelated outside paths.
+    #[test]
+    fn translate_native_rename_from_outside_does_not_enter_pending_map() {
+        let roots = Mutex::new(HashSet::from([PathBuf::from("/tmp/watch-real")]));
+        let outside = PathBuf::from("/elsewhere/outside");
+        let pending = Mutex::new(HashMap::new());
+        let from = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+            .add_path(outside.join("old.rs"))
+            .set_tracker(33);
+        assert!(translate_native_event(&from, &pending, &roots).is_some());
+        assert!(
+            pending.lock().unwrap().is_empty(),
+            "the sentinel must never occupy the bounded pending map"
+        );
+        let to = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+            .add_path(outside.join("new.rs"))
+            .set_tracker(33);
+        let translated = translate_native_event(&to, &pending, &roots).unwrap();
+        assert_eq!(translated.kind, WatchEventKind::Create);
+    }
+
+    /// P2-2: a From recorded while its root was registered must not pair a To
+    /// that arrives after the root was unregistered -- the exact-key fast path
+    /// is a cross-root pairing too and consults the registered snapshot.
+    #[test]
+    fn translate_native_rename_to_after_unregister_does_not_pair() {
+        let root = PathBuf::from("/tmp/watch-race");
+        let roots = Mutex::new(HashSet::from([root.clone()]));
+        let pending = Mutex::new(HashMap::new());
+        let from = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+            .add_path(root.join("old.rs"))
+            .set_tracker(41);
+        assert!(translate_native_event(&from, &pending, &roots).is_some());
+        assert!(pending.lock().unwrap().contains_key(&(root.clone(), 41)));
+
+        roots.lock().unwrap().clear();
+        let to = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+            .add_path(root.join("new.rs"))
+            .set_tracker(41);
+        let translated = translate_native_event(&to, &pending, &roots).unwrap();
+        assert_eq!(translated.kind, WatchEventKind::Create);
+
+        // The same rule at the sentinel: with no registered root, a From
+        // outside every root must not occupy the pending map, so a matching
+        // To outside cannot pair through the exact `/` key. The base admitted
+        // the sentinel and paired these two unrelated paths (P2-1/P2-5).
+        let outside = PathBuf::from("/elsewhere/outside");
+        let from_outside = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+            .add_path(outside.join("old.rs"))
+            .set_tracker(42);
+        assert!(translate_native_event(&from_outside, &pending, &roots).is_some());
+        assert!(
+            !pending
+                .lock()
+                .unwrap()
+                .contains_key(&(PathBuf::from("/"), 42)),
+            "the no-match sentinel must not enter the pending map"
+        );
+        let to_outside = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+            .add_path(outside.join("new.rs"))
+            .set_tracker(42);
+        let translated = translate_native_event(&to_outside, &pending, &roots).unwrap();
+        assert_eq!(translated.kind, WatchEventKind::Create);
+    }
+
+    /// R5: on equal root length the canonical arm beats a raw-only spelling,
+    /// even though the raw root sorts first lexicographically. Without the arm
+    /// tie-break the lexicographic leg would pick the link spelling.
+    #[cfg(unix)]
+    #[test]
+    fn containing_watched_root_prefers_the_normalized_arm_on_equal_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let path = link.join("file.rs");
+        assert_eq!(
+            real.as_os_str().len(),
+            link.as_os_str().len(),
+            "fixture must tie on length"
+        );
+        let roots = HashSet::from([real.clone(), link.clone()]);
+        assert_eq!(containing_watched_root_in(&path, &roots), Some(real));
+    }
+
+    /// P3-8: equal insertion instants are broken by the full key, never by
+    /// HashMap iteration order.
+    #[test]
+    fn oldest_pending_key_breaks_instant_ties_on_the_key() {
+        let at = tokio::time::Instant::now();
+        let mut pending: PendingRenameMap = HashMap::new();
+        pending.insert((PathBuf::from("/b"), 2), (PathBuf::from("/b/x"), at));
+        pending.insert((PathBuf::from("/a"), 9), (PathBuf::from("/a/x"), at));
+        assert_eq!(oldest_pending_key(&pending), Some((PathBuf::from("/a"), 9)));
+        let later = at + Duration::from_millis(1);
+        pending.insert((PathBuf::from("/0"), 1), (PathBuf::from("/0/x"), later));
+        assert_eq!(oldest_pending_key(&pending), Some((PathBuf::from("/a"), 9)));
+    }
+
+    /// P3-9: at capacity, re-inserting an existing key evicts nothing.
+    #[test]
+    fn insert_pending_rename_reinserting_a_key_at_capacity_evicts_nothing() {
+        let at = tokio::time::Instant::now();
+        // Distinct, increasing insertion instants: the key under test is
+        // provably not the oldest, so a buggy evict-on-reinsert removes a
+        // different key and the set assertion is deterministic (P3-2).
+        let mut pending: PendingRenameMap = (0..MAX_RENAME_COOKIES)
+            .map(|i| {
+                (
+                    (PathBuf::from(format!("/r{i}")), i),
+                    (PathBuf::from("/p"), at + Duration::from_millis(i as u64)),
+                )
+            })
+            .collect();
+        let original: HashSet<(PathBuf, usize)> = pending.keys().cloned().collect();
+        let key = (PathBuf::from("/r5"), 5);
+        insert_pending_rename(
+            &mut pending,
+            key,
+            PathBuf::from("/p"),
+            at + Duration::from_millis(MAX_RENAME_COOKIES as u64),
+        );
+        assert_eq!(pending.len(), MAX_RENAME_COOKIES);
+        assert_eq!(
+            pending.keys().cloned().collect::<HashSet<_>>(),
+            original,
+            "an existing key must not evict another pending rename"
+        );
+    }
+
+    /// P3-4: an orphaned cookie (a `From` with no `To`) expires instead of
+    /// occupying the bounded pending map forever.
+    #[test]
+    fn insert_pending_rename_prunes_orphaned_cookies() {
+        let at = tokio::time::Instant::now();
+        let mut pending: PendingRenameMap = HashMap::new();
+        pending.insert((PathBuf::from("/old"), 1), (PathBuf::from("/old/x"), at));
+        pending.insert(
+            (PathBuf::from("/fresh"), 2),
+            (PathBuf::from("/fresh/x"), at + RENAME_COOKIE_TTL),
+        );
+        insert_pending_rename(
+            &mut pending,
+            (PathBuf::from("/new"), 3),
+            PathBuf::from("/new/x"),
+            at + RENAME_COOKIE_TTL + Duration::from_millis(1),
+        );
+        assert!(
+            !pending.contains_key(&(PathBuf::from("/old"), 1)),
+            "an entry past the TTL must be pruned"
+        );
+        assert!(pending.contains_key(&(PathBuf::from("/fresh"), 2)));
+        assert!(pending.contains_key(&(PathBuf::from("/new"), 3)));
+    }
+
+    /// NF1 direct oracle: every leg of the pending-candidate order is decided
+    /// on its own -- length first, then recency, then the lexicographically
+    /// smallest root. Reaching recency/lexicographic through the filter alone
+    /// is impossible with distinct-length overlapping roots.
+    #[test]
+    fn pending_candidate_order_decides_each_leg() {
+        use std::cmp::Ordering;
+        let at = tokio::time::Instant::now();
+        let later = at + Duration::from_millis(1);
+        let short = PathBuf::from("/tmp/a");
+        let long = PathBuf::from("/tmp/a/b");
+        let left = PathBuf::from("/tmp/r-left");
+
+        let cmp =
+            |(k_a, v_a): (&(PathBuf, usize), &(PathBuf, tokio::time::Instant)),
+             (k_b, v_b): (&(PathBuf, usize), &(PathBuf, tokio::time::Instant))| {
+                pending_candidate_cmp((k_a, v_a), (k_b, v_b))
+            };
+        let entry = |root: &PathBuf, cookie: usize, time| {
+            ((root.clone(), cookie), (root.join("old.rs"), time))
+        };
+
+        // Length dominates recency: the older, more specific root wins.
+        let older_long = entry(&long, 7, at);
+        let newer_short = entry(&short, 7, later);
+        assert_eq!(
+            cmp(
+                (&older_long.0, &older_long.1),
+                (&newer_short.0, &newer_short.1)
+            ),
+            Ordering::Greater
+        );
+
+        // Equal length: the more recent insertion wins.
+        let older_left = entry(&left, 7, at);
+        let newer_left = entry(&left, 7, later);
+        assert_eq!(
+            cmp(
+                (&newer_left.0, &newer_left.1),
+                (&older_left.0, &older_left.1)
+            ),
+            Ordering::Greater
+        );
+
+        // Equal length and instant: the lexicographically smallest root wins.
+        let small = PathBuf::from("/tmp/r-aa");
+        let large = PathBuf::from("/tmp/r-bb");
+        let entry_small = entry(&small, 7, at);
+        let entry_large = entry(&large, 7, at);
+        assert_eq!(
+            cmp(
+                (&entry_small.0, &entry_small.1),
+                (&entry_large.0, &entry_large.1)
+            ),
+            Ordering::Greater
+        );
+    }
+
+    /// P2-7: a genuinely registered "/" root is a match, not the no-match
+    /// sentinel; the internal decision is `Option`, so the two stay distinct.
+    #[test]
+    fn containing_watched_root_distinguishes_registered_root_from_sentinel() {
+        let path = PathBuf::from("/tmp/anything/file.rs");
+        let registered = HashSet::from([PathBuf::from("/")]);
+        assert_eq!(
+            containing_watched_root_in(&path, &registered),
+            Some(PathBuf::from("/"))
+        );
+        assert_eq!(containing_watched_root_in(&path, &HashSet::new()), None);
+    }
+
+    /// R23: a path with a missing tail still normalizes through its existing
+    /// prefix, so a gone rename source and an existing spelling agree.
+    #[test]
+    fn normalize_watch_path_resolves_existing_prefix_for_missing_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let gone = base.join("missing").join("file.rs");
+        assert_eq!(normalize_watch_path(&gone), gone);
+        let spelled = base.join(".").join("missing").join("file.rs");
+        assert_eq!(normalize_watch_path(&spelled), gone);
+        // The existing prefix must actually resolve, not just be echoed: a
+        // symlinked prefix canonicalizes to its target while the tail is kept.
+        // A plain-canonicalize-or-raw fallback returns the raw link spelling
+        // and fails here (R21/R23).
+        #[cfg(unix)]
+        {
+            let real = base.join("real");
+            std::fs::create_dir_all(&real).unwrap();
+            let link = base.join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let through_link = link.join("missing").join("file.rs");
+            assert_eq!(
+                normalize_watch_path(&through_link),
+                real.join("missing").join("file.rs")
+            );
+        }
+    }
+
+    /// P3-4: a `..` in a missing absolute tail is resolved against the real
+    /// prefix instead of echoing the raw spelling, matching the kernel and
+    /// the service's caller-path policy.
+    #[test]
+    fn normalize_watch_path_resolves_dotdot_in_a_missing_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let missing = base.join("missing");
+        assert_eq!(normalize_watch_path(&missing.join("..")), base);
+        assert_eq!(
+            normalize_watch_path(&missing.join("..").join("file.rs")),
+            base.join("file.rs")
+        );
+        assert_eq!(
+            normalize_watch_path(&missing.join("..").join("..")),
+            base.parent().unwrap().to_path_buf()
+        );
     }
 
     /// F4: a translated cross-root rename must reach the core with both roots
@@ -2566,6 +3312,111 @@ mod tests {
         }
     }
 
+    // Source whose deactivation fails while armed, modelling a watcher
+    // backend error during unregister. Attempts are logged so a test can
+    // prove a watch was re-armed after a failed persist.
+    struct RefusingUnwatchSource {
+        inner: TestEventSource,
+        refuse: Arc<Mutex<Option<PathBuf>>>,
+        watched: Arc<Mutex<Vec<PathBuf>>>,
+        unwatched: Arc<Mutex<Vec<PathBuf>>>,
+    }
+
+    #[async_trait]
+    impl WatchEventSource for RefusingUnwatchSource {
+        async fn recv(&self) -> Option<WatchEvent> {
+            self.inner.recv().await
+        }
+        fn watch_root(&self, root: &Path) -> Result<(), String> {
+            self.watched.lock().unwrap().push(root.to_path_buf());
+            self.inner.watch_root(root)
+        }
+        fn unwatch_root(&self, root: &Path) -> Result<(), String> {
+            self.unwatched.lock().unwrap().push(root.to_path_buf());
+            if self.refuse.lock().unwrap().as_deref() == Some(root) {
+                return Err("unwatch refused by test".to_string());
+            }
+            self.inner.unwatch_root(root)
+        }
+    }
+
+    // Source whose `watch_root` can refuse a re-arm, modelling a watcher
+    // backend error during unregister rollback.
+    struct RefusingRewatchSource {
+        inner: TestEventSource,
+        allow_watch: Arc<Mutex<usize>>,
+        watched: Arc<Mutex<Vec<PathBuf>>>,
+    }
+
+    #[async_trait]
+    impl WatchEventSource for RefusingRewatchSource {
+        async fn recv(&self) -> Option<WatchEvent> {
+            self.inner.recv().await
+        }
+        fn watch_root(&self, root: &Path) -> Result<(), String> {
+            self.watched.lock().unwrap().push(root.to_path_buf());
+            let mut allow = self.allow_watch.lock().unwrap();
+            if *allow == 0 {
+                return Err("rewatch refused by test".to_string());
+            }
+            *allow -= 1;
+            self.inner.watch_root(root)
+        }
+        fn unwatch_root(&self, root: &Path) -> Result<(), String> {
+            self.inner.unwatch_root(root)
+        }
+    }
+
+    // Source that refuses an ancestor's unwatch and a descendant's re-arm:
+    // a failed unregister must not touch the descendant's watch state.
+    struct RefusingAncestorSource {
+        inner: TestEventSource,
+        refuse_unwatch: Arc<Mutex<Option<PathBuf>>>,
+        refuse_watch: Arc<Mutex<Option<PathBuf>>>,
+        watched: Arc<Mutex<Vec<PathBuf>>>,
+    }
+
+    #[async_trait]
+    impl WatchEventSource for RefusingAncestorSource {
+        async fn recv(&self) -> Option<WatchEvent> {
+            self.inner.recv().await
+        }
+        fn watch_root(&self, root: &Path) -> Result<(), String> {
+            self.watched.lock().unwrap().push(root.to_path_buf());
+            if self.refuse_watch.lock().unwrap().as_deref() == Some(root) {
+                return Err("rewatch refused by test".to_string());
+            }
+            self.inner.watch_root(root)
+        }
+        fn unwatch_root(&self, root: &Path) -> Result<(), String> {
+            if self.refuse_unwatch.lock().unwrap().as_deref() == Some(root) {
+                return Err("unwatch refused by test".to_string());
+            }
+            self.inner.unwatch_root(root)
+        }
+    }
+
+    // Store whose next save fails once, modelling a transient registry write
+    // error during unregister.
+    struct FailOnceStore {
+        inner: Arc<dyn WatchRegistrationStore>,
+        fail_next_save: Mutex<bool>,
+    }
+
+    impl WatchRegistrationStore for FailOnceStore {
+        fn load(&self) -> anyhow::Result<Vec<Registration>> {
+            self.inner.load()
+        }
+        fn save(&self, regs: &[Registration]) -> anyhow::Result<()> {
+            let mut fail = self.fail_next_save.lock().unwrap();
+            if *fail {
+                *fail = false;
+                anyhow::bail!("injected registry save failure");
+            }
+            self.inner.save(regs)
+        }
+    }
+
     fn store_for(dir: &tempfile::TempDir) -> Arc<JsonFileRegistrationStore> {
         Arc::new(JsonFileRegistrationStore::new(
             dir.path().join("watch_registrations.json"),
@@ -2764,6 +3615,53 @@ mod tests {
         assert_eq!(report.roots[0].canonical_path, resolved);
         // start() is read-only; disk registry retains raw path — canonicalization held in memory only
         // assert_eq!(service.store.load().unwrap()[0].canonical_path, resolved);
+    }
+
+    /// R22: registration and unregistration normalize the same spelling, and a
+    /// root deleted after registration is still cleaned up through the
+    /// recorded alias instead of leaking (R6).
+    #[test]
+    fn notify_event_source_unwatch_normalizes_and_survives_deleted_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let source = NotifyEventSource::new().expect("notify watcher available");
+        source.watch_root(&base).expect("watch temp dir");
+        assert_eq!(source.watched_roots.lock().unwrap().len(), 1);
+        // A different spelling of the same directory unwatches it.
+        source
+            .unwatch_root(&base.join("."))
+            .expect("unwatch via alias spelling");
+        assert!(source.watched_roots.lock().unwrap().is_empty());
+
+        // A root deleted after registration cannot canonicalize back to the
+        // recorded identity; the alias map still finds it.
+        let gone = base.join("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        source.watch_root(&gone).expect("watch subdir");
+        std::fs::remove_dir_all(&gone).unwrap();
+        source.unwatch_root(&gone).expect("unwatch deleted root");
+        assert!(source.watched_roots.lock().unwrap().is_empty());
+        assert!(source.watch_aliases.lock().unwrap().is_empty());
+
+        // A deleted symlink cannot canonicalize back to the target recorded
+        // at registration; only the alias map still names the identity. This
+        // leg fails if `unwatch_root` matches stored roots by normalized path
+        // alone (P3-2).
+        #[cfg(unix)]
+        {
+            let real = base.join("real");
+            std::fs::create_dir_all(&real).unwrap();
+            let link = base.join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            source.watch_root(&link).expect("watch through link");
+            assert!(source.watched_roots.lock().unwrap().contains(&real));
+            std::fs::remove_file(&link).unwrap();
+            source
+                .unwatch_root(&link)
+                .expect("unwatch a deleted link spelling");
+            assert!(source.watched_roots.lock().unwrap().is_empty());
+            assert!(source.watch_aliases.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -3353,6 +4251,36 @@ mod tests {
         assert_eq!(service.next_deadline_from(t0), expected);
     }
 
+    /// Lock-order contract: a scheduling snapshot takes `active`, then
+    /// `retry_at`, then `bursts`. `due_keys`/`next_deadline_from` used to take
+    /// bursts before retry_at, the only nesting in this module that could
+    /// close a lock cycle with `fire`/`unregister`/`reconcile`, which already
+    /// take retry_at first. The ranked guards assert the order in test builds,
+    /// so an inversion fails here deterministically -- one thread, no timing.
+    #[tokio::test]
+    async fn scheduling_snapshots_keep_the_canonical_lock_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, canonical) = service_with(&dir, Arc::new(NoopTrigger));
+        service.register("NeuroStrata", &canonical).unwrap();
+        let key = root_key(&canonical);
+        let now = tokio::time::Instant::now();
+        service.bursts.lock().unwrap().insert(
+            key.clone(),
+            BurstState {
+                first: now,
+                last: now,
+            },
+        );
+        service
+            .retry_at
+            .lock()
+            .unwrap()
+            .insert(key, now + Duration::from_secs(1));
+        // Both paths take all three locks even when nothing is due.
+        assert!(service.due_keys(now).is_empty());
+        let _ = service.next_deadline_from(now);
+    }
+
     #[tokio::test]
     async fn start_continues_when_a_persisted_root_cannot_be_activated() {
         let dir = tempfile::tempdir().unwrap();
@@ -3472,12 +4400,488 @@ mod tests {
             .is_empty());
     }
 
+    /// R10: a failed unwatch must not leave the watch leaked with the
+    /// registration already gone. The runtime is restored and the durable
+    /// registry still holds the row, so a retry can succeed.
+    #[tokio::test]
+    async fn unregister_restores_runtime_when_unwatch_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let canonical = dunce::canonicalize(&root).unwrap();
+        let refuse = Arc::new(Mutex::new(None));
+        let watched = Arc::new(Mutex::new(Vec::new()));
+        let unwatched = Arc::new(Mutex::new(Vec::new()));
+        let service = IngestWatchService::new(
+            Box::new(RefusingUnwatchSource {
+                inner: TestEventSource::channel(),
+                refuse: refuse.clone(),
+                watched: watched.clone(),
+                unwatched: unwatched.clone(),
+            }),
+            store_for(&dir),
+            Arc::new(NoopTrigger),
+            canonical.clone(),
+            Vec::new(),
+        );
+        service.register("NeuroStrata", &canonical).unwrap();
+        *refuse.lock().unwrap() = Some(canonical.clone());
+
+        let err = service
+            .unregister("NeuroStrata", &canonical)
+            .expect_err("unwatch refusal must surface");
+        assert!(err.to_string().contains("unwatch refused"), "{err}");
+
+        let key = root_key(&canonical);
+        assert!(
+            service.lock_state().unwrap().roots.contains_key(&key),
+            "runtime must be restored after a failed unwatch"
+        );
+        assert_eq!(*unwatched.lock().unwrap(), vec![canonical.clone()]);
+        assert_eq!(
+            service.store.load().unwrap().len(),
+            1,
+            "durable registry must still hold the row"
+        );
+
+        // Retry with the backend healthy: the restored runtime is removable.
+        *refuse.lock().unwrap() = None;
+        assert!(service.unregister("NeuroStrata", &canonical).unwrap());
+        assert!(service.lock_state().unwrap().roots.is_empty());
+        assert!(service.store.load().unwrap().is_empty());
+    }
+
+    /// R10: a failed registry persist after a successful unwatch must re-arm
+    /// the watch and restore the runtime in memory, so memory and the durable
+    /// registry agree again.
+    #[tokio::test]
+    async fn unregister_rearms_watch_and_restores_runtime_when_persist_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let canonical = dunce::canonicalize(&root).unwrap();
+        let watched = Arc::new(Mutex::new(Vec::new()));
+        let unwatched = Arc::new(Mutex::new(Vec::new()));
+        let store = Arc::new(FailOnceStore {
+            inner: store_for(&dir),
+            fail_next_save: Mutex::new(false),
+        });
+        let service = IngestWatchService::new(
+            Box::new(RefusingUnwatchSource {
+                inner: TestEventSource::channel(),
+                refuse: Arc::new(Mutex::new(None)),
+                watched: watched.clone(),
+                unwatched: unwatched.clone(),
+            }),
+            store.clone(),
+            Arc::new(NoopTrigger),
+            canonical.clone(),
+            Vec::new(),
+        );
+        service.register("NeuroStrata", &canonical).unwrap();
+        assert_eq!(watched.lock().unwrap().len(), 1);
+
+        // Pending debounce and backoff work must survive the failed unregister
+        // (P3-2): the runtime is never dropped before the durable removal.
+        let key = root_key(&canonical);
+        let now = tokio::time::Instant::now();
+        service
+            .ingest_event(
+                source_event(
+                    &canonical,
+                    canonical.join("src/lib.rs"),
+                    WatchEventKind::Modify,
+                ),
+                now,
+            )
+            .unwrap();
+        service
+            .retry_at
+            .lock()
+            .unwrap()
+            .insert(key.clone(), now + Duration::from_secs(30));
+
+        *store.fail_next_save.lock().unwrap() = true;
+        let err = service
+            .unregister("NeuroStrata", &canonical)
+            .expect_err("persist failure must surface");
+        assert!(err.to_string().contains("injected registry save failure"));
+
+        assert!(
+            service.lock_state().unwrap().roots.contains_key(&key),
+            "runtime must be restored after a failed persist"
+        );
+        assert_eq!(
+            watched.lock().unwrap().len(),
+            2,
+            "the watch must be re-armed after a failed persist"
+        );
+        assert!(
+            service.bursts.lock().unwrap().contains_key(&key),
+            "the pending debounce burst must survive a failed persist"
+        );
+        assert!(
+            service.retry_at.lock().unwrap().contains_key(&key),
+            "the retry deadline must survive a failed persist"
+        );
+        assert!(
+            !service.due_keys(now + Duration::from_secs(60)).is_empty(),
+            "restored scheduling must still be due"
+        );
+
+        // The durable registry still holds the row, and a retry now agrees.
+        assert_eq!(service.store.load().unwrap().len(), 1);
+        assert!(service.unregister("NeuroStrata", &canonical).unwrap());
+        assert!(service.lock_state().unwrap().roots.is_empty());
+        assert!(service.store.load().unwrap().is_empty());
+        assert_eq!(unwatched.lock().unwrap().len(), 2);
+    }
+
+    /// A failed unregister must preserve pending scheduling: if the durable
+    /// removal never committed, a cleared debounce burst or retry deadline
+    /// would leave the still-registered root waiting for an unrelated
+    /// filesystem event.
+    #[tokio::test]
+    async fn unregister_restores_pending_scheduling_when_unwatch_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let canonical = dunce::canonicalize(&root).unwrap();
+        let refuse = Arc::new(Mutex::new(None));
+        let service = IngestWatchService::new(
+            Box::new(RefusingUnwatchSource {
+                inner: TestEventSource::channel(),
+                refuse: refuse.clone(),
+                watched: Arc::new(Mutex::new(Vec::new())),
+                unwatched: Arc::new(Mutex::new(Vec::new())),
+            }),
+            store_for(&dir),
+            Arc::new(NoopTrigger),
+            canonical.clone(),
+            Vec::new(),
+        );
+        service.register("NeuroStrata", &canonical).unwrap();
+        let key = root_key(&canonical);
+        let now = tokio::time::Instant::now();
+        service
+            .ingest_event(
+                source_event(
+                    &canonical,
+                    canonical.join("src/lib.rs"),
+                    WatchEventKind::Modify,
+                ),
+                now,
+            )
+            .unwrap();
+        service
+            .retry_at
+            .lock()
+            .unwrap()
+            .insert(key.clone(), now + Duration::from_secs(30));
+        *refuse.lock().unwrap() = Some(canonical.clone());
+
+        service
+            .unregister("NeuroStrata", &canonical)
+            .expect_err("unwatch refusal must surface");
+
+        assert!(
+            service.bursts.lock().unwrap().contains_key(&key),
+            "pending debounce burst must survive a rollback"
+        );
+        assert!(
+            service.retry_at.lock().unwrap().contains_key(&key),
+            "retry deadline must survive a rollback"
+        );
+        assert!(
+            !service.due_keys(now + Duration::from_secs(60)).is_empty(),
+            "restored scheduling must still be due"
+        );
+    }
+
+    /// A runtime restored after a failed persist whose rewatch also failed must
+    /// be inactive: `watch_active: true` without a watch makes status lie and
+    /// makes ensure_runtime skip the activation retry.
+    #[tokio::test]
+    async fn unregister_restores_runtime_inactive_when_reactivation_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let canonical = dunce::canonicalize(&root).unwrap();
+        let allow_watch = Arc::new(Mutex::new(1));
+        let watched = Arc::new(Mutex::new(Vec::new()));
+        let store = Arc::new(FailOnceStore {
+            inner: store_for(&dir),
+            fail_next_save: Mutex::new(false),
+        });
+        let service = IngestWatchService::new(
+            Box::new(RefusingRewatchSource {
+                inner: TestEventSource::channel(),
+                allow_watch: allow_watch.clone(),
+                watched: watched.clone(),
+            }),
+            store.clone(),
+            Arc::new(NoopTrigger),
+            canonical.clone(),
+            Vec::new(),
+        );
+        service.register("NeuroStrata", &canonical).unwrap();
+        assert_eq!(watched.lock().unwrap().len(), 1);
+        *store.fail_next_save.lock().unwrap() = true;
+        *allow_watch.lock().unwrap() = 0;
+
+        let err = service
+            .unregister("NeuroStrata", &canonical)
+            .expect_err("rewatch refusal must surface");
+        assert!(err.to_string().contains("could not re-activate"), "{err}");
+
+        let key = root_key(&canonical);
+        let watch_active = {
+            let state = service.lock_state().unwrap();
+            let runtime = state.roots.get(&key).expect("runtime restored");
+            runtime.watch_active
+        };
+        assert!(
+            !watch_active,
+            "restored runtime must be inactive when the watch was not re-armed"
+        );
+        assert_eq!(watched.lock().unwrap().len(), 2);
+        assert!(!service.status(None).roots[0].watch_active);
+
+        // The inactive flag is what makes the retry possible: a later
+        // ensure_runtime must re-arm this root instead of returning it as
+        // active (P3-2).
+        *allow_watch.lock().unwrap() = 1;
+        service.ensure_runtime("NeuroStrata", &canonical).unwrap();
+        assert!(service.status(None).roots[0].watch_active);
+        assert_eq!(watched.lock().unwrap().len(), 3);
+    }
+
+    /// P3-3: a runtime that was already inactive (its activation never
+    /// succeeded) must be marked active when the persist-failure rollback
+    /// successfully re-arms the watch. Keeping the stale false flag would make
+    /// status lie and make ensure_runtime activate the root a second time.
+    #[tokio::test]
+    async fn unregister_marks_reactivated_inactive_runtime_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let canonical = dunce::canonicalize(&root).unwrap();
+        let allow_watch = Arc::new(Mutex::new(0));
+        let watched = Arc::new(Mutex::new(Vec::new()));
+        let store = Arc::new(FailOnceStore {
+            inner: store_for(&dir),
+            fail_next_save: Mutex::new(false),
+        });
+        let service = IngestWatchService::new(
+            Box::new(RefusingRewatchSource {
+                inner: TestEventSource::channel(),
+                allow_watch: allow_watch.clone(),
+                watched: watched.clone(),
+            }),
+            store.clone(),
+            Arc::new(NoopTrigger),
+            canonical.clone(),
+            Vec::new(),
+        );
+        // Registration persists the row but leaves the runtime inactive
+        // because the watch could not be armed.
+        assert!(service.register("NeuroStrata", &canonical).is_err());
+        let key = root_key(&canonical);
+        assert!(!service.lock_state().unwrap().roots[&key].watch_active);
+
+        *allow_watch.lock().unwrap() = 1;
+        *store.fail_next_save.lock().unwrap() = true;
+        let err = service
+            .unregister("NeuroStrata", &canonical)
+            .expect_err("persist failure must surface");
+        assert!(
+            err.to_string().contains("injected registry save failure"),
+            "{err}"
+        );
+
+        assert!(
+            service.lock_state().unwrap().roots[&key].watch_active,
+            "a successfully re-armed runtime must not keep the stale inactive flag"
+        );
+        assert!(service.status(None).roots[0].watch_active);
+    }
+
+    /// Poison a mutex by panicking while its guard is held.
+    fn poison<T>(mutex: &std::sync::Mutex<T>) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = mutex.lock().unwrap();
+            panic!("intentional test poison");
+        }));
+    }
+
+    /// P3-3: a poisoned scheduling lock must not abort unregister after the
+    /// durable removal (the old code took the locks before removal and
+    /// returned early, leaving memory and registry disagreeing).
+    #[tokio::test]
+    async fn unregister_recovers_poisoned_scheduling_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, canonical) = service_with(&dir, Arc::new(NoopTrigger));
+        service.register("NeuroStrata", &canonical).unwrap();
+        let key = root_key(&canonical);
+        poison(&service.bursts);
+        poison(&service.retry_at);
+
+        assert!(service.unregister("NeuroStrata", &canonical).unwrap());
+        assert!(!service.lock_state().unwrap().roots.contains_key(&key));
+        assert!(service
+            .bursts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+        assert!(service
+            .retry_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+    }
+
+    /// A path shared by two namespaces keeps its OS watch until the last
+    /// registration goes away.
+    #[tokio::test]
+    async fn unregister_keeps_shared_path_watch_until_last_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let canonical = dunce::canonicalize(&root).unwrap();
+        let unwatched = Arc::new(Mutex::new(Vec::new()));
+        let service = IngestWatchService::new(
+            Box::new(RefusingUnwatchSource {
+                inner: TestEventSource::channel(),
+                refuse: Arc::new(Mutex::new(None)),
+                watched: Arc::new(Mutex::new(Vec::new())),
+                unwatched: unwatched.clone(),
+            }),
+            store_for(&dir),
+            Arc::new(NoopTrigger),
+            canonical.clone(),
+            Vec::new(),
+        );
+        service.register("A", &canonical).unwrap();
+        service.register("B", &canonical).unwrap();
+
+        assert!(service.unregister("A", &canonical).unwrap());
+        assert!(
+            unwatched.lock().unwrap().is_empty(),
+            "a path another namespace still owns must stay watched"
+        );
+        assert!(service
+            .lock_state()
+            .unwrap()
+            .roots
+            .contains_key(&("B".to_string(), canonical.clone())));
+
+        assert!(service.unregister("B", &canonical).unwrap());
+        assert_eq!(*unwatched.lock().unwrap(), vec![canonical.clone()]);
+        assert!(service.store.load().unwrap().is_empty());
+    }
+
+    /// Unwatching an ancestor must not leave a registered descendant without
+    /// a working watch: the descendant is re-armed (and stays active).
+    #[tokio::test]
+    async fn unregister_ancestor_rearms_nested_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dunce::canonicalize(dir.path()).unwrap();
+        let inner = outer.join("nested");
+        std::fs::create_dir_all(&inner).unwrap();
+        let watched = Arc::new(Mutex::new(Vec::new()));
+        let unwatched = Arc::new(Mutex::new(Vec::new()));
+        let service = IngestWatchService::new(
+            Box::new(RefusingUnwatchSource {
+                inner: TestEventSource::channel(),
+                refuse: Arc::new(Mutex::new(None)),
+                watched: watched.clone(),
+                unwatched: unwatched.clone(),
+            }),
+            store_for(&dir),
+            Arc::new(NoopTrigger),
+            outer.clone(),
+            Vec::new(),
+        );
+        service.register("NeuroStrata", &outer).unwrap();
+        service.register("NeuroStrata", &inner).unwrap();
+        assert_eq!(*watched.lock().unwrap(), vec![outer.clone(), inner.clone()]);
+
+        assert!(service.unregister("NeuroStrata", &outer).unwrap());
+        assert_eq!(*unwatched.lock().unwrap(), vec![outer.clone()]);
+        assert_eq!(
+            watched.lock().unwrap().last(),
+            Some(&inner),
+            "the nested root must be re-armed after its ancestor is unwatched"
+        );
+        assert!(
+            service
+                .lock_state()
+                .unwrap()
+                .roots
+                .get(&root_key(&inner))
+                .unwrap()
+                .watch_active
+        );
+
+        assert!(service.unregister("NeuroStrata", &inner).unwrap());
+        assert!(service.store.load().unwrap().is_empty());
+    }
+
+    /// P3: re-arming nested roots is only valid once the ancestor watch is
+    /// really gone. A failed ancestor unwatch must leave the descendant's
+    /// watch state untouched: no re-arm attempt, no inactive flag.
+    #[tokio::test]
+    async fn failed_ancestor_unwatch_leaves_descendant_watch_state_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dunce::canonicalize(dir.path()).unwrap();
+        let inner = outer.join("nested");
+        std::fs::create_dir_all(&inner).unwrap();
+        let inner = dunce::canonicalize(&inner).unwrap();
+        let refuse_unwatch = Arc::new(Mutex::new(None));
+        let refuse_watch = Arc::new(Mutex::new(None));
+        let watched = Arc::new(Mutex::new(Vec::new()));
+        let service = IngestWatchService::new(
+            Box::new(RefusingAncestorSource {
+                inner: TestEventSource::channel(),
+                refuse_unwatch: refuse_unwatch.clone(),
+                refuse_watch: refuse_watch.clone(),
+                watched: watched.clone(),
+            }),
+            store_for(&dir),
+            Arc::new(NoopTrigger),
+            outer.clone(),
+            Vec::new(),
+        );
+        service.register("NeuroStrata", &outer).unwrap();
+        service.register("NeuroStrata", &inner).unwrap();
+        watched.lock().unwrap().clear();
+
+        *refuse_unwatch.lock().unwrap() = Some(outer.clone());
+        *refuse_watch.lock().unwrap() = Some(inner.clone());
+        let err = service
+            .unregister("NeuroStrata", &outer)
+            .expect_err("unwatch refusal must surface");
+        assert!(err.to_string().contains("unwatch refused"), "{err}");
+
+        let rearmed: Vec<PathBuf> = watched.lock().unwrap().clone();
+        assert!(
+            rearmed.is_empty(),
+            "a failed ancestor unwatch must not re-arm descendants: {rearmed:?}"
+        );
+        let state = service.lock_state().unwrap();
+        assert!(state.roots.contains_key(&root_key(&outer)));
+        assert!(
+            state.roots[&root_key(&inner)].watch_active,
+            "the descendant watch state must stay untouched"
+        );
+    }
+
     #[tokio::test]
     async fn native_event_queue_is_bounded_and_coalesces_duplicate_paths() {
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         let queued = Mutex::new(HashSet::new());
         let dropped = Mutex::new(HashSet::new());
-        let watched = Mutex::new(HashSet::new());
+        let watched = Mutex::new(HashSet::from([PathBuf::from("/tmp/fresh-root")]));
         let ev = |path: &str| WatchEvent {
             root: PathBuf::from("/tmp/fresh-root"),
             path: PathBuf::from(path),
