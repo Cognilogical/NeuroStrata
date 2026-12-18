@@ -146,7 +146,7 @@ Add small focused tests also for `NEUROSTRATA_STAGED_QUALITY_NO_CACHE=1` (target
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `cd /var/tmp/opencode/ns-build-efficiency && TMPDIR=/var/tmp/ns-tmp bash scripts/test-staged-quality.sh 2>&1 | tail -40`
+Run: `TMPDIR=/var/tmp/ns-tmp bash scripts/test-staged-quality.sh 2>&1 | tail -40`
 Expected: FAIL on new cache tests (current script ignores cache env vars / uses temp dirs).
 
 - [ ] **Step 3: Implement cache mode in `scripts/check-staged-quality.sh`**
@@ -306,12 +306,12 @@ target:
 
 - [ ] **Step 4: Run tests to verify pass**
 
-Run: `cd /var/tmp/opencode/ns-build-efficiency && TMPDIR=/var/tmp/ns-tmp bash scripts/test-staged-quality.sh 2>&1 | tail -40`
+Run: `TMPDIR=/var/tmp/ns-tmp bash scripts/test-staged-quality.sh 2>&1 | tail -40`
 Expected: PASS, all existing tests plus new cache tests green.
 
 - [ ] **Step 5: Run shell syntax/lint checks**
 
-Run: `cd /var/tmp/opencode/ns-build-efficiency && bash -n scripts/check-staged-quality.sh && bash -n scripts/test-staged-quality.sh && shellcheck -x scripts/check-staged-quality.sh scripts/test-staged-quality.sh`
+Run: `bash -n scripts/check-staged-quality.sh && bash -n scripts/test-staged-quality.sh && shellcheck -x scripts/check-staged-quality.sh scripts/test-staged-quality.sh`
 Expected: exit 0.
 
 - [ ] **Step 6: Commit**
@@ -366,7 +366,7 @@ Assert max overlap 1 with the same awk pattern used by rustc guard tests.
 
 - [ ] **Step 2: Run targeted test(s) first**
 
-Run: `cd /var/tmp/opencode/ns-build-efficiency && TMPDIR=/var/tmp/ns-tmp bash scripts/test-staged-quality.sh 2>&1 | tail -40`
+Run: `TMPDIR=/var/tmp/ns-tmp bash scripts/test-staged-quality.sh 2>&1 | tail -40`
 Expected: new tests fail before implementation adjustments (if any), then pass after.
 
 - [ ] **Step 3: Adjust implementation only if needed**
@@ -376,7 +376,7 @@ edge case). Do not weaken existing assertions.
 
 - [ ] **Step 4: Run full staged-quality suite**
 
-Run: `cd /var/tmp/opencode/ns-build-efficiency && TMPDIR=/var/tmp/ns-tmp bash scripts/test-staged-quality.sh`
+Run: `TMPDIR=/var/tmp/ns-tmp bash scripts/test-staged-quality.sh`
 Expected: all tests pass.
 
 - [ ] **Step 5: Commit**
@@ -461,7 +461,7 @@ Register with `run_test` names:
 
 - [ ] **Step 2: Run to confirm failure**
 
-Run: `cd /var/tmp/opencode/ns-build-efficiency && TMPDIR=/var/tmp/ns-tmp bash scripts/test-rustc-memory-guard.sh 2>&1 | tail -40`
+Run: `TMPDIR=/var/tmp/ns-tmp bash scripts/test-rustc-memory-guard.sh 2>&1 | tail -40`
 Expected: new tests fail (slots env ignored / no validation).
 
 - [ ] **Step 3: Implement dynamic slots**
@@ -495,12 +495,12 @@ Keep existing trap/cleanup/reap/exit behavior unchanged.
 
 - [ ] **Step 4: Run tests**
 
-Run: `cd /var/tmp/opencode/ns-build-efficiency && TMPDIR=/var/tmp/ns-tmp bash scripts/test-rustc-memory-guard.sh`
+Run: `TMPDIR=/var/tmp/ns-tmp bash scripts/test-rustc-memory-guard.sh`
 Expected: all 11 tests pass (9 existing + 2 new).
 
 - [ ] **Step 5: Shell lint**
 
-Run: `cd /var/tmp/opencode/ns-build-efficiency && bash -n scripts/rustc-memory-guard.sh && shellcheck -x scripts/rustc-memory-guard.sh`
+Run: `bash -n scripts/rustc-memory-guard.sh && shellcheck -x scripts/rustc-memory-guard.sh`
 Expected: exit 0.
 
 - [ ] **Step 6: Commit**
@@ -535,14 +535,15 @@ asserts:
 - Existing `continue-on-error: true` remains only for report-only test step
   (`platform_tests`).
 
-Use simple `grep`/`awk`/`python3 -c 'import yaml'` not required; prefer shell/grep
-checks. If python3 is unavailable, grep-only is acceptable.
+Use simple `grep`/`awk` checks, or `./node_modules/.bin/prettier --check
+.github/workflows/ci.yml` (parses and format-checks YAML; requires installed
+local prettier). If prettier is unavailable, grep-only is acceptable.
 
 Register the test.
 
 - [ ] **Step 2: Run to confirm failure**
 
-Run: `cd /var/tmp/opencode/ns-build-efficiency && TMPDIR=/var/tmp/ns-tmp bash scripts/test-staged-quality.sh 2>&1 | tail -40`
+Run: `TMPDIR=/var/tmp/ns-tmp bash scripts/test-staged-quality.sh 2>&1 | tail -40`
 Expected: FAIL because cache steps/pins not present.
 
 - [ ] **Step 3: Edit `.github/workflows/ci.yml`**
@@ -599,11 +600,11 @@ Do not touch jobs `plugins`, `web-ui`, `scripts`, `staged-quality`.
 
 - [ ] **Step 4: Run tests and YAML sanity**
 
-Run: `cd /var/tmp/opencode/ns-build-efficiency && TMPDIR=/var/tmp/ns-tmp bash scripts/test-staged-quality.sh 2>&1 | tail -40`
+Run: `TMPDIR=/var/tmp/ns-tmp bash scripts/test-staged-quality.sh 2>&1 | tail -40`
 Expected: PASS.
 
-Run: `cd /var/tmp/opencode/ns-build-efficiency && python3 -c "import yaml, pathlib; yaml.safe_load(pathlib.Path('.github/workflows/ci.yml').read_text()); print('yaml-ok')"`
-Expected: `yaml-ok`.
+Run: `./node_modules/.bin/prettier --check .github/workflows/ci.yml`
+Expected: `All matched files use Prettier code style!` (prettier parses YAML).
 
 - [ ] **Step 5: Commit**
 
@@ -657,8 +658,8 @@ rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/neurostrata/staged-quality"
 
 - [ ] **Step 2: Format/lint docs**
 
-Run: `cd /var/tmp/opencode/ns-build-efficiency && npx prettier --check docs/features-api/ops/building.md docs/superpowers/specs/2026-12-18-build-compile-efficiency-design.md docs/superpowers/plans/2026-12-18-build-compile-efficiency.md`
-Expected: PASS (or run `npx prettier --write ...` then re-check).
+Run: `./node_modules/.bin/prettier --check docs/features-api/ops/building.md docs/superpowers/specs/2026-12-18-build-compile-efficiency-design.md docs/superpowers/plans/2026-12-18-build-compile-efficiency.md`
+Expected: PASS (or run `./node_modules/.bin/prettier --write ...` then re-check).
 
 - [ ] **Step 3: Commit**
 
@@ -678,7 +679,6 @@ git commit -m "docs: document staged clippy cache and ci caches"
 Run:
 
 ```bash
-cd /var/tmp/opencode/ns-build-efficiency
 TMPDIR=/var/tmp/ns-tmp bash scripts/test-staged-quality.sh
 TMPDIR=/var/tmp/ns-tmp bash scripts/test-rustc-memory-guard.sh
 node --test scripts/test-clippy-staged-diagnostics.mjs
@@ -690,8 +690,8 @@ Expected: all pass.
 
 - [ ] **Step 2: Validate workflow YAML**
 
-Run: `cd /var/tmp/opencode/ns-build-efficiency && python3 -c "import yaml,pathlib; yaml.safe_load(pathlib.Path('.github/workflows/ci.yml').read_text()); print('yaml-ok')"`
-Expected: `yaml-ok`.
+Run: `./node_modules/.bin/prettier --check .github/workflows/ci.yml`
+Expected: `All matched files use Prettier code style!` (prettier parses YAML).
 
 - [ ] **Step 3: Benchmark evidence (fixture proof required)**
 
@@ -703,7 +703,6 @@ Optional (if feasible, record but do not block on environment variance): run a r
 staged clippy twice on this worktree with cache enabled and record wall-clock:
 
 ```bash
-cd /var/tmp/opencode/ns-build-efficiency
 export NEUROSTRATA_RUSTC_LOCK_DIR=/var/tmp/neurostrata-rustc-hooks-$(id -u)
 export CARGO_BUILD_JOBS=4
 # run a harmless staged-quality check twice; record timings
@@ -720,7 +719,6 @@ Make a small real commit on the branch (or the final docs commit) with the real
 hook active. Do not use `--no-verify`.
 
 ```bash
-cd /var/tmp/opencode/ns-build-efficiency
 export NEUROSTRATA_RUSTC_LOCK_DIR=/var/tmp/neurostrata-rustc-hooks-$(id -u)
 export CARGO_BUILD_JOBS=4
 git commit -m "<witty bill murray message>"
@@ -751,7 +749,7 @@ rubric. Resolve all findings. Only after 100% complete: push/PR per owner flow.
 | CI rust-cache pinned in 3 Rust jobs                 | `test_ci_caches_are_pinned_and_scoped`                                                 |
 | Lean/Kani caches pinned in test job                 | same test                                                                              |
 | No continue-on-error added                          | same test / diff inspection                                                            |
-| YAML valid                                          | `python3 -c ... yaml.safe_load ...`                                                    |
+| YAML valid                                          | `./node_modules/.bin/prettier --check .github/workflows/ci.yml` (parses YAML)          |
 | Docs accurate                                       | prettier check + review against spec                                                   |
 
 ## Notes for implementer

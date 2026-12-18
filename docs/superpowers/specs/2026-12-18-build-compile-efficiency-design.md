@@ -116,7 +116,7 @@ The script resolves the selected cache root to a canonical path when possible:
 - `cache_root_raw` = override or default.
 - If the path exists, `cache_root_real` = `cd "$cache_root_raw" && pwd -P`; if it
   does not exist, resolve its nearest existing ancestor with `pwd -P` and append
-  the remaining suffix lexically (no `mkdir` before validation).
+  the leftover suffix lexically (no `mkdir` before validation).
 - Reject/fallback when `cache_root_real == repo_real` or
   `cache_root_real` is under `repo_real/` (cache-inside-repo). Emit explicit
   warning to stderr naming the rejected path and "falling back to ephemeral
