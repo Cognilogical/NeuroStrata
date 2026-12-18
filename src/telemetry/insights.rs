@@ -161,7 +161,12 @@ pub async fn load_custom_insights(
         Ok(Some((_, _, payload))) => payload,
         Ok(None) => return Vec::new(),
         Err(e) => {
-            tracing::warn!("failed to load custom insights for '{namespace}': {e}");
+            let reason = if crate::registry::is_ambiguous_registry_error(&e) {
+                "ambiguous registry rows"
+            } else {
+                "store read failed"
+            };
+            tracing::warn!("failed to load custom insights for '{namespace}': {reason}");
             return Vec::new();
         }
     };
@@ -209,7 +214,15 @@ pub async fn save_custom_insight(
                     metadata: registry_metadata(&[]),
                 },
             ),
-            Err(e) => return Err(format!("failed to read registry row: {e}")),
+            Err(e) => {
+                let reason = if crate::registry::is_ambiguous_registry_error(&e) {
+                    "ambiguous registry rows"
+                } else {
+                    "store read failed"
+                };
+                tracing::warn!("failed to read registry row for '{namespace}': {reason}");
+                return Err(format!("failed to read registry row: {reason}"));
+            }
         };
 
     let mut existing_defs: Vec<InsightDefinition> = payload
@@ -303,7 +316,15 @@ pub async fn remove_custom_insight(
         match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
             Ok(Some(found)) => found,
             Ok(None) => return Ok(false),
-            Err(e) => return Err(format!("failed to read registry row: {e}")),
+            Err(e) => {
+                let reason = if crate::registry::is_ambiguous_registry_error(&e) {
+                    "ambiguous registry rows"
+                } else {
+                    "store read failed"
+                };
+                tracing::warn!("failed to read registry row for '{namespace}': {reason}");
+                return Err(format!("failed to read registry row: {reason}"));
+            }
         };
     let mut existing_defs: Vec<InsightDefinition> = payload
         .metadata

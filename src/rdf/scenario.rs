@@ -311,6 +311,11 @@ fn fingerprint_digest_u64(fingerprint: &str) -> u64 {
 /// Row-level content fingerprint for a stored payload, independent of
 /// active/retired status. Used by CAS verification for inactive stored rows so a
 /// concurrent in-place update is still detected.
+///
+/// Scenario staging API refactor (#799 follow-up): this stored-row fingerprint
+/// and the staged memory/twin stage structs (`ScenarioMemoryStage`,
+/// `ScenarioTwinStage`) expose the row/stage shape action-batch CAS needs to
+/// verify inactive stored rows without collapsing them to the absent sentinel.
 pub(crate) fn fingerprint_stored_row(payload: &MemoryPayload) -> u64 {
     fingerprint_digest_u64(&sha256_fingerprint(payload))
 }

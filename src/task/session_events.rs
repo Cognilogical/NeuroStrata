@@ -404,7 +404,13 @@ pub(crate) async fn handle_session_event_at(
     // namespace's checkout is accepted and a foreign folder is refused
     // before any task is read or written.
     let root = super::resolve_session_root_dir(Path::new(folder));
-    let registry_root = super::registry_project_root(&store, &namespace).await;
+    let registry_root = match super::registry_project_root(&store, &namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(namespace = %namespace, error = %e, "session event refused: registry root ambiguous/unreadable");
+            return reply(vec![], Some("registry root ambiguous/unreadable"));
+        }
+    };
     let homes = super::session_home_dirs();
     let denied = super::session_root_denied(&root, &namespace, registry_root.as_deref(), &homes);
     if denied.is_some()
@@ -566,7 +572,13 @@ async fn replace_session(
     // moved: a refresh there drops that stale entry. It adds none for `new`,
     // whose session file is the start folder's. A folder with no session
     // file gets none. Only refresh folders the namespace owns (#680).
-    let registry_root = super::registry_project_root(store, namespace).await;
+    let registry_root = match super::registry_project_root(store, namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(namespace = %namespace, error = %e, "handover sweep refused: registry root ambiguous/unreadable");
+            return;
+        }
+    };
     let homes = super::session_home_dirs();
     for folder in &elsewhere {
         let other = Path::new(folder);
@@ -2319,7 +2331,9 @@ mod tests {
         .await;
 
         // Foreign namespace folder must be denied by the sweep guard and remain byte-unchanged.
-        let registry_root = super::super::registry_project_root(&f.store, "LifecycleNs").await;
+        let registry_root = super::super::registry_project_root(&f.store, "LifecycleNs")
+            .await
+            .unwrap();
         let homes = super::super::session_home_dirs();
         let foreign_denied = super::super::session_root_denied(
             foreign.path(),

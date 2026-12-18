@@ -4687,20 +4687,26 @@ fn same_checkout(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
-/// The cached `project_root` of `namespace`, or `None`.
+/// The cached `project_root` of `namespace`, or `Ok(None)` when no active
+/// registry row names a root. Ambiguous/read errors are propagated (P2-4) and
+/// the lookup uses active-row authority so an archived canonical row does not
+/// win over an active relocated/marked row (P2-1).
 async fn registry_project_root(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-) -> Option<std::path::PathBuf> {
-    match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
-        Ok(Some((_, _, reg_p))) => reg_p
+) -> anyhow::Result<Option<std::path::PathBuf>> {
+    let now_ts = chrono::Utc::now().timestamp();
+    let row = crate::registry::find_active_registry_row(store.as_ref(), namespace, now_ts)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to read registry root for '{namespace}': {e}"))?;
+    Ok(row.and_then(|(_, _, reg_p)| {
+        reg_p
             .metadata
             .get("project_root")
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
-            .map(std::path::PathBuf::from),
-        _ => None,
-    }
+            .map(std::path::PathBuf::from)
+    }))
 }
 
 /// The root a write from `args` may use: the caller's explicit folder (through
@@ -4712,16 +4718,16 @@ async fn session_root_for_write(
     namespace: &str,
     explicit_root: Option<&std::path::Path>,
     registry_root: Option<&std::path::Path>,
-) -> Option<std::path::PathBuf> {
+) -> anyhow::Result<Option<std::path::PathBuf>> {
     match explicit_root {
         Some(exp) => {
-            let (_, scope) = resolve_task_scope(args, store, namespace).await;
-            scope
+            let (_, scope) = resolve_task_scope(args, store, namespace).await?;
+            Ok(scope
                 .worktree
                 .map(std::path::PathBuf::from)
-                .or_else(|| Some(resolve_session_root_dir(exp)))
+                .or_else(|| Some(resolve_session_root_dir(exp))))
         }
-        None => registry_root.map(std::path::Path::to_path_buf),
+        None => Ok(registry_root.map(std::path::Path::to_path_buf)),
     }
 }
 
@@ -4881,7 +4887,13 @@ pub(crate) async fn refresh_active_session_file(
     // Read the registry root before taking the file lock: a slow store must
     // not extend the lock's hold, and the root is needed for the cross-checkout
     // guard below.
-    let registry_root = registry_project_root(store, namespace).await;
+    let registry_root = match registry_project_root(store, namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(namespace = %namespace, error = %e, "refusing session-file refresh: registry root ambiguous/unreadable");
+            return;
+        }
+    };
     // The per-session entries are checked before the lock for the same
     // reason: one row read per entry, none under it (#517). An entry whose
     // task is re-claimed between the scan and the write is re-added by the
@@ -5067,7 +5079,13 @@ async fn refresh_handoff_after_note(
     task: &Task,
     roots: &[std::path::PathBuf],
 ) {
-    let registry_root = registry_project_root(store, namespace).await;
+    let registry_root = match registry_project_root(store, namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(namespace = %namespace, task_id = %task.id, error = %e, "refusing handoff refresh: registry root ambiguous/unreadable");
+            return;
+        }
+    };
     let homes = session_home_dirs();
     let mut seen = HashSet::new();
     let roots: Vec<&std::path::PathBuf> = roots
@@ -7882,18 +7900,9 @@ async fn resolve_task_scope(
     args: &Value,
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-) -> (std::path::PathBuf, gate::GateScope) {
+) -> anyhow::Result<(std::path::PathBuf, gate::GateScope)> {
     let explicit_root = explicit_root_arg(args).map(std::path::PathBuf::from);
-    let registry_root =
-        match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
-            Ok(Some((_, _, reg_p))) => reg_p
-                .metadata
-                .get("project_root")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .map(std::path::PathBuf::from),
-            _ => None,
-        };
+    let registry_root = registry_project_root(store, namespace).await?;
     let daemon_root = crate::daemon::resolve_project_root();
 
     let mut candidates = Vec::new();
@@ -7936,7 +7945,7 @@ async fn resolve_task_scope(
             scope.worktree = Some(canonical);
         }
     }
-    (chosen_root, scope)
+    Ok((chosen_root, scope))
 }
 
 /// What [`claim_into`] did with a claim.
@@ -8325,7 +8334,9 @@ async fn judged_scope(
     namespace: &str,
     surface: &str,
 ) -> Result<(std::path::PathBuf, gate::GateScope), String> {
-    let (root, scope) = resolve_task_scope(args, store, namespace).await;
+    let (root, scope) = resolve_task_scope(args, store, namespace)
+        .await
+        .map_err(|e| format!("ERROR: could not resolve task scope: {e}"))?;
     match scan_resolved_scope(&scope, surface) {
         Some(rejection) => Err(rejection),
         None => Ok((root, scope)),
@@ -8607,7 +8618,14 @@ pub async fn task_claim_with_delivery(
             // must be restored so this session's context lookup resolves
             // to its own task.
             let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
-            let registry_root = registry_project_root(&store, &namespace).await;
+            let registry_root = match registry_project_root(&store, &namespace).await {
+                Ok(r) => r,
+                Err(e) => {
+                    return format!(
+                        "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
+                    );
+                }
+            };
             let session_root = if let Some(ref exp) = explicit_root {
                 scope
                     .worktree
@@ -8704,7 +8722,14 @@ pub async fn task_claim_with_delivery(
     // registry project_root. Never fall back to daemon_root here -- a worktree
     // caller without a registry root must not write into the daemon checkout.
     let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
-    let registry_root = registry_project_root(&store, &namespace).await;
+    let registry_root = match registry_project_root(&store, &namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            return format!(
+                "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
+            );
+        }
+    };
     let session_root = if let Some(ref exp) = explicit_root {
         scope
             .worktree
@@ -9420,15 +9445,30 @@ pub async fn handle_task_update(
         clear_finished_task_from_session_file(&store, &namespace, &id, &session_roots).await;
     } else if should_refresh {
         let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
-        let registry_root = registry_project_root(&store, &namespace).await;
-        let session_root = session_root_for_write(
+        let registry_root = match registry_project_root(&store, &namespace).await {
+            Ok(r) => r,
+            Err(e) => {
+                return format!(
+                    "BLOCKED (Registry Ambiguity): task_update refuses because the namespace registry root is ambiguous/unreadable: {e}"
+                );
+            }
+        };
+        let session_root = match session_root_for_write(
             &args,
             &store,
             &namespace,
             explicit_root.as_deref(),
             registry_root.as_deref(),
         )
-        .await;
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return format!(
+                    "BLOCKED (Registry Ambiguity): task_update refuses because the task scope is ambiguous/unreadable: {e}"
+                );
+            }
+        };
         if let Some(root) = session_root {
             let denied = session_root_denied(
                 &root,
@@ -9883,7 +9923,12 @@ async fn build_registry_write(
                 crate::registry::registry_row_id(namespace),
                 None,
                 MemoryPayload {
-                    content: format!("Domain registry for {namespace}"),
+                    // Absent registry rows are bootstrapped with the canonical
+                    // registry content and memory_type "fact" (not the legacy
+                    // "domain_registry" type) to stay consistent with
+                    // registry::registry_content()/fresh-row shape and avoid a
+                    // second competing type identity for the same concept.
+                    content: crate::registry::registry_content(namespace),
                     user_id: "system".to_string(),
                     memory_type: "fact".to_string(),
                     agent_name: None,
@@ -19627,8 +19672,8 @@ exit 0
     }
 
     #[tokio::test]
-    async fn registry_project_root_reads_canonical_unmarked_archived_and_relocated_rows() {
-        // canonical unmarked + archived: stored lookup must still see it
+    async fn registry_project_root_prefers_active_row_and_rejects_inactive_canonical() {
+        // active canonical readable
         let store = store_with_namespace("P1").await;
         let rid = crate::registry::registry_row_id("P1");
         let reg_vec = StubEmbedder.embed("registry").await.unwrap();
@@ -19638,23 +19683,41 @@ exit 0
                 &rid,
                 reg_vec,
                 MemoryPayload {
-                    content: "registry".to_string(),
+                    content: crate::registry::registry_content("P1"),
                     user_id: "u".to_string(),
-                    memory_type: "structural".to_string(),
+                    memory_type: "fact".to_string(),
                     agent_name: None,
                     location: String::new(),
                     location_lines: String::new(),
-                    metadata: json!({"project_root": "/tmp/p1", "archived": true}),
+                    metadata: json!({"domain_registry":{"version":2,"domains":["a"]},"project_root": "/tmp/p1"}),
                 },
             )
             .await
             .unwrap();
-        let got = registry_project_root(&store, "P1").await;
+        let got = registry_project_root(&store, "P1").await.unwrap();
         assert_eq!(got, Some(std::path::PathBuf::from("/tmp/p1")));
 
-        // metadata-marked relocated inactive row
+        // inactive canonical must not win over active relocated marked row (P2-1)
         let store = store_with_namespace("P2").await;
-        let reg_vec = StubEmbedder.embed("custom").await.unwrap();
+        let rid = crate::registry::registry_row_id("P2");
+        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+        store
+            .upsert(
+                "P2",
+                &rid,
+                reg_vec.clone(),
+                MemoryPayload {
+                    content: crate::registry::registry_content("P2"),
+                    user_id: "u".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"domain_registry":{"version":2,"domains":["a"]},"project_root": "/tmp/archived","archived": true}),
+                },
+            )
+            .await
+            .unwrap();
         store
             .upsert(
                 "P2",
@@ -19663,25 +19726,48 @@ exit 0
                 MemoryPayload {
                     content: "custom".to_string(),
                     user_id: "u".to_string(),
-                    memory_type: "domain_registry".to_string(),
+                    memory_type: "fact".to_string(),
                     agent_name: None,
                     location: String::new(),
                     location_lines: String::new(),
                     metadata: json!({
-                        "domain_registry": {"domains": []},
-                        "project_root": "/tmp/p2",
-                        "archived": true
+                        "domain_registry": {"version":2,"domains":["b"]},
+                        "project_root": "/tmp/p2-active"
                     }),
                 },
             )
             .await
             .unwrap();
-        let got = registry_project_root(&store, "P2").await;
-        assert_eq!(got, Some(std::path::PathBuf::from("/tmp/p2")));
+        let got = registry_project_root(&store, "P2").await.unwrap();
+        assert_eq!(got, Some(std::path::PathBuf::from("/tmp/p2-active")));
+
+        // inactive canonical alone yields no authoritative scope root
+        let store = store_with_namespace("P3").await;
+        let rid = crate::registry::registry_row_id("P3");
+        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+        store
+            .upsert(
+                "P3",
+                &rid,
+                reg_vec,
+                MemoryPayload {
+                    content: crate::registry::registry_content("P3"),
+                    user_id: "u".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"domain_registry":{"version":2,"domains":["a"]},"project_root": "/tmp/archived-only","archived": true}),
+                },
+            )
+            .await
+            .unwrap();
+        let got = registry_project_root(&store, "P3").await.unwrap();
+        assert_eq!(got, None);
     }
 
     #[tokio::test]
-    async fn resolve_task_scope_uses_canonical_unmarked_registry_root() {
+    async fn resolve_task_scope_uses_active_canonical_registry_root() {
         let git_root = tempfile::tempdir().unwrap();
         let status = std::process::Command::new("git")
             .args(["init", "-b", "feature/canonical-root"])
@@ -19698,20 +19784,23 @@ exit 0
                 &rid,
                 reg_vec,
                 MemoryPayload {
-                    content: "registry".to_string(),
+                    content: crate::registry::registry_content("Pscope"),
                     user_id: "u".to_string(),
-                    memory_type: "structural".to_string(),
+                    memory_type: "fact".to_string(),
                     agent_name: None,
                     location: String::new(),
                     location_lines: String::new(),
                     metadata: json!({
+                        "domain_registry": {"version":2,"domains":["a"]},
                         "project_root": git_root.path().to_string_lossy().to_string()
                     }),
                 },
             )
             .await
             .unwrap();
-        let (root, scope) = resolve_task_scope(&json!({}), &store, "Pscope").await;
+        let (root, scope) = resolve_task_scope(&json!({}), &store, "Pscope")
+            .await
+            .unwrap();
         assert_eq!(root, git_root.path());
         assert_eq!(scope.branch.as_deref(), Some("feature/canonical-root"));
     }

@@ -7483,19 +7483,30 @@ async fn get_snapshot_reading_with_delivery(
         .get("project_root")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    // One active registry-row lookup per snapshot read (P2-1/P2-2/P2-4):
+    // governance readers must not let an archived canonical row win over an
+    // active relocated/marked row, and ambiguity/read errors are refused.
+    let registry_row_active = match crate::registry::find_active_registry_row(
+        store.as_ref(),
+        namespace,
+        chrono::Utc::now().timestamp(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(format!(
+                "AMBIGUOUS_REGISTRY_ROWS: registry row ambiguous/unreadable for '{namespace}': {e}"
+            ));
+        }
+    };
     let cached_root = if project_root_arg.is_none() {
-        match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
-            Ok(Some((_, _, p))) => p
-                .metadata
+        registry_row_active.as_ref().and_then(|(_, _, p)| {
+            p.metadata
                 .get("project_root")
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            Ok(None) => None,
-            Err(e) => {
-                tracing::warn!("registry row read failed for '{namespace}': {e}");
-                None
-            }
-        }
+                .map(|s| s.to_string())
+        })
     } else {
         None
     };
@@ -7817,15 +7828,11 @@ async fn get_snapshot_reading_with_delivery(
     };
 
     // ── Doctor scheduling (in-memory, throttled) ──────────────────────────
-    let (reg_vec_opt, reg_payload_opt) =
-        match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
-            Ok(Some((_, vector, payload))) => (Some(vector), Some(payload)),
-            Ok(None) => (None, None),
-            Err(e) => {
-                tracing::warn!("registry row read failed for '{namespace}': {e}");
-                (None, None)
-            }
-        };
+    // Reuse the single active registry-row lookup (P2-2: no repeated scan).
+    let (reg_vec_opt, reg_payload_opt) = match &registry_row_active {
+        Some((_, vector, payload)) => (Some(vector.clone()), Some(payload.clone())),
+        None => (None, None),
+    };
     let now_ts = chrono::Utc::now().timestamp();
     let mut doctor_state: serde_json::Value = reg_payload_opt
         .as_ref()
@@ -8042,9 +8049,7 @@ async fn get_snapshot_reading_with_delivery(
             findings.push(format!("  ontology warnings: {}", ontology_warnings.len()));
         }
         // Enrichment state (F12/F14/F24): warn-first.
-        if let Ok(Some((_, _, reg_payload))) =
-            crate::registry::find_stored_registry_row(store.as_ref(), namespace).await
-        {
+        if let Some((_, _, reg_payload)) = &registry_row_active {
             let es = crate::registry::enrichment_state(&reg_payload.metadata);
             if es.get("state").and_then(|v| v.as_str()) == Some("failed") {
                 findings.push("  enrichment state: failed".to_string());
@@ -12051,12 +12056,17 @@ pub(crate) async fn handle_export_wasm_snapshot(
     .to_string()
 }
 
-fn domain_registry_read_error(namespace: &str, error: impl std::fmt::Display) -> serde_json::Value {
-    let message = format!("registry read failed for '{namespace}': {error}");
-    let code = if message.contains("ambiguous registry rows for namespace") {
-        "AMBIGUOUS_REGISTRY_ROWS"
+fn domain_registry_read_error(namespace: &str, error: &anyhow::Error) -> serde_json::Value {
+    let (code, message) = if crate::registry::is_ambiguous_registry_error(error) {
+        (
+            "AMBIGUOUS_REGISTRY_ROWS",
+            format!("ambiguous registry rows for namespace '{namespace}'"),
+        )
     } else {
-        "STORE_ERROR"
+        (
+            "STORE_ERROR",
+            format!("registry read failed for namespace '{namespace}'"),
+        )
     };
     serde_json::json!({"ok":false,"error":{"code":code,"message":message},"warnings":[]})
 }
@@ -12082,9 +12092,9 @@ async fn handle_domain_registry(
 
     let read_registry = || async {
         match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
-            Ok(Some((_, _, payload))) => Ok(payload.metadata.clone()),
+            Ok(Some((_, _, payload))) => Ok::<_, anyhow::Error>(payload.metadata.clone()),
             Ok(None) => Ok(serde_json::json!({})),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(e),
         }
     };
 
@@ -12093,7 +12103,7 @@ async fn handle_domain_registry(
             let meta = match read_registry().await {
                 Ok(m) => m,
                 Err(e) => {
-                    return domain_registry_read_error(namespace, e).to_string();
+                    return domain_registry_read_error(namespace, &e).to_string();
                 }
             };
             let entries = crate::registry::registry_domain_entries(&meta);
@@ -12121,7 +12131,7 @@ async fn handle_domain_registry(
             let found = match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
                 Ok(v) => v,
                 Err(e) => {
-                    return domain_registry_read_error(namespace, e).to_string();
+                    return domain_registry_read_error(namespace, &e).to_string();
                 }
             };
             let (existing_id, existing_vector, existing_payload) = match found {
@@ -12224,7 +12234,7 @@ async fn handle_domain_registry(
             if let Some(ls) = crate::traits::VectorStore::as_any(&*store).downcast_ref::<crate::store::ladybug::LadybugStore>() { ls.refresh_ontology(namespace).await; }
             let meta3 = match read_registry().await {
                 Ok(m) => m,
-                Err(e) => return domain_registry_read_error(namespace, e).to_string(),
+                Err(e) => return domain_registry_read_error(namespace, &e).to_string(),
             };
             let domains: Vec<_> = crate::registry::registry_domain_entries(&meta3).into_iter().map(|e| serde_json::json!({
                 "slug": e.get("slug").cloned().unwrap_or(serde_json::Value::Null),
@@ -12246,7 +12256,7 @@ async fn handle_domain_registry(
             let found = match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
                 Ok(v) => v,
                 Err(e) => {
-                    return domain_registry_read_error(namespace, e).to_string();
+                    return domain_registry_read_error(namespace, &e).to_string();
                 }
             };
             let Some((rid, vector, existing_payload)) = found else {
@@ -12285,7 +12295,7 @@ async fn handle_domain_registry(
             if let Some(ls) = crate::traits::VectorStore::as_any(&*store).downcast_ref::<crate::store::ladybug::LadybugStore>() { ls.refresh_ontology(namespace).await; }
             let meta3 = match read_registry().await {
                 Ok(m) => m,
-                Err(e) => return domain_registry_read_error(namespace, e).to_string(),
+                Err(e) => return domain_registry_read_error(namespace, &e).to_string(),
             };
             serde_json::json!({"ok":true,"registry":{"version":2,"domains":crate::registry::registry_domain_entries(&meta3)},"warnings":[],"removed":true,"orphaned_memories":orphaned}).to_string()
         }
@@ -35436,6 +35446,60 @@ mod snapshot_narrow_read_tests {
             "{narrow}"
         );
         assert!(narrow.contains("MIGRATION NEEDED -- 2 of"), "{narrow}");
+    }
+
+    #[tokio::test]
+    async fn snapshot_refuses_ambiguous_registry_rows() {
+        let store = test_store().await;
+        let p = row(
+            "fact",
+            "system",
+            "relocated",
+            json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        );
+        put(&store, "z-row", p.clone()).await;
+        put(&store, "a-row", p).await;
+        let err = handle_get_snapshot(json!({ "namespace": NS }), Arc::new(store))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("AMBIGUOUS_REGISTRY_ROWS") || err.to_lowercase().contains("ambiguous"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_prefers_active_relocated_registry_over_archived_canonical() {
+        let store = test_store().await;
+        put_fresh_registry(&store).await;
+        let cid = crate::registry::registry_row_id(NS);
+        let canon = row(
+            "fact",
+            "system",
+            &crate::registry::registry_content(NS),
+            json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":"/tmp/archived-root","archived":true}),
+        );
+        put(&store, &cid, canon).await;
+        let relocated = row(
+            "fact",
+            "system",
+            "relocated",
+            json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":"/tmp/active-root"}),
+        );
+        put(&store, "relocated-reg", relocated).await;
+
+        let got =
+            crate::registry::find_active_registry_row(&store, NS, chrono::Utc::now().timestamp())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(got.0, "relocated-reg");
+        assert_eq!(got.2.metadata["project_root"], "/tmp/active-root");
+
+        // Snapshot read path must not refuse this disagreement shape.
+        handle_get_snapshot(json!({ "namespace": NS }), Arc::new(store))
+            .await
+            .expect("snapshot");
     }
 
     /// Each fallback the narrow read takes reads the whole namespace and gives

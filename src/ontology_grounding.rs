@@ -174,12 +174,17 @@ pub async fn ontology_warnings(store: &LadybugStore, namespace: &str) -> Vec<Val
         Ok(Some((_, _, payload))) => payload.metadata,
         Ok(None) => Value::Null,
         Err(e) => {
-            tracing::warn!("ontology_warnings registry read failed for '{namespace}': {e}");
+            let reason = if crate::registry::is_ambiguous_registry_error(&e) {
+                "ambiguous registry rows"
+            } else {
+                "store read failed"
+            };
+            tracing::warn!("ontology_warnings registry read failed for '{namespace}': {reason}");
             out.push(Value::json_obj(
                 namespace,
                 "ontology_registry_read_failed",
                 None,
-                format!("ontology registry read failed: {e}"),
+                format!("ontology registry read failed: {reason}"),
             ));
             return out;
         }
@@ -366,5 +371,36 @@ mod tests {
             v.get("reason").and_then(|r| r.as_str()) == Some("unreadable")
                 && v.get("path").and_then(|p| p.as_str()) == Some("/tmp/nope-vocab.json")
         }));
+    }
+
+    #[tokio::test]
+    async fn ontology_warnings_warns_unambiguously_on_ambiguous_registry_rows() {
+        use crate::traits::VectorStore;
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            crate::store::ladybug::LadybugStore::for_testing(tmp.path().join("db"), 4).unwrap();
+        let ns = "og-ambig";
+        store.init(ns).await.unwrap();
+        let p = crate::traits::MemoryPayload {
+            content: "relocated".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        };
+        store
+            .upsert(ns, "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store.upsert(ns, "a-row", vec![0.0; 4], p).await.unwrap();
+        let warnings = ontology_warnings(&store, ns).await;
+        let text = serde_json::to_string(&warnings).unwrap();
+        assert!(text.contains("ambiguous registry rows"), "{text}");
+        assert!(
+            !text.contains("multiple candidates"),
+            "raw ambiguity detail leaked: {text}"
+        );
     }
 }

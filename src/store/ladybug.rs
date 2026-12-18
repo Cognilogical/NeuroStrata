@@ -35816,7 +35816,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
-    async fn action_batch_row_fingerprint_inactive_stored_row_accepts_stored_or_sentinel() {
+    async fn action_batch_row_fingerprint_inactive_stored_row_accepts_only_stored() {
         use crate::rdf::action::{ActionError, ActionWriteSet, ExpectedHead, StagedMemoryWrite};
 
         let store = retired_test_store().await;
@@ -35890,7 +35890,7 @@ eurostrata\src\daemon.rs",
             other => panic!("expected conflict, got {other:?}"),
         }
 
-        // Legacy absent sentinel expectation for inactive row still works.
+        // Legacy absent sentinel is NOT accepted for an inactive stored row.
         let mut inactive2 = retired_test_payload("fact", "agent", json!({"marker": "inactive2"}));
         inactive2.metadata["archived"] = json!(true);
         seed_foreign_prefixed_row(&store, "probe", "probe::inactive2", &inactive2).await;
@@ -35901,8 +35901,8 @@ eurostrata\src\daemon.rs",
             .unwrap();
         let sentinel = crate::rdf::scenario::fingerprint_live_row(Some(&stored2), now_ts);
         let mut updated2 = stored2.clone();
-        updated2.content = "sentinel ok".to_string();
-        store
+        updated2.content = "sentinel should not win".to_string();
+        let err = store
             .commit_action_batch(
                 "probe",
                 ActionWriteSet {
@@ -35919,7 +35919,75 @@ eurostrata\src\daemon.rs",
                 },
             )
             .await
-            .expect("legacy absent sentinel should still match inactive row");
+            .unwrap_err();
+        match err {
+            ActionError::ConflictWithNewerVersion { .. } => {}
+            other => panic!("expected sentinel-headed inactive row to conflict, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn action_batch_sentinel_head_read_mutate_commit_conflicts() {
+        use crate::rdf::action::{ActionError, ActionWriteSet, ExpectedHead, StagedMemoryWrite};
+
+        let store = retired_test_store().await;
+        let mut inactive = retired_test_payload("fact", "agent", json!({"marker": "sentinel-rmw"}));
+        inactive.metadata["archived"] = json!(true);
+        seed_foreign_prefixed_row(&store, "probe", "probe::sentinel-rmw", &inactive).await;
+        let (_, read) = store
+            .get("probe", "probe::sentinel-rmw")
+            .await
+            .unwrap()
+            .unwrap();
+        let now_ts = crate::rdf::action::current_action_timestamp();
+        let sentinel_head = crate::rdf::scenario::fingerprint_live_row(Some(&read), now_ts);
+
+        // Concurrent in-place mutation after the read.
+        let mut mutated = read.clone();
+        mutated.content = "concurrent mutation".to_string();
+        store
+            .upsert(
+                "probe",
+                "probe::sentinel-rmw",
+                vec![0.9; 4],
+                mutated.clone(),
+            )
+            .await
+            .unwrap();
+
+        let err = store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: vec![ExpectedHead::RowFingerprint {
+                        row_id: "probe::sentinel-rmw".to_string(),
+                        expected_fingerprint: sentinel_head,
+                    }],
+                    writes: vec![StagedMemoryWrite {
+                        id: "probe::sentinel-rmw".to_string(),
+                        vector: vec![0.8; 4],
+                        payload: {
+                            let mut p = mutated.clone();
+                            p.content = "should not commit".to_string();
+                            p
+                        },
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .unwrap_err();
+        match err {
+            ActionError::ConflictWithNewerVersion { .. } => {}
+            other => panic!("expected sentinel-head read->mutate->commit conflict, got {other:?}"),
+        }
+
+        let (_, after) = store
+            .get("probe", "probe::sentinel-rmw")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.content, "concurrent mutation");
     }
 
     #[tokio::test]
@@ -60922,12 +60990,11 @@ impl LadybugStore {
                                     {
                                         let stored_fp =
                                             crate::rdf::scenario::fingerprint_stored_row(payload);
-                                        // Inactive stored rows: accept the stored-content
-                                        // fingerprint (guards in-place updates) and also
-                                        // accept the legacy absent sentinel so staged
-                                        // scenarios remain compatible.
-                                        let ok = *expected_fingerprint == stored_fp
-                                            || *expected_fingerprint == actual_live_fp;
+                                        // Inactive stored rows are guarded by the stored-content
+                                        // fingerprint so a read->mutate->commit cannot silently
+                                        // overwrite a concurrent in-place change. Legacy
+                                        // absent/retired sentinels are not accepted for stored rows.
+                                        let ok = *expected_fingerprint == stored_fp;
                                         (ok, stored_fp)
                                     }
                                     _ => (*expected_fingerprint == actual_live_fp, actual_live_fp),

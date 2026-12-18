@@ -1720,12 +1720,18 @@ async fn execute_set_thesis(
     // commit: a cached-root write in between would otherwise fail the CAS.
     let row_guard = crate::registry::REGISTRY_ROW_LOCK.lock().await;
     let (registry_id, existing_vec, existing_payload) =
-        match crate::registry::find_stored_registry_row(store, namespace)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            Some((id, vector, payload)) => (id, Some(vector), Some(payload)),
-            None => (crate::registry::registry_row_id(namespace), None, None),
+        match crate::registry::find_stored_registry_row(store, namespace).await {
+            Ok(Some((id, vector, payload))) => (id, Some(vector), Some(payload)),
+            Ok(None) => (crate::registry::registry_row_id(namespace), None, None),
+            Err(e) => {
+                let reason = if crate::registry::is_ambiguous_registry_error(&e) {
+                    "ambiguous registry rows"
+                } else {
+                    "store read failed"
+                };
+                tracing::warn!("taxonomy registry read failed for '{namespace}': {reason}");
+                return Err(format!("registry read failed for '{namespace}': {reason}"));
+            }
         };
     let reg_payload;
     let reg_vec;

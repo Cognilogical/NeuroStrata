@@ -13,6 +13,29 @@ use chrono::Utc;
 use serde_json::Value;
 use std::sync::Arc;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AmbiguousRegistryRows {
+    pub namespace: String,
+    pub ids: Vec<String>,
+}
+
+impl std::fmt::Display for AmbiguousRegistryRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ambiguous registry rows for namespace '{}': multiple candidates ({})",
+            self.namespace,
+            self.ids.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for AmbiguousRegistryRows {}
+
+pub(crate) fn is_ambiguous_registry_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<AmbiguousRegistryRows>().is_some()
+}
+
 /// One registry row per namespace. The id is a deterministic UUID because the
 /// mesh skips any row whose id is not a parseable UUID.
 pub fn registry_row_id(namespace: &str) -> String {
@@ -103,11 +126,11 @@ pub(crate) fn select_registry_row(
         return Ok(Some(row));
     }
     if marked.len() > 1 {
-        let ids: Vec<&str> = marked.keys().map(String::as_str).collect();
-        anyhow::bail!(
-            "ambiguous registry rows for namespace '{namespace}': multiple candidates ({})",
-            ids.join(", ")
-        );
+        let ids: Vec<String> = marked.keys().cloned().collect();
+        return Err(anyhow::Error::new(AmbiguousRegistryRows {
+            namespace: namespace.to_string(),
+            ids,
+        }));
     }
     Ok(marked.into_iter().next())
 }
@@ -163,6 +186,17 @@ pub(crate) async fn find_stored_registry_row(
     namespace: &str,
 ) -> anyhow::Result<Option<(String, Vec<f32>, MemoryPayload)>> {
     find_registry_row_in_mode(store, namespace, RegistryLookupMode::Stored).await
+}
+
+/// Locate the namespace's active registry row for scope/governance readers.
+/// An archived/retired/conflicting canonical row must not win over an active
+/// relocated/marked row, so this uses [`RegistryLookupMode::Active`].
+pub(crate) async fn find_active_registry_row(
+    store: &dyn VectorStore,
+    namespace: &str,
+    now_ts: i64,
+) -> anyhow::Result<Option<(String, Vec<f32>, MemoryPayload)>> {
+    find_registry_row_in_mode(store, namespace, RegistryLookupMode::Active { now_ts }).await
 }
 
 /// The registry row's domains, sorted and deduplicated. An absent or malformed
@@ -1100,9 +1134,11 @@ pub async fn merge_doctor_state_fields(
     Some(previous)
 }
 
-/// The `project_root` cached on the namespace's registry row by
-/// [`cache_project_root`]. A missing row or field is `Ok(None)`; a failed
-/// store read is an error, so a caller can tell "no root" from "unknown".
+/// The `project_root` cached on the namespace's active registry row by
+/// [`cache_project_root`]. A missing/inactive row or field is `Ok(None)`; a
+/// failed or ambiguous store read is an error, so a caller can tell "no root"
+/// from "unknown". Uses the active registry lookup so an archived canonical
+/// row does not win over an active relocated/marked row (P2-1).
 pub async fn cached_project_root(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -1110,8 +1146,9 @@ pub async fn cached_project_root(
     #[cfg(test)]
     crate::server::context_plan_benchmark_instrumentation::record_registry_root_read();
 
+    let now_ts = chrono::Utc::now().timestamp();
     Ok(
-        match find_stored_registry_row(store.as_ref(), namespace)
+        match find_active_registry_row(store.as_ref(), namespace, now_ts)
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -2715,8 +2752,8 @@ pub(crate) mod tests {
             &serde_json::json!({"archived": 1}),
             now
         ));
-        // String "true" fails closed in archived_flag (documented strict contract) => not archived by this alone.
-        assert!(!index_row_is_inactive(
+        // String "true" is treated as archived (fail-closed) for parity with explicit retirement markers.
+        assert!(index_row_is_inactive(
             &serde_json::json!({"archived": "true"}),
             now
         ));
@@ -2923,29 +2960,41 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn cached_project_root_reads_canonical_unmarked_and_inactive_canonical() {
+    async fn cached_project_root_prefers_active_relocated_over_inactive_canonical() {
         use crate::guard::testkit::MockStore;
         use crate::traits::VectorStore;
         let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
         let ns = "ns-root-canonical";
         let cid = registry_row_id(ns);
-        let mut payload = reg_payload(ns, serde_json::json!({"unrelated":"keep"}));
-        payload.content = "arbitrary".to_string();
+
+        // active canonical with valid shape is readable
+        let mut payload = reg_payload(ns, reg_meta_v1(&["a"]));
         payload.metadata["project_root"] = serde_json::json!("/tmp/p1");
         store.upsert(ns, &cid, vec![0.0; 4], payload).await.unwrap();
         let got = cached_project_root(&store, ns).await.unwrap();
         assert_eq!(got.as_deref(), Some("/tmp/p1"));
 
-        // inactive canonical still readable via stored lookup
+        // inactive canonical must NOT win over active relocated marked row (P2-1)
         let mut inactive = reg_payload(ns, reg_meta_v1(&["a"]));
-        inactive.metadata["project_root"] = serde_json::json!("/tmp/p2");
+        inactive.metadata["project_root"] = serde_json::json!("/tmp/archived");
         inactive.metadata["archived"] = serde_json::json!(true);
         store
             .upsert(ns, &cid, vec![0.0; 4], inactive)
             .await
             .unwrap();
+        let mut relocated = reg_payload(ns, reg_meta_v1(&["b"]));
+        relocated.metadata["project_root"] = serde_json::json!("/tmp/relocated");
+        store
+            .upsert(ns, "relocated-reg", vec![0.0; 4], relocated)
+            .await
+            .unwrap();
         let got = cached_project_root(&store, ns).await.unwrap();
-        assert_eq!(got.as_deref(), Some("/tmp/p2"));
+        assert_eq!(got.as_deref(), Some("/tmp/relocated"));
+
+        // inactive canonical alone yields no authoritative scope root
+        store.delete(ns, "relocated-reg").await.unwrap();
+        let got = cached_project_root(&store, ns).await.unwrap();
+        assert_eq!(got, None);
     }
 
     #[tokio::test]
