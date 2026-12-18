@@ -34,6 +34,7 @@ use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use uuid::Uuid;
 
 use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
+use crate::graph_read::memories_for_file::{not_shown_entry, split_whole_within};
 use crate::guard::{BehavioralRule, GuardValidator, ValidateResponse};
 use crate::task::intake::{
     undisposed_high_confidence_obligations, CreateReceiptRequest, Disposition,
@@ -3375,9 +3376,7 @@ async fn file_touch_plan(
     delivered: &crate::context::delivered::DeliveredLedger,
 ) -> String {
     use crate::context::delivered::{delivery_key, EpochStart, SessionScope};
-    use crate::graph_read::memories_for_file::{
-        not_shown_entry, split_whole_within, DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES,
-    };
+    use crate::graph_read::memories_for_file::{DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES};
     let refuse = |error: String| serde_json::json!({"ok": false, "error": error}).to_string();
     let namespace = arguments
         .get("namespace")
@@ -3478,6 +3477,9 @@ async fn file_touch_plan(
     // Per file, its memories the session does not hold yet, in rank order.
     let mut per_file: Vec<Vec<Value>> = Vec::with_capacity(paths.len());
     let mut already_delivered: Vec<String> = Vec::new();
+    // Keys the decision above suppressed: kept out of the reply only while the
+    // ledger still holds them (see the render/record step below).
+    let mut suppressed_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     for path in paths {
         let mut entry = serde_json::json!({"path": path, "memories": [], "not_shown": []});
         let mut rows = Vec::new();
@@ -3536,7 +3538,7 @@ async fn file_touch_plan(
                         if !already_delivered.contains(&hit.id) {
                             already_delivered.push(hit.id.clone());
                         }
-                        continue;
+                        suppressed_keys.insert(key.clone());
                     }
                     row["delivery_key"] = serde_json::json!(key);
                     rows.push(row);
@@ -3548,33 +3550,75 @@ async fn file_touch_plan(
         files.push(entry);
         per_file.push(rows);
     }
-    // Every file's first memory, then every file's second; a memory that
-    // governs two touched files is dealt once, for the first.
-    let mut owner: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut dealt: Vec<Value> = Vec::new();
-    let depth = per_file.iter().map(Vec::len).max().unwrap_or(0);
-    for turn in 0..depth {
-        for (n, rows) in per_file.iter().enumerate() {
-            if let Some(row) = rows.get(turn) {
-                let id = row["id"].as_str().unwrap_or_default().to_string();
-                if let std::collections::hash_map::Entry::Vacant(entry) = owner.entry(id) {
-                    entry.insert(n);
-                    dealt.push(row.clone());
-                }
-            }
-        }
-    }
     let max_chars = arguments
         .get("max_bytes")
         .and_then(Value::as_u64)
         .map_or(FILE_TOUCH_MAX_CHARS, |n| n as usize);
+    let (mut reply, sent) = file_touch_render(
+        &files,
+        &per_file,
+        &not_looked_up,
+        &suppressed_keys,
+        max_chars,
+        true,
+    );
+    if let (Some(scope), Some(epoch)) = (&scope, epoch) {
+        // A caller that gives up waiting names this request in
+        // forget_request, so a reply that never arrived is not recorded.
+        // A call the guard may still deny (pending) holds its keys back
+        // from suppressing other calls until it is settled; it always has
+        // a request id (checked above).
+        if delivered.record(scope, Some(epoch), request, pending, &sent) {
+            reply["already_delivered"] = serde_json::json!(already_delivered);
+        } else {
+            // The context was cleared or compacted after the lookup: nothing
+            // in it is held, so render every row again and record nothing.
+            reply = file_touch_render(
+                &files,
+                &per_file,
+                &not_looked_up,
+                &suppressed_keys,
+                max_chars,
+                false,
+            )
+            .0;
+        }
+    }
+    reply.to_string()
+}
+
+/// Renders the `file_touch` reply for `per_file` and returns the delivery keys
+/// sent whole. Rows the session already holds (`suppressed_keys`) are left out
+/// only while `suppress` holds: a refused record renders again without them,
+/// because the new context holds none of them.
+fn file_touch_render(
+    files: &[Value],
+    per_file: &[Vec<Value>],
+    not_looked_up: &[&str],
+    suppressed_keys: &std::collections::HashSet<String>,
+    max_chars: usize,
+    suppress: bool,
+) -> (Value, Vec<String>) {
+    let rows_per_file: Vec<Vec<Value>> = per_file
+        .iter()
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| {
+                    !suppress
+                        || !suppressed_keys
+                            .contains(row["delivery_key"].as_str().unwrap_or_default())
+                })
+                .cloned()
+                .collect()
+        })
+        .collect();
     // The budget covers what the plugin shows: a heading per file, the
     // whole lines, the pointer lines and, when something is left out, one
     // bounded overflow line.
     let units = |s: &str| s.encode_utf16().count();
     let headings: usize = files
         .iter()
-        .zip(&per_file)
+        .zip(&rows_per_file)
         .filter(|(_, rows)| !rows.is_empty())
         .map(|(entry, _)| {
             let label = entry
@@ -3582,10 +3626,7 @@ async fn file_touch_plan(
                 .or_else(|| entry.get("path"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            "[NeuroStrata Governing Memories for ]
-"
-            .len()
-                + units(label)
+            "[NeuroStrata Governing Memories for ]\n".len() + units(label)
         })
         .sum();
     // The overflow line gets what is left of the budget, up to its cap.
@@ -3597,6 +3638,22 @@ async fn file_touch_plan(
     let budget = max_chars
         .saturating_sub(headings)
         .saturating_sub(overflow_chars);
+    // Every file's first memory, then every file's second; a memory that
+    // governs two touched files is dealt once, for the first.
+    let mut owner: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut dealt: Vec<Value> = Vec::new();
+    let depth = rows_per_file.iter().map(Vec::len).max().unwrap_or(0);
+    for turn in 0..depth {
+        for (n, rows) in rows_per_file.iter().enumerate() {
+            if let Some(row) = rows.get(turn) {
+                let id = row["id"].as_str().unwrap_or_default().to_string();
+                if let std::collections::hash_map::Entry::Vacant(entry) = owner.entry(id) {
+                    entry.insert(n);
+                    dealt.push(row.clone());
+                }
+            }
+        }
+    }
     // A memory goes whole only with room left for the pointer of every
     // memory after it, so the lines stay within the budget; every memory
     // left out keeps its pointer, past the budget only when the pointers
@@ -3604,6 +3661,7 @@ async fn file_touch_plan(
     let (whole, pointers) = split_whole_within(dealt, budget);
     let file_of = |row: &Value| owner[row["id"].as_str().unwrap_or_default()];
     let mut sent: Vec<String> = Vec::new();
+    let mut files = files.to_vec();
     for row in whole {
         sent.extend(row["delivery_key"].as_str().map(String::from));
         let entry = &mut files[file_of(&row)];
@@ -3636,16 +3694,7 @@ async fn file_touch_plan(
             reply["overflow"] = serde_json::json!(cut);
         }
     }
-    if let (Some(scope), Some(epoch)) = (&scope, epoch) {
-        // A caller that gives up waiting names this request in
-        // forget_request, so a reply that never arrived is not recorded.
-        // A call the guard may still deny (pending) holds its keys back
-        // from suppressing other calls until it is settled; it always has
-        // a request id (checked above).
-        delivered.record(scope, Some(epoch), request, pending, &sent);
-        reply["already_delivered"] = serde_json::json!(already_delivered);
-    }
-    reply.to_string()
+    (reply, sent)
 }
 
 /// A memory row as recall tools send it: the hit with the deprecation and
@@ -8414,11 +8463,29 @@ async fn get_snapshot_reading_with_delivery(
         || reply_lease
             .as_ref()
             .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
-    let delivery_plan = if stale_epoch {
+    let mut delivery_plan = if stale_epoch {
         crate::context::delivered::plan_once(&delivered, None, &delivery_items, 5)
     } else {
         delivery_plan
     };
+    // Record here, before the reply is assembled: a clear or compaction that
+    // landed after the last check refuses the record, and the reply must then
+    // show everything rather than name rows the new context never got.
+    if !stale_epoch {
+        if let Some(lease) = &reply_lease {
+            let recorded = delivered.record(
+                &lease.scope,
+                Some(lease.epoch),
+                lease.request.as_deref(),
+                lease.pending,
+                &delivery_plan.keys,
+            );
+            if !recorded {
+                delivery_plan =
+                    crate::context::delivered::plan_once(&delivered, None, &delivery_items, 5);
+            }
+        }
+    }
 
     // Exclude both shown and already-delivered omitted rows from the strap so
     // a once-per-context row never reappears in the strap (spec §3.2 step 3).
@@ -8573,17 +8640,6 @@ async fn get_snapshot_reading_with_delivery(
         Some(hint) => format!("{snapshot}\n{hint}"),
         None => snapshot,
     };
-    if !stale_epoch {
-        if let Some(lease) = &reply_lease {
-            delivered.record(
-                &lease.scope,
-                Some(lease.epoch),
-                lease.request.as_deref(),
-                lease.pending,
-                &delivery_plan.keys,
-            );
-        }
-    }
     Ok(out)
 }
 

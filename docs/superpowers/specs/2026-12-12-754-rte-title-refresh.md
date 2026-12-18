@@ -8,7 +8,7 @@
 
 ## Problem (verified)
 
-`leave_out_delivered_rulings` (`src/task/mod.rs:2426-2471`) plans delivery with `DeliveryItem.id = delivery_key("ruling:{task_id}@{at}", note)` (note text is part of id; timestamp+task disambiguates). When a ruling was already delivered in the session scope, it is omitted from `related_rulings` and named in `related_rulings_already_delivered` as `{task_id, task_status, at}` (refreshed status in the marker construction at `:2456-2467`). Before this change the marker did **not** carry `title`. A task renamed after its ruling note was delivered leaves the stale old title in agent context; the agent has no refreshed title to read without fetching history.
+`leave_out_delivered_rulings` (`src/task/mod.rs:2423-2467`) plans delivery with `DeliveryItem.id = delivery_key("ruling:{task_id}@{at}", note)` (note text is part of id; timestamp+task disambiguates). When a ruling was already delivered in the session scope, it is omitted from `related_rulings` and named in `related_rulings_already_delivered` as `{task_id, task_status, at}` (refreshed status in the marker construction starting at `:2453`). Before this change the marker did **not** carry `title`. A task renamed after its ruling note was delivered leaves the stale old title in agent context; the agent has no refreshed title to read without fetching history.
 
 ## Goal
 
@@ -29,7 +29,7 @@ Refresh the omitted-ruling marker so it carries the CURRENT `title` from the rul
    - Source `title` from the current ruling row (`r["title"]`) — the same row already used for refreshed `task_status`.
    - Keep delivery identity unchanged: `DeliveryItem { id: delivery_key("ruling:{task_id}@{at}", note), content: note }` stays identical.
    - Update function doc comment to document the marker carries current `title` and `task_status`.
-2. **API description** (`src/server.rs`, `neurostrata_task_get` tool description, ~line 719):
+2. **API description** (`src/server.rs:818`, `neurostrata_task_get` tool description at `:819`):
    - State omitted-ruling markers are `{task_id, title, task_status, at}` (current title and task_status refreshed each time; note not resent).
 3. **Doc gate co-change** (`docs/features-api/mcp-and-http-api.md`, `neurostrata_task_get` section):
    - State that with a `session_id`, an already-delivered related ruling is left out and named in `related_rulings_already_delivered` as `{task_id, title, task_status, at}` with current title and task_status; note text is not resent. Keep existing guidance about `include_history: true` / read-back.

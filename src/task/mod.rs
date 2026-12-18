@@ -1603,19 +1603,17 @@ pub fn stage_task_transition_at(
     ))
 }
 
-/// Writes a task row under an already-allocated id. Every creation path ends
-/// here so ids, timestamps, and shape look the same however a task was born.
+/// The exact payload a task creation path judges for secrets before any setup:
+/// assembled task and top-level metadata, and the persisted identity. Shared so
+/// callers that must refuse *before* any setup (namespace init, marker or plugin
+/// setup, an import batch's first write) judge the identical payload.
 ///
-/// `surface` names the entry point for the refusal message. The secret scan
-/// is the funnel invariant: the exact title and the assembled metadata are
-/// judged before any schema init or row write, so a creation path cannot be
-/// added that forgets the check.
-/// The exact payload `write_task_row` judges: assembled task and top-level
-/// metadata, and the persisted identity. Shared so callers that must refuse
-/// *before* any setup (namespace init, marker or plugin setup, an import
-/// batch's first write) judge the identical payload. The free-text title is
-/// deliberately not judged here: it is redacted on the write path, while
-/// structured and identity fields refuse.
+/// `surface` names the entry point for the refusal message. The secret scan is
+/// the funnel invariant: it runs before any schema init or row write, so a
+/// creation path cannot be added that forgets the check. Free-text keys (title,
+/// description, note, reason, close_reason, project_description) are stripped
+/// before the scan, because the write path redacts them; structured and identity
+/// fields refuse the write.
 fn scan_task_row_payload(
     user_id: &str,
     agent_name: Option<&str>,
@@ -1629,14 +1627,14 @@ fn scan_task_row_payload(
     }
     // Identity is persisted on the row too: a caller-supplied user or agent
     // carrying a secret must be judged before the schema init or the upsert,
-    // exactly like the title and task metadata around it.
+    // exactly like the task metadata around it.
     scan_meta.insert("user_id".to_string(), json!(user_id));
     if let Some(agent) = agent_name {
         scan_meta.insert("agent_name".to_string(), json!(agent));
     }
     // Apply the hybrid secret contract: strip free-text keys recursively so
     // structured secrets refuse the write, while free-text secrets pass to
-    // the handler redaction paths. Content is free text by definition.
+    // the handler redaction paths.
     let metadata = Value::Object(scan_meta);
     let structured = strip_free_text_fields(&metadata);
     crate::secrets::scan_entry_point("", &structured, surface)
@@ -2467,6 +2465,104 @@ fn leave_out_delivered_rulings(
         reply["related_rulings_already_delivered_note"] = json!(RULINGS_ALREADY_DELIVERED_NOTE);
     }
     plan.keys
+}
+
+/// The three reply fields [`leave_out_delivered_rulings`] rewrites, captured
+/// so a refused record can put them back exactly.
+fn ruling_sections(reply: &Value) -> [Option<Value>; 3] {
+    [
+        reply.get("related_rulings").cloned(),
+        reply.get("related_rulings_already_delivered").cloned(),
+        reply.get("related_rulings_already_delivered_note").cloned(),
+    ]
+}
+
+fn restore_ruling_sections(reply: &mut Value, before: [Option<Value>; 3]) {
+    if let Some(obj) = reply.as_object_mut() {
+        for (key, value) in [
+            "related_rulings",
+            "related_rulings_already_delivered",
+            "related_rulings_already_delivered_note",
+        ]
+        .into_iter()
+        .zip(before)
+        {
+            match value {
+                Some(value) => {
+                    obj.insert(key.to_string(), value);
+                }
+                None => {
+                    obj.remove(key);
+                }
+            }
+        }
+    }
+}
+
+/// [`leave_out_delivered_rulings`] followed by the record of what it sent, as
+/// one step: when the record is refused (a clear, compact or end landed after
+/// the caller's last epoch check), the omitted rulings are put back whole,
+/// because the new context never got them, and `false` is returned. Otherwise
+/// the reply keeps the omissions the ledger now holds.
+fn leave_out_and_record_rulings(
+    reply: &mut Value,
+    delivered: &crate::context::delivered::DeliveredLedger,
+    rc: &crate::context::delivered::ReplyContext,
+) -> bool {
+    let before = ruling_sections(reply);
+    let keys = leave_out_delivered_rulings(reply, delivered, &rc.scope);
+    #[cfg(test)]
+    if let Some(hook) = TASK_DELIVERY_BEFORE_RECORD_HOOK.lock().unwrap().take() {
+        hook();
+    }
+    if delivered.record(
+        &rc.scope,
+        Some(rc.epoch),
+        rc.request.as_deref(),
+        rc.pending,
+        &keys,
+    ) {
+        return true;
+    }
+    restore_ruling_sections(reply, before);
+    false
+}
+
+/// The reply context when the epoch changed under the plan: everything the
+/// plan left out is sent again, golden rules the builder held included,
+/// because the new context never got any of it.
+fn restored_task_context(mut restored: Value, full_rows: bool) -> Value {
+    if let Some(obj) = restored.as_object_mut() {
+        obj.remove("already_delivered");
+        obj.remove("already_delivered_note");
+        if let Some(held) = obj.remove("held_golden_rules_snapshot") {
+            if let (Some(golden), Some(held_arr)) = (obj.get_mut("golden_rules"), held.as_array()) {
+                if let Some(golden_arr) = golden.as_array_mut() {
+                    let existing: std::collections::HashSet<String> = golden_arr
+                        .iter()
+                        .filter_map(|v| v.get("id").and_then(|x| x.as_str()).map(str::to_owned))
+                        .collect();
+                    let mut merged: Vec<Value> = held_arr
+                        .iter()
+                        .filter(|v| {
+                            v.get("id")
+                                .and_then(|x| x.as_str())
+                                .map(|id| !existing.contains(id))
+                                .unwrap_or(true)
+                        })
+                        .cloned()
+                        .collect();
+                    merged.append(golden_arr);
+                    *golden_arr = merged;
+                }
+            }
+        }
+    }
+    if full_rows {
+        restored
+    } else {
+        trimmed_graph_context(&restored)
+    }
 }
 
 /// The active task's payload with the entries of its cached
@@ -6120,6 +6216,16 @@ pub(crate) fn set_task_delivery_after_plan_hook(f: impl FnOnce() + Send + 'stati
 }
 
 #[cfg(test)]
+pub(crate) static TASK_DELIVERY_BEFORE_RECORD_HOOK: std::sync::Mutex<
+    Option<Box<dyn FnOnce() + Send>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_task_delivery_before_record_hook(f: impl FnOnce() + Send + 'static) {
+    *TASK_DELIVERY_BEFORE_RECORD_HOOK.lock().unwrap() = Some(Box::new(f));
+}
+
+#[cfg(test)]
 pub(crate) static TASK_CLAIM_AFTER_DECISIONS_HOOK: std::sync::Mutex<
     Option<Box<dyn FnOnce() + Send>>,
 > = std::sync::Mutex::new(None);
@@ -7332,44 +7438,9 @@ pub async fn task_create_with_delivery(
                 .as_ref()
                 .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
             let mut hits_for_reply = if stale_epoch {
-                let mut restored = full_context_snapshot.clone();
                 // Stale epoch: nothing was delivered in the new epoch, so restore
                 // full context including golden rules the builder omitted as held.
-                if let Some(obj) = restored.as_object_mut() {
-                    obj.remove("already_delivered");
-                    obj.remove("already_delivered_note");
-                    if let Some(held) = obj.remove("held_golden_rules_snapshot") {
-                        if let (Some(golden), Some(held_arr)) =
-                            (obj.get_mut("golden_rules"), held.as_array())
-                        {
-                            if let Some(golden_arr) = golden.as_array_mut() {
-                                let existing: std::collections::HashSet<String> = golden_arr
-                                    .iter()
-                                    .filter_map(|v| {
-                                        v.get("id").and_then(|x| x.as_str()).map(str::to_owned)
-                                    })
-                                    .collect();
-                                let mut merged: Vec<Value> = held_arr
-                                    .iter()
-                                    .filter(|v| {
-                                        v.get("id")
-                                            .and_then(|x| x.as_str())
-                                            .map(|id| !existing.contains(id))
-                                            .unwrap_or(true)
-                                    })
-                                    .cloned()
-                                    .collect();
-                                merged.append(golden_arr);
-                                *golden_arr = merged;
-                            }
-                        }
-                    }
-                }
-                if full_rows {
-                    restored
-                } else {
-                    trimmed_graph_context(&restored)
-                }
+                restored_task_context(full_context_snapshot.clone(), full_rows)
             } else if full_rows {
                 // Full-row request: resend snippet-held golden rules only when the
                 // full row was not delivered before (short->full mode switch). If the
@@ -7469,26 +7540,36 @@ pub async fn task_create_with_delivery(
             if let Some(obj) = hits_for_reply.as_object_mut() {
                 obj.remove("held_golden_rules_snapshot");
             }
-            let reply = encode_task_reply(json!({
+            if !stale_epoch {
+                if let Some((rc, keys)) = reply_scope.zip(keys) {
+                    #[cfg(test)]
+                    if let Some(hook) = TASK_DELIVERY_BEFORE_RECORD_HOOK.lock().unwrap().take() {
+                        hook();
+                    }
+                    if !delivered.record(
+                        &rc.scope,
+                        Some(rc.epoch),
+                        rc.request.as_deref(),
+                        rc.pending,
+                        &keys,
+                    ) {
+                        // The epoch ended after the last check: the new context
+                        // never got what this reply left out, so send it whole.
+                        hits_for_reply = restored_task_context(full_context_snapshot, full_rows);
+                        if let Some(obj) = hits_for_reply.as_object_mut() {
+                            obj.remove("held_golden_rules_snapshot");
+                        }
+                    }
+                }
+            }
+            encode_task_reply(json!({
                 "id": id,
                 "namespace": namespace,
                 "task": task_summary(&id, &payload, false),
                 "auto_retrieved_context": hits_for_reply,
                 "subagent_prompt_injection": subagent_prompt,
                 "redactions": redactions_json(&redactions),
-            }));
-            if !stale_epoch {
-                if let Some((rc, keys)) = reply_scope.zip(keys) {
-                    delivered.record(
-                        &rc.scope,
-                        Some(rc.epoch),
-                        rc.request.as_deref(),
-                        rc.pending,
-                        &keys,
-                    );
-                }
-            }
-            reply
+            }))
         }
         Err(e) => e,
     }
@@ -8587,17 +8668,9 @@ pub async fn task_claim_with_delivery(
             // stale epoch means the context was emptied, so nothing is
             // omitted there: the rulings are sent whole and not recorded.
             if let Some(rc) = reply_scope.as_ref() {
-                let stale = delivered.epoch(&rc.scope) != rc.epoch;
                 let _turn = delivered.reply_turn();
-                if !stale {
-                    let keys = leave_out_delivered_rulings(&mut body, delivered, &rc.scope);
-                    delivered.record(
-                        &rc.scope,
-                        Some(rc.epoch),
-                        rc.request.as_deref(),
-                        rc.pending,
-                        &keys,
-                    );
+                if delivered.epoch(&rc.scope) == rc.epoch {
+                    leave_out_and_record_rulings(&mut body, delivered, rc);
                 }
             }
             return encode_task_reply(body);
@@ -8760,7 +8833,8 @@ pub async fn task_claim_with_delivery(
     // Rulings follow the same once-per-context rule as the memory context,
     // but only in a fresh epoch: a clear/compact during planning emptied the
     // context, so a stale reply sends them whole instead of naming them
-    // already delivered.
+    // already delivered. Kept so a refused record below can put them back.
+    let rulings_before = ruling_sections(&reply);
     if !stale_epoch {
         if let (Some(rc), Some(keys)) = (reply_scope.as_ref(), keys.as_mut()) {
             keys.extend(leave_out_delivered_rulings(
@@ -8769,42 +8843,9 @@ pub async fn task_claim_with_delivery(
         }
     }
     let mut ctx = if stale_epoch {
-        let mut restored = full_context_snapshot;
         // Stale epoch: nothing was delivered in the new epoch, so restore
         // full context including golden rules the builder omitted as held.
-        if let Some(obj) = restored.as_object_mut() {
-            obj.remove("already_delivered");
-            obj.remove("already_delivered_note");
-            if let Some(held) = obj.remove("held_golden_rules_snapshot") {
-                if let (Some(golden), Some(held_arr)) =
-                    (obj.get_mut("golden_rules"), held.as_array())
-                {
-                    if let Some(golden_arr) = golden.as_array_mut() {
-                        let existing: std::collections::HashSet<String> = golden_arr
-                            .iter()
-                            .filter_map(|v| v.get("id").and_then(|x| x.as_str()).map(str::to_owned))
-                            .collect();
-                        let mut merged: Vec<Value> = held_arr
-                            .iter()
-                            .filter(|v| {
-                                v.get("id")
-                                    .and_then(|x| x.as_str())
-                                    .map(|id| !existing.contains(id))
-                                    .unwrap_or(true)
-                            })
-                            .cloned()
-                            .collect();
-                        merged.append(golden_arr);
-                        *golden_arr = merged;
-                    }
-                }
-            }
-        }
-        if full_rows {
-            restored
-        } else {
-            trimmed_graph_context(&restored)
-        }
+        restored_task_context(full_context_snapshot.clone(), full_rows)
     } else if full_rows {
         // Full-row request: resend snippet-held golden rules only when the
         // full row was not delivered before (short->full mode switch). If the
@@ -8900,20 +8941,31 @@ pub async fn task_claim_with_delivery(
     if let Some(obj) = ctx.as_object_mut() {
         obj.remove("held_golden_rules_snapshot");
     }
-    reply["auto_retrieved_context"] = ctx;
-    let reply = encode_task_reply(reply);
     if !stale_epoch {
         if let Some((rc, keys)) = reply_scope.zip(keys) {
-            delivered.record(
+            #[cfg(test)]
+            if let Some(hook) = TASK_DELIVERY_BEFORE_RECORD_HOOK.lock().unwrap().take() {
+                hook();
+            }
+            if !delivered.record(
                 &rc.scope,
                 Some(rc.epoch),
                 rc.request.as_deref(),
                 rc.pending,
                 &keys,
-            );
+            ) {
+                // The epoch ended after the last check: the new context never
+                // got what this reply left out, so send it whole instead.
+                restore_ruling_sections(&mut reply, rulings_before);
+                ctx = restored_task_context(full_context_snapshot, full_rows);
+                if let Some(obj) = ctx.as_object_mut() {
+                    obj.remove("held_golden_rules_snapshot");
+                }
+            }
         }
     }
-    reply
+    reply["auto_retrieved_context"] = ctx;
+    encode_task_reply(reply)
 }
 
 // ── tool: neurostrata_task_update ──────────────────────────────────────────
@@ -9612,26 +9664,12 @@ pub async fn task_get_with_delivery(
     let _turn = delivered.reply_turn();
     // A stale epoch means the context was emptied, so nothing is omitted
     // there: the rulings are sent whole and not recorded.
-    let keys = if stale_epoch {
-        None
-    } else {
-        reply_scope
-            .as_ref()
-            .map(|rc| leave_out_delivered_rulings(&mut reply, delivered, &rc.scope))
-    };
-    let reply = encode(&reply);
     if !stale_epoch {
-        if let Some((rc, keys)) = reply_scope.zip(keys) {
-            delivered.record(
-                &rc.scope,
-                Some(rc.epoch),
-                rc.request.as_deref(),
-                rc.pending,
-                &keys,
-            );
+        if let Some(rc) = reply_scope.as_ref() {
+            leave_out_and_record_rulings(&mut reply, delivered, rc);
         }
     }
-    reply
+    encode(&reply)
 }
 
 #[cfg(test)]
@@ -21947,6 +21985,307 @@ exit 0
         // Nothing was recorded in the new epoch: the next claim sends it again.
         let fresh = claim(store.clone(), ledger.clone()).await;
         assert_eq!(ruling_notes(&fresh), [SLOW_CI_RULING], "{fresh}");
+    }
+
+    /// Serializes the tests that install the process-wide before-record hook.
+    static BEFORE_RECORD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A clear/compact after the final epoch recheck but before the record
+    /// must restore the context and rulings whole too.
+    #[tokio::test]
+    async fn claim_restores_context_and_rulings_when_epoch_changes_after_recheck() {
+        let _serial = BEFORE_RECORD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let store = store_with_namespace("MyProj").await;
+        let pinned = "pinned-restore-1";
+        store
+            .upsert(
+                "MyProj",
+                pinned,
+                StubEmbedder.embed("never use docker").await.unwrap(),
+                MemoryPayload {
+                    content: "never use docker".to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"pinned": true, "access_count": 0}),
+                },
+            )
+            .await
+            .unwrap();
+        let a = create_related_task(&store, "ruling source", json!({ "labels": ["y"] })).await;
+        let b = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        add_dated_note(&store, &a, SLOW_CI_RULING, 1).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let scope = crate::context::delivered::SessionScope::new("MyProj", "s1", None);
+        ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Startup);
+        let claim = |store: Arc<dyn VectorStore>,
+                     ledger: crate::context::delivered::DeliveredLedger| {
+            let b = b.clone();
+            async move {
+                let reply = task_claim_with_delivery(
+                    json!({ "namespace": "MyProj", "id": b, "assignee": "agent-b", "session_id": "s1" }),
+                    store,
+                    &ledger,
+                )
+                .await;
+                serde_json::from_str::<Value>(&reply)
+                    .unwrap_or_else(|_| panic!("not JSON: {reply}"))
+            }
+        };
+
+        // Prime: the first claim sends and records the golden rule and ruling.
+        let first = claim(store.clone(), ledger.clone()).await;
+        assert_eq!(ruling_notes(&first), [SLOW_CI_RULING], "{first}");
+        let golden_ids = |reply: &Value| -> Vec<String> {
+            reply["auto_retrieved_context"]["golden_rules"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|r| r["id"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert!(golden_ids(&first).iter().any(|id| id == pinned), "{first}");
+
+        // Release the task so the next claim is a real (fresh) claim.
+        {
+            let (mut task, vector) = load_task(&store, "MyProj", &b).await.unwrap();
+            let obj = task_obj_mut(&mut task.payload);
+            obj.insert("status".to_string(), json!("open"));
+            obj.remove("assignee");
+            obj.remove("claimed_at");
+            obj.remove("claimed_by_session");
+            obj.remove("claim");
+            save_task(&store, "MyProj", &b, vector, task.payload)
+                .await
+                .unwrap();
+        }
+
+        // The final recheck has already passed when the context is emptied:
+        // the record is refused, so the reply must send everything again.
+        let hook_ledger = ledger.clone();
+        let hook_scope = scope.clone();
+        set_task_delivery_before_record_hook(move || {
+            hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
+        });
+        let stale = claim(store.clone(), ledger.clone()).await;
+        assert_eq!(
+            ruling_notes(&stale),
+            [SLOW_CI_RULING],
+            "rulings restored: {stale}"
+        );
+        assert!(
+            stale.get("related_rulings_already_delivered").is_none(),
+            "{stale}"
+        );
+        assert!(
+            golden_ids(&stale).iter().any(|id| id == pinned),
+            "context restored: {stale}"
+        );
+
+        // Nothing was recorded in the new epoch: the next claim sends it again.
+        let after = claim(store.clone(), ledger.clone()).await;
+        assert_eq!(ruling_notes(&after), [SLOW_CI_RULING], "{after}");
+    }
+
+    /// A clear/compact between a repeat claim's ruling prune and its record
+    /// must restore the ruling whole: the new context never got it.
+    #[tokio::test]
+    async fn repeat_claim_restores_rulings_when_epoch_changes_before_record() {
+        let _serial = BEFORE_RECORD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let store = store_with_namespace("MyProj").await;
+        let a = create_related_task(&store, "ruling source", json!({ "labels": ["y"] })).await;
+        let b = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        add_dated_note(&store, &a, SLOW_CI_RULING, 1).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let scope = crate::context::delivered::SessionScope::new("MyProj", "s1", None);
+        ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Startup);
+        let claim = |store: Arc<dyn VectorStore>,
+                     ledger: crate::context::delivered::DeliveredLedger| {
+            let b = b.clone();
+            async move {
+                let reply = task_claim_with_delivery(
+                    json!({ "namespace": "MyProj", "id": b, "assignee": "agent-b", "session_id": "s1" }),
+                    store,
+                    &ledger,
+                )
+                .await;
+                serde_json::from_str::<Value>(&reply)
+                    .unwrap_or_else(|_| panic!("not JSON: {reply}"))
+            }
+        };
+
+        // Prime: the first claim sends and records the ruling.
+        let first = claim(store.clone(), ledger.clone()).await;
+        assert_eq!(ruling_notes(&first), [SLOW_CI_RULING], "{first}");
+
+        // The repeat claim prunes it, then a compact lands before the record:
+        // the ruling must come back whole instead of leaving only a marker.
+        let hook_ledger = ledger.clone();
+        let hook_scope = scope.clone();
+        set_task_delivery_before_record_hook(move || {
+            hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
+        });
+        let repeat = claim(store.clone(), ledger.clone()).await;
+        assert_eq!(ruling_notes(&repeat), [SLOW_CI_RULING], "{repeat}");
+        assert!(
+            repeat.get("related_rulings_already_delivered").is_none(),
+            "{repeat}"
+        );
+
+        // Nothing was recorded in the new epoch: the next claim sends it again.
+        let after = claim(store.clone(), ledger.clone()).await;
+        assert_eq!(ruling_notes(&after), [SLOW_CI_RULING], "{after}");
+    }
+
+    /// task_get restores a pruned ruling when the context is emptied before
+    /// its record lands.
+    #[tokio::test]
+    async fn task_get_restores_rulings_when_epoch_changes_before_record() {
+        let _serial = BEFORE_RECORD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let store = store_with_namespace("MyProj").await;
+        let a = create_related_task(&store, "ruling source", json!({ "labels": ["y"] })).await;
+        let b = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        add_dated_note(&store, &a, SLOW_CI_RULING, 1).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let scope = crate::context::delivered::SessionScope::new("MyProj", "s1", None);
+        ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Startup);
+        let read = |store: Arc<dyn VectorStore>,
+                    ledger: crate::context::delivered::DeliveredLedger| {
+            let b = b.clone();
+            async move {
+                let reply = task_get_with_delivery(
+                    json!({ "id": b, "namespace": "MyProj", "session_id": "s1" }),
+                    store,
+                    &ledger,
+                )
+                .await;
+                serde_json::from_str::<Value>(&reply)
+                    .unwrap_or_else(|_| panic!("not JSON: {reply}"))
+            }
+        };
+
+        // Prime: the first read sends and records the ruling.
+        let first = read(store.clone(), ledger.clone()).await;
+        assert_eq!(ruling_notes(&first), [SLOW_CI_RULING], "{first}");
+
+        // The next read prunes it, then a compact lands before the record.
+        let hook_ledger = ledger.clone();
+        let hook_scope = scope.clone();
+        set_task_delivery_before_record_hook(move || {
+            hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
+        });
+        let second = read(store.clone(), ledger.clone()).await;
+        assert_eq!(ruling_notes(&second), [SLOW_CI_RULING], "{second}");
+        assert!(
+            second.get("related_rulings_already_delivered").is_none(),
+            "{second}"
+        );
+
+        // Nothing was recorded in the new epoch: the next read sends it again.
+        let third = read(store.clone(), ledger.clone()).await;
+        assert_eq!(ruling_notes(&third), [SLOW_CI_RULING], "{third}");
+    }
+
+    /// task_create restores the context when the epoch is emptied before its
+    /// record lands.
+    #[tokio::test]
+    async fn task_create_restores_context_when_epoch_changes_before_record() {
+        let _serial = BEFORE_RECORD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let store = store_with_namespace("MyProj").await;
+        let pinned = "pinned-create-1";
+        store
+            .upsert(
+                "MyProj",
+                pinned,
+                StubEmbedder.embed("never use docker").await.unwrap(),
+                MemoryPayload {
+                    content: "never use docker".to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"pinned": true, "access_count": 0}),
+                },
+            )
+            .await
+            .unwrap();
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let scope = crate::context::delivered::SessionScope::new("MyProj", "s1", None);
+        ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Startup);
+        let create = |store: Arc<dyn VectorStore>,
+                      ledger: crate::context::delivered::DeliveredLedger| async move {
+            let reply = task_create_with_delivery(
+                json!({ "namespace": "MyProj", "title": "created", "session_id": "s1" }),
+                emb(),
+                store,
+                &ledger,
+            )
+            .await;
+            serde_json::from_str::<Value>(&reply).unwrap_or_else(|_| panic!("not JSON: {reply}"))
+        };
+        let golden_ids = |reply: &Value| -> Vec<String> {
+            reply["auto_retrieved_context"]["golden_rules"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|r| r["id"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // Prime: the first create sends and records the golden rule.
+        let first = create(store.clone(), ledger.clone()).await;
+        assert!(golden_ids(&first).iter().any(|id| id == pinned), "{first}");
+
+        // The next create would omit it; a compact lands before the record.
+        let hook_ledger = ledger.clone();
+        let hook_scope = scope.clone();
+        set_task_delivery_before_record_hook(move || {
+            hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
+        });
+        let second = create(store.clone(), ledger.clone()).await;
+        assert!(
+            golden_ids(&second).iter().any(|id| id == pinned),
+            "context restored: {second}"
+        );
+        assert!(
+            second["auto_retrieved_context"]
+                .get("already_delivered")
+                .is_none(),
+            "{second}"
+        );
+    }
+
+    #[test]
+    fn restored_task_context_merges_held_golden_rules_and_drops_delivery_markers() {
+        let snapshot = json!({
+            "golden_rules": [{"id": "kept"}],
+            "held_golden_rules_snapshot": [{"id": "kept"}, {"id": "held"}],
+            "already_delivered": ["kept#x"],
+            "already_delivered_note": "sent before",
+        });
+        let restored = restored_task_context(snapshot, true);
+        assert_eq!(
+            restored["golden_rules"],
+            json!([{"id": "held"}, {"id": "kept"}])
+        );
+        assert!(restored.get("already_delivered").is_none());
+        assert!(restored.get("already_delivered_note").is_none());
+        assert!(restored.get("held_golden_rules_snapshot").is_none());
     }
 
     /// A parent's ruling reaches its child, and a sibling under the same

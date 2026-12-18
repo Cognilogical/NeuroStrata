@@ -1,6 +1,6 @@
 # Issue #778 hygiene lane: #742 / #745 / #754 / #763 residuals
 
-**Status:** implemented; PR open as a draft pending panel clearance
+**Status:** implemented; PR #814 is `MERGEABLE` (draft, `REVIEW_REQUIRED`), closing the current-head review notes
 **Date:** 2026-12-14
 **Task:** `neurostrata-nng4` (namespace `NeuroStrata`)
 **Branch / base:** `fix/issue-778-hygiene-nng4` off `311a0957` (= official `origin/main`)
