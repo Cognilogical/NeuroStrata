@@ -272,8 +272,8 @@ pub(crate) fn credential_file_test_lock() -> std::sync::MutexGuard<'static, ()> 
 pub(crate) use crate::rebac::ENV_LOCK;
 
 #[cfg(test)]
-pub(crate) async fn project_root_env_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
-    ENV_LOCK.lock().await
+pub(crate) fn project_root_env_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    ENV_LOCK.blocking_lock()
 }
 
 #[cfg(test)]
@@ -2596,16 +2596,14 @@ async fn handle_mcp(
         let is_notification = rpc_req.id.is_none();
         let principal = request_authenticated_principal(&headers);
         let response = crate::server::process_mcp_request_with_watch_and_principal(
-            crate::server::McpRequestParts {
-                request: rpc_req,
-                emb: state.embedder.clone(),
-                store: state.vector_store.clone(),
-                ingests: state.ingests.clone(),
-                deduplication_checker: state.deduplication_checker.clone(),
-                bus: state.bus.clone(),
-                watch: Some(state.watch.clone()),
-                delivered: state.delivered.clone(),
-            },
+            rpc_req,
+            state.embedder.clone(),
+            state.vector_store.clone(),
+            state.ingests.clone(),
+            state.deduplication_checker.clone(),
+            state.bus.clone(),
+            Some(state.watch.clone()),
+            state.delivered.clone(),
             principal,
         )
         .await;
@@ -4207,7 +4205,7 @@ mod tests {
     #[tokio::test]
     async fn the_daemon_anchors_its_pointer_echo_at_the_env_project_root() {
         const DIMENSIONS: usize = 8;
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.blocking_lock();
         fn echoed(root: &std::path::Path) -> Option<String> {
             std::fs::read_to_string(
                 root.join(".NeuroStrata")
@@ -5119,7 +5117,7 @@ mod tests {
     /// detected without any environment variable.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_daemon_does_not_install_plugins_into_its_root() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.blocking_lock();
         let root = scratch_root("no-plugin-install");
         std::fs::create_dir_all(root.join(".claude")).unwrap();
         let (base, client, daemon, _credential_guard) = spawn_daemon_serving(&root).await;
@@ -5143,7 +5141,7 @@ mod tests {
     /// handler consumes `req.dir` verbatim.)
     #[tokio::test(flavor = "multi_thread")]
     async fn backup_to_path_outside_root_is_refused() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.blocking_lock();
         let root = scratch_root("t2r-backup-root");
         std::fs::create_dir_all(&root).unwrap();
         let outside = scratch_root("t2r-backup-outside");
@@ -5178,7 +5176,7 @@ mod tests {
     /// the answer names the resolved destination, not the caller's spelling.
     #[tokio::test(flavor = "multi_thread")]
     async fn backup_inside_root_succeeds() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.blocking_lock();
         let root = scratch_root("t2r-backup-inside-root");
         std::fs::create_dir_all(&root).unwrap();
         let (base, client, daemon, _credential_guard) = spawn_daemon_serving(&root).await;
@@ -5214,7 +5212,7 @@ mod tests {
     /// canonicalized path, never the spelling.
     #[tokio::test(flavor = "multi_thread")]
     async fn backup_destination_spelled_with_dotdot_is_refused() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.blocking_lock();
         let root = scratch_root("t2r-dotdot-root");
         std::fs::create_dir_all(&root).unwrap();
         let outside = scratch_root("t2r-dotdot-outside");
@@ -5253,7 +5251,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn symlinked_backup_destination_is_refused() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.blocking_lock();
         let root = scratch_root("t2r-backup-link-root");
         std::fs::create_dir_all(&root).unwrap();
         let outside = scratch_root("t2r-backup-link-target");
@@ -5280,7 +5278,7 @@ mod tests {
     /// it at all.
     #[tokio::test(flavor = "multi_thread")]
     async fn ingest_outside_root_is_refused() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.blocking_lock();
         let root = scratch_root("t2r-ingest-root");
         std::fs::create_dir_all(&root).unwrap();
         let outside = scratch_tree("t2r-ingest-outside");
@@ -5316,7 +5314,7 @@ mod tests {
     /// exactly as before the policy existed.
     #[tokio::test(flavor = "multi_thread")]
     async fn ingest_inside_root_succeeds() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.blocking_lock();
         let root = scratch_root("t2r-ingest-inside-root");
         let tree = root.join("tree");
         std::fs::create_dir_all(&tree).unwrap();
@@ -5347,7 +5345,7 @@ mod tests {
     /// is refused before any write, and no file appears.
     #[tokio::test(flavor = "multi_thread")]
     async fn export_graph_outside_target_is_refused_and_writes_nothing() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.blocking_lock();
         let root = scratch_root("t2r-export-root");
         std::fs::create_dir_all(&root).unwrap();
         let outside = scratch_root("t2r-export-outside");
@@ -5384,7 +5382,7 @@ mod tests {
     /// answer names the resolved target, not the caller's spelling.
     #[tokio::test(flavor = "multi_thread")]
     async fn export_graph_inside_root_succeeds() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.blocking_lock();
         let root = scratch_root("t2r-export-inside-root");
         std::fs::create_dir_all(&root).unwrap();
         let target = dunce::canonicalize(&root).unwrap().join("graph.json");
@@ -5421,7 +5419,7 @@ mod tests {
     /// refused before the import reads a byte of it.
     #[tokio::test(flavor = "multi_thread")]
     async fn tasks_import_outside_root_is_refused() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.blocking_lock();
         let root = scratch_root("t2r-import-root");
         std::fs::create_dir_all(&root).unwrap();
         let outside = scratch_root("t2r-import-outside");
@@ -5659,7 +5657,7 @@ mod tests {
         let state = caller_path_state(&root, vec![]).await;
         // As file_touch_plan builds it for memories stored under "NS", in a
         // request without a principal header.
-        let _env = ENV_LOCK.lock().await;
+        let _env = ENV_LOCK.blocking_lock();
         let caller = request_authenticated_principal(&axum::http::HeaderMap::new());
         let scope = |session: &str, agent: Option<&str>| {
             crate::server::as_principal(&caller, || SessionScope::new("NS", session, agent))
@@ -5739,7 +5737,7 @@ mod tests {
             let state = state_with_store(&root, vec![], store).await;
             Self {
                 state,
-                _base: crate::test_support::base_principal_async("admin").await,
+                _base: crate::test_support::base_principal("admin"),
             }
         }
 
@@ -5910,7 +5908,7 @@ mod tests {
     async fn session_event_route_ignores_body_session_id_for_the_principal() {
         use axum::response::IntoResponse;
 
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.blocking_lock();
         struct EnvRestore(Option<String>);
         impl Drop for EnvRestore {
             fn drop(&mut self) {
@@ -6152,7 +6150,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn daemon_action_route_matches_mcp_and_cli_parses_every_subcommand() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.blocking_lock();
         let _credential_guard = credential_file_test_lock();
         let root = scratch_root("daemon-action-parity");
         std::fs::create_dir_all(&root).unwrap();

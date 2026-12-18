@@ -613,7 +613,8 @@ impl DeliveredLedger {
     /// Records `keys` as sent. A request its caller already gave up on
     /// records nothing, and one given up later is forgotten. A reply planned
     /// in `epoch` records nothing once a clear, compact or end has ended that
-    /// epoch: the new context never got it. A `pending` request (the guard
+    /// epoch: the new context never got it, and `false` is returned so the
+    /// caller can put back what it left out. A `pending` request (the guard
     /// may still deny the call) keeps no other request from sending its keys
     /// until [`Self::settle`] or [`SETTLE_AFTER`].
     pub fn record(
@@ -623,18 +624,18 @@ impl DeliveredLedger {
         request: Option<&str>,
         pending: bool,
         keys: &[String],
-    ) {
+    ) -> bool {
         let mut inner = self.lock();
         let settle = inner.settle;
         let state = inner.touch(scope);
         if epoch.is_some_and(|e| e != state.epoch) {
-            return;
+            return false;
         }
         if let Some(request) = request {
             match state.requests.get(request) {
                 Some((Request::GivenUp, _)) => {
                     state.requests.remove(request);
-                    return;
+                    return false;
                 }
                 // A replayed request id: its earlier record is taken back
                 // first, so one give-back covers it.
@@ -654,6 +655,7 @@ impl DeliveredLedger {
                 .or_default()
                 .insert(holder.clone());
         }
+        true
     }
 
     /// The caller gave up waiting for `request`, or the agent never got its

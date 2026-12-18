@@ -4579,7 +4579,7 @@ mod tests {
     #[tokio::test]
     async fn cli_root_registry_refuses_a_pristine_store_without_an_embedder() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
-        let _env = crate::daemon::project_root_env_test_lock().await;
+        let _env = crate::daemon::project_root_env_test_lock();
         let old_home = std::env::var_os("HOME");
         let old_model = std::env::var_os("NEUROSTRATA_MODEL");
         let old_key = std::env::var_os("NS_TEST_MISSING_KEY");
@@ -8629,7 +8629,7 @@ mod tests {
 
     #[tokio::test]
     async fn hooks_install_ask_namespace_still_installs_hooks() {
-        let _env = crate::daemon::project_root_env_test_lock().await;
+        let _env = crate::daemon::project_root_env_test_lock();
         std::env::remove_var("NEUROSTRATA_NAMESPACE");
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
@@ -8662,7 +8662,7 @@ mod tests {
 
     #[tokio::test]
     async fn hooks_install_after_hook_hygiene_on_a_fresh_clone_still_asks() {
-        let _env = crate::daemon::project_root_env_test_lock().await;
+        let _env = crate::daemon::project_root_env_test_lock();
         std::env::remove_var("NEUROSTRATA_NAMESPACE");
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
@@ -8748,7 +8748,7 @@ mod tests {
     /// marker for the folder name.
     #[tokio::test]
     async fn hooks_install_twice_without_a_namespace_still_asks() {
-        let _env = crate::daemon::project_root_env_test_lock().await;
+        let _env = crate::daemon::project_root_env_test_lock();
         std::env::remove_var("NEUROSTRATA_NAMESPACE");
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
@@ -8783,7 +8783,7 @@ mod tests {
     /// step could not run.
     #[tokio::test]
     async fn hooks_install_namespace_flag_reaches_the_harness_configs() {
-        let _env = crate::daemon::project_root_env_test_lock().await;
+        let _env = crate::daemon::project_root_env_test_lock();
         std::env::remove_var("NEUROSTRATA_NAMESPACE");
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
@@ -8830,7 +8830,7 @@ mod tests {
     /// suggests replacing a marker.
     #[tokio::test]
     async fn hooks_install_inside_another_namespace_split_refuses() {
-        let _env = crate::daemon::project_root_env_test_lock().await;
+        let _env = crate::daemon::project_root_env_test_lock();
         std::env::remove_var("NEUROSTRATA_NAMESPACE");
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
