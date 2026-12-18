@@ -7484,9 +7484,8 @@ async fn get_snapshot_reading_with_delivery(
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
     let cached_root = if project_root_arg.is_none() {
-        let rid = crate::registry::registry_row_id(namespace);
-        match store.get(namespace, &rid).await {
-            Ok(Some((_, p))) => p
+        match crate::registry::find_registry_row(store.as_ref(), namespace).await {
+            Ok(Some((_, _, p))) => p
                 .metadata
                 .get("project_root")
                 .and_then(|v| v.as_str())
@@ -7818,18 +7817,15 @@ async fn get_snapshot_reading_with_delivery(
     };
 
     // ── Doctor scheduling (in-memory, throttled) ──────────────────────────
-    let rid = crate::registry::registry_row_id(namespace);
-    let reg_found = match store.get(namespace, &rid).await {
-        Ok(found) => found,
-        Err(e) => {
-            tracing::warn!("registry row read failed for '{namespace}': {e}");
-            None
-        }
-    };
-    let (reg_vec_opt, reg_payload_opt) = match reg_found {
-        Some((v, p)) => (Some(v), Some(p)),
-        None => (None, None),
-    };
+    let (reg_vec_opt, reg_payload_opt) =
+        match crate::registry::find_registry_row(store.as_ref(), namespace).await {
+            Ok(Some((_, vector, payload))) => (Some(vector), Some(payload)),
+            Ok(None) => (None, None),
+            Err(e) => {
+                tracing::warn!("registry row read failed for '{namespace}': {e}");
+                (None, None)
+            }
+        };
     let now_ts = chrono::Utc::now().timestamp();
     let mut doctor_state: serde_json::Value = reg_payload_opt
         .as_ref()
@@ -8046,8 +8042,9 @@ async fn get_snapshot_reading_with_delivery(
             findings.push(format!("  ontology warnings: {}", ontology_warnings.len()));
         }
         // Enrichment state (F12/F14/F24): warn-first.
-        let rid = crate::registry::registry_row_id(namespace);
-        if let Ok(Some((_, reg_payload))) = store.get(namespace, &rid).await {
+        if let Ok(Some((_, _, reg_payload))) =
+            crate::registry::find_registry_row(store.as_ref(), namespace).await
+        {
             let es = crate::registry::enrichment_state(&reg_payload.metadata);
             if es.get("state").and_then(|v| v.as_str()) == Some("failed") {
                 findings.push("  enrichment state: failed".to_string());
@@ -12070,11 +12067,8 @@ async fn handle_domain_registry(
         .unwrap_or("list");
 
     let read_registry = || async {
-        match store
-            .get(namespace, &crate::registry::registry_row_id(namespace))
-            .await
-        {
-            Ok(Some((_, payload))) => payload.metadata.clone(),
+        match crate::registry::find_registry_row(store.as_ref(), namespace).await {
+            Ok(Some((_, _, payload))) => payload.metadata.clone(),
             Ok(None) => serde_json::json!({}),
             Err(e) => {
                 tracing::warn!("registry read failed for '{namespace}': {e}");
@@ -12175,10 +12169,18 @@ async fn handle_domain_registry(
             let v2 = crate::registry::registry_metadata_v2(&entries);
             if let Some(dr) = v2.get("domain_registry").cloned() { obj.insert("domain_registry".to_string(), dr); }
             obj.insert("eligibility".to_string(), serde_json::json!("private"));
-            let rid = crate::registry::registry_row_id(namespace);
-            let vector = match store.get(namespace, &rid).await {
-                Ok(Some((v, _))) => v,
-                _ => match emb.embed(&crate::registry::registry_content(namespace)).await {
+            let (rid, existing_vector) =
+                match crate::registry::find_registry_row(store.as_ref(), namespace).await {
+                    Ok(Some((id, vector, _))) => (id, Some(vector)),
+                    Ok(None) => (crate::registry::registry_row_id(namespace), None),
+                    Err(e) => {
+                        tracing::warn!("registry read failed for '{namespace}': {e}");
+                        (crate::registry::registry_row_id(namespace), None)
+                    }
+                };
+            let vector = match existing_vector {
+                Some(vector) => vector,
+                None => match emb.embed(&crate::registry::registry_content(namespace)).await {
                     Ok(v) => v,
                     Err(e) => return serde_json::json!({"ok":false,"error":{"code":"INVALID_SLUG","message":format!("registry bootstrap failed: {}", e)},"warnings":[]}).to_string(),
                 },
@@ -12229,7 +12231,7 @@ async fn handle_domain_registry(
                 Err(e) => return serde_json::json!({"ok":false,"error":{"code":"STORE_ERROR","message":e.to_string()},"warnings":[]}).to_string(),
             };
             let orphaned = rows.iter().filter(|r| {
-                !crate::registry::is_registry_row(&r.payload.metadata) &&
+                !crate::registry::is_registry_row_payload(&r.id, namespace, &r.payload) &&
                 crate::domain::domain_keys(&r.payload.metadata).iter().any(|k| k == &slug)
             }).count();
             let new_entries: Vec<_> = entries.into_iter().filter(|e| e.get("slug").and_then(|v|v.as_str())!=Some(&slug)).collect();
@@ -12238,11 +12240,11 @@ async fn handle_domain_registry(
             let obj = meta2.as_object_mut().unwrap();
             let v2 = crate::registry::registry_metadata_v2(&new_entries);
             if let Some(dr) = v2.get("domain_registry").cloned() { obj.insert("domain_registry".to_string(), dr); }
-            let rid = crate::registry::registry_row_id(namespace);
-            let (vector, _) = match store.get(namespace, &rid).await {
-                Ok(Some(found)) => found,
-                _ => return serde_json::json!({"ok":false,"error":{"code":"NOT_FOUND","message":"registry row missing"},"warnings":[]}).to_string(),
-            };
+            let (rid, vector, _) =
+                match crate::registry::find_registry_row(store.as_ref(), namespace).await {
+                    Ok(Some(found)) => found,
+                    _ => return serde_json::json!({"ok":false,"error":{"code":"NOT_FOUND","message":"registry row missing"},"warnings":[]}).to_string(),
+                };
             let payload = crate::traits::MemoryPayload {
                 content: crate::registry::registry_content(namespace),
                 user_id: "system".to_string(),
@@ -27318,6 +27320,7 @@ mod tests {
                 "neurostrata_diff_tour",
                 "neurostrata_insights",
                 "neurostrata_taxonomy",
+                "neurostrata_ontology_catalog",
                 "neurostrata_unwatch",
                 "neurostrata_watch_status",
                 // SynapticMesh: appended by `tools.extend(synaptic_mesh_tool

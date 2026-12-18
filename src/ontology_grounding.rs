@@ -170,12 +170,11 @@ fn value_to_iri(v: &Value) -> Option<String> {
 /// Collect ontology warnings for a namespace (advisory, never blocks).
 pub async fn ontology_warnings(store: &LadybugStore, namespace: &str) -> Vec<Value> {
     let mut out = Vec::new();
-    let rid = registry::registry_row_id(namespace);
-    let meta = match crate::traits::VectorStore::get(store, namespace, &rid).await {
-        Ok(Some((_, payload))) => payload.metadata,
+    let meta = match registry::find_registry_row(store, namespace).await {
+        Ok(Some((_, _, payload))) => payload.metadata,
         Ok(None) => Value::Null,
         Err(e) => {
-            tracing::warn!("ontology_warnings store.get failed for '{namespace}:{rid}': {e}");
+            tracing::warn!("ontology_warnings registry read failed for '{namespace}': {e}");
             out.push(Value::json_obj(
                 namespace,
                 "ontology_registry_read_failed",

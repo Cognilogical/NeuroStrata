@@ -9311,6 +9311,19 @@ impl LadybugStore {
         self.read_with_turn_within("reading the database", READ_TURN_BUDGET, f)
     }
 
+    /// The namespace's active registry row (metadata-marked, or the legacy
+    /// canonical-id shape), or `None` when absent or inactive.
+    async fn active_registry_row(
+        &self,
+        namespace: &str,
+    ) -> Result<Option<(String, MemoryPayload)>> {
+        let namespace = namespace.to_string();
+        self.with_conn(move |conn| {
+            active_registry_row_in_conn(conn, &namespace, chrono::Utc::now().timestamp())
+        })
+        .await
+    }
+
     /// Tests only: take the store turn, as a long read elsewhere would.
     #[cfg(test)]
     pub(crate) async fn hold_turn_for_tests(&self) -> tokio::sync::OwnedMutexGuard<()> {
@@ -16878,6 +16891,28 @@ fn table_exists_checked(conn: &Connection, table: &str) -> Result<bool> {
     }
 }
 
+fn memory_payload_from_row(row: &[lbug::Value]) -> MemoryPayload {
+    let text = |index: usize| {
+        row.get(index)
+            .map(|value| format!("{value}"))
+            .unwrap_or_default()
+    };
+    let agent_name = text(3);
+    MemoryPayload {
+        content: text(0),
+        user_id: text(1),
+        memory_type: text(2),
+        agent_name: if agent_name.is_empty() || agent_name == "unknown" {
+            None
+        } else {
+            Some(agent_name)
+        },
+        location: text(4),
+        location_lines: text(5),
+        metadata: parse_metadata_or_warn(&text(6), "metadata"),
+    }
+}
+
 /// Read one memory row's mutable payload inside a caller-owned connection and
 /// transaction. `None` means the row is gone.
 fn memory_payload_in_conn(
@@ -16898,25 +16933,58 @@ fn memory_payload_in_conn(
     else {
         return Ok(None);
     };
-    let text = |index: usize| {
-        row.get(index)
-            .map(|value| format!("{value}"))
-            .unwrap_or_default()
-    };
-    let agent_name = text(3);
-    Ok(Some(MemoryPayload {
-        content: text(0),
-        user_id: text(1),
-        memory_type: text(2),
-        agent_name: if agent_name.is_empty() || agent_name == "unknown" {
-            None
-        } else {
-            Some(agent_name)
-        },
-        location: text(4),
-        location_lines: text(5),
-        metadata: parse_metadata_or_warn(&text(6), "metadata"),
-    }))
+    Ok(Some(memory_payload_from_row(&row)))
+}
+
+/// Every registry row in a namespace, in a deterministic order: the canonical
+/// derived id first when present, then id order. A relocated or externally
+/// seeded registry row keeps its original id, so metadata is the durable mark;
+/// the canonical id is accepted only in the legacy shape (generated registry
+/// content at the derived id).
+fn registry_rows_in_conn(
+    conn: &Connection<'_>,
+    namespace: &str,
+) -> Result<Vec<(String, MemoryPayload)>> {
+    let canonical_id = crate::registry::registry_row_id(namespace);
+    let marker = escape_ladybug_string("\"domain_registry\"");
+    let query = format!(
+        "MATCH (m:Memory) WHERE m.namespace = '{}' AND (m.metadata CONTAINS '{}' OR m.id = '{}') RETURN m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata, m.id",
+        escape_ladybug_string(namespace),
+        marker,
+        escape_ladybug_string(&canonical_id)
+    );
+    let mut rows = Vec::new();
+    for row in conn.query(&query)? {
+        let row = row.row_result()?;
+        let payload = memory_payload_from_row(&row);
+        let id = format!("{}", row[7]);
+        if !crate::registry::is_registry_row_payload(&id, namespace, &payload) {
+            continue;
+        }
+        rows.push((id, payload));
+    }
+    rows.sort_by(|(a, _), (b, _)| {
+        (a != &canonical_id)
+            .cmp(&(b != &canonical_id))
+            .then_with(|| a.cmp(b))
+    });
+    Ok(rows)
+}
+
+/// The active registry row for catalog and index authority: inactive rows own no
+/// managed source, so an archived, retired or mesh-conflicting canonical row
+/// does not shadow another active marked row.
+fn active_registry_row_in_conn(
+    conn: &Connection<'_>,
+    namespace: &str,
+    now_ts: i64,
+) -> Result<Option<(String, MemoryPayload)>> {
+    for (id, payload) in registry_rows_in_conn(conn, namespace)? {
+        if let Some((_valid_from, id, payload)) = active_index_row(id, payload, now_ts) {
+            return Ok(Some((id, payload)));
+        }
+    }
+    Ok(None)
 }
 
 /// Commit a write transaction, rolling back on either an inner error or a
@@ -16942,9 +17010,10 @@ fn finish_write_tx<T>(conn: &Connection<'_>, result: Result<T>) -> Result<T> {
 fn rollback_or_report(conn: &Connection<'_>, error: anyhow::Error) -> anyhow::Error {
     match conn.query("ROLLBACK") {
         Ok(_) => error,
-        Err(rollback_error) => error.context(format!(
-            "transaction rollback also failed: {rollback_error}"
-        )),
+        Err(rollback_error) => {
+            let message = format!("{error}; transaction rollback also failed: {rollback_error}");
+            error.context(message)
+        }
     }
 }
 
@@ -19996,7 +20065,9 @@ impl LadybugStore {
             anyhow::bail!("a machine-made record does not resolve metadata.{key}; use upsert");
         }
         // `upsert` refreshes the namespace's ontology after writing these two.
-        if payload.memory_type == "action_type" || id == crate::registry::registry_row_id(namespace)
+        if payload.memory_type == "action_type"
+            || crate::registry::is_registry_row(&payload.metadata)
+            || id == crate::registry::registry_row_id(namespace)
         {
             anyhow::bail!("an action type or registry row refreshes the ontology; use upsert");
         }
@@ -21102,12 +21173,11 @@ impl VectorStore for LadybugStore {
                 slugs.sort();
                 slugs.dedup();
                 if !slugs.is_empty() {
-                    // read registry (optional)
-                    let rid = crate::registry::registry_row_id(&namespace);
-                    let reg_payload_opt = match self.get(&namespace, &rid).await {
+                    // read the active registry row, wherever it lives (optional)
+                    let reg_payload_opt = match self.active_registry_row(&namespace).await {
                         Ok(p) => p,
                         Err(e) => {
-                            tracing::warn!("registry lookup failed for '{namespace}:{rid}': {e}");
+                            tracing::warn!("registry lookup failed for '{namespace}': {e}");
                             None
                         }
                     };
@@ -21269,7 +21339,8 @@ impl VectorStore for LadybugStore {
         // Keep a payload copy: the lexical id must be the one the write turn
         // actually chose, which can differ from the id resolved before it.
         let lexical_payload = payload.clone();
-        let refresh_ont_after_upsert = payload.memory_type == "action_type";
+        let refresh_ont_after_upsert = payload.memory_type == "action_type"
+            || crate::registry::is_registry_row(&payload.metadata);
         let registry_id = crate::registry::registry_row_id(&namespace);
         let ns_for_post_refresh = namespace.clone();
         // `#11`: a request whose stripped logical path still begins with
@@ -58187,9 +58258,11 @@ fn catalog_projection_statement_count(conn: &Connection<'_>, graph_iri: &str) ->
 }
 
 /// The authoritative managed sources for one namespace: the shared embedded
-/// manifest, the registry SHACL row, and every ontology memory row. A source
-/// that cannot be projected is returned as an error so callers can report
-/// `invalid_source` (verify) or fail closed (project).
+/// manifest, the active registry SHACL row, and every active ontology memory
+/// row. The registry row is located by its metadata mark (canonical id first)
+/// so a relocated row keeps owning its graph. A source that cannot be
+/// projected is returned as an error so callers can report `invalid_source`
+/// (verify) or fail closed (project).
 fn load_authoritative_catalog_sources(
     conn: &Connection<'_>,
     namespace: &str,
@@ -58199,9 +58272,9 @@ fn load_authoritative_catalog_sources(
             .into_iter()
             .map(|(graph, document)| AuthoritativeCatalogSource::shacl(graph, document))
             .collect();
+    let now_ts = chrono::Utc::now().timestamp();
 
-    let registry_id = crate::registry::registry_row_id(namespace);
-    if let Some(payload) = memory_payload_in_conn(conn, namespace, &registry_id)? {
+    if let Some((registry_id, payload)) = active_registry_row_in_conn(conn, namespace, now_ts)? {
         match crate::store::ontology_catalog::registry_projection_document(
             namespace,
             &registry_id,
@@ -58246,6 +58319,9 @@ fn load_authoritative_catalog_sources(
         if payload.memory_type != ONTOLOGY_MEMORY_TYPE {
             continue;
         }
+        let Some((_valid_from, id, payload)) = active_index_row(id, payload, now_ts) else {
+            continue;
+        };
         match crate::store::ontology_catalog::ontology_projection_document(namespace, &id, &payload)
         {
             Ok(Some((graph, document, metadata))) => {
@@ -58278,13 +58354,13 @@ fn load_authoritative_catalog_sources(
 const CATALOG_DISCOVERY_PAGE_SIZE: usize = 256;
 
 /// The authoritative sources a startup reconcile should project for one
-/// namespace: the registry SHACL row and every active ontology memory row.
+/// namespace: the active registry SHACL row and every active ontology memory
+/// row.
 ///
-/// Unlike the read/project loader this treats inactive (archived, retired or
-/// mesh-conflicting) ontology rows as non-authoritative: their managed graphs
-/// are omitted here and therefore become deterministic drop targets. A source
-/// that exists but cannot be projected fails the reconcile; it is reported,
-/// never destructively dropped.
+/// Inactive (archived, retired or mesh-conflicting) rows are non-authoritative:
+/// their managed graphs are omitted here and therefore become deterministic
+/// drop targets. A source that exists but cannot be projected fails the
+/// reconcile; it is reported, never destructively dropped.
 fn load_reconcile_authoritative_sources(
     conn: &Connection<'_>,
     namespace: &str,
@@ -58295,23 +58371,21 @@ fn load_reconcile_authoritative_sources(
 
     // The registry row is authoritative like an ontology row: an archived,
     // retired or mesh-conflicting registry owns no projection and its managed
-    // graph becomes a drop target.
-    let registry_id = crate::registry::registry_row_id(namespace);
-    if let Some(payload) = memory_payload_in_conn(conn, namespace, &registry_id)? {
-        if active_index_row(registry_id.clone(), payload.clone(), now_ts).is_some() {
-            match catalog_surface::registry_projection_document(
-                namespace,
-                &registry_id,
-                &payload.metadata,
-            ) {
-                Ok(Some((graph, document))) => {
-                    sources.push(AuthoritativeCatalogSource::shacl(graph, document));
-                }
-                Ok(None) => {}
-                Err(error) => anyhow::bail!(
-                    "cannot reconcile invalid registry SHACL in namespace '{namespace}': {error}"
-                ),
+    // graph becomes a drop target. Metadata locates a relocated row's actual
+    // id so its destination graph stays authoritative.
+    if let Some((registry_id, payload)) = active_registry_row_in_conn(conn, namespace, now_ts)? {
+        match catalog_surface::registry_projection_document(
+            namespace,
+            &registry_id,
+            &payload.metadata,
+        ) {
+            Ok(Some((graph, document))) => {
+                sources.push(AuthoritativeCatalogSource::shacl(graph, document));
             }
+            Ok(None) => {}
+            Err(error) => anyhow::bail!(
+                "cannot reconcile invalid registry SHACL in namespace '{namespace}': {error}"
+            ),
         }
     }
 
@@ -58593,8 +58667,9 @@ impl LadybugStore {
                 ontobug::Catalog::from_database_uninitialized(Arc::clone(&db), &local_path);
             let scope = catalog_surface::namespace_projection_scope(&namespace_owned)
                 .map_err(|error| anyhow::anyhow!(error))?;
-            let registry_id = crate::registry::registry_row_id(&namespace_owned);
-            let registry = memory_payload_in_conn(conn, &namespace_owned, &registry_id)?;
+            let now_ts = chrono::Utc::now().timestamp();
+            let registry = active_registry_row_in_conn(conn, &namespace_owned, now_ts)?
+                .map(|(_registry_id, payload)| payload);
             let namespace_readable = registry.as_ref().is_some_and(|payload| {
                 crate::rebac::can_read_memory(&principal_owned, &payload.user_id, &payload.metadata)
             });
@@ -58842,8 +58917,11 @@ impl LadybugStore {
         let registry = {
             let namespace_for_read = namespace_owned.clone();
             self.with_conn(move |conn: &Connection| -> Result<Option<MemoryPayload>> {
-                let registry_id = crate::registry::registry_row_id(&namespace_for_read);
-                memory_payload_in_conn(conn, &namespace_for_read, &registry_id)
+                let now_ts = chrono::Utc::now().timestamp();
+                Ok(
+                    active_registry_row_in_conn(conn, &namespace_for_read, now_ts)?
+                        .map(|(_registry_id, payload)| payload),
+                )
             })
             .await?
         };
@@ -59184,10 +59262,10 @@ impl LadybugStore {
     }
 }
 
-/// The ontology inputs a refresh reads in one store turn: the registry
-/// metadata and the three payload sets (action, concept, and ontology rows).
+/// The ontology inputs a refresh reads in one store turn: the registry row id
+/// and metadata, plus the three payload sets (action, concept, ontology rows).
 type OntologyLoad = (
-    Option<serde_json::Value>,
+    Option<(String, serde_json::Value)>,
     Vec<(String, MemoryPayload)>,
     Vec<(String, MemoryPayload)>,
     Vec<(String, MemoryPayload)>,
@@ -59201,17 +59279,7 @@ fn active_index_row(
     payload: MemoryPayload,
     now_ts: i64,
 ) -> Option<(i64, String, MemoryPayload)> {
-    let archived = payload
-        .metadata
-        .get("archived")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let retired = match payload.metadata.get("valid_to") {
-        Some(v) if !v.is_null() => v.as_i64().map(|ts| ts > 0 && ts <= now_ts).unwrap_or(true),
-        _ => false,
-    };
-    let conflicting = crate::synaptic_mesh::conflict::is_conflicting_metadata(&payload.metadata);
-    if archived || retired || conflicting {
+    if crate::registry::index_row_is_inactive(&payload.metadata, now_ts) {
         return None;
     }
     let valid_from = payload
@@ -59264,26 +59332,18 @@ impl LadybugStore {
             return;
         }
         let namespace_owned = namespace.to_string();
-        let registry_id = crate::registry::registry_row_id(namespace);
-        let registry_id_owned = registry_id.clone();
         let loaded = self
             .with_conn(
                 move |conn: &Connection| -> Result<OntologyLoad> {
                     let safe_ns = escape_ladybug_string(&namespace_owned);
-                    let safe_id = escape_ladybug_string(&registry_id_owned);
-                    let query = format!(
-                        "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{}' RETURN m.metadata",
-                        safe_id, safe_ns
-                    );
-                    let mut reg_meta = None;
-                    if let Ok(mut rows) = conn.query(&query) {
+                    let mut registry = None;
+                    if let Ok(Some((id, payload))) = active_registry_row_in_conn(
+                        conn,
+                        &namespace_owned,
+                        chrono::Utc::now().timestamp(),
+                    ) {
                         // Disposition: registry metadata is best-effort (skipped on query failure); a failed row reads as no row, the same way.
-                        if let Some(Ok(row)) = rows.next().map(|r| r.row_result()) {
-                            let meta_str = format!("{}", row[0]);
-                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&meta_str) {
-                                reg_meta = Some(v);
-                            }
-                        }
+                        registry = Some((id, payload.metadata));
                     }
 
                     let mut actions = Vec::new();
@@ -59401,11 +59461,11 @@ impl LadybugStore {
                         ));
                     }
 
-                    Ok((reg_meta, actions, concepts, ontologies))
+                    Ok((registry, actions, concepts, ontologies))
                 },
             )
             .await;
-        let (metadata, action_rows, concept_rows, ontology_rows) = match loaded {
+        let (registry, action_rows, concept_rows, ontology_rows) = match loaded {
             Ok(loaded) => loaded,
             Err(error) => {
                 // A busy or failed read must leave the last good index in
@@ -59421,9 +59481,9 @@ impl LadybugStore {
             }
         };
         let now_ts = chrono::Utc::now().timestamp();
-        let mut idx = metadata
+        let mut idx = registry
             .as_ref()
-            .map(crate::rdf::OntologyIndex::from_registry_metadata)
+            .map(|(_, metadata)| crate::rdf::OntologyIndex::from_registry_metadata(metadata))
             .unwrap_or_default();
         // The shipped vocabulary relations (sub-classes, equivalences,
         // sub-properties, symmetric/transitive properties...) are always in
@@ -59454,11 +59514,11 @@ impl LadybugStore {
 
         // Registry metadata is the namespace control plane and loads last:
         // its vocabulary and SHACL shapes outrank every ontology row.
-        if let Some(ref m) = metadata {
+        if let Some((registry_id, m)) = registry.as_ref() {
             if let Some(v) = m.get("vocabulary") {
                 let mut registry_vocab = crate::rdf::OntologyIndex::default();
                 registry_vocab.load_vocabulary_value(v);
-                idx.overlay_higher_priority(&registry_vocab, &registry_id);
+                idx.overlay_higher_priority(&registry_vocab, registry_id);
             }
             if let Some(ttl) = m.get("shacl_shapes").and_then(|v| v.as_str()) {
                 // Pre-validate before any index mutation: an oversize or
@@ -59466,7 +59526,7 @@ impl LadybugStore {
                 // naming its source row, not allocate or panic mid-merge.
                 match prevalidate_registry_shacl(ttl) {
                     Ok(()) => {
-                        if let Err(error) = idx.merge_shacl_document(ttl, &registry_id) {
+                        if let Err(error) = idx.merge_shacl_document(ttl, registry_id) {
                             tracing::warn!(
                                 "skipping registry SHACL shapes from '{}' in namespace '{}': {}",
                                 registry_id,
@@ -59657,9 +59717,10 @@ impl LadybugStore {
                 slugs.sort();
                 slugs.dedup();
                 if !slugs.is_empty() {
-                    let rid = crate::registry::registry_row_id(namespace);
-                    let reg_payload_opt: Option<(Vec<f32>, MemoryPayload)> =
-                        self.get(namespace, &rid).await.unwrap_or_default();
+                    let reg_payload_opt = self
+                        .active_registry_row(namespace)
+                        .await
+                        .unwrap_or_default();
                     let mut iris: Vec<String> = Vec::new();
                     if let Some((_, reg_payload)) = &reg_payload_opt {
                         let entries =
@@ -60136,6 +60197,7 @@ impl LadybugStore {
             if w.payload.memory_type == "action_type"
                 || w.payload.memory_type == "thesis"
                 || w.payload.memory_type == "concept"
+                || crate::registry::is_registry_row(&w.payload.metadata)
                 || w.id == rid
                 || id_pairs[index].canonical == rid
             {
@@ -71488,6 +71550,9 @@ mod ontology_projection_tx_tests {
         // must reach the caller, chained behind the primary failure.
         let error = finish_write_tx::<()>(&conn, Err(anyhow::anyhow!("projection failed")))
             .expect_err("the primary error is returned");
+        let display = error.to_string();
+        assert!(display.contains("projection failed"), "{display}");
+        assert!(display.contains("rollback also failed"), "{display}");
         let chain = format!("{error:#}");
         assert!(chain.contains("projection failed"), "{chain}");
         assert!(chain.contains("rollback also failed"), "{chain}");
@@ -73126,6 +73191,59 @@ mod ontology_projection_tx_tests {
     }
 
     #[tokio::test]
+    async fn refresh_ontology_ignores_inactive_registry_metadata() {
+        let (_dir, store) = test_store().await;
+        let thing = "https://example.org/Thing";
+        let target = "https://example.org/RegistryTarget";
+        let mut metadata = crate::registry::registry_metadata(&["auth".to_string()]);
+        metadata["vocabulary"] = json!({"equivalents": [[thing, target]]});
+        let payload = MemoryPayload {
+            content: crate::registry::registry_content("probe"),
+            user_id: "registry-owner".to_string(),
+            memory_type: "context".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: metadata.clone(),
+        };
+        let registry_id = crate::registry::registry_row_id("probe");
+        seed_row(&store, "probe", &registry_id, &payload).await;
+
+        store.refresh_ontology("probe").await;
+        assert_eq!(
+            store.get_ontology("probe").equivalent_of(thing),
+            Some(target.to_string()),
+            "an active registry row contributes its vocabulary"
+        );
+
+        for (label, mark) in [
+            ("archived", json!({"archived": true})),
+            ("expired", json!({"valid_to": 1})),
+            ("conflicting", json!({"mesh": {"conflict": true}})),
+        ] {
+            let mut inactive = metadata.clone();
+            for (key, value) in mark.as_object().expect("inactive mark object") {
+                inactive[key.as_str()] = value.clone();
+            }
+            set_row_metadata(&store, "probe", &registry_id, &inactive).await;
+            store.refresh_ontology("probe").await;
+            assert_eq!(
+                store.get_ontology("probe").equivalent_of(thing),
+                None,
+                "inactive ({label}) registry metadata must not load"
+            );
+        }
+
+        set_row_metadata(&store, "probe", &registry_id, &metadata).await;
+        store.refresh_ontology("probe").await;
+        assert_eq!(
+            store.get_ontology("probe").equivalent_of(thing),
+            Some(target.to_string()),
+            "reactivating the registry row loads its metadata again"
+        );
+    }
+
+    #[tokio::test]
     async fn ontology_row_shapes_affect_strict_post_image_validation() {
         let (_dir, store) = test_store().await;
         let rule_class = "https://neurostrata.org/vocab#Rule";
@@ -73630,6 +73748,300 @@ mod ontology_projection_tx_tests {
         assert!(
             drift_findings(&verify(&parsed_registry).await).is_empty(),
             "the registry graph's namespace formula is not its stored source id"
+        );
+    }
+
+    /// Inactive ontology rows are not authoritative sources: verify reports no
+    /// drift after startup drops their graphs, and `project --mode reconcile`
+    /// must not restore their assertions.
+    #[tokio::test]
+    async fn catalog_inactive_ontology_rows_are_not_authoritative_sources() {
+        let (_dir, store) = test_store().await;
+        let namespace = "probe";
+        let mut inactive_graphs = Vec::new();
+        for (id, label, kind) in [
+            ("probe::onto-archived", "archived", 0u8),
+            ("probe::onto-expired", "expired", 1),
+            ("probe::onto-conflicting", "conflicting", 2),
+        ] {
+            let iri = format!("http://example.org/onto/{label}");
+            let ttl = format!("@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n");
+            let metadata = ontology_metadata(&iri, &[]);
+            store
+                .upsert(
+                    namespace,
+                    id,
+                    vec![],
+                    ontology_payload(&ttl, metadata.clone()),
+                )
+                .await
+                .expect("upsert the active ontology row");
+            let graph = ManagedOntologyGraphId::memory(namespace, id).expect("memory graph");
+            assert!(
+                graph_state(&store, namespace, graph.graph_iri()).await.0,
+                "the active ontology row projects before it becomes inactive"
+            );
+            let mut inactive = metadata;
+            match kind {
+                0 => inactive["archived"] = json!(true),
+                1 => inactive["valid_to"] = json!(1),
+                _ => inactive["mesh"] = json!({"conflict": true}),
+            }
+            set_row_metadata(&store, namespace, id, &inactive).await;
+            inactive_graphs.push((id, graph));
+        }
+
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("startup reconcile");
+        for (id, graph) in &inactive_graphs {
+            assert_eq!(
+                graph_state(&store, namespace, graph.graph_iri()).await,
+                (false, 0),
+                "inactive ontology row '{id}' owns no projection"
+            );
+        }
+        let verify = store
+            .ontology_catalog_read(
+                namespace,
+                crate::store::ontology_catalog::CatalogReadRequest::verify(None, None),
+                "admin",
+            )
+            .await
+            .expect("verify after dropping inactive graphs");
+        assert!(
+            drift_findings(&verify).is_empty(),
+            "inactive ontology rows are not authoritative sources: {verify}"
+        );
+
+        let projected = store
+            .ontology_catalog_project(
+                namespace,
+                crate::store::ontology_catalog::CatalogProjectMode::Reconcile,
+                crate::store::ontology_catalog::CatalogProjectSource::All,
+                "admin",
+            )
+            .await
+            .expect("reconcile project");
+        assert_eq!(projected["ok"], json!(true), "{projected}");
+        for (id, graph) in &inactive_graphs {
+            assert_eq!(
+                graph_state(&store, namespace, graph.graph_iri()).await,
+                (false, 0),
+                "reconcile project must not restore inactive ontology row '{id}'"
+            );
+        }
+    }
+
+    /// A relocated registry row keeps its original id in a namespace whose
+    /// derived id is different. Catalog reconcile, verify, project auth,
+    /// concept_iri stamping and single/batch ontology refresh must all locate
+    /// the row by its metadata mark.
+    #[tokio::test]
+    async fn catalog_locates_relocated_registry_row_by_metadata() {
+        let (_dir, store) = test_store().await;
+        let source = "probe";
+        let destination = "other";
+        let original_id = crate::registry::registry_row_id(source);
+        assert_ne!(original_id, crate::registry::registry_row_id(destination));
+        let thing = "https://example.org/Thing";
+        let target = "https://example.org/Target";
+        let shape = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/Shape> a sh:NodeShape .\n";
+        let mut metadata = crate::registry::registry_metadata(&["auth".to_string()]);
+        metadata["domain_registry"] = json!({
+            "version": 2,
+            "domains": [{
+                "slug": "auth",
+                "parent": null,
+                "aliases": [],
+                "concept_iri": "https://example.org/auth"
+            }]
+        });
+        metadata["shacl_shapes"] = json!(shape);
+        metadata["vocabulary"] = json!({"equivalents": [[thing, target]]});
+        let payload = MemoryPayload {
+            content: crate::registry::registry_content(source),
+            user_id: "registry-owner".to_string(),
+            memory_type: "context".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        store
+            .upsert(source, &original_id, vec![], payload.clone())
+            .await
+            .expect("upsert the source registry row");
+        assert_eq!(
+            store
+                .relocate(&original_id, source, destination)
+                .await
+                .expect("relocate the registry row"),
+            RelocateOutcome::Moved
+        );
+        let graph = ManagedOntologyGraphId::registry(destination).expect("destination graph");
+        let (registered, triples) = graph_state(&store, destination, graph.graph_iri()).await;
+        assert!(
+            registered && triples > 0,
+            "relocation projects the destination registry graph"
+        );
+
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("startup reconcile");
+        let (registered, triples) = graph_state(&store, destination, graph.graph_iri()).await;
+        assert!(
+            registered && triples > 0,
+            "startup reconcile keeps the relocated row's destination graph"
+        );
+
+        store
+            .upsert(
+                destination,
+                "domain-row",
+                vec![],
+                MemoryPayload {
+                    content: "domain-typed row".to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: "src/domain.rs".to_string(),
+                    location_lines: "1".to_string(),
+                    metadata: json!({"domain": "auth"}),
+                },
+            )
+            .await
+            .expect("upsert a domain-typed row");
+        let (_, stamped) = store
+            .get(destination, "domain-row")
+            .await
+            .expect("read the domain-typed row")
+            .expect("domain row present");
+        assert_eq!(
+            stamped.metadata.get("concept_iri"),
+            Some(&json!("https://example.org/auth")),
+            "concept_iri stamping finds the relocated registry row"
+        );
+        let mut batch_enriched = MemoryPayload {
+            content: "batch domain-typed row".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: "src/domain.rs".to_string(),
+            location_lines: "1".to_string(),
+            metadata: json!({"domain": "auth"}),
+        };
+        store
+            .enrich_payload_for_batch(destination, "batch-domain-row", &mut batch_enriched)
+            .await;
+        assert_eq!(
+            batch_enriched.metadata.get("concept_iri"),
+            Some(&json!("https://example.org/auth")),
+            "batch enrichment finds the relocated registry row"
+        );
+
+        let verify = store
+            .ontology_catalog_read(
+                destination,
+                crate::store::ontology_catalog::CatalogReadRequest::verify(
+                    Some(graph.graph_iri().to_string()),
+                    None,
+                ),
+                "admin",
+            )
+            .await
+            .expect("verify the destination registry graph");
+        assert!(
+            drift_findings(&verify).is_empty(),
+            "the relocated registry row is still the graph's source: {verify}"
+        );
+
+        let status = store
+            .ontology_catalog_read(
+                destination,
+                crate::store::ontology_catalog::CatalogReadRequest::status(true, None),
+                "registry-owner",
+            )
+            .await
+            .expect("status in the destination namespace");
+        assert!(
+            graph_entries(&status)
+                .iter()
+                .any(|(iri, kind, source)| iri == graph.graph_iri()
+                    && kind == "registry_shacl"
+                    && source == &original_id),
+            "status keeps the relocated row's stored source id: {status}"
+        );
+
+        let projected = store
+            .ontology_catalog_project(
+                destination,
+                crate::store::ontology_catalog::CatalogProjectMode::Reconcile,
+                crate::store::ontology_catalog::CatalogProjectSource::All,
+                "registry-owner",
+            )
+            .await
+            .expect("the relocated row's owner may reconcile its namespace");
+        assert_eq!(projected["ok"], json!(true), "{projected}");
+        assert_eq!(
+            graph_state(&store, destination, graph.graph_iri()).await,
+            (registered, triples),
+            "reconcile keeps the destination registry projection intact"
+        );
+
+        store.refresh_ontology(destination).await;
+        let idx = store.get_ontology(destination);
+        assert_eq!(
+            idx.equivalent_of(thing),
+            Some(target.to_string()),
+            "ontology refresh loads the relocated registry metadata, not the derived id"
+        );
+
+        let updated_thing = "https://example.org/UpdatedThing";
+        let updated_target = "https://example.org/UpdatedTarget";
+        let mut updated = payload.clone();
+        updated.metadata["vocabulary"] = json!({
+            "equivalents": [[thing, target], [updated_thing, updated_target]]
+        });
+        store
+            .upsert(destination, &original_id, vec![], updated.clone())
+            .await
+            .expect("upsert the relocated registry row");
+        assert_eq!(
+            store.get_ontology(destination).equivalent_of(updated_thing),
+            Some(updated_target.to_string()),
+            "upserting a relocated registry row refreshes the ontology without the derived id"
+        );
+
+        let batch_thing = "https://example.org/BatchThing";
+        let batch_target = "https://example.org/BatchTarget";
+        let mut batch_payload = updated;
+        batch_payload.metadata["vocabulary"] = json!({
+            "equivalents": [
+                [thing, target],
+                [updated_thing, updated_target],
+                [batch_thing, batch_target]
+            ]
+        });
+        let batch = crate::rdf::action::ActionWriteSet {
+            expected_heads: Vec::new(),
+            writes: vec![crate::rdf::action::StagedMemoryWrite {
+                id: original_id.clone(),
+                vector: vec![0.0; 4],
+                payload: batch_payload,
+            }],
+            edge_deltas: Vec::new(),
+        };
+        store
+            .commit_action_batch(destination, batch)
+            .await
+            .expect("commit the relocated registry row in a batch");
+        assert_eq!(
+            store.get_ontology(destination).equivalent_of(batch_thing),
+            Some(batch_target.to_string()),
+            "a batched relocated registry write refreshes the ontology without the derived id"
         );
     }
 

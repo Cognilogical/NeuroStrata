@@ -33,6 +33,70 @@ pub fn is_registry_row(metadata: &Value) -> bool {
     metadata.get("domain_registry").is_some()
 }
 
+/// True when the stored row carries a registry identity: the metadata mark, or
+/// the legacy canonical-id shape (the derived id holding the generated
+/// registry content). The canonical id alone is not trusted.
+pub(crate) fn is_registry_row_payload(id: &str, namespace: &str, payload: &MemoryPayload) -> bool {
+    is_registry_row(&payload.metadata)
+        || (id == registry_row_id(namespace) && payload.content == registry_content(namespace))
+}
+
+/// Archived, retired (`valid_to`), and mesh-conflicting rows are inactive for
+/// index/catalog authority.
+pub(crate) fn index_row_is_inactive(metadata: &Value, now_ts: i64) -> bool {
+    let archived = metadata
+        .get("archived")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let retired = match metadata.get("valid_to") {
+        Some(v) if !v.is_null() => v.as_i64().map(|ts| ts > 0 && ts <= now_ts).unwrap_or(true),
+        _ => false,
+    };
+    archived || retired || crate::synaptic_mesh::conflict::is_conflicting_metadata(metadata)
+}
+
+/// Locate the namespace's active registry row: the canonical derived id when it
+/// is a live registry row, otherwise the first active metadata-marked row by id
+/// (a relocated row keeps its original id). Missing rows return `None`.
+pub(crate) async fn find_registry_row(
+    store: &dyn VectorStore,
+    namespace: &str,
+) -> anyhow::Result<Option<(String, Vec<f32>, MemoryPayload)>> {
+    let canonical_id = registry_row_id(namespace);
+    let now_ts = Utc::now().timestamp();
+    if let Some((vector, payload)) = store.get(namespace, &canonical_id).await? {
+        if is_registry_row_payload(&canonical_id, namespace, &payload)
+            && !index_row_is_inactive(&payload.metadata, now_ts)
+        {
+            return Ok(Some((canonical_id, vector, payload)));
+        }
+    }
+    let mut ids: Vec<String> = Vec::new();
+    for row in store
+        .list_metadata_containing(namespace, "\"domain_registry\"")
+        .await?
+    {
+        if row.id != canonical_id
+            && is_registry_row(&row.payload.metadata)
+            && !index_row_is_inactive(&row.payload.metadata, now_ts)
+            && !ids.contains(&row.id)
+        {
+            ids.push(row.id);
+        }
+    }
+    ids.sort();
+    for id in ids {
+        if let Some((vector, payload)) = store.get(namespace, &id).await? {
+            if is_registry_row_payload(&id, namespace, &payload)
+                && !index_row_is_inactive(&payload.metadata, now_ts)
+            {
+                return Ok(Some((id, vector, payload)));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// The registry row's domains, sorted and deduplicated. An absent or malformed
 /// shape reads as an empty list rather than an error: the cache is not truth.
 pub fn registry_domains(metadata: &Value) -> Vec<String> {
@@ -338,8 +402,8 @@ pub async fn check_domain(
         return Ok(ungoverned());
     }
 
-    let cached = match store.get(namespace, &registry_row_id(namespace)).await {
-        Ok(Some((_, payload))) => Some(registry_domains(&payload.metadata)),
+    let cached = match find_registry_row(store.as_ref(), namespace).await {
+        Ok(Some((_, _, payload))) => Some(registry_domains(&payload.metadata)),
         Ok(None) => None,
         Err(e) => {
             return Err(format!(
@@ -520,11 +584,11 @@ pub(crate) async fn write_registry_locked(
     namespace: &str,
     domains: &[String],
 ) -> Option<String> {
-    let registry_id = registry_row_id(namespace);
+    let canonical_id = registry_row_id(namespace);
     // Read existing row (metadata + vector) for merge. Fail the write on a
     // read error: merging `wanted_slugs` into an empty "existing" would
     // overwrite the registry and clobber existing domain slugs.
-    let existing = match store.get(namespace, &registry_id).await {
+    let found = match find_registry_row(store.as_ref(), namespace).await {
         Ok(row) => row,
         Err(e) => {
             return Some(format!(
@@ -533,6 +597,11 @@ pub(crate) async fn write_registry_locked(
             ))
         }
     };
+    let mut registry_id = found
+        .as_ref()
+        .map(|(id, _, _)| id.clone())
+        .unwrap_or_else(|| canonical_id.clone());
+    let existing = found.map(|(_, vector, payload)| (vector, payload));
     let existing_meta = existing
         .as_ref()
         .map(|(_, p)| p.metadata.clone())
@@ -576,8 +645,16 @@ pub(crate) async fn write_registry_locked(
     let mut base = existing;
     for attempt in 0..3 {
         if attempt > 0 {
-            match store.get(namespace, &registry_id).await {
-                Ok(row) => base = row,
+            match find_registry_row(store.as_ref(), namespace).await {
+                Ok(found) => {
+                    base = found.map(|(id, vector, payload)| {
+                        registry_id = id;
+                        (vector, payload)
+                    });
+                    if base.is_none() {
+                        registry_id = canonical_id.clone();
+                    }
+                }
                 Err(e) => return Some(format!("the registry row could not be re-read: {}", e)),
             }
             if let Some((_, p)) = &base {
@@ -744,8 +821,8 @@ pub(crate) async fn write_registry_locked(
 /// The number of domains the cache holds (0 when the row is absent). Task 7's
 /// `single_domain_bypasses` counter reads this.
 pub async fn registry_domain_count(store: &Arc<dyn VectorStore>, namespace: &str) -> usize {
-    match store.get(namespace, &registry_row_id(namespace)).await {
-        Ok(Some((_, payload))) => registry_domains(&payload.metadata).len(),
+    match find_registry_row(store.as_ref(), namespace).await {
+        Ok(Some((_, _, payload))) => registry_domains(&payload.metadata).len(),
         Ok(None) => 0,
         Err(e) => {
             tracing::warn!("registry_domain_count failed for '{namespace}': {e}");
@@ -765,8 +842,8 @@ async fn read_domains(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
 ) -> Result<Vec<String>, String> {
-    match store.get(namespace, &registry_row_id(namespace)).await {
-        Ok(Some((_, payload))) => Ok(registry_domains(&payload.metadata)),
+    match find_registry_row(store.as_ref(), namespace).await {
+        Ok(Some((_, _, payload))) => Ok(registry_domains(&payload.metadata)),
         Ok(None) => Ok(Vec::new()),
         Err(e) => Err(format!("the registry row could not be read: {}", e)),
     }
@@ -786,7 +863,7 @@ async fn derived_domains(
     })?;
     let domains: Vec<String> = rows
         .iter()
-        .filter(|row| !is_registry_row(&row.payload.metadata))
+        .filter(|row| !is_registry_row_payload(&row.id, namespace, &row.payload))
         .flat_map(|row| crate::domain::domain_keys(&row.payload.metadata))
         .collect();
     Ok(sorted_unique(domains))
@@ -909,33 +986,38 @@ async fn cache_project_root_locked(
     namespace: &str,
     project_root: &str,
 ) -> bool {
-    let registry_id = registry_row_id(namespace);
-    let (vector, mut payload) = match store.get(namespace, &registry_id).await {
-        Ok(Some(found)) => found,
-        _ => {
-            let Some(emb) = emb else { return false };
-            let content = registry_content(namespace);
-            let vector = match emb.embed(&content).await {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!("cache_project_root embed failed for '{namespace}': {e}");
-                    return false;
-                }
-            };
-            (
-                vector,
-                MemoryPayload {
-                    content,
-                    user_id: "system".to_string(),
-                    memory_type: "fact".to_string(),
-                    agent_name: None,
-                    location: String::new(),
-                    location_lines: String::new(),
-                    metadata: registry_metadata(&[]),
-                },
-            )
-        }
-    };
+    let (registry_id, vector, mut payload) =
+        match find_registry_row(store.as_ref(), namespace).await {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                let Some(emb) = emb else { return false };
+                let content = registry_content(namespace);
+                let vector = match emb.embed(&content).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::warn!("cache_project_root embed failed for '{namespace}': {e}");
+                        return false;
+                    }
+                };
+                (
+                    registry_row_id(namespace),
+                    vector,
+                    MemoryPayload {
+                        content,
+                        user_id: "system".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: registry_metadata(&[]),
+                    },
+                )
+            }
+            Err(e) => {
+                tracing::warn!("registry row read failed for '{namespace}': {e}");
+                return false;
+            }
+        };
     if let Some(obj) = payload.metadata.as_object_mut() {
         obj.insert(
             "project_root".to_string(),
@@ -958,15 +1040,15 @@ pub async fn write_doctor_state(
     doctor_state: Value,
 ) {
     let _guard = REGISTRY_ROW_LOCK.lock().await;
-    let registry_id = registry_row_id(namespace);
-    let (vector, mut payload) = match store.get(namespace, &registry_id).await {
-        Ok(Some(found)) => found,
-        Ok(None) => return,
-        Err(e) => {
-            tracing::warn!("registry row read failed for '{namespace}': {e}");
-            return;
-        }
-    };
+    let (registry_id, vector, mut payload) =
+        match find_registry_row(store.as_ref(), namespace).await {
+            Ok(Some(found)) => found,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!("registry row read failed for '{namespace}': {e}");
+                return;
+            }
+        };
     if let Some(obj) = payload.metadata.as_object_mut() {
         obj.insert("doctor_state".to_string(), doctor_state);
     }
@@ -985,15 +1067,15 @@ pub async fn merge_doctor_state_fields(
     fields: serde_json::Map<String, Value>,
 ) -> Option<Value> {
     let _guard = REGISTRY_ROW_LOCK.lock().await;
-    let registry_id = registry_row_id(namespace);
-    let (vector, mut payload) = match store.get(namespace, &registry_id).await {
-        Ok(Some(found)) => found,
-        Ok(None) => return None,
-        Err(e) => {
-            tracing::warn!("registry row read failed for '{namespace}': {e}");
-            return None;
-        }
-    };
+    let (registry_id, vector, mut payload) =
+        match find_registry_row(store.as_ref(), namespace).await {
+            Ok(Some(found)) => found,
+            Ok(None) => return None,
+            Err(e) => {
+                tracing::warn!("registry row read failed for '{namespace}': {e}");
+                return None;
+            }
+        };
     let previous = payload
         .metadata
         .get("doctor_state")
@@ -1024,22 +1106,21 @@ pub async fn cached_project_root(
     crate::server::context_plan_benchmark_instrumentation::record_registry_root_read();
 
     Ok(
-        match store
-            .get(namespace, &registry_row_id(namespace))
+        match find_registry_row(store.as_ref(), namespace)
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
                     "failed to read cached project_root for namespace '{namespace}': {e}"
                 )
             })? {
-            Some((_, payload)) if is_registry_row(&payload.metadata) => payload
+            Some((_, _, payload)) => payload
                 .metadata
                 .get("project_root")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
-            _ => None,
+            None => None,
         },
     )
 }
@@ -1056,30 +1137,31 @@ pub async fn enrichment_start(
     let _guard = ENRICHMENT_MUTEX.lock().await;
     // Lock order: enrichment first, then the row lock; never the reverse.
     let _row_guard = REGISTRY_ROW_LOCK.lock().await;
-    let registry_id = registry_row_id(namespace);
-    let (vector, mut payload) = match store.get(namespace, &registry_id).await {
-        Ok(Some(found)) => found,
-        Ok(None) => {
-            let Some(emb) = emb else {
-                return Err("registry row missing and no embedder provided".to_string());
-            };
-            let content = registry_content(namespace);
-            let vector = emb.embed(&content).await.map_err(|e| e.to_string())?;
-            (
-                vector,
-                MemoryPayload {
-                    content,
-                    user_id: "system".to_string(),
-                    memory_type: "fact".to_string(),
-                    agent_name: None,
-                    location: String::new(),
-                    location_lines: String::new(),
-                    metadata: registry_metadata(&[]),
-                },
-            )
-        }
-        Err(e) => return Err(e.to_string()),
-    };
+    let (registry_id, vector, mut payload) =
+        match find_registry_row(store.as_ref(), namespace).await {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                let Some(emb) = emb else {
+                    return Err("registry row missing and no embedder provided".to_string());
+                };
+                let content = registry_content(namespace);
+                let vector = emb.embed(&content).await.map_err(|e| e.to_string())?;
+                (
+                    registry_row_id(namespace),
+                    vector,
+                    MemoryPayload {
+                        content,
+                        user_id: "system".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: registry_metadata(&[]),
+                    },
+                )
+            }
+            Err(e) => return Err(e.to_string()),
+        };
     let state = enrichment_state(&payload.metadata);
     let running = state.get("state").and_then(|v| v.as_str()) == Some("running");
     let lock_holder = state
@@ -1146,30 +1228,31 @@ pub async fn enrichment_commit(
     let _guard = ENRICHMENT_MUTEX.lock().await;
     // Lock order: enrichment first, then the row lock; never the reverse.
     let _row_guard = REGISTRY_ROW_LOCK.lock().await;
-    let registry_id = registry_row_id(namespace);
-    let (vector, mut payload) = match store.get(namespace, &registry_id).await {
-        Ok(Some(found)) => found,
-        Ok(None) => {
-            let Some(emb) = emb else {
-                return Err("registry row missing and no embedder provided".to_string());
-            };
-            let content = registry_content(namespace);
-            let vector = emb.embed(&content).await.map_err(|e| e.to_string())?;
-            (
-                vector,
-                MemoryPayload {
-                    content,
-                    user_id: "system".to_string(),
-                    memory_type: "fact".to_string(),
-                    agent_name: None,
-                    location: String::new(),
-                    location_lines: String::new(),
-                    metadata: registry_metadata(&[]),
-                },
-            )
-        }
-        Err(e) => return Err(e.to_string()),
-    };
+    let (registry_id, vector, mut payload) =
+        match find_registry_row(store.as_ref(), namespace).await {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                let Some(emb) = emb else {
+                    return Err("registry row missing and no embedder provided".to_string());
+                };
+                let content = registry_content(namespace);
+                let vector = emb.embed(&content).await.map_err(|e| e.to_string())?;
+                (
+                    registry_row_id(namespace),
+                    vector,
+                    MemoryPayload {
+                        content,
+                        user_id: "system".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: registry_metadata(&[]),
+                    },
+                )
+            }
+            Err(e) => return Err(e.to_string()),
+        };
     let telemetry = normalize_telemetry(telemetry);
     let watermark = normalize_watermark(watermark);
     let state = enrichment_state_record("done", watermark, None, None, Vec::new(), telemetry);
@@ -1208,30 +1291,31 @@ pub async fn enrichment_fail_owned(
     let _guard = ENRICHMENT_MUTEX.lock().await;
     // Lock order: enrichment first, then the row lock; never the reverse.
     let _row_guard = REGISTRY_ROW_LOCK.lock().await;
-    let registry_id = registry_row_id(namespace);
-    let (vector, mut payload) = match store.get(namespace, &registry_id).await {
-        Ok(Some(found)) => found,
-        Ok(None) => {
-            let Some(emb) = emb else {
-                return Err("registry row missing and no embedder provided".to_string());
-            };
-            let content = registry_content(namespace);
-            let vector = emb.embed(&content).await.map_err(|e| e.to_string())?;
-            (
-                vector,
-                MemoryPayload {
-                    content,
-                    user_id: "system".to_string(),
-                    memory_type: "fact".to_string(),
-                    agent_name: None,
-                    location: String::new(),
-                    location_lines: String::new(),
-                    metadata: registry_metadata(&[]),
-                },
-            )
-        }
-        Err(e) => return Err(e.to_string()),
-    };
+    let (registry_id, vector, mut payload) =
+        match find_registry_row(store.as_ref(), namespace).await {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                let Some(emb) = emb else {
+                    return Err("registry row missing and no embedder provided".to_string());
+                };
+                let content = registry_content(namespace);
+                let vector = emb.embed(&content).await.map_err(|e| e.to_string())?;
+                (
+                    registry_row_id(namespace),
+                    vector,
+                    MemoryPayload {
+                        content,
+                        user_id: "system".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: registry_metadata(&[]),
+                    },
+                )
+            }
+            Err(e) => return Err(e.to_string()),
+        };
     let mut state = enrichment_state(&payload.metadata);
     if let Some(holder) = holder {
         if state.get("lock_holder").and_then(|v| v.as_str()) != Some(holder) {
@@ -1989,6 +2073,127 @@ pub(crate) mod tests {
                 .expect("valid root ok"),
             Some("/work/project".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn registry_caches_follow_a_relocated_registry_row() {
+        use crate::guard::testkit::{MockStore, StubEmbedder};
+        use crate::traits::VectorStore;
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let namespace = "example-project";
+        let canonical_id = registry_row_id(namespace);
+        let relocated_id = registry_row_id("elsewhere");
+        let mut metadata = registry_metadata(&["auth".to_string()]);
+        metadata["project_root"] = serde_json::json!("/work/old");
+        store
+            .upsert(
+                namespace,
+                &relocated_id,
+                vec![0.0; 4],
+                MemoryPayload {
+                    content: registry_content(namespace),
+                    user_id: "system".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata,
+                },
+            )
+            .await
+            .expect("seed relocated registry row");
+
+        assert_eq!(
+            cached_project_root(&store, namespace)
+                .await
+                .expect("cached root"),
+            Some("/work/old".to_string())
+        );
+        assert_eq!(registry_domain_count(&store, namespace).await, 1);
+        assert_eq!(
+            read_domains(&store, namespace).await.expect("read domains"),
+            vec!["auth".to_string()]
+        );
+        assert!(
+            cache_project_root(&store, Some(&emb), namespace, "/work/new").await,
+            "cache_project_root updates the relocated row"
+        );
+        write_doctor_state(&store, namespace, serde_json::json!({"session_counter": 1})).await;
+        let (_, relocated) = store
+            .get(namespace, &relocated_id)
+            .await
+            .expect("read relocated row")
+            .expect("relocated row present");
+        assert_eq!(relocated.metadata["project_root"], json!("/work/new"));
+        assert_eq!(
+            relocated.metadata["doctor_state"]["session_counter"],
+            json!(1)
+        );
+        assert!(
+            store
+                .get(namespace, &canonical_id)
+                .await
+                .expect("read canonical id")
+                .is_none(),
+            "no duplicate canonical registry row was seeded"
+        );
+
+        assert_eq!(
+            write_registry(&store, &emb, namespace, &["beta".to_string()]).await,
+            None,
+            "write_registry merges into the relocated row"
+        );
+        let (_, relocated) = store
+            .get(namespace, &relocated_id)
+            .await
+            .expect("read relocated row after domain write")
+            .expect("relocated row still present");
+        assert_eq!(
+            registry_domains(&relocated.metadata),
+            vec!["auth".to_string(), "beta".to_string()]
+        );
+        assert!(
+            store
+                .get(namespace, &canonical_id)
+                .await
+                .expect("read canonical id after write")
+                .is_none(),
+            "writing domains does not seed a duplicate canonical row"
+        );
+    }
+
+    #[test]
+    fn canonical_id_alone_is_not_a_registry_row() {
+        let row = |content: &str, metadata: Value| MemoryPayload {
+            content: content.to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        let namespace = "ns";
+        let canonical_id = registry_row_id(namespace);
+        assert!(is_registry_row_payload(
+            &canonical_id,
+            namespace,
+            &row(&registry_content(namespace), serde_json::json!({}))
+        ));
+        assert!(!is_registry_row_payload(
+            &canonical_id,
+            namespace,
+            &row("unrelated row", serde_json::json!({}))
+        ));
+        assert!(is_registry_row_payload(
+            "relocated-id",
+            namespace,
+            &row("relocated", registry_metadata(&[]))
+        ));
     }
 
     #[tokio::test]

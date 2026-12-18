@@ -4692,9 +4692,8 @@ async fn registry_project_root(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
 ) -> Option<std::path::PathBuf> {
-    let rid = crate::registry::registry_row_id(namespace);
-    match store.get(namespace, &rid).await {
-        Ok(Some((_, reg_p))) => reg_p
+    match crate::registry::find_registry_row(store.as_ref(), namespace).await {
+        Ok(Some((_, _, reg_p))) => reg_p
             .metadata
             .get("project_root")
             .and_then(|v| v.as_str())
@@ -5282,9 +5281,8 @@ pub(crate) async fn clear_finished_task_from_session_file(
     task_id: &str,
     roots: &[std::path::PathBuf],
 ) {
-    let rid = crate::registry::registry_row_id(namespace);
-    let registry_root = match store.get(namespace, &rid).await {
-        Ok(Some((_, registry))) => registry
+    let registry_root = match crate::registry::find_registry_row(store.as_ref(), namespace).await {
+        Ok(Some((_, _, registry))) => registry
             .metadata
             .get("project_root")
             .and_then(|v| v.as_str())
@@ -6778,17 +6776,17 @@ pub(crate) async fn receipt_ledger_root(
         return None;
     }
     let ns = crate::server::resolve_namespace(store, namespace).await;
-    if let Ok(Some((_, registry))) = store.get(&ns, &crate::registry::registry_row_id(&ns)).await {
-        if crate::registry::is_registry_row(&registry.metadata) {
-            if let Some(p) = registry
-                .metadata
-                .get("project_root")
-                .and_then(Value::as_str)
-                .filter(|p| !p.trim().is_empty())
-            {
-                if let Some(root) = walk_to_worktree_marker(std::path::Path::new(p)) {
-                    return Some(root);
-                }
+    if let Ok(Some((_, _, registry))) =
+        crate::registry::find_registry_row(store.as_ref(), &ns).await
+    {
+        if let Some(p) = registry
+            .metadata
+            .get("project_root")
+            .and_then(Value::as_str)
+            .filter(|p| !p.trim().is_empty())
+        {
+            if let Some(root) = walk_to_worktree_marker(std::path::Path::new(p)) {
+                return Some(root);
             }
         }
     }
@@ -6942,17 +6940,15 @@ async fn record_graph_query_inner(
         }
     }
     if project_root.is_none() && !hint_under_home {
-        if let Ok(Some((_, registry))) =
-            store.get(&ns, &crate::registry::registry_row_id(&ns)).await
+        if let Ok(Some((_, _, registry))) =
+            crate::registry::find_registry_row(store.as_ref(), &ns).await
         {
-            if crate::registry::is_registry_row(&registry.metadata) {
-                if let Some(p) = registry
-                    .metadata
-                    .get("project_root")
-                    .and_then(|v| v.as_str())
-                {
-                    project_root = Some(p.to_string());
-                }
+            if let Some(p) = registry
+                .metadata
+                .get("project_root")
+                .and_then(|v| v.as_str())
+            {
+                project_root = Some(p.to_string());
             }
         }
     }
@@ -7887,16 +7883,14 @@ async fn resolve_task_scope(
     namespace: &str,
 ) -> (std::path::PathBuf, gate::GateScope) {
     let explicit_root = explicit_root_arg(args).map(std::path::PathBuf::from);
-    let rid = crate::registry::registry_row_id(namespace);
-    let registry_root = if let Ok(Some((_, reg_p))) = store.get(namespace, &rid).await {
-        reg_p
+    let registry_root = match crate::registry::find_registry_row(store.as_ref(), namespace).await {
+        Ok(Some((_, _, reg_p))) => reg_p
             .metadata
             .get("project_root")
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
-            .map(std::path::PathBuf::from)
-    } else {
-        None
+            .map(std::path::PathBuf::from),
+        _ => None,
     };
     let daemon_root = crate::daemon::resolve_project_root();
 
@@ -9880,24 +9874,25 @@ async fn build_registry_write(
     )>,
     String,
 > {
-    let rid = crate::registry::registry_row_id(namespace);
-    let (existing_vec, mut payload, original_payload) = match store.get(namespace, &rid).await {
-        Ok(Some((v, p))) => (Some(v), p.clone(), Some(p)),
-        Ok(None) => (
-            None,
-            MemoryPayload {
-                content: format!("Domain registry for {namespace}"),
-                user_id: "system".to_string(),
-                memory_type: "domain_registry".to_string(),
-                agent_name: None,
-                location: String::new(),
-                location_lines: String::new(),
-                metadata: json!({"domain_registry": {"domains": []}}),
-            },
-            None,
-        ),
-        Err(e) => return Err(format!("ERROR: could not read the domain registry: {}", e)),
-    };
+    let (rid, existing_vec, mut payload, original_payload) =
+        match crate::registry::find_registry_row(store.as_ref(), namespace).await {
+            Ok(Some((id, vector, payload))) => (id, Some(vector), payload.clone(), Some(payload)),
+            Ok(None) => (
+                crate::registry::registry_row_id(namespace),
+                None,
+                MemoryPayload {
+                    content: format!("Domain registry for {namespace}"),
+                    user_id: "system".to_string(),
+                    memory_type: "domain_registry".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"domain_registry": {"domains": []}}),
+                },
+                None,
+            ),
+            Err(e) => return Err(format!("ERROR: could not read the domain registry: {}", e)),
+        };
     // Merge into the existing structured entries so a v2 registry keeps its
     // parents/aliases/concept IRIs (a v1 string registry is promoted the same
     // way `registry::write_registry_locked` promotes it).
@@ -11781,9 +11776,8 @@ pub async fn handle_task_validate(args: Value, store: Arc<dyn VectorStore>) -> S
             );
         }
         // Enrichment state surface (F12/F14/F24), warn-first.
-        let rid = crate::registry::registry_row_id(&namespace);
-        match crate::traits::VectorStore::get(ls, &namespace, &rid).await {
-            Ok(Some((_, reg_payload))) => {
+        match crate::registry::find_registry_row(ls, &namespace).await {
+            Ok(Some((_, _, reg_payload))) => {
                 let es = crate::registry::enrichment_state(&reg_payload.metadata);
                 if let Some(obj) = json.as_object_mut() {
                     obj.insert("enrichment_state".to_string(), es.clone());
@@ -11799,7 +11793,7 @@ pub async fn handle_task_validate(args: Value, store: Arc<dyn VectorStore>) -> S
             }
             Ok(None) => {}
             Err(e) => {
-                tracing::warn!("enrichment registry get failed for '{namespace}:{rid}': {e}");
+                tracing::warn!("enrichment registry get failed for '{namespace}': {e}");
             }
         }
     }
@@ -33992,7 +33986,7 @@ exit 0
         ladybug
             .with_conn(move |conn| {
                 conn.query(
-                    "MERGE (a:Memory {{id: 'mem-a'}}), (b:Memory {{id: 'mem-b'}}) MERGE (a)-[r:GOVERNS {{source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}}]->(b)"
+                    "MERGE (a:Memory {id: 'mem-a'}), (b:Memory {id: 'mem-b'}) MERGE (a)-[r:GOVERNS {source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}]->(b)"
                 )?;
                 Ok(())
             })

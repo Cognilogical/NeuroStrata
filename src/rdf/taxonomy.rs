@@ -1719,12 +1719,15 @@ async fn execute_set_thesis(
     // The row lock every registry-row writer takes, held from this read to the
     // commit: a cached-root write in between would otherwise fail the CAS.
     let row_guard = crate::registry::REGISTRY_ROW_LOCK.lock().await;
-    let registry_id = crate::registry::registry_row_id(namespace);
-    let existing_reg = store
-        .get(namespace, &registry_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    let existing_reg_payload = existing_reg.as_ref().map(|(_, p)| p);
+    let (registry_id, existing_vec, existing_payload) =
+        match crate::registry::find_registry_row(store, namespace)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            Some((id, vector, payload)) => (id, Some(vector), Some(payload)),
+            None => (crate::registry::registry_row_id(namespace), None, None),
+        };
+    let existing_reg_payload = existing_payload.as_ref();
     let reg_fp = crate::rdf::scenario::fingerprint_live_row(existing_reg_payload, now_ts);
     expected_heads.push(ExpectedHead::RowFingerprint {
         row_id: registry_id.clone(),
@@ -1735,8 +1738,8 @@ async fn execute_set_thesis(
         existing_reg_payload.map(|p| &p.metadata),
         &core_pillars,
     );
-    let reg_vec = match existing_reg {
-        Some((v, _)) if !v.is_empty() => v,
+    let reg_vec = match existing_vec {
+        Some(v) if !v.is_empty() => v,
         _ => embedder
             .embed(&reg_payload.content)
             .await

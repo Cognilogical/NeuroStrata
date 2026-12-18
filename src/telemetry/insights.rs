@@ -157,8 +157,9 @@ pub async fn load_custom_insights(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
 ) -> Vec<InsightDefinition> {
-    let reg_id = registry_row_id(namespace);
-    let Ok(Some((_, payload))) = store.get(namespace, &reg_id).await else {
+    let Ok(Some((_, _, payload))) =
+        crate::registry::find_registry_row(store.as_ref(), namespace).await
+    else {
         return Vec::new();
     };
     let Some(arr) = payload
@@ -189,23 +190,24 @@ pub async fn save_custom_insight(
         def.title = def.name.clone();
     }
 
-    let reg_id = registry_row_id(namespace);
-    let (vector, mut payload) = match store.get(namespace, &reg_id).await {
-        Ok(Some(found)) => found,
-        Ok(None) => (
-            vec![0.0; 384],
-            MemoryPayload {
-                content: registry_content(namespace),
-                user_id: "system".to_string(),
-                memory_type: "fact".to_string(),
-                agent_name: None,
-                location: String::new(),
-                location_lines: String::new(),
-                metadata: registry_metadata(&[]),
-            },
-        ),
-        Err(e) => return Err(format!("failed to read registry row: {e}")),
-    };
+    let (reg_id, vector, mut payload) =
+        match crate::registry::find_registry_row(store.as_ref(), namespace).await {
+            Ok(Some(found)) => found,
+            Ok(None) => (
+                registry_row_id(namespace),
+                vec![0.0; 384],
+                MemoryPayload {
+                    content: registry_content(namespace),
+                    user_id: "system".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: registry_metadata(&[]),
+                },
+            ),
+            Err(e) => return Err(format!("failed to read registry row: {e}")),
+        };
 
     let mut existing_defs: Vec<InsightDefinition> = payload
         .metadata
@@ -294,8 +296,9 @@ pub async fn remove_custom_insight(
         return Err(format!("built-in insight '{slug}' cannot be removed"));
     }
 
-    let reg_id = registry_row_id(namespace);
-    let Ok(Some((vector, mut payload))) = store.get(namespace, &reg_id).await else {
+    let Ok(Some((reg_id, vector, mut payload))) =
+        crate::registry::find_registry_row(store.as_ref(), namespace).await
+    else {
         return Ok(false);
     };
     let mut existing_defs: Vec<InsightDefinition> = payload
