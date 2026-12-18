@@ -5307,7 +5307,15 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(std::path::PathBuf::from),
-            _ => None,
+            Ok(None) => None,
+            Err(e) => {
+                tracing::warn!(
+                    namespace = %namespace,
+                    error = %crate::registry::registry_error_message(namespace, &e),
+                    "clear_finished_task_from_session_file: registry read failed"
+                );
+                None
+            }
         };
     let mut seen = HashSet::new();
     let roots: Vec<&std::path::PathBuf> = roots
