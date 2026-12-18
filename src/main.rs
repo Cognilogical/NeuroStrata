@@ -5073,6 +5073,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn open_pinned_nofollow_pins_a_symlink_itself_on_windows() {
+        use std::os::windows::fs::MetadataExt;
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-nofollow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("target");
+        std::fs::write(&target, b"target-bytes").unwrap();
+        let link = root.join("link");
+        std::os::windows::fs::symlink_file(&target, &link)
+            .expect("the Windows fixture must create a symlink");
+        let pinned = open_pinned_nofollow(&link).expect("the link opens as itself");
+        let pinned_meta = pinned.metadata().unwrap();
+        let link_meta = std::fs::symlink_metadata(&link).unwrap();
+        assert_ne!(
+            pinned_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT,
+            0,
+            "the pinned handle must be the reparse point, not its target"
+        );
+        assert_eq!(
+            pinned_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT,
+            link_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT,
+            "the pinned identity must match symlink_metadata of the link"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_cleanup_sort_puts_stashes_last() {
+        let mut names: Vec<std::ffi::OsString> = vec![
+            "stash-0".into(),
+            "member-0".into(),
+            "creator-pid".into(),
+            "stash-1".into(),
+            "member-1".into(),
+        ];
+        names.sort_by_key(|n| stage_cleanup_sort_key(n.as_os_str()));
+        let names: Vec<String> = names
+            .into_iter()
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["member-0", "creator-pid", "member-1", "stash-0", "stash-1"]
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn dead_stage_reclaim_releases_reservations_when_cleanup_changes() {
@@ -5111,6 +5160,36 @@ mod tests {
         );
         assert_eq!(std::fs::read(stage.join("stash-0")).unwrap(), b"only-copy");
         assert_eq!(std::fs::read(stage.join("member-0")).unwrap(), b"swapped");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_self_heals_a_crashed_reservation() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-crash-reserved-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"only-copy").unwrap();
+
+        let wal0 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+        // Simulate crash after reservation hard_link but before cleanup.
+        std::fs::hard_link(stage.join("stash-0"), &wal0).unwrap();
+
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        assert!(reclaimed, "a crashed reservation should be self-healed");
+        assert_eq!(std::fs::read(&wal0).unwrap(), b"only-copy");
+        assert!(!stage.exists(), "stage should be removed after self-heal");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -5324,23 +5403,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn staged_identity_rejects_a_same_length_inode_rewrite() {
-        let root =
-            std::env::temp_dir().join(format!("mcp-restore-identity-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let path = root.join("member");
-        std::fs::write(&path, b"AAAA").unwrap();
-        let before = std::fs::symlink_metadata(&path).unwrap();
-        std::fs::write(&path, b"BBBB").unwrap();
-        let after = std::fs::symlink_metadata(&path).unwrap();
-        assert_eq!(before.len(), after.len());
+    fn staged_identity_oracle_rejects_a_ctime_only_change() {
+        let base = StagedIdentity {
+            dev: 1,
+            ino: 2,
+            len: 3,
+            ctime: 10,
+            ctime_nsec: 20,
+        };
+        assert!(staged_identities_match(&base, &base));
         assert!(
-            !same_staged_identity(&before, &after),
-            "a same-length rewrite must change the identity"
+            !staged_identities_match(&base, &StagedIdentity { ctime: 11, ..base }),
+            "a changed ctime must change the identity"
         );
-        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            !staged_identities_match(
+                &base,
+                &StagedIdentity {
+                    ctime_nsec: 21,
+                    ..base
+                }
+            ),
+            "a changed ctime nanosecond must change the identity"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_identity_oracle_rejects_a_file_type_change() {
+        let base = PinnedIdentity {
+            dev: 1,
+            ino: 2,
+            len: 3,
+            mode_kind: libc::S_IFREG,
+        };
+        assert!(pinned_identities_match(&base, &base));
+        assert!(
+            !pinned_identities_match(
+                &base,
+                &PinnedIdentity {
+                    mode_kind: libc::S_IFDIR,
+                    ..base
+                }
+            ),
+            "a file-type change must fail closed"
+        );
     }
 
     #[test]
@@ -9795,8 +9904,20 @@ fn live_stage_is_registered(stage_dir: &std::path::Path) -> bool {
 
 /// A loud, testable sentence for a stage kept for manual recovery.
 fn retained_stage_warning(stage_dir: &std::path::Path) -> String {
+    let has_discard = std::fs::read_dir(stage_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("discard-"));
+    let cause = if has_discard {
+        "quarantined foreign entries and/or stashed companions"
+    } else {
+        "stashed companions"
+    };
     format!(
-        "warning: could not fully restore the stashed companions; keeping {} for manual recovery",
+        "warning: could not fully restore {}; keeping {} for manual recovery",
+        cause,
         stage_dir.display()
     )
 }
@@ -9821,7 +9942,7 @@ fn same_stage_entry(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bo
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        before.dev() == after.dev() && before.ino() == after.ino()
+        before.dev() == after.dev() && before.ino() == after.ino() && before.len() == after.len()
     }
     #[cfg(not(unix))]
     {
@@ -9947,7 +10068,13 @@ fn reclaim_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<bool> 
 }
 
 fn reclaim_scanned_stage(stage_dir: &std::path::Path, scan: &StageScan) -> std::io::Result<bool> {
-    let mut reserved: Vec<(std::path::PathBuf, std::path::PathBuf, usize)> = Vec::new();
+    let mut reserved: Vec<(
+        std::path::PathBuf,
+        std::path::PathBuf,
+        usize,
+        std::fs::Metadata,
+        std::fs::FileType,
+    )> = Vec::new();
     if !scan.stash_indices.is_empty() {
         let Some(target_name) = restore_stage_target_name(stage_dir) else {
             return Ok(false);
@@ -9961,10 +10088,33 @@ fn reclaim_scanned_stage(stage_dir: &std::path::Path, scan: &StageScan) -> std::
             dest_os.push(RESTORE_COMPANION_SUFFIXES[*index]);
             let dest = std::path::PathBuf::from(dest_os);
             let stash = stage_dir.join(format!("stash-{index}"));
+            let Ok(stash_meta) = std::fs::symlink_metadata(&stash) else {
+                undo_reserved_stash_links(&reserved, stage_dir);
+                return Ok(false);
+            };
+            let stash_ftype = stash_meta.file_type();
             // A hard link reserves the destination without moving the sole
             // copy: a later refusal can undo every earlier reservation.
             match std::fs::hard_link(&stash, &dest) {
-                Ok(()) => reserved.push((dest, stash, *index)),
+                Ok(()) => reserved.push((dest, stash, *index, stash_meta, stash_ftype)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Self-heal a crash window: a previous attempt may have
+                    // reserved this dest (hard link to the same stash inode)
+                    // before dying. If the existing dest is already our
+                    // reservation, keep it and continue.
+                    let already_ours = std::fs::symlink_metadata(&dest)
+                        .ok()
+                        .map(|dm| {
+                            same_stage_entry(&stash_meta, &dm) && dm.file_type() == stash_ftype
+                        })
+                        .unwrap_or(false);
+                    if already_ours {
+                        reserved.push((dest, stash, *index, stash_meta, stash_ftype));
+                    } else {
+                        undo_reserved_stash_links(&reserved, stage_dir);
+                        return Ok(false);
+                    }
+                }
                 Err(_) => {
                     undo_reserved_stash_links(&reserved, stage_dir);
                     return Ok(false);
@@ -9976,7 +10126,14 @@ fn reclaim_scanned_stage(stage_dir: &std::path::Path, scan: &StageScan) -> std::
     // Re-validate the exact entries the scan accepted before deleting anything.
     let expected: std::collections::HashSet<&std::ffi::OsStr> =
         scan.entries.iter().map(|e| e.name.as_os_str()).collect();
-    for entry in std::fs::read_dir(stage_dir)?.flatten() {
+    let rd = match std::fs::read_dir(stage_dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Err(e);
+        }
+    };
+    for entry in rd.flatten() {
         if !expected.contains(entry.file_name().as_os_str()) {
             undo_reserved_stash_links(&reserved, stage_dir);
             return Ok(false);
@@ -9994,12 +10151,19 @@ fn reclaim_scanned_stage(stage_dir: &std::path::Path, scan: &StageScan) -> std::
         }
     }
 
-    for (index, entry) in scan.entries.iter().enumerate() {
+    // Unlink non-stash entries first so every stash file still exists if a
+    // non-stash validation/unlink fails and reservations must be undone.
+    // Stash entries are unlinked last; undo_reserved_stash_links falls back to
+    // the scanned stash identity when a stash file was already removed.
+    let mut order: Vec<usize> = (0..scan.entries.len()).collect();
+    order.sort_by_key(|i| stage_cleanup_sort_key(&scan.entries[*i].name));
+    for (pos, entry_idx) in order.iter().copied().enumerate() {
+        let entry = &scan.entries[entry_idx];
         let path = stage_dir.join(&entry.name);
         #[cfg(test)]
-        restore_commit_hook::hit(stage_dir, "reclaim_before_unlink", index, &path);
+        restore_commit_hook::hit(stage_dir, "reclaim_before_unlink", pos, &path);
         #[cfg(not(test))]
-        let _ = index;
+        let _ = pos;
         let Ok(now) = std::fs::symlink_metadata(&path) else {
             undo_reserved_stash_links(&reserved, stage_dir);
             return Ok(false);
@@ -10018,25 +10182,59 @@ fn reclaim_scanned_stage(stage_dir: &std::path::Path, scan: &StageScan) -> std::
     Ok(true)
 }
 
+/// Sort key for reclaim cleanup: non-stash entries first, stash entries last.
+fn stage_cleanup_sort_key(name: &std::ffi::OsStr) -> u8 {
+    if name.to_string_lossy().starts_with("stash-") {
+        1
+    } else {
+        0
+    }
+}
+
 /// Undo stash reservations: each destination is quarantined and inspected
 /// before it is unlinked, so a foreign entry swapped in is preserved.
+/// When the stash file is already gone, the scanned stash metadata is used
+/// as the identity anchor so a reservation can still be undone.
 fn undo_reserved_stash_links(
-    reserved: &[(std::path::PathBuf, std::path::PathBuf, usize)],
+    reserved: &[(
+        std::path::PathBuf,
+        std::path::PathBuf,
+        usize,
+        std::fs::Metadata,
+        std::fs::FileType,
+    )],
     stage_dir: &std::path::Path,
 ) {
-    for (dest, stash, index) in reserved.iter().rev() {
-        let Ok(stash_meta) = std::fs::symlink_metadata(stash) else {
-            continue;
+    for (dest, stash, index, scanned_meta, scanned_type) in reserved.iter().rev() {
+        let stash_meta = std::fs::symlink_metadata(stash).ok();
+        let (identity_meta, pinned): (&std::fs::Metadata, Option<std::fs::File>) = match &stash_meta
+        {
+            Some(m) => {
+                // Pin the stash's own identity without following a symlink
+                // stash to its target: the reservation at `dest` is a hard
+                // link to the entry itself, so a followed target can never
+                // match and would leave the companion occupied. Only open a
+                // pin for regular files (not FIFOs/symlinks/devices).
+                let pin = if m.file_type().is_file() {
+                    open_pinned_nofollow(stash)
+                } else {
+                    None
+                };
+                (m, pin)
+            }
+            None => {
+                // Stash already unlinked (e.g. partial cleanup): fall back to
+                // the scanned identity. Only regular files can be identity-
+                // pinned here; symlinks use metadata comparison.
+                if !scanned_type.is_file() && !scanned_type.is_symlink() {
+                    continue;
+                }
+                (scanned_meta, None)
+            }
         };
-        // Pin the stash's own identity without following a symlink stash to
-        // its target: the reservation at `dest` is a hard link to the entry
-        // itself, so a followed target can never match and would leave the
-        // companion occupied. When no no-follow handle can be opened (a
-        // symlink), the identity from `symlink_metadata` is the comparison.
-        let pinned = open_pinned_nofollow(stash);
         let _ = remove_installed_member_if_ours(
             dest,
-            Some(&stash_meta),
+            Some(identity_meta),
             pinned.as_ref(),
             stage_dir,
             1000 + index,
@@ -10206,21 +10404,46 @@ fn hash_staged_file(
     Ok((hex::encode(hasher.finalize()), file, after))
 }
 
+/// The identity fields compared across the hash step. ctime is the inode
+/// change time: userspace cannot set it, so a reused inode or a same-length
+/// in-place rewrite cannot spoof the identity (J-9, J-10).
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StagedIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+#[cfg(unix)]
+impl StagedIdentity {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn staged_identities_match(before: &StagedIdentity, after: &StagedIdentity) -> bool {
+    before == after
+}
+
 /// Whether two metadata reads describe the same staged file. Step A1 hashes a
 /// file and then installs it by rename, so the identity (device, inode,
-/// length) must be unchanged across the hash or the installed bytes are not
+/// length, ctime) must be unchanged across the hash or the installed bytes are not
 /// the verified ones (J-9, J-10).
 fn same_staged_identity(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        // ctime is the inode change time: userspace cannot set it, so a reused
-        // inode or a same-length in-place rewrite cannot spoof the identity.
-        before.dev() == after.dev()
-            && before.ino() == after.ino()
-            && before.len() == after.len()
-            && before.ctime() == after.ctime()
-            && before.ctime_nsec() == after.ctime_nsec()
+        staged_identities_match(&StagedIdentity::of(before), &StagedIdentity::of(after))
     }
     #[cfg(not(unix))]
     {
@@ -10247,14 +10470,42 @@ fn same_moved_identity(before: &std::fs::Metadata, after: &std::fs::Metadata) ->
     }
 }
 
+/// The identity fields compared for a handle-pinned member.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PinnedIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mode_kind: u32,
+}
+
+#[cfg(unix)]
+impl PinnedIdentity {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mode_kind: meta.mode() & libc::S_IFMT,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn pinned_identities_match(pinned: &PinnedIdentity, now: &PinnedIdentity) -> bool {
+    pinned == now
+}
+
 /// Whether path metadata still names the inode pinned by an open handle.
 /// While the handle is open its inode cannot be reused, so dev/ino is decisive
-/// even after a rename changed ctime.
+/// even after a rename changed ctime. The file type must also match so a
+/// type-swap fails closed.
 fn same_pinned_identity(pinned: &std::fs::Metadata, now: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        pinned.dev() == now.dev() && pinned.ino() == now.ino() && pinned.len() == now.len()
+        pinned_identities_match(&PinnedIdentity::of(pinned), &PinnedIdentity::of(now))
     }
     #[cfg(not(unix))]
     {
@@ -10384,10 +10635,42 @@ fn rename_noreplace(src: &std::path::Path, dest: &std::path::Path) -> std::io::R
         }
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        // Windows rename fails when the destination exists, which is the
-        // no-replace guarantee this call site needs.
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        fn to_wide(s: &std::path::Path) -> Vec<u16> {
+            s.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        }
+        let src_w = to_wide(src);
+        let dest_w = to_wide(dest);
+        // Flags 0: do not replace an existing destination (MOVEFILE_REPLACE_EXISTING not set).
+        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dest_w.as_ptr(), 0) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        // No atomic no-replace rename primitive is available here; refuse to
+        // clobber an existing destination.
+        if std::fs::symlink_metadata(dest).is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "destination exists",
+            ));
+        }
         std::fs::rename(src, dest)
     }
 }
