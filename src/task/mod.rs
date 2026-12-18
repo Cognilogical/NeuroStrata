@@ -19641,22 +19641,23 @@ exit 0
         std::env::set_var("NEUROSTRATA_PROJECT_ROOT", non_git.path());
         let store = store_with_namespace("MyProj").await;
         let rid = crate::registry::registry_row_id("MyProj");
-        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+        let content = crate::registry::registry_content("MyProj");
+        let reg_vec = StubEmbedder.embed(&content).await.unwrap();
+        let mut metadata = crate::registry::registry_metadata(&[]);
+        metadata["project_root"] = json!(git_wt.path().to_string_lossy().to_string());
         store
             .upsert(
                 "MyProj",
                 &rid,
                 reg_vec,
                 MemoryPayload {
-                    content: "registry".to_string(),
+                    content,
                     user_id: "kenton".to_string(),
                     memory_type: "structural".to_string(),
                     agent_name: None,
                     location: String::new(),
                     location_lines: String::new(),
-                    metadata: json!({
-                        "project_root": git_wt.path().to_string_lossy().to_string()
-                    }),
+                    metadata,
                 },
             )
             .await
@@ -19743,20 +19744,23 @@ exit 0
 
         let store = store_with_namespace("MyProj").await;
         let rid = crate::registry::registry_row_id("MyProj");
-        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+        let content = crate::registry::registry_content("MyProj");
+        let reg_vec = StubEmbedder.embed(&content).await.unwrap();
+        let mut metadata = crate::registry::registry_metadata(&[]);
+        metadata["project_root"] = json!(main.to_string_lossy().to_string());
         store
             .upsert(
                 "MyProj",
                 &rid,
                 reg_vec,
                 MemoryPayload {
-                    content: "registry".to_string(),
+                    content,
                     user_id: "kenton".to_string(),
                     memory_type: "structural".to_string(),
                     agent_name: None,
                     location: String::new(),
                     location_lines: String::new(),
-                    metadata: json!({ "project_root": main.to_string_lossy().to_string() }),
+                    metadata,
                 },
             )
             .await
@@ -20268,22 +20272,23 @@ exit 0
         std::fs::create_dir_all(dir_b.path().join(".NeuroStrata")).unwrap();
         let store = store_with_namespace("MyProj").await;
         let rid = crate::registry::registry_row_id("MyProj");
-        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+        let content = crate::registry::registry_content("MyProj");
+        let reg_vec = StubEmbedder.embed(&content).await.unwrap();
+        let mut metadata = crate::registry::registry_metadata(&[]);
+        metadata["project_root"] = json!(dir_a.path().to_string_lossy().to_string());
         store
             .upsert(
                 "MyProj",
                 &rid,
                 reg_vec,
                 MemoryPayload {
-                    content: "registry".to_string(),
+                    content,
                     user_id: "kenton".to_string(),
                     memory_type: "structural".to_string(),
                     agent_name: None,
                     location: String::new(),
                     location_lines: String::new(),
-                    metadata: json!({
-                        "project_root": dir_a.path().to_string_lossy().to_string()
-                    }),
+                    metadata,
                 },
             )
             .await

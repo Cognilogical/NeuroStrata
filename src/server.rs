@@ -25815,13 +25815,39 @@ mod tests {
         assert!(!line.contains("\"id\": \"6\""), "id 6 not omitted: {line}");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn snapshot_concurrent_same_scope_does_not_duplicate_delivery() {
         let (store, ids) = store_with_six_ranked_rows("probe", false).await;
         let delivered = reported_ledger();
         let args = serde_json::json!({"namespace": "probe", "session_id": "sess-a"});
-        crate::task::set_task_delivery_after_plan_hook(|| {
-            std::thread::sleep(std::time::Duration::from_millis(150));
+        struct ReleaseSender(Option<std::sync::mpsc::Sender<()>>);
+        impl ReleaseSender {
+            fn release(&mut self) {
+                if let Some(sender) = self.0.take() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+        impl Drop for ReleaseSender {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
+        struct ClearHookOnDrop;
+        impl Drop for ClearHookOnDrop {
+            fn drop(&mut self) {
+                *crate::task::TASK_DELIVERY_AFTER_PLAN_HOOK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let _clear_hook = ClearHookOnDrop;
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut release = ReleaseSender(Some(release_tx));
+        crate::task::set_task_delivery_after_plan_hook(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
         });
         let store_a = store.clone();
         let delivered_a = delivered.clone();
@@ -25830,19 +25856,28 @@ mod tests {
             tokio::spawn(
                 async move { get_snapshot_with_delivery(args_a, store_a, delivered_a).await },
             );
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("first snapshot should reach planning");
+        let (second_started_tx, second_started_rx) = std::sync::mpsc::channel();
         let store_b = store.clone();
         let delivered_b = delivered.clone();
         let args_b = args.clone();
-        let mut second =
-            tokio::spawn(
-                async move { get_snapshot_with_delivery(args_b, store_b, delivered_b).await },
-            );
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let mut second = tokio::spawn(async move {
+            let _ = second_started_tx.send(());
+            get_snapshot_with_delivery(args_b, store_b, delivered_b).await
+        });
+        second_started_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("second snapshot should start");
+        // A wall-clock wait avoids a runtime timer that needs a free worker
+        // while the first task is blocked in the hook and the second waits.
+        std::thread::sleep(std::time::Duration::from_millis(30));
         assert!(
             !second.is_finished(),
             "second snapshot must wait while reply_turn is held across planning"
         );
+        release.release();
         let first = tokio::time::timeout(std::time::Duration::from_secs(10), &mut first)
             .await
             .expect("first snapshot should finish")
@@ -35590,6 +35625,13 @@ mod snapshot_narrow_read_tests {
                 anyhow::bail!("injected unqualified-ids read failure");
             }
             self.inner.list_unqualified_ingested(ns).await
+        }
+        async fn list_metadata_containing(
+            &self,
+            ns: &str,
+            needle: &str,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list_metadata_containing(ns, needle).await
         }
         async fn active_generations(
             &self,
