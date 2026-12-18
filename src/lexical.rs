@@ -52,6 +52,9 @@ pub(crate) fn archived_flag(metadata: &Value) -> bool {
             .map(|value| value != 0)
             .or_else(|| number.as_u64().map(|value| value != 0))
             .unwrap_or(false),
+        // Fail-closed parity with explicit retirement markers: string tombstones
+        // ("true"/"1") are treated as archived, not as live.
+        Some(Value::String(s)) => matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1"),
         _ => false,
     }
 }
@@ -294,6 +297,18 @@ const STRUCTURAL_MEMORY_TYPES: &[&str] = &[
     "action_type",
     "action_receipt",
 ];
+
+#[derive(Clone, Copy)]
+pub struct LexicalSearchRequest<'a> {
+    pub namespace: &'a str,
+    pub query_str: &'a str,
+    pub limit: usize,
+    pub include_tasks: bool,
+    pub include_archived: bool,
+    pub as_of: Option<i64>,
+    pub active_generations: Option<&'a std::collections::HashSet<u64>>,
+    pub include_code_ast: bool,
+}
 
 pub struct TantivyLexicalIndex {
     pub index: Index,
@@ -751,16 +766,16 @@ impl TantivyLexicalIndex {
         include_archived: bool,
         as_of: Option<i64>,
     ) -> Result<Vec<TantivyHit>> {
-        self.search_with_active_generations(
+        self.search_with_active_generations(LexicalSearchRequest {
             namespace,
             query_str,
             limit,
             include_tasks,
             include_archived,
             as_of,
-            None,
-            true,
-        )
+            active_generations: None,
+            include_code_ast: true,
+        })
     }
 
     /// Search, optionally restricting generation-scoped rows to the active
@@ -772,15 +787,18 @@ impl TantivyLexicalIndex {
     /// depth, exactly like the namespace/archive/validity filters.
     pub fn search_with_active_generations(
         &self,
-        namespace: &str,
-        query_str: &str,
-        limit: usize,
-        include_tasks: bool,
-        include_archived: bool,
-        as_of: Option<i64>,
-        active_generations: Option<&std::collections::HashSet<u64>>,
-        include_code_ast: bool,
+        req: LexicalSearchRequest<'_>,
     ) -> Result<Vec<TantivyHit>> {
+        let LexicalSearchRequest {
+            namespace,
+            query_str,
+            limit,
+            include_tasks,
+            include_archived,
+            as_of,
+            active_generations,
+            include_code_ast,
+        } = req;
         if self.dirty.load(Ordering::SeqCst) {
             self.reader.reload()?;
             self.dirty.store(false, Ordering::SeqCst);
@@ -1755,16 +1773,16 @@ mod tests {
         .unwrap();
 
         let with_code = idx
-            .search_with_active_generations(
-                "ns",
-                "hybridtokenneedle",
-                10,
-                true,
-                true,
-                None,
-                None,
-                true,
-            )
+            .search_with_active_generations(LexicalSearchRequest {
+                namespace: "ns",
+                query_str: "hybridtokenneedle",
+                limit: 10,
+                include_tasks: true,
+                include_archived: true,
+                as_of: None,
+                active_generations: None,
+                include_code_ast: true,
+            })
             .unwrap();
         let with_ids: std::collections::BTreeSet<String> =
             with_code.iter().map(|h| h.id.clone()).collect();
@@ -1773,16 +1791,16 @@ mod tests {
         assert!(with_ids.contains("rule-row"));
 
         let without_code = idx
-            .search_with_active_generations(
-                "ns",
-                "hybridtokenneedle",
-                10,
-                true,
-                true,
-                None,
-                None,
-                false,
-            )
+            .search_with_active_generations(LexicalSearchRequest {
+                namespace: "ns",
+                query_str: "hybridtokenneedle",
+                limit: 10,
+                include_tasks: true,
+                include_archived: true,
+                as_of: None,
+                active_generations: None,
+                include_code_ast: false,
+            })
             .unwrap();
         let without_ids: std::collections::BTreeSet<String> =
             without_code.iter().map(|h| h.id.clone()).collect();
@@ -1838,16 +1856,16 @@ mod tests {
 
         let active = std::collections::HashSet::from([3_u64]);
         let hits = idx
-            .search_with_active_generations(
-                "ns",
-                "sharedtoken",
-                2,
-                true,
-                true,
-                None,
-                Some(&active),
-                true,
-            )
+            .search_with_active_generations(LexicalSearchRequest {
+                namespace: "ns",
+                query_str: "sharedtoken",
+                limit: 2,
+                include_tasks: true,
+                include_archived: true,
+                as_of: None,
+                active_generations: Some(&active),
+                include_code_ast: true,
+            })
             .unwrap();
         assert!(
             hits.iter().any(|h| h.id == "t::3::keep"),

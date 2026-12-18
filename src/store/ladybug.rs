@@ -13778,16 +13778,16 @@ impl LadybugStore {
                     .read()
                     .unwrap_or_else(|e| e.into_inner());
                 let idx = guard.as_ref().expect("tantivy open");
-                idx.search_with_active_generations(
+                idx.search_with_active_generations(crate::lexical::LexicalSearchRequest {
                     namespace,
-                    query,
-                    fetch,
+                    query_str: query,
+                    limit: fetch,
                     include_tasks,
                     include_archived,
-                    None,
-                    active_set.as_ref(),
+                    as_of: None,
+                    active_generations: active_set.as_ref(),
                     include_code_ast,
-                )?
+                })?
             };
             let fetched = hits.len();
             // The caller's cursor skips candidates an earlier page already
