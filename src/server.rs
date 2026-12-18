@@ -6660,9 +6660,7 @@ async fn handle_add_memory(
                                 .await
                             {
                                 MatchedRow::Unnamed => RETIRE_ADVICE.to_string(),
-                                MatchedRow::Unread => format!(
-                                    " The stored memory it matched could not be read, so it is not named.{RETIRE_ADVICE}"
-                                ),
+                                MatchedRow::Unread => " The stored memory it matched could not be read, so it is not named. Nothing was stored; save it again later.".to_string(),
                                 MatchedRow::Retirable => format!(
                                     " It judged this a duplicate of stored memory {}.{RETIRE_ADVICE}",
                                     hint.candidate_id
@@ -6785,6 +6783,15 @@ async fn handle_add_memory(
                         MatchedRow::Unread => msg.push_str(
                             "\nThe duplicate check judged this close to a stored memory that could not be read, so it is not named.",
                         ),
+                        // Two failed attempts are two episodes, not two copies.
+                        MatchedRow::Kept(_)
+                            if crate::attempt::is_failed_attempt(&payload.metadata) =>
+                        {
+                            msg.push_str(&format!(
+                                "\nThe duplicate check judged this close to stored memory {}. Both record failed attempts; keep both unless they are the same episode.",
+                                hint.candidate_id
+                            ))
+                        }
                         MatchedRow::Retirable => msg.push_str(&format!(
                             "\nThe duplicate check judged this close to stored memory {}. Read it; if it says the same, keep one of the two.",
                             hint.candidate_id
@@ -12704,7 +12711,8 @@ async fn handle_supersede_memory(
     // the other order would leave the rule retired with no successor.
     let similar_query_vectors = [vector.clone(), old_vector.clone()];
     let similar_scope = dedup_scope(&new_payload);
-    let old_is_task = old_payload.memory_type == "task";
+    let nothing_to_merge = old_payload.memory_type == "task"
+        || crate::attempt::is_failed_attempt(&new_payload.metadata);
     let old_memory_type = old_payload.memory_type.clone();
     let replacement_report = match store.upsert(namespace, &new_id, vector, new_payload).await {
         Ok(report) => report,
@@ -12812,8 +12820,9 @@ async fn handle_supersede_memory(
 
     // Looked up after both writes, so the store's own live-row filter already
     // drops the retired original; both ids are still excluded by name. A task
-    // is work, not a claim, so there is nothing for it to duplicate.
-    let similar = if old_is_task {
+    // is work and a failed attempt is one episode, not a claim, so there is
+    // nothing for either to duplicate.
+    let similar = if nothing_to_merge {
         (Vec::new(), None)
     } else {
         // Both texts are queried: stale copies sit near the old wording, and a
@@ -12967,6 +12976,9 @@ async fn nearest_live_claims(
     let mut lookup_error = None;
     for vector in vectors {
         let mut limit = NEAREST_CLAIMS_POOL;
+        // Each read replaces the one before it: a row retired or restricted
+        // between two reads is not listed from the older one.
+        let mut page: Vec<crate::traits::RawDistanceCandidate> = Vec::new();
         loop {
             let found = store
                 .nearest_by_raw_distance(
@@ -12978,31 +12990,29 @@ async fn nearest_live_claims(
                     },
                 )
                 .await;
-            let rows = match found {
-                Ok(rows) => rows,
+            match found {
+                Ok(rows) => page = rows,
                 Err(e) => {
                     lookup_error = Some(e.to_string());
                     break;
                 }
-            };
+            }
             // A short page proves nothing: the store drops retired, archived
             // and ingested rows after its SQL cap, so only the cap stops this.
-            let enough = rows.iter().filter(|c| eligible(c)).count() >= NEAREST_CLAIMS_LISTED;
-            for c in rows {
-                match candidates.iter_mut().find(|seen| seen.id == c.id) {
-                    // The later read is the fresher row: its visible_to and
-                    // text are the ones checked and shown.
-                    Some(seen) => {
-                        seen.raw_distance = seen.raw_distance.min(c.raw_distance);
-                        seen.payload = c.payload;
-                    }
-                    None => candidates.push(c),
-                }
-            }
+            let enough = page.iter().filter(|c| eligible(c)).count() >= NEAREST_CLAIMS_LISTED;
             if enough || limit >= NEAREST_CLAIMS_POOL_MAX {
                 break;
             }
             limit = (limit * 5).min(NEAREST_CLAIMS_POOL_MAX);
+        }
+        for c in page {
+            match candidates.iter_mut().find(|seen| seen.id == c.id) {
+                Some(seen) => {
+                    seen.raw_distance = seen.raw_distance.min(c.raw_distance);
+                    seen.payload = c.payload;
+                }
+                None => candidates.push(c),
+            }
         }
     }
     let mut nearest: Vec<crate::traits::RawDistanceCandidate> =
@@ -23972,6 +23982,97 @@ mod tests {
         assert!(reply.starts_with("Successfully added memory"), "{}", reply);
         assert!(!reply.contains("similar_memories"), "got {}", reply);
         assert!(!reply.contains("keep one row"), "got {}", reply);
+    }
+
+    /// Correcting a failed attempt lists nothing either: the reply must not
+    /// ask the agent to retire a live rule beside it.
+    #[tokio::test]
+    async fn supersede_of_a_failed_attempt_lists_no_rules_to_merge_with() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let attempt = seed_rule(
+            &store,
+            "probe",
+            "always use podman now",
+            serde_json::json!({ "attempt": {
+                "approach": "build with docker",
+                "outcome": "failed",
+                "failure_mode": "no daemon",
+                "context": "ci",
+            }}),
+        )
+        .await;
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": attempt, "namespace": "probe", "content": "always use podman!" }),
+            Arc::new(StubEmbedder),
+            store,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Superseded"), "got {}", reply);
+        assert!(reply.ends_with("\nsimilar_memories: []"), "got {}", reply);
+    }
+
+    /// A model that matches one failed attempt with another does not get the
+    /// new episode archived.
+    #[tokio::test]
+    async fn add_memory_keeps_both_failed_attempts_a_judgment_model_matched() {
+        let attempt = serde_json::json!({ "attempt": {
+            "approach": "build with docker",
+            "outcome": "failed",
+            "failure_mode": "no daemon",
+            "context": "ci",
+        }});
+        let (store, _) = store_with_one_rule("probe").await;
+        let stored = seed_rule(&store, "probe", "always use podman now", attempt.clone()).await;
+        let reply = handle_add_memory(
+            serde_json::json!({
+                "content": "always use podman!",
+                "namespace": "probe",
+                "memory_type": "fact",
+                "metadata": attempt,
+            }),
+            Arc::new(StubEmbedder),
+            store,
+            Some(first_is_duplicate_checker(None)),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Successfully added memory"), "{}", reply);
+        assert!(
+            reply.contains(&format!(
+                "stored memory {stored}. Both record failed attempts"
+            )),
+            "got {}",
+            reply
+        );
+        assert!(
+            !reply.contains("neurostrata_archive_memory"),
+            "got {}",
+            reply
+        );
+    }
+
+    /// A blocked write whose matched row could not be read may have hit a
+    /// protected row, so it gives no advice to retire one.
+    #[tokio::test]
+    async fn add_memory_blocked_on_an_unreadable_row_gives_no_retirement_advice() {
+        let (store, id) = failing_store(Some(Vec::new()), true).await;
+        let reply = handle_add_memory(
+            serde_json::json!({ "content": "always use podman!", "namespace": "probe", "memory_type": "rule" }),
+            Arc::new(StubEmbedder),
+            store,
+            Some(first_is_duplicate_checker(Some("mode=gating"))),
+            quiet_bus(),
+        )
+        .await;
+        assert!(
+            reply.starts_with("Blocked by promoted model. "),
+            "{}",
+            reply
+        );
+        assert!(reply.contains("could not be read"), "got {}", reply);
+        assert!(!reply.contains("archive"), "got {}", reply);
+        assert!(!reply.contains(&id), "got {}", reply);
     }
 
     /// When the matched row cannot be read, the reply says so instead of
