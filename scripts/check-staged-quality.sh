@@ -36,6 +36,125 @@ classify_shebang() {
     printf ''
 }
 
+warn_staged_quality() {
+    echo "warning: $*" >&2
+}
+
+sha256_hex() {
+    local input="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s' "$input" | sha256sum | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        printf '%s' "$input" | shasum -a 256 | awk '{print $1}'
+    else
+        printf '%s' "$input" | cksum | awk '{print $1}'
+    fi
+}
+
+canonicalize_path_lexical() {
+    local path="$1"
+    if [ -d "$path" ]; then
+        (cd "$path" && pwd -P)
+        return 0
+    fi
+    local cur="$path"
+    local suffix=""
+    while :; do
+        if [ -d "$cur" ]; then
+            local canon
+            canon=$(cd "$cur" && pwd -P)
+            if [ -n "$suffix" ]; then
+                printf '%s/%s\n' "${canon%/}" "$suffix"
+            else
+                printf '%s\n' "$canon"
+            fi
+            return 0
+        fi
+        if [ "$cur" = "/" ] || [ "$cur" = "." ]; then
+            break
+        fi
+        local base parent
+        base=$(basename "$cur")
+        parent=$(dirname "$cur")
+        if [ "$parent" = "$cur" ]; then
+            break
+        fi
+        if [ -n "$suffix" ]; then
+            suffix="$base/$suffix"
+        else
+            suffix="$base"
+        fi
+        cur="$parent"
+    done
+    return 1
+}
+
+resolve_staged_quality_cache() {
+    STAGED_CACHE_MODE="ephemeral"
+    STAGED_CACHE_DIR=""
+    STAGED_CACHE_KEY=""
+
+    if [ "${NEUROSTRATA_STAGED_QUALITY_NO_CACHE:-}" = "1" ]; then
+        return 0
+    fi
+    if ! command -v flock >/dev/null 2>&1; then
+        warn_staged_quality "flock unavailable; staged-quality persistent cache disabled for this run, using ephemeral workspace"
+        return 0
+    fi
+
+    local raw="${NEUROSTRATA_STAGED_QUALITY_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/neurostrata/staged-quality}"
+    case "$raw" in
+        /*) ;;
+        *) raw="$ROOT/$raw" ;;
+    esac
+
+    local repo_real cache_real
+    repo_real=$(cd "$ROOT" && pwd -P)
+    if ! cache_real=$(canonicalize_path_lexical "$raw"); then
+        warn_staged_quality "cannot resolve staged-quality cache root '$raw'; falling back to ephemeral staged-quality workspace"
+        return 0
+    fi
+    case "$cache_real" in
+        "$repo_real"|"$repo_real"/*)
+            warn_staged_quality "staged-quality cache root '$cache_real' is inside repository '$repo_real'; falling back to ephemeral staged-quality workspace"
+            return 0
+            ;;
+    esac
+
+    if ! mkdir -p "$raw" 2>/dev/null; then
+        warn_staged_quality "cannot create staged-quality cache root '$raw'; falling back to ephemeral staged-quality workspace"
+        return 0
+    fi
+    if [ ! -w "$raw" ]; then
+        warn_staged_quality "staged-quality cache root '$raw' is not writable; falling back to ephemeral staged-quality workspace"
+        return 0
+    fi
+
+    local git_dir
+    if ! git_dir=$(git rev-parse --absolute-git-dir 2>/dev/null); then
+        if ! git_dir=$(git rev-parse --git-dir 2>/dev/null); then
+            warn_staged_quality "cannot resolve git dir for staged-quality cache key; falling back to ephemeral staged-quality workspace"
+            return 0
+        fi
+    fi
+    case "$git_dir" in
+        /*) ;;
+        *) git_dir="$ROOT/$git_dir" ;;
+    esac
+    if [ -d "$git_dir" ]; then
+        git_dir=$(cd "$git_dir" && pwd -P)
+    else
+        if ! git_dir=$(canonicalize_path_lexical "$git_dir"); then
+            warn_staged_quality "cannot canonicalize git dir for staged-quality cache key; falling back to ephemeral staged-quality workspace"
+            return 0
+        fi
+    fi
+
+    STAGED_CACHE_MODE="cached"
+    STAGED_CACHE_DIR="$raw"
+    STAGED_CACHE_KEY=$(sha256_hex "$git_dir")
+}
+
 # ── Staged paths (NUL-delimited; exclude .NeuroStrata/, deleted, unstaged-only) ─
 STAGED_LIST="$(mktemp "${TMPDIR:-/tmp}/staged-quality-list.XXXXXX")"
 # shellcheck disable=SC2154  # rc is assigned by the trap trigger ($?)
@@ -56,12 +175,53 @@ while IFS= read -r -d '' file; do
 done < "$STAGED_LIST"
 
 CHECK_ROOT="$ROOT"
+STAGED_TMPDIR=""
+STAGED_CACHE_MODE="ephemeral"
+STAGED_CACHE_DIR=""
+STAGED_CACHE_KEY=""
+CLIPPY_TARGET_DIR=""
 if [ ${#StagedFiles[@]} -gt 0 ]; then
-    tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/staged-quality.XXXXXX")
+    STAGED_TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/staged-quality.XXXXXX")
     # shellcheck disable=SC2154  # rc is assigned inside the trap itself
-    trap 'rc=$?; trap - EXIT; rm -f "$STAGED_LIST"; rm -rf "$tmpdir"; exit "$rc"' EXIT
-    CHECK_ROOT="$tmpdir/tree"
-    mkdir -p "$CHECK_ROOT"
+    trap 'rc=$?; trap - EXIT; rm -f "$STAGED_LIST"; rm -rf "$STAGED_TMPDIR"; exit "$rc"' EXIT
+
+    resolve_staged_quality_cache
+    if [ "$STAGED_CACHE_MODE" = "cached" ]; then
+        STAGED_CACHE_WORKDIR="$STAGED_CACHE_DIR/$STAGED_CACHE_KEY"
+        if ! mkdir -p "$STAGED_CACHE_WORKDIR" 2>/dev/null; then
+            warn_staged_quality "cannot create staged-quality cache dir '$STAGED_CACHE_WORKDIR'; falling back to ephemeral staged-quality workspace"
+            STAGED_CACHE_MODE="ephemeral"
+        else
+            if exec {STAGED_CACHE_LOCK_FD}>"$STAGED_CACHE_WORKDIR/lock"; then
+                if ! flock -x "$STAGED_CACHE_LOCK_FD"; then
+                    warn_staged_quality "cannot lock staged-quality cache '$STAGED_CACHE_WORKDIR/lock'; falling back to ephemeral staged-quality workspace"
+                    exec {STAGED_CACHE_LOCK_FD}>&- 2>/dev/null || true
+                    STAGED_CACHE_MODE="ephemeral"
+                fi
+            else
+                warn_staged_quality "cannot open staged-quality cache lock '$STAGED_CACHE_WORKDIR/lock'; falling back to ephemeral staged-quality workspace"
+                STAGED_CACHE_MODE="ephemeral"
+            fi
+        fi
+    fi
+
+    if [ "$STAGED_CACHE_MODE" = "cached" ]; then
+        CHECK_ROOT="$STAGED_CACHE_WORKDIR/tree"
+        CLIPPY_TARGET_DIR="$STAGED_CACHE_WORKDIR/target"
+        rm -rf "$CHECK_ROOT"
+        if ! mkdir -p "$CHECK_ROOT" "$CLIPPY_TARGET_DIR"; then
+            warn_staged_quality "cannot prepare staged-quality cache workspace '$STAGED_CACHE_WORKDIR'; falling back to ephemeral staged-quality workspace"
+            CHECK_ROOT="$STAGED_TMPDIR/tree"
+            CLIPPY_TARGET_DIR="$STAGED_TMPDIR/clippy-target"
+            mkdir -p "$CHECK_ROOT" "$CLIPPY_TARGET_DIR"
+            STAGED_CACHE_MODE="ephemeral"
+        fi
+    else
+        CHECK_ROOT="$STAGED_TMPDIR/tree"
+        CLIPPY_TARGET_DIR="$STAGED_TMPDIR/clippy-target"
+        mkdir -p "$CHECK_ROOT" "$CLIPPY_TARGET_DIR"
+    fi
+
     if ! git checkout-index --all --prefix="$CHECK_ROOT/"; then
         echo "error: could not materialize staged content" >&2
         exit 1
@@ -165,9 +325,9 @@ if [ ${#ClippyStaged[@]} -gt 0 ]; then
         missing_tool cargo "install the Rust toolchain via https://rustup.rs"
     fi
 
-    clippy_stderr="$tmpdir/clippy-stderr.log"
-    filter_stderr="$tmpdir/filter-stderr.log"
-    clippy_target_dir="$tmpdir/clippy-target"
+    clippy_stderr="$STAGED_TMPDIR/clippy-stderr.log"
+    filter_stderr="$STAGED_TMPDIR/filter-stderr.log"
+    clippy_target_dir="$CLIPPY_TARGET_DIR"
     mkdir -p "$clippy_target_dir"
 
     # node must be available for the filter step — this produces a setup
