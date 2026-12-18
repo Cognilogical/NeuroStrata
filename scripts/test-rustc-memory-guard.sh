@@ -345,6 +345,66 @@ EOF
     return 0
 }
 
+# Test: configured slots=3 allows three concurrent rustc processes
+test_configured_slots_three_allows_three() {
+    local tmpdir lockdir fakec active_log max_active current line pid1 pid2 pid3 pid4
+    tmpdir=$(mktemp -d -p /var/tmp)
+    lockdir="$tmpdir/locks"
+    mkdir -p "$lockdir"
+    active_log="$tmpdir/active.log"
+    fakec="$tmpdir/fake-rustc"
+    cat > "$fakec" <<EOF
+#!/usr/bin/env bash
+echo "\$\$ START" >> "$active_log"
+sleep 2
+echo "\$\$ END" >> "$active_log"
+exit 0
+EOF
+    chmod +x "$fakec"
+    NEUROSTRATA_RUSTC_SLOTS=3 NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" bash "$WRAPPER_PATH" "$fakec" & pid1=$!
+    NEUROSTRATA_RUSTC_SLOTS=3 NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" bash "$WRAPPER_PATH" "$fakec" & pid2=$!
+    NEUROSTRATA_RUSTC_SLOTS=3 NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" bash "$WRAPPER_PATH" "$fakec" & pid3=$!
+    NEUROSTRATA_RUSTC_SLOTS=3 NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" bash "$WRAPPER_PATH" "$fakec" & pid4=$!
+    wait "$pid1" "$pid2" "$pid3" "$pid4"
+    max_active=0; current=0
+    while IFS= read -r line; do
+        if [[ "$line" == *" START" ]]; then current=$((current + 1)); [ "$current" -gt "$max_active" ] && max_active=$current
+        elif [[ "$line" == *" END" ]]; then current=$((current - 1)); fi
+    done < "$active_log"
+    [ "$max_active" -eq 3 ] || { echo "Expected max active 3, got $max_active"; cat "$active_log"; rm -rf "$tmpdir"; return 1; }
+    rm -rf "$tmpdir"
+    return 0
+}
+
+# Test: invalid slots fail closed before invoking compiler or touching lock dir
+test_invalid_slots_fail_closed() {
+    local tmpdir lockdir fakec out exit_code bad
+    tmpdir=$(mktemp -d -p /var/tmp)
+    lockdir="$tmpdir/locks"
+    fakec="$tmpdir/fake-rustc"
+    cat > "$fakec" <<'EOF'
+#!/usr/bin/env bash
+echo "fake compiler invoked" >&2
+exit 0
+EOF
+    chmod +x "$fakec"
+    for bad in 0 -1 abc 1.5 17 ""; do
+        rm -rf "$lockdir"
+        set +e
+        out=$(NEUROSTRATA_RUSTC_SLOTS="$bad" NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" bash "$WRAPPER_PATH" "$fakec" 2>&1)
+        exit_code=$?
+        set -e
+        [ "$exit_code" -ne 0 ] || { echo "Expected nonzero for invalid slots '$bad'"; echo "$out"; rm -rf "$tmpdir"; return 1; }
+        [[ "$out" != *"fake compiler invoked"* ]] || { echo "compiler invoked for invalid slots '$bad'"; rm -rf "$tmpdir"; return 1; }
+        [[ "$out" == *"NEUROSTRATA_RUSTC_SLOTS"* ]] || { echo "diagnostic missing var name for '$bad': $out"; rm -rf "$tmpdir"; return 1; }
+        [[ "$out" == *"$bad"* ]] || { echo "diagnostic missing bad value for '$bad': $out"; rm -rf "$tmpdir"; return 1; }
+        [[ "$out" == *"1..=16"* ]] || { echo "diagnostic missing range for '$bad': $out"; rm -rf "$tmpdir"; return 1; }
+        [ ! -e "$lockdir" ] || { echo "lock dir touched for invalid slots '$bad'"; rm -rf "$tmpdir"; return 1; }
+    done
+    rm -rf "$tmpdir"
+    return 0
+}
+
 # Test 9: terminating the wrapper also reaps the compiler's descendants, so a
 # linker or other child cannot outlive the slot and keep consuming memory.
 test_termination_reaps_descendants() {
@@ -389,6 +449,8 @@ EOF
 }
 
 run_test "Empty invocation fails" test_empty_invocation_fails
+run_test "Configured slots allow three" test_configured_slots_three_allows_three
+run_test "Invalid slots fail closed" test_invalid_slots_fail_closed
 run_test "Argument preservation and exit code" test_argument_preservation_and_exit_code
 run_test "Concurrent limit two" test_concurrent_limit_two
 run_test "Termination releases both slots" test_termination_releases_both_slots
