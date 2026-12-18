@@ -1640,6 +1640,14 @@ impl IngestWatchService {
                         if let Some(runtime) = state.roots.get_mut(&key) {
                             runtime.watch_active = true;
                         }
+                        // Re-adding the ancestor watch can reset or drop
+                        // watches inherited by registered descendants, just
+                        // as removing it did on the forward path. The
+                        // rollback is only complete once they are re-armed;
+                        // a refused descendant stays inactive so
+                        // `ensure_runtime` retries it, and the original
+                        // persist error is still what the caller sees.
+                        self.rearm_nested_roots(&mut state, &canonical);
                     }
                     Err(reactivate_err) => {
                         // The watch is gone, so a true flag would make status
@@ -3403,6 +3411,66 @@ mod tests {
         }
     }
 
+    // Source that models a recursive-watch backend: arming a root supersedes
+    // inherited descendant watches, unwatching it drops them, and a descendant
+    // re-arm can be refused on demand. `armed` is the backend's real watch set,
+    // so a `watch_active` flag that disagrees with it is a lie a test can see.
+    struct NestedRearmSource {
+        inner: TestEventSource,
+        armed: Arc<Mutex<HashSet<PathBuf>>>,
+        watch_calls: Arc<Mutex<Vec<PathBuf>>>,
+        refuse_rearm: Arc<Mutex<Option<PathBuf>>>,
+    }
+
+    impl NestedRearmSource {
+        fn new(
+            armed: Arc<Mutex<HashSet<PathBuf>>>,
+            watch_calls: Arc<Mutex<Vec<PathBuf>>>,
+            refuse_rearm: Arc<Mutex<Option<PathBuf>>>,
+        ) -> Self {
+            Self {
+                inner: TestEventSource::channel(),
+                armed,
+                watch_calls,
+                refuse_rearm,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl WatchEventSource for NestedRearmSource {
+        async fn recv(&self) -> Option<WatchEvent> {
+            self.inner.recv().await
+        }
+
+        fn watch_root(&self, root: &Path) -> Result<(), String> {
+            self.watch_calls.lock().unwrap().push(root.to_path_buf());
+            let mut armed = self.armed.lock().unwrap();
+            // A descendant re-arm while its ancestor is armed is the rollback
+            // path: the forward path re-arms only after unwatching the
+            // ancestor.
+            let restoring_ancestor = armed
+                .iter()
+                .any(|held| held != root && root.starts_with(held));
+            if restoring_ancestor && self.refuse_rearm.lock().unwrap().as_deref() == Some(root) {
+                return Err("nested re-arm refused by test".to_string());
+            }
+            // A recursive watch supersedes inherited descendant watches.
+            armed.retain(|held| held == root || !held.starts_with(root));
+            armed.insert(root.to_path_buf());
+            Ok(())
+        }
+
+        fn unwatch_root(&self, root: &Path) -> Result<(), String> {
+            // Removing a recursive ancestor watch removes its descendants too.
+            self.armed
+                .lock()
+                .unwrap()
+                .retain(|held| !held.starts_with(root));
+            Ok(())
+        }
+    }
+
     // Store whose next save fails once, modelling a transient registry write
     // error during unregister.
     struct FailOnceStore {
@@ -4832,6 +4900,129 @@ mod tests {
 
         assert!(service.unregister("NeuroStrata", &inner).unwrap());
         assert!(service.store.load().unwrap().is_empty());
+    }
+
+    /// A persist failure after the ancestor unwatch rolls the ancestor watch
+    /// back, and re-adding it resets inherited descendant watches. The
+    /// rollback must therefore re-arm registered descendants too: flipping
+    /// only the ancestor flag would leave a descendant unwatched while status
+    /// claims it is active.
+    #[tokio::test]
+    async fn unregister_persist_failure_rollback_rearms_nested_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dunce::canonicalize(dir.path()).unwrap();
+        let inner = outer.join("nested");
+        std::fs::create_dir_all(&inner).unwrap();
+        let inner = dunce::canonicalize(&inner).unwrap();
+        let armed = Arc::new(Mutex::new(HashSet::new()));
+        let watch_calls = Arc::new(Mutex::new(Vec::new()));
+        let refuse_rearm = Arc::new(Mutex::new(None));
+        let store = Arc::new(FailOnceStore {
+            inner: store_for(&dir),
+            fail_next_save: Mutex::new(false),
+        });
+        let service = IngestWatchService::new(
+            Box::new(NestedRearmSource::new(
+                armed.clone(),
+                watch_calls.clone(),
+                refuse_rearm.clone(),
+            )),
+            store.clone(),
+            Arc::new(NoopTrigger),
+            outer.clone(),
+            Vec::new(),
+        );
+        service.register("NeuroStrata", &outer).unwrap();
+        service.register("NeuroStrata", &inner).unwrap();
+        watch_calls.lock().unwrap().clear();
+        *store.fail_next_save.lock().unwrap() = true;
+
+        let err = service
+            .unregister("NeuroStrata", &outer)
+            .expect_err("persist failure must surface");
+        assert!(
+            err.to_string().contains("injected registry save failure"),
+            "{err}"
+        );
+
+        let calls = watch_calls.lock().unwrap().clone();
+        assert!(
+            calls.iter().filter(|path| *path == &inner).count() >= 1,
+            "the rollback must re-arm the nested root: {calls:?}"
+        );
+        assert!(
+            armed.lock().unwrap().contains(&inner),
+            "the backend must really hold the descendant watch after rollback"
+        );
+        let state = service.lock_state().unwrap();
+        assert!(state.roots[&root_key(&outer)].watch_active);
+        assert!(
+            state.roots[&root_key(&inner)].watch_active,
+            "a re-armed descendant must be reported active"
+        );
+        drop(state);
+        assert_eq!(service.store.load().unwrap().len(), 2);
+    }
+
+    /// The rollback's descendant re-arm can itself be refused. The descendant
+    /// must then be left inactive so `ensure_runtime` retries it, and the
+    /// caller still sees the original persist error.
+    #[tokio::test]
+    async fn unregister_persist_failure_rollback_marks_nested_root_inactive_when_rearm_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dunce::canonicalize(dir.path()).unwrap();
+        let inner = outer.join("nested");
+        std::fs::create_dir_all(&inner).unwrap();
+        let inner = dunce::canonicalize(&inner).unwrap();
+        let armed = Arc::new(Mutex::new(HashSet::new()));
+        let watch_calls = Arc::new(Mutex::new(Vec::new()));
+        let refuse_rearm = Arc::new(Mutex::new(None));
+        let store = Arc::new(FailOnceStore {
+            inner: store_for(&dir),
+            fail_next_save: Mutex::new(false),
+        });
+        let service = IngestWatchService::new(
+            Box::new(NestedRearmSource::new(
+                armed.clone(),
+                watch_calls.clone(),
+                refuse_rearm.clone(),
+            )),
+            store.clone(),
+            Arc::new(NoopTrigger),
+            outer.clone(),
+            Vec::new(),
+        );
+        service.register("NeuroStrata", &outer).unwrap();
+        service.register("NeuroStrata", &inner).unwrap();
+        *store.fail_next_save.lock().unwrap() = true;
+        *refuse_rearm.lock().unwrap() = Some(inner.clone());
+
+        let err = service
+            .unregister("NeuroStrata", &outer)
+            .expect_err("persist failure must surface");
+        assert!(
+            err.to_string().contains("injected registry save failure"),
+            "the original persist error must win: {err}"
+        );
+
+        let state = service.lock_state().unwrap();
+        assert!(state.roots[&root_key(&outer)].watch_active);
+        assert!(
+            !state.roots[&root_key(&inner)].watch_active,
+            "a refused re-arm must not be reported active"
+        );
+        drop(state);
+        assert!(!armed.lock().unwrap().contains(&inner));
+
+        // The inactive flag is the retry: a later ensure_runtime re-arms it.
+        *refuse_rearm.lock().unwrap() = None;
+        service.ensure_runtime("NeuroStrata", &inner).unwrap();
+        assert!(service
+            .status(None)
+            .roots
+            .iter()
+            .all(|root| root.watch_active));
+        assert!(armed.lock().unwrap().contains(&inner));
     }
 
     /// P3: re-arming nested roots is only valid once the ancestor watch is
