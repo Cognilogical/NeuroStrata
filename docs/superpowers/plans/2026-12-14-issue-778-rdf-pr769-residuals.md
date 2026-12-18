@@ -1,6 +1,6 @@
 # Issue #778 RDF/Judgment PR #769 Residuals Implementation Plan
 
-> **For agentic workers:** execute task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
+> **For agentic workers:** execute task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Close the surviving PR #769 P2 findings (F-P2-1..F-P2-10, F-P2-12) on current main without weakening any fail-closed behaviour.
 **Architecture:** Small, surgical changes in `src/judgment/laya_onnx.rs`, `src/rdf/reasoning.rs`, `src/rdf/ontology.rs`, `src/rdf/taxonomy.rs`, and one addendum to the shipped PR-D spec. Each task starts with a discriminating failing test.
