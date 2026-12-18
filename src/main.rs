@@ -5195,6 +5195,151 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn dead_stage_reclaim_preserves_sole_copy_when_stash_missing_before_undo() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-missing-stash-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"only-copy").unwrap();
+        std::fs::write(stage.join("member-0"), b"staged").unwrap();
+        let wal0 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+
+        let stash0 = stage.join("stash-0");
+        restore_commit_hook::arm(&stage, move |phase, _pos, path| {
+            if phase == "reclaim_before_unlink" && path == stash0.as_path() {
+                // Simulate crash window: stash already gone, then validation fails.
+                std::fs::remove_file(path).unwrap();
+            }
+        });
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        restore_commit_hook::disarm(&stage);
+
+        assert!(!reclaimed, "missing stash must fail closed");
+        assert_eq!(
+            std::fs::read(&wal0).unwrap(),
+            b"only-copy",
+            "destination hard link is the sole remaining copy and must be preserved"
+        );
+        assert!(
+            !stage.join("stash-0").exists(),
+            "stash was already gone in the simulated crash window"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_preserves_all_companions_when_multi_stash_missing_before_undo() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-multi-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"copy-0").unwrap();
+        std::fs::write(stage.join("stash-1"), b"copy-1").unwrap();
+        std::fs::write(stage.join("member-0"), b"staged").unwrap();
+        let wal0 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+        let wal1 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[1]);
+            std::path::PathBuf::from(os)
+        };
+
+        let stash_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        restore_commit_hook::arm(&stage, move |phase, _pos, path| {
+            if phase != "reclaim_before_unlink" {
+                return;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.starts_with("stash-") {
+                return;
+            }
+            let seen = stash_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if seen == 1 {
+                // First stash was already unlinked by normal cleanup; delete the
+                // second stash to force the missing-stash undo path with both gone.
+                let _ = std::fs::remove_file(path);
+            }
+        });
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        restore_commit_hook::disarm(&stage);
+
+        assert!(!reclaimed, "missing stash must fail closed");
+        assert_eq!(
+            std::fs::read(&wal0).unwrap(),
+            b"copy-0",
+            "stash-0 sole copy preserved"
+        );
+        assert_eq!(
+            std::fs::read(&wal1).unwrap(),
+            b"copy-1",
+            "stash-1 sole copy preserved"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_preserves_foreign_dest_when_stash_missing_before_undo() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-foreign-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"only-copy").unwrap();
+        std::fs::write(stage.join("member-0"), b"staged").unwrap();
+        let wal0 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+
+        let stash0 = stage.join("stash-0");
+        let foreign = wal0.clone();
+        restore_commit_hook::arm(&stage, move |phase, _pos, path| {
+            if phase == "reclaim_before_unlink" && path == stash0.as_path() {
+                // Replace destination with foreign content, then remove stash so
+                // undo takes the missing-stash path.
+                std::fs::remove_file(&foreign).unwrap();
+                std::fs::write(&foreign, b"foreign").unwrap();
+                std::fs::remove_file(path).unwrap();
+            }
+        });
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        restore_commit_hook::disarm(&stage);
+
+        assert!(!reclaimed, "missing stash must fail closed");
+        assert_eq!(
+            std::fs::read(&wal0).unwrap(),
+            b"foreign",
+            "foreign destination must never be overwritten or deleted"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn dead_stage_reclaim_never_deletes_an_entry_planted_after_scan() {
         let root = std::env::temp_dir().join(format!(
             "mcp-restore-reclaim-planted-{}",
@@ -10193,8 +10338,9 @@ fn stage_cleanup_sort_key(name: &std::ffi::OsStr) -> u8 {
 
 /// Undo stash reservations: each destination is quarantined and inspected
 /// before it is unlinked, so a foreign entry swapped in is preserved.
-/// When the stash file is already gone, the scanned stash metadata is used
-/// as the identity anchor so a reservation can still be undone.
+/// When the stash file is already gone, the destination hard link may be the
+/// sole remaining copy of the companion: preserve it in place (never
+/// quarantine/unlink it) and never touch a foreign entry.
 fn undo_reserved_stash_links(
     reserved: &[(
         std::path::PathBuf,
@@ -10205,7 +10351,7 @@ fn undo_reserved_stash_links(
     )],
     stage_dir: &std::path::Path,
 ) {
-    for (dest, stash, index, scanned_meta, scanned_type) in reserved.iter().rev() {
+    for (dest, stash, index, _scanned_meta, _scanned_type) in reserved.iter().rev() {
         let stash_meta = std::fs::symlink_metadata(stash).ok();
         let (identity_meta, pinned): (&std::fs::Metadata, Option<std::fs::File>) = match &stash_meta
         {
@@ -10223,13 +10369,10 @@ fn undo_reserved_stash_links(
                 (m, pin)
             }
             None => {
-                // Stash already unlinked (e.g. partial cleanup): fall back to
-                // the scanned identity. Only regular files can be identity-
-                // pinned here; symlinks use metadata comparison.
-                if !scanned_type.is_file() && !scanned_type.is_symlink() {
-                    continue;
-                }
-                (scanned_meta, None)
+                // Stash already unlinked (e.g. partial cleanup/crash window):
+                // the destination may be the only remaining copy. Preserve it
+                // in place; do not quarantine or unlink.
+                continue;
             }
         };
         let _ = remove_installed_member_if_ours(
