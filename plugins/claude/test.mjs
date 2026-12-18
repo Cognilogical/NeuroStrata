@@ -811,7 +811,7 @@ function runClaudeReply(event, root) {
   return JSON.parse(run.stdout)
 }
 
-test('working-set GC PostToolUse maps updatedToolOutput and additionalContext', () => {
+test('working-set GC PostToolUse adds context and leaves the result whole', () => {
   const root = canonicalTempDir('ns-claude-ws-result-')
   try {
     writeClaudeWorkingSetParent(root)
@@ -831,15 +831,9 @@ test('working-set GC PostToolUse maps updatedToolOutput and additionalContext', 
     assert.deepEqual(Object.keys(out), ['hookSpecificOutput'])
     assert.deepEqual(Object.keys(out.hookSpecificOutput).sort(), [
       'additionalContext',
-      'hookEventName',
-      'updatedToolOutput'
+      'hookEventName'
     ])
     assert.equal(out.hookSpecificOutput.hookEventName, 'PostToolUse')
-    assert.match(
-      out.hookSpecificOutput.updatedToolOutput,
-      /\[NeuroStrata GC Stub ->/
-    )
-    assert.ok(!out.hookSpecificOutput.updatedToolOutput.includes(raw))
     // Claude Code rejects the whole reply unless additionalContext is a string.
     assert.equal(typeof out.hookSpecificOutput.additionalContext, 'string')
     assert.match(
