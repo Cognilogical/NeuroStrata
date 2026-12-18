@@ -5437,14 +5437,14 @@ mod tests {
             dev: 1,
             ino: 2,
             len: 3,
-            mode_kind: libc::S_IFREG,
+            mode_kind: u64::from(libc::S_IFREG),
         };
         assert!(pinned_identities_match(&base, &base));
         assert!(
             !pinned_identities_match(
                 &base,
                 &PinnedIdentity {
-                    mode_kind: libc::S_IFDIR,
+                    mode_kind: u64::from(libc::S_IFDIR),
                     ..base
                 }
             ),
@@ -10477,7 +10477,7 @@ struct PinnedIdentity {
     dev: u64,
     ino: u64,
     len: u64,
-    mode_kind: u32,
+    mode_kind: u64,
 }
 
 #[cfg(unix)]
@@ -10488,7 +10488,7 @@ impl PinnedIdentity {
             dev: meta.dev(),
             ino: meta.ino(),
             len: meta.len(),
-            mode_kind: meta.mode() & libc::S_IFMT,
+            mode_kind: u64::from(meta.mode()) & u64::from(libc::S_IFMT),
         }
     }
 }
