@@ -4887,6 +4887,57 @@ mod tests {
     }
 
     #[test]
+    fn rollback_helper_treats_an_absent_dest_as_removed() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-rollback-absent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let identity = root.join("identity");
+        std::fs::write(&identity, b"ours").unwrap();
+        let meta = std::fs::symlink_metadata(&identity).unwrap();
+        let missing = root.join("missing");
+        assert!(
+            remove_installed_member_if_ours(&missing, Some(&meta), None, &stage, 0),
+            "an absent destination is already not ours"
+        );
+        assert!(!stage.join("discard-0").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_helper_never_overwrites_an_earlier_quarantine() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-rollback-discard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let quarantined = stage.join("discard-0");
+        std::fs::write(&quarantined, b"first-foreign").unwrap();
+        let dest = root.join("dest");
+        std::fs::write(&dest, b"installed-ours").unwrap();
+        let meta = std::fs::symlink_metadata(&dest).unwrap();
+
+        assert!(
+            !remove_installed_member_if_ours(&dest, Some(&meta), None, &stage, 0),
+            "an occupied quarantine slot must refuse the removal"
+        );
+        assert_eq!(
+            std::fs::read(&quarantined).unwrap(),
+            b"first-foreign",
+            "the earlier quarantined foreign entry must never be overwritten"
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"installed-ours");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn restore_hooks_reach_the_commit_loop() {
         let root =
             std::env::temp_dir().join(format!("mcp-restore-hooks-reach-{}", std::process::id()));
@@ -4965,6 +5016,101 @@ mod tests {
             "the undo of an earlier reservation must leave the dest empty"
         );
         assert_eq!(std::fs::read(&wal1).unwrap(), b"foreign");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_undo_pins_a_symlink_stash_without_following_it() {
+        // Codex P2: the undo opened the stash with `File::open`, following a
+        // symlink stash to its target. The reservation at the companion path
+        // is a hard link to the symlink itself, so comparing it against the
+        // target's inode rejected our own reservation and left the companion
+        // occupied. The identity must be pinned without following the link.
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-symlink-stash-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        let link_target = root.join("stash-target");
+        std::fs::write(&link_target, b"target-bytes").unwrap();
+        std::os::unix::fs::symlink(&link_target, stage.join("stash-0")).unwrap();
+        std::fs::write(stage.join("stash-1"), b"one-only-copy").unwrap();
+
+        let wal0 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+        let wal1 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[1]);
+            std::path::PathBuf::from(os)
+        };
+        // Block the second reservation so the first one is undone.
+        std::fs::write(&wal1, b"foreign").unwrap();
+
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        assert!(!reclaimed, "a blocked stash must refuse the whole reclaim");
+        assert!(
+            std::fs::symlink_metadata(&wal0).is_err(),
+            "the undo must remove the reservation it made for a symlink stash"
+        );
+        assert_eq!(
+            std::fs::read(&wal1).unwrap(),
+            b"foreign",
+            "a foreign companion is never overwritten"
+        );
+        assert!(
+            stage.join("stash-0").symlink_metadata().is_ok(),
+            "the stash keeps the only copy of the symlink"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_releases_reservations_when_cleanup_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-changed-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"only-copy").unwrap();
+        std::fs::write(stage.join("member-0"), b"staged").unwrap();
+        let wal0 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+
+        let swapped = stage.join("member-0");
+        restore_commit_hook::arm(&stage, move |phase, _, path| {
+            if phase == "reclaim_before_unlink" && path == swapped.as_path() {
+                // Same name, different inode: cleanup must notice and stop.
+                std::fs::remove_file(path).unwrap();
+                std::fs::write(path, b"swapped").unwrap();
+            }
+        });
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        restore_commit_hook::disarm(&stage);
+
+        assert!(!reclaimed, "a changed stage must not be reclaimed");
+        assert!(
+            !wal0.exists(),
+            "the reservation must be released when cleanup stops"
+        );
+        assert_eq!(std::fs::read(stage.join("stash-0")).unwrap(), b"only-copy");
+        assert_eq!(std::fs::read(stage.join("member-0")).unwrap(), b"swapped");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -5086,6 +5232,51 @@ mod tests {
             std::fs::read(&target).unwrap(),
             b"foreign",
             "the foreign replacement must survive the real rollback path"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_commit_rejects_a_staged_rewrite_after_hashing() {
+        // Codex P2: the install check compared a fresh `handle.metadata()`
+        // against the installed path, so an in-place rewrite of the staged
+        // file after hashing (same inode, same length) still matched and the
+        // unverified bytes were installed. The metadata captured at hashing
+        // time must be what the install is validated against.
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-staged-rewrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"AAAA").unwrap();
+        std::fs::write(snapshot.join("ladybug.store.wal"), b"wal-bytes").unwrap();
+        let target = root.join("restored");
+
+        restore_commit_hook::arm(&root, move |phase, index, path| {
+            if phase == "before_install" && index == 0 {
+                // Rewrite the staged copy in place: same inode, same length,
+                // new bytes -- exactly what a fresh handle.metadata() cannot
+                // tell apart from the file that was hashed.
+                let parent = path.parent().unwrap();
+                for entry in std::fs::read_dir(parent).unwrap().flatten() {
+                    let member = entry.path().join("member-0");
+                    if member.is_file() {
+                        std::fs::write(&member, b"BBBB").unwrap();
+                    }
+                }
+            }
+        });
+        let result = copy_snapshot_into_place(&snapshot, &target);
+        restore_commit_hook::disarm(&root);
+
+        assert!(
+            result.is_err(),
+            "a staged member rewritten after hashing must not be installed: {result:?}"
+        );
+        assert!(
+            !target.exists() || std::fs::read(&target).unwrap() != b"BBBB",
+            "the unverified bytes must never be installed"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -9803,15 +9994,24 @@ fn reclaim_scanned_stage(stage_dir: &std::path::Path, scan: &StageScan) -> std::
         }
     }
 
-    for entry in &scan.entries {
+    for (index, entry) in scan.entries.iter().enumerate() {
         let path = stage_dir.join(&entry.name);
+        #[cfg(test)]
+        restore_commit_hook::hit(stage_dir, "reclaim_before_unlink", index, &path);
+        #[cfg(not(test))]
+        let _ = index;
         let Ok(now) = std::fs::symlink_metadata(&path) else {
+            undo_reserved_stash_links(&reserved, stage_dir);
             return Ok(false);
         };
         if now.file_type() != entry.file_type || !same_stage_entry(&entry.meta, &now) {
+            undo_reserved_stash_links(&reserved, stage_dir);
             return Ok(false);
         }
-        std::fs::remove_file(&path)?;
+        if let Err(e) = std::fs::remove_file(&path) {
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Err(e);
+        }
     }
     std::fs::remove_dir(stage_dir)?;
     forget_live_stage(stage_dir);
@@ -9828,7 +10028,12 @@ fn undo_reserved_stash_links(
         let Ok(stash_meta) = std::fs::symlink_metadata(stash) else {
             continue;
         };
-        let pinned = std::fs::File::open(stash).ok();
+        // Pin the stash's own identity without following a symlink stash to
+        // its target: the reservation at `dest` is a hard link to the entry
+        // itself, so a followed target can never match and would leave the
+        // companion occupied. When no no-follow handle can be opened (a
+        // symlink), the identity from `symlink_metadata` is the comparison.
+        let pinned = open_pinned_nofollow(stash);
         let _ = remove_installed_member_if_ours(
             dest,
             Some(&stash_meta),
@@ -9836,6 +10041,50 @@ fn undo_reserved_stash_links(
             stage_dir,
             1000 + index,
         );
+    }
+}
+
+/// `FILE_FLAG_OPEN_REPARSE_POINT`: open the final component itself, never the
+/// target a symlink or junction points at.
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// `FILE_ATTRIBUTE_REPARSE_POINT`: the opened object is a link/junction.
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+/// Open `path` for identity pinning without following a final symlink.
+///
+/// Unix uses `O_NOFOLLOW`; Windows uses `FILE_FLAG_OPEN_REPARSE_POINT`, so the
+/// handle is the link itself and its metadata matches the `symlink_metadata`
+/// identity the caller captured. A platform with neither has no portable
+/// no-follow open: there only regular files are pinned, and the documented
+/// protection is weaker.
+fn open_pinned_nofollow(path: &std::path::Path) -> Option<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .ok()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|meta| meta.file_type().is_file())
+            .and_then(|_| std::fs::File::open(path).ok())
     }
 }
 
@@ -10033,8 +10282,9 @@ fn remove_installed_member_if_ours(
     };
     let quarantine = stage_dir.join(format!("discard-{slot}"));
     // Never replace an earlier quarantined entry: a plain rename would.
-    if rename_noreplace(dest, &quarantine).is_err() {
-        return false;
+    if let Err(e) = rename_noreplace(dest, &quarantine) {
+        // An absent destination holds nothing of ours: already removed.
+        return e.kind() == std::io::ErrorKind::NotFound;
     }
     let ours = std::fs::symlink_metadata(&quarantine)
         .map(|now| match pinned {
@@ -10518,19 +10768,21 @@ fn copy_snapshot_into_place_verified(
         // The rename installs whatever the path named at that instant. Prove
         // it is the inode that was hashed (and checksum-verified) before
         // declaring it installed; a swap rolls the whole set back (J-1).
-        if let Some((handle, _)) = &member.verified {
-            // Compare the path against the inode pinned by the open handle:
-            // the handle keeps that inode alive, so a reused inode number
-            // cannot masquerade as the one we hashed.
-            let installed_matches = handle
-                .metadata()
+        if let Some((handle, identity)) = &member.verified {
+            // Validate the installed path against the metadata captured at
+            // hashing time, never a fresh handle.metadata(): an in-place
+            // rewrite after hashing keeps the same inode, so only the saved
+            // identity still describes the bytes that were hashed. The open
+            // handle then confirms the installed entry is the inode it pins.
+            let installed_matches = std::fs::symlink_metadata(&member.dest)
                 .ok()
-                .and_then(|pinned| {
-                    std::fs::symlink_metadata(&member.dest)
-                        .ok()
-                        .map(|installed| same_pinned_identity(&pinned, &installed))
-                })
-                .unwrap_or(false);
+                .map(|installed| same_moved_identity(identity, &installed))
+                .unwrap_or(false)
+                && handle
+                    .metadata()
+                    .ok()
+                    .map(|pinned| same_pinned_identity(identity, &pinned))
+                    .unwrap_or(false);
             if !installed_matches {
                 rollback(index + 1);
                 return Err(anyhow::anyhow!(
