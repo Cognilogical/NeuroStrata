@@ -121,12 +121,15 @@ resolve_staged_quality_cache() {
             ;;
     esac
 
-    if ! mkdir -p "$raw" 2>/dev/null; then
-        warn_staged_quality "cannot create staged-quality cache root '$raw'; falling back to ephemeral staged-quality workspace"
+    local mkdir_err
+    if ! mkdir_err=$(mkdir -p "$raw" 2>&1); then
+        warn_staged_quality "cannot create staged-quality cache root '$raw': ${mkdir_err:-unknown error}; falling back to ephemeral staged-quality workspace"
         return 0
     fi
     if [ ! -w "$raw" ]; then
-        warn_staged_quality "staged-quality cache root '$raw' is not writable; falling back to ephemeral staged-quality workspace"
+        local ls_err
+        ls_err=$(ls -ld "$raw" 2>&1 || true)
+        warn_staged_quality "staged-quality cache root '$raw' is not writable (ls -ld: ${ls_err:-unavailable}); falling back to ephemeral staged-quality workspace"
         return 0
     fi
 
@@ -158,7 +161,7 @@ resolve_staged_quality_cache() {
 # ── Staged paths (NUL-delimited; exclude .NeuroStrata/, deleted, unstaged-only) ─
 STAGED_LIST="$(mktemp "${TMPDIR:-/tmp}/staged-quality-list.XXXXXX")"
 # shellcheck disable=SC2154  # rc is assigned by the trap trigger ($?)
-trap 'rc=$?; rm -f "$STAGED_LIST"; exit "$rc"' EXIT
+trap 'rc=$?; rm -f "$STAGED_LIST" "$STAGED_LIST.err"; exit "$rc"' EXIT
 if ! git diff --cached --name-only --diff-filter=ACMRT -z >"$STAGED_LIST" 2>"$STAGED_LIST.err"; then
     echo "error: could not enumerate staged files" >&2
     cat "$STAGED_LIST.err" >&2 || true
@@ -179,11 +182,12 @@ STAGED_TMPDIR=""
 STAGED_CACHE_MODE="ephemeral"
 STAGED_CACHE_DIR=""
 STAGED_CACHE_KEY=""
+STAGED_CACHE_LOCK_FD=""
 CLIPPY_TARGET_DIR=""
 if [ ${#StagedFiles[@]} -gt 0 ]; then
     STAGED_TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/staged-quality.XXXXXX")
     # shellcheck disable=SC2154  # rc is assigned inside the trap itself
-    trap 'rc=$?; trap - EXIT; rm -f "$STAGED_LIST"; rm -rf "$STAGED_TMPDIR"; exit "$rc"' EXIT
+    trap 'rc=$?; trap - EXIT; rm -f "$STAGED_LIST" "$STAGED_LIST.err"; rm -rf "$STAGED_TMPDIR"; exit "$rc"' EXIT
 
     resolve_staged_quality_cache
     if [ "$STAGED_CACHE_MODE" = "cached" ]; then
@@ -196,10 +200,15 @@ if [ ${#StagedFiles[@]} -gt 0 ]; then
                 if ! flock -x "$STAGED_CACHE_LOCK_FD"; then
                     warn_staged_quality "cannot lock staged-quality cache '$STAGED_CACHE_WORKDIR/lock'; falling back to ephemeral staged-quality workspace"
                     exec {STAGED_CACHE_LOCK_FD}>&- 2>/dev/null || true
+                    STAGED_CACHE_LOCK_FD=""
                     STAGED_CACHE_MODE="ephemeral"
                 fi
             else
                 warn_staged_quality "cannot open staged-quality cache lock '$STAGED_CACHE_WORKDIR/lock'; falling back to ephemeral staged-quality workspace"
+                if [ -n "${STAGED_CACHE_LOCK_FD:-}" ]; then
+                    exec {STAGED_CACHE_LOCK_FD}>&- 2>/dev/null || true
+                    STAGED_CACHE_LOCK_FD=""
+                fi
                 STAGED_CACHE_MODE="ephemeral"
             fi
         fi
@@ -211,6 +220,10 @@ if [ ${#StagedFiles[@]} -gt 0 ]; then
         rm -rf "$CHECK_ROOT"
         if ! mkdir -p "$CHECK_ROOT" "$CLIPPY_TARGET_DIR"; then
             warn_staged_quality "cannot prepare staged-quality cache workspace '$STAGED_CACHE_WORKDIR'; falling back to ephemeral staged-quality workspace"
+            if [ -n "${STAGED_CACHE_LOCK_FD:-}" ]; then
+                exec {STAGED_CACHE_LOCK_FD}>&- 2>/dev/null || true
+                STAGED_CACHE_LOCK_FD=""
+            fi
             CHECK_ROOT="$STAGED_TMPDIR/tree"
             CLIPPY_TARGET_DIR="$STAGED_TMPDIR/clippy-target"
             mkdir -p "$CHECK_ROOT" "$CLIPPY_TARGET_DIR"

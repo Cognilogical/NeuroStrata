@@ -1533,6 +1533,7 @@ CARGO_EOF
     PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR="$cache_root" bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1 || {
         echo "run failed" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
     grep -qi "falling back to ephemeral" "$tmpdir/out.log" || { echo "missing fallback warning" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    grep -qi "cannot create staged-quality cache root" "$tmpdir/out.log" || { echo "missing mkdir error context in warning" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
     local target
     target=$(grep '^TARGET=' "$FAKE_TOOL_LOG" | tail -1 | cut -d= -f2-)
     case "$target" in "$cache_root"/*) echo "target used unusable cache: $target" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1 ;; esac
@@ -1598,6 +1599,33 @@ CARGO_EOF
     local target_count
     target_count=$(printf '%s\n' "$targets" | sed '/^$/d' | wc -l | tr -d ' ')
     [ "$target_count" -eq 1 ] || { echo "concurrent runs did not share one target: $targets" >&2; ls "$tmpdir"/tool.log.* >&2 || true; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    cd - >/dev/null
+    rm -rf "$tmpdir"
+    return 0
+}
+
+
+test_staged_list_err_file_cleaned() {
+    local tmpdir repo bindir mytmp
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    mytmp="$tmpdir/mytmp"
+    mkdir -p "$mytmp"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    mkdir -p "$repo/src"
+    printf 'fn main() {}\n' > "$repo/src/main.rs"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add src/main.rs
+    PATH="$bindir:$PATH" TMPDIR="$mytmp" NEUROSTRATA_STAGED_QUALITY_NO_CACHE=1 bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1 || {
+        echo "run failed" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    local leaks
+    leaks=$(find "$mytmp" -name 'staged-quality-list.*.err' -o -name 'staged-quality-list.*.err' 2>/dev/null || true)
+    [ -z "$leaks" ] || { echo "leaked staged list err file: $leaks" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
     cd - >/dev/null
     rm -rf "$tmpdir"
     return 0
@@ -1768,6 +1796,7 @@ run_test "Staged clippy cache inside repo falls back" test_cache_inside_repo_fal
 run_test "Staged clippy cache unwritable falls back" test_cache_unwritable_falls_back
 run_test "Staged clippy cache concurrent same worktree serializes" test_cache_concurrent_same_worktree_serializes
 run_test "Staged clippy cache per-worktree key differs" test_cache_per_worktree_key_differs
+run_test "Staged list err file cleaned" test_staged_list_err_file_cleaned
 run_test "CI caches are pinned and scoped" test_ci_caches_are_pinned_and_scoped
 run_test "Outside a repo fails closed" test_outside_repo_fails_closed
 

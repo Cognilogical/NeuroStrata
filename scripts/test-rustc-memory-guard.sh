@@ -388,7 +388,7 @@ echo "fake compiler invoked" >&2
 exit 0
 EOF
     chmod +x "$fakec"
-    for bad in 0 -1 abc 1.5 17 ""; do
+    for bad in 0 -1 abc 1.5 17 999999999999999999999999999 ""; do
         rm -rf "$lockdir"
         set +e
         out=$(NEUROSTRATA_RUSTC_SLOTS="$bad" NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" bash "$WRAPPER_PATH" "$fakec" 2>&1)

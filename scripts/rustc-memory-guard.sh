@@ -25,10 +25,15 @@ if [ "${NEUROSTRATA_RUSTC_SLOTS+x}" = "x" ]; then
     if ! [[ "$_slots_raw" =~ ^[0-9]+$ ]]; then
         die "NEUROSTRATA_RUSTC_SLOTS='$_slots_raw' is invalid; expected integer 1..=16" 1
     fi
-    if [ "$_slots_raw" -lt 1 ] || [ "$_slots_raw" -gt 16 ]; then
+    _slots_norm=$(printf '%s
+' "$_slots_raw" | sed 's/^0*//')
+    if [ -z "$_slots_norm" ]; then
+        _slots_norm="0"
+    fi
+    if [ "${#_slots_norm}" -gt 2 ] || [ "$_slots_norm" -lt 1 ] || [ "$_slots_norm" -gt 16 ]; then
         die "NEUROSTRATA_RUSTC_SLOTS='$_slots_raw' is out of range; expected integer 1..=16" 1
     fi
-    SLOTS="$_slots_raw"
+    SLOTS="$_slots_norm"
 else
     SLOTS=2
 fi
