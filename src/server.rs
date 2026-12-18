@@ -7484,7 +7484,7 @@ async fn get_snapshot_reading_with_delivery(
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
     let cached_root = if project_root_arg.is_none() {
-        match crate::registry::find_registry_row(store.as_ref(), namespace).await {
+        match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
             Ok(Some((_, _, p))) => p
                 .metadata
                 .get("project_root")
@@ -7818,7 +7818,7 @@ async fn get_snapshot_reading_with_delivery(
 
     // ── Doctor scheduling (in-memory, throttled) ──────────────────────────
     let (reg_vec_opt, reg_payload_opt) =
-        match crate::registry::find_registry_row(store.as_ref(), namespace).await {
+        match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
             Ok(Some((_, vector, payload))) => (Some(vector), Some(payload)),
             Ok(None) => (None, None),
             Err(e) => {
@@ -8043,7 +8043,7 @@ async fn get_snapshot_reading_with_delivery(
         }
         // Enrichment state (F12/F14/F24): warn-first.
         if let Ok(Some((_, _, reg_payload))) =
-            crate::registry::find_registry_row(store.as_ref(), namespace).await
+            crate::registry::find_stored_registry_row(store.as_ref(), namespace).await
         {
             let es = crate::registry::enrichment_state(&reg_payload.metadata);
             if es.get("state").and_then(|v| v.as_str()) == Some("failed") {
@@ -10885,15 +10885,17 @@ pub(crate) async fn handle_scenario_with_auth(
                 .unwrap_or_default();
             match crate::rdf::scenario::stage_scenario_memory(
                 lb_store,
-                &namespace,
-                scenario_id,
-                memory_id,
-                memory_type,
-                content,
-                metadata,
-                retire_id,
-                edges,
                 &security,
+                crate::rdf::scenario::ScenarioMemoryStage {
+                    namespace: &namespace,
+                    scenario_id,
+                    memory_id,
+                    memory_type,
+                    content,
+                    metadata,
+                    retire_id,
+                    edges,
+                },
             )
             .await
             {
@@ -10977,15 +10979,17 @@ pub(crate) async fn handle_scenario_with_auth(
                 .map(|s| s.to_string());
             match crate::rdf::scenario::stage_scenario_twin(
                 lb_store,
-                &namespace,
-                scenario_id,
-                twin_id,
-                variables,
-                attributes,
-                merge,
-                schema_id,
-                source,
                 &security,
+                crate::rdf::scenario::ScenarioTwinStage {
+                    namespace: &namespace,
+                    scenario_id,
+                    twin_id,
+                    variables,
+                    attributes,
+                    merge,
+                    schema_id,
+                    source,
+                },
             )
             .await
             {
@@ -12047,6 +12051,16 @@ pub(crate) async fn handle_export_wasm_snapshot(
     .to_string()
 }
 
+fn domain_registry_read_error(namespace: &str, error: impl std::fmt::Display) -> serde_json::Value {
+    let message = format!("registry read failed for '{namespace}': {error}");
+    let code = if message.contains("ambiguous registry rows for namespace") {
+        "AMBIGUOUS_REGISTRY_ROWS"
+    } else {
+        "STORE_ERROR"
+    };
+    serde_json::json!({"ok":false,"error":{"code":code,"message":message},"warnings":[]})
+}
+
 async fn handle_domain_registry(
     arguments: Value,
     emb: Arc<dyn crate::traits::Embedder>,
@@ -12067,19 +12081,21 @@ async fn handle_domain_registry(
         .unwrap_or("list");
 
     let read_registry = || async {
-        match crate::registry::find_registry_row(store.as_ref(), namespace).await {
-            Ok(Some((_, _, payload))) => payload.metadata.clone(),
-            Ok(None) => serde_json::json!({}),
-            Err(e) => {
-                tracing::warn!("registry read failed for '{namespace}': {e}");
-                serde_json::json!({})
-            }
+        match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
+            Ok(Some((_, _, payload))) => Ok(payload.metadata.clone()),
+            Ok(None) => Ok(serde_json::json!({})),
+            Err(e) => Err(e.to_string()),
         }
     };
 
     match action {
         "list" => {
-            let meta = read_registry().await;
+            let meta = match read_registry().await {
+                Ok(m) => m,
+                Err(e) => {
+                    return domain_registry_read_error(namespace, e).to_string();
+                }
+            };
             let entries = crate::registry::registry_domain_entries(&meta);
             let version = meta.get("domain_registry").and_then(|r| r.get("version")).and_then(|v| v.as_u64()).unwrap_or(1) as i64;
             let domains: Vec<serde_json::Value> = entries.into_iter().map(|e| serde_json::json!({
@@ -12102,18 +12118,29 @@ async fn handle_domain_registry(
                 Some(s) => s.to_string(),
                 None => return serde_json::json!({"ok":false,"error":{"code":"INVALID_SLUG","message":"slug missing"},"warnings":[]}).to_string(),
             };
+            let found = match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
+                Ok(v) => v,
+                Err(e) => {
+                    return domain_registry_read_error(namespace, e).to_string();
+                }
+            };
+            let (existing_id, existing_vector, existing_payload) = match found {
+                Some((id, vector, payload)) => (Some(id), Some(vector), Some(payload)),
+                None => (None, None, None),
+            };
+            let meta = existing_payload
+                .as_ref()
+                .map(|p| p.metadata.clone())
+                .unwrap_or_else(|| serde_json::json!({}));
             let slug = match crate::domain::normalize_domain_slug(&slug_raw) {
                 Some(s) => s,
                 None => {
-                    let meta = read_registry().await;
                     return serde_json::json!({"ok":false,"error":{"code":"INVALID_SLUG","message":"slug does not normalize"},"registry":{"version":1,"domains":crate::registry::registry_domain_entries(&meta)},"warnings":[]}).to_string();
                 }
             };
             if slug != slug_raw {
-                let meta = read_registry().await;
                 return serde_json::json!({"ok":false,"error":{"code":"INVALID_SLUG","message":format!("slug not normalized (expected {})",slug)},"registry":{"version":1,"domains":crate::registry::registry_domain_entries(&meta)},"warnings":[]}).to_string();
             }
-            let meta = read_registry().await;
             let mut entries = crate::registry::registry_domain_entries(&meta);
             let idx = entries.iter().position(|e| e.get("slug").and_then(|s|s.as_str())==Some(&slug));
             let parent = if arguments.get("parent").is_some() {
@@ -12162,43 +12189,43 @@ async fn handle_domain_registry(
                     }
                 }
             }
-            // write
+            let rid = existing_id
+                .clone()
+                .unwrap_or_else(|| crate::registry::registry_row_id(namespace));
             let mut meta2 = meta.clone();
             if !meta2.is_object() { meta2 = serde_json::json!({}); }
             let obj = meta2.as_object_mut().unwrap();
             let v2 = crate::registry::registry_metadata_v2(&entries);
             if let Some(dr) = v2.get("domain_registry").cloned() { obj.insert("domain_registry".to_string(), dr); }
             obj.insert("eligibility".to_string(), serde_json::json!("private"));
-            let (rid, existing_vector) =
-                match crate::registry::find_registry_row(store.as_ref(), namespace).await {
-                    Ok(Some((id, vector, _))) => (id, Some(vector)),
-                    Ok(None) => (crate::registry::registry_row_id(namespace), None),
-                    Err(e) => {
-                        tracing::warn!("registry read failed for '{namespace}': {e}");
-                        (crate::registry::registry_row_id(namespace), None)
-                    }
-                };
+            if let Err(e) = crate::store::ontology_catalog::validate_registry_shacl_source(namespace, &rid, &meta2) {
+                return serde_json::json!({"ok":false,"error":{"code":"INVALID_SLUG","message":format!("registry SHACL validation failed: {e}")},"warnings":[]}).to_string();
+            }
             let vector = match existing_vector {
                 Some(vector) => vector,
                 None => match emb.embed(&crate::registry::registry_content(namespace)).await {
                     Ok(v) => v,
-                    Err(e) => return serde_json::json!({"ok":false,"error":{"code":"INVALID_SLUG","message":format!("registry bootstrap failed: {}", e)},"warnings":[]}).to_string(),
+                    Err(e) => return serde_json::json!({"ok":false,"error":{"code":"STORE_ERROR","message":format!("registry bootstrap failed: {}", e)},"warnings":[]}).to_string(),
                 },
             };
-            let payload = crate::traits::MemoryPayload {
+            let mut payload = existing_payload.unwrap_or_else(|| crate::traits::MemoryPayload {
                 content: crate::registry::registry_content(namespace),
                 user_id: "system".to_string(),
                 memory_type: "fact".to_string(),
                 agent_name: None,
                 location: String::new(),
                 location_lines: String::new(),
-                metadata: meta2,
-            };
+                metadata: serde_json::json!({}),
+            });
+            payload.metadata = meta2;
             if let Err(e) = store.upsert(namespace, &rid, vector, payload).await {
-                return serde_json::json!({"ok":false,"error":{"code":"INVALID_SLUG","message":e.to_string()},"warnings":[]}).to_string();
+                return serde_json::json!({"ok":false,"error":{"code":"STORE_ERROR","message":e.to_string()},"warnings":[]}).to_string();
             }
             if let Some(ls) = crate::traits::VectorStore::as_any(&*store).downcast_ref::<crate::store::ladybug::LadybugStore>() { ls.refresh_ontology(namespace).await; }
-            let meta3 = read_registry().await;
+            let meta3 = match read_registry().await {
+                Ok(m) => m,
+                Err(e) => return domain_registry_read_error(namespace, e).to_string(),
+            };
             let domains: Vec<_> = crate::registry::registry_domain_entries(&meta3).into_iter().map(|e| serde_json::json!({
                 "slug": e.get("slug").cloned().unwrap_or(serde_json::Value::Null),
                 "parent": e.get("parent").cloned().unwrap_or(serde_json::Value::Null),
@@ -12216,7 +12243,16 @@ async fn handle_domain_registry(
                 Some(s) => s.to_string(),
                 None => return serde_json::json!({"ok":false,"error":{"code":"INVALID_SLUG","message":"slug missing"}}).to_string(),
             };
-            let meta = read_registry().await;
+            let found = match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
+                Ok(v) => v,
+                Err(e) => {
+                    return domain_registry_read_error(namespace, e).to_string();
+                }
+            };
+            let Some((rid, vector, existing_payload)) = found else {
+                return serde_json::json!({"ok":false,"error":{"code":"NOT_FOUND","message":"registry row missing"},"warnings":[]}).to_string();
+            };
+            let meta = existing_payload.metadata.clone();
             let entries = crate::registry::registry_domain_entries(&meta);
             if entries.iter().any(|e| e.get("parent").and_then(|v|v.as_str())==Some(&slug)) {
                 let child = entries.iter().find(|e| e.get("parent").and_then(|v|v.as_str())==Some(&slug))
@@ -12231,8 +12267,9 @@ async fn handle_domain_registry(
                 Err(e) => return serde_json::json!({"ok":false,"error":{"code":"STORE_ERROR","message":e.to_string()},"warnings":[]}).to_string(),
             };
             let orphaned = rows.iter().filter(|r| {
-                !crate::registry::is_registry_row_payload(&r.id, namespace, &r.payload) &&
-                crate::domain::domain_keys(&r.payload.metadata).iter().any(|k| k == &slug)
+                r.id != rid
+                    && !crate::registry::is_registry_row_payload(&r.id, namespace, &r.payload)
+                    && crate::domain::domain_keys(&r.payload.metadata).iter().any(|k| k == &slug)
             }).count();
             let new_entries: Vec<_> = entries.into_iter().filter(|e| e.get("slug").and_then(|v|v.as_str())!=Some(&slug)).collect();
             let mut meta2 = meta.clone();
@@ -12240,25 +12277,16 @@ async fn handle_domain_registry(
             let obj = meta2.as_object_mut().unwrap();
             let v2 = crate::registry::registry_metadata_v2(&new_entries);
             if let Some(dr) = v2.get("domain_registry").cloned() { obj.insert("domain_registry".to_string(), dr); }
-            let (rid, vector, _) =
-                match crate::registry::find_registry_row(store.as_ref(), namespace).await {
-                    Ok(Some(found)) => found,
-                    _ => return serde_json::json!({"ok":false,"error":{"code":"NOT_FOUND","message":"registry row missing"},"warnings":[]}).to_string(),
-                };
-            let payload = crate::traits::MemoryPayload {
-                content: crate::registry::registry_content(namespace),
-                user_id: "system".to_string(),
-                memory_type: "fact".to_string(),
-                agent_name: None,
-                location: String::new(),
-                location_lines: String::new(),
-                metadata: meta2,
-            };
+            let mut payload = existing_payload;
+            payload.metadata = meta2;
             if let Err(e) = store.upsert(namespace, &rid, vector, payload).await {
                 return serde_json::json!({"ok":false,"error":{"code":"STORE_ERROR","message":e.to_string()},"warnings":[]}).to_string();
             }
             if let Some(ls) = crate::traits::VectorStore::as_any(&*store).downcast_ref::<crate::store::ladybug::LadybugStore>() { ls.refresh_ontology(namespace).await; }
-            let meta3 = read_registry().await;
+            let meta3 = match read_registry().await {
+                Ok(m) => m,
+                Err(e) => return domain_registry_read_error(namespace, e).to_string(),
+            };
             serde_json::json!({"ok":true,"registry":{"version":2,"domains":crate::registry::registry_domain_entries(&meta3)},"warnings":[],"removed":true,"orphaned_memories":orphaned}).to_string()
         }
         _ => serde_json::json!({"ok":false,"error":{"code":"INVALID_SLUG","message":"unknown action"}}).to_string(),
@@ -36688,5 +36716,289 @@ mod ontology_catalog_read_path_tests {
             before,
             "a read path must not create or update SchemaEntry or projection rows"
         );
+    }
+}
+
+#[cfg(test)]
+mod domain_registry_handler_tests {
+    use super::*;
+    use crate::guard::testkit::MockStore;
+    use crate::traits::{Embedder, MemoryPayload, VectorStore};
+    use async_trait::async_trait;
+    use std::sync::Arc;
+
+    struct StubEmbedder;
+    #[async_trait]
+    impl Embedder for StubEmbedder {
+        async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+            Ok(vec![0.1, 0.2, 0.3])
+        }
+
+        fn dimensions(&self) -> usize {
+            3
+        }
+    }
+
+    fn base_payload(
+        content: &str,
+        memory_type: &str,
+        metadata: serde_json::Value,
+    ) -> MemoryPayload {
+        MemoryPayload {
+            content: content.to_string(),
+            user_id: "keeper".to_string(),
+            memory_type: memory_type.to_string(),
+            agent_name: Some("agent-x".to_string()),
+            location: "loc".to_string(),
+            location_lines: "1-2".to_string(),
+            metadata,
+        }
+    }
+
+    #[tokio::test]
+    async fn domain_registry_set_preserves_unmarked_and_archived_canonical_rows() {
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let ns = "DR1";
+        let rid = crate::registry::registry_row_id(ns);
+        store
+            .upsert(
+                ns,
+                &rid,
+                vec![0.0; 3],
+                base_payload(
+                    "registry",
+                    "structural",
+                    serde_json::json!({
+                        "project_root": "/tmp/dr1",
+                        "archived": true,
+                        "valid_to": "2099-01-01T00:00:00Z",
+                        "superseded_by": "newer",
+                        "custom": "keep"
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+
+        let out = handle_domain_registry(
+            serde_json::json!({"namespace":ns,"action":"set","slug":"alpha"}),
+            emb.clone(),
+            store.clone(),
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["ok"], true, "out={out}");
+        let rows = store.list(ns, None, None).await.unwrap();
+        assert_eq!(rows.len(), 1, "must not create second row");
+        let row = &rows[0];
+        assert_eq!(row.id, rid);
+        assert_eq!(row.payload.user_id, "keeper");
+        assert_eq!(row.payload.memory_type, "structural");
+        assert_eq!(row.payload.agent_name.as_deref(), Some("agent-x"));
+        assert_eq!(row.payload.location, "loc");
+        assert_eq!(row.payload.location_lines, "1-2");
+        assert_eq!(row.payload.metadata["project_root"], "/tmp/dr1");
+        assert_eq!(row.payload.metadata["archived"], true);
+        assert_eq!(row.payload.metadata["valid_to"], "2099-01-01T00:00:00Z");
+        assert_eq!(row.payload.metadata["superseded_by"], "newer");
+        assert_eq!(row.payload.metadata["custom"], "keep");
+        let domains = crate::registry::registry_domains(&row.payload.metadata);
+        assert!(domains.iter().any(|d| d == "alpha"));
+    }
+
+    #[tokio::test]
+    async fn domain_registry_set_updates_relocated_inactive_row_in_place() {
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let ns = "DR2";
+        let rid = "relocated-reg";
+        store
+            .upsert(
+                ns,
+                rid,
+                vec![0.0; 3],
+                base_payload(
+                    "custom",
+                    "domain_registry",
+                    serde_json::json!({
+                        "domain_registry": {"domains": []},
+                        "archived": true,
+                        "custom": "keep"
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        let out = handle_domain_registry(
+            serde_json::json!({"namespace":ns,"action":"set","slug":"beta"}),
+            emb,
+            store.clone(),
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["ok"], true, "out={out}");
+        let rows = store.list(ns, None, None).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, rid);
+        assert_eq!(rows[0].payload.metadata["archived"], true);
+        assert_eq!(rows[0].payload.metadata["custom"], "keep");
+        assert!(crate::registry::registry_domains(&rows[0].payload.metadata)
+            .iter()
+            .any(|d| d == "beta"));
+    }
+
+    #[tokio::test]
+    async fn domain_registry_set_rejects_invalid_shacl_without_writing() {
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let ns = "DR3";
+        let rid = crate::registry::registry_row_id(ns);
+        let original = base_payload(
+            "registry",
+            "structural",
+            serde_json::json!({
+                "shacl_shapes": "not turtle at all %%%",
+                "domain_registry": {"domains": []},
+                "custom": "keep"
+            }),
+        );
+        store
+            .upsert(ns, &rid, vec![0.0; 3], original.clone())
+            .await
+            .unwrap();
+        let out = handle_domain_registry(
+            serde_json::json!({"namespace":ns,"action":"set","slug":"alpha"}),
+            emb,
+            store.clone(),
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["ok"], false, "out={out}");
+        // handler uses INVALID_SLUG code for SHACL validation refusal (consistent with existing set validation error style)
+        assert_eq!(v["error"]["code"], "INVALID_SLUG");
+        let (_, payload) = store.get(ns, &rid).await.unwrap().unwrap();
+        assert_eq!(payload.metadata["custom"], "keep");
+        let domains = crate::registry::registry_domains(&payload.metadata);
+        assert!(
+            !domains.iter().any(|d| d == "alpha"),
+            "row must not be mutated"
+        );
+    }
+
+    #[tokio::test]
+    async fn domain_registry_remove_missing_and_preserves_inactive_canonical() {
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let ns = "DR5";
+        let out = handle_domain_registry(
+            serde_json::json!({"namespace":ns,"action":"remove","slug":"alpha"}),
+            emb.clone(),
+            store.clone(),
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"]["code"], "NOT_FOUND");
+
+        let rid = crate::registry::registry_row_id(ns);
+        store.upsert(ns, &rid, vec![0.0;3], base_payload("registry", "structural", serde_json::json!({
+            "archived": true,
+            "custom": "keep",
+            "domain_registry": {"domains": [{"slug":"alpha","parent":null,"aliases":[],"concept_iri":null}, {"slug":"beta","parent":null,"aliases":[],"concept_iri":null}]}
+        }))).await.unwrap();
+        // orphan row using alpha
+        store
+            .upsert(
+                ns,
+                "orphan1",
+                vec![0.0; 3],
+                base_payload("x", "fact", serde_json::json!({"domain":"alpha"})),
+            )
+            .await
+            .unwrap();
+        let out = handle_domain_registry(
+            serde_json::json!({"namespace":ns,"action":"remove","slug":"alpha"}),
+            emb,
+            store.clone(),
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["ok"], true, "out={out}");
+        assert_eq!(v["removed"], true);
+        assert_eq!(v["orphaned_memories"], 1);
+        let (_, payload) = store.get(ns, &rid).await.unwrap().unwrap();
+        assert_eq!(payload.metadata["archived"], true);
+        assert_eq!(payload.metadata["custom"], "keep");
+        let domains = crate::registry::registry_domains(&payload.metadata);
+        assert!(!domains.iter().any(|d| d == "alpha"));
+        assert!(domains.iter().any(|d| d == "beta"));
+    }
+
+    #[tokio::test]
+    async fn domain_registry_surfaces_store_read_errors() {
+        let mock = Arc::new(MockStore::new());
+        mock.set_get_fails(true);
+        let store: Arc<dyn VectorStore> = mock;
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        for action in ["list", "set", "remove"] {
+            let out = handle_domain_registry(
+                serde_json::json!({"namespace":"DR6","action":action,"slug":"alpha"}),
+                emb.clone(),
+                store.clone(),
+            )
+            .await;
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["ok"], false, "action={action} out={out}");
+            assert_eq!(v["error"]["code"], "STORE_ERROR", "action={action}");
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("registry read failed")),
+                "action={action} out={out}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn domain_registry_surfaces_ambiguous_registry_rows() {
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let ns = "DR7";
+        for id in ["a-row", "z-row"] {
+            store
+                .upsert(
+                    ns,
+                    id,
+                    vec![0.0; 3],
+                    base_payload(
+                        "x",
+                        "fact",
+                        serde_json::json!({"domain_registry": {"domains": []}}),
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+        for action in ["list", "set", "remove"] {
+            let out = handle_domain_registry(
+                serde_json::json!({"namespace":ns,"action":action,"slug":"alpha"}),
+                emb.clone(),
+                store.clone(),
+            )
+            .await;
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["ok"], false, "action={action} out={out}");
+            assert_eq!(
+                v["error"]["code"], "AMBIGUOUS_REGISTRY_ROWS",
+                "action={action} out={out}"
+            );
+            assert!(
+                v["error"]["message"].as_str().is_some_and(|m| m.contains(
+                    "ambiguous registry rows for namespace 'DR7': multiple candidates (a-row, z-row)"
+                )),
+                "action={action} out={out}"
+            );
+        }
     }
 }

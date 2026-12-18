@@ -2072,17 +2072,17 @@ async fn apply_effective(
                     .collect(),
                 _ => vec![],
             };
-            let entries = match crate::registry::find_registry_row(store.as_ref(), namespace).await
-            {
-                Ok(Some((_, _, rp))) => crate::registry::registry_domain_entries(&rp.metadata),
-                Ok(None) => vec![],
-                Err(e) => {
-                    tracing::warn!(
-                        "[neurostrata:mesh] registry row unreadable for {namespace}: {e}"
-                    );
-                    vec![]
-                }
-            };
+            let entries =
+                match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
+                    Ok(Some((_, _, rp))) => crate::registry::registry_domain_entries(&rp.metadata),
+                    Ok(None) => vec![],
+                    Err(e) => {
+                        tracing::warn!(
+                            "[neurostrata:mesh] registry row unreadable for {namespace}: {e}"
+                        );
+                        vec![]
+                    }
+                };
             let mut matched_slugs: Vec<String> = Vec::new();
             for iri in &iris {
                 let matches: Vec<String> = entries

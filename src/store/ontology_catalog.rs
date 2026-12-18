@@ -311,18 +311,19 @@ pub(crate) fn is_reserved_projection_namespace(namespace: &str) -> bool {
 ///
 /// The registry graph is keyed by the row's namespace, not by the row id: a
 /// registry row keeps its UUID when it moves, so a relocate must drop the
-/// source namespace's graph and add the destination's.
+/// source namespace's graph and add the destination's. Registry identity is
+/// strict: metadata-marked rows and legacy exact canonical-content rows count;
+/// a canonical id alone with arbitrary content does not.
 pub fn managed_source_graphs(
     namespace: &str,
     effective_id: &str,
-    memory_type: &str,
-    metadata: &Value,
+    payload: &MemoryPayload,
 ) -> Result<Vec<ManagedOntologyGraphId>, OntologyCatalogError> {
     let mut graphs = Vec::new();
-    if memory_type == ONTOLOGY_MEMORY_TYPE {
+    if payload.memory_type == ONTOLOGY_MEMORY_TYPE {
         graphs.push(ManagedOntologyGraphId::memory(namespace, effective_id)?);
     }
-    if effective_id == registry_row_id(namespace) || crate::registry::is_registry_row(metadata) {
+    if crate::registry::is_registry_row_payload(effective_id, namespace, payload) {
         let registry = ManagedOntologyGraphId::registry_with_source(namespace, effective_id)?;
         if !graphs.contains(&registry) {
             graphs.push(registry);
@@ -366,9 +367,7 @@ pub fn validate_managed_payload(
     if payload.memory_type == ONTOLOGY_MEMORY_TYPE {
         validate_ontology_memory_source(namespace, effective_id, payload)?;
     }
-    if effective_id == registry_row_id(namespace)
-        || crate::registry::is_registry_row(&payload.metadata)
-    {
+    if crate::registry::is_registry_row_payload(effective_id, namespace, payload) {
         validate_registry_shacl_source(namespace, effective_id, &payload.metadata)?;
     }
     Ok(())
@@ -379,6 +378,7 @@ pub fn validate_managed_payload(
 /// Unlike [`managed_source_graphs`] (which answers "what may exist for
 /// delete"), this answers "what must exist for this image", so an image
 /// without a shapes document schedules no write and a removed one a drop.
+/// Registry identity is strict (`is_registry_row_payload`).
 fn projection_source_graphs(
     namespace: &str,
     effective_id: &str,
@@ -388,9 +388,7 @@ fn projection_source_graphs(
     if payload.memory_type == ONTOLOGY_MEMORY_TYPE {
         graphs.push(ManagedOntologyGraphId::memory(namespace, effective_id)?);
     }
-    let registry_row = effective_id == registry_row_id(namespace)
-        || crate::registry::is_registry_row(&payload.metadata);
-    if registry_row
+    if crate::registry::is_registry_row_payload(effective_id, namespace, payload)
         && payload
             .metadata
             .get("shacl_shapes")
@@ -435,14 +433,13 @@ pub fn managed_projection_transition(
                 }
             }
             ManagedOntologySourceKind::RegistryShacl => {
-                let (_, document) =
-                    registry_projection_document(namespace, effective_id, &post.metadata)?
-                        .ok_or_else(|| {
-                            OntologyCatalogError::new(
-                                "INVALID_REGISTRY_SOURCE",
-                                "the registry graph is projected only from metadata.shacl_shapes",
-                            )
-                        })?;
+                let (_, document) = registry_projection_document(namespace, effective_id, post)?
+                    .ok_or_else(|| {
+                        OntologyCatalogError::new(
+                            "INVALID_REGISTRY_SOURCE",
+                            "the registry graph is projected only from metadata.shacl_shapes",
+                        )
+                    })?;
                 ManagedProjectionWrite {
                     graph,
                     document,
@@ -474,9 +471,7 @@ pub fn managed_batch_row_transition(
         return managed_projection_transition(namespace, effective_id, pre, post);
     }
     let drops = match pre {
-        Some(pre) => {
-            managed_source_graphs(namespace, effective_id, &pre.memory_type, &pre.metadata)?
-        }
+        Some(pre) => managed_source_graphs(namespace, effective_id, pre)?,
         None => Vec::new(),
     };
     Ok(ManagedProjectionTransition {
@@ -694,13 +689,17 @@ pub fn ontology_projection_document(
 }
 
 /// The authoritative projection document for a registry row's SHACL source.
-/// `None` means the registry carries no shapes document to project.
+/// `None` means the row is not a registry row for this namespace/id or carries
+/// no shapes document to project.
 pub fn registry_projection_document(
     namespace: &str,
     effective_id: &str,
-    metadata: &Value,
+    payload: &MemoryPayload,
 ) -> Result<Option<(ManagedOntologyGraphId, Vec<u8>)>, OntologyCatalogError> {
-    let Some(source) = metadata.get("shacl_shapes").and_then(Value::as_str) else {
+    if !crate::registry::is_registry_row_payload(effective_id, namespace, payload) {
+        return Ok(None);
+    }
+    let Some(source) = payload.metadata.get("shacl_shapes").and_then(Value::as_str) else {
         return Ok(None);
     };
     let graph = ManagedOntologyGraphId::registry_with_source(namespace, effective_id)?;
@@ -1783,6 +1782,89 @@ mod tests {
         assert_eq!(
             effective_imports(&metadata, &triples),
             vec!["urn:a", "urn:b", "urn:c"]
+        );
+    }
+
+    #[test]
+    fn registry_identity_is_strict_for_managed_projection() {
+        let ns = "probe";
+        let canonical = crate::registry::registry_row_id(ns);
+        let shape = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n_:s a sh:NodeShape .\n";
+
+        // Canonical id alone with arbitrary content and shacl_shapes is NOT managed/validated/projected.
+        let arbitrary = payload_with_content(
+            "fact",
+            "not-registry-content",
+            json!({"shacl_shapes": shape}),
+        );
+        assert!(managed_source_graphs(ns, &canonical, &arbitrary)
+            .unwrap()
+            .is_empty());
+        assert!(registry_projection_document(ns, &canonical, &arbitrary)
+            .unwrap()
+            .is_none());
+        // validate_managed_payload should not treat it as registry (so no registry validation error either).
+        validate_managed_payload(ns, &canonical, &arbitrary).unwrap();
+        let transition = managed_projection_transition(ns, &canonical, None, &arbitrary).unwrap();
+        assert!(transition.is_empty());
+
+        // Legacy exact content at canonical id is accepted.
+        let legacy = payload_with_content(
+            "fact",
+            crate::registry::registry_content(ns),
+            json!({"shacl_shapes": shape}),
+        );
+        let graphs = managed_source_graphs(ns, &canonical, &legacy).unwrap();
+        assert_eq!(graphs, vec![ManagedOntologyGraphId::registry(ns).unwrap()]);
+        let (graph, doc) = registry_projection_document(ns, &canonical, &legacy)
+            .unwrap()
+            .unwrap();
+        assert_eq!(graph, ManagedOntologyGraphId::registry(ns).unwrap());
+        assert_eq!(doc, shape.as_bytes());
+        validate_managed_payload(ns, &canonical, &legacy).unwrap();
+        let transition = managed_projection_transition(ns, &canonical, None, &legacy).unwrap();
+        assert!(transition.drops.is_empty());
+        assert_eq!(transition.writes.len(), 1);
+
+        // Metadata-marked relocated id is accepted/projected.
+        let relocated = payload_with_content(
+            "fact",
+            "arbitrary",
+            json!({"domain_registry": {"version": 1, "domains": ["a"]}, "shacl_shapes": shape}),
+        );
+        let graphs = managed_source_graphs(ns, "relocated-id", &relocated).unwrap();
+        assert_eq!(
+            graphs,
+            vec![ManagedOntologyGraphId::registry_with_source(ns, "relocated-id").unwrap()]
+        );
+        let (graph, _) = registry_projection_document(ns, "relocated-id", &relocated)
+            .unwrap()
+            .unwrap();
+        assert_eq!(graph.source_id(), "relocated-id");
+        validate_managed_payload(ns, "relocated-id", &relocated).unwrap();
+        let transition =
+            managed_projection_transition(ns, "relocated-id", None, &relocated).unwrap();
+        assert_eq!(transition.writes.len(), 1);
+
+        // Unmarked legacy content-only canonical row is recognized only at canonical id in its own namespace.
+        let legacy_no_shapes =
+            payload_with_content("fact", crate::registry::registry_content(ns), json!({}));
+        assert_eq!(
+            managed_source_graphs(ns, &canonical, &legacy_no_shapes)
+                .unwrap()
+                .len(),
+            1
+        );
+        // After relocation such a row is not discoverable/projected unless metadata carries domain_registry mark.
+        let relocated_legacy =
+            payload_with_content("fact", crate::registry::registry_content(ns), json!({}));
+        assert!(managed_source_graphs(ns, "other-id", &relocated_legacy)
+            .unwrap()
+            .is_empty());
+        assert!(
+            registry_projection_document(ns, "other-id", &relocated_legacy)
+                .unwrap()
+                .is_none()
         );
     }
 }

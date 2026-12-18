@@ -4692,7 +4692,7 @@ async fn registry_project_root(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
 ) -> Option<std::path::PathBuf> {
-    match crate::registry::find_registry_row(store.as_ref(), namespace).await {
+    match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
         Ok(Some((_, _, reg_p))) => reg_p
             .metadata
             .get("project_root")
@@ -5281,15 +5281,16 @@ pub(crate) async fn clear_finished_task_from_session_file(
     task_id: &str,
     roots: &[std::path::PathBuf],
 ) {
-    let registry_root = match crate::registry::find_registry_row(store.as_ref(), namespace).await {
-        Ok(Some((_, _, registry))) => registry
-            .metadata
-            .get("project_root")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(std::path::PathBuf::from),
-        _ => None,
-    };
+    let registry_root =
+        match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
+            Ok(Some((_, _, registry))) => registry
+                .metadata
+                .get("project_root")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from),
+            _ => None,
+        };
     let mut seen = HashSet::new();
     let roots: Vec<&std::path::PathBuf> = roots
         .iter()
@@ -6777,7 +6778,7 @@ pub(crate) async fn receipt_ledger_root(
     }
     let ns = crate::server::resolve_namespace(store, namespace).await;
     if let Ok(Some((_, _, registry))) =
-        crate::registry::find_registry_row(store.as_ref(), &ns).await
+        crate::registry::find_stored_registry_row(store.as_ref(), &ns).await
     {
         if let Some(p) = registry
             .metadata
@@ -6941,7 +6942,7 @@ async fn record_graph_query_inner(
     }
     if project_root.is_none() && !hint_under_home {
         if let Ok(Some((_, _, registry))) =
-            crate::registry::find_registry_row(store.as_ref(), &ns).await
+            crate::registry::find_stored_registry_row(store.as_ref(), &ns).await
         {
             if let Some(p) = registry
                 .metadata
@@ -7883,15 +7884,16 @@ async fn resolve_task_scope(
     namespace: &str,
 ) -> (std::path::PathBuf, gate::GateScope) {
     let explicit_root = explicit_root_arg(args).map(std::path::PathBuf::from);
-    let registry_root = match crate::registry::find_registry_row(store.as_ref(), namespace).await {
-        Ok(Some((_, _, reg_p))) => reg_p
-            .metadata
-            .get("project_root")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(std::path::PathBuf::from),
-        _ => None,
-    };
+    let registry_root =
+        match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
+            Ok(Some((_, _, reg_p))) => reg_p
+                .metadata
+                .get("project_root")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from),
+            _ => None,
+        };
     let daemon_root = crate::daemon::resolve_project_root();
 
     let mut candidates = Vec::new();
@@ -9875,7 +9877,7 @@ async fn build_registry_write(
     String,
 > {
     let (rid, existing_vec, mut payload, original_payload) =
-        match crate::registry::find_registry_row(store.as_ref(), namespace).await {
+        match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
             Ok(Some((id, vector, payload))) => (id, Some(vector), payload.clone(), Some(payload)),
             Ok(None) => (
                 crate::registry::registry_row_id(namespace),
@@ -9883,7 +9885,7 @@ async fn build_registry_write(
                 MemoryPayload {
                     content: format!("Domain registry for {namespace}"),
                     user_id: "system".to_string(),
-                    memory_type: "domain_registry".to_string(),
+                    memory_type: "fact".to_string(),
                     agent_name: None,
                     location: String::new(),
                     location_lines: String::new(),
@@ -9948,10 +9950,10 @@ async fn build_registry_write(
             .await
             .map_err(|_| "Failed to generate embedding.".to_string())?
     };
-    let expected_head = if let Some(original) = original_payload {
+    let expected_head = if let Some(original) = original_payload.as_ref() {
         crate::rdf::action::ExpectedHead::RowFingerprint {
             row_id: rid.clone(),
-            expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(Some(&original), 0),
+            expected_fingerprint: crate::rdf::scenario::fingerprint_stored_row(original),
         }
     } else {
         crate::rdf::action::ExpectedHead::AbsentOrInactive {
@@ -11776,7 +11778,7 @@ pub async fn handle_task_validate(args: Value, store: Arc<dyn VectorStore>) -> S
             );
         }
         // Enrichment state surface (F12/F14/F24), warn-first.
-        match crate::registry::find_registry_row(ls, &namespace).await {
+        match crate::registry::find_stored_registry_row(ls, &namespace).await {
             Ok(Some((_, _, reg_payload))) => {
                 let es = crate::registry::enrichment_state(&reg_payload.metadata);
                 if let Some(obj) = json.as_object_mut() {
@@ -19625,6 +19627,196 @@ exit 0
     }
 
     #[tokio::test]
+    async fn registry_project_root_reads_canonical_unmarked_archived_and_relocated_rows() {
+        // canonical unmarked + archived: stored lookup must still see it
+        let store = store_with_namespace("P1").await;
+        let rid = crate::registry::registry_row_id("P1");
+        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+        store
+            .upsert(
+                "P1",
+                &rid,
+                reg_vec,
+                MemoryPayload {
+                    content: "registry".to_string(),
+                    user_id: "u".to_string(),
+                    memory_type: "structural".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"project_root": "/tmp/p1", "archived": true}),
+                },
+            )
+            .await
+            .unwrap();
+        let got = registry_project_root(&store, "P1").await;
+        assert_eq!(got, Some(std::path::PathBuf::from("/tmp/p1")));
+
+        // metadata-marked relocated inactive row
+        let store = store_with_namespace("P2").await;
+        let reg_vec = StubEmbedder.embed("custom").await.unwrap();
+        store
+            .upsert(
+                "P2",
+                "relocated-reg",
+                reg_vec,
+                MemoryPayload {
+                    content: "custom".to_string(),
+                    user_id: "u".to_string(),
+                    memory_type: "domain_registry".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({
+                        "domain_registry": {"domains": []},
+                        "project_root": "/tmp/p2",
+                        "archived": true
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let got = registry_project_root(&store, "P2").await;
+        assert_eq!(got, Some(std::path::PathBuf::from("/tmp/p2")));
+    }
+
+    #[tokio::test]
+    async fn resolve_task_scope_uses_canonical_unmarked_registry_root() {
+        let git_root = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-b", "feature/canonical-root"])
+            .current_dir(git_root.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let store = store_with_namespace("Pscope").await;
+        let rid = crate::registry::registry_row_id("Pscope");
+        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+        store
+            .upsert(
+                "Pscope",
+                &rid,
+                reg_vec,
+                MemoryPayload {
+                    content: "registry".to_string(),
+                    user_id: "u".to_string(),
+                    memory_type: "structural".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({
+                        "project_root": git_root.path().to_string_lossy().to_string()
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let (root, scope) = resolve_task_scope(&json!({}), &store, "Pscope").await;
+        assert_eq!(root, git_root.path());
+        assert_eq!(scope.branch.as_deref(), Some("feature/canonical-root"));
+    }
+
+    #[tokio::test]
+    async fn build_registry_write_preserves_inactive_canonical_row_and_uses_stored_fingerprint() {
+        let store = store_with_namespace("P3").await;
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let rid = crate::registry::registry_row_id("P3");
+        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+        let original = MemoryPayload {
+            content: "registry".to_string(),
+            user_id: "keeper".to_string(),
+            memory_type: "structural".to_string(),
+            agent_name: Some("agent-x".to_string()),
+            location: "loc".to_string(),
+            location_lines: "1-2".to_string(),
+            metadata: json!({
+                "project_root": "/tmp/p3",
+                "archived": true,
+                "valid_to": "2099-01-01T00:00:00Z",
+                "superseded_by": "newer",
+                "doctor_state": {"ok": true},
+                "custom": "keep"
+            }),
+        };
+        store
+            .upsert("P3", &rid, reg_vec, original.clone())
+            .await
+            .unwrap();
+        let stored_original = store
+            .get("P3", &rid)
+            .await
+            .unwrap()
+            .expect("stored original row")
+            .1;
+        let out = build_registry_write(&store, &emb, "P3", &["alpha".to_string()])
+            .await
+            .unwrap()
+            .unwrap();
+        let (out_id, _vec, payload, head) = out;
+        assert_eq!(out_id, rid);
+        assert_eq!(payload.user_id, "keeper");
+        assert_eq!(payload.memory_type, "structural");
+        assert_eq!(payload.agent_name.as_deref(), Some("agent-x"));
+        assert_eq!(payload.location, "loc");
+        assert_eq!(payload.location_lines, "1-2");
+        assert_eq!(payload.metadata["project_root"], json!("/tmp/p3"));
+        assert_eq!(payload.metadata["archived"], json!(true));
+        assert_eq!(payload.metadata["valid_to"], json!("2099-01-01T00:00:00Z"));
+        assert_eq!(payload.metadata["superseded_by"], json!("newer"));
+        assert_eq!(payload.metadata["doctor_state"], json!({"ok": true}));
+        assert_eq!(payload.metadata["custom"], json!("keep"));
+        let domains = crate::registry::registry_domains(&payload.metadata);
+        assert!(domains.iter().any(|d| d == "alpha"));
+        match head {
+            crate::rdf::action::ExpectedHead::RowFingerprint {
+                row_id,
+                expected_fingerprint,
+            } => {
+                assert_eq!(row_id, rid);
+                assert_eq!(
+                    expected_fingerprint,
+                    crate::rdf::scenario::fingerprint_stored_row(&stored_original)
+                );
+            }
+            other => panic!("expected stored fingerprint head, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn build_registry_write_absent_uses_absent_or_inactive_head() {
+        let store = store_with_namespace("P4").await;
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let rid = crate::registry::registry_row_id("P4");
+        let out = build_registry_write(&store, &emb, "P4", &["beta".to_string()])
+            .await
+            .unwrap()
+            .unwrap();
+        let (out_id, _vec, payload, head) = out;
+        assert_eq!(out_id, rid);
+        assert_eq!(payload.memory_type, "fact");
+        assert_eq!(
+            crate::registry::registry_domains(&payload.metadata),
+            vec!["beta".to_string()]
+        );
+        assert_eq!(payload.metadata["domain_registry"]["version"], json!(2));
+        assert_eq!(
+            payload.metadata["domain_registry"]["domains"],
+            json!([{
+                "slug": "beta",
+                "parent": null,
+                "aliases": [],
+                "concept_iri": null
+            }])
+        );
+        match head {
+            crate::rdf::action::ExpectedHead::AbsentOrInactive { row_id } => {
+                assert_eq!(row_id, rid)
+            }
+            other => panic!("expected absent head, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
     async fn claim_resolves_scope_from_registry_project_root_and_explicit_worktree() {
         let _env_guard = crate::daemon::project_root_env_test_lock().await;
         let non_git = tempfile::tempdir().unwrap();
@@ -19641,23 +19833,22 @@ exit 0
         std::env::set_var("NEUROSTRATA_PROJECT_ROOT", non_git.path());
         let store = store_with_namespace("MyProj").await;
         let rid = crate::registry::registry_row_id("MyProj");
-        let content = crate::registry::registry_content("MyProj");
-        let reg_vec = StubEmbedder.embed(&content).await.unwrap();
-        let mut metadata = crate::registry::registry_metadata(&[]);
-        metadata["project_root"] = json!(git_wt.path().to_string_lossy().to_string());
+        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
         store
             .upsert(
                 "MyProj",
                 &rid,
                 reg_vec,
                 MemoryPayload {
-                    content,
+                    content: "registry".to_string(),
                     user_id: "kenton".to_string(),
                     memory_type: "structural".to_string(),
                     agent_name: None,
                     location: String::new(),
                     location_lines: String::new(),
-                    metadata,
+                    metadata: json!({
+                        "project_root": git_wt.path().to_string_lossy().to_string()
+                    }),
                 },
             )
             .await
@@ -19744,23 +19935,20 @@ exit 0
 
         let store = store_with_namespace("MyProj").await;
         let rid = crate::registry::registry_row_id("MyProj");
-        let content = crate::registry::registry_content("MyProj");
-        let reg_vec = StubEmbedder.embed(&content).await.unwrap();
-        let mut metadata = crate::registry::registry_metadata(&[]);
-        metadata["project_root"] = json!(main.to_string_lossy().to_string());
+        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
         store
             .upsert(
                 "MyProj",
                 &rid,
                 reg_vec,
                 MemoryPayload {
-                    content,
+                    content: "registry".to_string(),
                     user_id: "kenton".to_string(),
                     memory_type: "structural".to_string(),
                     agent_name: None,
                     location: String::new(),
                     location_lines: String::new(),
-                    metadata,
+                    metadata: json!({ "project_root": main.to_string_lossy().to_string() }),
                 },
             )
             .await
@@ -20272,23 +20460,22 @@ exit 0
         std::fs::create_dir_all(dir_b.path().join(".NeuroStrata")).unwrap();
         let store = store_with_namespace("MyProj").await;
         let rid = crate::registry::registry_row_id("MyProj");
-        let content = crate::registry::registry_content("MyProj");
-        let reg_vec = StubEmbedder.embed(&content).await.unwrap();
-        let mut metadata = crate::registry::registry_metadata(&[]);
-        metadata["project_root"] = json!(dir_a.path().to_string_lossy().to_string());
+        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
         store
             .upsert(
                 "MyProj",
                 &rid,
                 reg_vec,
                 MemoryPayload {
-                    content,
+                    content: "registry".to_string(),
                     user_id: "kenton".to_string(),
                     memory_type: "structural".to_string(),
                     agent_name: None,
                     location: String::new(),
                     location_lines: String::new(),
-                    metadata,
+                    metadata: json!({
+                        "project_root": dir_a.path().to_string_lossy().to_string()
+                    }),
                 },
             )
             .await

@@ -9311,17 +9311,17 @@ impl LadybugStore {
         self.read_with_turn_within("reading the database", READ_TURN_BUDGET, f)
     }
 
-    /// The namespace's active registry row (metadata-marked, or the legacy
-    /// canonical-id shape), or `None` when absent or inactive.
-    async fn active_registry_row(
+    /// The namespace's stored registry row for plain readers and in-place
+    /// writers: the canonical derived id counts regardless of shape/activity,
+    /// and a single metadata-marked relocated row is found even when inactive.
+    /// Ambiguity/read errors propagate.
+    async fn stored_registry_row(
         &self,
         namespace: &str,
     ) -> Result<Option<(String, MemoryPayload)>> {
         let namespace = namespace.to_string();
-        self.with_conn(move |conn| {
-            active_registry_row_in_conn(conn, &namespace, chrono::Utc::now().timestamp())
-        })
-        .await
+        self.with_conn(move |conn| stored_registry_row_in_conn(conn, &namespace))
+            .await
     }
 
     /// Tests only: take the store turn, as a long read elsewhere would.
@@ -16936,11 +16936,11 @@ fn memory_payload_in_conn(
     Ok(Some(memory_payload_from_row(&row)))
 }
 
-/// Every registry row in a namespace, in a deterministic order: the canonical
-/// derived id first when present, then id order. A relocated or externally
-/// seeded registry row keeps its original id, so metadata is the durable mark;
-/// the canonical id is accepted only in the legacy shape (generated registry
-/// content at the derived id).
+/// Every registry-row candidate in a namespace: the canonical derived id plus
+/// any row whose metadata contains the durable `domain_registry` mark. This is a
+/// raw candidate set (no payload-shape or activity prefilter); the shared
+/// registry selector decides which row qualifies for active authority vs stored
+/// plain read/write use.
 fn registry_rows_in_conn(
     conn: &Connection<'_>,
     namespace: &str,
@@ -16958,9 +16958,6 @@ fn registry_rows_in_conn(
         let row = row.row_result()?;
         let payload = memory_payload_from_row(&row);
         let id = format!("{}", row[7]);
-        if !crate::registry::is_registry_row_payload(&id, namespace, &payload) {
-            continue;
-        }
         rows.push((id, payload));
     }
     rows.sort_by(|(a, _), (b, _)| {
@@ -16973,18 +16970,37 @@ fn registry_rows_in_conn(
 
 /// The active registry row for catalog and index authority: inactive rows own no
 /// managed source, so an archived, retired or mesh-conflicting canonical row
-/// does not shadow another active marked row.
+/// does not shadow another active marked row. Ambiguity is refused.
 fn active_registry_row_in_conn(
     conn: &Connection<'_>,
     namespace: &str,
     now_ts: i64,
 ) -> Result<Option<(String, MemoryPayload)>> {
-    for (id, payload) in registry_rows_in_conn(conn, namespace)? {
-        if let Some((_valid_from, id, payload)) = active_index_row(id, payload, now_ts) {
-            return Ok(Some((id, payload)));
-        }
-    }
-    Ok(None)
+    let canonical_id = crate::registry::registry_row_id(namespace);
+    let rows = registry_rows_in_conn(conn, namespace)?;
+    crate::registry::select_registry_row(
+        namespace,
+        &canonical_id,
+        rows,
+        crate::registry::RegistryLookupMode::Active { now_ts },
+    )
+}
+
+/// The stored registry row for plain readers and in-place writers: the canonical
+/// derived id counts regardless of shape/activity, and a single metadata-marked
+/// relocated row is found even when inactive. Ambiguity is refused.
+fn stored_registry_row_in_conn(
+    conn: &Connection<'_>,
+    namespace: &str,
+) -> Result<Option<(String, MemoryPayload)>> {
+    let canonical_id = crate::registry::registry_row_id(namespace);
+    let rows = registry_rows_in_conn(conn, namespace)?;
+    crate::registry::select_registry_row(
+        namespace,
+        &canonical_id,
+        rows,
+        crate::registry::RegistryLookupMode::Stored,
+    )
 }
 
 /// Commit a write transaction, rolling back on either an inner error or a
@@ -21173,8 +21189,8 @@ impl VectorStore for LadybugStore {
                 slugs.sort();
                 slugs.dedup();
                 if !slugs.is_empty() {
-                    // read the active registry row, wherever it lives (optional)
-                    let reg_payload_opt = match self.active_registry_row(&namespace).await {
+                    // read the stored registry row, wherever it lives (optional)
+                    let reg_payload_opt = match self.stored_registry_row(&namespace).await {
                         Ok(p) => p,
                         Err(e) => {
                             tracing::warn!("registry lookup failed for '{namespace}': {e}");
@@ -21566,11 +21582,10 @@ impl VectorStore for LadybugStore {
             let pre_image = memory_payload_in_conn(conn, &namespace, &id)?;
             let pre_managed = pre_image.as_ref().is_some_and(|pre| {
                 pre.memory_type == ONTOLOGY_MEMORY_TYPE
-                    || crate::registry::is_registry_row(&pre.metadata)
+                    || crate::registry::is_registry_row_payload(&id, &namespace, pre)
             });
             let post_managed = payload.memory_type == ONTOLOGY_MEMORY_TYPE
-                || id == crate::registry::registry_row_id(&namespace)
-                || crate::registry::is_registry_row(&payload.metadata);
+                || crate::registry::is_registry_row_payload(&id, &namespace, &payload);
             let catalog_tables = if pre_managed || post_managed {
                 let catalog = ontobug::Catalog::from_database_uninitialized(
                     std::sync::Arc::clone(&catalog_context.db),
@@ -22757,8 +22772,7 @@ impl VectorStore for LadybugStore {
                     Some(payload) => crate::store::ontology_catalog::managed_source_graphs(
                         &namespace,
                         &effective_id,
-                        &payload.memory_type,
-                        &payload.metadata,
+                        payload,
                     )?,
                     None => Vec::new(),
                 };
@@ -22899,8 +22913,7 @@ impl VectorStore for LadybugStore {
         let index_to = to.to_string();
         let preflight_managed = payload.memory_type
             == crate::store::ontology_catalog::ONTOLOGY_MEMORY_TYPE
-            || crate::registry::is_registry_row(&payload.metadata)
-            || effective_id == crate::registry::registry_row_id(from);
+            || crate::registry::is_registry_row_payload(&effective_id, from, &payload);
         let catalog_context = self.ontobug_catalog_on_conn();
         let (id, from, to) = (effective_id, from.to_string(), to.to_string());
         let incoming = estimate_maintenance_wal_bytes(&[&id, &from, &to], 1);
@@ -22953,8 +22966,7 @@ impl VectorStore for LadybugStore {
                 let source_graphs = crate::store::ontology_catalog::managed_source_graphs(
                     &from,
                     &id,
-                    &moved_payload.memory_type,
-                    &moved_payload.metadata,
+                    &moved_payload,
                 )?;
                 let destination_ontology =
                     crate::store::ontology_catalog::ontology_projection_document(
@@ -22966,7 +22978,7 @@ impl VectorStore for LadybugStore {
                     crate::store::ontology_catalog::registry_projection_document(
                         &to,
                         &id,
-                        &moved_payload.metadata,
+                        &moved_payload,
                     )?;
 
                 if catalog_tables
@@ -35704,6 +35716,213 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    async fn registry_row_conn_selectors_active_vs_stored_and_ambiguity() {
+        let store = retired_test_store().await;
+        let ns = "probe";
+        let cid = crate::registry::registry_row_id(ns);
+        let now = crate::rdf::action::current_action_timestamp();
+
+        // Canonical strict/active.
+        let canonical = MemoryPayload {
+            content: crate::registry::registry_content(ns),
+            user_id: "system".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: crate::registry::registry_metadata(&["auth".to_string()]),
+        };
+        store
+            .upsert(ns, &cid, vec![0.0; 4], canonical.clone())
+            .await
+            .unwrap();
+        let (id, payload) = store
+            .with_conn({
+                let ns = ns.to_string();
+                move |conn| active_registry_row_in_conn(conn, &ns, now).map(|o| o.unwrap())
+            })
+            .await
+            .unwrap();
+        assert_eq!(id, cid);
+        assert!(crate::registry::is_registry_row_payload(&id, ns, &payload));
+
+        // Stored canonical unmarked/inactive is found by stored selector but not active.
+        let mut unmarked = canonical.clone();
+        unmarked.content = "arbitrary".to_string();
+        unmarked.metadata = json!({"note":"x", "archived": true});
+        store
+            .upsert(ns, &cid, vec![0.0; 4], unmarked)
+            .await
+            .unwrap();
+        let active = store
+            .with_conn({
+                let ns = ns.to_string();
+                move |conn| active_registry_row_in_conn(conn, &ns, now)
+            })
+            .await
+            .unwrap();
+        assert!(active.is_none());
+        let (id, payload) = store
+            .with_conn({
+                let ns = ns.to_string();
+                move |conn| stored_registry_row_in_conn(conn, &ns).map(|o| o.unwrap())
+            })
+            .await
+            .unwrap();
+        assert_eq!(id, cid);
+        assert_eq!(payload.content, "arbitrary");
+        assert_eq!(payload.metadata.get("archived"), Some(&json!(true)));
+
+        // Marked relocated row (inactive) found by stored selector.
+        delete_row_raw(&store, ns, &cid).await;
+        let mut relocated = canonical.clone();
+        relocated.metadata["archived"] = json!(true);
+        store
+            .upsert(ns, "relocated-reg", vec![0.0; 4], relocated)
+            .await
+            .unwrap();
+        let stored = store
+            .with_conn({
+                let ns = ns.to_string();
+                move |conn| stored_registry_row_in_conn(conn, &ns).map(|o| o.unwrap())
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored.0, "relocated-reg");
+
+        // Ambiguity error sorted ids (remove the relocated row so exactly two
+        // marked candidates remain).
+        delete_row_raw(&store, ns, "relocated-reg").await;
+        let marked = canonical.clone();
+        store
+            .upsert(ns, "z-row", vec![0.0; 4], marked.clone())
+            .await
+            .unwrap();
+        store
+            .upsert(ns, "a-row", vec![0.0; 4], marked)
+            .await
+            .unwrap();
+        let err = store
+            .with_conn({
+                let ns = ns.to_string();
+                move |conn| stored_registry_row_in_conn(conn, &ns)
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(
+            "ambiguous registry rows for namespace 'probe': multiple candidates (a-row, z-row)"
+        ));
+    }
+
+    #[tokio::test]
+    async fn action_batch_row_fingerprint_inactive_stored_row_accepts_stored_or_sentinel() {
+        use crate::rdf::action::{ActionError, ActionWriteSet, ExpectedHead, StagedMemoryWrite};
+
+        let store = retired_test_store().await;
+        let mut inactive = retired_test_payload("fact", "agent", json!({"marker": "inactive"}));
+        inactive.metadata["archived"] = json!(true);
+        seed_foreign_prefixed_row(&store, "probe", "probe::inactive", &inactive).await;
+        let (_, stored) = store
+            .get("probe", "probe::inactive")
+            .await
+            .unwrap()
+            .unwrap();
+        let now_ts = crate::rdf::action::current_action_timestamp();
+        let stored_fp = crate::rdf::scenario::fingerprint_stored_row(&stored);
+        let live_fp = crate::rdf::scenario::fingerprint_live_row(Some(&stored), now_ts);
+        assert_ne!(
+            stored_fp, live_fp,
+            "inactive row should not collapse to sentinel when fingerprinted as stored content"
+        );
+
+        // Unchanged inactive row passes with stored fingerprint.
+        let mut updated = stored.clone();
+        updated.content = "updated inactive".to_string();
+        store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: vec![ExpectedHead::RowFingerprint {
+                        row_id: "probe::inactive".to_string(),
+                        expected_fingerprint: stored_fp,
+                    }],
+                    writes: vec![StagedMemoryWrite {
+                        id: "probe::inactive".to_string(),
+                        vector: vec![0.2; 4],
+                        payload: updated.clone(),
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect("stored fingerprint should guard inactive row");
+
+        // Changed inactive row conflicts when expected stored fingerprint no longer matches.
+        let (_, changed) = store
+            .get("probe", "probe::inactive")
+            .await
+            .unwrap()
+            .unwrap();
+        let err = store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: vec![ExpectedHead::RowFingerprint {
+                        row_id: "probe::inactive".to_string(),
+                        expected_fingerprint: stored_fp,
+                    }],
+                    writes: vec![StagedMemoryWrite {
+                        id: "probe::inactive".to_string(),
+                        vector: vec![0.3; 4],
+                        payload: changed.clone(),
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .unwrap_err();
+        match err {
+            ActionError::ConflictWithNewerVersion { superseded_by, .. } => {
+                let actual = crate::rdf::scenario::fingerprint_stored_row(&changed);
+                assert_eq!(superseded_by, format!("fingerprint:{actual:016x}"));
+            }
+            other => panic!("expected conflict, got {other:?}"),
+        }
+
+        // Legacy absent sentinel expectation for inactive row still works.
+        let mut inactive2 = retired_test_payload("fact", "agent", json!({"marker": "inactive2"}));
+        inactive2.metadata["archived"] = json!(true);
+        seed_foreign_prefixed_row(&store, "probe", "probe::inactive2", &inactive2).await;
+        let (_, stored2) = store
+            .get("probe", "probe::inactive2")
+            .await
+            .unwrap()
+            .unwrap();
+        let sentinel = crate::rdf::scenario::fingerprint_live_row(Some(&stored2), now_ts);
+        let mut updated2 = stored2.clone();
+        updated2.content = "sentinel ok".to_string();
+        store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: vec![ExpectedHead::RowFingerprint {
+                        row_id: "probe::inactive2".to_string(),
+                        expected_fingerprint: sentinel,
+                    }],
+                    writes: vec![StagedMemoryWrite {
+                        id: "probe::inactive2".to_string(),
+                        vector: vec![0.4; 4],
+                        payload: updated2,
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect("legacy absent sentinel should still match inactive row");
+    }
+
+    #[tokio::test]
     async fn action_batch_refuses_a_raw_spelling_owned_by_another_namespace() {
         use crate::rdf::action::{ActionWriteSet, StagedMemoryWrite};
 
@@ -43429,6 +43648,69 @@ eurostrata\src\daemon.rs",
         assert!(
             idx.expand_domain("auth").contains(&"tls".to_string()),
             "a busy refresh must keep the seeded domain tree"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_ontology_keeps_cached_index_on_ambiguous_registry_rows() {
+        let dir = std::env::temp_dir().join(format!("ns-ontology-ambig-{}", uuid::Uuid::new_v4()));
+        let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        store.init("probe").await.expect("create the schema");
+
+        let entries = vec![
+            serde_json::json!({"slug":"auth","parent":null,"aliases":["authentication"],"concept_iri":null}),
+            serde_json::json!({"slug":"tls","parent":"auth","aliases":["ssl"],"concept_iri":null}),
+        ];
+        let registry_id = crate::registry::registry_row_id("probe");
+        let payload = MemoryPayload {
+            content: crate::registry::registry_content("probe"),
+            user_id: "system".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: crate::registry::registry_metadata_v2(&entries),
+        };
+        store
+            .upsert(
+                "probe",
+                &registry_id,
+                vec![1.1, 0.0, 0.0, 0.0],
+                payload.clone(),
+            )
+            .await
+            .unwrap();
+        store.refresh_ontology("probe").await;
+        assert_eq!(
+            store.get_ontology("probe").canonical_slug("authentication"),
+            Some("auth".to_string()),
+            "the successful refresh seeds the cache"
+        );
+
+        // Introduce ambiguity: two marked noncanonical registry rows and no qualifying canonical.
+        let mut bad = payload.clone();
+        bad.metadata = crate::registry::registry_metadata(&["auth".to_string()]);
+        store
+            .upsert("probe", "z-reg-row", vec![1.1, 0.0, 0.0, 0.0], bad.clone())
+            .await
+            .unwrap();
+        store
+            .upsert("probe", "a-reg-row", vec![1.1, 0.0, 0.0, 0.0], bad)
+            .await
+            .unwrap();
+        // Remove canonical so selector sees ambiguous marked rows.
+        delete_row_raw(&store, "probe", &registry_id).await;
+
+        store.refresh_ontology("probe").await;
+        let idx = store.get_ontology("probe");
+        assert_eq!(
+            idx.canonical_slug("authentication"),
+            Some("auth".to_string()),
+            "ambiguous registry rows must keep the last good index"
+        );
+        assert!(
+            idx.expand_domain("auth").contains(&"tls".to_string()),
+            "ambiguous registry rows must keep the seeded domain tree"
         );
     }
 
@@ -58278,7 +58560,7 @@ fn load_authoritative_catalog_sources(
         match crate::store::ontology_catalog::registry_projection_document(
             namespace,
             &registry_id,
-            &payload.metadata,
+            &payload,
         ) {
             Ok(Some((graph, document))) => {
                 sources.push(AuthoritativeCatalogSource::shacl(graph, document));
@@ -58374,11 +58656,7 @@ fn load_reconcile_authoritative_sources(
     // graph becomes a drop target. Metadata locates a relocated row's actual
     // id so its destination graph stays authoritative.
     if let Some((registry_id, payload)) = active_registry_row_in_conn(conn, namespace, now_ts)? {
-        match catalog_surface::registry_projection_document(
-            namespace,
-            &registry_id,
-            &payload.metadata,
-        ) {
+        match catalog_surface::registry_projection_document(namespace, &registry_id, &payload) {
             Ok(Some((graph, document))) => {
                 sources.push(AuthoritativeCatalogSource::shacl(graph, document));
             }
@@ -59337,12 +59615,14 @@ impl LadybugStore {
                 move |conn: &Connection| -> Result<OntologyLoad> {
                     let safe_ns = escape_ladybug_string(&namespace_owned);
                     let mut registry = None;
-                    if let Ok(Some((id, payload))) = active_registry_row_in_conn(
+                    if let Some((id, payload)) = active_registry_row_in_conn(
                         conn,
                         &namespace_owned,
                         chrono::Utc::now().timestamp(),
-                    ) {
-                        // Disposition: registry metadata is best-effort (skipped on query failure); a failed row reads as no row, the same way.
+                    )? {
+                        // Registry authority is shared with the catalog. Read/ambiguity
+                        // errors fail this load so the outer refresh path preserves the
+                        // last good cache instead of silently dropping registry input.
                         registry = Some((id, payload.metadata));
                     }
 
@@ -59718,7 +59998,7 @@ impl LadybugStore {
                 slugs.dedup();
                 if !slugs.is_empty() {
                     let reg_payload_opt = self
-                        .active_registry_row(namespace)
+                        .stored_registry_row(namespace)
                         .await
                         .unwrap_or_default();
                     let mut iris: Vec<String> = Vec::new();
@@ -60181,7 +60461,6 @@ impl LadybugStore {
 
         let mut lexical_docs = Vec::with_capacity(batch.writes.len());
         let mut refresh_ont = false;
-        let rid = crate::registry::registry_row_id(&ns);
 
         for (index, w) in batch.writes.iter_mut().enumerate() {
             if let Some(topology) = w.payload.metadata.get_mut("topology") {
@@ -60194,12 +60473,14 @@ impl LadybugStore {
                     now_ts,
                 );
             }
+            let effective_id = id_pairs
+                .get(index)
+                .map(|pair| pair.canonical.as_str())
+                .unwrap_or(w.id.as_str());
             if w.payload.memory_type == "action_type"
                 || w.payload.memory_type == "thesis"
                 || w.payload.memory_type == "concept"
-                || crate::registry::is_registry_row(&w.payload.metadata)
-                || w.id == rid
-                || id_pairs[index].canonical == rid
+                || crate::registry::is_registry_row_payload(effective_id, &ns, &w.payload)
             {
                 refresh_ont = true;
             }
@@ -60212,12 +60493,12 @@ impl LadybugStore {
         // whether drops are possible; an ordinary fresh batch pays one
         // metadata read and no DDL.
         let post_managed = batch.writes.iter().enumerate().any(|(index, write)| {
+            let effective_id = id_pairs
+                .get(index)
+                .map(|pair| pair.canonical.as_str())
+                .unwrap_or(write.id.as_str());
             write.payload.memory_type == ONTOLOGY_MEMORY_TYPE
-                || crate::registry::is_registry_row(&write.payload.metadata)
-                || write.id == rid
-                || id_pairs
-                    .get(index)
-                    .is_some_and(|pair| pair.canonical == rid)
+                || crate::registry::is_registry_row_payload(effective_id, &ns, &write.payload)
         });
         let probe_catalog = !batch.writes.is_empty();
         let catalog_context = self.ontobug_catalog_on_conn();
@@ -60633,12 +60914,28 @@ impl LadybugStore {
                                             metadata,
                                         }
                                     });
-                                let actual_fp =
+                                let actual_live_fp =
                                     crate::rdf::scenario::fingerprint_live_row(live_payload.as_ref(), now_ts);
-                                if actual_fp != *expected_fingerprint {
+                                let (matches, reported_fp) = match live_payload.as_ref() {
+                                    Some(payload)
+                                        if !crate::rdf::action::is_active_payload(payload, now_ts) =>
+                                    {
+                                        let stored_fp =
+                                            crate::rdf::scenario::fingerprint_stored_row(payload);
+                                        // Inactive stored rows: accept the stored-content
+                                        // fingerprint (guards in-place updates) and also
+                                        // accept the legacy absent sentinel so staged
+                                        // scenarios remain compatible.
+                                        let ok = *expected_fingerprint == stored_fp
+                                            || *expected_fingerprint == actual_live_fp;
+                                        (ok, stored_fp)
+                                    }
+                                    _ => (*expected_fingerprint == actual_live_fp, actual_live_fp),
+                                };
+                                if !matches {
                                     return Err(ActionError::ConflictWithNewerVersion {
                                         receipt_id: row_id.clone(),
-                                        superseded_by: format!("fingerprint:{actual_fp:016x}"),
+                                        superseded_by: format!("fingerprint:{reported_fp:016x}"),
                                     });
                                 }
                             }
@@ -71986,7 +72283,10 @@ mod ontology_projection_tx_tests {
             })
             .await
             .expect("record the alias");
+        // Legacy canonical content is registry identity only at the canonical id,
+        // so this payload is managed only if alias resolution feeds `final_id`.
         let mut payload = ordinary_payload("fact");
+        payload.content = crate::registry::registry_content("probe");
         payload.metadata = json!({"shacl_shapes": "not turtle @@@"});
         let error = store
             .upsert("probe", "alias-request", vec![], payload)
@@ -72001,10 +72301,17 @@ mod ontology_projection_tx_tests {
     #[test]
     fn managed_source_graphs_tracks_registry_namespace_and_ontology_id() {
         let registry = crate::registry::registry_row_id("probe");
-        let registry_metadata = crate::registry::registry_metadata(&["auth".to_string()]);
+        let registry_payload = MemoryPayload {
+            content: crate::registry::registry_content("probe"),
+            user_id: "system".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: crate::registry::registry_metadata(&["auth".to_string()]),
+        };
         let registry_graphs =
-            managed_source_graphs("probe", &registry, "context", &registry_metadata)
-                .expect("registry graphs");
+            managed_source_graphs("probe", &registry, &registry_payload).expect("registry graphs");
         assert_eq!(
             registry_graphs,
             vec![ManagedOntologyGraphId::registry("probe").expect("registry graph")]
@@ -72014,18 +72321,36 @@ mod ontology_projection_tx_tests {
             registry,
             "the source identity is the actual row id"
         );
+        let ontology_payload = MemoryPayload {
+            content: "x".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "ontology".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
         assert_eq!(
-            managed_source_graphs("probe", "probe::onto", "ontology", &json!({}))
+            managed_source_graphs("probe", "probe::onto", &ontology_payload)
                 .expect("ontology graphs"),
             vec![ManagedOntologyGraphId::memory("probe", "probe::onto").expect("memory graph")]
         );
-        assert!(
-            managed_source_graphs("probe", "probe::fact", "fact", &json!({}))
-                .expect("ordinary row")
-                .is_empty()
-        );
+        let ordinary = MemoryPayload {
+            content: "x".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        assert!(managed_source_graphs("probe", "probe::fact", &ordinary)
+            .expect("ordinary row")
+            .is_empty());
+        let mut marked_relocated = ordinary.clone();
+        marked_relocated.metadata = crate::registry::registry_metadata(&["auth".to_string()]);
         assert_eq!(
-            managed_source_graphs("probe", "probe::fact", "fact", &registry_metadata)
+            managed_source_graphs("probe", "probe::fact", &marked_relocated)
                 .expect("registry metadata"),
             vec![ManagedOntologyGraphId::registry("probe").expect("registry graph")],
             "registry metadata names the registry graph even under another id"
@@ -72534,12 +72859,20 @@ mod ontology_projection_tx_tests {
                 ManagedOntologyGraphId::memory(reserved, "row").is_err(),
                 "a reserved memory graph is refused"
             );
+            let reserved_payload = MemoryPayload {
+                content: crate::registry::registry_content(reserved),
+                user_id: "u".to_string(),
+                memory_type: "context".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({}),
+            };
             assert!(
                 managed_source_graphs(
                     reserved,
                     &crate::registry::registry_row_id(reserved),
-                    "context",
-                    &json!({})
+                    &reserved_payload,
                 )
                 .is_err(),
                 "the managed-source detector refuses the reserved namespace"
@@ -72803,6 +73136,7 @@ mod ontology_projection_tx_tests {
     async fn scenario_commit_does_not_double_project_catalog() {
         use crate::rdf::scenario::{
             commit_scenario, create_scenario, stage_scenario_memory, ScenarioCommitOutcome,
+            ScenarioMemoryStage,
         };
 
         let (_dir, store) = test_store().await;
@@ -72826,15 +73160,17 @@ mod ontology_projection_tx_tests {
         let ttl = format!("@prefix owl: <{OWL}> .\n<{ontology_iri}> a owl:Ontology .\n");
         stage_scenario_memory(
             &store,
-            ns,
-            "scen-projection",
-            Some("scen-onto".to_string()),
-            "ontology",
-            &ttl,
-            ontology_metadata(ontology_iri, &[]),
-            None,
-            Vec::new(),
             &security,
+            ScenarioMemoryStage {
+                namespace: ns,
+                scenario_id: "scen-projection",
+                memory_id: Some("scen-onto".to_string()),
+                memory_type: "ontology",
+                content: &ttl,
+                metadata: ontology_metadata(ontology_iri, &[]),
+                retire_id: None,
+                edges: Vec::new(),
+            },
         )
         .await
         .expect("stage ontology row");

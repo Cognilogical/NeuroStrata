@@ -157,10 +157,13 @@ pub async fn load_custom_insights(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
 ) -> Vec<InsightDefinition> {
-    let Ok(Some((_, _, payload))) =
-        crate::registry::find_registry_row(store.as_ref(), namespace).await
-    else {
-        return Vec::new();
+    let payload = match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
+        Ok(Some((_, _, payload))) => payload,
+        Ok(None) => return Vec::new(),
+        Err(e) => {
+            tracing::warn!("failed to load custom insights for '{namespace}': {e}");
+            return Vec::new();
+        }
     };
     let Some(arr) = payload
         .metadata
@@ -191,7 +194,7 @@ pub async fn save_custom_insight(
     }
 
     let (reg_id, vector, mut payload) =
-        match crate::registry::find_registry_row(store.as_ref(), namespace).await {
+        match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
             Ok(Some(found)) => found,
             Ok(None) => (
                 registry_row_id(namespace),
@@ -296,11 +299,12 @@ pub async fn remove_custom_insight(
         return Err(format!("built-in insight '{slug}' cannot be removed"));
     }
 
-    let Ok(Some((reg_id, vector, mut payload))) =
-        crate::registry::find_registry_row(store.as_ref(), namespace).await
-    else {
-        return Ok(false);
-    };
+    let (reg_id, vector, mut payload) =
+        match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
+            Ok(Some(found)) => found,
+            Ok(None) => return Ok(false),
+            Err(e) => return Err(format!("failed to read registry row: {e}")),
+        };
     let mut existing_defs: Vec<InsightDefinition> = payload
         .metadata
         .get("insight_definitions")
@@ -1850,5 +1854,125 @@ mod tests {
             .unwrap();
         assert!((cov.current_value - 0.0).abs() < 1e-6);
         assert!(cov.top_offenders.iter().any(|o| o.contains("src/priv.rs")));
+    }
+
+    #[tokio::test]
+    async fn custom_insights_handle_unmarked_relocated_and_inactive_registry_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> =
+            Arc::new(LadybugStore::new(dir.path().join("db"), 384).expect("store init"));
+        let ns = "InsightsRegistryCompat";
+        store.init(ns).await.unwrap();
+
+        let rid = crate::registry::registry_row_id(ns);
+        let original = MemoryPayload {
+            content: "registry".to_string(),
+            user_id: "keeper".to_string(),
+            memory_type: "structural".to_string(),
+            agent_name: Some("agent-x".to_string()),
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "project_root": "/tmp/insights",
+                "archived": true,
+                "doctor_state": {"ok": true},
+                "custom": "keep"
+            }),
+        };
+        store
+            .upsert(ns, &rid, vec![0.0; 384], original.clone())
+            .await
+            .unwrap();
+
+        let saved = save_custom_insight(
+            &store,
+            ns,
+            InsightDefinition {
+                name: "my-insight".to_string(),
+                title: "My Insight".to_string(),
+                query_kind: InsightQueryKind::Sparql,
+                query: "SELECT ?s WHERE { ?s ?p ?o } LIMIT 1".to_string(),
+                path_prefix: None,
+                created_at: 100,
+            },
+        )
+        .await
+        .expect("save");
+        assert_eq!(saved.name, "my-insight");
+
+        let (_, payload) = store.get(ns, &rid).await.unwrap().expect("row");
+        assert_eq!(payload.user_id, "keeper");
+        assert_eq!(payload.metadata["project_root"], json!("/tmp/insights"));
+        assert_eq!(payload.metadata["archived"], json!(true));
+        assert_eq!(payload.metadata["doctor_state"], json!({"ok": true}));
+        assert_eq!(payload.metadata["custom"], json!("keep"));
+
+        let loaded = load_custom_insights(&store, ns).await;
+        assert!(loaded.iter().any(|d| d.name == "my-insight"));
+
+        // relocated metadata-marked inactive row
+        let ns2 = "InsightsRegistryRelocated";
+        store.init(ns2).await.unwrap();
+        let relocated = MemoryPayload {
+            content: "custom".to_string(),
+            user_id: "keeper2".to_string(),
+            memory_type: "domain_registry".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "domain_registry": {"domains": []},
+                "archived": true,
+                "insight_definitions": [{
+                    "name": "relocated-insight",
+                    "title": "Relocated",
+                    "query_kind": "sparql",
+                    "query": "SELECT ?s WHERE { ?s ?p ?o } LIMIT 1",
+                    "created_at": 101
+                }]
+            }),
+        };
+        store
+            .upsert(ns2, "relocated-reg", vec![0.0; 384], relocated)
+            .await
+            .unwrap();
+        let loaded = load_custom_insights(&store, ns2).await;
+        assert!(loaded.iter().any(|d| d.name == "relocated-insight"));
+        let removed = remove_custom_insight(&store, ns2, "relocated-insight")
+            .await
+            .expect("remove");
+        assert!(removed);
+        let removed_again = remove_custom_insight(&store, ns2, "relocated-insight")
+            .await
+            .expect("remove again");
+        assert!(!removed_again);
+    }
+
+    #[tokio::test]
+    async fn custom_insights_surface_store_read_errors() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        mock.set_get_fails(true);
+        let store: Arc<dyn VectorStore> = mock;
+        let ns = "InsightsReadErrNs";
+        assert!(load_custom_insights(&store, ns).await.is_empty());
+        let err = save_custom_insight(
+            &store,
+            ns,
+            InsightDefinition {
+                name: "my-insight".to_string(),
+                title: "My Insight".to_string(),
+                query_kind: InsightQueryKind::Sparql,
+                query: "SELECT ?s WHERE { ?s ?p ?o } LIMIT 1".to_string(),
+                path_prefix: None,
+                created_at: 100,
+            },
+        )
+        .await
+        .expect_err("save must refuse when the registry row cannot be read");
+        assert!(err.contains("failed to read registry row"), "{err}");
+        let err = remove_custom_insight(&store, ns, "my-insight")
+            .await
+            .expect_err("remove must refuse when the registry row cannot be read");
+        assert!(err.contains("failed to read registry row"), "{err}");
     }
 }

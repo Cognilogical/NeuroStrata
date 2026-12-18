@@ -170,7 +170,7 @@ fn value_to_iri(v: &Value) -> Option<String> {
 /// Collect ontology warnings for a namespace (advisory, never blocks).
 pub async fn ontology_warnings(store: &LadybugStore, namespace: &str) -> Vec<Value> {
     let mut out = Vec::new();
-    let meta = match registry::find_registry_row(store, namespace).await {
+    let meta = match registry::find_stored_registry_row(store, namespace).await {
         Ok(Some((_, _, payload))) => payload.metadata,
         Ok(None) => Value::Null,
         Err(e) => {
@@ -330,5 +330,41 @@ mod tests {
             format!("{}{annotate_msg}", strict_warn_prefix("strict")),
             format!("[strict] {annotate_msg}")
         );
+    }
+
+    #[tokio::test]
+    async fn ontology_warnings_reads_canonical_unmarked_inactive_registry_row() {
+        use crate::traits::VectorStore;
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            crate::store::ladybug::LadybugStore::for_testing(tmp.path().join("db"), 4).unwrap();
+        let ns = "og-ns";
+        store.init(ns).await.unwrap();
+        let rid = crate::registry::registry_row_id(ns);
+        store
+            .upsert(
+                ns,
+                &rid,
+                vec![0.0; 4],
+                crate::traits::MemoryPayload {
+                    content: "registry".to_string(),
+                    user_id: "u".to_string(),
+                    memory_type: "structural".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({
+                        "archived": true,
+                        "ontology_config": {"path": "/tmp/nope-vocab.json", "mode":"annotate"}
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let warnings = ontology_warnings(&store, ns).await;
+        assert!(warnings.iter().any(|v| {
+            v.get("reason").and_then(|r| r.as_str()) == Some("unreadable")
+                && v.get("path").and_then(|p| p.as_str()) == Some("/tmp/nope-vocab.json")
+        }));
     }
 }
