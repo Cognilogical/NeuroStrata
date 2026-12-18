@@ -963,15 +963,16 @@ pub trait VectorStore: Send + Sync + AsAny {
     }
 
     /// Bounded, deterministic candidate lookup for relocated/marked registry rows.
-    /// Production stores MUST override with a scoped bounded query; default does not
-    /// silently fall back to a full namespace scan. Non-registry test stores return
-    /// no candidates (no scan).
+    /// Production stores MUST override with a scoped bounded query; default errors
+    /// (no silent full-namespace fallback, no silent empty mask).
     async fn list_marked_registry_rows(
         &self,
         _namespace: &str,
         _limit: usize,
     ) -> Result<Vec<SearchResult>> {
-        Ok(Vec::new())
+        Err(anyhow::anyhow!(
+            "list_marked_registry_rows is not supported by this store"
+        ))
     }
 
     /// Whether any row in one of `namespaces`, with one of `memory_types`, has

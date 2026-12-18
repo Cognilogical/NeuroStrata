@@ -440,6 +440,28 @@ impl VectorStore for MockStore {
         })
     }
 
+    async fn list_marked_registry_rows(
+        &self,
+        namespace: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchResult>> {
+        let mut rows = self.rows.lock().expect("mock store lock");
+        let mut out: Vec<SearchResult> = rows
+            .iter()
+            .filter(|r| r.namespace == namespace)
+            .filter(|r| r.payload.metadata.get("domain_registry").is_some())
+            .map(|r| SearchResult {
+                id: r.id.clone(),
+                score: 0.0,
+                payload: r.payload.clone(),
+                evidence: None,
+            })
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out.truncate(limit);
+        Ok(out)
+    }
+
     async fn nearest_by_raw_distance(
         &self,
         namespace: &str,
