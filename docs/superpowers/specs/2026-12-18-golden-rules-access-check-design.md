@@ -1,0 +1,76 @@
+# Golden Rules Access Check Design
+
+## Outcome
+
+A Golden Rule with a `visible_to` list reaches only its owner, the principals
+on the list, and `admin`. Rules saved where later readers see them hold public
+rules only.
+
+## Problem
+
+1. The shared Golden Rule step took no principal. Replies to `task_create`,
+   `task_claim` and `get_snapshot` carried every rule to every caller.
+2. Copies built for one caller were saved for all. The task's
+   `subagent_prompt_injection` and `.NeuroStrata/active_session.json` carried
+   the rules, and `task_list` reused the saved block for any caller.
+3. Metadata that did not parse was read as `null`, and `null` has no
+   `visible_to`, so everyone could read the row. The next read then rewrote it
+   to `{"access_count":1}`, which dropped the list for good.
+
+## Design
+
+- `rebac.rs` gains `may_read_rule(principal, user_id, metadata)`, which is
+  `can_read_memory`, and `is_public_rule(metadata)`, which is
+  `!is_restricted(metadata)`: no list, an empty list, or a list naming `*`
+  (as a string or as `{"principal": "*"}`). Both take plain values, not
+  `SearchResult`, because a test compiles `rebac.rs` on its own.
+- `GoldenRuleCandidates` reads the global rows and the project's pinned rows
+  once per operation. `rules(RuleAccess)` then projects them: `Caller(principal)`
+  for a live reply, `Public` for a saved copy. Access is checked before
+  ranking and before both dedups, so a hidden rule never displaces a readable
+  one with the same text or id.
+- Live replies use the authenticated principal: the `golden_rules` field of
+  task create and claim, and the rules block of `get_snapshot`.
+- Saved copies use `Public`: `active_session.json` (claim, update, session
+  events, snapshot), the rules in the task's `subagent_prompt_injection`, and
+  the handoff refresh. `task_list` rebuilds prompt blocks with `Public` too.
+  A subagent is not told about a restricted rule its session may read.
+- A claim reads the rule rows once, not twice. `task_list` reads them once for
+  all its tasks.
+- A Golden Rule row is never a search hit in `items`. The hit loop skips every
+  row that qualifies as a Golden Rule candidate, so a rule with the same text
+  as another no longer shows up there, and a failed rule read no longer lets a
+  restricted rule through as a hit.
+- Unreadable metadata fails closed. It is non-blank text that is not a JSON
+  object or `null`. `list_with_unreadable` returns the global rows plus the ids
+  of such rows; the Golden Rule step drops them for every caller, `admin`
+  included. Empty, blank and `null` metadata stay public. The global snapshot
+  uses the same read and passes the ids on.
+- `increment_access_count` no longer rewrites unreadable metadata. Empty or
+  `null` metadata still starts a fresh object at 1.
+
+## Tests
+
+- A restricted global rule and a restricted pinned project rule are absent for
+  a stranger in claim, create (short and full) and snapshot replies, and
+  present for the owner, a listed principal and `admin`.
+- Each saved copy is written public-only: claim, repeat claim, note, rename,
+  unblock, claim by update, snapshot, and the `task_list` rebuild. A public
+  control rule shows the write happened.
+- An `anonymous`-owned restricted rule is not saved; one naming `*` is.
+- A hidden rule does not shadow a readable rule with the same text or id.
+- Access revoked between two claims applies on the second claim.
+- Rows with invalid JSON or JSON array metadata give no Golden Rule, and their
+  stored metadata is unchanged after an access-count increment.
+- Empty, blank and `null` metadata still count as public and are still counted.
+- A counting store sees one rule read per claim and per `task_list` call.
+
+## Not covered
+
+- The memory list in `get_snapshot`.
+- Other search hits, graph edges and bridges.
+- `task_decisions` and ruling previews.
+- Copies saved before this change; they keep what they had until rewritten.
+- Other store readers that decode metadata.
+- A `visible_to` of the wrong type.
+- Claim emptying a file's rules when the rule read fails.
