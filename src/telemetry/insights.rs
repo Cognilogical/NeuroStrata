@@ -1966,6 +1966,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn custom_insights_active_canonical_unmarked_save_load_remove() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> =
+            Arc::new(LadybugStore::new(dir.path().join("db"), 384).expect("store init"));
+        let ns = "InsightsRegistryCanonicalUnmarked";
+        store.init(ns).await.unwrap();
+
+        let rid = crate::registry::registry_row_id(ns);
+        let original = MemoryPayload {
+            content: "registry".to_string(),
+            user_id: "keeper".to_string(),
+            memory_type: "structural".to_string(),
+            agent_name: Some("agent-x".to_string()),
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "project_root": "/tmp/insights-canonical",
+                "custom": "keep"
+            }),
+        };
+        store
+            .upsert(ns, &rid, vec![0.0; 384], original.clone())
+            .await
+            .unwrap();
+
+        let saved = save_custom_insight(
+            &store,
+            ns,
+            InsightDefinition {
+                name: "canonical-insight".to_string(),
+                title: "Canonical".to_string(),
+                query_kind: InsightQueryKind::Sparql,
+                query: "SELECT ?s WHERE { ?s ?p ?o } LIMIT 1".to_string(),
+                path_prefix: None,
+                created_at: 100,
+            },
+        )
+        .await
+        .expect("save on canonical unmarked row");
+        assert_eq!(saved.name, "canonical-insight");
+
+        let (_, payload) = store.get(ns, &rid).await.unwrap().expect("row");
+        assert_eq!(payload.user_id, "keeper");
+        assert_eq!(
+            payload.metadata["project_root"],
+            json!("/tmp/insights-canonical")
+        );
+        assert_eq!(payload.metadata["custom"], json!("keep"));
+
+        let loaded = load_custom_insights(&store, ns).await;
+        assert!(loaded.iter().any(|d| d.name == "canonical-insight"));
+
+        let removed = remove_custom_insight(&store, ns, "canonical-insight")
+            .await
+            .expect("remove");
+        assert!(removed);
+        let removed_again = remove_custom_insight(&store, ns, "canonical-insight")
+            .await
+            .expect("remove again");
+        assert!(!removed_again);
+    }
+
+    #[tokio::test]
+    async fn custom_insights_ambiguous_registry_rows_fail_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> =
+            Arc::new(LadybugStore::new(dir.path().join("db"), 384).expect("store init"));
+        let ns = "InsightsRegistryAmbiguous";
+        store.init(ns).await.unwrap();
+
+        for (id, name) in [("reg-a", "a-insight"), ("reg-b", "b-insight")] {
+            let payload = MemoryPayload {
+                content: "custom".to_string(),
+                user_id: "keeper".to_string(),
+                memory_type: "domain_registry".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({
+                    "domain_registry": {"domains": []},
+                    "insight_definitions": [{
+                        "name": name,
+                        "title": name,
+                        "query_kind": "sparql",
+                        "query": "SELECT ?s WHERE { ?s ?p ?o } LIMIT 1",
+                        "created_at": 101
+                    }]
+                }),
+            };
+            store.upsert(ns, id, vec![0.0; 384], payload).await.unwrap();
+        }
+
+        // load is advisory/fail-soft: ambiguity warns and returns empty.
+        let loaded = load_custom_insights(&store, ns).await;
+        assert!(
+            loaded.is_empty(),
+            "ambiguous load should fail closed: {loaded:?}"
+        );
+
+        let err = save_custom_insight(
+            &store,
+            ns,
+            InsightDefinition {
+                name: "new-insight".to_string(),
+                title: "New".to_string(),
+                query_kind: InsightQueryKind::Sparql,
+                query: "SELECT ?s WHERE { ?s ?p ?o } LIMIT 1".to_string(),
+                path_prefix: None,
+                created_at: 100,
+            },
+        )
+        .await
+        .expect_err("ambiguous save must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("ambiguous registry rows"), "{msg}");
+        assert!(!msg.contains("reg-a"), "{msg}");
+        assert!(!msg.contains("reg-b"), "{msg}");
+
+        let err = remove_custom_insight(&store, ns, "a-insight")
+            .await
+            .expect_err("ambiguous remove must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("ambiguous registry rows"), "{msg}");
+        assert!(!msg.contains("reg-a"), "{msg}");
+    }
+
+    #[tokio::test]
     async fn custom_insights_surface_store_read_errors() {
         let mock = Arc::new(crate::guard::testkit::MockStore::new());
         mock.set_get_fails(true);

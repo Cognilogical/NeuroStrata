@@ -1058,6 +1058,23 @@ mod tests {
         assert!(!archived_flag(&unsigned));
     }
 
+    #[test]
+    fn archived_flag_string_variants_fail_closed_p3a() {
+        for v in ["true", "TRUE", " True ", "1", " 1 "] {
+            assert!(
+                archived_flag(&json!({"archived": v})),
+                "archived={v:?} must be tombstoned"
+            );
+        }
+        for v in ["false", "0", "", "no", "yes", "garbage"] {
+            assert!(
+                !archived_flag(&json!({"archived": v})),
+                "archived={v:?} must not tombstone"
+            );
+        }
+        assert!(!archived_flag(&json!({"archived": null})));
+    }
+
     fn dummy_payload(content: &str, symbol: Option<&str>) -> MemoryPayload {
         MemoryPayload {
             content: content.to_string(),

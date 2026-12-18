@@ -6797,6 +6797,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn set_thesis_updates_canonical_unmarked_active_registry_row_p2_5() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
+        let embedder = DummyEmbedder(4);
+        let ns = "tax-registry-canon";
+        store.init(ns).await.expect("init");
+        let rid = crate::registry::registry_row_id(ns);
+        store.upsert(ns, &rid, vec![0.0; 4], MemoryPayload {
+            content: crate::registry::registry_content(ns),
+            user_id: "keeper".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"project_root": "/tmp/tax-canon","domain_registry":{"domains":["existing"]},"custom":"keep"}),
+        }).await.unwrap();
+        let r = execute_taxonomy(
+            &store,
+            &embedder,
+            TaxonomyRequest {
+                operation: "set_thesis".to_string(),
+                namespace: ns.to_string(),
+                primary_domain: Some("cognitive-memory".to_string()),
+                mission: Some("Mission".to_string()),
+                direction: Some("Direction".to_string()),
+                core_pillars: Some(vec!["graph-memory".to_string()]),
+                ..Default::default()
+            },
+            &sec("alice"),
+        )
+        .await
+        .expect("set_thesis");
+        assert_eq!(r["ok"], true);
+        let (_, payload) = store.get(ns, &rid).await.unwrap().expect("registry row");
+        assert_eq!(payload.metadata["project_root"], json!("/tmp/tax-canon"));
+        assert_eq!(payload.metadata["custom"], json!("keep"));
+        let domains = crate::registry::registry_domains(&payload.metadata);
+        assert!(domains.iter().any(|d| d == "existing"));
+        assert!(domains.iter().any(|d| d == "graph-memory"));
+    }
+
+    #[tokio::test]
+    async fn set_thesis_updates_relocated_marked_active_registry_row_p2_5() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
+        let embedder = DummyEmbedder(4);
+        let ns = "tax-registry-relocated";
+        store.init(ns).await.expect("init");
+
+        let relocated_id = "relocated-reg";
+        store
+            .upsert(
+                ns,
+                relocated_id,
+                vec![0.0; 4],
+                MemoryPayload {
+                    content: "registry".to_string(),
+                    user_id: "keeper".to_string(),
+                    memory_type: "domain_registry".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({
+                        "project_root": "/tmp/tax-relocated",
+                        "domain_registry": {"domains": ["existing"]},
+                        "custom": "keep"
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        let r = execute_taxonomy(
+            &store,
+            &embedder,
+            TaxonomyRequest {
+                operation: "set_thesis".to_string(),
+                namespace: ns.to_string(),
+                primary_domain: Some("cognitive-memory".to_string()),
+                mission: Some("Mission".to_string()),
+                direction: Some("Direction".to_string()),
+                core_pillars: Some(vec!["graph-memory".to_string()]),
+                ..Default::default()
+            },
+            &sec("alice"),
+        )
+        .await
+        .expect("set_thesis on relocated active row");
+        assert_eq!(r["ok"], true);
+
+        let (_, payload) = store
+            .get(ns, relocated_id)
+            .await
+            .unwrap()
+            .expect("relocated row");
+        assert_eq!(payload.user_id, "keeper");
+        assert_eq!(
+            payload.metadata["project_root"],
+            json!("/tmp/tax-relocated")
+        );
+        assert_eq!(payload.metadata["custom"], json!("keep"));
+        let domains = crate::registry::registry_domains(&payload.metadata);
+        assert!(domains.iter().any(|d| d == "existing"));
+        assert!(domains.iter().any(|d| d == "graph-memory"));
+        // canonical absent row must not be created as duplicate
+        assert!(store
+            .get(ns, &crate::registry::registry_row_id(ns))
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn set_thesis_preserves_stored_inactive_registry_row_and_creates_absent_canonical() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");

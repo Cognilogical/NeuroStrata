@@ -35639,6 +35639,58 @@ mod snapshot_narrow_read_tests {
             .expect("snapshot");
     }
 
+    #[tokio::test]
+    async fn snapshot_reads_canonical_unmarked_active_registry_row() {
+        let store = test_store().await;
+        let cid = crate::registry::registry_row_id(NS);
+        let canon = row(
+            "fact",
+            "system",
+            &crate::registry::registry_content(NS),
+            json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":"/tmp/canonical-root"}),
+        );
+        put(&store, &cid, canon).await;
+
+        let got =
+            crate::registry::find_active_registry_row(&store, NS, chrono::Utc::now().timestamp())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(got.0, cid);
+        assert_eq!(got.2.metadata["project_root"], "/tmp/canonical-root");
+
+        handle_get_snapshot(json!({ "namespace": NS }), Arc::new(store))
+            .await
+            .expect("snapshot should read canonical unmarked active row");
+    }
+
+    #[tokio::test]
+    async fn snapshot_ignores_inactive_canonical_registry_row_without_active_relocated() {
+        let store = test_store().await;
+        let cid = crate::registry::registry_row_id(NS);
+        let canon = row(
+            "fact",
+            "system",
+            &crate::registry::registry_content(NS),
+            json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":"/tmp/archived-root","archived":true}),
+        );
+        put(&store, &cid, canon).await;
+
+        let got =
+            crate::registry::find_active_registry_row(&store, NS, chrono::Utc::now().timestamp())
+                .await
+                .unwrap();
+        assert!(
+            got.is_none(),
+            "inactive canonical must not be selected as active"
+        );
+
+        // Snapshot should still answer (no active registry row is treated as absent, not ambiguous).
+        handle_get_snapshot(json!({ "namespace": NS }), Arc::new(store))
+            .await
+            .expect("snapshot should ignore inactive canonical row");
+    }
+
     /// Each fallback the narrow read takes reads the whole namespace and gives
     /// the same reply: too few accessed rows for the top five, an explicit
     /// domain the knowledge rows cannot fill (docs, code_ast), and the doctor

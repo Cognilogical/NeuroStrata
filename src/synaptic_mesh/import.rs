@@ -7907,6 +7907,129 @@ mod tests {
     /// #482 end-to-end: a failed ls-files listing must fail the apply pass and
     /// must NOT advance the accepted-head cursor (withhold-cursor alternative
     /// rejected: would skip bundle-only records permanently).
+    #[tokio::test]
+    async fn concept_iri_import_registry_row_patterns_p2_5() {
+        fn reg_payload(meta: Value) -> MemoryPayload {
+            MemoryPayload {
+                content: "registry".into(),
+                user_id: "u".into(),
+                memory_type: "domain_registry".into(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: meta,
+            }
+        }
+        async fn run_case(
+            tag: &str,
+            reg_id: &str,
+            reg_payload_v: MemoryPayload,
+            maybe_second: Option<(String, MemoryPayload)>,
+        ) -> Vec<crate::traits::SearchResult> {
+            let (_base, mesh) = mesh_with_commit(tag);
+            let store = fresh_store(tag).await;
+            store.init("probe").await.unwrap();
+            store
+                .upsert("probe", reg_id, vec![0.0; 4], reg_payload_v)
+                .await
+                .unwrap();
+            if let Some((id2, p2)) = maybe_second {
+                store.upsert("probe", &id2, vec![0.0; 4], p2).await.unwrap();
+            }
+            let id = Uuid::new_v4();
+            let mut rec = simple_rule(id, "concept mapped");
+            rec["metadata"]["concept_iri"] = json!("https://example.org/concept/1");
+            commit_record_json(
+                &mesh,
+                "probe",
+                "memories",
+                &id.to_string(),
+                &serde_json::to_string(&rec).unwrap(),
+            );
+            let served = ["probe".to_string()];
+            let _ = apply_changed(&mesh, &served, store.clone(), emb())
+                .await
+                .unwrap();
+            store.list("probe", None, None).await.unwrap()
+        }
+        let concept_meta = json!({"domain_registry":{"version":2,"domains":[{"slug":"finance","concept_iri":"https://example.org/concept/1"}]}});
+
+        // canonical-unmarked active
+        let cid = crate::registry::registry_row_id("probe");
+        let rows = run_case("concept-canon", &cid, reg_payload(json!({"domain_registry":{"version":2,"domains":[{"slug":"finance","concept_iri":"https://example.org/concept/1"}]}})), None).await;
+        let imported = rows
+            .iter()
+            .find(|r| r.payload.content == "concept mapped")
+            .expect("imported");
+        assert_eq!(
+            imported
+                .payload
+                .metadata
+                .get("domain")
+                .cloned()
+                .unwrap_or(json!(null)),
+            json!("finance"),
+            "canonical-unmarked should map"
+        );
+
+        // relocated-marked active
+        let rows = run_case(
+            "concept-reloc",
+            "relocated-reg",
+            reg_payload(concept_meta.clone()),
+            None,
+        )
+        .await;
+        let imported = rows
+            .iter()
+            .find(|r| r.payload.content == "concept mapped")
+            .expect("imported");
+        assert_eq!(
+            imported
+                .payload
+                .metadata
+                .get("domain")
+                .cloned()
+                .unwrap_or(json!(null)),
+            json!("finance"),
+            "relocated-marked should map"
+        );
+
+        // inactive canonical (stored selector returns canonical row) => still maps
+        let cid = crate::registry::registry_row_id("probe");
+        let mut meta = concept_meta.clone();
+        meta["archived"] = json!(true);
+        let rows = run_case("concept-inactive", &cid, reg_payload(meta), None).await;
+        let imported = rows
+            .iter()
+            .find(|r| r.payload.content == "concept mapped")
+            .expect("imported");
+        assert_eq!(
+            imported
+                .payload
+                .metadata
+                .get("domain")
+                .cloned()
+                .unwrap_or(json!(null)),
+            json!("finance"),
+            "inactive canonical stored row is still selected by stored selector"
+        );
+
+        // ambiguous => classified no-leak warning path taken, no mapping
+        let p1 = reg_payload(concept_meta.clone());
+        let p2 = reg_payload(concept_meta.clone());
+        let rows = run_case("concept-ambig", "z-row", p1, Some(("a-row".into(), p2))).await;
+        let imported = rows
+            .iter()
+            .find(|r| r.payload.content == "concept mapped")
+            .expect("imported");
+        assert!(
+            imported.payload.metadata.get("domain").is_none(),
+            "ambiguous registry must not map domain: {:?}",
+            imported.payload.metadata.get("domain")
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
