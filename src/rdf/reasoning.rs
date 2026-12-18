@@ -3485,37 +3485,49 @@ pub const MAX_PRP_SPO2_CHAIN_DEPTH: usize = 256;
 /// those. `n^2` is
 /// exact for the join above, so the boundary check rejects only groups the
 /// reasoner would actually overrun the cap with.
+#[cfg(test)]
 fn functional_pair_count(n: usize) -> usize {
     // Saturating: an overflowing group must still compare greater than any cap.
     n.saturating_mul(n)
 }
 
 /// Insert one value into a functional/inverse-functional group, charging the
-/// group's `n^2` pair count as its size grows. Rejecting here keeps the group
-/// maps bounded by `max_inferred_triples` instead of expanding every target
-/// before checking the accumulated cap.
+/// unique ordered `owl:sameAs` pairs as values are added. Tracking unique pairs
+/// (bounded by cap+1) avoids double-counting the same pair produced by multiple
+/// functional groups while keeping memory bounded.
 fn insert_functional_group(
     groups: &mut BTreeMap<(String, String), BTreeSet<String>>,
     key: (String, String),
     value: String,
-    total_pairs: &mut usize,
+    pair_keys: &mut BTreeSet<(String, String)>,
     max_inferred_triples: usize,
 ) -> Result<(), ReasoningMaterializeError> {
     let values = groups.entry(key).or_default();
-    let old_len = values.len();
-    if !values.insert(value) {
+    if !values.insert(value.clone()) {
         return Ok(());
     }
-    let old_pairs = functional_pair_count(old_len);
-    let new_pairs = functional_pair_count(values.len());
-    *total_pairs = (*total_pairs)
-        .saturating_sub(old_pairs)
-        .saturating_add(new_pairs);
-    if *total_pairs > max_inferred_triples {
-        return Err(ReasoningMaterializeError::InferredLimitExceeded {
-            max: max_inferred_triples,
-            actual: *total_pairs,
-        });
+    // New ordered pairs introduced by `value`: (value, existing) for every
+    // existing value (including the reflexive pair) and (existing, value) for
+    // distinct existing values.
+    let others: Vec<String> = values.iter().cloned().collect();
+    for existing in others {
+        if !pair_keys.insert((value.clone(), existing.clone())) {
+            // already counted
+        } else if pair_keys.len() > max_inferred_triples {
+            return Err(ReasoningMaterializeError::InferredLimitExceeded {
+                max: max_inferred_triples,
+                actual: pair_keys.len(),
+            });
+        }
+        if value != existing
+            && pair_keys.insert((existing.clone(), value.clone()))
+            && pair_keys.len() > max_inferred_triples
+        {
+            return Err(ReasoningMaterializeError::InferredLimitExceeded {
+                max: max_inferred_triples,
+                actual: pair_keys.len(),
+            });
+        }
     }
     Ok(())
 }
@@ -3526,17 +3538,78 @@ fn preflight_functional_cross_product(
 ) -> Result<(), ReasoningMaterializeError> {
     let mut functional: BTreeSet<String> = BTreeSet::new();
     let mut inverse_functional: BTreeSet<String> = BTreeSet::new();
+    let mut property_chain_heads: BTreeSet<String> = BTreeSet::new();
+    let mut sub_class_of: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for t in base_triples {
-        if t.predicate.as_str() != RDF_TYPE {
-            continue;
+        let pred = t.predicate.as_str();
+        if pred == RDF_TYPE {
+            if t.object == named_term(OWL_FUNCTIONAL_PROPERTY) {
+                functional.insert(nb_iri(&t.subject).to_owned());
+            } else if t.object == named_term(OWL_INVERSE_FUNCTIONAL_PROPERTY) {
+                inverse_functional.insert(nb_iri(&t.subject).to_owned());
+            }
+        } else if pred == OWL_CHAIN_AXIOM {
+            let head = nb_iri(&t.subject);
+            if !head.is_empty() {
+                property_chain_heads.insert(head.to_owned());
+            }
+        } else if pred == RDFS_SUBCLASS_OF {
+            let subject = nb_iri(&t.subject);
+            let object = term_named(&t.object).map(|n| n.as_str()).unwrap_or("");
+            if !subject.is_empty() && !object.is_empty() {
+                sub_class_of
+                    .entry(subject.to_owned())
+                    .or_default()
+                    .insert(object.to_owned());
+            }
         }
-        if t.object == named_term(OWL_FUNCTIONAL_PROPERTY) {
-            functional.insert(nb_iri(&t.subject).to_owned());
-        } else if t.object == named_term(OWL_INVERSE_FUNCTIONAL_PROPERTY) {
-            inverse_functional.insert(nb_iri(&t.subject).to_owned());
+    }
+    // Subclass functional typing: a property typed by a class whose
+    // rdfs:subClassOf closure reaches owl:FunctionalProperty /
+    // owl:InverseFunctionalProperty is functional for preflight purposes.
+    if !sub_class_of.is_empty() {
+        let mut functional_classes = BTreeSet::from([OWL_FUNCTIONAL_PROPERTY.to_owned()]);
+        let mut inverse_functional_classes =
+            BTreeSet::from([OWL_INVERSE_FUNCTIONAL_PROPERTY.to_owned()]);
+        loop {
+            let mut changed = false;
+            for (sub, sups) in &sub_class_of {
+                if !functional_classes.contains(sub)
+                    && sups.iter().any(|s| functional_classes.contains(s))
+                {
+                    functional_classes.insert(sub.clone());
+                    changed = true;
+                }
+                if !inverse_functional_classes.contains(sub)
+                    && sups.iter().any(|s| inverse_functional_classes.contains(s))
+                {
+                    inverse_functional_classes.insert(sub.clone());
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for t in base_triples {
+            if t.predicate.as_str() != RDF_TYPE {
+                continue;
+            }
+            let Some(obj) = term_named(&t.object) else {
+                continue;
+            };
+            let obj = obj.as_str();
+            if functional_classes.contains(obj) {
+                functional.insert(nb_iri(&t.subject).to_owned());
+            }
+            if inverse_functional_classes.contains(obj) {
+                inverse_functional.insert(nb_iri(&t.subject).to_owned());
+            }
         }
     }
     if functional.is_empty() && inverse_functional.is_empty() {
+        // No declared functional targets; property chains cannot produce
+        // functional sameAs joins without one.
         return Ok(());
     }
 
@@ -3610,9 +3683,65 @@ fn preflight_functional_cross_product(
         index_target(q, &mut entails_inverse)?;
     }
 
+    // Reasoner-derived functional groups: property-chain heads that entail a
+    // functional/inverse-functional target can produce values not present as
+    // base assertions of that target. Account conservatively before reason_full
+    // materializes quadratic sameAs joins.
+    let mut chain_fed_functional_targets: BTreeSet<String> = BTreeSet::new();
+    let mut chain_fed_inverse_targets: BTreeSet<String> = BTreeSet::new();
+    for head in &property_chain_heads {
+        if functional.contains(head) {
+            chain_fed_functional_targets.insert(head.clone());
+        }
+        if inverse_functional.contains(head) {
+            chain_fed_inverse_targets.insert(head.clone());
+        }
+        if let Some(targets) = entails_functional.get(head) {
+            chain_fed_functional_targets.extend(targets.iter().cloned());
+        }
+        if let Some(targets) = entails_inverse.get(head) {
+            chain_fed_inverse_targets.extend(targets.iter().cloned());
+        }
+    }
+
     let mut values_by_subject: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     let mut subjects_by_value: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
-    let mut total_pairs: usize = 0;
+    let mut pair_keys: BTreeSet<(String, String)> = BTreeSet::new();
+
+    // Conservative pre-accounting for chain-fed functional targets: any base
+    // triple's object/subject may become a derived value for the same subject/
+    // object under a chain-fed functional target. This prevents reason_full
+    // from materializing an unbounded quadratic join that the base-only scan
+    // cannot see.
+    if !chain_fed_functional_targets.is_empty() || !chain_fed_inverse_targets.is_empty() {
+        for t in base_triples {
+            let p = t.predicate.as_str();
+            let s = nt_subject(&t.subject);
+            let o = nt_term(&t.object);
+            for q in &chain_fed_functional_targets {
+                // Skip only when this exact assertion was already going to be
+                // counted by the normal scan; conservative otherwise.
+                let _ = p;
+                insert_functional_group(
+                    &mut values_by_subject,
+                    (q.clone(), s.clone()),
+                    o.clone(),
+                    &mut pair_keys,
+                    max_inferred_triples,
+                )?;
+            }
+            for q in &chain_fed_inverse_targets {
+                insert_functional_group(
+                    &mut subjects_by_value,
+                    (q.clone(), o.clone()),
+                    s.clone(),
+                    &mut pair_keys,
+                    max_inferred_triples,
+                )?;
+            }
+        }
+    }
+
     for t in base_triples {
         let p = t.predicate.as_str();
         if let Some(targets) = entails_functional.get(p) {
@@ -3623,7 +3752,7 @@ fn preflight_functional_cross_product(
                     &mut values_by_subject,
                     (q.clone(), subject.clone()),
                     object.clone(),
-                    &mut total_pairs,
+                    &mut pair_keys,
                     max_inferred_triples,
                 )?;
             }
@@ -3636,7 +3765,7 @@ fn preflight_functional_cross_product(
                     &mut subjects_by_value,
                     (q.clone(), object.clone()),
                     subject.clone(),
-                    &mut total_pairs,
+                    &mut pair_keys,
                     max_inferred_triples,
                 )?;
             }
@@ -4469,7 +4598,7 @@ mod tests {
             .expect_err("oversized functional group must fail closed before reason_full()");
         assert_eq!(
             err.to_string(),
-            "inferred triple count 50176 exceeds max_inferred_triples 50000"
+            "inferred triple count 50001 exceeds max_inferred_triples 50000"
         );
     }
 
@@ -4517,12 +4646,59 @@ mod tests {
             .expect_err("sub-property values join the functional group");
         assert_eq!(
             err.to_string(),
-            "inferred triple count 4 exceeds max_inferred_triples 2"
+            "inferred triple count 3 exceeds max_inferred_triples 2"
         );
         // Equivalent-property edges contribute the same way.
         base.remove(1);
         base.push(ex_tb("http://ex.org/p", OWL_EQUIV_PROP, "http://ex.org/q"));
         assert!(preflight_functional_cross_product(&base, 2).is_err());
+    }
+
+    #[test]
+    fn preflight_counts_subclass_functional_typing() {
+        // A property typed by a subclass of owl:FunctionalProperty is functional.
+        let base = vec![
+            ex_tb(
+                "http://ex.org/MyFunc",
+                RDFS_SUBCLASS_OF,
+                "http://www.w3.org/2002/07/owl#FunctionalProperty",
+            ),
+            ex_tb("http://ex.org/p", RDF_TYPE, "http://ex.org/MyFunc"),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a"),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/b"),
+        ];
+        let err = preflight_functional_cross_product(&base, 2)
+            .expect_err("subclass-functional typing must be counted");
+        assert_eq!(
+            err.to_string(),
+            "inferred triple count 3 exceeds max_inferred_triples 2"
+        );
+    }
+
+    #[test]
+    fn preflight_accounts_for_chain_head_functional_property() {
+        // A functional property that is also a propertyChainAxiom head can
+        // produce reasoner-derived groups not visible in the base scan.
+        let base = vec![
+            ex_tb(
+                "http://ex.org/p",
+                RDF_TYPE,
+                "http://www.w3.org/2002/07/owl#FunctionalProperty",
+            ),
+            ex_tb(
+                "http://ex.org/p",
+                "http://www.w3.org/2002/07/owl#propertyChainAxiom",
+                "http://ex.org/list1",
+            ),
+            ex_tb("http://ex.org/x", "http://ex.org/q", "http://ex.org/a"),
+            ex_tb("http://ex.org/x", "http://ex.org/r", "http://ex.org/b"),
+        ];
+        let err = preflight_functional_cross_product(&base, 2)
+            .expect_err("chain-fed functional target must be accounted for");
+        assert!(matches!(
+            err,
+            ReasoningMaterializeError::InferredLimitExceeded { .. }
+        ));
     }
 
     #[test]
@@ -4542,7 +4718,7 @@ mod tests {
             .expect_err("inverse-functional group must be counted");
         assert_eq!(
             err.to_string(),
-            "inferred triple count 4 exceeds max_inferred_triples 2"
+            "inferred triple count 3 exceeds max_inferred_triples 2"
         );
     }
 
@@ -4569,9 +4745,10 @@ mod tests {
     fn preflight_functional_multi_target_expansion_stops_at_budget() {
         // Each assertion on p joins every functional superproperty's group. The
         // guard must reject while groups grow, not allocate every target group
-        // before checking the pair budget.
+        // before checking the pair budget. Unique-pair dedup across groups
+        // means the same subject/value pairs count once (#778 issue 5).
         let targets = 50usize;
-        let values = 100usize;
+        let values = 230usize;
         let mut base = vec![ex_tb(
             "http://ex.org/p",
             RDF_TYPE,
@@ -4609,8 +4786,9 @@ mod tests {
     fn preflight_inverse_functional_multi_target_expansion_stops_at_budget() {
         // Inverse-functional superproperties expand one shared value across
         // every target group; the budget must stop insertion just the same.
+        // (Count is deduped across groups per #778 issue 5.)
         let targets = 50usize;
-        let subjects = 100usize;
+        let subjects = 230usize;
         let mut base = vec![ex_tb(
             "http://ex.org/p",
             RDF_TYPE,
@@ -4674,7 +4852,7 @@ mod tests {
             .expect_err("multi-hop sub-property values must join the functional group");
         assert_eq!(
             err.to_string(),
-            "inferred triple count 4 exceeds max_inferred_triples 2"
+            "inferred triple count 3 exceeds max_inferred_triples 2"
         );
         // The reverse equivalent edge also makes alt entail q; data asserted on
         // alt joins the same (q, x) group.
@@ -4751,7 +4929,7 @@ mod tests {
             .expect_err("inverse-functional multi-hop subproperty must be counted");
         assert_eq!(
             err.to_string(),
-            "inferred triple count 4 exceeds max_inferred_triples 2"
+            "inferred triple count 3 exceeds max_inferred_triples 2"
         );
     }
 
