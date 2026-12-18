@@ -6248,7 +6248,8 @@ async fn handle_add_memory(
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
     // The reply names stored rows only when this principal may read them.
-    let principal = caller_principal(&arguments);
+    let principal = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
+    let principal = principal.as_str();
 
     if namespace != "global" {
         if let Some(project_root) = arguments.get("project_root").and_then(|r| r.as_str()) {
@@ -6650,19 +6651,29 @@ async fn handle_add_memory(
                             }
                         }
                     }
+                    // Not given for a matched row the agent must leave alone.
+                    const RETIRE_ADVICE: &str =
+                        " Use neurostrata_supersede_memory or neurostrata_archive_memory.";
                     let model_match = match (&decision, &report.dedup_hint) {
                         (DedupDecision::BlockedModel, Some(hint)) => {
                             match matched_row(&store, namespace, &hint.candidate_id, principal)
                                 .await
                             {
-                                MatchedRow::Unnamed => String::new(),
-                                _ => format!(
-                                    " It judged this a duplicate of stored memory {}.",
+                                MatchedRow::Unnamed => RETIRE_ADVICE.to_string(),
+                                MatchedRow::Unread => format!(
+                                    " The stored memory it matched could not be read, so it is not named.{RETIRE_ADVICE}"
+                                ),
+                                MatchedRow::Retirable => format!(
+                                    " It judged this a duplicate of stored memory {}.{RETIRE_ADVICE}",
                                     hint.candidate_id
+                                ),
+                                MatchedRow::Kept(why) => format!(
+                                    " It judged this a duplicate of stored memory {}. Nothing was stored, and that row stays as it is: {}.",
+                                    hint.candidate_id, why
                                 ),
                             }
                         }
-                        _ => String::new(),
+                        _ => RETIRE_ADVICE.to_string(),
                     };
                     return match decision {
                         DedupDecision::LinkedExisting => {
@@ -6676,7 +6687,7 @@ async fn handle_add_memory(
                             "Potential duplicate detected: Memory is similar to an existing memory. Use neurostrata_supersede_memory to update the existing memory instead, or neurostrata_archive_memory to archive it."
                         ),
                         DedupDecision::BlockedModel => format!(
-                            "Blocked by promoted model.{} Use neurostrata_supersede_memory or neurostrata_archive_memory.",
+                            "Blocked by promoted model.{}",
                             model_match
                         ),
                         _ => "Memory was not written.".to_string(),
@@ -6771,6 +6782,9 @@ async fn handle_add_memory(
                 if let Some(hint) = &report.dedup_hint {
                     match matched_row(&store, namespace, &hint.candidate_id, principal).await {
                         MatchedRow::Unnamed => {}
+                        MatchedRow::Unread => msg.push_str(
+                            "\nThe duplicate check judged this close to a stored memory that could not be read, so it is not named.",
+                        ),
                         MatchedRow::Retirable => msg.push_str(&format!(
                             "\nThe duplicate check judged this close to stored memory {}. Read it; if it says the same, keep one of the two.",
                             hint.candidate_id
@@ -6783,8 +6797,11 @@ async fn handle_add_memory(
                 }
                 // A rule or fact ends with the nearest stored rules and facts,
                 // so an agent sees what is already stored on the subject before
-                // it leaves a reworded copy live.
-                if memory_type == "rule" || memory_type == "fact" {
+                // it leaves a reworded copy live. A failed-attempt record is
+                // evidence of one episode, not a claim to merge with a rule.
+                if (memory_type == "rule" || memory_type == "fact")
+                    && !crate::attempt::is_failed_attempt(&payload.metadata)
+                {
                     let (listed, lookup_error) = nearest_live_claims(
                         &store,
                         namespace,
@@ -12809,7 +12826,7 @@ async fn handle_supersede_memory(
             similar_scope,
             Some(old_memory_type.as_str()),
             &[id, new_id.as_str()],
-            caller_principal(&arguments),
+            &resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str())),
         )
         .await
     };
@@ -12903,8 +12920,8 @@ const DUPLICATE_TEXT_SIMILARITY: f64 = 0.85;
 const NEAREST_CLAIMS_LISTED: usize = 3;
 /// Nearest rows read from each vector query before the type and mesh filters.
 const NEAREST_CLAIMS_POOL: usize = 20;
-/// A query is repeated with a five times larger pool while its rows fill the
-/// pool without yielding enough eligible ones, up to this many rows.
+/// A query is repeated with a five times larger pool while its page has fewer
+/// than NEAREST_CLAIMS_LISTED eligible rows, full or not, up to this many rows.
 const NEAREST_CLAIMS_POOL_MAX: usize = 500;
 
 /// The live rules and facts nearest in meaning to one or more vectors, closest
@@ -12973,7 +12990,12 @@ async fn nearest_live_claims(
             let enough = rows.iter().filter(|c| eligible(c)).count() >= NEAREST_CLAIMS_LISTED;
             for c in rows {
                 match candidates.iter_mut().find(|seen| seen.id == c.id) {
-                    Some(seen) => seen.raw_distance = seen.raw_distance.min(c.raw_distance),
+                    // The later read is the fresher row: its visible_to and
+                    // text are the ones checked and shown.
+                    Some(seen) => {
+                        seen.raw_distance = seen.raw_distance.min(c.raw_distance);
+                        seen.payload = c.payload;
+                    }
                     None => candidates.push(c),
                 }
             }
@@ -13005,23 +13027,13 @@ async fn nearest_live_claims(
     (listed, lookup_error)
 }
 
-/// The principal row-level `visible_to` checks run as. No authenticated
-/// principal context exists on this local MCP surface yet; "admin" preserves
-/// the pre-ReBAC read contract. The parameter is accepted so a daemon with
-/// auth can pass the resolved principal through unchanged.
-fn caller_principal(arguments: &Value) -> &str {
-    arguments
-        .get("principal")
-        .and_then(|v| v.as_str())
-        .unwrap_or("admin")
-}
-
 /// What add_memory may say about the stored row a duplicate-judgment model
 /// matched.
 enum MatchedRow {
-    /// Missing, unreadable by the caller, or the read failed: its id is not
-    /// named.
+    /// Missing, or not readable by the caller: its id is not named.
     Unnamed,
+    /// The read failed, so whether the caller may see it is unknown.
+    Unread,
     /// An ordinary row: the agent may keep either of the two.
     Retirable,
     /// A row the agent must leave as it is, with the reason.
@@ -13036,7 +13048,11 @@ async fn matched_row(
 ) -> MatchedRow {
     let payload = match store.get(namespace, id).await {
         Ok(Some((_, payload))) => payload,
-        _ => return MatchedRow::Unnamed,
+        Ok(None) => return MatchedRow::Unnamed,
+        Err(e) => {
+            tracing::warn!("reading matched memory '{id}' in '{namespace}' failed: {e}");
+            return MatchedRow::Unread;
+        }
     };
     if !crate::rebac::can_read_memory(principal, &payload.user_id, &payload.metadata) {
         MatchedRow::Unnamed
@@ -13880,7 +13896,13 @@ async fn handle_search_memory(
             &[],
         );
     }
-    let principal = caller_principal(&arguments);
+    // No authenticated principal context exists on this local MCP surface yet;
+    // "admin" preserves the pre-ReBAC read contract. The parameter is accepted
+    // so a daemon with auth can pass the resolved principal through unchanged.
+    let principal = arguments
+        .get("principal")
+        .and_then(|v| v.as_str())
+        .unwrap_or("admin");
     let fuzzy_max_distance = crate::config::Config::from_default_path()
         .map(|config| config.lexical_fuzzy_max_distance.min(2))
         .unwrap_or(2);
@@ -23836,17 +23858,20 @@ mod tests {
             serde_json::json!({ "visible_to": ["owner-team"] }),
         )
         .await;
-        let reply = handle_add_memory(
-            serde_json::json!({
-                "content": "always use podman!",
-                "namespace": "probe",
-                "memory_type": "rule",
-                "principal": "stranger",
-            }),
-            Arc::new(StubEmbedder),
-            store,
-            Some(first_is_duplicate_checker(None)),
-            quiet_bus(),
+        let reply = with_authenticated_principal_for_test(
+            "stranger",
+            handle_add_memory(
+                serde_json::json!({
+                    "content": "always use podman!",
+                    "namespace": "probe",
+                    "memory_type": "rule",
+                    "principal": "admin",
+                }),
+                Arc::new(StubEmbedder),
+                store,
+                Some(first_is_duplicate_checker(None)),
+                quiet_bus(),
+            ),
         )
         .await;
         assert!(reply.starts_with("Successfully added memory"), "{}", reply);
@@ -23875,8 +23900,105 @@ mod tests {
         );
     }
 
-    /// The nearest list runs as the caller: a rule restricted to others is
-    /// left out for a restricted caller and listed for admin.
+    /// A blocked write never tells the agent to supersede or archive a row it
+    /// must leave alone: one from the mesh, or a failed attempt matched by
+    /// another failed attempt.
+    #[tokio::test]
+    async fn add_memory_blocked_on_a_protected_row_gives_no_retirement_advice() {
+        let attempt = serde_json::json!({ "attempt": {
+            "approach": "build with docker",
+            "outcome": "failed",
+            "failure_mode": "no daemon",
+            "context": "ci",
+        }});
+        for (stored, incoming, why) in [
+            (
+                serde_json::json!({ "mesh": { "lifecycle_state": "active" } }),
+                serde_json::json!({}),
+                "another instance wrote it through the mesh",
+            ),
+            (attempt.clone(), attempt, "it records a failed attempt"),
+        ] {
+            let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+            let store: Arc<dyn VectorStore> = Arc::new(
+                crate::store::ladybug::LadybugStore::for_testing(&dir, 4)
+                    .expect("open temp database"),
+            );
+            store.init("probe").await.unwrap();
+            let kept = seed_rule(&store, "probe", "always use podman", stored).await;
+            let reply = handle_add_memory(
+                serde_json::json!({
+                    "content": "always use podman!",
+                    "namespace": "probe",
+                    "memory_type": "fact",
+                    "metadata": incoming,
+                }),
+                Arc::new(StubEmbedder),
+                store,
+                Some(first_is_duplicate_checker(Some("mode=gating"))),
+                quiet_bus(),
+            )
+            .await;
+            assert_eq!(
+                reply,
+                format!("Blocked by promoted model. It judged this a duplicate of stored memory {kept}. Nothing was stored, and that row stays as it is: {why}.")
+            );
+        }
+    }
+
+    /// A failed attempt is evidence of one episode: saving one beside a live
+    /// rule must not ask the agent to merge the two.
+    #[tokio::test]
+    async fn add_memory_of_a_failed_attempt_lists_no_rules_to_merge_with() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let reply = handle_add_memory(
+            serde_json::json!({
+                "content": "always use podman!",
+                "namespace": "probe",
+                "memory_type": "fact",
+                "metadata": { "attempt": {
+                    "approach": "build with docker",
+                    "outcome": "failed",
+                    "failure_mode": "no daemon",
+                    "context": "ci",
+                }},
+            }),
+            Arc::new(StubEmbedder),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Successfully added memory"), "{}", reply);
+        assert!(!reply.contains("similar_memories"), "got {}", reply);
+        assert!(!reply.contains("keep one row"), "got {}", reply);
+    }
+
+    /// When the matched row cannot be read, the reply says so instead of
+    /// dropping the model's verdict, and does not name the unchecked id.
+    #[tokio::test]
+    async fn add_memory_says_when_the_matched_row_could_not_be_read() {
+        let (store, id) = failing_store(Some(Vec::new()), true).await;
+        let reply = handle_add_memory(
+            serde_json::json!({ "content": "always use podman!", "namespace": "probe", "memory_type": "rule" }),
+            Arc::new(StubEmbedder),
+            store,
+            Some(first_is_duplicate_checker(None)),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Successfully added memory"), "{}", reply);
+        let verdict = reply
+            .lines()
+            .find(|l| l.starts_with("The duplicate check"))
+            .unwrap_or_else(|| panic!("the verdict is reported: {}", reply));
+        assert!(verdict.contains("could not be read"), "got {}", verdict);
+        assert!(!verdict.contains(&id), "got {}", verdict);
+    }
+
+    /// The nearest list runs as the authenticated caller, whatever principal
+    /// the arguments claim: a rule restricted to others is left out for a
+    /// restricted caller and listed for admin.
     #[tokio::test]
     async fn add_memory_does_not_list_a_rule_the_caller_may_not_read() {
         let (store, open_rule) = store_with_one_rule("probe").await;
@@ -23887,30 +24009,44 @@ mod tests {
             serde_json::json!({ "visible_to": ["owner-team"] }),
         )
         .await;
-        let reply = handle_add_memory(
-            serde_json::json!({
-                "content": "always use podman!",
-                "namespace": "probe",
-                "memory_type": "rule",
-                "principal": "stranger",
-            }),
-            Arc::new(StubEmbedder),
-            store.clone(),
-            None,
-            quiet_bus(),
+        let reply = with_authenticated_principal_for_test(
+            "stranger",
+            handle_add_memory(
+                serde_json::json!({
+                    "content": "always use podman!",
+                    "namespace": "probe",
+                    "memory_type": "rule",
+                    "principal": "admin",
+                }),
+                Arc::new(StubEmbedder),
+                store.clone(),
+                None,
+                quiet_bus(),
+            ),
         )
         .await;
         assert!(reply.starts_with("Successfully added memory"), "{}", reply);
         assert_eq!(similar_ids_from(&reply), vec![open_rule], "got {}", reply);
         assert!(!reply.contains(&hidden), "got {}", reply);
 
-        let reply = handle_add_memory(
-            serde_json::json!({ "content": "always use podman!!", "namespace": "probe", "memory_type": "rule" }),
+        // No principal argument: the authenticated one decides, not a default.
+        let reply = with_authenticated_principal_for_test("stranger", handle_add_memory(
+            serde_json::json!({ "content": "always use podman!!!", "namespace": "probe", "memory_type": "rule" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        ))
+        .await;
+        assert!(!reply.contains(&hidden), "got {}", reply);
+
+        let reply = with_authenticated_principal_for_test("admin", handle_add_memory(
+            serde_json::json!({ "content": "always use podman here!", "namespace": "probe", "memory_type": "rule" }),
             Arc::new(StubEmbedder),
             store,
             None,
             quiet_bus(),
-        )
+        ))
         .await;
         assert!(
             similar_ids_from(&reply).contains(&hidden),
@@ -23937,16 +24073,19 @@ mod tests {
             serde_json::json!({ "visible_to": ["owner-team"] }),
         )
         .await;
-        let reply = handle_supersede_memory(
-            serde_json::json!({
-                "id": old_id,
-                "namespace": "probe",
-                "content": "always use podman!",
-                "principal": "stranger",
-            }),
-            Arc::new(StubEmbedder),
-            store,
-            quiet_bus(),
+        let reply = with_authenticated_principal_for_test(
+            "stranger",
+            handle_supersede_memory(
+                serde_json::json!({
+                    "id": old_id,
+                    "namespace": "probe",
+                    "content": "always use podman!",
+                    "principal": "admin",
+                }),
+                Arc::new(StubEmbedder),
+                store,
+                quiet_bus(),
+            ),
         )
         .await;
         assert!(reply.starts_with("Superseded"), "got {}", reply);
@@ -23993,9 +24132,11 @@ mod tests {
 
     /// A LadybugStore whose nearest_by_raw_distance fails, for every vector or
     /// only for `only_for`, so a test can break one lookup and keep the rest.
+    /// `unreadable` names a row whose `get` fails.
     struct NearestFailingStore {
         inner: crate::store::ladybug::LadybugStore,
         only_for: Option<Vec<f32>>,
+        unreadable: Option<String>,
     }
     impl crate::traits::AsAny for NearestFailingStore {
         fn as_any(&self) -> &dyn std::any::Any {
@@ -24075,6 +24216,9 @@ mod tests {
             ns: &str,
             id: &str,
         ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+            if self.unreadable.as_deref() == Some(id) {
+                anyhow::bail!("injected read failure");
+            }
             self.inner.get(ns, id).await
         }
         async fn get_many(
@@ -24118,6 +24262,15 @@ mod tests {
     /// A store with the "always use podman" rule whose nearest lookup fails
     /// for every vector, or only for `only_for`.
     async fn nearest_failing_store(only_for: Option<Vec<f32>>) -> (Arc<dyn VectorStore>, String) {
+        failing_store(only_for, false).await
+    }
+
+    /// `nearest_failing_store`, whose rule also cannot be read by id when
+    /// `rule_unreadable`. An empty `only_for` vector breaks no lookup.
+    async fn failing_store(
+        only_for: Option<Vec<f32>>,
+        rule_unreadable: bool,
+    ) -> (Arc<dyn VectorStore>, String) {
         let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
         let inner =
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database");
@@ -24132,7 +24285,13 @@ mod tests {
             )
             .await
             .expect("seed the rule");
-        (Arc::new(NearestFailingStore { inner, only_for }), id)
+        let unreadable = rule_unreadable.then(|| id.clone());
+        let store = NearestFailingStore {
+            inner,
+            only_for,
+            unreadable,
+        };
+        (Arc::new(store), id)
     }
 
     /// The nearest list is advice: a failed lookup leaves the save in place,
