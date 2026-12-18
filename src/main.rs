@@ -10213,13 +10213,7 @@ fn reclaim_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<bool> 
 }
 
 fn reclaim_scanned_stage(stage_dir: &std::path::Path, scan: &StageScan) -> std::io::Result<bool> {
-    let mut reserved: Vec<(
-        std::path::PathBuf,
-        std::path::PathBuf,
-        usize,
-        std::fs::Metadata,
-        std::fs::FileType,
-    )> = Vec::new();
+    let mut reserved: Vec<(std::path::PathBuf, std::path::PathBuf, usize)> = Vec::new();
     if !scan.stash_indices.is_empty() {
         let Some(target_name) = restore_stage_target_name(stage_dir) else {
             return Ok(false);
@@ -10241,7 +10235,7 @@ fn reclaim_scanned_stage(stage_dir: &std::path::Path, scan: &StageScan) -> std::
             // A hard link reserves the destination without moving the sole
             // copy: a later refusal can undo every earlier reservation.
             match std::fs::hard_link(&stash, &dest) {
-                Ok(()) => reserved.push((dest, stash, *index, stash_meta, stash_ftype)),
+                Ok(()) => reserved.push((dest, stash, *index)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     // Self-heal a crash window: a previous attempt may have
                     // reserved this dest (hard link to the same stash inode)
@@ -10254,7 +10248,7 @@ fn reclaim_scanned_stage(stage_dir: &std::path::Path, scan: &StageScan) -> std::
                         })
                         .unwrap_or(false);
                     if already_ours {
-                        reserved.push((dest, stash, *index, stash_meta, stash_ftype));
+                        reserved.push((dest, stash, *index));
                     } else {
                         undo_reserved_stash_links(&reserved, stage_dir);
                         return Ok(false);
@@ -10298,8 +10292,9 @@ fn reclaim_scanned_stage(stage_dir: &std::path::Path, scan: &StageScan) -> std::
 
     // Unlink non-stash entries first so every stash file still exists if a
     // non-stash validation/unlink fails and reservations must be undone.
-    // Stash entries are unlinked last; undo_reserved_stash_links falls back to
-    // the scanned stash identity when a stash file was already removed.
+    // Stash entries are unlinked last; if a stash is already gone during undo,
+    // undo_reserved_stash_links preserves the destination hard link in place
+    // and never touches foreign entries.
     let mut order: Vec<usize> = (0..scan.entries.len()).collect();
     order.sort_by_key(|i| stage_cleanup_sort_key(&scan.entries[*i].name));
     for (pos, entry_idx) in order.iter().copied().enumerate() {
@@ -10342,16 +10337,10 @@ fn stage_cleanup_sort_key(name: &std::ffi::OsStr) -> u8 {
 /// sole remaining copy of the companion: preserve it in place (never
 /// quarantine/unlink it) and never touch a foreign entry.
 fn undo_reserved_stash_links(
-    reserved: &[(
-        std::path::PathBuf,
-        std::path::PathBuf,
-        usize,
-        std::fs::Metadata,
-        std::fs::FileType,
-    )],
+    reserved: &[(std::path::PathBuf, std::path::PathBuf, usize)],
     stage_dir: &std::path::Path,
 ) {
-    for (dest, stash, index, _scanned_meta, _scanned_type) in reserved.iter().rev() {
+    for (dest, stash, index) in reserved.iter().rev() {
         let stash_meta = std::fs::symlink_metadata(stash).ok();
         let (identity_meta, pinned): (&std::fs::Metadata, Option<std::fs::File>) = match &stash_meta
         {
