@@ -180,8 +180,11 @@ pub(crate) fn resolve_request_principal(client_requested_principal: Option<&str>
     )
 }
 
-// Signature must remain origin/main-compatible (daemon/CLI callers); the
-// McpDispatchContext refactor is not part of #819. Test-only in this crate.
+// Test-only in this crate: the daemon and HTTP server call
+// `process_mcp_request_with_watch_and_principal`, which also installs the
+// authenticated principal. The signature stays origin/main-compatible so
+// these tests exercise the same entry point; the McpDispatchContext refactor
+// is not part of #819.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn process_mcp_request_with_watch(
@@ -239,7 +242,8 @@ pub async fn process_mcp_request_with_watch_and_principal(
 }
 
 // Compatibility wrapper retained for existing callers and tests; the daemon
-// uses `process_mcp_request_with_watch` to pass its watch service.
+// calls `process_mcp_request_with_watch_and_principal` to pass its watch
+// service and the authenticated principal.
 #[allow(dead_code)]
 pub async fn process_mcp_request(
     request: JsonRpcRequest,

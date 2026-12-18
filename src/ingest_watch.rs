@@ -1600,6 +1600,13 @@ impl IngestWatchService {
         // dropped by the backend, not by this core; on a failed persist the
         // root is re-armed and its pending set and scheduling survive, so only
         // events landing inside that window are lost.
+        //
+        // The hold is deliberate and bounded: no await runs under the guard,
+        // the event-source callback and the registration store never re-enter
+        // this service, and the total lock order
+        // (state -> active -> retry_at -> bursts) is enforced in test builds,
+        // so it cannot deadlock. The only cost is event-folding/status latency
+        // during a rare administrative unregister.
         let mut state = self.lock_state()?;
         if !state.roots.contains_key(&key) {
             return Ok(false);

@@ -416,10 +416,10 @@ mod tests {
 
     /// The real p95 both budgets must be under 100ms: actual plan calls over a
     /// populated candidate set, and actual AC3-canonicalizing upserts. The
-    /// upsert leg is warmed up on the same AC3 path; the strict assertion is
-    /// relaxed only under pressure scoped to this allocation (cgroup PSI, or
-    /// host load when no cgroup limit exists), never on host-wide load inside
-    /// a quota-limited cgroup.
+    /// upsert samples cover the warmed update leg and a cold insert leg; the
+    /// strict assertion is relaxed only under pressure scoped to this
+    /// allocation (cgroup PSI, or host load when no cgroup limit exists),
+    /// never on host-wide load inside a quota-limited cgroup.
     #[tokio::test]
     async fn ac5_real_context_plan_and_upsert_p95_under_100ms() {
         // -- ContextService::plan_with_items over 10 real items, 100 runs --
@@ -508,14 +508,31 @@ mod tests {
         // mask a shared-infra regression). Allocation-scoped pressure is
         // handled by the explicit gate below, never by transforming the
         // measurement.
+        //
+        // "upsert" covers both the warmed update path and a cold insert (a
+        // fresh row), and an insert pays row creation the update never does,
+        // so both legs are measured. Updates reuse the warmed `ac5-rule-*`
+        // ids; inserts use distinct `ac5-cold-*` ids that warmup never
+        // touched.
         const MEASURED: usize = 20;
         let scope_before = cgroup_scope();
         let load_before = host_load_per_cpu();
         let mut upsert_samples = Vec::<f64>::with_capacity(MEASURED);
+        // Per-leg diagnostics only: p95 over 10 samples is the maximum, so the
+        // budget is asserted over the mixed 20-sample window (the established
+        // AC5 methodology) while both legs are reported.
+        let mut update_samples = Vec::<f64>::with_capacity(MEASURED / 2);
+        let mut insert_samples = Vec::<f64>::with_capacity(MEASURED / 2);
         for i in 0..MEASURED {
-            let declaring = format!("ac5-rule-{}", i);
+            let update = i % 2 == 0;
+            let leg = i / 2;
+            let (declaring, content) = if update {
+                (format!("ac5-rule-{leg}"), format!("rule {leg}"))
+            } else {
+                (format!("ac5-cold-{leg}"), format!("cold {leg}"))
+            };
             let payload = MemoryPayload {
-                content: format!("rule {}", i),
+                content,
                 user_id: "worker".to_string(),
                 memory_type: "rule".to_string(),
                 agent_name: None,
@@ -534,13 +551,21 @@ mod tests {
                 .upsert("ac5-ns", &declaring, vec![0.9; 4], payload)
                 .await
                 .expect("upsert");
-            upsert_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+            let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+            upsert_samples.push(elapsed);
+            if update {
+                update_samples.push(elapsed);
+            } else {
+                insert_samples.push(elapsed);
+            }
         }
-        let upsert_samples_count = upsert_samples.len();
-        let p95_upsert_ms = p95_ms(upsert_samples);
-
         // Functional assertions run on every host, independent of load.
-        assert_eq!(upsert_samples_count, MEASURED);
+        assert_eq!(upsert_samples.len(), MEASURED);
+        assert_eq!(update_samples.len(), MEASURED / 2);
+        assert_eq!(insert_samples.len(), MEASURED / 2);
+        let p95_upsert_ms = p95_ms(upsert_samples);
+        let p95_update_ms = p95_ms(update_samples);
+        let p95_insert_ms = p95_ms(insert_samples);
 
         let scope_after = cgroup_scope();
         let load_after = host_load_per_cpu();
@@ -561,7 +586,9 @@ mod tests {
             ),
             None => eprintln!("AC5 host load unavailable"),
         }
-        eprintln!("AC5 absolute p95: plan={p95_plan_ms:.3}ms upsert={p95_upsert_ms:.3}ms");
+        eprintln!(
+            "AC5 absolute p95: plan={p95_plan_ms:.3}ms upsert={p95_upsert_ms:.3}ms (update={p95_update_ms:.3}ms insert={p95_insert_ms:.3}ms)"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
 
@@ -574,17 +601,21 @@ mod tests {
             );
             assert!(
                 p95_plan_ms < 100.0 && p95_upsert_ms < LOADED_BUDGET_MS,
-                "AC5 load-aware ceiling exceeded: p95_plan_ms={} p95_upsert_ms={}",
+                "AC5 load-aware ceiling exceeded: p95_plan_ms={} p95_upsert_ms={} (update={} insert={})",
                 p95_plan_ms,
-                p95_upsert_ms
+                p95_upsert_ms,
+                p95_update_ms,
+                p95_insert_ms
             );
         } else {
             eprintln!("AC5 host measurable: asserting strict 100ms AC5 production contract");
             assert!(
                 budget_verified(p95_plan_ms, p95_upsert_ms),
-                "AC5 strict 100ms budget exceeded: p95_plan_ms={} p95_upsert_ms={}",
+                "AC5 strict 100ms budget exceeded: p95_plan_ms={} p95_upsert_ms={} (update={} insert={})",
                 p95_plan_ms,
-                p95_upsert_ms
+                p95_upsert_ms,
+                p95_update_ms,
+                p95_insert_ms
             );
         }
     }
