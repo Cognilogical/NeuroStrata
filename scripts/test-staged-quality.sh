@@ -1692,6 +1692,115 @@ CARGO_EOF
 }
 
 
+
+test_cache_dotdot_nonexistent_inside_repo_rejected() {
+    local tmpdir repo bindir
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    cat > "$bindir/cargo" <<'CARGO_EOF'
+#!/usr/bin/env bash
+echo "TARGET=${CARGO_TARGET_DIR:-}" >> "$FAKE_TOOL_LOG"
+if [[ "$*" == *"clippy"* ]] && [[ "$*" == *"--message-format=json"* ]]; then
+    mkdir -p "$CARGO_TARGET_DIR/debug/deps"
+    {
+        printf 'fake-target:'
+        while IFS= read -r -d '' file; do
+            file=${file#./}
+            escaped=${file// /\\ }
+            printf ' %s/%s' "$PWD" "$escaped"
+        done < <(find . -type f -name '*.rs' -print0)
+        printf '\n'
+    } > "$CARGO_TARGET_DIR/debug/deps/fake.d"
+fi
+exit 0
+CARGO_EOF
+    chmod +x "$bindir/cargo"
+
+    mkdir -p "$repo/src"
+    printf 'fn main() {}\n' > "$repo/src/main.rs"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add src/main.rs
+
+    # Existing ancestor is $repo (exists). Suffix contains nonexistent/../evil
+    # which lexically normalizes to $repo/evil-inside-repo.
+    local tricky="$repo/nonexistent/../evil-inside-repo"
+    PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR="$tricky" bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1 || {
+        echo "run failed" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+
+    grep -qi "inside repository" "$tmpdir/out.log" || { echo "missing inside-repo warning" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    grep -qi "falling back to ephemeral" "$tmpdir/out.log" || { echo "missing fallback warning" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    [ ! -e "$repo/evil-inside-repo" ] || { echo "cache dir created inside repo" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    [ ! -e "$repo/nonexistent" ] || { echo "nonexistent component created inside repo" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    local target
+    target=$(grep '^TARGET=' "$FAKE_TOOL_LOG" | tail -1 | cut -d= -f2-)
+    case "$target" in "$repo"/evil-inside-repo/*) echo "target used rejected cache: $target" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1 ;; esac
+
+    cd - >/dev/null
+    rm -rf "$tmpdir"
+    return 0
+}
+
+test_cache_dotdot_normalization_accepts_outside_repo() {
+    local tmpdir repo bindir cache_root
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    cache_root="$tmpdir/cache-base"
+    mkdir -p "$cache_root"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    cat > "$bindir/cargo" <<'CARGO_EOF'
+#!/usr/bin/env bash
+echo "cargo $*" >> "$FAKE_TOOL_LOG"
+echo "PWD=$(pwd)" >> "$FAKE_TOOL_LOG"
+echo "TARGET=${CARGO_TARGET_DIR:-}" >> "$FAKE_TOOL_LOG"
+if [[ "$*" == *"clippy"* ]] && [[ "$*" == *"--message-format=json"* ]]; then
+    mkdir -p "$CARGO_TARGET_DIR/debug/deps"
+    echo "marker" > "$CARGO_TARGET_DIR/cache-marker.txt"
+    {
+        printf 'fake-target:'
+        while IFS= read -r -d '' file; do
+            file=${file#./}
+            escaped=${file// /\\ }
+            printf ' %s/%s' "$PWD" "$escaped"
+        done < <(find . -type f -name '*.rs' -print0)
+        printf '\n'
+    } > "$CARGO_TARGET_DIR/debug/deps/fake.d"
+fi
+exit 0
+CARGO_EOF
+    chmod +x "$bindir/cargo"
+
+    mkdir -p "$repo/src"
+    printf 'fn main() {}\n' > "$repo/src/main.rs"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add src/main.rs
+
+    # Path contains nonexistent component and .. but normalizes to valid outside-repo path.
+    local tricky="$cache_root/nonexistent/../staged-cache"
+    PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR="$tricky" bash "$SCRIPT_PATH" > "$tmpdir/out1.log" 2>&1 || {
+        echo "run failed" >&2; cat "$tmpdir/out1.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+
+    local target
+    target=$(grep '^TARGET=' "$FAKE_TOOL_LOG" | tail -1 | cut -d= -f2-)
+    case "$target" in "$cache_root"/staged-cache/*) ;; *) echo "target not under normalized cache: $target" >&2; cat "$tmpdir/out1.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1 ;; esac
+    [ -f "$target/cache-marker.txt" ] || { echo "cache marker missing" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    [ ! -e "$cache_root/nonexistent" ] || { echo "nonexistent component created" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+
+    cd - >/dev/null
+    rm -rf "$tmpdir"
+    return 0
+}
+
 test_ci_caches_are_pinned_and_scoped() {
     local workflow="$REPO_ROOT/.github/workflows/ci.yml"
     [ -f "$workflow" ] || { echo "missing $workflow" >&2; return 1; }
@@ -1723,6 +1832,38 @@ test_ci_caches_are_pinned_and_scoped() {
     coe_count=$(grep -c 'continue-on-error: true' "$workflow" || true)
     [ "$coe_count" -eq 1 ] || { echo "expected exactly 1 continue-on-error: true (report-only), got $coe_count" >&2; return 1; }
     grep -B5 -A2 'continue-on-error: true' "$workflow" | grep -q 'id: platform_tests' || { echo "continue-on-error not on platform_tests step" >&2; return 1; }
+
+    # Kani install reuses valid cached artifacts and only downloads on miss/invalid cache.
+    # shellcheck disable=SC2016
+    grep -q 'reuse_cache=0' "$workflow" || { echo "missing Kani reuse_cache guard" >&2; return 1; }
+    # shellcheck disable=SC2016
+    grep -q 'Reusing cached Kani ${KANI_VER} artifacts' "$workflow" || { echo "missing Kani reuse message" >&2; return 1; }
+    # shellcheck disable=SC2016
+    grep -q 'Installing Kani ${KANI_VER} (no valid cache)' "$workflow" || { echo "missing Kani fresh-install message" >&2; return 1; }
+    # shellcheck disable=SC2016
+    grep -q 'KANI_DRIVER="$KANI_HOME/bin/kani-driver"' "$workflow" || { echo "missing Kani driver validation path" >&2; return 1; }
+    # shellcheck disable=SC2016
+    grep -q 'KANI_TC_FILE="$KANI_HOME/rust-toolchain-version"' "$workflow" || { echo "missing Kani toolchain-version validation path" >&2; return 1; }
+    # shellcheck disable=SC2016
+    grep -q 'grep -Fq "$KANI_HOME/bin/kani-driver" "$KANI_WRAPPER"' "$workflow" || { echo "missing Kani wrapper validation" >&2; return 1; }
+    # download/rm must be inside the fresh-install branch, after reuse validation.
+    local kani_block
+    kani_block=$(awk '/name: Install and run Kani Rust Verifier/{found=1} found{print} found && /name: Kani mutation checks/{exit}' "$workflow")
+    # shellcheck disable=SC2016
+    printf '%s\n' "$kani_block" | grep -q 'if \[ "$reuse_cache" -ne 1 \]; then' || { echo "Kani fresh-install gate missing" >&2; return 1; }
+    # shellcheck disable=SC2016
+    printf '%s\n' "$kani_block" | grep -q 'rm -rf "$KANI_HOME"' || { echo "Kani rm -rf missing" >&2; return 1; }
+    # shellcheck disable=SC2016
+    printf '%s\n' "$kani_block" | grep -q 'curl -sSL "https://github.com/model-checking/kani/releases/download/kani-${KANI_VER}/kani-${KANI_VER}-x86_64-unknown-linux-gnu.tar.gz"' || { echo "Kani download missing" >&2; return 1; }
+    # Ensure rm/curl appear only after the fresh-install gate.
+    local gate_line rm_line curl_line
+    gate_line=$(printf '%s\n' "$kani_block" | grep -n 'reuse_cache" -ne 1' | head -1 | cut -d: -f1)
+    # shellcheck disable=SC2016
+    rm_line=$(printf '%s\n' "$kani_block" | grep -n 'rm -rf "$KANI_HOME"' | head -1 | cut -d: -f1)
+    curl_line=$(printf '%s\n' "$kani_block" | grep -n 'curl -sSL .*kani-' | head -1 | cut -d: -f1)
+    [ -n "$gate_line" ] && [ -n "$rm_line" ] && [ -n "$curl_line" ] || { echo "Kani gate/rm/curl lines missing" >&2; return 1; }
+    [ "$rm_line" -gt "$gate_line" ] || { echo "Kani rm -rf appears before fresh-install gate" >&2; return 1; }
+    [ "$curl_line" -gt "$gate_line" ] || { echo "Kani download appears before fresh-install gate" >&2; return 1; }
 
     # Cache steps must not add continue-on-error.
     ! awk '/name: Cache (Rust dependencies|Lean toolchain|Lean build outputs|Kani)/{found=1} found && /continue-on-error/{bad=1} found && /^      - name:/{found=0} END{exit bad?0:1}' "$workflow" || {
@@ -1797,6 +1938,8 @@ run_test "Staged clippy cache unwritable falls back" test_cache_unwritable_falls
 run_test "Staged clippy cache concurrent same worktree serializes" test_cache_concurrent_same_worktree_serializes
 run_test "Staged clippy cache per-worktree key differs" test_cache_per_worktree_key_differs
 run_test "Staged list err file cleaned" test_staged_list_err_file_cleaned
+run_test "Cache dotdot nonexistent inside repo rejected" test_cache_dotdot_nonexistent_inside_repo_rejected
+run_test "Cache dotdot normalization accepts outside repo" test_cache_dotdot_normalization_accepts_outside_repo
 run_test "CI caches are pinned and scoped" test_ci_caches_are_pinned_and_scoped
 run_test "Outside a repo fails closed" test_outside_repo_fails_closed
 

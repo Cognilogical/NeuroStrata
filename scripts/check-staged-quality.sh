@@ -51,6 +51,40 @@ sha256_hex() {
     fi
 }
 
+normalize_path_lexical() {
+    local path="$1"
+    case "$path" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+
+    local remainder="${path#/}"
+    local -a out=()
+    local part
+    local IFS='/'
+    for part in $remainder; do
+        case "$part" in
+            ''|.) ;;
+            ..)
+                if [ ${#out[@]} -gt 0 ]; then
+                    unset 'out[${#out[@]}-1]'
+                fi
+                ;;
+            *) out+=("$part") ;;
+        esac
+    done
+
+    local normalized="/"
+    if [ ${#out[@]} -gt 0 ]; then
+        local joined=""
+        for part in "${out[@]}"; do
+            joined+="/$part"
+        done
+        normalized="$joined"
+    fi
+    printf '%s\n' "$normalized"
+}
+
 canonicalize_path_lexical() {
     local path="$1"
     if [ -d "$path" ]; then
@@ -63,11 +97,13 @@ canonicalize_path_lexical() {
         if [ -d "$cur" ]; then
             local canon
             canon=$(cd "$cur" && pwd -P)
+            local resolved
             if [ -n "$suffix" ]; then
-                printf '%s/%s\n' "${canon%/}" "$suffix"
+                resolved="${canon%/}/$suffix"
             else
-                printf '%s\n' "$canon"
+                resolved="$canon"
             fi
+            normalize_path_lexical "$resolved"
             return 0
         fi
         if [ "$cur" = "/" ] || [ "$cur" = "." ]; then
@@ -122,14 +158,14 @@ resolve_staged_quality_cache() {
     esac
 
     local mkdir_err
-    if ! mkdir_err=$(mkdir -p "$raw" 2>&1); then
-        warn_staged_quality "cannot create staged-quality cache root '$raw': ${mkdir_err:-unknown error}; falling back to ephemeral staged-quality workspace"
+    if ! mkdir_err=$(mkdir -p "$cache_real" 2>&1); then
+        warn_staged_quality "cannot create staged-quality cache root '$cache_real': ${mkdir_err:-unknown error}; falling back to ephemeral staged-quality workspace"
         return 0
     fi
-    if [ ! -w "$raw" ]; then
+    if [ ! -w "$cache_real" ]; then
         local ls_err
-        ls_err=$(ls -ld "$raw" 2>&1 || true)
-        warn_staged_quality "staged-quality cache root '$raw' is not writable (ls -ld: ${ls_err:-unavailable}); falling back to ephemeral staged-quality workspace"
+        ls_err=$(ls -ld "$cache_real" 2>&1 || true)
+        warn_staged_quality "staged-quality cache root '$cache_real' is not writable (ls -ld: ${ls_err:-unavailable}); falling back to ephemeral staged-quality workspace"
         return 0
     fi
 
@@ -154,7 +190,7 @@ resolve_staged_quality_cache() {
     fi
 
     STAGED_CACHE_MODE="cached"
-    STAGED_CACHE_DIR="$raw"
+    STAGED_CACHE_DIR="$cache_real"
     STAGED_CACHE_KEY=$(sha256_hex "$git_dir")
 }
 
