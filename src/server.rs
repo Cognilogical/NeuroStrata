@@ -34404,6 +34404,129 @@ mod context_plan_tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
+    /// A Golden Rule that was public when the task was claimed and got a
+    /// `visible_to` list since is left out of the session file, even for an
+    /// admin, because the file is read by every later session.
+    #[tokio::test]
+    async fn snapshot_writes_task_block_without_rules_restricted_after_claim() {
+        use crate::traits::MemoryPayload;
+        let tmp_dir =
+            std::env::temp_dir().join(format!("ns-restricted-task-snap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(&tmp_dir.join("db"), 4).expect("open"),
+        );
+        store.init("global").await.unwrap();
+        store.init("probe").await.unwrap();
+
+        let payload =
+            |content: &str, memory_type: &str, metadata: serde_json::Value| MemoryPayload {
+                content: content.to_string(),
+                user_id: "kenton".to_string(),
+                memory_type: memory_type.to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata,
+            };
+        for (id, text) in [
+            ("rule-open", "Run the tests before a deploy."),
+            ("rule-later-private", "Page the owner before a deploy."),
+        ] {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.1f32; 4],
+                    payload(text, "rule", serde_json::json!({ "pinned": true })),
+                )
+                .await
+                .unwrap();
+        }
+
+        let proj_root = tmp_dir.join("repo");
+        std::fs::create_dir_all(proj_root.join(".git")).unwrap();
+        let proj_root_str = proj_root.to_string_lossy().to_string();
+        let mut task = payload(
+            "Fix the deploy",
+            "task",
+            serde_json::json!({ "task": {
+                "status": "in_progress",
+                "session_id": "ses_snap",
+                "worktree": proj_root_str,
+            } }),
+        );
+        let (_hits, cached) = crate::task::build_context_reading_rules(
+            &store,
+            "probe",
+            "probe-t1",
+            &[0.1f32; 4],
+            &task,
+        )
+        .await;
+        for id in ["rule-open", "rule-later-private"] {
+            assert!(
+                cached.contains(id),
+                "precondition: the claim-time block quotes {id}: {cached}"
+            );
+        }
+        task.metadata["task"]["subagent_prompt_injection"] = serde_json::json!(cached);
+        store
+            .upsert("probe", "probe-t1", vec![0.1f32; 4], task)
+            .await
+            .unwrap();
+
+        // The rule gets a `visible_to` list after the claim.
+        store
+            .upsert(
+                "probe",
+                "rule-later-private",
+                vec![0.1f32; 4],
+                payload(
+                    "Page the owner before a deploy.",
+                    "rule",
+                    serde_json::json!({ "pinned": true, "visible_to": ["bob"] }),
+                ),
+            )
+            .await
+            .unwrap();
+
+        with_authenticated_principal_for_test(
+            "admin",
+            handle_get_snapshot(
+                serde_json::json!({
+                    "namespace": "probe",
+                    "project_root": proj_root_str,
+                }),
+                store,
+            ),
+        )
+        .await
+        .expect("snapshot");
+
+        let session_file = proj_root.join(".NeuroStrata").join("active_session.json");
+        let session_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&session_file).unwrap()).unwrap();
+        for (what, text) in [
+            (
+                "subagent_prompt_injection",
+                session_json["subagent_prompt_injection"].to_string(),
+            ),
+            ("golden_rules", session_json["golden_rules"].to_string()),
+        ] {
+            assert!(
+                text.contains("Run the tests before a deploy."),
+                "{what} keeps the public rule: {text}"
+            );
+            assert!(
+                !text.contains("rule-later-private")
+                    && !text.contains("Page the owner before a deploy."),
+                "{what} must not quote a rule restricted after the claim: {text}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
     #[tokio::test]
     async fn scenario_plan_ontology_diff_dispatches_zero_mutation_report() {
         let tmp = tempfile::tempdir().expect("tempdir");

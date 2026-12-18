@@ -1830,7 +1830,7 @@ fn is_active_golden_candidate(r: &SearchResult) -> bool {
 
 /// Whether a row may still be quoted as a Golden Rule: the test
 /// [`golden_rules_among`] applies, also used to drop golden entries from a
-/// task block cached at claim time.
+/// task block cached at claim time (which also checks the row is public).
 fn is_active_golden_payload(payload: &MemoryPayload) -> bool {
     if payload.memory_type == "task"
         || payload.memory_type == "community_summary"
@@ -2621,7 +2621,11 @@ pub(crate) async fn task_payload_without_retired_entries(
             .collect()
     }
     let retired = retired_by(&rows, is_live);
-    let retired_golden = retired_by(&rows, is_active_golden_payload);
+    // The block is saved where any session reads it, so a rule restricted
+    // since the claim goes too.
+    let retired_golden = retired_by(&rows, |row| {
+        is_active_golden_payload(row) && crate::rebac::is_public_rule(&row.metadata)
+    });
     let kept: Vec<&TaskBlockPart> = parts
         .iter()
         .filter(|p| {
@@ -36591,6 +36595,8 @@ exit 0
         fail_get_id: Option<String>,
         fail_namespaces: bool,
         golden_reads: std::sync::atomic::AtomicUsize,
+        /// Counts the reads of the project namespace's pinned rows.
+        pinned_reads: std::sync::atomic::AtomicUsize,
         /// Clears this session's context while the namespaces are read.
         clear_on_namespaces: Option<(
             crate::context::delivered::DeliveredLedger,
@@ -36609,6 +36615,7 @@ exit 0
                 fail_get_id: None,
                 fail_namespaces: false,
                 golden_reads: std::sync::atomic::AtomicUsize::new(0),
+                pinned_reads: std::sync::atomic::AtomicUsize::new(0),
                 clear_on_namespaces: None,
             }
         }
@@ -36685,6 +36692,17 @@ exit 0
                 rows: self.list(namespace, None, None).await?,
                 ..Default::default()
             })
+        }
+        async fn list_pinned(&self, namespace: &str) -> anyhow::Result<Vec<SearchResult>> {
+            if namespace == "MyProj" {
+                self.pinned_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            // Same fault behavior as the default, which lists the namespace.
+            if self.fail_list || self.list_armed.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("injected list failure");
+            }
+            self.inner.list_pinned(namespace).await
         }
         async fn commit_action_batch(
             &self,
@@ -38712,10 +38730,16 @@ exit 0
         let fault = Arc::new(FaultStore::new(store_with_rules().await));
         let store: Arc<dyn VectorStore> = fault.clone();
         let root = git_checkout();
+        // (global rows read, project pinned rows read) since the last call.
         let reads = || {
-            fault
-                .golden_reads
-                .swap(0, std::sync::atomic::Ordering::SeqCst)
+            (
+                fault
+                    .golden_reads
+                    .swap(0, std::sync::atomic::Ordering::SeqCst),
+                fault
+                    .pinned_reads
+                    .swap(0, std::sync::atomic::Ordering::SeqCst),
+            )
         };
         let update = |id: &str, extra: Value| {
             let mut args = json!({ "namespace": "MyProj", "id": id, "session_id": "s1" });
@@ -38770,13 +38794,13 @@ exit 0
         assert_eq!(
             counts,
             [
-                ("create", 1),
-                ("first claim", 1),
-                ("repeat claim", 1),
-                ("rename with a note", 1),
-                ("priority", 0),
-                ("listing", 1),
-                ("listing without prompts", 0),
+                ("create", (1, 1)),
+                ("first claim", (1, 1)),
+                ("repeat claim", (1, 1)),
+                ("rename with a note", (1, 1)),
+                ("priority", (0, 0)),
+                ("listing", (1, 1)),
+                ("listing without prompts", (0, 0)),
             ]
         );
     }
