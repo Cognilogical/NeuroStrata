@@ -1132,6 +1132,8 @@ test_quality_suites_are_wired_into_ci() {
     for command in \
         "bash scripts/test-staged-quality.sh" \
         "node scripts/test-clippy-staged-diagnostics.mjs" \
+        "bash scripts/test-production-reachability.sh" \
+        "node --test scripts/test-capability-ledger.mjs" \
         "NEUROSTRATA_REQUIRE_KANI=1 bash scripts/kani-mutation-check.sh"
     do
         grep -Fq -- "run: $command" "$workflow" || {
