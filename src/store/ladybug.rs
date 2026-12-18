@@ -9,8 +9,9 @@ use lbug::{Connection, Database, SystemConfig};
 
 use crate::parser::ingest::{is_unpinned_own_target, split_scoped_id};
 use crate::traits::{
-    DomainMatchMode, DomainSearchOutcome, GraphMatchKind, GraphRead, MemoryHit, MemoryPayload,
-    OntologyStore, RelocateOutcome, SearchResult, TaskStore, TaskSummaryRow, VectorStore,
+    DomainMatchMode, DomainSearchOutcome, GraphMatchKind, GraphRead, ListedRows, MemoryHit,
+    MemoryPayload, OntologyStore, RelocateOutcome, SearchResult, TaskStore, TaskSummaryRow,
+    VectorStore,
 };
 
 /// Seam over lbug's `QueryResult` item type: 0.22.3 yields `Vec<Value>`
@@ -12435,19 +12436,30 @@ impl LadybugStore {
         self.list_rows_where(namespace, conditions).await
     }
 
-    /// The body of `list_rows`: the rows of `namespace` that match every one
-    /// of `conditions` (Cypher predicates over `m`, values already escaped),
-    /// through the same generation and dedup rules as `list`. One scan with a
-    /// filter returns rows in the same relative order as the unfiltered scan.
     async fn list_rows_where(
         &self,
         namespace: &str,
         conditions: Vec<String>,
     ) -> Result<Vec<SearchResult>> {
+        Ok(self
+            .list_rows_where_reporting(namespace, conditions)
+            .await?
+            .rows)
+    }
+
+    /// The body of `list_rows`: the rows of `namespace` that match every one
+    /// of `conditions` (Cypher predicates over `m`, values already escaped),
+    /// through the same generation and dedup rules as `list`. One scan with a
+    /// filter returns rows in the same relative order as the unfiltered scan.
+    async fn list_rows_where_reporting(
+        &self,
+        namespace: &str,
+        conditions: Vec<String>,
+    ) -> Result<ListedRows> {
         let namespace = namespace.to_string();
         // `_quarantine` is reachable only through the explicit recovery path.
         if namespace == QUARANTINE_NAMESPACE {
-            return Ok(Vec::new());
+            return Ok(ListedRows::default());
         }
         self.with_conn(move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
@@ -12469,6 +12481,7 @@ impl LadybugStore {
 
             let result = conn.query(&query)?;
             let mut results = Vec::new();
+            let mut unreadable_ids: HashSet<String> = HashSet::new();
 
             for row in result {
                 let row = row.row_result()?;
@@ -12490,6 +12503,7 @@ impl LadybugStore {
                         Value::Null
                     }
                 };
+                let metadata_unreadable = metadata_is_unreadable(&metadata_str);
 
                 // Wave 2.1 row filter: same generation-scoped reachability the
                 // search path applies, so diagnostics never see superseded rows.
@@ -12503,6 +12517,9 @@ impl LadybugStore {
                     max_code_gen,
                 ).is_none() {
                     continue;
+                }
+                if metadata_unreadable {
+                    unreadable_ids.insert(id.clone());
                 }
 
                 let sr = SearchResult {
@@ -12574,7 +12591,14 @@ impl LadybugStore {
                 }
             }
 
-            Ok(results)
+            // Only ids of rows that were kept: a dropped duplicate must not
+            // leave its id behind.
+            let kept: HashSet<&str> = results.iter().map(|r| r.id.as_str()).collect();
+            unreadable_ids.retain(|id| kept.contains(id.as_str()));
+            Ok(ListedRows {
+                rows: results,
+                unreadable: unreadable_ids,
+            })
         })
         .await
     }
@@ -23813,6 +23837,10 @@ impl VectorStore for LadybugStore {
         self.list_rows(namespace, user_id, memory_type, None).await
     }
 
+    async fn list_with_unreadable(&self, namespace: &str) -> Result<ListedRows> {
+        self.list_rows_where_reporting(namespace, Vec::new()).await
+    }
+
     async fn list_pinned(&self, namespace: &str) -> Result<Vec<SearchResult>> {
         self.list_rows(namespace, None, None, Some("pinned")).await
     }
@@ -24285,11 +24313,14 @@ impl VectorStore for LadybugStore {
                 None => return Ok(()),
             };
 
+            let Some(bumped) = bump_access_count(&current) else {
+                return Ok(());
+            };
             let write = format!(
                 "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id = '{}' SET m.metadata = '{}'",
                 safe_ns,
                 safe_id,
-                escape_ladybug_string(&bump_access_count(&current))
+                escape_ladybug_string(&bumped)
             );
             conn.query(&write)?;
             Ok(())
@@ -28431,11 +28462,26 @@ async fn bounded<T>(
     }
 }
 
-/// Adds one to `access_count` and leaves the rest of the blob alone. Metadata
-/// that is missing, empty or unparseable starts a fresh object at 1 instead of
-/// failing: reading a memory must never be the thing that errors.
-fn bump_access_count(metadata: &str) -> String {
-    let mut value: Value = serde_json::from_str(metadata).unwrap_or_else(|_| serde_json::json!({}));
+/// True when stored metadata is text that is neither blank nor an object or
+/// `null`: a damaged blob that may hold an access list nobody can read.
+fn metadata_is_unreadable(raw: &str) -> bool {
+    if raw.trim().is_empty() {
+        return false;
+    }
+    !matches!(
+        serde_json::from_str::<Value>(raw),
+        Ok(Value::Object(_)) | Ok(Value::Null)
+    )
+}
+
+/// Adds one to `access_count` and leaves the rest of the blob alone. Empty or
+/// `null` metadata starts a fresh object at 1. Unreadable metadata returns
+/// `None`: replacing it would erase an access list that may be inside.
+fn bump_access_count(metadata: &str) -> Option<String> {
+    if metadata_is_unreadable(metadata) {
+        return None;
+    }
+    let mut value: Value = serde_json::from_str(metadata).unwrap_or(Value::Null);
     if !value.is_object() {
         value = serde_json::json!({});
     }
@@ -28449,7 +28495,7 @@ fn bump_access_count(metadata: &str) -> String {
             serde_json::json!(count.saturating_add(1)),
         );
     }
-    value.to_string()
+    Some(value.to_string())
 }
 
 #[cfg(test)]
@@ -29029,7 +29075,7 @@ eurostrata\src\daemon.rs",
     fn a_first_read_starts_the_count_at_one() {
         assert_eq!(
             bump_access_count("{}"),
-            json!({"access_count": 1}).to_string()
+            Some(json!({"access_count": 1}).to_string())
         );
     }
 
@@ -29042,7 +29088,7 @@ eurostrata\src\daemon.rs",
         })
         .to_string();
 
-        let after: Value = serde_json::from_str(&bump_access_count(&before)).unwrap();
+        let after: Value = serde_json::from_str(&bump_access_count(&before).unwrap()).unwrap();
 
         assert_eq!(after["access_count"], json!(5));
         assert_eq!(after["domain"], json!("database"));
@@ -29050,14 +29096,91 @@ eurostrata\src\daemon.rs",
     }
 
     #[test]
-    fn unusable_metadata_does_not_fail_a_read() {
-        for junk in ["", "not json at all", "[1,2,3]", "null"] {
+    fn a_read_counts_empty_metadata_and_leaves_unreadable_metadata_alone() {
+        for empty in ["", "  \n", "null"] {
             assert_eq!(
-                bump_access_count(junk),
-                json!({"access_count": 1}).to_string(),
-                "junk metadata {:?} should still count the read",
-                junk
+                bump_access_count(empty),
+                Some(json!({"access_count": 1}).to_string()),
+                "{empty:?}"
             );
+        }
+        for unreadable in [
+            "not json at all",
+            "[1,2,3]",
+            "7",
+            "\"text\"",
+            "{\"visible_to\":",
+        ] {
+            assert_eq!(bump_access_count(unreadable), None, "{unreadable:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_metadata_is_reported_and_survives_a_read() {
+        let store = retired_test_store().await;
+        let raws = [
+            ("bad-json", Some("not json")),
+            ("bad-array", Some("[1,2,3]")),
+            ("empty", Some("")),
+            ("null", Some("null")),
+            ("good", None),
+        ];
+        for (id, raw) in raws {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.1; 4],
+                    retired_test_payload("rule", "agent", json!({})),
+                )
+                .await
+                .unwrap();
+            if let Some(raw) = raw {
+                let q = format!(
+                    "MATCH (m:Memory) WHERE m.namespace = 'probe' AND m.id = '{id}' SET m.metadata = '{raw}'"
+                );
+                store
+                    .with_conn(move |c| c.query(&q).map(|_| ()).map_err(Into::into))
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let listed = store.list_with_unreadable("probe").await.unwrap();
+        assert_eq!(
+            listed.unreadable,
+            HashSet::from(["bad-json".to_string(), "bad-array".to_string()])
+        );
+        assert_eq!(listed.rows.len(), 5);
+        let plain = store.list("probe", None, None).await.unwrap();
+        let metadata_of = |rows: &[SearchResult]| {
+            let mut m: Vec<(String, Value)> = rows
+                .iter()
+                .map(|r| (r.id.clone(), r.payload.metadata.clone()))
+                .collect();
+            m.sort_by(|a, b| a.0.cmp(&b.0));
+            m
+        };
+        assert_eq!(metadata_of(&plain), metadata_of(&listed.rows));
+
+        for id in ["bad-json", "bad-array", "empty", "null", "good"] {
+            store.increment_access_count("probe", id).await.unwrap();
+        }
+        let raw_of = |id: &'static str| {
+            let q = format!(
+                "MATCH (m:Memory) WHERE m.namespace = 'probe' AND m.id = '{id}' RETURN m.metadata"
+            );
+            store.with_conn(move |c| {
+                let mut r = c.query(&q)?;
+                let row = r.next().expect("row").row_result()?;
+                Ok(format!("{}", row[0]))
+            })
+        };
+        assert_eq!(raw_of("bad-json").await.unwrap(), "not json");
+        assert_eq!(raw_of("bad-array").await.unwrap(), "[1,2,3]");
+        for id in ["empty", "null", "good"] {
+            let v: Value = serde_json::from_str(&raw_of(id).await.unwrap()).unwrap();
+            assert_eq!(v["access_count"], json!(1), "{id}");
         }
     }
 
@@ -38300,7 +38423,7 @@ eurostrata\src\daemon.rs",
     #[test]
     fn bump_access_count_saturates_at_i64_max() {
         let metadata = json!({"access_count": i64::MAX}).to_string();
-        let result = bump_access_count(&metadata);
+        let result = bump_access_count(&metadata).unwrap();
         let parsed: Value = serde_json::from_str(&result).unwrap();
         assert_eq!(parsed["access_count"], json!(i64::MAX));
     }

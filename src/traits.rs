@@ -2,7 +2,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -175,6 +175,13 @@ impl GenerationRow {
                 .to_string(),
         }
     }
+}
+
+/// A namespace listing plus the ids whose stored metadata is unreadable.
+#[derive(Debug, Default)]
+pub struct ListedRows {
+    pub rows: Vec<SearchResult>,
+    pub unreadable: HashSet<String>,
 }
 
 /// Represents a search result from the vector database
@@ -877,6 +884,18 @@ pub trait VectorStore: Send + Sync + AsAny {
         user_id: Option<&str>,
         memory_type: Option<&str>,
     ) -> Result<Vec<SearchResult>>;
+
+    /// Every row of `namespace`, plus the ids whose stored metadata is text
+    /// that cannot be read as an object. Such a row's metadata reads as
+    /// `Null` in `rows`, which is indistinguishable from "no metadata"; the
+    /// set lets a caller refuse to treat it as public. Stores that decode
+    /// nothing report an empty set.
+    async fn list_with_unreadable(&self, namespace: &str) -> Result<ListedRows> {
+        Ok(ListedRows {
+            rows: self.list(namespace, None, None).await?,
+            unreadable: HashSet::new(),
+        })
+    }
 
     /// What ingest needs to know about each row of one generation, without the
     /// row's content or full metadata.
