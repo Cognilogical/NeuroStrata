@@ -7441,7 +7441,7 @@ async fn snapshot_migration_notice(
 }
 
 #[cfg(test)]
-async fn handle_get_snapshot(
+pub(crate) async fn handle_get_snapshot(
     arguments: Value,
     store: Arc<dyn VectorStore>,
 ) -> Result<String, String> {
@@ -7560,7 +7560,15 @@ async fn get_snapshot_reading_with_delivery(
     // theirs carries a key the snapshot reads; `global` is read whole because
     // its Golden Rules take any row whose content opens with a rule prefix.
     let mut full_read = read == SnapshotRead::Full || namespace == "global";
-    let mut all_memories = if full_read {
+    let mut unreadable = std::collections::HashSet::new();
+    let mut all_memories = if namespace == "global" {
+        // The Golden Rules below come from these rows and must leave out the
+        // ones whose metadata could not be read.
+        store.list_with_unreadable(namespace).await.map(|listed| {
+            unreadable = listed.unreadable;
+            listed.rows
+        })
+    } else if full_read {
         store.list(namespace, None, None).await
     } else {
         store
@@ -7693,9 +7701,12 @@ async fn get_snapshot_reading_with_delivery(
     };
     // Computed off the pre-truncation list too: global and pinned Golden Rules
     // must surface regardless of whether they made the top-5 by access_count.
-    let golden_rules =
-        crate::task::collect_golden_rules(&store, namespace, Some(&all_memories)).await;
-    let golden_section = crate::task::format_golden_rules_section(&golden_rules);
+    let rule_candidates =
+        crate::task::GoldenRuleCandidates::with_rows(&store, namespace, &all_memories, &unreadable)
+            .await;
+    let golden_section = crate::task::format_golden_rules_section(&rule_candidates.rules(
+        crate::task::RuleAccess::Caller(&current_authenticated_principal()),
+    ));
     // A session is shown where its own work stopped: the latest handoff of
     // the tasks it holds (one it inherited on `/clear` included) and of the
     // folder's tasks whose claim ended. Absent without a session.
@@ -7764,7 +7775,7 @@ async fn get_snapshot_reading_with_delivery(
             &store,
             std::path::Path::new(root_str),
             namespace,
-            &golden_rules,
+            &rule_candidates.rules(crate::task::RuleAccess::Public),
             None,
             active_task.as_deref(),
         )
@@ -19873,6 +19884,32 @@ mod tests {
             .await
             .expect("seed the rule");
         (store, id)
+    }
+
+    /// The Golden Rules block holds the rules the caller may read. The rest of
+    /// the snapshot is not looked at here.
+    #[tokio::test]
+    async fn a_snapshot_checks_the_caller() {
+        use crate::test_support::{
+            golden_rules_block, rules_in, seed_access_rules, ALL_RULES, OPEN_RULES,
+        };
+        let (store, _) = store_with_one_rule("MyProj").await;
+        seed_access_rules(&store, "MyProj").await;
+        for (principal, expected) in [
+            ("alice", ALL_RULES),
+            ("bob", ALL_RULES),
+            ("admin", ALL_RULES),
+            ("mallory", OPEN_RULES),
+        ] {
+            let text = with_authenticated_principal_for_test(
+                principal,
+                handle_get_snapshot(serde_json::json!({ "namespace": "MyProj" }), store.clone()),
+            )
+            .await
+            .expect("snapshot");
+            let block = golden_rules_block(&text);
+            assert_eq!(rules_in(&block), expected, "{principal}: {block}");
+        }
     }
 
     #[tokio::test]
@@ -36373,7 +36410,14 @@ mod snapshot_narrow_read_tests {
                 timed!("list_edges", store.list_edges(ns).await);
                 timed!(
                     "golden_global",
-                    crate::task::collect_golden_rules(&store, ns, Some(&[])).await
+                    crate::task::GoldenRuleCandidates::with_rows(
+                        &store,
+                        ns,
+                        &[],
+                        &std::collections::HashSet::new()
+                    )
+                    .await
+                    .rules(crate::task::RuleAccess::Public)
                 );
                 timed!(
                     "registry_get",

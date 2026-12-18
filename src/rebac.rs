@@ -353,6 +353,17 @@ pub fn is_restricted(metadata: &Value) -> bool {
     !acl.is_empty() && !acl.iter().any(|e| e == "*")
 }
 
+/// Whether `principal` may be shown this rule.
+pub fn may_read_rule(principal: &str, user_id: &str, metadata: &Value) -> bool {
+    can_read_memory(principal, user_id, metadata)
+}
+
+/// Whether a copy of this rule may be saved where any caller can read it. Not
+/// "may anonymous read it": anonymous can own a restricted rule.
+pub fn is_public_rule(metadata: &Value) -> bool {
+    !is_restricted(metadata)
+}
+
 /// §5.6 — publish allowed when unrestricted, wildcard, or peer intersection.
 pub fn can_publish_to_mesh(metadata: &Value, peer_principals: &[String]) -> bool {
     if !is_restricted(metadata) {
@@ -840,5 +851,33 @@ pub(crate) mod tests {
         ));
         assert!(can_execute_action_on_row("alice", "alice", "owner", &meta));
         assert!(can_execute_action_on_row("admin", "alice", "owner", &meta));
+    }
+
+    #[test]
+    fn rule_access_predicates() {
+        let restricted = serde_json::json!({"visible_to": ["bob"]});
+        for (principal, may_read) in [
+            ("alice", true),
+            ("bob", true),
+            ("admin", true),
+            ("mallory", false),
+            ("anonymous", false),
+        ] {
+            assert_eq!(
+                may_read_rule(principal, "alice", &restricted),
+                may_read,
+                "{principal}"
+            );
+        }
+        assert!(!is_public_rule(&restricted));
+        for public in [
+            serde_json::json!({}),
+            Value::Null,
+            serde_json::json!({"visible_to": []}),
+            serde_json::json!({"visible_to": ["*"]}),
+            serde_json::json!({"visible_to": [{"principal": "*"}]}),
+        ] {
+            assert!(is_public_rule(&public), "{public}");
+        }
     }
 }

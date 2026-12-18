@@ -1829,7 +1829,7 @@ fn is_active_golden_candidate(r: &SearchResult) -> bool {
 }
 
 /// Whether a row may still be quoted as a Golden Rule: the test
-/// `collect_golden_rules` applies, also used to drop golden entries from a
+/// [`golden_rules_among`] applies, also used to drop golden entries from a
 /// task block cached at claim time.
 fn is_active_golden_payload(payload: &MemoryPayload) -> bool {
     if payload.memory_type == "task"
@@ -1857,27 +1857,113 @@ fn is_active_golden_payload(payload: &MemoryPayload) -> bool {
     true
 }
 
-/// Collect Golden Rules across the `"global"` namespace and the target
-/// `namespace`. In `"global"`, any active rule, `guard_rule`, `pinned: true`
-/// memory, or rule-prefixed (`RULE:` / `RULE (` / `Project Rule:`) memory
-/// qualifies. In a project namespace, any active `pinned: true` memory
-/// qualifies.
-pub async fn collect_golden_rules(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    local_memories: Option<&[SearchResult]>,
+/// Whose Golden Rules to collect.
+#[derive(Clone, Copy)]
+pub enum RuleAccess<'a> {
+    /// A reply to this principal.
+    Caller(&'a str),
+    /// A copy saved where any caller may read it.
+    Public,
+}
+
+impl RuleAccess<'_> {
+    fn allows(self, rule: &MemoryPayload) -> bool {
+        match self {
+            Self::Caller(principal) => {
+                crate::rebac::may_read_rule(principal, &rule.user_id, &rule.metadata)
+            }
+            Self::Public => crate::rebac::is_public_rule(&rule.metadata),
+        }
+    }
+}
+
+/// The rows one operation may take Golden Rules from, read once.
+pub struct GoldenRuleCandidates {
+    global: Vec<SearchResult>,
+    project: Vec<SearchResult>,
+    /// The first failed read. Best-effort callers ignore it.
+    error: Option<anyhow::Error>,
+}
+
+impl GoldenRuleCandidates {
+    pub async fn read(store: &Arc<dyn VectorStore>, namespace: &str) -> Self {
+        let mut candidates = Self::read_global(store).await;
+        if namespace != "global" {
+            // Only pinned rows qualify here, so ask the store for those. A row
+            // with unreadable metadata is never pinned.
+            match store.list_pinned(namespace).await {
+                Ok(rows) => candidates.project = rows,
+                Err(err) => {
+                    candidates.error.get_or_insert(err);
+                }
+            }
+        }
+        candidates
+    }
+
+    /// For a caller that already listed `namespace`. `unreadable` names the
+    /// rows of `rows` whose metadata could not be read.
+    pub async fn with_rows(
+        store: &Arc<dyn VectorStore>,
+        namespace: &str,
+        rows: &[SearchResult],
+        unreadable: &HashSet<String>,
+    ) -> Self {
+        let rows = without_unreadable(rows.to_vec(), unreadable);
+        if namespace == "global" {
+            return Self {
+                global: rows,
+                project: Vec::new(),
+                error: None,
+            };
+        }
+        Self {
+            project: rows,
+            ..Self::read_global(store).await
+        }
+    }
+
+    async fn read_global(store: &Arc<dyn VectorStore>) -> Self {
+        let (global, error) = match store.list_with_unreadable("global").await {
+            Ok(listed) => (without_unreadable(listed.rows, &listed.unreadable), None),
+            Err(err) => (Vec::new(), Some(err)),
+        };
+        Self {
+            global,
+            project: Vec::new(),
+            error,
+        }
+    }
+
+    /// The Golden Rules `access` allows.
+    pub fn rules(&self, access: RuleAccess<'_>) -> Vec<SearchResult> {
+        golden_rules_among(&self.global, &self.project, access)
+    }
+
+    /// Whether `id` is a Golden Rule candidate, whoever may read it.
+    pub fn contains_id(&self, id: &str) -> bool {
+        self.global
+            .iter()
+            .any(|r| r.id == id && is_global_golden_rule(r))
+            || self
+                .project
+                .iter()
+                .any(|r| r.id == id && is_project_golden_rule(r))
+    }
+
+    pub fn read_error(&self) -> Option<&anyhow::Error> {
+        self.error.as_ref()
+    }
+}
+
+/// Unreadable metadata may hold an access list nobody can see, so such a row
+/// is never a Golden Rule, for admin either.
+fn without_unreadable(
+    mut rows: Vec<SearchResult>,
+    unreadable: &HashSet<String>,
 ) -> Vec<SearchResult> {
-    let global_rows: Vec<SearchResult> = match local_memories {
-        Some(slice) if namespace == "global" => slice.to_vec(),
-        _ => store.list("global", None, None).await.unwrap_or_default(),
-    };
-    let proj_rows: Vec<SearchResult> = match local_memories {
-        _ if namespace == "global" => Vec::new(),
-        Some(slice) => slice.to_vec(),
-        // Only pinned rows qualify here, so ask the store for those.
-        None => store.list_pinned(namespace).await.unwrap_or_default(),
-    };
-    golden_rules_among(global_rows, proj_rows)
+    rows.retain(|r| !unreadable.contains(&r.id));
+    rows
 }
 
 /// Numeric-aware id tie-break (e.g. `rule-2` < `rule-10`).
@@ -1930,51 +2016,38 @@ fn natural_cmp_id(a: &str, b: &str) -> std::cmp::Ordering {
     ab.len().cmp(&bb.len()).then_with(|| a.cmp(b))
 }
 
-/// [`collect_golden_rules`] for a caller that must not take a failed read for
-/// "no rules": the first failed read's error.
-async fn try_collect_golden_rules(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-) -> anyhow::Result<Vec<SearchResult>> {
-    let global_rows = store.list("global", None, None).await?;
-    let proj_rows = if namespace == "global" {
-        Vec::new()
-    } else {
-        store.list_pinned(namespace).await?
-    };
-    Ok(golden_rules_among(global_rows, proj_rows))
-}
-
-/// The Golden Rules among the global rows and a project namespace's rows,
-/// pinned first, each id and each text once.
-fn golden_rules_among(
-    global_rows: Vec<SearchResult>,
-    proj_rows: Vec<SearchResult>,
-) -> Vec<SearchResult> {
-    let mut out: Vec<SearchResult> = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
-
-    for r in global_rows {
-        if !is_active_golden_candidate(&r) {
-            continue;
-        }
-        let qualifies = is_pinned_memory(&r.payload.metadata)
+/// In `"global"`, any active rule, `guard_rule`, `pinned: true` memory, or
+/// rule-prefixed (`RULE:` / `RULE (` / `Project Rule:`) memory qualifies.
+fn is_global_golden_rule(r: &SearchResult) -> bool {
+    is_active_golden_candidate(r)
+        && (is_pinned_memory(&r.payload.metadata)
             || r.payload.memory_type == "rule"
             || r.payload.memory_type == "guard_rule"
-            || is_rule_prefixed_content(&r.payload.content);
-        if qualifies && seen_ids.insert(r.id.clone()) {
-            out.push(r);
-        }
-    }
+            || is_rule_prefixed_content(&r.payload.content))
+}
 
-    for r in proj_rows {
-        if !is_active_golden_candidate(&r) {
-            continue;
-        }
-        if is_pinned_memory(&r.payload.metadata) && seen_ids.insert(r.id.clone()) {
-            out.push(r);
-        }
-    }
+/// In a project namespace, any active `pinned: true` memory qualifies.
+fn is_project_golden_rule(r: &SearchResult) -> bool {
+    is_active_golden_candidate(r) && is_pinned_memory(&r.payload.metadata)
+}
+
+/// The Golden Rules `access` allows among the `"global"` rows and a project
+/// namespace's rows, pinned first, each id and each text once. Access is
+/// checked before both dedups, so a hidden rule never displaces a readable one.
+fn golden_rules_among(
+    global: &[SearchResult],
+    project: &[SearchResult],
+    access: RuleAccess<'_>,
+) -> Vec<SearchResult> {
+    let mut seen_ids: HashSet<&str> = HashSet::new();
+    let mut out: Vec<SearchResult> = global
+        .iter()
+        .filter(|r| is_global_golden_rule(r))
+        .chain(project.iter().filter(|r| is_project_golden_rule(r)))
+        .filter(|r| access.allows(&r.payload))
+        .filter(|r| seen_ids.insert(r.id.as_str()))
+        .cloned()
+        .collect();
 
     out.sort_by(|a, b| {
         let a_pin = is_pinned_memory(&a.payload.metadata);
@@ -2514,7 +2587,7 @@ pub(crate) async fn task_payload_without_retired_entries(
     let is_live = |row: &MemoryPayload| is_live_memory(row, now);
     // An id is dropped only when no row found for it passes; the same id can
     // exist once in the task's namespace and once in `global`. Golden entries
-    // are held to the test that picked them (`collect_golden_rules`), the
+    // are held to the test that picked them (`golden_rules_among`), the
     // others to the retirement checks search applies.
     fn retired_by<'a>(
         rows: &'a [(String, MemoryPayload)],
@@ -5017,18 +5090,17 @@ async fn refresh_handoff_after_note(
     // The file's rules are replaced with these, so a failed read must not
     // pass for an empty list. The note is saved on the task either way, and
     // the next claim or snapshot here writes it to the file.
-    let golden = match try_collect_golden_rules(store, namespace).await {
-        Ok(golden) => golden,
-        Err(err) => {
-            tracing::warn!(
-                operation = "refresh_handoff_after_note",
-                task_id = %task.id,
-                error = %err,
-                "could not read the Golden Rules; leaving the session file as it is"
-            );
-            return;
-        }
-    };
+    let candidates = GoldenRuleCandidates::read(store, namespace).await;
+    if let Some(err) = candidates.read_error() {
+        tracing::warn!(
+            operation = "refresh_handoff_after_note",
+            task_id = %task.id,
+            error = %err,
+            "could not read the Golden Rules; leaving the session file as it is"
+        );
+        return;
+    }
+    let golden = candidates.rules(RuleAccess::Public);
     for root in roots {
         // Not passed as `claimed`: the refresh re-reads under the lock which
         // task the file names, so a claim that landed meanwhile keeps its place.
@@ -5580,11 +5652,14 @@ pub async fn build_task_graph_context_with_delivery(
         &crate::context::delivered::SessionScope,
     )>,
 ) -> (Value, String) {
-    let golden_rules = collect_golden_rules(store, namespace, None).await;
+    let candidates = GoldenRuleCandidates::read(store, namespace).await;
+    let principal = crate::server::current_authenticated_principal();
+    let golden_rules = candidates.rules(RuleAccess::Caller(&principal));
     let mut golden_json = Vec::new();
-    // Every rule, also the held and deferred ones below: the byte budget is
-    // for the session's own reply, and a subagent has no later call.
-    let golden_lines = golden_prompt_lines(&golden_rules);
+    // Every public rule, also the held and deferred ones below: the byte
+    // budget is for the session's own reply, and a subagent has no later call.
+    // Public only, because the block is saved on the task for any caller.
+    let golden_lines = golden_prompt_lines(&candidates.rules(RuleAccess::Public));
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut golden_bytes: usize = 0;
     let mut shown_fresh: usize = 0;
@@ -5672,6 +5747,8 @@ pub async fn build_task_graph_context_with_delivery(
     for r in raw_hits {
         if r.id == task_id
             || seen_ids.contains(&r.id)
+            // A rule this caller may not read must not come back as a hit.
+            || candidates.contains_id(&r.id)
             || r.payload.memory_type == "task"
             || crate::registry::is_registry_row(&r.payload.metadata)
             || crate::handlers::archive_memory::is_archived(&r.payload)
@@ -8582,7 +8659,9 @@ pub async fn task_claim_with_delivery(
                 )
                 .is_none()
                 {
-                    let golden = collect_golden_rules(&store, &namespace, None).await;
+                    let golden = GoldenRuleCandidates::read(&store, &namespace)
+                        .await
+                        .rules(RuleAccess::Public);
                     refresh_active_session_file(
                         &store,
                         &root,
@@ -8688,7 +8767,9 @@ pub async fn task_claim_with_delivery(
                 "refusing to write the session file into a root that does not belong to this namespace"
             );
         } else {
-            let golden = collect_golden_rules(&store, &namespace, None).await;
+            let golden = GoldenRuleCandidates::read(&store, &namespace)
+                .await
+                .rules(RuleAccess::Public);
             refresh_active_session_file(
                 &store,
                 &root,
@@ -9412,7 +9493,9 @@ pub async fn handle_task_update(
                     "refusing to write the session file without positive proof that the root belongs to this namespace"
                 );
             } else {
-                let golden = collect_golden_rules(&store, &namespace, None).await;
+                let golden = GoldenRuleCandidates::read(&store, &namespace)
+                    .await
+                    .rules(RuleAccess::Public);
                 refresh_active_session_file(
                     &store,
                     &root,
@@ -33679,13 +33762,14 @@ exit 0
                 metadata: json!({"access_count": 0}),
             };
             let eligible = golden_rules_among(
-                vec![SearchResult {
+                &[SearchResult {
                     id: id.to_string(),
                     score: 0.1,
                     payload: row,
                     evidence: None,
                 }],
-                Vec::new(),
+                &[],
+                RuleAccess::Public,
             );
             assert_eq!(
                 eligible
@@ -38045,5 +38129,362 @@ exit 0
             resumed_v["status"], "in_progress",
             "holder can resume: {resumed}"
         );
+    }
+
+    // ── who may read a Golden Rule ─────────────────────────────────────────
+
+    use crate::server::with_authenticated_principal_for_test as as_caller;
+    use crate::test_support::{
+        golden_rules_block, rules_in, seed_access_rules, seed_rule, ALL_RULES, OPEN_RULES,
+    };
+
+    /// One pinned rule row for [`golden_rules_among`].
+    fn access_row(
+        id: &str,
+        text: &str,
+        owner: &str,
+        visible_to: &[&str],
+        access_count: i64,
+    ) -> SearchResult {
+        SearchResult {
+            id: id.to_string(),
+            score: 0.0,
+            payload: MemoryPayload {
+                content: text.to_string(),
+                user_id: owner.to_string(),
+                memory_type: "rule".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({
+                    "pinned": true, "visible_to": visible_to, "access_count": access_count,
+                }),
+            },
+            evidence: None,
+        }
+    }
+
+    #[test]
+    fn a_hidden_rule_does_not_shadow_a_readable_one() {
+        // The hidden rule ranks first, so it would win the text dedup.
+        let rows = [
+            access_row("hidden", "the same text", "alice", &["bob"], 9),
+            access_row("readable", "the same text", "alice", &[], 1),
+        ];
+        for (access, expected) in [
+            (RuleAccess::Caller("mallory"), "readable"),
+            (RuleAccess::Public, "readable"),
+            (RuleAccess::Caller("admin"), "hidden"),
+        ] {
+            let rules = golden_rules_among(&rows, &[], access);
+            let ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
+            assert_eq!(ids, [expected]);
+        }
+    }
+
+    #[test]
+    fn a_hidden_global_rule_does_not_shadow_a_project_rule_with_its_id() {
+        let global = [access_row("same-id", "global text", "alice", &["bob"], 9)];
+        let project = [access_row("same-id", "project text", "alice", &[], 1)];
+        let rules = golden_rules_among(&global, &project, RuleAccess::Caller("mallory"));
+        let texts: Vec<&str> = rules.iter().map(|r| r.payload.content.as_str()).collect();
+        assert_eq!(texts, ["project text"]);
+    }
+
+    #[test]
+    fn an_anonymous_owned_restricted_rule_is_not_public() {
+        let rows = [
+            access_row("restricted", "restricted text", "anonymous", &["bob"], 9),
+            access_row("open", "open text", "anonymous", &[], 1),
+        ];
+        for (access, expected) in [
+            (RuleAccess::Public, vec!["open"]),
+            (RuleAccess::Caller("anonymous"), vec!["restricted", "open"]),
+        ] {
+            let rules = golden_rules_among(&rows, &[], access);
+            let ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
+            assert_eq!(ids, expected);
+        }
+    }
+
+    async fn store_with_rules() -> Arc<dyn VectorStore> {
+        let store = store_with_namespace("MyProj").await;
+        seed_access_rules(&store, "MyProj").await;
+        store
+    }
+
+    fn reply_json(reply: &str) -> Value {
+        serde_json::from_str(reply).unwrap_or_else(|e| panic!("not JSON ({e}): {reply}"))
+    }
+
+    /// The `golden_rules` field of a create or claim reply.
+    fn reply_rules(reply: &Value) -> String {
+        let rules = &reply["auto_retrieved_context"]["golden_rules"];
+        assert!(rules.is_array(), "no golden_rules: {reply}");
+        rules.to_string()
+    }
+
+    #[tokio::test]
+    async fn claim_and_create_replies_check_the_caller() {
+        let store = store_with_rules().await;
+        for (principal, expected) in [
+            ("alice", ALL_RULES),
+            ("bob", ALL_RULES),
+            ("admin", ALL_RULES),
+            ("mallory", OPEN_RULES),
+        ] {
+            for include_metadata in [false, true] {
+                let case = format!("{principal}, include_metadata {include_metadata}");
+                let mut args = json!({
+                    "namespace": "MyProj", "title": format!("the work of {case}"),
+                    "stateless": true, "include_metadata": include_metadata,
+                });
+                let created = handle_task_create(args.clone(), emb(), store.clone());
+                let created = reply_json(&as_caller(principal, created).await);
+                args["id"] = created["id"].clone();
+                args["assignee"] = json!(principal);
+                args["session_id"] = json!(format!("ses-{principal}-{include_metadata}"));
+                let claimed = handle_task_claim(args, store.clone());
+                let claimed = reply_json(&as_caller(principal, claimed).await);
+                for (call, reply) in [("create", &created), ("claim", &claimed)] {
+                    let rules = reply_rules(reply);
+                    assert_eq!(rules_in(&rules), expected, "{call} by {case}: {rules}");
+                    // Saved on the task for any caller, so public for all.
+                    let prompt = reply["subagent_prompt_injection"].as_str().unwrap();
+                    assert_eq!(rules_in(prompt), OPEN_RULES, "{call} by {case}: {prompt}");
+                }
+            }
+        }
+    }
+
+    /// Every write to the session file or the task's stored prompt, run as a
+    /// caller who may read the hidden rules. A public control rule added just
+    /// before each write shows that the write happened.
+    #[tokio::test]
+    async fn saved_rule_copies_are_public_only() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_rules().await;
+        let root = git_checkout();
+        let cwd = root.path().to_string_lossy().into_owned();
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        // Collected, so one failing path does not hide the others.
+        let mut failures: Vec<String> = Vec::new();
+        let mut check = |control: &str, saved: &str| {
+            let shown = rules_in(saved);
+            if shown != OPEN_RULES || !saved.contains(control) {
+                failures.push(format!("{control}: {shown:?} in {saved}"));
+            }
+        };
+        let saved_rules = || stored_session(root.path())["golden_rules"].to_string();
+        let update = |extra: Value| {
+            let mut args = json!({
+                "namespace": "MyProj", "id": id, "session_id": "s1", "cwd": cwd,
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            handle_task_update(args, emb(), store.clone())
+        };
+
+        as_caller("alice", async {
+            let control = "CONTROL-FIRST-CLAIM";
+            seed_rule(&store, "MyProj", control, &[]).await;
+            claim_from(&store, &id, "s1", root.path()).await;
+            check(control, &saved_rules());
+            let file = stored_session(root.path());
+            let prompt = file["subagent_prompt_injection"].as_str();
+            check(control, prompt.expect("the file's prompt"));
+
+            let control = "CONTROL-REPEAT-CLAIM";
+            seed_rule(&store, "MyProj", control, &[]).await;
+            let repeat = claim_from(&store, &id, "s1", root.path()).await;
+            assert!(repeat.contains("already claimed"), "{repeat}");
+            check(control, &saved_rules());
+
+            let control = "CONTROL-NOTE";
+            seed_rule(&store, "MyProj", control, &[]).await;
+            note_on(&store, &id, "s1", "Next: run the parser tests").await;
+            check(control, &saved_rules());
+
+            let control = "CONTROL-RENAME";
+            seed_rule(&store, "MyProj", control, &[]).await;
+            update(json!({ "title": "the real work" })).await;
+            let (_, row) = store.get("MyProj", &id).await.unwrap().unwrap();
+            check(control, &task_injection(&row).expect("the stored prompt"));
+
+            let blocked = update(json!({ "status": "blocked", "note": "waits" })).await;
+            assert!(blocked.contains("\"blocked\""), "{blocked}");
+            let control = "CONTROL-UNBLOCK";
+            seed_rule(&store, "MyProj", control, &[]).await;
+            let resumed = update(json!({ "status": "in_progress", "note": "ready" })).await;
+            assert!(resumed.contains("\"in_progress\""), "{resumed}");
+            check(control, &saved_rules());
+
+            let released = update(json!({ "status": "open" })).await;
+            assert!(released.contains("\"open\""), "{released}");
+            let control = "CONTROL-CLAIM-BY-UPDATE";
+            seed_rule(&store, "MyProj", control, &[]).await;
+            update(json!({ "status": "in_progress" })).await;
+            check(control, &saved_rules());
+
+            let control = "CONTROL-SNAPSHOT";
+            seed_rule(&store, "MyProj", control, &[]).await;
+            crate::server::handle_get_snapshot(
+                json!({ "namespace": "MyProj", "project_root": cwd }),
+                store.clone(),
+            )
+            .await
+            .expect("snapshot");
+            check(control, &saved_rules());
+        })
+        .await;
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn a_listing_rebuild_is_public_only() {
+        let store = store_with_rules().await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let args = json!({
+            "namespace": "MyProj", "id": id, "assignee": "alice", "session_id": "s1",
+        });
+        let claimed = as_caller("alice", handle_task_claim(args, store.clone())).await;
+        assert!(claimed.contains("in_progress"), "{claimed}");
+        // Newer than the stored block, so seeing it proves a rebuild.
+        seed_rule(&store, "MyProj", "CONTROL-LIST", &[]).await;
+        for principal in ["alice", "mallory"] {
+            let args = json!({ "namespace": "MyProj", "include_prompt_injection": true });
+            let listed = as_caller(principal, handle_task_list(args, store.clone())).await;
+            let listed = reply_json(&listed);
+            let prompt = listed["tasks"][0]["subagent_prompt_injection"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no prompt: {listed}"));
+            assert!(prompt.contains("CONTROL-LIST"), "{principal}: {prompt}");
+            assert_eq!(rules_in(prompt), OPEN_RULES, "{principal}: {prompt}");
+        }
+    }
+
+    #[tokio::test]
+    async fn access_changes_apply_on_the_next_claim() {
+        use crate::context::delivered::{DeliveredLedger, EpochStart, SessionScope};
+        let store = store_with_rules().await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let ledger = DeliveredLedger::default();
+        let claim = |session: &'static str| {
+            let args = json!({
+                "namespace": "MyProj", "id": id, "assignee": session, "session_id": session,
+            });
+            let (store, ledger) = (store.clone(), &ledger);
+            async move { reply_json(&task_claim_with_delivery(args, store, ledger).await) }
+        };
+        let release = |session: &'static str| {
+            let args = json!({
+                "namespace": "MyProj", "id": id, "session_id": session, "status": "open",
+            });
+            let store = store.clone();
+            async move {
+                let released = handle_task_update(args, emb(), store).await;
+                assert!(released.contains("\"open\""), "{released}");
+            }
+        };
+        let set_access = |visible_to: &'static [&'static str]| {
+            let store = store.clone();
+            async move {
+                seed_rule(&store, "global", "HIDDEN-GLOBAL", visible_to).await;
+                seed_rule(&store, "MyProj", "HIDDEN-PROJECT", visible_to).await;
+            }
+        };
+
+        as_caller("bob", async {
+            let first = reply_rules(&claim("bob-1").await);
+            assert_eq!(rules_in(&first), ALL_RULES, "{first}");
+            release("bob-1").await;
+            // Not an empty list: that would make the rules public.
+            set_access(&["erin"]).await;
+            let second = reply_rules(&claim("bob-2").await);
+            assert_eq!(rules_in(&second), OPEN_RULES, "{second}");
+            release("bob-2").await;
+        })
+        .await;
+
+        // One session whose delivered rules are tracked: a rule it was not
+        // allowed to see must not count as already sent.
+        as_caller("carol", async {
+            let scope = SessionScope::new("MyProj", "carol-1", None);
+            ledger.begin_session_epoch(&scope, EpochStart::Startup);
+            let first = reply_rules(&claim("carol-1").await);
+            assert_eq!(rules_in(&first), OPEN_RULES, "{first}");
+            release("carol-1").await;
+            set_access(&["erin", "carol"]).await;
+            let second = claim("carol-1").await;
+            let rules = reply_rules(&second);
+            let hidden = ["HIDDEN-GLOBAL", "HIDDEN-PROJECT"];
+            assert_eq!(rules_in(&rules), hidden, "{rules}");
+            let held = second["auto_retrieved_context"]["already_delivered"].to_string();
+            assert_eq!(rules_in(&held), OPEN_RULES, "{held}");
+        })
+        .await;
+    }
+
+    /// Metadata that cannot be read may hide an access list, so the rule is
+    /// shown to nobody; absent metadata is an ordinary public rule.
+    #[tokio::test]
+    async fn an_unreadable_global_rule_is_never_a_golden_rule() {
+        const UNREADABLE: [&str; 2] = ["BROKEN-TEXT", "BROKEN-ARRAY"];
+        const ABSENT: [&str; 3] = ["PLAIN-EMPTY", "PLAIN-BLANK", "PLAIN-NULL"];
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        for (text, raw) in [
+            (UNREADABLE[0], "not json"),
+            (UNREADABLE[1], "[1,2,3]"),
+            (ABSENT[0], ""),
+            (ABSENT[1], "  "),
+            (ABSENT[2], "null"),
+        ] {
+            seed_rule(&store, "global", text, &[]).await;
+            let query = format!(
+                "MATCH (m:Memory) WHERE m.namespace = 'global' AND m.id = '{text}' SET m.metadata = '{raw}'"
+            );
+            VectorStore::as_any(&*store)
+                .downcast_ref::<LadybugStore>()
+                .expect("a LadybugStore")
+                .with_conn(move |conn| conn.query(&query).map(|_| ()).map_err(Into::into))
+                .await
+                .expect("overwrite the stored metadata");
+        }
+        let mut failures: Vec<String> = Vec::new();
+        let mut check = |place: &str, shown: &str| {
+            for text in UNREADABLE.iter().filter(|text| shown.contains(**text)) {
+                failures.push(format!("{place}: {text} is shown in {shown}"));
+            }
+            for text in ABSENT.iter().filter(|text| !shown.contains(**text)) {
+                failures.push(format!("{place}: {text} is missing from {shown}"));
+            }
+        };
+        let (project, global) = (git_checkout(), git_checkout());
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+
+        as_caller("admin", async {
+            let claimed = claim_from(&store, &id, "s1", project.path()).await;
+            check("claim reply", &reply_rules(&reply_json(&claimed)));
+            let file = stored_session(project.path());
+            check("claim session file", &file["golden_rules"].to_string());
+            for (namespace, root) in [("MyProj", &project), ("global", &global)] {
+                let args = json!({
+                    "namespace": namespace, "project_root": root.path().to_string_lossy(),
+                });
+                let text = crate::server::handle_get_snapshot(args, store.clone())
+                    .await
+                    .expect("snapshot");
+                check(&format!("{namespace} snapshot"), &golden_rules_block(&text));
+                let file = stored_session(root.path());
+                check(
+                    &format!("{namespace} snapshot session file"),
+                    &file["golden_rules"].to_string(),
+                );
+            }
+        })
+        .await;
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }
