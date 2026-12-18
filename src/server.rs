@@ -671,7 +671,7 @@ async fn _with_watch_inner(
                     },
                     {
                         "name": "neurostrata_supersede_memory",
-                        "description": "Correct a memory that is wrong or out of date. Stores your new text as a new memory and retires the old one, which keeps its original wording as history and stops being returned by search. Re-embeds, so search matches the new wording and not the words you replaced. The reply ends with a similar_memories line: a JSON list of up to 5 other live memories in the namespace whose text reads like the same claim (id, memory_type, first_sentence, similarity), [] when there are none; read each one whole and supersede or archive each one that states the same claim.",
+                        "description": "Correct a memory that is wrong or out of date. Stores your new text as a new memory and retires the old one, which keeps its original wording as history and stops being returned by search. Re-embeds, so search matches the new wording and not the words you replaced. The reply ends with a similar_memories line: a JSON list of the 3 other live rules and facts in the namespace nearest in meaning to the new or the old text, closest first (id, memory_type, content), [] when there are none; being near does not make them copies, so read each one and supersede or archive each one that states the same claim.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -5950,6 +5950,7 @@ pub(crate) async fn embed_dedup_and_upsert(
                         decision,
                         dedup_hint,
                         linked_existing_id,
+                        vector,
                     });
                 }
             }
@@ -6106,12 +6107,13 @@ pub(crate) async fn embed_dedup_and_upsert(
             decision,
             dedup_hint,
             linked_existing_id,
+            vector,
         });
     }
 
     let new_id = uuid::Uuid::new_v4().to_string();
     let report = store
-        .upsert(namespace, &new_id, vector, payload.clone())
+        .upsert(namespace, &new_id, vector.clone(), payload.clone())
         .await
         .map_err(|e| {
             tracing::warn!("store.upsert failed in handle_add_memory for '{namespace}': {e}");
@@ -6202,6 +6204,7 @@ pub(crate) async fn embed_dedup_and_upsert(
         decision,
         dedup_hint,
         linked_existing_id,
+        vector,
     })
 }
 
@@ -6743,6 +6746,35 @@ async fn handle_add_memory(
                             sig.marker, sig.excerpt, namespace
                         ));
                     }
+                }
+                // A duplicate-judgment model's verdict, when one is active: the
+                // write went ahead, so the agent hears which row it matched.
+                if let Some(hint) = &report.dedup_hint {
+                    msg.push_str(&format!(
+                        "\nThe duplicate check judged this close to stored memory {}. Read it; if it says the same, keep one of the two.",
+                        hint.candidate_id
+                    ));
+                }
+                // A rule or fact ends with the nearest stored rules and facts,
+                // so an agent sees what is already stored on the subject before
+                // it leaves a reworded copy live.
+                if memory_type == "rule" || memory_type == "fact" {
+                    let (listed, lookup_error) = nearest_live_claims(
+                        &store,
+                        namespace,
+                        vec![report.vector.clone()],
+                        dedup_scope(&payload),
+                        &[upsert.id.as_str()],
+                    )
+                    .await;
+                    msg.push_str(&similar_memories_lines(
+                        listed,
+                        lookup_error,
+                        &format!(
+                            "The live rules and facts below are the nearest to this one in meaning, closest first; being near does not make them copies. Read each one; if one already says the same, keep one row: supersede the stored one with the text you meant (neurostrata_supersede_memory) and archive {} (neurostrata_archive_memory).",
+                            upsert.id
+                        ),
+                    ));
                 }
                 msg
             }
@@ -12627,7 +12659,6 @@ async fn handle_supersede_memory(
     // the other order would leave the rule retired with no successor.
     let similar_query_vectors = [vector.clone(), old_vector.clone()];
     let similar_scope = dedup_scope(&new_payload);
-    let old_content = old_payload.content.clone();
     let old_is_task = old_payload.memory_type == "task";
     let replacement_report = match store.upsert(namespace, &new_id, vector, new_payload).await {
         Ok(report) => report,
@@ -12739,13 +12770,15 @@ async fn handle_supersede_memory(
     let similar = if old_is_task {
         (Vec::new(), None)
     } else {
-        similar_live_memories(
+        // Both texts are queried: stale copies sit near the old wording, and a
+        // rewrite can move the new wording far enough that they fall outside
+        // its pool.
+        nearest_live_claims(
             &store,
             namespace,
-            similar_query_vectors,
+            similar_query_vectors.to_vec(),
             similar_scope,
-            [content, old_content.as_str()],
-            [id, new_id.as_str()],
+            &[id, new_id.as_str()],
         )
         .await
     };
@@ -12819,51 +12852,51 @@ async fn handle_supersede_memory(
     }
     // Always present, and the last line, so a reader finds it in one place.
     let (listed, lookup_error) = similar;
-    if let Some(e) = lookup_error {
-        report.push_str(&format!(
-            "\nThe lookup for other memories that state the same claim failed, so the list below may be incomplete: {}.",
-            e
-        ));
-    }
-    if !listed.is_empty() {
-        // Word overlap cannot tell "always X" from "never X": the agent reads
-        // each one whole before retiring anything.
-        report.push_str(
-            "\nThe live memories below share most of their words with this claim. Read each one whole (neurostrata_get_memory); supersede or archive each one that states the same claim, so no stale copy stays live.",
-        );
-    }
-    report.push_str(&format!(
-        "\nsimilar_memories: {}",
-        serde_json::Value::Array(listed)
+    report.push_str(&similar_memories_lines(
+        listed,
+        lookup_error,
+        SUPERSEDE_SIMILAR_INSTRUCTION,
     ));
     report
 }
+
+/// Nearness in meaning does not make two rows the same claim, and an opposite
+/// claim sits near too: the agent reads each listed row before retiring any.
+const SUPERSEDE_SIMILAR_INSTRUCTION: &str = "The live rules and facts below are the nearest to this claim in meaning, closest first; being near does not make them copies. Read each one; supersede or archive each one that states the same claim, so no stale copy stays live.";
 
 /// Text similarity at or above which two memories count as the same claim:
 /// the token Jaccard bound add_memory's heuristic judge,
 /// find_duplicate_candidates and the conflict detector already use.
 const DUPLICATE_TEXT_SIMILARITY: f64 = 0.85;
-/// How many similar memories a supersede reply lists.
-const SIMILAR_MEMORIES_LISTED: usize = 5;
-/// Nearest rows scored for text similarity, from one vector query.
-const SIMILAR_MEMORIES_POOL: usize = 20;
+/// How many nearest live rules and facts a save or a correction lists.
+const NEAREST_CLAIMS_LISTED: usize = 3;
+/// Nearest rows read from each vector query before the type and mesh filters.
+const NEAREST_CLAIMS_POOL: usize = 20;
 
-/// Live memories that read like the same claim as either text, best first.
-/// One vector query per text through the dedup candidate seam add_memory
-/// uses, so only live rows come back (not retired, archived, tasks or
-/// structural), then the duplicate bound on text similarity. Both texts are
-/// queried: stale copies sit near the old wording, and a rewrite can move the
-/// new wording far enough that they fall outside its pool.
-async fn similar_live_memories(
+/// The live rules and facts nearest in meaning to one or more vectors, closest
+/// first, each whole: the list add_memory and supersede_memory end with, so an
+/// agent sees what is already stored on the subject and can keep one row per
+/// claim. There is no similarity cutoff. A reworded copy of a rule shares few
+/// of its words, so a word-overlap bound missed it, and no distance bound has
+/// been measured for any embedder; the nearest rows are listed as nearest and
+/// the agent reads them to decide.
+///
+/// Each vector is queried through the dedup candidate seam (live rows only:
+/// not retired, archived, tasks or structural), and a row found by several
+/// keeps its smallest distance. A procedure is compared with procedures, as
+/// that seam scopes it. Rows another instance wrote through the mesh are
+/// sovereign and failed-attempt records are evidence of one episode, so
+/// neither is offered for retiring.
+async fn nearest_live_claims(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-    vectors: [Vec<f32>; 2],
+    vectors: Vec<Vec<f32>>,
     scope: crate::traits::DedupCandidateScope,
-    texts: [&str; 2],
-    exclude: [&str; 2],
+    exclude: &[&str],
 ) -> (Vec<Value>, Option<String>) {
+    let procedures = matches!(scope, crate::traits::DedupCandidateScope::Procedure { .. });
     let mut candidates: Vec<crate::traits::RawDistanceCandidate> = Vec::new();
-    // One failed query keeps what the other found; the error is reported.
+    // One failed query keeps what the others found; the error is reported.
     let mut lookup_error = None;
     for vector in vectors {
         let found = store
@@ -12871,7 +12904,7 @@ async fn similar_live_memories(
                 namespace,
                 vector,
                 crate::traits::RawDistanceQuery {
-                    limit: SIMILAR_MEMORIES_POOL,
+                    limit: NEAREST_CLAIMS_POOL,
                     scope: scope.clone(),
                 },
             )
@@ -12879,66 +12912,66 @@ async fn similar_live_memories(
         match found {
             Ok(rows) => {
                 for c in rows {
-                    if !candidates.iter().any(|seen| seen.id == c.id) {
-                        candidates.push(c);
+                    match candidates.iter_mut().find(|seen| seen.id == c.id) {
+                        Some(seen) => seen.raw_distance = seen.raw_distance.min(c.raw_distance),
+                        None => candidates.push(c),
                     }
                 }
             }
             Err(e) => lookup_error = Some(e.to_string()),
         }
     }
-    let mut scored: Vec<(f64, crate::traits::RawDistanceCandidate)> = candidates
+    let mut nearest: Vec<crate::traits::RawDistanceCandidate> = candidates
         .into_iter()
         .filter(|c| !exclude.contains(&c.id.as_str()))
-        // Not offered for retiring: a row another instance wrote through the
-        // mesh is sovereign, and a failed-attempt record is evidence of one
-        // episode, not a copy of a claim (add_memory keeps the two apart too).
+        .filter(|c| procedures || matches!(c.payload.memory_type.as_str(), "rule" | "fact"))
         .filter(|c| c.payload.metadata.get("mesh").is_none())
         .filter(|c| !crate::attempt::is_failed_attempt(&c.payload.metadata))
-        .filter_map(|c| {
-            let sim = texts
-                .iter()
-                .map(|t| f64::from(compute_token_jaccard(t, &c.payload.content)))
-                .fold(0.0, f64::max);
-            (sim >= DUPLICATE_TEXT_SIMILARITY).then_some((sim, c))
-        })
         .collect();
-    scored.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
+    nearest.sort_by(|a, b| {
+        a.raw_distance
+            .partial_cmp(&b.raw_distance)
             .unwrap_or(Ordering::Equal)
-            .then_with(|| a.1.id.cmp(&b.1.id))
+            .then_with(|| a.id.cmp(&b.id))
     });
-    let listed = scored
+    let listed = nearest
         .into_iter()
-        .take(SIMILAR_MEMORIES_LISTED)
-        .map(|(sim, c)| {
+        .take(NEAREST_CLAIMS_LISTED)
+        .map(|c| {
             json!({
                 "id": c.id,
                 "memory_type": c.payload.memory_type,
-                "first_sentence": first_sentence(&c.payload.content),
-                "similarity": (sim * 100.0).round() / 100.0,
+                "content": c.payload.content,
             })
         })
         .collect();
     (listed, lookup_error)
 }
 
-/// The first sentence of a memory: its first line, cut after the first
-/// `.`, `?` or `!` that a space follows, at most 200 characters ("..." marks
-/// a cut).
-fn first_sentence(content: &str) -> String {
-    let line = content.trim().lines().next().unwrap_or("").trim_end();
-    let end = [". ", "? ", "! "]
-        .iter()
-        .filter_map(|sep| line.find(sep).map(|i| i + 1))
-        .min()
-        .unwrap_or(line.len());
-    let sentence = &line[..end];
-    if sentence.chars().count() > 200 {
-        format!("{}...", sentence.chars().take(200).collect::<String>())
-    } else {
-        sentence.to_string()
+/// The closing lines add_memory and supersede_memory share: a failed lookup,
+/// the instruction when anything is listed, and the similar_memories line,
+/// always present and always last.
+fn similar_memories_lines(
+    listed: Vec<Value>,
+    lookup_error: Option<String>,
+    instruction: &str,
+) -> String {
+    let mut out = String::new();
+    if let Some(e) = lookup_error {
+        out.push_str(&format!(
+            "\nThe lookup for the nearest stored rules and facts failed, so the list below may be incomplete: {}.",
+            e
+        ));
     }
+    if !listed.is_empty() {
+        out.push('\n');
+        out.push_str(instruction);
+    }
+    out.push_str(&format!(
+        "\nsimilar_memories: {}",
+        serde_json::Value::Array(listed)
+    ));
+    out
 }
 
 async fn handle_rebuild_lexical_index(arguments: Value, store: Arc<dyn VectorStore>) -> String {
@@ -23191,10 +23224,12 @@ mod tests {
     }
 
     /// The incident: one rule lived in several copies, and correcting one left
-    /// the rest live and stale. The reply names the live copies so the agent
-    /// can fix them in the same turn.
+    /// the rest live and stale. The reply lists the nearest live rules and
+    /// facts, closest first and whole, so the agent can fix the copies in the
+    /// same turn. There is no cutoff: a row that is only near is listed too,
+    /// after the copies, and the agent reads each one to decide.
     #[tokio::test]
-    async fn supersede_lists_live_memories_that_state_the_same_claim() {
+    async fn supersede_lists_the_nearest_live_rules_and_facts() {
         let dir = std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4()));
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
@@ -23265,24 +23300,16 @@ mod tests {
         .await;
         assert!(reply.starts_with("Superseded"), "got {}", reply);
 
+        // Stub distances: the copy of the new wording is nearest, then the
+        // copy of the old one, then the unrelated rule, far behind.
         let listed = similar_ids_from(&reply);
-        assert!(
-            listed.contains(&copy_of_old),
-            "copy of the old claim: {}",
+        assert_eq!(
+            listed,
+            vec![copy_of_new.clone(), copy_of_old.clone(), unrelated.clone()],
+            "got {}",
             reply
         );
-        assert!(
-            listed.contains(&copy_of_new),
-            "copy of the new claim: {}",
-            reply
-        );
-        for absent in [
-            &unrelated,
-            &retired,
-            &archived,
-            &from_the_mesh,
-            &failed_attempt,
-        ] {
+        for absent in [&retired, &archived, &from_the_mesh, &failed_attempt] {
             assert!(
                 !listed.contains(absent),
                 "{} must not be listed: {}",
@@ -23295,18 +23322,19 @@ mod tests {
             "the reply tells the agent what to do with them: {}",
             reply
         );
-        for entry in similar_entries_from(&reply) {
+        assert!(
+            reply.contains("being near does not make them copies"),
+            "the reply says nearness alone is not a copy: {}",
+            reply
+        );
+        let entries = similar_entries_from(&reply);
+        for (entry, expected) in entries.iter().zip([
+            format!("{new_text} now"),
+            format!("{old_text} today"),
+            "the daemon listens on loopback port 34343 for local clients only".to_string(),
+        ]) {
             assert_eq!(entry["memory_type"], "rule");
-            let expected = if entry["id"] == copy_of_old.as_str() {
-                format!("{old_text} today")
-            } else {
-                format!("{new_text} now")
-            };
-            assert_eq!(entry["first_sentence"], expected.as_str());
-            let sim = entry["similarity"]
-                .as_f64()
-                .expect("similarity is a number");
-            assert!((0.85..=1.0).contains(&sim), "similarity {} in bound", sim);
+            assert_eq!(entry["content"], expected.as_str(), "each row is whole");
         }
     }
 
@@ -23326,20 +23354,23 @@ mod tests {
     }
 
     /// A rewrite can move the new wording away from the stale copies: rows
-    /// that sit on the new text's vector fill its whole candidate pool, and
-    /// the copy of the old claim is found only through the old text's vector.
+    /// near the new text's vector fill its whole candidate pool, and the copy
+    /// of the old claim is found only through the old text's vector, where it
+    /// is nearest of all.
     #[tokio::test]
     async fn supersede_lists_copies_of_the_old_claim_after_a_rewrite() {
         let (listed, copy, reply) = similar_after_rewrite(RewriteCopy::OfOld).await;
-        assert_eq!(listed, vec![copy], "got {}", reply);
+        assert_eq!(listed.first(), Some(&copy), "got {}", reply);
+        assert_eq!(listed.len(), NEAREST_CLAIMS_LISTED, "got {}", reply);
     }
 
-    /// The mirror case: rows on the old text's vector fill its pool, and a
+    /// The mirror case: rows near the old text's vector fill its pool, and a
     /// copy of the new wording is found only through the new text's vector.
     #[tokio::test]
     async fn supersede_lists_copies_of_the_new_claim_after_a_rewrite() {
         let (listed, copy, reply) = similar_after_rewrite(RewriteCopy::OfNew).await;
-        assert_eq!(listed, vec![copy], "got {}", reply);
+        assert_eq!(listed.first(), Some(&copy), "got {}", reply);
+        assert_eq!(listed.len(), NEAREST_CLAIMS_LISTED, "got {}", reply);
     }
 
     enum RewriteCopy {
@@ -23348,7 +23379,7 @@ mod tests {
     }
 
     /// Supersedes a rule with a rewrite after seeding one copy of `which`
-    /// claim and enough fillers on the other claim's vector to fill its
+    /// claim and enough fillers just off the other claim's vector to fill its
     /// candidate pool. Returns the listed ids, the copy's id and the reply.
     async fn similar_after_rewrite(which: RewriteCopy) -> (Vec<String>, String, String) {
         let dir = std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4()));
@@ -23364,18 +23395,15 @@ mod tests {
         };
         let old_id = seed_rule(&store, "probe", old_text, serde_json::json!({})).await;
         let copy = seed_rule(&store, "probe", copied, serde_json::json!({})).await;
-        for k in 1..=SIMILAR_MEMORIES_POOL + 1 {
-            let filler = same_vector_scramble(crowded, k);
-            assert_eq!(
+        // Each filler is the crowded claim's vector plus a little, so it is
+        // nearer that vector than the copy is, yet never as near as the copy
+        // is to its own claim (distance zero).
+        for k in 1..=NEAREST_CLAIMS_POOL + 1 {
+            let filler = format!("{}aaaa", same_vector_scramble(crowded, k));
+            assert_ne!(
                 StubEmbedder.embed(&filler).await.unwrap(),
                 StubEmbedder.embed(crowded).await.unwrap()
             );
-            for text in [old_text, new_text] {
-                assert!(
-                    f64::from(compute_token_jaccard(text, &filler)) < DUPLICATE_TEXT_SIMILARITY,
-                    "a filler must not read like either claim: {filler}"
-                );
-            }
             seed_rule(&store, "probe", &filler, serde_json::json!({})).await;
         }
 
@@ -23390,26 +23418,16 @@ mod tests {
         (similar_ids_from(&reply), copy, reply)
     }
 
-    #[test]
-    fn first_sentence_stops_at_the_first_sentence_end_or_line_end() {
-        assert_eq!(first_sentence("Ship it? Yes. Later"), "Ship it?");
-        assert_eq!(first_sentence("Stop now! Then rest."), "Stop now!");
-        assert_eq!(first_sentence("Use podman. Never docker."), "Use podman.");
-        assert_eq!(first_sentence("one line\nsecond. line"), "one line");
-        assert_eq!(first_sentence("v1.2 ships"), "v1.2 ships");
-        let long = "a".repeat(250);
-        assert_eq!(first_sentence(&long), format!("{}...", "a".repeat(200)));
-    }
-
-    /// Explicit zero: the field is there even when nothing matches.
+    /// Explicit zero: the field is there even when no other live rule or fact
+    /// exists. Other kinds of memory are never listed.
     #[tokio::test]
-    async fn supersede_with_no_similar_memories_lists_none() {
+    async fn supersede_with_no_other_live_rule_or_fact_lists_none() {
         let (store, old_id) = store_with_one_rule("probe").await;
-        seed_rule(
+        seed_memory_of_type(
             &store,
             "probe",
-            "the daemon listens on loopback port 34343 for local clients only",
-            serde_json::json!({}),
+            "context",
+            "always use docker for the release images",
         )
         .await;
         let reply = handle_supersede_memory(
@@ -23446,6 +23464,123 @@ mod tests {
             reply
         );
         assert!(listed.is_empty(), "got {}", reply);
+    }
+
+    /// Seeds a live memory of the given type and returns its id.
+    async fn seed_memory_of_type(
+        store: &Arc<dyn VectorStore>,
+        namespace: &str,
+        memory_type: &str,
+        content: &str,
+    ) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut p = payload(content);
+        p.memory_type = memory_type.to_string();
+        store
+            .upsert(
+                namespace,
+                &id,
+                StubEmbedder.embed(content).await.unwrap(),
+                p,
+            )
+            .await
+            .expect("seed a memory");
+        id
+    }
+
+    /// The incident behind the add_memory list: an agent saved a reworded copy
+    /// of a stored rule and learned of the original only when the owner said
+    /// so. Saving a rule now ends with the nearest stored rules and facts,
+    /// whole, and tells the agent how to keep one row.
+    #[tokio::test]
+    async fn add_memory_of_a_rule_lists_the_nearest_stored_rules_and_facts() {
+        let (store, podman_rule) = store_with_one_rule("probe").await;
+        let fact = seed_memory_of_type(&store, "probe", "fact", "always use podman here").await;
+        let context =
+            seed_memory_of_type(&store, "probe", "context", "always use podman too").await;
+        let reply = handle_add_memory(
+            serde_json::json!({
+                "content": "always use podman!",
+                "namespace": "probe",
+                "memory_type": "rule",
+            }),
+            Arc::new(StubEmbedder),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Successfully added memory"), "{}", reply);
+        let new_id = reply
+            .lines()
+            .find_map(|l| l.strip_prefix("Memory ID: "))
+            .expect("the reply names the new row")
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string();
+        let listed = similar_ids_from(&reply);
+        assert_eq!(
+            listed,
+            vec![podman_rule.clone(), fact.clone()],
+            "got {}",
+            reply
+        );
+        assert!(!listed.contains(&new_id), "the new row is not its own copy");
+        assert!(
+            !listed.contains(&context),
+            "only rules and facts are listed"
+        );
+        assert_eq!(
+            similar_entries_from(&reply)[0]["content"],
+            "always use podman"
+        );
+        assert!(
+            reply.contains(&format!("archive {} (neurostrata_archive_memory)", new_id)),
+            "the reply names the new row to archive: {}",
+            reply
+        );
+    }
+
+    /// Explicit zero for a save too, and nothing at all for a memory that is
+    /// not a rule or fact.
+    #[tokio::test]
+    async fn add_memory_lists_none_when_nothing_is_stored_and_skips_other_types() {
+        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        let first = handle_add_memory(
+            serde_json::json!({
+                "content": "every image is built with podman",
+                "namespace": "probe",
+                "memory_type": "fact",
+                "create_new_namespace": true,
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert!(first.starts_with("Successfully added memory"), "{}", first);
+        assert!(first.ends_with("\nsimilar_memories: []"), "got {}", first);
+        assert!(!first.contains("keep one row"), "got {}", first);
+
+        let note = handle_add_memory(
+            serde_json::json!({
+                "content": "the build ran podman today",
+                "namespace": "probe",
+            }),
+            Arc::new(StubEmbedder),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert!(note.starts_with("Successfully added memory"), "{}", note);
+        assert!(!note.contains("similar_memories"), "got {}", note);
     }
 
     /// Retiring a row hides it from every project on the machine, so the global

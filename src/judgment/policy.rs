@@ -24,6 +24,9 @@ pub struct MemoryWriteReport {
     pub decision: DedupDecision,
     pub dedup_hint: Option<DedupHint>,
     pub linked_existing_id: Option<String>,
+    /// The embedding of the content that was offered, so a caller can look up
+    /// its nearest neighbours without embedding the text a second time.
+    pub vector: Vec<f32>,
 }
 
 // `EmbedderDistancePolicy`/`DedupDecisionPolicy` were removed: the policy in
