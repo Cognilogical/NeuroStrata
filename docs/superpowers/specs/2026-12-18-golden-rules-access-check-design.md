@@ -71,6 +71,8 @@ rules only.
 - Other search hits, graph edges and bridges.
 - `task_decisions` and ruling previews.
 - Copies saved before this change; they keep what they had until rewritten.
-- Other store readers that decode metadata.
+- Other store readers that decode metadata. A project rule whose metadata
+  cannot be read does not count as pinned, so it can still come back as an
+  ordinary search hit.
 - A `visible_to` of the wrong type.
 - Claim emptying a file's rules when the rule read fails.
