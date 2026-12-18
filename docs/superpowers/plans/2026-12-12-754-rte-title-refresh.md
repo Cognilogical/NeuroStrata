@@ -13,6 +13,7 @@
 **Tech Stack:** Rust, tokio tests (inline in `src/task/mod.rs`), NeuroStrata task_get delivery ledger.
 
 **Constraints (binding):**
+
 - Work ONLY in a dedicated feature worktree on a dedicated branch, based on the then-current official `main`.
 - Graph-First before editing non-listed files: `tools.neurostrata.neurostrata_memories_for_file` / `neurostrata_search_memory` as needed.
 - One cargo at a time: `CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=<cargo-target-dir> ...`
@@ -27,6 +28,7 @@
 ### Task 1: RED — add failing title-refresh test
 
 **Files:**
+
 - Modify: `src/task/mod.rs` (test module, near `task_get_sends_a_related_ruling_once_per_context`)
 
 - [ ] **Step 1: Write the failing test**
@@ -63,12 +65,23 @@ async fn task_get_refreshes_delivered_ruling_marker_title_without_resending() {
     // First delivery: full ruling present.
     let first = read(ledger.clone(), store.clone()).await;
     assert_eq!(ruling_notes(&first), [SLOW_CI_RULING], "{first}");
-    assert_eq!(first["related_rulings"][0]["title"], json!("original title"));
-    assert!(first.get("related_rulings_already_delivered").is_none(), "{first}");
+    assert_eq!(
+        first["related_rulings"][0]["title"],
+        json!("original title")
+    );
+    assert!(
+        first.get("related_rulings_already_delivered").is_none(),
+        "{first}"
+    );
 
     // Rename source task (rename surface); delivery key must not change.
     let rename = handle_task_update(
-        json!({ "id": a, "namespace": "MyProj", "title": "renamed title", "session_id": "ses_a" }),
+        json!({
+            "id": a,
+            "namespace": "MyProj",
+            "title": "renamed title",
+            "session_id": "ses_a"
+        }),
         emb(),
         store.clone(),
     )
@@ -77,7 +90,10 @@ async fn task_get_refreshes_delivered_ruling_marker_title_without_resending() {
 
     // Same context: ruling is omitted (not resent) but marker carries current title.
     let again = read(ledger.clone(), store.clone()).await;
-    assert!(ruling_notes(&again).is_empty(), "note must not be resent: {again}");
+    assert!(
+        ruling_notes(&again).is_empty(),
+        "note must not be resent: {again}"
+    );
     let held = &again["related_rulings_already_delivered"];
     assert_eq!(held[0]["task_id"], json!(a), "{again}");
     assert_eq!(held[0]["title"], json!("renamed title"), "{again}");
@@ -113,39 +129,51 @@ async fn task_get_delivers_non_repeated_ruling_with_title() {
     )
     .unwrap();
     assert_eq!(ruling_notes(&reply), [SLOW_CI_RULING], "{reply}");
-    assert_eq!(reply["related_rulings"][0]["title"], json!("titled ruling source"));
-    assert!(reply.get("related_rulings_already_delivered").is_none(), "{reply}");
+    assert_eq!(
+        reply["related_rulings"][0]["title"],
+        json!("titled ruling source")
+    );
+    assert!(
+        reply.get("related_rulings_already_delivered").is_none(),
+        "{reply}"
+    );
 }
 ```
 
 - [ ] **Step 3: Run RED**
 
 Run:
+
 ```bash
 cd <feature-worktree>
 CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=<cargo-target-dir> cargo test --bin neurostrata-mcp task_get_refreshes_delivered_ruling_marker_title_without_resending -- --nocapture
 ```
+
 Expected: FAIL (marker missing `title`).
 
 - [ ] **Step 4: Confirm existing status test still green**
 
 Run:
+
 ```bash
-CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=<cargo-target-dir> cargo test --bin neurostrata-mcp related_rulings_skip_archived_and_blank_label_tasks_but_keep_done -- --nocapture
+CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=<cargo-target-dir> cargo test --bin neurostrata-mcp related_rulings_skip_archived_and_blank_labels_and_read_integer_stamps -- --nocapture
 ```
+
 Expected: PASS.
 
 ### Task 2: GREEN — add title to omission marker
 
 **Files:**
+
 - Modify: `src/task/mod.rs` (`leave_out_delivered_rulings` doc + marker construction)
-- Modify: `src/server.rs` (`neurostrata_task_get` description, ~line 686)
+- Modify: `src/server.rs` (`neurostrata_task_get` description, ~line 719)
 - Modify: `docs/features-api/mcp-and-http-api.md` (`neurostrata_task_get` bullet)
 
 - [ ] **Step 1: Update `leave_out_delivered_rulings`**
 
 In `src/task/mod.rs`:
-- Update doc comment (lines ~2241-2244) to state marker is `{task_id, title, task_status, at}` (current title and task_status refreshed each time).
+
+- Update doc comment (lines ~2420-2425) to state marker is `{task_id, title, task_status, at}` (current title and task_status refreshed each time).
 - Change marker construction:
 
 ```rust
@@ -167,7 +195,7 @@ Do NOT touch `DeliveryItem.id` / `delivery_key` / note content.
 
 - [ ] **Step 2: Update server.rs tool description**
 
-In `src/server.rs` `neurostrata_task_get` description (~line 686), change marker text to:
+In `src/server.rs` `neurostrata_task_get` description (~line 719), change marker text to:
 `named in related_rulings_already_delivered as {task_id, title, task_status, at} (current title and task_status refreshed; note not resent)`
 
 - [ ] **Step 3: Update docs/features-api/mcp-and-http-api.md**
@@ -178,10 +206,12 @@ In the `neurostrata_task_get` bullet, change marker shape to:
 - [ ] **Step 4: Run GREEN focused**
 
 Run:
+
 ```bash
 CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=<cargo-target-dir> cargo test --bin neurostrata-mcp task_get_refreshes_delivered_ruling_marker_title_without_resending -- --nocapture
 CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=<cargo-target-dir> cargo test --bin neurostrata-mcp task_get_delivers_non_repeated_ruling_with_title -- --nocapture
 ```
+
 Expected: PASS.
 
 ### Task 3: Verify (fmt + focused + full)
@@ -191,25 +221,31 @@ Expected: PASS.
 - [ ] **Step 1: fmt check**
 
 Run:
+
 ```bash
 CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=<cargo-target-dir> cargo fmt --check
 ```
+
 Expected: exit 0.
 
 - [ ] **Step 2: Focused ruling tests**
 
 Run:
+
 ```bash
 CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=<cargo-target-dir> cargo test --bin neurostrata-mcp related_rulings -- --nocapture
 ```
+
 Expected: PASS (covers existing delivered-once/status cases).
 
 - [ ] **Step 3: Full bin tests**
 
 Run:
+
 ```bash
 CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=<cargo-target-dir> cargo test --bin neurostrata-mcp -- --nocapture
 ```
+
 Expected: PASS, 0 failures.
 
 - [ ] **Step 4: Record evidence**
@@ -236,6 +272,7 @@ Refs #743"
 ```bash
 git push -u origin <feature-branch>
 ```
+
 (Do NOT push to the PR #754 branch.)
 
 - [ ] **Step 3: Open follow-on PR (parent agent / owner flow)**
