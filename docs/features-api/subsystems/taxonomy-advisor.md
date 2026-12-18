@@ -36,3 +36,5 @@ Source of truth: `src/rdf/taxonomy.rs`.
 Follow-up: review-record comment tags replaced with rationale prose in `src/rdf/taxonomy.rs`; no behavior change.
 
 Follow-up: legacy taxonomy migration planner shares one thesis/concept mapping step (`note_legacy_mapping`, #695 N5) in `src/rdf/taxonomy.rs`; inactive legacy rows are deferred so planning is independent of inventory order.
+
+Follow-up: briefing retrieval passes the `SearchVisibility` and `DomainQuery` request structs into `search_hybrid_with_domain` (hybrid mode unchanged); test-only snapshot helpers are compiled under `#[cfg(test)]`; no behavior change.
