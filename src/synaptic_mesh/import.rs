@@ -2077,14 +2077,8 @@ async fn apply_effective(
                     Ok(Some((_, _, rp))) => crate::registry::registry_domain_entries(&rp.metadata),
                     Ok(None) => vec![],
                     Err(e) => {
-                        let reason = if crate::registry::is_ambiguous_registry_error(&e) {
-                            "ambiguous registry rows"
-                        } else {
-                            "store read failed"
-                        };
-                        tracing::warn!(
-                            "[neurostrata:mesh] registry row unreadable for {namespace}: {reason}"
-                        );
+                        let msg = crate::registry::registry_error_message(namespace, &e);
+                        tracing::warn!("[neurostrata:mesh] registry row unreadable: {msg}");
                         vec![]
                     }
                 };

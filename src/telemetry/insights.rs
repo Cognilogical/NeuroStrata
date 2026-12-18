@@ -161,12 +161,8 @@ pub async fn load_custom_insights(
         Ok(Some((_, _, payload))) => payload,
         Ok(None) => return Vec::new(),
         Err(e) => {
-            let reason = if crate::registry::is_ambiguous_registry_error(&e) {
-                "ambiguous registry rows"
-            } else {
-                "store read failed"
-            };
-            tracing::warn!("failed to load custom insights for '{namespace}': {reason}");
+            let msg = crate::registry::registry_error_message(namespace, &e);
+            tracing::warn!("failed to load custom insights: {msg}");
             return Vec::new();
         }
     };

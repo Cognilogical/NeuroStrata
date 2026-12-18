@@ -6803,18 +6803,26 @@ pub(crate) async fn receipt_ledger_root(
         return None;
     }
     let ns = crate::server::resolve_namespace(store, namespace).await;
-    if let Ok(Some((_, _, registry))) =
-        crate::registry::find_stored_registry_row(store.as_ref(), &ns).await
-    {
-        if let Some(p) = registry
-            .metadata
-            .get("project_root")
-            .and_then(Value::as_str)
-            .filter(|p| !p.trim().is_empty())
-        {
-            if let Some(root) = walk_to_worktree_marker(std::path::Path::new(p)) {
-                return Some(root);
+    match crate::registry::find_stored_registry_row(store.as_ref(), &ns).await {
+        Ok(Some((_, _, registry))) => {
+            if let Some(p) = registry
+                .metadata
+                .get("project_root")
+                .and_then(Value::as_str)
+                .filter(|p| !p.trim().is_empty())
+            {
+                if let Some(root) = walk_to_worktree_marker(std::path::Path::new(p)) {
+                    return Some(root);
+                }
             }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(
+                namespace = %ns,
+                error = %crate::registry::registry_error_message(&ns, &e),
+                "receipt_ledger_root: registry read failed"
+            );
         }
     }
     if let Ok(dirs) = store.list(&ns, None, Some("directory")).await {
@@ -6967,15 +6975,23 @@ async fn record_graph_query_inner(
         }
     }
     if project_root.is_none() && !hint_under_home {
-        if let Ok(Some((_, _, registry))) =
-            crate::registry::find_stored_registry_row(store.as_ref(), &ns).await
-        {
-            if let Some(p) = registry
-                .metadata
-                .get("project_root")
-                .and_then(|v| v.as_str())
-            {
-                project_root = Some(p.to_string());
+        match crate::registry::find_stored_registry_row(store.as_ref(), &ns).await {
+            Ok(Some((_, _, registry))) => {
+                if let Some(p) = registry
+                    .metadata
+                    .get("project_root")
+                    .and_then(|v| v.as_str())
+                {
+                    project_root = Some(p.to_string());
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(
+                    namespace = %ns,
+                    error = %crate::registry::registry_error_message(&ns, &e),
+                    "record_graph_query: registry read failed"
+                );
             }
         }
     }
@@ -9936,11 +9952,12 @@ async fn build_registry_write(
                 crate::registry::registry_row_id(namespace),
                 None,
                 MemoryPayload {
-                    // Absent registry rows are bootstrapped with the canonical
-                    // registry content and memory_type "fact" (not the legacy
-                    // "domain_registry" type) to stay consistent with
-                    // registry::registry_content()/fresh-row shape and avoid a
-                    // second competing type identity for the same concept.
+                    // P3(g) (review 6411890765, explicit): absent-row bootstrap
+                    // intentionally uses memory_type "fact" +
+                    // registry_content(namespace) as the canonical registry shape.
+                    // It must NOT change to "domain_registry" / change-type: that
+                    // would create a competing type identity for the same concept.
+                    // Pinned by build_registry_write_absent_uses_absent_or_inactive_head.
                     content: crate::registry::registry_content(namespace),
                     user_id: "system".to_string(),
                     memory_type: "fact".to_string(),
@@ -9951,7 +9968,12 @@ async fn build_registry_write(
                 },
                 None,
             ),
-            Err(e) => return Err(format!("ERROR: could not read the domain registry: {}", e)),
+            Err(e) => {
+                return Err(format!(
+                    "ERROR: could not read the domain registry: {}",
+                    crate::registry::registry_error_message(namespace, &e)
+                ))
+            }
         };
     // Merge into the existing structured entries so a v2 registry keeps its
     // parents/aliases/concept IRIs (a v1 string registry is promoted the same
@@ -11853,7 +11875,11 @@ pub async fn handle_task_validate(args: Value, store: Arc<dyn VectorStore>) -> S
             }
             Ok(None) => {}
             Err(e) => {
-                tracing::warn!("enrichment registry get failed for '{namespace}': {e}");
+                tracing::warn!(
+                    namespace = %namespace,
+                    error = %crate::registry::registry_error_message(&namespace, &e),
+                    "task status: registry read failed"
+                );
             }
         }
     }
@@ -19682,6 +19708,188 @@ exit 0
                 json!(expected.worktree)
             );
         });
+    }
+
+    #[derive(Clone)]
+    struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    struct LogWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            LogWriter(self.0.clone())
+        }
+    }
+    fn capture_logs() -> (LogBuf, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        (LogBuf(buf.clone()), buf)
+    }
+
+    #[tokio::test]
+    async fn receipt_ledger_root_ambiguous_registry_falls_back_without_panic() {
+        let store = store_with_namespace("RLR").await;
+        let p = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        };
+        let store2: Arc<dyn VectorStore> = store.clone();
+        store2
+            .upsert("RLR", "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store2
+            .upsert("RLR", "a-row", vec![0.0; 4], p)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        let _got = receipt_ledger_root(None, &store, "RLR").await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("z-row,a-row"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn clear_finished_task_from_session_file_ambiguous_registry_warns() {
+        let store = store_with_namespace("CLR").await;
+        let p = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        };
+        let store2: Arc<dyn VectorStore> = store.clone();
+        store2
+            .upsert("CLR", "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store2
+            .upsert("CLR", "a-row", vec![0.0; 4], p)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        clear_finished_task_from_session_file(&store, "CLR", "t1", &[]).await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("z-row,a-row"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn record_graph_query_ambiguous_registry_warns() {
+        let store = store_with_namespace("RGQ").await;
+        let p = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        };
+        let store2: Arc<dyn VectorStore> = store.clone();
+        store2
+            .upsert("RGQ", "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store2
+            .upsert("RGQ", "a-row", vec![0.0; 4], p)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        record_graph_query_with_root(
+            &store,
+            "RGQ",
+            "neurostrata_memories_for_file",
+            "src/main.rs",
+            None,
+        )
+        .await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("z-row,a-row"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn task_validate_ambiguous_registry_warns_no_panic_p2_5_11826() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(tmp.path().join("db"), 4).unwrap(),
+        );
+        store.init("TV").await.unwrap();
+        let p = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        };
+        store
+            .as_ref()
+            .upsert("TV", "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store
+            .as_ref()
+            .upsert("TV", "a-row", vec![0.0; 4], p)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        let out = handle_task_validate(
+            serde_json::json!({"namespace":"TV"}),
+            store.clone() as Arc<dyn VectorStore>,
+        )
+        .await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(out.contains("\"ok\"") || out.contains("ok"), "{out}");
+        assert!(
+            logs.contains("AMBIGUOUS_REGISTRY_ROWS") || logs.contains("registry read failed"),
+            "{logs}"
+        );
     }
 
     #[tokio::test]

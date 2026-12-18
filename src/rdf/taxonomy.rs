@@ -1724,13 +1724,9 @@ async fn execute_set_thesis(
             Ok(Some((id, vector, payload))) => (id, Some(vector), Some(payload)),
             Ok(None) => (crate::registry::registry_row_id(namespace), None, None),
             Err(e) => {
-                let reason = if crate::registry::is_ambiguous_registry_error(&e) {
-                    "ambiguous registry rows"
-                } else {
-                    "store read failed"
-                };
-                tracing::warn!("taxonomy registry read failed for '{namespace}': {reason}");
-                return Err(format!("registry read failed for '{namespace}': {reason}"));
+                let msg = crate::registry::registry_error_message(namespace, &e);
+                tracing::warn!("taxonomy registry read failed: {msg}");
+                return Err(msg);
             }
         };
     let reg_payload;
@@ -6738,6 +6734,48 @@ mod tests {
             versioned_row_id_from_existing(legacy_thesis, 2, "thesis"),
             "thesis-a-2e-b--v2"
         );
+    }
+
+    #[tokio::test]
+    async fn set_thesis_rejects_ambiguous_registry_rows_p2_5() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
+        let embedder = DummyEmbedder(4);
+        let ns = "tax-ambig";
+        store.init(ns).await.expect("init");
+        let p = MemoryPayload {
+            content: "relocated".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"domain_registry": {"version": 2, "domains": ["a"]}}),
+        };
+        store
+            .upsert(ns, "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store.upsert(ns, "a-row", vec![0.0; 4], p).await.unwrap();
+        let err = execute_taxonomy(
+            &store,
+            &embedder,
+            TaxonomyRequest {
+                operation: "set_thesis".to_string(),
+                namespace: ns.to_string(),
+                primary_domain: Some("cognitive-memory".to_string()),
+                mission: Some("Mission".to_string()),
+                direction: Some("Direction".to_string()),
+                core_pillars: Some(vec!["graph-memory".to_string()]),
+                ..Default::default()
+            },
+            &sec("alice"),
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("AMBIGUOUS_REGISTRY_ROWS"), "{msg}");
+        assert!(!msg.contains("z-row,a-row"), "{msg}");
     }
 
     #[test]

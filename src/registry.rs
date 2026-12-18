@@ -3060,6 +3060,83 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn write_registry_preserves_canonical_management_and_does_not_unmanage_p3b() {
+        // P3(b): strict catalog identity write path must not un-manage a canonical row.
+        // Pins same contract as write_registry_locked_preserves_payload_fields_and_inactive_markers_in_place.
+        use crate::guard::testkit::{MockStore, StubEmbedder};
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let ns = "p3b-ns";
+        let canonical = registry_row_id(ns);
+        let payload = MemoryPayload {
+            content: "Domain registry for p3b-ns".to_string(),
+            user_id: "system".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: "neurostrata://domain_registry/p3b-ns".to_string(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({
+                "domain_registry": {"version": 2, "domains": ["alpha"]},
+                "managed": true,
+                "custom": "keep"
+            }),
+        };
+        store
+            .upsert(ns, &canonical, vec![0.0; 4], payload)
+            .await
+            .unwrap();
+        let _ = write_registry(&store, &emb, ns, &["beta".to_string()]).await;
+        let (_rid, _rt, got) = find_stored_registry_row(store.as_ref(), ns)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            got.metadata.get("managed").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            got.metadata.get("custom").and_then(|v| v.as_str()),
+            Some("keep")
+        );
+        let domains = registry_domains(&got.metadata);
+        assert!(domains.contains(&"alpha".to_string()));
+        assert!(domains.contains(&"beta".to_string()));
+    }
+
+    #[tokio::test]
+    async fn concurrent_write_registry_is_serialized_no_lost_update_p3c() {
+        use crate::guard::testkit::{MockStore, StubEmbedder};
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let ns = "p3c-ns";
+        let s1 = store.clone();
+        let e1 = emb.clone();
+        let s2 = store.clone();
+        let e2 = emb.clone();
+        let (a, b) = tokio::join!(
+            async move { write_registry(&s1, &e1, ns, &["alpha".to_string()]).await },
+            async move { write_registry(&s2, &e2, ns, &["beta".to_string()]).await },
+        );
+        assert!(
+            a.is_none() && b.is_none(),
+            "writes should succeed: {a:?} {b:?}"
+        );
+        let (_rid, _rt, got) = find_stored_registry_row(store.as_ref(), ns)
+            .await
+            .unwrap()
+            .unwrap();
+        let domains = registry_domains(&got.metadata);
+        assert!(
+            domains.contains(&"alpha".to_string()),
+            "lost alpha: {domains:?}"
+        );
+        assert!(
+            domains.contains(&"beta".to_string()),
+            "lost beta: {domains:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn write_registry_locked_preserves_payload_fields_and_inactive_markers_in_place() {
         use crate::guard::testkit::{MockStore, StubEmbedder};
         use crate::traits::VectorStore;
