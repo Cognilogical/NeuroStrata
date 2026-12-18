@@ -348,6 +348,111 @@ function searchDirForString(dir, needle) {
   return false
 }
 
+function unquoteGitPath(raw) {
+  if (!(raw.startsWith('"') && raw.endsWith('"'))) return raw
+  const body = raw.slice(1, -1)
+  return body.replace(/\\([0-7]{3}|.)/g, (_, e) => {
+    if (/^[0-7]{3}$/.test(e)) return String.fromCharCode(parseInt(e, 8))
+    if (e === 'n') return '\n'
+    if (e === 't') return '\t'
+    if (e === 'r') return '\r'
+    return e
+  })
+}
+
+function splitGitHeaderTokens(rest) {
+  const tokens = []
+  let i = 0
+  while (i < rest.length) {
+    while (rest[i] === ' ') i += 1
+    if (i >= rest.length) break
+    if (rest[i] === '"') {
+      let j = i + 1
+      while (j < rest.length) {
+        if (rest[j] === '\\') j += 2
+        else if (rest[j] === '"') break
+        else j += 1
+      }
+      tokens.push(rest.slice(i, Math.min(j + 1, rest.length)))
+      i = j + 1
+    } else {
+      let j = rest.indexOf(' ', i)
+      if (j === -1) j = rest.length
+      tokens.push(rest.slice(i, j))
+      i = j
+    }
+  }
+  return tokens
+}
+
+function patchTouchedPaths(text) {
+  const paths = []
+  let inHunk = false
+  for (const line of text.split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      inHunk = false
+      paths.push(...splitGitHeaderTokens(line.slice('diff --git '.length)))
+    } else if (line.startsWith('@@')) {
+      inHunk = true
+    } else if (
+      !inHunk &&
+      (line.startsWith('+++ ') || line.startsWith('--- '))
+    ) {
+      let raw = line.slice(4)
+      const tab = raw.indexOf('\t')
+      if (tab !== -1) raw = raw.slice(0, tab)
+      paths.push(raw.trim())
+    }
+  }
+  return [...new Set(paths)]
+}
+
+function checkTouchedPath(raw, patchPath, errors) {
+  const unquoted = unquoteGitPath(raw)
+  if (!unquoted || unquoted === '/dev/null') return
+  let p = unquoted
+  if (p.startsWith('a/') || p.startsWith('b/')) p = p.slice(2)
+  if (p === '') {
+    errors.push(err(patchPath, 'mutation patch has an empty file path'))
+    return
+  }
+  if (
+    p.startsWith('/') ||
+    path.posix.isAbsolute(p) ||
+    /^[A-Za-z]:[\\/]/.test(p)
+  ) {
+    errors.push(err(patchPath, `mutation patch has an absolute path: ${p}`))
+    return
+  }
+  if (p.includes('\\')) {
+    errors.push(
+      err(patchPath, `mutation patch path must use forward slashes: ${p}`)
+    )
+    return
+  }
+  if (p.split('/').includes('..')) {
+    errors.push(err(patchPath, `mutation patch path escapes repository: ${p}`))
+    return
+  }
+  const norm = path.posix.normalize(p)
+  if (norm === '.' || norm === '..' || norm.startsWith('../')) {
+    errors.push(err(patchPath, `mutation patch path escapes repository: ${p}`))
+    return
+  }
+  if (norm === 'docs/capabilities.json') {
+    errors.push(
+      err(
+        patchPath,
+        `mutation patch must not touch the capability ledger: ${norm}`
+      )
+    )
+  } else if (norm.startsWith('docs/') || norm.startsWith('.github/')) {
+    errors.push(err(patchPath, `mutation patch must not touch ${norm}`))
+  } else if (norm.startsWith('tests/')) {
+    errors.push(err(patchPath, `mutation patch must not touch tests: ${norm}`))
+  }
+}
+
 export function validateMutationPatchText(text, patchPath) {
   const errors = []
   if (!patchPath.startsWith(ALLOWED_MUTATION_DIR)) {
@@ -355,28 +460,11 @@ export function validateMutationPatchText(text, patchPath) {
       err(patchPath, `mutation patch must be under ${ALLOWED_MUTATION_DIR}`)
     )
   }
-  const lines = text.split('\n')
-  for (const line of lines) {
-    let m = line.match(/^diff --git a\/(.+) b\/(.+)$/)
-    if (!m) {
-      const mm = line.match(/^\+\+\+ b\/(.+)$/) || line.match(/^--- a\/(.+)$/)
-      if (mm) m = [null, mm[1], mm[1]]
-    }
-    if (!m) continue
-    for (const f of [m[1], m[2]]) {
-      if (!f) continue
-      if (
-        f === 'docs/capabilities.json' ||
-        f.startsWith('docs/') ||
-        f.startsWith('.github/')
-      ) {
-        errors.push(err(patchPath, `mutation patch must not touch ${f}`))
-      }
-      if (f.startsWith('tests/') && !f.startsWith(ALLOWED_MUTATION_DIR)) {
-        errors.push(err(patchPath, `mutation patch must not touch tests: ${f}`))
-      }
-    }
+  const touched = patchTouchedPaths(text)
+  if (touched.length === 0) {
+    errors.push(err(patchPath, 'mutation patch touches no files'))
   }
+  for (const raw of touched) checkTouchedPath(raw, patchPath, errors)
   return errors
 }
 
@@ -646,30 +734,47 @@ function witnessKey(runner, target, testName) {
   return JSON.stringify([runner, target, testName])
 }
 
-function runWitness(root, capability, kind, testName) {
+function witnessCommand(capability, testName = capability.witness.test) {
   const w = capability.witness
-  const runner = w.runner
-  const target = w.target
-  let cmd
-  let args
-  if (runner === 'rust-bin') {
-    cmd = 'cargo'
-    args = [
-      'test',
-      '--bin',
-      target,
-      testName,
-      '--',
-      '--exact',
-      '--test-threads=1'
-    ]
-  } else if (runner === 'node-test') {
-    cmd = 'npm'
-    args = ['--prefix', target, 'test', '--', '--test-name-pattern', testName]
-  } else {
-    console.error(err(CAPABILITIES_FILE, `unknown witness runner: ${runner}`))
+  if (w.runner === 'rust-bin') {
+    return {
+      cmd: 'cargo',
+      args: [
+        'test',
+        '--bin',
+        w.target,
+        testName,
+        '--',
+        '--exact',
+        '--test-threads=1'
+      ]
+    }
+  }
+  if (w.runner === 'node-test') {
+    return {
+      cmd: 'npm',
+      args: [
+        '--prefix',
+        w.target,
+        'test',
+        '--',
+        '--test-name-pattern',
+        testName
+      ]
+    }
+  }
+  throw new Error(`unknown witness runner: ${w.runner}`)
+}
+
+function runWitness(root, capability, kind, testName) {
+  let command
+  try {
+    command = witnessCommand(capability, testName)
+  } catch (e) {
+    console.error(err(CAPABILITIES_FILE, e.message))
     process.exit(1)
   }
+  const { cmd, args } = command
   console.error(
     `capability-ledger: witness capability=${capability.id} kind=${kind} test=${testName}`
   )
@@ -742,6 +847,180 @@ function cmdWitness(args) {
   console.log(`capability-ledger: witness ok (${seen.size} run(s))`)
 }
 
+function mutateCapability(root, capability) {
+  const errors = []
+  const m = capability.mutation
+  const norm = normalizeRepoPath(m.patch, 'mutation.patch')
+  if (!norm.ok) {
+    errors.push(
+      err(CAPABILITIES_FILE, `capability ${capability.id}: ${norm.error}`)
+    )
+    return errors
+  }
+  if (!norm.value.startsWith(ALLOWED_MUTATION_DIR)) {
+    errors.push(
+      err(
+        CAPABILITIES_FILE,
+        `capability ${capability.id}: mutation patch must be under ${ALLOWED_MUTATION_DIR}`
+      )
+    )
+    return errors
+  }
+  const patchAbs = path.join(root, norm.value)
+  let stat = null
+  try {
+    stat = fs.lstatSync(patchAbs)
+  } catch {
+    stat = null
+  }
+  if (!stat) {
+    errors.push(
+      err(
+        CAPABILITIES_FILE,
+        `capability ${capability.id}: mutation patch not found: ${norm.value}`
+      )
+    )
+    return errors
+  }
+  if (!stat.isFile()) {
+    errors.push(
+      err(
+        CAPABILITIES_FILE,
+        `capability ${capability.id}: mutation patch is not a regular file: ${norm.value}`
+      )
+    )
+    return errors
+  }
+  const patchText = readText(patchAbs)
+  const patchErrors = validateMutationPatchText(patchText, norm.value)
+  if (patchErrors.length > 0) {
+    return errors.concat(
+      patchErrors.map((e) => `${e} (capability ${capability.id})`)
+    )
+  }
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cap-mutate-'))
+  const wt = path.join(tmp, 'wt')
+  let wtAdded = false
+  try {
+    const add = git(
+      ['worktree', 'add', '--detach', '--quiet', wt, 'HEAD'],
+      root
+    )
+    if (add.status !== 0) {
+      errors.push(
+        err(
+          CAPABILITIES_FILE,
+          `capability ${capability.id}: could not create disposable worktree: ${(add.stderr || add.stdout || '').trim()}`
+        )
+      )
+      return errors
+    }
+    wtAdded = true
+    const chk = git(['apply', '--check', '--', patchAbs], wt)
+    if (chk.status !== 0) {
+      errors.push(
+        err(
+          CAPABILITIES_FILE,
+          `capability ${capability.id}: mutation patch does not apply: ${(chk.stderr || chk.stdout || '').trim()}`
+        )
+      )
+      return errors
+    }
+    const app = git(['apply', '--', patchAbs], wt)
+    if (app.status !== 0) {
+      errors.push(
+        err(
+          CAPABILITIES_FILE,
+          `capability ${capability.id}: mutation patch failed to apply: ${(app.stderr || app.stdout || '').trim()}`
+        )
+      )
+      return errors
+    }
+    const { cmd, args } = witnessCommand(capability, capability.witness.test)
+    console.error(
+      `capability-ledger: mutate capability=${capability.id} test=${capability.witness.test}`
+    )
+    const res = spawnSync(cmd, args, { cwd: wt, encoding: 'utf8' })
+    const out = `${res.stdout || ''}${res.stderr || ''}`
+    if (res.error) {
+      errors.push(
+        err(
+          CAPABILITIES_FILE,
+          `capability ${capability.id}: mutated witness failed to start: ${res.error.message}`
+        )
+      )
+      return errors
+    }
+    if (res.status === 0) {
+      errors.push(
+        err(
+          CAPABILITIES_FILE,
+          `capability ${capability.id}: unexpected pass: mutated witness ${capability.witness.test} still passed`
+        )
+      )
+      return errors
+    }
+    const missing = []
+    if (!out.includes(capability.witness.test))
+      missing.push('witness test name')
+    if (!out.includes(m.expected_failure))
+      missing.push(`expected_failure "${m.expected_failure}"`)
+    if (missing.length > 0) {
+      errors.push(
+        err(
+          CAPABILITIES_FILE,
+          `capability ${capability.id}: expected failure evidence missing (compile error, missing test, or wrong failure mode); output lacks ${missing.join(' and ')}`
+        )
+      )
+    }
+  } finally {
+    if (wtAdded) {
+      const rm = git(['worktree', 'remove', '--force', wt], root)
+      if (rm.status !== 0) {
+        errors.push(
+          err(
+            CAPABILITIES_FILE,
+            `capability ${capability.id}: fatal: could not remove disposable worktree ${wt}: ${(rm.stderr || rm.stdout || '').trim()}`
+          )
+        )
+      }
+    }
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    } catch (e) {
+      errors.push(
+        err(
+          CAPABILITIES_FILE,
+          `capability ${capability.id}: fatal: could not remove temp directory ${tmp}: ${e.message}`
+        )
+      )
+    }
+  }
+  return errors
+}
+
+function cmdMutate(args) {
+  const root = path.resolve(getArg(args, '--root', '.'))
+  const ledgerRes = loadLedger(root)
+  if (!ledgerRes.ok) {
+    for (const e of ledgerRes.errors) console.error(e)
+    process.exit(1)
+  }
+  const ledger = ledgerRes.value
+  const errors = []
+  for (const cap of ledger.capabilities) {
+    errors.push(...mutateCapability(root, cap))
+  }
+  if (errors.length > 0) {
+    for (const e of errors) console.error(e)
+    process.exit(1)
+  }
+  console.log(
+    `capability-ledger: mutate ok (${ledger.capabilities.length} capability mutation(s))`
+  )
+}
+
 function cmdValidate(args) {
   const root = path.resolve(getArg(args, '--root', '.'))
   const head = getArg(args, '--head', 'HEAD')
@@ -788,7 +1067,7 @@ function getArg(args, name, def) {
 
 function usage() {
   console.error(
-    'usage: check-capability-ledger.mjs <validate|witness> [--root <dir>] [--base <sha>] [--head <ref>]'
+    'usage: check-capability-ledger.mjs <validate|witness|mutate> [--root <dir>] [--base <sha>] [--head <ref>]'
   )
 }
 
@@ -800,6 +1079,10 @@ export async function main(argv = process.argv.slice(2)) {
   }
   if (cmd === 'witness') {
     cmdWitness(rest)
+    return
+  }
+  if (cmd === 'mutate') {
+    cmdMutate(rest)
     return
   }
   console.error(`capability-ledger: unknown command: ${cmd ?? ''}`)

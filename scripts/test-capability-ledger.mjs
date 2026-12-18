@@ -297,7 +297,7 @@ test('mutation patch that does not apply fails', () => {
 test('unknown subcommands fail closed', () => {
   const repo = mkrepo()
   writeFixtureRepo(repo)
-  for (const cmd of ['mutate', 'nope']) {
+  for (const cmd of ['nope']) {
     const r = run(
       [cmd, '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
       repo.dir
@@ -431,4 +431,159 @@ test('witness dedupes identical runs across witness and persistence probe', () =
   // witness and persistence.probe_test are identical in fixture -> one run
   assert.equal(logged.length, 1)
   assert.match(logged[0], /--bin demo t::it_works -- --exact --test-threads=1/)
+})
+
+const FIXTURE_PATCH =
+  'tests/capability-mutations/fixture-memory-roundtrip.patch'
+
+function installMutationCargo(repo) {
+  const bin = path.join(repo.dir, 'bin')
+  fs.mkdirSync(bin, { recursive: true })
+  const cargo = path.join(bin, 'cargo')
+  fs.writeFileSync(
+    cargo,
+    [
+      '#!/usr/bin/env bash',
+      "if grep -q 'COMPILE_BREAK' src/lib.rs; then",
+      "  echo 'error[E0425]: cannot find value COMPILE_BREAK in this scope' >&2",
+      '  exit 101',
+      'fi',
+      "if grep -q 'pub fn entry() -> String { read_it() }' src/lib.rs; then",
+      "  echo 'test t::it_works ... FAILED' >&2",
+      "  echo \"thread 't::it_works' panicked at 'assertion failed: CAPABILITY_FIXTURE_SENTINEL'\" >&2",
+      '  exit 101',
+      'fi',
+      "echo 'test t::it_works ... ok'",
+      'exit 0',
+      ''
+    ].join('\n')
+  )
+  fs.chmodSync(cargo, 0o755)
+  return bin
+}
+
+function runMutate(repo, bin) {
+  return spawnSync(process.execPath, [script, 'mutate', '--root', '.'], {
+    cwd: repo.dir,
+    encoding: 'utf8',
+    env: bin
+      ? { ...process.env, PATH: `${bin}:${process.env.PATH}` }
+      : process.env
+  })
+}
+
+function writePatch(repo, text) {
+  fs.writeFileSync(path.join(repo.dir, FIXTURE_PATCH), text)
+}
+
+test('mutated witness expected assertion failure passes the gate', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  const bin = installMutationCargo(repo)
+  const r = runMutate(repo, bin)
+  assert.equal(r.status, 0, r.stderr + r.stdout)
+  assert.match(r.stdout, /mutate ok \(1 capability mutation/)
+})
+
+test('mutated witness pass fails the gate', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  const bin = installMutationCargo(repo)
+  writePatch(
+    repo,
+    'diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,4 @@\n pub fn entry() -> String { write_it(); read_it() }\n pub fn write_it() {}\n+// mutation does not change behavior\n pub fn read_it() -> String { "ok".into() }\n'
+  )
+  const r = runMutate(repo, bin)
+  assert.notEqual(r.status, 0)
+  assert.match(r.stderr, /unexpected pass/)
+})
+
+test('mutated witness compile failure fails the gate', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  const bin = installMutationCargo(repo)
+  writePatch(
+    repo,
+    'diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,4 @@\n pub fn entry() -> String { write_it(); read_it() }\n pub fn write_it() {}\n+COMPILE_BREAK\n pub fn read_it() -> String { "ok".into() }\n'
+  )
+  const r = runMutate(repo, bin)
+  assert.notEqual(r.status, 0)
+  assert.match(r.stderr, /expected failure/)
+  assert.match(r.stderr, /compile/)
+})
+
+test('mutate rejects patch paths that escape or are absolute', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  const bin = installMutationCargo(repo)
+  const cases = [
+    ['+++ b/../escape.rs', /escapes repository/],
+    ['+++ /etc/passwd', /absolute path/]
+  ]
+  for (const [header, expected] of cases) {
+    writePatch(
+      repo,
+      `diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n${header}\n@@ -1 +1 @@\n-x\n+y\n`
+    )
+    const r = runMutate(repo, bin)
+    assert.notEqual(r.status, 0, header)
+    assert.match(r.stderr, expected, header)
+  }
+})
+
+test('mutate rejects patch that changes tests', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  const bin = installMutationCargo(repo)
+  fs.mkdirSync(path.join(repo.dir, 'tests'), { recursive: true })
+  fs.writeFileSync(path.join(repo.dir, 'tests/foo_test.rs'), 'old\n')
+  writePatch(
+    repo,
+    'diff --git a/tests/foo_test.rs b/tests/foo_test.rs\n--- a/tests/foo_test.rs\n+++ b/tests/foo_test.rs\n@@ -1 +1 @@\n-old\n+new\n'
+  )
+  const r = runMutate(repo, bin)
+  assert.notEqual(r.status, 0)
+  assert.match(r.stderr, /tests/)
+})
+
+test('mutate rejects patch that does not apply', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  const bin = installMutationCargo(repo)
+  writePatch(
+    repo,
+    'diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-NOT THERE\n+pub fn entry() -> String { read_it() }\n'
+  )
+  const r = runMutate(repo, bin)
+  assert.notEqual(r.status, 0)
+  assert.match(r.stderr, /does not apply|git apply --check/)
+})
+
+test('mutate rejects patch outside allowed dir', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  const bin = installMutationCargo(repo)
+  const ledger = baseLedger()
+  ledger.capabilities[0].mutation.patch = 'tmp/x.patch'
+  fs.mkdirSync(path.join(repo.dir, 'tmp'), { recursive: true })
+  fs.writeFileSync(
+    path.join(repo.dir, 'tmp/x.patch'),
+    'diff --git a/src/lib.rs b/src/lib.rs\n'
+  )
+  writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)
+  const r = runMutate(repo, bin)
+  assert.notEqual(r.status, 0)
+  assert.match(r.stderr, /tests\/capability-mutations\//)
+})
+
+test('mutate with empty ledger returns explicit zero result', () => {
+  const repo = mkrepo()
+  fs.mkdirSync(path.join(repo.dir, 'docs'), { recursive: true })
+  writeJson(path.join(repo.dir, 'docs/capabilities.json'), {
+    schema_version: 1,
+    capabilities: []
+  })
+  const r = runMutate(repo, null)
+  assert.equal(r.status, 0, r.stderr + r.stdout)
+  assert.match(r.stdout, /mutate ok \(0 capability mutation/)
 })
