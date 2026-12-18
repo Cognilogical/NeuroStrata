@@ -31,12 +31,28 @@ is unavailable.
 
 On Unix, `.cargo/config.toml` sets `build.jobs = 2` and points
 `build.rustc-wrapper` at `scripts/rustc-memory-guard.sh`. The wrapper serializes
-rustc invocations behind a two-slot `flock` semaphore under
+rustc invocations behind a `flock` semaphore under
 `/var/tmp/neurostrata-rustc-$UID`; `NEUROSTRATA_RUSTC_LOCK_DIR` overrides that
-lock directory. Concurrent `cargo build` and `cargo test` runs across worktrees
-therefore never exceed two rustc processes at once. The bound is the Linux
-two-slot semaphore: it requires `flock`, and an environment without `flock`
-fails closed rather than running an unbounded compiler.
+lock directory. The default is 2 slots, which is the measured OOM-safety bound.
+Concurrent `cargo build` and `cargo test` runs across worktrees therefore never
+exceed the configured number of rustc processes at once. The bound is the Linux
+semaphore: it requires `flock`, and an environment without `flock` fails closed
+rather than running an unbounded compiler.
+
+`NEUROSTRATA_RUSTC_SLOTS` overrides the slot count (default `2`, accepted integer
+`1..=16`). The value is validated fail-closed before invoking the compiler and
+before touching the lock directory: an explicitly set empty, non-integer, `0`,
+or `>16` value exits nonzero with a diagnostic naming the variable, the invalid
+value, and the accepted range.
+
+Raising the slot cap increases peak memory and OOM risk. `CARGO_BUILD_JOBS` can
+be raised independently to parallelize C++/build-script work while the wrapper
+still caps live `rustc` processes; raising either value increases peak memory
+and OOM risk. Example for a larger host:
+
+```bash
+NEUROSTRATA_RUSTC_SLOTS=4 CARGO_BUILD_JOBS=8 cargo build --release --locked
+```
 
 The wrapper creates a missing lock directory. It fails closed when `flock` is
 unavailable, when an existing path is not a directory, or when the slot files
@@ -75,6 +91,50 @@ In a macOS shell:
 ```bash
 export RUSTC_WRAPPER=''
 ```
+
+## Staged-quality cache
+
+`scripts/check-staged-quality.sh` is the pre-commit/staged quality gate. It
+materializes the exact staged index into a disposable tree and runs
+format/lint/clippy checks against that snapshot, never writing project files or
+the Git index.
+
+On Linux hosts with `flock`, Clippy uses a persistent per-worktree cache:
+
+- Cache root: `${XDG_CACHE_HOME:-$HOME/.cache}/neurostrata/staged-quality/<git-dir-hash>/`
+  (`<git-dir-hash>` is SHA-256 of the canonical worktree git dir).
+- `tree/` is recreated from the staged index on every run (exact staged content,
+  including partial staging and staged deletions).
+- `target/` is reused as `CARGO_TARGET_DIR` for Clippy dependency/build-script
+  artifacts. Logs stay in an ephemeral temp directory and are cleaned by the
+  script's trap; the persistent cache is never deleted on failure.
+- Same-worktree concurrent runs are serialized by an exclusive `flock` on
+  `lock`; different worktrees use different cache dirs.
+
+Environment:
+
+- `NEUROSTRATA_STAGED_QUALITY_CACHE_DIR` — absolute or `$ROOT`-relative cache
+  root override.
+- `NEUROSTRATA_STAGED_QUALITY_NO_CACHE=1` — force the ephemeral temp-workspace
+  behavior.
+
+Safety/fallback: a cache root inside the repository is rejected before any cache
+directory is created. Missing `flock`, an unusable/unwritable cache root, or an
+unopenable lock falls back to the existing ephemeral workspace with an explicit
+warning (no-cache mode is silent by design). The script never fails a correct
+commit because the cache is unavailable.
+
+Cleanup:
+
+```bash
+rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/neurostrata/staged-quality"
+```
+
+## Docker runtime volumes
+
+`Dockerfile.build` is a runtime toolchain image; source is bind-mounted at build
+time and the named `/target` and `/cargo` volumes already persist build outputs.
+Cargo-chef/BuildKit layer caching does not apply to that runtime workflow.
 
 ---
 
@@ -151,9 +211,16 @@ the nightly archives also carry `nightly` in their filenames.
 Cross-compilation is impractical for releases — vendored OpenSSL, `cxx-build`,
 and ONNX via `fastembed` — so each target builds on its own native runner.
 
-Timings on GitHub-hosted runners, every run cold — nothing is cached between
-them: macOS arm64 ~20 min, linux ~18-24 min, windows ~61 min.
-The four run concurrently, so a full CI cycle is bounded by Windows.
+CI pins `Swatinem/rust-cache` (Rust dependency artifacts, not workspace crates)
+for the `build`, `test`, and `test-report` jobs, and pins `actions/cache` for
+`~/.elan`, `proofs/.lake`, and Kani install artifacts in `test`. Cache keys are
+scoped to toolchain/lockfile/proof inputs; caches are subject to GitHub Actions'
+10 GiB per-repository cache eviction (least-recently-used).
+
+Observed cold-run timings on GitHub-hosted runners (no cache hit): macOS arm64
+~20 min, linux ~18-24 min, windows ~61 min. The four run concurrently, so a full
+CI cycle is bounded by Windows. Warm-cache runs should be materially faster, but
+cold timings remain the reference for cache misses and eviction.
 
 ---
 

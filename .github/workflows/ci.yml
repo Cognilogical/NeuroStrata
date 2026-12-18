@@ -93,6 +93,9 @@ jobs:
         run: |
           echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
 
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
       # src/task/harness_plugins.rs embeds plugins/opencode/dist/index.js with
       # include_str!, and the dist/ bundle is tracked in the repo, so the
       # bundle is present on a fresh checkout and no plugin build is needed
@@ -179,6 +182,32 @@ jobs:
       - name: Guard include_str targets
         shell: bash
         run: bash scripts/check-include-str-targets.sh
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Cache Lean toolchain
+        id: cache-elan
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.elan
+          key: ${{ runner.os }}-elan-${{ hashFiles('proofs/lean-toolchain') }}
+
+      - name: Cache Lean build outputs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: proofs/.lake
+          key: ${{ runner.os }}-lake-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.lean', 'proofs/lake-manifest.json', 'proofs/**/*.lean') }}
+          restore-keys: |
+            ${{ runner.os }}-lake-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.lean', 'proofs/lake-manifest.json') }}-
+
+      - name: Cache Kani
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/kani
+          key: ${{ runner.os }}-kani-0.68.0-${{ hashFiles('proofs/scripts/extract-aeneas.sh', 'scripts/kani-mutation-check.sh') }}
 
       # elan is fetched by commit, not by "master": the install script is
       # what decides which toolchain gets downloaded onto the runner, so it
@@ -293,6 +322,9 @@ jobs:
       - name: Guard include_str targets
         shell: bash
         run: bash scripts/check-include-str-targets.sh
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # Release profile: the Windows debug static library exceeds the 4 GiB
       # limit this project already works around in the build job.
