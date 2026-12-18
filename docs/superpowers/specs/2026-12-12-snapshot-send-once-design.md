@@ -32,8 +32,9 @@ Goals:
   the snapshot stays useful.
 - Omitted ids are named, so the agent can fetch one with
   `neurostrata_get_memory` when it needs it.
-- Subagents get their own delivery scope; `/clear`, `/compact` and startup
-  reset it through the existing epoch mechanism.
+- A subagent (`agent_id`) is stateless (gets everything, records nothing)
+  because lifecycle reports name no agent; `/clear`, `/compact` and startup
+  reset the reported-session scope through the existing epoch mechanism.
 - The public helper in `src/context/delivered.rs` is reusable by the later
   #743 parts without further ledger changes.
 
@@ -117,13 +118,13 @@ delivered)` that takes the daemon's `DeliveredLedger`. Keep
   is unchanged, and its marks are discarded. The dispatcher
   (`src/server.rs:1772`) passes `state.delivered` to the new entry point; the
   ~20 existing direct tests keep calling the wrapper unchanged.
-- Add optional `agent_id` to the `neurostrata_get_snapshot` input schema, with
-  wording matching `file_touch`: a subagent has its own context. A non-string
-  `agent_id` is refused, like every other typed argument -- except under
-  `stateless: true`, which returns the stateless reply before that check.
+- Add optional `agent_id` to the `neurostrata_get_snapshot` input schema. A
+  non-string `agent_id` is refused, like every other typed argument.
 - Resolve `session_id` with the existing `crate::task::caller_session_id`
-  helper (`:7314`). Build `SessionScope::new(namespace, session_id, agent_id)`
-  only for a non-empty session id; otherwise the call is stateless.
+  helper (`:7314`). A call with a present `agent_id` is stateless (lifecycle
+  reports name no agent, so a subagent's compaction cannot be tracked); a call
+  with no non-empty session id is also stateless. Otherwise build
+  `SessionScope::new(namespace, session_id, None)`.
 - For a scoped call, call `delivered.begin_epoch(scope, EpochStart::Resume)`
   exactly as `file_touch` does (`:3278`), so the first snapshot opens an epoch
   and lifecycle events continue to own resets.
@@ -162,9 +163,9 @@ line refers only to body rows.
 ### 3.3 Failure handling
 
 - Missing, blank or non-string `session_id`: stateless, exactly today's reply.
-  A non-string `agent_id` is an error instead: accepting it would silently
-  widen the scope to the main session. `stateless: true` is exempt because it
-  returns the stateless reply before the `agent_id` check.
+- A present `agent_id` (subagent): stateless, gets everything, records nothing
+  (lifecycle reports name no agent). A non-string `agent_id` is an error
+  instead: accepting it would silently widen the scope to the main session.
 - Empty, missing or failed store lookups: unchanged fail-soft behavior; no
   keys are marked.
 - Serialization failure: unchanged `Internal serialization error`; no keys
@@ -203,7 +204,7 @@ rows and no weakened assertions:
 - the `Already delivered` line is bounded and ends with how many more ids
   exist;
 - a different session id sees the original top five;
-- a subagent (`agent_id`) sees the original top five while its parent does not;
+- a subagent (`agent_id`) is stateless and sees the original top five while its parent does not;
 - after `EpochStart::Clear` the original top five return;
 - a Golden Rule row omitted from the body still appears exactly once, in the
   Golden Rules section;

@@ -505,15 +505,15 @@ impl DeliveredLedger {
                     .to_string(),
             );
         }
-        if args.get("stateless").and_then(serde_json::Value::as_bool) == Some(true) {
-            return Ok(None);
-        }
         if let Some(agent) = args.get("agent_id") {
             if !agent.is_null() && !agent.is_string() {
                 return Err(
                     "agent_id must be a string: a subagent's id names its own context".to_string(),
                 );
             }
+        }
+        if args.get("stateless").and_then(serde_json::Value::as_bool) == Some(true) {
+            return Ok(None);
         }
         let Some(session) = caller_session_id(arg_str(args, "session_id")) else {
             return Ok(None);
@@ -1230,19 +1230,10 @@ mod tests {
         let l = DeliveredLedger::new(2);
         let err = l
             .open_reply(
-                &serde_json::json!({"session_id": "s1", "agent_id": 7}),
+                &serde_json::json!({"session_id": "s1", "agent_id": 7, "stateless": true}),
                 "ns",
             )
             .unwrap_err();
         assert!(err.contains("agent_id"), "{err}");
-        // stateless: true returns before the check: a non-string agent_id is
-        // not an error there, because the reply is planned in no scope at all.
-        let reply = l
-            .open_reply(
-                &serde_json::json!({"session_id": "s1", "agent_id": 7, "stateless": true}),
-                "ns",
-            )
-            .expect("stateless reply is planned before the agent_id check");
-        assert!(reply.is_none(), "stateless plans no scope: {reply:?}");
     }
 }
