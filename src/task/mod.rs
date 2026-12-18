@@ -1881,6 +1881,8 @@ impl RuleAccess<'_> {
 pub struct GoldenRuleCandidates {
     global: Vec<SearchResult>,
     project: Vec<SearchResult>,
+    /// The global rows left out of `global` for unreadable metadata.
+    unreadable: HashSet<String>,
     /// The first failed read. Best-effort callers ignore it.
     error: Option<anyhow::Error>,
 }
@@ -1909,29 +1911,31 @@ impl GoldenRuleCandidates {
         rows: &[SearchResult],
         unreadable: &HashSet<String>,
     ) -> Self {
-        let rows = without_unreadable(rows.to_vec(), unreadable);
         if namespace == "global" {
-            return Self {
-                global: rows,
-                project: Vec::new(),
-                error: None,
-            };
+            return Self::from_global(rows.to_vec(), unreadable.clone());
         }
         Self {
-            project: rows,
+            project: without_unreadable(rows.to_vec(), unreadable),
             ..Self::read_global(store).await
         }
     }
 
     async fn read_global(store: &Arc<dyn VectorStore>) -> Self {
-        let (global, error) = match store.list_with_unreadable("global").await {
-            Ok(listed) => (without_unreadable(listed.rows, &listed.unreadable), None),
-            Err(err) => (Vec::new(), Some(err)),
-        };
+        match store.list_with_unreadable("global").await {
+            Ok(listed) => Self::from_global(listed.rows, listed.unreadable),
+            Err(err) => Self {
+                error: Some(err),
+                ..Self::from_global(Vec::new(), HashSet::new())
+            },
+        }
+    }
+
+    fn from_global(rows: Vec<SearchResult>, unreadable: HashSet<String>) -> Self {
         Self {
-            global,
+            global: without_unreadable(rows, &unreadable),
             project: Vec::new(),
-            error,
+            unreadable,
+            error: None,
         }
     }
 
@@ -1940,15 +1944,14 @@ impl GoldenRuleCandidates {
         golden_rules_among(&self.global, &self.project, access)
     }
 
-    /// Whether `id` is a Golden Rule candidate, whoever may read it.
+    /// Whether `id` is a Golden Rule candidate, whoever may read it. A global
+    /// row with unreadable metadata counts: it may be a restricted rule.
     pub fn contains_id(&self, id: &str) -> bool {
-        self.global
-            .iter()
-            .any(|r| r.id == id && is_global_golden_rule(r))
-            || self
-                .project
-                .iter()
-                .any(|r| r.id == id && is_project_golden_rule(r))
+        let among = |rows: &[SearchResult], in_global: bool| {
+            rows.iter()
+                .any(|r| r.id == id && qualifies_as_golden_rule(r, in_global))
+        };
+        self.unreadable.contains(id) || among(&self.global, true) || among(&self.project, false)
     }
 
     pub fn read_error(&self) -> Option<&anyhow::Error> {
@@ -2031,6 +2034,16 @@ fn is_project_golden_rule(r: &SearchResult) -> bool {
     is_active_golden_candidate(r) && is_pinned_memory(&r.payload.metadata)
 }
 
+/// Whether a row of `"global"` (`in_global`) or of a project namespace is a
+/// Golden Rule, whoever may read it.
+fn qualifies_as_golden_rule(r: &SearchResult, in_global: bool) -> bool {
+    if in_global {
+        is_global_golden_rule(r)
+    } else {
+        is_project_golden_rule(r)
+    }
+}
+
 /// The Golden Rules `access` allows among the `"global"` rows and a project
 /// namespace's rows, pinned first, each id and each text once. Access is
 /// checked before both dedups, so a hidden rule never displaces a readable one.
@@ -2042,8 +2055,12 @@ fn golden_rules_among(
     let mut seen_ids: HashSet<&str> = HashSet::new();
     let mut out: Vec<SearchResult> = global
         .iter()
-        .filter(|r| is_global_golden_rule(r))
-        .chain(project.iter().filter(|r| is_project_golden_rule(r)))
+        .filter(|r| qualifies_as_golden_rule(r, true))
+        .chain(
+            project
+                .iter()
+                .filter(|r| qualifies_as_golden_rule(r, false)),
+        )
         .filter(|r| access.allows(&r.payload))
         .filter(|r| seen_ids.insert(r.id.as_str()))
         .cloned()
@@ -5747,8 +5764,11 @@ pub async fn build_task_graph_context_with_delivery(
     for r in raw_hits {
         if r.id == task_id
             || seen_ids.contains(&r.id)
-            // A rule this caller may not read must not come back as a hit.
+            // A Golden Rule left out above (no access, or a copy of another)
+            // must not come back as a hit. The row itself is checked too, for
+            // when the rules could not be read.
             || candidates.contains_id(&r.id)
+            || qualifies_as_golden_rule(&r, namespace == "global")
             || r.payload.memory_type == "task"
             || crate::registry::is_registry_row(&r.payload.metadata)
             || crate::handlers::archive_memory::is_archived(&r.payload)
@@ -38249,6 +38269,9 @@ exit 0
                 for (call, reply) in [("create", &created), ("claim", &claimed)] {
                     let rules = reply_rules(reply);
                     assert_eq!(rules_in(&rules), expected, "{call} by {case}: {rules}");
+                    let items = reply["auto_retrieved_context"]["items"].to_string();
+                    assert!(items.contains("always use podman"), "{call}: {items}");
+                    assert!(rules_in(&items).is_empty(), "{call} by {case}: {items}");
                     // Saved on the task for any caller, so public for all.
                     let prompt = reply["subagent_prompt_injection"].as_str().unwrap();
                     assert_eq!(rules_in(prompt), OPEN_RULES, "{call} by {case}: {prompt}");
@@ -38426,6 +38449,19 @@ exit 0
         .await;
     }
 
+    /// Stores `raw` as the metadata of global row `id`, as no writer would.
+    async fn set_raw_global_metadata(store: &Arc<dyn VectorStore>, id: &str, raw: &str) {
+        let query = format!(
+            "MATCH (m:Memory) WHERE m.namespace = 'global' AND m.id = '{id}' SET m.metadata = '{raw}'"
+        );
+        VectorStore::as_any(&**store)
+            .downcast_ref::<LadybugStore>()
+            .expect("a LadybugStore")
+            .with_conn(move |conn| conn.query(&query).map(|_| ()).map_err(Into::into))
+            .await
+            .expect("overwrite the stored metadata");
+    }
+
     /// Metadata that cannot be read may hide an access list, so the rule is
     /// shown to nobody; absent metadata is an ordinary public rule.
     #[tokio::test]
@@ -38442,15 +38478,7 @@ exit 0
             (ABSENT[2], "null"),
         ] {
             seed_rule(&store, "global", text, &[]).await;
-            let query = format!(
-                "MATCH (m:Memory) WHERE m.namespace = 'global' AND m.id = '{text}' SET m.metadata = '{raw}'"
-            );
-            VectorStore::as_any(&*store)
-                .downcast_ref::<LadybugStore>()
-                .expect("a LadybugStore")
-                .with_conn(move |conn| conn.query(&query).map(|_| ()).map_err(Into::into))
-                .await
-                .expect("overwrite the stored metadata");
+            set_raw_global_metadata(&store, text, raw).await;
         }
         let mut failures: Vec<String> = Vec::new();
         let mut check = |place: &str, shown: &str| {
@@ -38486,5 +38514,133 @@ exit 0
         })
         .await;
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// The title of the claimed task and the text of every row it should match.
+    const HIT_TEXT: &str = "rotate the signing keys";
+
+    /// Stores a row that search ranks first for a task titled [`HIT_TEXT`].
+    async fn seed_hit(
+        store: &Arc<dyn VectorStore>,
+        namespace: &str,
+        id: &str,
+        memory_type: &str,
+        metadata: Value,
+    ) {
+        let payload = MemoryPayload {
+            content: HIT_TEXT.to_string(),
+            user_id: "alice".to_string(),
+            memory_type: memory_type.to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        let vector = StubEmbedder.embed(HIT_TEXT).await.unwrap();
+        store
+            .upsert(namespace, id, vector, payload)
+            .await
+            .expect("seed the row");
+    }
+
+    /// Claims task `id` as `principal`, with nothing held back as already sent.
+    async fn claim_reply(
+        store: &Arc<dyn VectorStore>,
+        namespace: &str,
+        id: &str,
+        principal: &str,
+    ) -> Value {
+        let args = json!({
+            "namespace": namespace, "id": id, "assignee": principal,
+            "session_id": "s1", "stateless": true,
+        });
+        reply_json(&as_caller(principal, handle_task_claim(args, store.clone())).await)
+    }
+
+    /// The row ids in one list of a claim reply's context.
+    fn context_ids<'a>(reply: &'a Value, list: &str) -> Vec<&'a str> {
+        let rows = reply["auto_retrieved_context"][list].as_array();
+        rows.unwrap_or_else(|| panic!("no {list}: {reply}"))
+            .iter()
+            .map(|row| row["id"].as_str().expect("a row id"))
+            .collect()
+    }
+
+    /// `open` is a hit and `hidden` is not, in the reply and the saved prompt.
+    fn assert_hits(reply: &Value, open: &str, hidden: &[&str]) {
+        let items = context_ids(reply, "items");
+        let prompt = reply["subagent_prompt_injection"].as_str().unwrap();
+        assert!(items.contains(&open), "{items:?}");
+        assert!(prompt.contains(open), "{prompt}");
+        for id in hidden {
+            assert!(!items.contains(id), "{id} is a hit: {items:?}");
+            assert!(!prompt.contains(id), "{id} is in the prompt: {prompt}");
+        }
+    }
+
+    /// A project with a pinned rule only `bob` may read and an ordinary rule,
+    /// both matching the returned task.
+    async fn store_with_a_denied_match() -> (Arc<dyn VectorStore>, String) {
+        let store = store_with_namespace("MyProj").await;
+        let restricted = json!({ "pinned": true, "visible_to": ["bob"] });
+        seed_hit(&store, "MyProj", "denied-rule", "rule", restricted).await;
+        seed_hit(&store, "MyProj", "unpinned-rule", "rule", json!({})).await;
+        let id = create_task(&store, "MyProj", HIT_TEXT, 2).await;
+        (store, id)
+    }
+
+    #[tokio::test]
+    async fn a_denied_rule_is_not_a_hit() {
+        let (store, id) = store_with_a_denied_match().await;
+        seed_rule(&store, "MyProj", "OPEN-PROJECT", &[]).await;
+        let reply = claim_reply(&store, "MyProj", &id, "mallory").await;
+        assert_eq!(context_ids(&reply, "golden_rules"), ["OPEN-PROJECT"]);
+        assert_hits(&reply, "unpinned-rule", &["denied-rule"]);
+    }
+
+    #[tokio::test]
+    async fn a_denied_rule_is_not_a_hit_when_the_rule_read_fails() {
+        let (store, id) = store_with_a_denied_match().await;
+        let mut fault = FaultStore::new(store);
+        fault.fail_list = true;
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+        let reply = claim_reply(&store, "MyProj", &id, "mallory").await;
+        assert_hits(&reply, "unpinned-rule", &["denied-rule"]);
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_text_rule_is_not_a_hit() {
+        let store = store_with_namespace("MyProj").await;
+        for id in ["copy-one", "copy-two"] {
+            seed_hit(&store, "MyProj", id, "rule", json!({ "pinned": true })).await;
+        }
+        seed_hit(&store, "MyProj", "unpinned-rule", "rule", json!({})).await;
+        let id = create_task(&store, "MyProj", HIT_TEXT, 2).await;
+        let reply = claim_reply(&store, "MyProj", &id, "mallory").await;
+        assert_eq!(context_ids(&reply, "golden_rules"), ["copy-one"]);
+        assert_hits(&reply, "unpinned-rule", &["copy-two"]);
+        assert!(!reply.to_string().contains("copy-two"), "{reply}");
+    }
+
+    /// The type cannot tell whether a row with unreadable metadata was pinned,
+    /// so an ordinary fact is left out like a rule.
+    #[tokio::test]
+    async fn an_unreadable_global_rule_is_not_a_hit() {
+        let store = store_with_namespace("global").await;
+        for (id, memory_type) in [("broken-rule", "rule"), ("broken-fact", "fact")] {
+            seed_hit(&store, "global", id, memory_type, json!({})).await;
+            set_raw_global_metadata(&store, id, "not json").await;
+        }
+        seed_hit(&store, "global", "open-fact", "fact", json!({})).await;
+        seed_rule(&store, "global", "OPEN-GLOBAL", &[]).await;
+        let id = create_task(&store, "global", HIT_TEXT, 2).await;
+        let reply = claim_reply(&store, "global", &id, "admin").await;
+        let rules = context_ids(&reply, "golden_rules");
+        assert!(rules.contains(&"OPEN-GLOBAL"), "{rules:?}");
+        assert!(
+            !rules.iter().any(|id| id.starts_with("broken")),
+            "{rules:?}"
+        );
+        assert_hits(&reply, "open-fact", &["broken-rule", "broken-fact"]);
     }
 }
