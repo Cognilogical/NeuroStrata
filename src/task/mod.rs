@@ -22567,18 +22567,13 @@ exit 0
     }
 
     /// Serializes the tests that install the process-wide before-record hook.
-    static BEFORE_RECORD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static BEFORE_RECORD_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// A clear/compact after the final epoch recheck but before the record
     /// must restore the context and rulings whole too.
     #[tokio::test]
-    // The process-global test lock must stay held across the whole async test;
-    // dropping it at an await would let parallel tests race the environment.
-    #[allow(clippy::await_holding_lock)]
     async fn claim_restores_context_and_rulings_when_epoch_changes_after_recheck() {
-        let _serial = BEFORE_RECORD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _serial = BEFORE_RECORD_TEST_LOCK.lock().await;
         let store = store_with_namespace("MyProj").await;
         let pinned = "pinned-restore-1";
         store
@@ -22678,13 +22673,8 @@ exit 0
     /// A clear/compact between a repeat claim's ruling prune and its record
     /// must restore the ruling whole: the new context never got it.
     #[tokio::test]
-    // The process-global test lock must stay held across the whole async test;
-    // dropping it at an await would let parallel tests race the environment.
-    #[allow(clippy::await_holding_lock)]
     async fn repeat_claim_restores_rulings_when_epoch_changes_before_record() {
-        let _serial = BEFORE_RECORD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _serial = BEFORE_RECORD_TEST_LOCK.lock().await;
         let store = store_with_namespace("MyProj").await;
         let a = create_related_task(&store, "ruling source", json!({ "labels": ["y"] })).await;
         let b = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
@@ -22733,13 +22723,8 @@ exit 0
     /// task_get restores a pruned ruling when the context is emptied before
     /// its record lands.
     #[tokio::test]
-    // The process-global test lock must stay held across the whole async test;
-    // dropping it at an await would let parallel tests race the environment.
-    #[allow(clippy::await_holding_lock)]
     async fn task_get_restores_rulings_when_epoch_changes_before_record() {
-        let _serial = BEFORE_RECORD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _serial = BEFORE_RECORD_TEST_LOCK.lock().await;
         let store = store_with_namespace("MyProj").await;
         let a = create_related_task(&store, "ruling source", json!({ "labels": ["y"] })).await;
         let b = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
@@ -22787,13 +22772,8 @@ exit 0
     /// task_create restores the context when the epoch is emptied before its
     /// record lands.
     #[tokio::test]
-    // The process-global test lock must stay held across the whole async test;
-    // dropping it at an await would let parallel tests race the environment.
-    #[allow(clippy::await_holding_lock)]
     async fn task_create_restores_context_when_epoch_changes_before_record() {
-        let _serial = BEFORE_RECORD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _serial = BEFORE_RECORD_TEST_LOCK.lock().await;
         let store = store_with_namespace("MyProj").await;
         let pinned = "pinned-create-1";
         store
