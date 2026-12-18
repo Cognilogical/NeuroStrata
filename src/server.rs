@@ -671,7 +671,7 @@ async fn _with_watch_inner(
                     },
                     {
                         "name": "neurostrata_supersede_memory",
-                        "description": "Correct a memory that is wrong or out of date. Stores your new text as a new memory and retires the old one, which keeps its original wording as history and stops being returned by search. Re-embeds, so search matches the new wording and not the words you replaced. The reply ends with a similar_memories line: a JSON list of the 3 other live rules and facts in the namespace nearest in meaning to the new or the old text, closest first (id, memory_type, content), [] when there are none; being near does not make them copies, so read each one and supersede or archive each one that states the same claim.",
+                        "description": "Correct a memory that is wrong or out of date. Stores your new text as a new memory and retires the old one, which keeps its original wording as history and stops being returned by search. Re-embeds, so search matches the new wording and not the words you replaced. The reply ends with a similar_memories line: a JSON list of the 3 other live rules, facts and memories of the corrected memory's own type in the namespace nearest in meaning to the new or the old text, closest first (id, memory_type, content), [] when there are none; being near does not make them copies, so read each one and supersede or archive each one that states the same claim.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -6764,6 +6764,7 @@ async fn handle_add_memory(
                         namespace,
                         vec![report.vector.clone()],
                         dedup_scope(&payload),
+                        None,
                         &[upsert.id.as_str()],
                     )
                     .await;
@@ -12660,6 +12661,7 @@ async fn handle_supersede_memory(
     let similar_query_vectors = [vector.clone(), old_vector.clone()];
     let similar_scope = dedup_scope(&new_payload);
     let old_is_task = old_payload.memory_type == "task";
+    let old_memory_type = old_payload.memory_type.clone();
     let replacement_report = match store.upsert(namespace, &new_id, vector, new_payload).await {
         Ok(report) => report,
         Err(e) => {
@@ -12778,6 +12780,7 @@ async fn handle_supersede_memory(
             namespace,
             similar_query_vectors.to_vec(),
             similar_scope,
+            Some(old_memory_type.as_str()),
             &[id, new_id.as_str()],
         )
         .await
@@ -12862,7 +12865,7 @@ async fn handle_supersede_memory(
 
 /// Nearness in meaning does not make two rows the same claim, and an opposite
 /// claim sits near too: the agent reads each listed row before retiring any.
-const SUPERSEDE_SIMILAR_INSTRUCTION: &str = "The live rules and facts below are the nearest to this claim in meaning, closest first; being near does not make them copies. Read each one; supersede or archive each one that states the same claim, so no stale copy stays live.";
+const SUPERSEDE_SIMILAR_INSTRUCTION: &str = "The live memories below are the nearest to this claim in meaning, closest first; being near does not make them copies. Read each one; supersede or archive each one that states the same claim, so no stale copy stays live.";
 
 /// Text similarity at or above which two memories count as the same claim:
 /// the token Jaccard bound add_memory's heuristic judge,
@@ -12872,6 +12875,9 @@ const DUPLICATE_TEXT_SIMILARITY: f64 = 0.85;
 const NEAREST_CLAIMS_LISTED: usize = 3;
 /// Nearest rows read from each vector query before the type and mesh filters.
 const NEAREST_CLAIMS_POOL: usize = 20;
+/// A query is repeated with a five times larger pool while its rows fill the
+/// pool without yielding enough eligible ones, up to this many rows.
+const NEAREST_CLAIMS_POOL_MAX: usize = 500;
 
 /// The live rules and facts nearest in meaning to one or more vectors, closest
 /// first, each whole: the list add_memory and supersede_memory end with, so an
@@ -12884,50 +12890,67 @@ const NEAREST_CLAIMS_POOL: usize = 20;
 /// Each vector is queried through the dedup candidate seam (live rows only:
 /// not retired, archived, tasks or structural), and a row found by several
 /// keeps its smallest distance. A procedure is compared with procedures, as
-/// that seam scopes it. Rows another instance wrote through the mesh are
-/// sovereign and failed-attempt records are evidence of one episode, so
-/// neither is offered for retiring.
+/// that seam scopes it; `also_type` admits one more memory type, so a
+/// correction of a context memory still lists its live copies. Rows another
+/// instance wrote through the mesh are sovereign and failed-attempt records
+/// are evidence of one episode, so neither is offered for retiring. These
+/// filters run after the store's limit, so a pool filled with rows they drop
+/// is read again, five times larger, up to NEAREST_CLAIMS_POOL_MAX rows.
 async fn nearest_live_claims(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     vectors: Vec<Vec<f32>>,
     scope: crate::traits::DedupCandidateScope,
+    also_type: Option<&str>,
     exclude: &[&str],
 ) -> (Vec<Value>, Option<String>) {
     let procedures = matches!(scope, crate::traits::DedupCandidateScope::Procedure { .. });
+    let eligible = |c: &crate::traits::RawDistanceCandidate| {
+        let kind = c.payload.memory_type.as_str();
+        !exclude.contains(&c.id.as_str())
+            && (procedures || matches!(kind, "rule" | "fact") || also_type == Some(kind))
+            && c.payload.metadata.get("mesh").is_none()
+            && !crate::attempt::is_failed_attempt(&c.payload.metadata)
+    };
     let mut candidates: Vec<crate::traits::RawDistanceCandidate> = Vec::new();
     // One failed query keeps what the others found; the error is reported.
     let mut lookup_error = None;
     for vector in vectors {
-        let found = store
-            .nearest_by_raw_distance(
-                namespace,
-                vector,
-                crate::traits::RawDistanceQuery {
-                    limit: NEAREST_CLAIMS_POOL,
-                    scope: scope.clone(),
-                },
-            )
-            .await;
-        match found {
-            Ok(rows) => {
-                for c in rows {
-                    match candidates.iter_mut().find(|seen| seen.id == c.id) {
-                        Some(seen) => seen.raw_distance = seen.raw_distance.min(c.raw_distance),
-                        None => candidates.push(c),
-                    }
+        let mut limit = NEAREST_CLAIMS_POOL;
+        loop {
+            let found = store
+                .nearest_by_raw_distance(
+                    namespace,
+                    vector.clone(),
+                    crate::traits::RawDistanceQuery {
+                        limit,
+                        scope: scope.clone(),
+                    },
+                )
+                .await;
+            let rows = match found {
+                Ok(rows) => rows,
+                Err(e) => {
+                    lookup_error = Some(e.to_string());
+                    break;
+                }
+            };
+            let exhausted = rows.len() < limit;
+            let enough = rows.iter().filter(|c| eligible(c)).count() >= NEAREST_CLAIMS_LISTED;
+            for c in rows {
+                match candidates.iter_mut().find(|seen| seen.id == c.id) {
+                    Some(seen) => seen.raw_distance = seen.raw_distance.min(c.raw_distance),
+                    None => candidates.push(c),
                 }
             }
-            Err(e) => lookup_error = Some(e.to_string()),
+            if exhausted || enough || limit >= NEAREST_CLAIMS_POOL_MAX {
+                break;
+            }
+            limit = (limit * 5).min(NEAREST_CLAIMS_POOL_MAX);
         }
     }
-    let mut nearest: Vec<crate::traits::RawDistanceCandidate> = candidates
-        .into_iter()
-        .filter(|c| !exclude.contains(&c.id.as_str()))
-        .filter(|c| procedures || matches!(c.payload.memory_type.as_str(), "rule" | "fact"))
-        .filter(|c| c.payload.metadata.get("mesh").is_none())
-        .filter(|c| !crate::attempt::is_failed_attempt(&c.payload.metadata))
-        .collect();
+    let mut nearest: Vec<crate::traits::RawDistanceCandidate> =
+        candidates.into_iter().filter(|c| eligible(c)).collect();
     nearest.sort_by(|a, b| {
         a.raw_distance
             .partial_cmp(&b.raw_distance)
@@ -23538,6 +23561,128 @@ mod tests {
         assert!(
             reply.contains(&format!("archive {} (neurostrata_archive_memory)", new_id)),
             "the reply names the new row to archive: {}",
+            reply
+        );
+    }
+
+    /// Correcting a memory that is not a rule or fact still lists its live
+    /// copies of the same type.
+    #[tokio::test]
+    async fn supersede_of_a_context_memory_lists_its_live_context_copy() {
+        let dir = std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        let old_id = seed_memory_of_type(&store, "probe", "context", "always use podman").await;
+        let copy = seed_memory_of_type(&store, "probe", "context", "always use podman today").await;
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": "always use podman!" }),
+            Arc::new(StubEmbedder),
+            store,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Superseded"), "got {}", reply);
+        assert_eq!(similar_ids_from(&reply), vec![copy], "got {}", reply);
+    }
+
+    /// The type, mesh and failed-attempt filters run after the store's limit:
+    /// more than a pool of nearer context rows must not hide a stored rule.
+    #[tokio::test]
+    async fn add_memory_finds_a_rule_behind_a_pool_of_nearer_other_rows() {
+        let (store, podman_rule) = store_with_one_rule("probe").await;
+        let content = "always use podman!";
+        let on_the_new_text = StubEmbedder.embed(content).await.unwrap();
+        for k in 0..NEAREST_CLAIMS_POOL + 5 {
+            let mut p = payload(&format!("context note {k}"));
+            p.memory_type = "context".to_string();
+            store
+                .upsert(
+                    "probe",
+                    &uuid::Uuid::new_v4().to_string(),
+                    on_the_new_text.clone(),
+                    p,
+                )
+                .await
+                .expect("seed a context row on the new text's vector");
+        }
+        let reply = handle_add_memory(
+            serde_json::json!({ "content": content, "namespace": "probe", "memory_type": "rule" }),
+            Arc::new(StubEmbedder),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Successfully added memory"), "{}", reply);
+        assert_eq!(similar_ids_from(&reply), vec![podman_rule], "got {}", reply);
+    }
+
+    /// A judgment provider that calls the first candidate a duplicate.
+    struct FirstIsDuplicate;
+
+    #[async_trait::async_trait]
+    impl crate::judgment::JudgmentProvider for FirstIsDuplicate {
+        async fn judge_duplicates(
+            &self,
+            _new_memory: &crate::traits::MemoryPayload,
+            candidates: &[crate::traits::SearchResult],
+        ) -> anyhow::Result<Vec<crate::judgment::DuplicateJudgment>> {
+            Ok(candidates
+                .first()
+                .map(|c| crate::judgment::DuplicateJudgment {
+                    existing_memory_id: c.id.clone(),
+                    confidence: 0.99,
+                    reason: None,
+                })
+                .into_iter()
+                .collect())
+        }
+        async fn health_check(&self) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+        fn name(&self) -> &str {
+            "first-is-duplicate"
+        }
+    }
+
+    /// When an active judgment model matches a stored row, the write goes
+    /// ahead and the reply names that row.
+    #[tokio::test]
+    async fn add_memory_names_the_row_a_judgment_model_matched() {
+        let (store, podman_rule) = store_with_one_rule("probe").await;
+        let cfg = crate::config::DeduplicationConfig {
+            provider: crate::config::DedupProviderMode::Jev,
+            judgment_api_key_env: None,
+            judgment_api_key: Some("test".to_string()),
+            timeout_seconds: 5,
+            similarity_threshold: 0.85,
+            confidence_threshold: 0.5,
+            max_candidates: 5,
+            cb_failure_threshold: 3,
+            cb_backoff_initial_seconds: 1,
+            cb_backoff_max_seconds: 60,
+            laya_bundle_path: "artifacts/laya-bundle".to_string(),
+        };
+        let checker = Arc::new(crate::judgment::DeduplicationChecker::new_with_provider(
+            cfg,
+            Arc::new(FirstIsDuplicate),
+        ));
+        let reply = handle_add_memory(
+            serde_json::json!({ "content": "always use podman!", "namespace": "probe", "memory_type": "rule" }),
+            Arc::new(StubEmbedder),
+            store,
+            Some(checker),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Successfully added memory"), "{}", reply);
+        assert!(
+            reply.contains(&format!(
+                "The duplicate check judged this close to stored memory {podman_rule}."
+            )),
+            "got {}",
             reply
         );
     }
