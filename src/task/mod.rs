@@ -35912,7 +35912,9 @@ exit 0
         let ids = |rules: Vec<SearchResult>| -> Vec<String> {
             rules.into_iter().map(|rule| rule.id).collect()
         };
-        let first = ids(collect_golden_rules(&store, "probe", None).await);
+        let first = ids(GoldenRuleCandidates::read(&store, "probe")
+            .await
+            .rules(RuleAccess::Public));
         assert_eq!(
             first,
             vec!["rule-a".to_string(), "rule-z".to_string()],
@@ -35922,7 +35924,9 @@ exit 0
             .increment_access_count("global", "rule-z")
             .await
             .expect("touch rule-z");
-        let second = ids(collect_golden_rules(&store, "probe", None).await);
+        let second = ids(GoldenRuleCandidates::read(&store, "probe")
+            .await
+            .rules(RuleAccess::Public));
         assert_eq!(
             second, first,
             "a retrieval must not reorder the same rule set"
