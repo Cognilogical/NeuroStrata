@@ -1060,6 +1060,7 @@ async fn search_inner(
                     all_primaries_with_exact.push(cp);
                 }
             }
+            let mut stale_ids: HashSet<String> = HashSet::new();
             if search_mode == crate::traits::SearchMode::Hybrid {
                 for lp in hybrid_lexical_primaries {
                     let lp_bare = bare_id_of(&lp.id);
@@ -1076,7 +1077,12 @@ async fn search_inner(
                             &lp.payload.memory_type,
                             &lp.payload.metadata,
                         );
-                    if !already_present && !stale {
+                    if already_present {
+                        continue;
+                    }
+                    if stale {
+                        stale_ids.insert(lp.id);
+                    } else {
                         all_primaries_with_exact.push(lp);
                     }
                 }
@@ -1113,6 +1119,7 @@ async fn search_inner(
             }
             Ok((
                 all_primaries_with_exact,
+                stale_ids,
                 vec_rank_by_id,
                 lex_rank_by_id,
                 mode,
@@ -1127,6 +1134,7 @@ async fn search_inner(
         .with_conn(move |conn| {
             let (
                 all_primaries_with_exact,
+                stale_ids,
                 vec_rank_by_id,
                 lex_rank_by_id,
                 mode,
@@ -1176,6 +1184,7 @@ async fn search_inner(
             for row in &all_primaries_with_exact {
                 lost_ids.remove(&row.id);
             }
+            lost_ids.extend(stale_ids);
             let mut lost_a_row = !lost_ids.is_empty();
             // Stubs name no stored row, so there is nothing to look up.
             inferred_results.retain(|row| !row.payload.content.is_empty());
@@ -1323,16 +1332,9 @@ async fn search_inner(
                     rows_by_id(conn, Some(&namespace), result_ids.iter().map(String::as_str))?;
                 candidate_rows.retain(|id, payload| {
                     !primary_set.contains(id.as_str())
+                        // A row dropped above does not come back through a link.
+                        && !lost_ids.contains(id)
                         && !row_filter.excludes(payload, now)
-                        // A row dropped above for its generation does not come
-                        // back through a link.
-                        && (!lost_ids.contains(id)
-                            || active.reaches(
-                                id,
-                                &namespace,
-                                &payload.memory_type,
-                                &payload.metadata,
-                            ))
                 });
                 // A retired node in the middle of a path invalidates only that path.
                 let live_via: std::collections::HashSet<String> =
@@ -55276,6 +55278,24 @@ eurostrata\src\daemon.rs",
                 .unwrap();
             let (found, _) = search_with_a_write_behind_it(&store, 2, |_| Ok(())).await;
             assert!(found_ids(&found.unwrap().results).contains(&"probe::1::src/a.rs"));
+            // Dropped for its type first, then for its generation.
+            let retype = |conn: &Connection| {
+                conn.query(
+                    "MATCH (m:Memory {id: 'probe::1::src/a.rs'}) SET m.memory_type = 'guard_event'",
+                )?;
+                Ok(())
+            };
+            let (found, _) = search_with_a_write_behind_it(&store, 2, retype).await;
+            let found = found.unwrap();
+            assert_eq!(found_ids(&found.results), ["seed", "linked"]);
+            assert!(found.incomplete);
+            store
+                .write_with_deadline("restoring", |conn| {
+                    conn.query("MATCH (m:Memory {id: 'probe::1::src/a.rs'}) SET m.memory_type = 'code_ast'")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
             let (found, _) = search_with_a_write_behind_it(&store, 2, supersede_generation).await;
             let found = found.unwrap();
             assert_eq!(found_ids(&found.results), ["seed", "linked"]);
@@ -55283,17 +55303,25 @@ eurostrata\src\daemon.rs",
         }
 
         /// A keyword hit is picked before the first turn of the vector part. A
-        /// generation published in between must drop it all the same.
+        /// generation published in between must drop it all the same, also when
+        /// a surviving row links to it.
         #[tokio::test]
         async fn a_keyword_hit_superseded_before_the_first_turn_is_dropped() {
             for supersede in [false, true] {
-                let (_dir, store) = searchable_store().await;
+                let (_dir, store) = store_with_a_linked_row().await;
                 seed_generation_row(&store, "[-1.0, 0.0, 0.0, 0.0]").await;
+                store
+                    .write_with_deadline("linking", |conn| {
+                        conn.query("MATCH (a:Memory {id: 'seed'}), (b:Memory {id: 'probe::1::src/a.rs'}) CREATE (a)-[:RELATES_TO]->(b)")?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
                 let (reached, go_on) = (
                     Arc::new(tokio::sync::Notify::new()),
                     Arc::new(tokio::sync::Notify::new()),
                 );
-                let mut request = probe_search(2);
+                let mut request = probe_search(5);
                 request.query_text = Some("needle".to_string());
                 request.search_mode = crate::traits::SearchMode::Hybrid;
                 let (found, ()) = tokio::join!(
@@ -55312,13 +55340,19 @@ eurostrata\src\daemon.rs",
                         go_on.notify_one();
                     }
                 );
-                let found = found.unwrap().results;
-                let expected: &[&str] = if supersede {
-                    &[]
+                let found = found.unwrap();
+                assert!(found_ids(&found.results).contains(&"seed"));
+                let hit = found.results.iter().find(|r| r.id == "probe::1::src/a.rs");
+                if supersede {
+                    assert!(hit.is_none());
+                    assert!(found.incomplete, "the lost row must be reported");
                 } else {
-                    &["probe::1::src/a.rs"]
-                };
-                assert_eq!(found_ids(&found), expected);
+                    let by_keyword = hit.unwrap().evidence.iter().flatten().any(|e| {
+                        e.kind == crate::traits::EvidenceKind::DirectMatch
+                            && e.derivation.iter().any(|d| d == "lexical")
+                    });
+                    assert!(by_keyword, "the row must have been a keyword hit");
+                }
             }
         }
 
