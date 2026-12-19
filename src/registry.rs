@@ -1873,6 +1873,13 @@ pub(crate) mod tests {
         ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
             self.inner.list(ns, u, mt).await
         }
+        async fn list_marked_registry_rows(
+            &self,
+            namespace: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            self.inner.list_marked_registry_rows(namespace, limit).await
+        }
         async fn get(
             &self,
             ns: &str,
@@ -2409,7 +2416,10 @@ pub(crate) mod tests {
         let err = cached_project_root(&store, "ns")
             .await
             .expect_err("store read must fail closed");
-        assert!(err.to_string().contains("boom-read"));
+        // The raw store detail is classified and stripped, never leaked.
+        assert!(err.to_string().contains("STORE_ERROR"));
+        assert!(err.to_string().contains("'ns'"));
+        assert!(!err.to_string().contains("boom-read"));
     }
 
     // --- F15 (neurostrata-hs23) Domain DAG and aliases ---
