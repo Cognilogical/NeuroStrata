@@ -40688,13 +40688,16 @@ exit 0
     }
 
     #[tokio::test]
-    async fn a_denied_rule_is_not_a_hit_when_the_rule_read_fails() {
+    async fn no_pinned_rule_is_a_hit_when_the_rule_read_fails() {
         let (store, id) = store_with_a_denied_match().await;
+        // A public one stays out as well: a hit would cut its text.
+        let public = json!({ "pinned": true });
+        seed_hit(&store, "MyProj", "public-rule", "rule", public).await;
         let mut fault = FaultStore::new(store);
         fault.fail_list = true;
         let store: Arc<dyn VectorStore> = Arc::new(fault);
         let reply = claim_reply(&store, "MyProj", &id, "mallory").await;
-        assert_hits(&reply, "unpinned-rule", &["denied-rule"]);
+        assert_hits(&reply, "unpinned-rule", &["denied-rule", "public-rule"]);
     }
 
     #[tokio::test]
