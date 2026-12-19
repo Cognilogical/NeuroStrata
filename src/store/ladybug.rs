@@ -35806,6 +35806,17 @@ eurostrata\src\daemon.rs",
             .unwrap();
         assert_eq!(id, cid);
         assert!(crate::registry::is_registry_row_payload(&id, ns, &payload));
+        // The async locator must land on the same row as the SQL selector.
+        let located = crate::registry::find_active_registry_row(&store, ns, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(located.0, id);
+        let located = crate::registry::find_stored_registry_row(&store, ns)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(located.0, id);
 
         // Stored canonical unmarked/inactive is found by stored selector but not active.
         let mut unmarked = canonical.clone();
@@ -35833,6 +35844,22 @@ eurostrata\src\daemon.rs",
         assert_eq!(id, cid);
         assert_eq!(payload.content, "arbitrary");
         assert_eq!(payload.metadata.get("archived"), Some(&json!(true)));
+        assert!(
+            crate::registry::find_active_registry_row(&store, ns, now)
+                .await
+                .unwrap()
+                .is_none(),
+            "the locator must agree that an inactive canonical is not active authority"
+        );
+        assert_eq!(
+            crate::registry::find_stored_registry_row(&store, ns)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            cid,
+            "the locator must agree that stored lookup still reads the canonical row"
+        );
 
         // Marked relocated row (inactive) found by stored selector.
         delete_row_raw(&store, ns, &cid).await;
@@ -35850,6 +35877,21 @@ eurostrata\src\daemon.rs",
             .await
             .unwrap();
         assert_eq!(stored.0, "relocated-reg");
+        assert_eq!(
+            crate::registry::find_stored_registry_row(&store, ns)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            "relocated-reg"
+        );
+        assert!(
+            crate::registry::find_active_registry_row(&store, ns, now)
+                .await
+                .unwrap()
+                .is_none(),
+            "the locator must agree that an inactive relocated row is not active authority"
+        );
 
         // Ambiguity error sorted ids (remove the relocated row so exactly two
         // marked candidates remain).
@@ -35874,6 +35916,16 @@ eurostrata\src\daemon.rs",
         assert!(err.contains(
             "ambiguous registry rows for namespace 'probe': multiple candidates (a-row, z-row)"
         ));
+        let async_err = crate::registry::find_stored_registry_row(&store, ns)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            async_err.contains(
+                "ambiguous registry rows for namespace 'probe': multiple candidates (a-row, z-row)"
+            ),
+            "{async_err}"
+        );
     }
 
     #[tokio::test]

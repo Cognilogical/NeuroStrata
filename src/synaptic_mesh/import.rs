@@ -7904,9 +7904,6 @@ mod tests {
         );
     }
 
-    /// #482 end-to-end: a failed ls-files listing must fail the apply pass and
-    /// must NOT advance the accepted-head cursor (withhold-cursor alternative
-    /// rejected: would skip bundle-only records permanently).
     #[tokio::test]
     async fn concept_iri_import_registry_row_patterns_p2_5() {
         fn reg_payload(meta: Value) -> MemoryPayload {
@@ -8030,6 +8027,9 @@ mod tests {
         );
     }
 
+    /// #482 end-to-end: a failed ls-files listing must fail the apply pass and
+    /// must NOT advance the accepted-head cursor (withhold-cursor alternative
+    /// rejected: would skip bundle-only records permanently).
     #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]

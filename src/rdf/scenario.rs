@@ -602,6 +602,9 @@ pub fn create_scenario(
     store.scenarios().insert_new(state, now_ts)
 }
 
+/// Arguments of one `stage_scenario_memory` call, grouped so the staging API
+/// stays readable. Crate-internal: every call site lives in this binary and was
+/// updated with the grouping, so there is no external compatibility surface.
 pub struct ScenarioMemoryStage<'a> {
     pub namespace: &'a str,
     pub scenario_id: &'a str,
@@ -788,6 +791,8 @@ async fn resolve_scenario_or_live_twin_row(
     Ok(best.map(|(_ver, id, payload)| (id, payload, true)))
 }
 
+/// Arguments of one `stage_scenario_twin` call, grouped for the same reason as
+/// [`ScenarioMemoryStage`].
 pub struct ScenarioTwinStage<'a> {
     pub namespace: &'a str,
     pub scenario_id: &'a str,

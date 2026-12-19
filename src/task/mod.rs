@@ -6881,7 +6881,13 @@ pub(crate) async fn receipt_ledger_root(
         return None;
     }
     let ns = crate::server::resolve_namespace(store, namespace).await;
-    match crate::registry::find_stored_registry_row(store.as_ref(), &ns).await {
+    match crate::registry::find_active_registry_row(
+        store.as_ref(),
+        &ns,
+        chrono::Utc::now().timestamp(),
+    )
+    .await
+    {
         Ok(Some((_, _, registry))) => {
             if let Some(p) = registry
                 .metadata
@@ -7053,7 +7059,13 @@ async fn record_graph_query_inner(
         }
     }
     if project_root.is_none() && !hint_under_home {
-        match crate::registry::find_stored_registry_row(store.as_ref(), &ns).await {
+        match crate::registry::find_active_registry_row(
+            store.as_ref(),
+            &ns,
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        {
             Ok(Some((_, _, registry))) => {
                 if let Some(p) = registry
                     .metadata
@@ -19858,8 +19870,28 @@ exit 0
         (LogBuf(buf.clone()), buf)
     }
 
-    #[tokio::test]
-    async fn receipt_ledger_root_registry_row_patterns_p2_5() {
+    #[test]
+    fn receipt_ledger_root_registry_row_patterns_p2_5() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _env = crate::daemon::project_root_env_test_lock();
+        let daemon_root =
+            std::env::temp_dir().join(format!("ns-rlr-daemon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&daemon_root);
+        std::fs::create_dir_all(daemon_root.join(".git")).unwrap();
+        let _root = crate::rebac::tests::EnvGuard::set(
+            "NEUROSTRATA_PROJECT_ROOT",
+            &daemon_root.to_string_lossy(),
+        );
+        rt.block_on(receipt_ledger_root_registry_row_patterns_p2_5_body(
+            &daemon_root,
+        ));
+        let _ = std::fs::remove_dir_all(&daemon_root);
+    }
+
+    async fn receipt_ledger_root_registry_row_patterns_p2_5_body(daemon_root: &std::path::Path) {
         fn mkroot(name: &str) -> std::path::PathBuf {
             let dir = std::env::temp_dir().join(format!("ns-rlr-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -19905,7 +19937,7 @@ exit 0
         let got = receipt_ledger_root(None, &store, "RLR_RELOC").await;
         assert_eq!(got, Some(root));
 
-        // inactive canonical (stored selector returns canonical; root still selected)
+        // inactive canonical: no active authority, so the daemon root is used
         let store = store_with_namespace("RLR_INACTIVE").await;
         let root = mkroot("inactive");
         let cid = crate::registry::registry_row_id("RLR_INACTIVE");
@@ -19923,7 +19955,7 @@ exit 0
             .await
             .unwrap();
         let got = receipt_ledger_root(None, &store, "RLR_INACTIVE").await;
-        assert_eq!(got, Some(root));
+        assert_eq!(got, Some(daemon_root.to_path_buf()));
 
         // ambiguous => warning, fallback/no panic
         let store = store_with_namespace("RLR_AMBIG").await;
@@ -20149,8 +20181,28 @@ exit 0
         assert!(!logs.contains("z-row,a-row"), "{logs}");
     }
 
-    #[tokio::test]
-    async fn record_graph_query_registry_row_patterns_p2_5() {
+    #[test]
+    fn record_graph_query_registry_row_patterns_p2_5() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _env = crate::daemon::project_root_env_test_lock();
+        let daemon_root =
+            std::env::temp_dir().join(format!("ns-rgq-daemon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&daemon_root);
+        std::fs::create_dir_all(daemon_root.join(".git")).unwrap();
+        let _root = crate::rebac::tests::EnvGuard::set(
+            "NEUROSTRATA_PROJECT_ROOT",
+            &daemon_root.to_string_lossy(),
+        );
+        rt.block_on(record_graph_query_registry_row_patterns_p2_5_body(
+            &daemon_root,
+        ));
+        let _ = std::fs::remove_dir_all(&daemon_root);
+    }
+
+    async fn record_graph_query_registry_row_patterns_p2_5_body(daemon_root: &std::path::Path) {
         // canonical-unmarked
         let store = store_with_namespace("RGQ_CANON").await;
         let cid = crate::registry::registry_row_id("RGQ_CANON");
@@ -20222,8 +20274,12 @@ exit 0
         assert!(!logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
         assert!(!logs.contains("registry read failed"), "{logs}");
 
-        // inactive canonical (stored selector returns canonical)
+        // inactive canonical: no active authority, so the daemon root is used
         let store = store_with_namespace("RGQ_INACTIVE").await;
+        let inactive_root =
+            std::env::temp_dir().join(format!("ns-rgq-inactive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&inactive_root);
+        std::fs::create_dir_all(&inactive_root).unwrap();
         let cid = crate::registry::registry_row_id("RGQ_INACTIVE");
         let canon = crate::traits::MemoryPayload {
             content: crate::registry::registry_content("RGQ_INACTIVE"),
@@ -20232,7 +20288,7 @@ exit 0
             agent_name: None,
             location: String::new(),
             location_lines: String::new(),
-            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":"/tmp/rgq-inactive","archived":true}),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":inactive_root.to_string_lossy(),"archived":true}),
         };
         store
             .upsert("RGQ_INACTIVE", &cid, vec![0.0; 4], canon)
@@ -20257,6 +20313,19 @@ exit 0
         let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
         assert!(!logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
         assert!(!logs.contains("registry read failed"), "{logs}");
+        assert!(
+            daemon_root
+                .join(".NeuroStrata/session_queries.json")
+                .exists(),
+            "the daemon root receives the lookup"
+        );
+        assert!(
+            !inactive_root
+                .join(".NeuroStrata/session_queries.json")
+                .exists(),
+            "an inactive canonical row must not supply the ledger root"
+        );
+        let _ = std::fs::remove_dir_all(&inactive_root);
 
         // ambiguous
         let store = store_with_namespace("RGQ_AMBIG").await;

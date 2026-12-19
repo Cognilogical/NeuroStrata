@@ -708,6 +708,12 @@ pub fn build_merged_registry_payload(
 /// Serializes every read-modify-write of a registry row in this process.
 /// A `tokio` mutex (guards are held across awaits) and not reentrant: a
 /// function that holds it must not call another function that takes it.
+///
+/// Non-CAS merge writers (domain slugs, project root, doctor state, insights)
+/// rely on this lock alone for their no-lost-update guarantee: a CAS
+/// fingerprint check detects a changed head, it does not serialize a
+/// read→mutate→commit against another writer. `concurrent_write_registry_is_serialized_no_lost_update_p3c`
+/// exercises the invariant.
 pub(crate) static REGISTRY_ROW_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// across awaits, so this is a `tokio` mutex). `None` on success; `Some(warning)`
 /// when the cache did not stick -- the write it belongs to has already been
@@ -2725,6 +2731,27 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(got.0, "m1");
 
+        // A qualifying canonical row wins even when two marked rows would
+        // otherwise be ambiguous: canonical identity is not a tie to break.
+        for mode in [
+            RegistryLookupMode::Active { now_ts: now },
+            RegistryLookupMode::Stored,
+        ] {
+            let got = select_registry_row(
+                ns,
+                &cid,
+                vec![
+                    ("a-row".to_string(), marked.clone()),
+                    (cid.clone(), canonical.clone()),
+                    ("z-row".to_string(), marked.clone()),
+                ],
+                mode,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(got.0, cid, "{mode:?}");
+        }
+
         // Unmarked arbitrary canonical content is not active-authority eligible,
         // but stored lookup accepts canonical regardless of shape/activity.
         let mut unmarked_arbitrary = canonical.clone();
@@ -2811,6 +2838,70 @@ pub(crate) mod tests {
             err,
             "ambiguous registry rows for namespace 'ns-reg-sel': multiple candidates (a-row, z-row)"
         );
+    }
+
+    #[tokio::test]
+    async fn marked_row_limit_keeps_headroom_for_the_canonical_row() {
+        // Ladybug lists `max(limit+1, 2)` rows because the canonical row is part
+        // of the marked set and can consume a slot. The test store must not
+        // truncate to `limit`, or it silently resolves an ambiguity production
+        // refuses: canonical inactive + two marked rows is ambiguous.
+        use crate::guard::testkit::MockStore;
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let ns = "ns-marked-limit";
+        let now = 1_800_000_000i64;
+        let cid = registry_row_id(ns);
+        let mut inactive_canonical = reg_payload(ns, reg_meta_v1(&["a"]));
+        inactive_canonical.metadata["archived"] = serde_json::json!(true);
+        store
+            .upsert(ns, &cid, vec![0.0; 4], inactive_canonical)
+            .await
+            .unwrap();
+        for id in ["z-row-a", "z-row-b"] {
+            store
+                .upsert(ns, id, vec![0.0; 4], reg_payload(ns, reg_meta_v1(&["b"])))
+                .await
+                .unwrap();
+        }
+        let err = find_active_registry_row(store.as_ref(), ns, now)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ambiguous registry rows"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn check_domain_governs_by_the_active_row_not_the_stored_canonical() {
+        // Disagreement shape: the stored canonical is archived and says
+        // `beta`; the active relocated row says `alpha`. Active authority
+        // governs, so alpha is registered and beta is not.
+        use crate::guard::testkit::MockStore;
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let ns = "ns-check-domain-active";
+        let cid = registry_row_id(ns);
+        let mut canonical = reg_payload(ns, reg_meta_v1(&["beta"]));
+        canonical.metadata["archived"] = serde_json::json!(true);
+        store
+            .upsert(ns, &cid, vec![0.0; 4], canonical)
+            .await
+            .unwrap();
+        store
+            .upsert(
+                ns,
+                "relocated-reg",
+                vec![0.0; 4],
+                reg_payload(ns, reg_meta_v1(&["alpha"])),
+            )
+            .await
+            .unwrap();
+        check_domain(&store, ns, &serde_json::json!("alpha"), false)
+            .await
+            .unwrap();
+        let err = check_domain(&store, ns, &serde_json::json!("beta"), false)
+            .await
+            .err()
+            .expect("beta is not registered");
+        assert!(err.contains("domain 'beta' is not registered"), "{err}");
     }
 
     #[test]

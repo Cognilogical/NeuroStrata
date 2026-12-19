@@ -458,7 +458,10 @@ impl VectorStore for MockStore {
             })
             .collect();
         out.sort_by(|a, b| a.id.cmp(&b.id));
-        out.truncate(limit);
+        // Same headroom as the Ladybug query: the canonical row is part of the
+        // marked set, so `limit` alone can hide a second marked row and turn an
+        // ambiguity into a silent pick.
+        out.truncate(limit.saturating_add(1).max(2));
         Ok(out)
     }
 
