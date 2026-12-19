@@ -30,17 +30,7 @@ pub struct LearningControlResult {
 }
 
 /// The local learning root: env override first, then the per-user data dir.
-pub fn default_learning_dir() -> std::path::PathBuf {
-    if let Ok(dir) = std::env::var("NEUROSTRATA_LEARNING_DIR") {
-        if !dir.trim().is_empty() {
-            return Path::new(&dir).to_path_buf();
-        }
-    }
-    dirs::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("neurostrata")
-        .join("learning")
-}
+pub use crate::laya::default_learning_dir;
 
 const STATUS_FILE: &str = "status.json";
 const MANIFEST_FILE: &str = "active_manifest.json";
@@ -185,13 +175,6 @@ fn persist_control(root: &Path, request: &LearningControlRequest) -> Result<(), 
 /// Apply a control action against the default learning root.
 pub fn apply_control(request: &LearningControlRequest) -> Result<LearningControlResult, String> {
     apply_control_at(&default_learning_dir(), request)
-}
-
-/// Promoted (active) model version from the default learning root's
-/// `active_manifest.json`. Production consumers (the Laya ONNX provider's
-/// gating decision) use it to check whether their verdicts may block a write.
-pub fn read_active_version() -> Option<String> {
-    load_manifest(&default_learning_dir()).active_version
 }
 
 /// Read the last recorded control request from `root/control.json`.

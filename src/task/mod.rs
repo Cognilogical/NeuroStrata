@@ -31402,6 +31402,10 @@ exit 0
         fn name(&self) -> &str {
             "always-duplicate"
         }
+
+        fn pair_feature_tokenizer(&self) -> Option<std::sync::Arc<tokenizers::Tokenizer>> {
+            None
+        }
     }
 
     /// Regression #620: a non-task memory carrying only a root-level RFC3339
