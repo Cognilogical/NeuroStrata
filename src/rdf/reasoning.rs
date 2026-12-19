@@ -712,6 +712,10 @@ pub struct DerivationCertificate {
     pub disjointness_violations: Vec<DerivationStep>,
     /// Deterministic SHA-256 digest over canonicalized profile + steps.
     pub certificate_sha256: String,
+    /// True when materialization stopped early under a bound; the certified
+    /// prefix is valid but incomplete and must not be presented as a full closure.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// Fail-closed outcome for `materialize_owl2_rl_with_proofs`.
@@ -770,8 +774,11 @@ impl std::error::Error for ReasoningMaterializeError {}
 
 /// Inferred triples plus the certificate that proves them. Returned only when
 /// every single inferred triple carries a reconstructed, kernel-checked proof.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MaterializationCertificate {
+    /// Skipped in serde: oxrdf::Triple has no serde impl; the certified
+    /// conclusions are available as `certificate.steps[*].conclusion` / nquads.
+    #[serde(skip)]
     pub inferred_triples: Vec<oxrdf::Triple>,
     pub certificate: DerivationCertificate,
     /// Named graph IRI that isolates inferred entailments from explicit asserts.
@@ -2539,17 +2546,18 @@ fn audit_cls_com_violations(g: &AuditGraph) -> Vec<DerivationStep> {
 
 /// Locked RDFS-profile allowlist (spec §4.2). `owl-universe`, `scm-eqp*` and
 /// every OWL-only rule are deliberately excluded.
+const RDFS_PROFILE_RULES: [Owl2RlRuleId; 7] = [
+    Owl2RlRuleId::PrpDom,
+    Owl2RlRuleId::PrpRng,
+    Owl2RlRuleId::PrpSpo1,
+    Owl2RlRuleId::CaxSco,
+    Owl2RlRuleId::RdfsScoTrans,
+    Owl2RlRuleId::ScmSpo,
+    Owl2RlRuleId::RdfsContainer,
+];
+
 fn is_rdfs_profile_rule(rule: &Owl2RlRuleId) -> bool {
-    matches!(
-        rule,
-        Owl2RlRuleId::PrpDom
-            | Owl2RlRuleId::PrpRng
-            | Owl2RlRuleId::PrpSpo1
-            | Owl2RlRuleId::CaxSco
-            | Owl2RlRuleId::RdfsScoTrans
-            | Owl2RlRuleId::ScmSpo
-            | Owl2RlRuleId::RdfsContainer
-    )
+    RDFS_PROFILE_RULES.contains(rule)
 }
 
 /// Whether the intermediate of a would-be `eq-trans` step sorts strictly
@@ -2584,9 +2592,14 @@ fn push_bounded_candidate(
     existing: &HashSet<String>,
     triple: oxrdf::Triple,
     remaining_budget: usize,
-    _max_inferred_triples: usize,
-    _inferred_len: usize,
 ) -> bool {
+    // Reflexive sameAs carries no information and feeds cyclic eq-rep proofs
+    // that fail schema verification.
+    if triple.predicate.as_str() == OWL_SAME_AS
+        && nt_subject(&triple.subject) == nt_term(&triple.object)
+    {
+        return true;
+    }
     let nt = nt_triple(&triple);
     if existing.contains(&nt) || out.contains_key(&nt) {
         return true;
@@ -2639,8 +2652,8 @@ fn same_as_post_pass(
     g: &AuditGraph,
     existing: &HashSet<String>,
     remaining_budget: usize,
-    max_inferred_triples: usize,
-    inferred_len: usize,
+    _max_inferred_triples: usize,
+    _inferred_len: usize,
     work: &mut usize,
 ) -> Result<(Vec<oxrdf::Triple>, bool), ReasoningMaterializeError> {
     let mut out: BTreeMap<String, oxrdf::Triple> = BTreeMap::new();
@@ -2709,8 +2722,6 @@ fn same_as_post_pass(
                             existing,
                             oxrdf::Triple::new(s.clone(), iri(OWL_SAME_AS), nb_to_term(o)),
                             remaining_budget,
-                            max_inferred_triples,
-                            inferred_len,
                         ) {
                             return Ok((out.into_values().collect(), true));
                         }
@@ -2773,8 +2784,6 @@ fn same_as_post_pass(
                             existing,
                             oxrdf::Triple::new(s.clone(), iri(OWL_SAME_AS), nb_to_term(o)),
                             remaining_budget,
-                            max_inferred_triples,
-                            inferred_len,
                         ) {
                             return Ok((out.into_values().collect(), true));
                         }
@@ -2824,8 +2833,8 @@ fn equality_closure_post_pass(
     g: &AuditGraph,
     existing: &HashSet<String>,
     remaining_budget: usize,
-    max_inferred_triples: usize,
-    inferred_len: usize,
+    _max_inferred_triples: usize,
+    _inferred_len: usize,
     work: &mut usize,
 ) -> Result<(Vec<oxrdf::Triple>, bool), ReasoningMaterializeError> {
     let mut out: BTreeMap<String, oxrdf::Triple> = BTreeMap::new();
@@ -2923,14 +2932,7 @@ fn equality_closure_post_pass(
                     // Work cap, not a caller budget: truncate, never error.
                     return Ok((out.into_values().collect(), true));
                 }
-                if !push_bounded_candidate(
-                    &mut out,
-                    existing,
-                    triple,
-                    remaining_budget,
-                    max_inferred_triples,
-                    inferred_len,
-                ) {
+                if !push_bounded_candidate(&mut out, existing, triple, remaining_budget) {
                     return Ok((out.into_values().collect(), true));
                 }
             }
@@ -2957,18 +2959,11 @@ fn equality_closure_post_pass(
                         // Reflexive sameAs carries no information and only
                         // feeds cyclic equality proofs.
                         let reflexive_same_as = triple.predicate.as_str() == OWL_SAME_AS
-                            && nb_to_term(&triple.subject) == triple.object;
+                            && nt_subject(&triple.subject) == nt_term(&triple.object);
                         if reflexive_same_as {
                             return true;
                         }
-                        push_bounded_candidate(
-                            out,
-                            existing,
-                            triple,
-                            remaining_budget,
-                            max_inferred_triples,
-                            inferred_len,
-                        )
+                        push_bounded_candidate(out, existing, triple, remaining_budget)
                     };
                     // eq-rep-s
                     let subject_triples: Vec<oxrdf::Triple> =
@@ -4361,6 +4356,7 @@ impl ReasoningAdapter {
             steps,
             disjointness_violations: violations,
             certificate_sha256,
+            truncated,
         };
         verify_persisted_certificate(&certificate, &inferred, base_triples)?;
 
@@ -7846,7 +7842,8 @@ mod tests {
             (base, conclusion)
         }
 
-        let (base256, concl256) = build_chain(MAX_PRP_SPO2_CHAIN_DEPTH);
+        assert_eq!(MAX_PRP_SPO2_CHAIN_DEPTH, 256, "boundary constant");
+        let (base256, concl256) = build_chain(256);
         let out256 = ReasoningAdapter::new()
             .materialize_owl2_rl_with_proofs(&base256, "test/ns", 200_000, ReasoningProfile::OwlRl)
             .expect("256-hop chain should materialize");
@@ -7859,7 +7856,7 @@ mod tests {
             "256-hop prp-spo2 conclusion must be inferred"
         );
 
-        let (base257, concl257) = build_chain(MAX_PRP_SPO2_CHAIN_DEPTH + 1);
+        let (base257, concl257) = build_chain(257);
         let err257 = ReasoningAdapter::new()
             .materialize_owl2_rl_with_proofs(&base257, "test/ns", 200_000, ReasoningProfile::OwlRl)
             .expect_err("257-hop chain exceeds audit depth cap and must fail closed");
@@ -7876,27 +7873,61 @@ mod tests {
     }
 
     #[test]
+    fn derivation_certificate_truncated_field_round_trips_via_serde() {
+        // F0032: truncated must be persisted in the certificate.
+        let cert = DerivationCertificate {
+            namespace: "test/ns".to_string(),
+            profile: ReasoningProfile::OwlRl,
+            base_triple_count: 1,
+            inferred_triple_count: 0,
+            steps: vec![],
+            disjointness_violations: vec![],
+            certificate_sha256: "abc".to_string(),
+            truncated: true,
+        };
+        let json = serde_json::to_string(&cert).expect("serialize");
+        assert!(json.contains("\"truncated\":true"));
+        let back: DerivationCertificate = serde_json::from_str(&json).expect("deserialize");
+        assert!(back.truncated);
+        // Backward compat: missing truncated defaults to false.
+        let legacy = r#"{"namespace":"test/ns","profile":"owl-rl","base_triple_count":1,"inferred_triple_count":0,"steps":[],"disjointness_violations":[],"certificate_sha256":"abc"}"#;
+        let back2: DerivationCertificate =
+            serde_json::from_str(legacy).expect("legacy deserialize");
+        assert!(!back2.truncated);
+    }
+
+    #[test]
     fn topo_order_steps_cycle_fallback_is_deterministic() {
-        // #694: cycle fallback appends unreachable remainder deterministically.
+        // #694/#718 F0046: cycle fallback deterministic across all 6 permutations.
         let base_nt: HashSet<String> = HashSet::new();
         let mk = |conclusion: &str, premises: &[&str]| DerivationStep {
             rule: Owl2RlRuleId::EqTrans,
             premises: premises.iter().map(|s| s.to_string()).collect(),
             conclusion: conclusion.to_string(),
         };
-        // 2-cycle plus a dependent step: no step is ready, so fallback ordering applies.
-        let steps = vec![
-            mk("http://ex.org/c", &["http://ex.org/a"]),
-            mk("http://ex.org/a", &["http://ex.org/b"]),
-            mk("http://ex.org/b", &["http://ex.org/a"]),
+        let s0 = mk("http://ex.org/c", &["http://ex.org/a"]);
+        let s1 = mk("http://ex.org/a", &["http://ex.org/b"]);
+        let s2 = mk("http://ex.org/b", &["http://ex.org/a"]);
+        let expected = vec!["http://ex.org/a", "http://ex.org/b", "http://ex.org/c"];
+        let perms: Vec<[usize; 3]> = vec![
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
         ];
-        let ordered = topo_order_steps(steps, &base_nt).expect("cycle fallback must not error");
-        let conclusions: Vec<&str> = ordered.iter().map(|s| s.conclusion.as_str()).collect();
-        // grounded=0 for all; deterministic fallback: grounded desc, conclusion, premises.
-        assert_eq!(
-            conclusions,
-            vec!["http://ex.org/a", "http://ex.org/b", "http://ex.org/c"]
-        );
+        let all = vec![s0, s1, s2];
+        for p in perms {
+            let steps = vec![all[p[0]].clone(), all[p[1]].clone(), all[p[2]].clone()];
+            let ordered = topo_order_steps(steps, &base_nt).expect("cycle fallback must not error");
+            let conclusions: Vec<&str> = ordered.iter().map(|s| s.conclusion.as_str()).collect();
+            assert_eq!(
+                conclusions, expected,
+                "permutation {:?} produced different order",
+                p
+            );
+        }
     }
 
     #[test]
