@@ -27,6 +27,7 @@ use crate::formal_kernel::{
     evaluate_claim_decision, KernelClaimDecision, KernelClaimState, KernelHolderRelation,
 };
 use crate::judgment::DeduplicationChecker;
+
 use crate::store::LadybugStore;
 use crate::traits::{Embedder, GraphRead, MemoryPayload, SearchResult, VectorStore};
 use intake::undisposed_high_confidence_obligations;
@@ -1506,6 +1507,51 @@ async fn load_task(
         )),
         Err(e) => Err(format!("Failed to read task '{}': {}", id, e)),
     }
+}
+
+/// The task row a caller's id addresses, read without its vector.
+///
+/// Read-only handlers (`task_get`) never write the row back, so the vector
+/// [`load_task`] carries for save paths is dead weight for them. The
+/// task-ledger port answers the payload directly when the store exposes one;
+/// a store without a ledger keeps the ordinary row read. Spellings are tried
+/// in [`crate::server::lookup_effective_row`]'s order: the canonical id this
+/// namespace writes first, then the raw id an older release stored.
+async fn load_task_for_read(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    id: &str,
+) -> Result<(String, MemoryPayload), String> {
+    let canonical = crate::domain::canonicalize_id_for_namespace(id, namespace)
+        .unwrap_or_else(|_| id.to_string());
+    let mut spellings = vec![canonical.clone()];
+    if canonical != id {
+        spellings.push(id.to_string());
+    }
+    for spelling in spellings {
+        let found = match store.task_store() {
+            Some(tasks) => tasks.load_task_row(namespace, &spelling).await,
+            None => store
+                .get(namespace, &spelling)
+                .await
+                .map(|opt| opt.map(|(_, payload)| payload)),
+        }
+        .map_err(|e| format!("Failed to read task '{}': {}", id, e))?;
+        let Some(payload) = found else { continue };
+        if payload.memory_type != "task" {
+            return Err(format!(
+                "ERROR: '{}' is a {} memory, not a task. Task tools only act on memory_type 'task' rows.",
+                spelling, payload.memory_type
+            ));
+        }
+        return Ok((spelling, payload));
+    }
+    Err(format!(
+        "ERROR: no task with id '{}' in namespace '{}'. List the work with neurostrata_task_list; ids look like '{}-xxxx'.",
+        id,
+        namespace,
+        ns_key(namespace)
+    ))
 }
 
 async fn save_task(
@@ -4717,21 +4763,26 @@ fn same_checkout(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
-/// The cached `project_root` of `namespace`, or `None`.
+/// The cached `project_root` of `namespace`, or `Ok(None)` when no active
+/// registry row names a root. Ambiguous/read errors are propagated (P2-4) and
+/// the lookup uses active-row authority so an archived canonical row does not
+/// win over an active relocated/marked row (P2-1).
 async fn registry_project_root(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-) -> Option<std::path::PathBuf> {
-    let rid = crate::registry::registry_row_id(namespace);
-    match store.get(namespace, &rid).await {
-        Ok(Some((_, reg_p))) => reg_p
+) -> anyhow::Result<Option<std::path::PathBuf>> {
+    let now_ts = chrono::Utc::now().timestamp();
+    let row = crate::registry::find_active_registry_row(store.as_ref(), namespace, now_ts)
+        .await
+        .map_err(|e| crate::registry::sanitize_registry_error(namespace, e))?;
+    Ok(row.and_then(|(_, _, reg_p)| {
+        reg_p
             .metadata
             .get("project_root")
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
-            .map(std::path::PathBuf::from),
-        _ => None,
-    }
+            .map(std::path::PathBuf::from)
+    }))
 }
 
 /// The root a write from `args` may use: the caller's explicit folder (through
@@ -4743,16 +4794,16 @@ async fn session_root_for_write(
     namespace: &str,
     explicit_root: Option<&std::path::Path>,
     registry_root: Option<&std::path::Path>,
-) -> Option<std::path::PathBuf> {
+) -> anyhow::Result<Option<std::path::PathBuf>> {
     match explicit_root {
         Some(exp) => {
-            let (_, scope) = resolve_task_scope(args, store, namespace).await;
-            scope
+            let (_, scope) = resolve_task_scope(args, store, namespace).await?;
+            Ok(scope
                 .worktree
                 .map(std::path::PathBuf::from)
-                .or_else(|| Some(resolve_session_root_dir(exp)))
+                .or_else(|| Some(resolve_session_root_dir(exp))))
         }
-        None => registry_root.map(std::path::Path::to_path_buf),
+        None => Ok(registry_root.map(std::path::Path::to_path_buf)),
     }
 }
 
@@ -4909,7 +4960,13 @@ pub(crate) async fn refresh_active_session_file(
     // Read the registry root before taking the file lock: a slow store must
     // not extend the lock's hold, and the root is needed for the cross-checkout
     // guard below.
-    let registry_root = registry_project_root(store, namespace).await;
+    let registry_root = match registry_project_root(store, namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(namespace = %namespace, error = %e, "refusing session-file refresh: registry root ambiguous/unreadable");
+            return;
+        }
+    };
     // The per-session entries are checked before the lock for the same
     // reason: one row read per entry, none under it (#517). An entry whose
     // task is re-claimed between the scan and the write is re-added by the
@@ -5084,7 +5141,13 @@ async fn refresh_handoff_after_note(
     task: &Task,
     roots: &[std::path::PathBuf],
 ) {
-    let registry_root = registry_project_root(store, namespace).await;
+    let registry_root = match registry_project_root(store, namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(namespace = %namespace, task_id = %task.id, error = %e, "refusing handoff refresh: registry root ambiguous/unreadable");
+            return;
+        }
+    };
     let homes = session_home_dirs();
     let mut seen = HashSet::new();
     let roots: Vec<&std::path::PathBuf> = roots
@@ -5299,16 +5362,24 @@ pub(crate) async fn clear_finished_task_from_session_file(
     task_id: &str,
     roots: &[std::path::PathBuf],
 ) {
-    let rid = crate::registry::registry_row_id(namespace);
-    let registry_root = match store.get(namespace, &rid).await {
-        Ok(Some((_, registry))) => registry
-            .metadata
-            .get("project_root")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(std::path::PathBuf::from),
-        _ => None,
-    };
+    let registry_root =
+        match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
+            Ok(Some((_, _, registry))) => registry
+                .metadata
+                .get("project_root")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from),
+            Ok(None) => None,
+            Err(e) => {
+                tracing::warn!(
+                    namespace = %namespace,
+                    error = %crate::registry::registry_error_message(namespace, &e),
+                    "clear_finished_task_from_session_file: registry read failed"
+                );
+                None
+            }
+        };
     let mut seen = HashSet::new();
     let roots: Vec<&std::path::PathBuf> = roots
         .iter()
@@ -5922,17 +5993,17 @@ pub async fn build_task_graph_context_with_delivery(
                 break;
             }
             match lb
-                .related(
+                .related(crate::traits::RelatedRequest {
                     namespace,
                     seed,
-                    &relations,
-                    crate::graph_read::related::Direction::Both,
-                    1,
-                    &[],
-                    MAX_RELATED_EDGES,
-                    None,
-                    &policy,
-                )
+                    relations: &relations,
+                    direction: crate::graph_read::related::Direction::Both,
+                    max_hops: 1,
+                    memory_types: &[],
+                    limit: MAX_RELATED_EDGES,
+                    cursor: None,
+                    cross_namespace: &policy,
+                })
                 .await
             {
                 Ok(res) => {
@@ -6413,17 +6484,17 @@ async fn synthesize_conceptual_bridges(
         let seed_location = item.get("location").and_then(|v| v.as_str()).unwrap_or("");
         let seed_tokens = feature_tokens(seed_metadata, seed_location);
         if let Ok(result) = ladybug
-            .related(
+            .related(crate::traits::RelatedRequest {
                 namespace,
-                &seed_id,
-                &relations,
-                crate::graph_read::related::Direction::Both,
-                2,
-                &[],
-                50,
-                None,
-                &policy,
-            )
+                seed: &seed_id,
+                relations: &relations,
+                direction: crate::graph_read::related::Direction::Both,
+                max_hops: 2,
+                memory_types: &[],
+                limit: 50,
+                cursor: None,
+                cross_namespace: &policy,
+            })
             .await
         {
             // hop1_ids: the via nodes reached from the seed (frontier depth 0).
@@ -6802,8 +6873,14 @@ pub(crate) async fn receipt_ledger_root(
         return None;
     }
     let ns = crate::server::resolve_namespace(store, namespace).await;
-    if let Ok(Some((_, registry))) = store.get(&ns, &crate::registry::registry_row_id(&ns)).await {
-        if crate::registry::is_registry_row(&registry.metadata) {
+    match crate::registry::find_active_registry_row(
+        store.as_ref(),
+        &ns,
+        chrono::Utc::now().timestamp(),
+    )
+    .await
+    {
+        Ok(Some((_, _, registry))) => {
             if let Some(p) = registry
                 .metadata
                 .get("project_root")
@@ -6814,6 +6891,14 @@ pub(crate) async fn receipt_ledger_root(
                     return Some(root);
                 }
             }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(
+                namespace = %ns,
+                error = %crate::registry::registry_error_message(&ns, &e),
+                "receipt_ledger_root: registry read failed"
+            );
         }
     }
     if let Ok(dirs) = store.list(&ns, None, Some("directory")).await {
@@ -6966,10 +7051,14 @@ async fn record_graph_query_inner(
         }
     }
     if project_root.is_none() && !hint_under_home {
-        if let Ok(Some((_, registry))) =
-            store.get(&ns, &crate::registry::registry_row_id(&ns)).await
+        match crate::registry::find_active_registry_row(
+            store.as_ref(),
+            &ns,
+            chrono::Utc::now().timestamp(),
+        )
+        .await
         {
-            if crate::registry::is_registry_row(&registry.metadata) {
+            Ok(Some((_, _, registry))) => {
                 if let Some(p) = registry
                     .metadata
                     .get("project_root")
@@ -6977,6 +7066,14 @@ async fn record_graph_query_inner(
                 {
                     project_root = Some(p.to_string());
                 }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(
+                    namespace = %ns,
+                    error = %crate::registry::registry_error_message(&ns, &e),
+                    "record_graph_query: registry read failed"
+                );
             }
         }
     }
@@ -7889,19 +7986,9 @@ async fn resolve_task_scope(
     args: &Value,
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-) -> (std::path::PathBuf, gate::GateScope) {
+) -> anyhow::Result<(std::path::PathBuf, gate::GateScope)> {
     let explicit_root = explicit_root_arg(args).map(std::path::PathBuf::from);
-    let rid = crate::registry::registry_row_id(namespace);
-    let registry_root = if let Ok(Some((_, reg_p))) = store.get(namespace, &rid).await {
-        reg_p
-            .metadata
-            .get("project_root")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(std::path::PathBuf::from)
-    } else {
-        None
-    };
+    let registry_root = registry_project_root(store, namespace).await?;
     let daemon_root = crate::daemon::resolve_project_root();
 
     let mut candidates = Vec::new();
@@ -7944,7 +8031,7 @@ async fn resolve_task_scope(
             scope.worktree = Some(canonical);
         }
     }
-    (chosen_root, scope)
+    Ok((chosen_root, scope))
 }
 
 /// What [`claim_into`] did with a claim.
@@ -8333,7 +8420,14 @@ async fn judged_scope(
     namespace: &str,
     surface: &str,
 ) -> Result<(std::path::PathBuf, gate::GateScope), String> {
-    let (root, scope) = resolve_task_scope(args, store, namespace).await;
+    let (root, scope) = resolve_task_scope(args, store, namespace)
+        .await
+        .map_err(|e| {
+            format!(
+                "ERROR: could not resolve task scope: {}",
+                crate::registry::registry_error_message(namespace, &e)
+            )
+        })?;
     match scan_resolved_scope(&scope, surface) {
         Some(rejection) => Err(rejection),
         None => Ok((root, scope)),
@@ -8615,7 +8709,14 @@ pub async fn task_claim_with_delivery(
             // must be restored so this session's context lookup resolves
             // to its own task.
             let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
-            let registry_root = registry_project_root(&store, &namespace).await;
+            let registry_root = match registry_project_root(&store, &namespace).await {
+                Ok(r) => r,
+                Err(e) => {
+                    return format!(
+                        "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
+                    );
+                }
+            };
             let session_root = if let Some(ref exp) = explicit_root {
                 scope
                     .worktree
@@ -8724,7 +8825,14 @@ pub async fn task_claim_with_delivery(
     // registry project_root. Never fall back to daemon_root here -- a worktree
     // caller without a registry root must not write into the daemon checkout.
     let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
-    let registry_root = registry_project_root(&store, &namespace).await;
+    let registry_root = match registry_project_root(&store, &namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            return format!(
+                "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
+            );
+        }
+    };
     let session_root = if let Some(ref exp) = explicit_root {
         scope
             .worktree
@@ -9430,15 +9538,30 @@ pub async fn handle_task_update(
         clear_finished_task_from_session_file(&store, &namespace, &id, &session_roots).await;
     } else if should_refresh {
         let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
-        let registry_root = registry_project_root(&store, &namespace).await;
-        let session_root = session_root_for_write(
+        let registry_root = match registry_project_root(&store, &namespace).await {
+            Ok(r) => r,
+            Err(e) => {
+                return format!(
+                    "BLOCKED (Registry Ambiguity): task_update refuses because the namespace registry root is ambiguous/unreadable: {e}"
+                );
+            }
+        };
+        let session_root = match session_root_for_write(
             &args,
             &store,
             &namespace,
             explicit_root.as_deref(),
             registry_root.as_deref(),
         )
-        .await;
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return format!(
+                    "BLOCKED (Registry Ambiguity): task_update refuses because the task scope is ambiguous/unreadable: {e}"
+                );
+            }
+        };
         if let Some(root) = session_root {
             let denied = session_root_denied(
                 &root,
@@ -9628,12 +9751,11 @@ pub async fn task_get_with_delivery(
         .get("include_history")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let task = match load_task(&store, &namespace, &id).await {
-        Ok((task, _)) => task,
+    let (id, payload) = match load_task_for_read(&store, &namespace, &id).await {
+        Ok(row) => row,
         Err(e) => return e,
     };
-    let id = task.id.clone();
-    let mut summary = task_summary(&task.id, &task.payload, true);
+    let mut summary = task_summary(&id, &payload, true);
     let notes = summary
         .get("history")
         .and_then(|h| h.as_array())
@@ -9648,12 +9770,9 @@ pub async fn task_get_with_delivery(
         }
         obj.insert("history_count".to_string(), json!(notes.len()));
     }
-    let retired = gate::is_retired(&task.payload.metadata, chrono::Utc::now().timestamp());
-    label_history_row(&mut summary, &task.payload, retired);
-    let lease = claim::view_of(
-        task.payload.metadata.get("task"),
-        chrono::Utc::now().timestamp(),
-    );
+    let retired = gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp());
+    label_history_row(&mut summary, &payload, retired);
+    let lease = claim::view_of(payload.metadata.get("task"), chrono::Utc::now().timestamp());
     let mut reply = json!({ "id": id, "namespace": namespace, "task": summary, "claim": lease });
     add_task_decisions(&mut reply, &store, &namespace, &id).await;
     add_related_rulings(&mut reply, &store, &namespace, &id).await;
@@ -9727,8 +9846,22 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
 
     // Task rows only: the listing and the blocker statuses both read tasks and
     // nothing else, and listing the whole namespace grew the daemon ~100 MB per
-    // call.
-    let memories = match store.list(&namespace, None, Some("task")).await {
+    // call. The task-ledger port performs exactly that read when the store
+    // exposes one; a store without a ledger keeps the typed list.
+    let listed: Result<Vec<SearchResult>, _> = match store.task_store() {
+        Some(tasks) => tasks.list_task_rows(&namespace).await.map(|rows| {
+            rows.into_iter()
+                .map(|row| SearchResult {
+                    id: row.id,
+                    score: 0.0,
+                    payload: row.payload,
+                    evidence: None,
+                })
+                .collect()
+        }),
+        None => store.list(&namespace, None, Some("task")).await,
+    };
+    let memories = match listed {
         Ok(m) => m,
         Err(e) => {
             return format!(
@@ -9871,24 +10004,36 @@ async fn build_registry_write(
     )>,
     String,
 > {
-    let rid = crate::registry::registry_row_id(namespace);
-    let (existing_vec, mut payload, original_payload) = match store.get(namespace, &rid).await {
-        Ok(Some((v, p))) => (Some(v), p.clone(), Some(p)),
-        Ok(None) => (
-            None,
-            MemoryPayload {
-                content: format!("Domain registry for {namespace}"),
-                user_id: "system".to_string(),
-                memory_type: "domain_registry".to_string(),
-                agent_name: None,
-                location: String::new(),
-                location_lines: String::new(),
-                metadata: json!({"domain_registry": {"domains": []}}),
-            },
-            None,
-        ),
-        Err(e) => return Err(format!("ERROR: could not read the domain registry: {}", e)),
-    };
+    let (rid, existing_vec, mut payload, original_payload) =
+        match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
+            Ok(Some((id, vector, payload))) => (id, Some(vector), payload.clone(), Some(payload)),
+            Ok(None) => (
+                crate::registry::registry_row_id(namespace),
+                None,
+                MemoryPayload {
+                    // P3(g) (review 6411890765, explicit): absent-row bootstrap
+                    // intentionally uses memory_type "fact" +
+                    // registry_content(namespace) as the canonical registry shape.
+                    // It must NOT change to "domain_registry" / change-type: that
+                    // would create a competing type identity for the same concept.
+                    // Pinned by build_registry_write_absent_uses_absent_or_inactive_head.
+                    content: crate::registry::registry_content(namespace),
+                    user_id: "system".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"domain_registry": {"domains": []}}),
+                },
+                None,
+            ),
+            Err(e) => {
+                return Err(format!(
+                    "ERROR: could not read the domain registry: {}",
+                    crate::registry::registry_error_message(namespace, &e)
+                ))
+            }
+        };
     // Merge into the existing structured entries so a v2 registry keeps its
     // parents/aliases/concept IRIs (a v1 string registry is promoted the same
     // way `registry::write_registry_locked` promotes it).
@@ -9944,10 +10089,10 @@ async fn build_registry_write(
             .await
             .map_err(|_| "Failed to generate embedding.".to_string())?
     };
-    let expected_head = if let Some(original) = original_payload {
+    let expected_head = if let Some(original) = original_payload.as_ref() {
         crate::rdf::action::ExpectedHead::RowFingerprint {
             row_id: rid.clone(),
-            expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(Some(&original), 0),
+            expected_fingerprint: crate::rdf::scenario::fingerprint_stored_row(original),
         }
     } else {
         crate::rdf::action::ExpectedHead::AbsentOrInactive {
@@ -10871,7 +11016,26 @@ pub async fn handle_task_complete(
     }
 
     if !edge && resolution != "wont_do" {
-        return Err(blocked_message(&id));
+        // Lock 2: the snapshot above predates this completion's own writes, so
+        // a concurrent extraction could have landed after it. Before refusing a
+        // snapshot miss, confirm the live direct extraction count through the
+        // task ledger; a store without a ledger answers 0 here and relies on the
+        // fresh snapshot below. Because that count is direct-only, a zero direct
+        // count still gets the opening gate's lineage-aware check against fresh
+        // rows before the refusal stands.
+        let extracted = match store.task_store() {
+            Some(tasks) => tasks
+                .count_extracted_memories_for_task(&namespace, &id)
+                .await
+                .map_err(|e| format!("Failed to verify extracted memories for '{}': {}", id, e))?,
+            None => 0,
+        };
+        if extracted == 0 {
+            let fresh = list_now().await?;
+            if !gate::extraction_exists(&fresh, &id, chrono::Utc::now().timestamp()) {
+                return Err(blocked_message(&id));
+            }
+        }
     }
 
     // Emit site 3. "The task gave way to the lesson" -- the same `Superseded`
@@ -11752,9 +11916,8 @@ pub async fn handle_task_validate(args: Value, store: Arc<dyn VectorStore>) -> S
             );
         }
         // Enrichment state surface (F12/F14/F24), warn-first.
-        let rid = crate::registry::registry_row_id(&namespace);
-        match crate::traits::VectorStore::get(ls, &namespace, &rid).await {
-            Ok(Some((_, reg_payload))) => {
+        match crate::registry::find_stored_registry_row(ls, &namespace).await {
+            Ok(Some((_, _, reg_payload))) => {
                 let es = crate::registry::enrichment_state(&reg_payload.metadata);
                 if let Some(obj) = json.as_object_mut() {
                     obj.insert("enrichment_state".to_string(), es.clone());
@@ -11770,7 +11933,11 @@ pub async fn handle_task_validate(args: Value, store: Arc<dyn VectorStore>) -> S
             }
             Ok(None) => {}
             Err(e) => {
-                tracing::warn!("enrichment registry get failed for '{namespace}:{rid}': {e}");
+                tracing::warn!(
+                    namespace = %namespace,
+                    error = %crate::registry::registry_error_message(&namespace, &e),
+                    "task status: registry read failed"
+                );
             }
         }
     }
@@ -18932,6 +19099,13 @@ exit 0
             self.inner.checkpoint().await
         }
 
+        async fn list_marked_registry_rows(
+            &self,
+            namespace: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list_marked_registry_rows(namespace, limit).await
+        }
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
@@ -19672,6 +19846,951 @@ exit 0
         });
     }
 
+    #[derive(Clone)]
+    struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    struct LogWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            LogWriter(self.0.clone())
+        }
+    }
+    fn capture_logs() -> (LogBuf, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        (LogBuf(buf.clone()), buf)
+    }
+
+    #[test]
+    fn receipt_ledger_root_registry_row_patterns_p2_5() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _env = crate::daemon::project_root_env_test_lock();
+        let daemon_root =
+            std::env::temp_dir().join(format!("ns-rlr-daemon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&daemon_root);
+        std::fs::create_dir_all(daemon_root.join(".git")).unwrap();
+        let _root = crate::rebac::tests::EnvGuard::set(
+            "NEUROSTRATA_PROJECT_ROOT",
+            &daemon_root.to_string_lossy(),
+        );
+        rt.block_on(receipt_ledger_root_registry_row_patterns_p2_5_body(
+            &daemon_root,
+        ));
+        let _ = std::fs::remove_dir_all(&daemon_root);
+    }
+
+    async fn receipt_ledger_root_registry_row_patterns_p2_5_body(daemon_root: &std::path::Path) {
+        fn mkroot(name: &str) -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!("ns-rlr-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            dir
+        }
+        // canonical-unmarked
+        let store = store_with_namespace("RLR_CANON").await;
+        let root = mkroot("canon");
+        let cid = crate::registry::registry_row_id("RLR_CANON");
+        let canon = crate::traits::MemoryPayload {
+            content: crate::registry::registry_content("RLR_CANON"),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":root.to_string_lossy()}),
+        };
+        store
+            .upsert("RLR_CANON", &cid, vec![0.0; 4], canon)
+            .await
+            .unwrap();
+        let got = receipt_ledger_root(None, &store, "RLR_CANON").await;
+        assert_eq!(got, Some(root));
+
+        // relocated-marked
+        let store = store_with_namespace("RLR_RELOC").await;
+        let root = mkroot("reloc");
+        let relocated = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "domain_registry".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":root.to_string_lossy()}),
+        };
+        store
+            .upsert("RLR_RELOC", "relocated-reg", vec![0.0; 4], relocated)
+            .await
+            .unwrap();
+        let got = receipt_ledger_root(None, &store, "RLR_RELOC").await;
+        assert_eq!(got, Some(root));
+
+        // inactive canonical: no active authority, so the daemon root is used
+        let store = store_with_namespace("RLR_INACTIVE").await;
+        let root = mkroot("inactive");
+        let cid = crate::registry::registry_row_id("RLR_INACTIVE");
+        let canon = crate::traits::MemoryPayload {
+            content: crate::registry::registry_content("RLR_INACTIVE"),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":root.to_string_lossy(),"archived":true}),
+        };
+        store
+            .upsert("RLR_INACTIVE", &cid, vec![0.0; 4], canon)
+            .await
+            .unwrap();
+        let got = receipt_ledger_root(None, &store, "RLR_INACTIVE").await;
+        assert_eq!(got, Some(daemon_root.to_path_buf()));
+
+        // ambiguous => warning, fallback/no panic
+        let store = store_with_namespace("RLR_AMBIG").await;
+        let p = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        };
+        store
+            .upsert("RLR_AMBIG", "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store
+            .upsert("RLR_AMBIG", "a-row", vec![0.0; 4], p)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        let _got = receipt_ledger_root(None, &store, "RLR_AMBIG").await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("z-row,a-row"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn receipt_ledger_root_ambiguous_registry_falls_back_without_panic() {
+        let store = store_with_namespace("RLR").await;
+        let p = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        };
+        let store2: Arc<dyn VectorStore> = store.clone();
+        store2
+            .upsert("RLR", "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store2
+            .upsert("RLR", "a-row", vec![0.0; 4], p)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        let _got = receipt_ledger_root(None, &store, "RLR").await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("z-row,a-row"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn clear_finished_task_from_session_file_registry_row_patterns_p2_5() {
+        // canonical-unmarked (stored selector returns canonical row)
+        let store = store_with_namespace("CLR_CANON").await;
+        let cid = crate::registry::registry_row_id("CLR_CANON");
+        let canon = crate::traits::MemoryPayload {
+            content: crate::registry::registry_content("CLR_CANON"),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":"/tmp/clr-canon"}),
+        };
+        store
+            .upsert("CLR_CANON", &cid, vec![0.0; 4], canon)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        clear_finished_task_from_session_file(&store, "CLR_CANON", "t1", &[]).await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(!logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("registry read failed"), "{logs}");
+
+        // relocated-marked
+        let store = store_with_namespace("CLR_RELOC").await;
+        let relocated = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "domain_registry".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":"/tmp/clr-reloc"}),
+        };
+        store
+            .upsert("CLR_RELOC", "relocated-reg", vec![0.0; 4], relocated)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        clear_finished_task_from_session_file(&store, "CLR_RELOC", "t1", &[]).await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(!logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("registry read failed"), "{logs}");
+
+        // inactive canonical (stored selector still returns canonical row; no warning/panic)
+        let store = store_with_namespace("CLR_INACTIVE").await;
+        let cid = crate::registry::registry_row_id("CLR_INACTIVE");
+        let canon = crate::traits::MemoryPayload {
+            content: crate::registry::registry_content("CLR_INACTIVE"),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":"/tmp/clr-inactive","archived":true}),
+        };
+        store
+            .upsert("CLR_INACTIVE", &cid, vec![0.0; 4], canon)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        clear_finished_task_from_session_file(&store, "CLR_INACTIVE", "t1", &[]).await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(!logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("registry read failed"), "{logs}");
+
+        // ambiguous => classified warning, no panic, no raw ids
+        let store = store_with_namespace("CLR_AMBIG").await;
+        let p = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        };
+        store
+            .upsert("CLR_AMBIG", "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store
+            .upsert("CLR_AMBIG", "a-row", vec![0.0; 4], p)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        clear_finished_task_from_session_file(&store, "CLR_AMBIG", "t1", &[]).await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("z-row,a-row"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn clear_finished_task_from_session_file_ambiguous_registry_warns() {
+        let store = store_with_namespace("CLR").await;
+        let p = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        };
+        let store2: Arc<dyn VectorStore> = store.clone();
+        store2
+            .upsert("CLR", "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store2
+            .upsert("CLR", "a-row", vec![0.0; 4], p)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        clear_finished_task_from_session_file(&store, "CLR", "t1", &[]).await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("z-row,a-row"), "{logs}");
+    }
+
+    #[test]
+    fn record_graph_query_registry_row_patterns_p2_5() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _env = crate::daemon::project_root_env_test_lock();
+        let daemon_root =
+            std::env::temp_dir().join(format!("ns-rgq-daemon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&daemon_root);
+        std::fs::create_dir_all(daemon_root.join(".git")).unwrap();
+        let _root = crate::rebac::tests::EnvGuard::set(
+            "NEUROSTRATA_PROJECT_ROOT",
+            &daemon_root.to_string_lossy(),
+        );
+        rt.block_on(record_graph_query_registry_row_patterns_p2_5_body(
+            &daemon_root,
+        ));
+        let _ = std::fs::remove_dir_all(&daemon_root);
+    }
+
+    async fn record_graph_query_registry_row_patterns_p2_5_body(daemon_root: &std::path::Path) {
+        // canonical-unmarked
+        let store = store_with_namespace("RGQ_CANON").await;
+        let cid = crate::registry::registry_row_id("RGQ_CANON");
+        let canon = crate::traits::MemoryPayload {
+            content: crate::registry::registry_content("RGQ_CANON"),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":"/tmp/rgq-canon"}),
+        };
+        store
+            .upsert("RGQ_CANON", &cid, vec![0.0; 4], canon)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        record_graph_query_with_root(
+            &store,
+            "RGQ_CANON",
+            "neurostrata_memories_for_file",
+            "src/main.rs",
+            None,
+        )
+        .await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(!logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("registry read failed"), "{logs}");
+
+        // relocated-marked
+        let store = store_with_namespace("RGQ_RELOC").await;
+        let relocated = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "domain_registry".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":"/tmp/rgq-reloc"}),
+        };
+        store
+            .upsert("RGQ_RELOC", "relocated-reg", vec![0.0; 4], relocated)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        record_graph_query_with_root(
+            &store,
+            "RGQ_RELOC",
+            "neurostrata_memories_for_file",
+            "src/main.rs",
+            None,
+        )
+        .await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(!logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("registry read failed"), "{logs}");
+
+        // inactive canonical: no active authority, so the daemon root is used
+        let store = store_with_namespace("RGQ_INACTIVE").await;
+        let inactive_root =
+            std::env::temp_dir().join(format!("ns-rgq-inactive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&inactive_root);
+        std::fs::create_dir_all(&inactive_root).unwrap();
+        let cid = crate::registry::registry_row_id("RGQ_INACTIVE");
+        let canon = crate::traits::MemoryPayload {
+            content: crate::registry::registry_content("RGQ_INACTIVE"),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":inactive_root.to_string_lossy(),"archived":true}),
+        };
+        store
+            .upsert("RGQ_INACTIVE", &cid, vec![0.0; 4], canon)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        record_graph_query_with_root(
+            &store,
+            "RGQ_INACTIVE",
+            "neurostrata_memories_for_file",
+            "src/main.rs",
+            None,
+        )
+        .await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(!logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("registry read failed"), "{logs}");
+        assert!(
+            daemon_root
+                .join(".NeuroStrata/session_queries.json")
+                .exists(),
+            "the daemon root receives the lookup"
+        );
+        assert!(
+            !inactive_root
+                .join(".NeuroStrata/session_queries.json")
+                .exists(),
+            "an inactive canonical row must not supply the ledger root"
+        );
+        let _ = std::fs::remove_dir_all(&inactive_root);
+
+        // ambiguous
+        let store = store_with_namespace("RGQ_AMBIG").await;
+        let p = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        };
+        store
+            .upsert("RGQ_AMBIG", "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store
+            .upsert("RGQ_AMBIG", "a-row", vec![0.0; 4], p)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        record_graph_query_with_root(
+            &store,
+            "RGQ_AMBIG",
+            "neurostrata_memories_for_file",
+            "src/main.rs",
+            None,
+        )
+        .await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("z-row,a-row"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn record_graph_query_ambiguous_registry_warns() {
+        let store = store_with_namespace("RGQ").await;
+        let p = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        };
+        let store2: Arc<dyn VectorStore> = store.clone();
+        store2
+            .upsert("RGQ", "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store2
+            .upsert("RGQ", "a-row", vec![0.0; 4], p)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        record_graph_query_with_root(
+            &store,
+            "RGQ",
+            "neurostrata_memories_for_file",
+            "src/main.rs",
+            None,
+        )
+        .await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("z-row,a-row"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn task_validate_registry_row_patterns_p2_5() {
+        async fn run(ns: &str, store: Arc<dyn VectorStore>) -> (String, String) {
+            let (mk, buf) = capture_logs();
+            let sub = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(mk)
+                .finish();
+            let _g = tracing::subscriber::set_default(sub);
+            let out = handle_task_validate(serde_json::json!({"namespace":ns}), store).await;
+            drop(_g);
+            let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+            (out, logs)
+        }
+        // canonical-unmarked
+        let store = store_with_namespace("TV_CANON").await;
+        let cid = crate::registry::registry_row_id("TV_CANON");
+        let canon = crate::traits::MemoryPayload {
+            content: crate::registry::registry_content("TV_CANON"),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":"/tmp/tv-canon"}),
+        };
+        store
+            .upsert("TV_CANON", &cid, vec![0.0; 4], canon)
+            .await
+            .unwrap();
+        let (out, logs) = run("TV_CANON", store.clone() as Arc<dyn VectorStore>).await;
+        assert!(out.contains("\"ok\"") || out.contains("ok"), "{out}");
+        assert!(!logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+
+        // relocated-marked
+        let store = store_with_namespace("TV_RELOC").await;
+        let relocated = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "domain_registry".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":"/tmp/tv-reloc"}),
+        };
+        store
+            .upsert("TV_RELOC", "relocated-reg", vec![0.0; 4], relocated)
+            .await
+            .unwrap();
+        let (out, logs) = run("TV_RELOC", store.clone() as Arc<dyn VectorStore>).await;
+        assert!(out.contains("\"ok\"") || out.contains("ok"), "{out}");
+        assert!(!logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+
+        // inactive canonical (stored selector returns canonical)
+        let store = store_with_namespace("TV_INACTIVE").await;
+        let cid = crate::registry::registry_row_id("TV_INACTIVE");
+        let canon = crate::traits::MemoryPayload {
+            content: crate::registry::registry_content("TV_INACTIVE"),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":"/tmp/tv-inactive","archived":true}),
+        };
+        store
+            .upsert("TV_INACTIVE", &cid, vec![0.0; 4], canon)
+            .await
+            .unwrap();
+        let (out, logs) = run("TV_INACTIVE", store.clone() as Arc<dyn VectorStore>).await;
+        assert!(out.contains("\"ok\"") || out.contains("ok"), "{out}");
+        assert!(!logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+
+        // ambiguous
+        let store = store_with_namespace("TV_AMBIG").await;
+        let p = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        };
+        store
+            .upsert("TV_AMBIG", "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store
+            .upsert("TV_AMBIG", "a-row", vec![0.0; 4], p)
+            .await
+            .unwrap();
+        let (out, logs) = run("TV_AMBIG", store.clone() as Arc<dyn VectorStore>).await;
+        assert!(out.contains("\"ok\"") || out.contains("ok"), "{out}");
+        assert!(
+            logs.contains("AMBIGUOUS_REGISTRY_ROWS") || logs.contains("registry read failed"),
+            "{logs}"
+        );
+        assert!(!logs.contains("z-row,a-row"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn task_validate_ambiguous_registry_warns_no_panic_p2_5_11826() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(tmp.path().join("db"), 4).unwrap(),
+        );
+        store.init("TV").await.unwrap();
+        let p = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        };
+        store
+            .as_ref()
+            .upsert("TV", "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store
+            .as_ref()
+            .upsert("TV", "a-row", vec![0.0; 4], p)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        let out = handle_task_validate(
+            serde_json::json!({"namespace":"TV"}),
+            store.clone() as Arc<dyn VectorStore>,
+        )
+        .await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(out.contains("\"ok\"") || out.contains("ok"), "{out}");
+        assert!(
+            logs.contains("AMBIGUOUS_REGISTRY_ROWS") || logs.contains("registry read failed"),
+            "{logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_project_root_prefers_active_row_and_rejects_inactive_canonical() {
+        // active canonical readable
+        let store = store_with_namespace("P1").await;
+        let rid = crate::registry::registry_row_id("P1");
+        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+        store
+            .upsert(
+                "P1",
+                &rid,
+                reg_vec,
+                MemoryPayload {
+                    content: crate::registry::registry_content("P1"),
+                    user_id: "u".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"domain_registry":{"version":2,"domains":["a"]},"project_root": "/tmp/p1"}),
+                },
+            )
+            .await
+            .unwrap();
+        let got = registry_project_root(&store, "P1").await.unwrap();
+        assert_eq!(got, Some(std::path::PathBuf::from("/tmp/p1")));
+
+        // inactive canonical must not win over active relocated marked row (P2-1)
+        let store = store_with_namespace("P2").await;
+        let rid = crate::registry::registry_row_id("P2");
+        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+        store
+            .upsert(
+                "P2",
+                &rid,
+                reg_vec.clone(),
+                MemoryPayload {
+                    content: crate::registry::registry_content("P2"),
+                    user_id: "u".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"domain_registry":{"version":2,"domains":["a"]},"project_root": "/tmp/archived","archived": true}),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                "P2",
+                "relocated-reg",
+                reg_vec,
+                MemoryPayload {
+                    content: "custom".to_string(),
+                    user_id: "u".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({
+                        "domain_registry": {"version":2,"domains":["b"]},
+                        "project_root": "/tmp/p2-active"
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let got = registry_project_root(&store, "P2").await.unwrap();
+        assert_eq!(got, Some(std::path::PathBuf::from("/tmp/p2-active")));
+
+        // inactive canonical alone yields no authoritative scope root
+        let store = store_with_namespace("P3").await;
+        let rid = crate::registry::registry_row_id("P3");
+        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+        store
+            .upsert(
+                "P3",
+                &rid,
+                reg_vec,
+                MemoryPayload {
+                    content: crate::registry::registry_content("P3"),
+                    user_id: "u".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"domain_registry":{"version":2,"domains":["a"]},"project_root": "/tmp/archived-only","archived": true}),
+                },
+            )
+            .await
+            .unwrap();
+        let got = registry_project_root(&store, "P3").await.unwrap();
+        assert_eq!(got, None);
+    }
+
+    #[tokio::test]
+    async fn resolve_task_scope_uses_active_canonical_registry_root() {
+        let git_root = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-b", "feature/canonical-root"])
+            .current_dir(git_root.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let store = store_with_namespace("Pscope").await;
+        let rid = crate::registry::registry_row_id("Pscope");
+        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+        store
+            .upsert(
+                "Pscope",
+                &rid,
+                reg_vec,
+                MemoryPayload {
+                    content: crate::registry::registry_content("Pscope"),
+                    user_id: "u".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({
+                        "domain_registry": {"version":2,"domains":["a"]},
+                        "project_root": git_root.path().to_string_lossy().to_string()
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let (root, scope) = resolve_task_scope(&json!({}), &store, "Pscope")
+            .await
+            .unwrap();
+        assert_eq!(root, git_root.path());
+        assert_eq!(scope.branch.as_deref(), Some("feature/canonical-root"));
+    }
+
+    #[tokio::test]
+    async fn build_registry_write_preserves_inactive_canonical_row_and_uses_stored_fingerprint() {
+        let store = store_with_namespace("P3").await;
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let rid = crate::registry::registry_row_id("P3");
+        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+        let original = MemoryPayload {
+            content: "registry".to_string(),
+            user_id: "keeper".to_string(),
+            memory_type: "structural".to_string(),
+            agent_name: Some("agent-x".to_string()),
+            location: "loc".to_string(),
+            location_lines: "1-2".to_string(),
+            metadata: json!({
+                "project_root": "/tmp/p3",
+                "archived": true,
+                "valid_to": "2099-01-01T00:00:00Z",
+                "superseded_by": "newer",
+                "doctor_state": {"ok": true},
+                "custom": "keep"
+            }),
+        };
+        store
+            .upsert("P3", &rid, reg_vec, original.clone())
+            .await
+            .unwrap();
+        let stored_original = store
+            .get("P3", &rid)
+            .await
+            .unwrap()
+            .expect("stored original row")
+            .1;
+        let out = build_registry_write(&store, &emb, "P3", &["alpha".to_string()])
+            .await
+            .unwrap()
+            .unwrap();
+        let (out_id, _vec, payload, head) = out;
+        assert_eq!(out_id, rid);
+        assert_eq!(payload.user_id, "keeper");
+        assert_eq!(payload.memory_type, "structural");
+        assert_eq!(payload.agent_name.as_deref(), Some("agent-x"));
+        assert_eq!(payload.location, "loc");
+        assert_eq!(payload.location_lines, "1-2");
+        assert_eq!(payload.metadata["project_root"], json!("/tmp/p3"));
+        assert_eq!(payload.metadata["archived"], json!(true));
+        assert_eq!(payload.metadata["valid_to"], json!("2099-01-01T00:00:00Z"));
+        assert_eq!(payload.metadata["superseded_by"], json!("newer"));
+        assert_eq!(payload.metadata["doctor_state"], json!({"ok": true}));
+        assert_eq!(payload.metadata["custom"], json!("keep"));
+        let domains = crate::registry::registry_domains(&payload.metadata);
+        assert!(domains.iter().any(|d| d == "alpha"));
+        match head {
+            crate::rdf::action::ExpectedHead::RowFingerprint {
+                row_id,
+                expected_fingerprint,
+            } => {
+                assert_eq!(row_id, rid);
+                assert_eq!(
+                    expected_fingerprint,
+                    crate::rdf::scenario::fingerprint_stored_row(&stored_original)
+                );
+            }
+            other => panic!("expected stored fingerprint head, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn build_registry_write_absent_uses_absent_or_inactive_head() {
+        let store = store_with_namespace("P4").await;
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let rid = crate::registry::registry_row_id("P4");
+        let out = build_registry_write(&store, &emb, "P4", &["beta".to_string()])
+            .await
+            .unwrap()
+            .unwrap();
+        let (out_id, _vec, payload, head) = out;
+        assert_eq!(out_id, rid);
+        assert_eq!(payload.memory_type, "fact");
+        assert_eq!(
+            crate::registry::registry_domains(&payload.metadata),
+            vec!["beta".to_string()]
+        );
+        assert_eq!(payload.metadata["domain_registry"]["version"], json!(2));
+        assert_eq!(
+            payload.metadata["domain_registry"]["domains"],
+            json!([{
+                "slug": "beta",
+                "parent": null,
+                "aliases": [],
+                "concept_iri": null
+            }])
+        );
+        match head {
+            crate::rdf::action::ExpectedHead::AbsentOrInactive { row_id } => {
+                assert_eq!(row_id, rid)
+            }
+            other => panic!("expected absent head, got {:?}", other),
+        }
+    }
+
     #[tokio::test]
     // The process-global test lock must stay held across the whole async test;
     // dropping it at an await would let parallel tests race the environment.
@@ -19699,13 +20818,14 @@ exit 0
                 &rid,
                 reg_vec,
                 MemoryPayload {
-                    content: "registry".to_string(),
+                    content: crate::registry::registry_content("MyProj"),
                     user_id: "kenton".to_string(),
                     memory_type: "structural".to_string(),
                     agent_name: None,
                     location: String::new(),
                     location_lines: String::new(),
                     metadata: json!({
+                        "domain_registry": {"version": 1, "domains": []},
                         "project_root": git_wt.path().to_string_lossy().to_string()
                     }),
                 },
@@ -19804,13 +20924,16 @@ exit 0
                 &rid,
                 reg_vec,
                 MemoryPayload {
-                    content: "registry".to_string(),
+                    content: crate::registry::registry_content("MyProj"),
                     user_id: "kenton".to_string(),
                     memory_type: "structural".to_string(),
                     agent_name: None,
                     location: String::new(),
                     location_lines: String::new(),
-                    metadata: json!({ "project_root": main.to_string_lossy().to_string() }),
+                    metadata: json!({
+                        "domain_registry": {"version": 1, "domains": []},
+                        "project_root": main.to_string_lossy().to_string()
+                    }),
                 },
             )
             .await
@@ -20353,13 +21476,14 @@ exit 0
                 &rid,
                 reg_vec,
                 MemoryPayload {
-                    content: "registry".to_string(),
+                    content: crate::registry::registry_content("MyProj"),
                     user_id: "kenton".to_string(),
                     memory_type: "structural".to_string(),
                     agent_name: None,
                     location: String::new(),
                     location_lines: String::new(),
                     metadata: json!({
+                        "domain_registry": {"version": 1, "domains": []},
                         "project_root": dir_a.path().to_string_lossy().to_string()
                     }),
                 },
@@ -23967,7 +25091,7 @@ exit 0
         assert_eq!(last["note"], "starting", "{task}");
 
         let without = create_task(&store, "MyProj", "moved without a session", 2).await;
-        let reply = handle_task_update(
+        handle_task_update(
             json!({ "namespace": "MyProj", "id": without, "status": "in_progress",
                     "assignee": "agent-v" }),
             emb(),
@@ -30720,6 +31844,13 @@ exit 0
             self.inner.checkpoint().await
         }
 
+        async fn list_marked_registry_rows(
+            &self,
+            namespace: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list_marked_registry_rows(namespace, limit).await
+        }
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
@@ -30897,6 +32028,13 @@ exit 0
         fn opened_via_recovery(&self) -> bool {
             self.inner.opened_via_recovery()
         }
+        async fn list_marked_registry_rows(
+            &self,
+            namespace: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list_marked_registry_rows(namespace, limit).await
+        }
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
@@ -31011,6 +32149,13 @@ exit 0
             self.inner.checkpoint().await
         }
 
+        async fn list_marked_registry_rows(
+            &self,
+            namespace: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list_marked_registry_rows(namespace, limit).await
+        }
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
@@ -31137,6 +32282,13 @@ exit 0
             self.inner.checkpoint().await
         }
 
+        async fn list_marked_registry_rows(
+            &self,
+            namespace: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list_marked_registry_rows(namespace, limit).await
+        }
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
@@ -32167,6 +33319,13 @@ exit 0
             self.inner.checkpoint().await
         }
 
+        async fn list_marked_registry_rows(
+            &self,
+            namespace: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list_marked_registry_rows(namespace, limit).await
+        }
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
@@ -37359,6 +38518,13 @@ exit 0
         async fn checkpoint(&self) -> anyhow::Result<()> {
             self.inner.checkpoint().await
         }
+        async fn list_marked_registry_rows(
+            &self,
+            namespace: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list_marked_registry_rows(namespace, limit).await
+        }
 
         fn as_any(&self) -> &dyn std::any::Any {
             self
@@ -38485,6 +39651,13 @@ exit 0
             async fn checkpoint(&self) -> anyhow::Result<()> {
                 self.inner.checkpoint().await
             }
+            async fn list_marked_registry_rows(
+                &self,
+                namespace: &str,
+                limit: usize,
+            ) -> anyhow::Result<Vec<SearchResult>> {
+                self.inner.list_marked_registry_rows(namespace, limit).await
+            }
             fn as_any(&self) -> &dyn std::any::Any {
                 self
             }
@@ -38677,6 +39850,13 @@ exit 0
             }
             async fn checkpoint(&self) -> anyhow::Result<()> {
                 self.inner.checkpoint().await
+            }
+            async fn list_marked_registry_rows(
+                &self,
+                namespace: &str,
+                limit: usize,
+            ) -> anyhow::Result<Vec<SearchResult>> {
+                self.inner.list_marked_registry_rows(namespace, limit).await
             }
             fn as_any(&self) -> &dyn std::any::Any {
                 self

@@ -289,18 +289,64 @@ fn is_archived(metadata: &Value) -> bool {
     crate::lexical::archived_flag(metadata)
 }
 
+/// Edge rows grouped by source memory id: `(target id, relation, extractor)`.
+type EdgesBySource = HashMap<String, Vec<(String, String, Option<String>)>>;
+
 /// Grouped to replace `build_memory_node`'s 9-argument signature; field
 /// order preserves the original parameter order so the mirror stays aligned.
 struct BuildMemoryNodeParams<'a> {
     pub id: &'a str,
     pub namespace: &'a str,
     pub payload: &'a crate::traits::MemoryPayload,
-    pub edges_by_source: &'a HashMap<String, Vec<(String, String, Option<String>)>>,
+    pub edges_by_source: &'a EdgesBySource,
     pub principal: &'a str,
     pub variable_first: Option<i32>,
     pub variable_after: Option<&'a str>,
     pub include_archived: bool,
     pub include_retired: bool,
+}
+
+/// Managed ontology graph identity and document facts for an ontology memory
+/// row. `None` for every other memory type; a row that carries the contract
+/// gets a report even when the document is invalid, so the reply names the
+/// graph it belongs to and the typed refusal.
+fn ontology_catalog_report(
+    namespace: &str,
+    effective_id: &str,
+    payload: &crate::traits::MemoryPayload,
+) -> Option<Value> {
+    use crate::store::ontology_catalog::{
+        validate_ontology_memory_source, ManagedOntologyGraphId, ONTOLOGY_MEMORY_TYPE,
+    };
+    if !payload
+        .memory_type
+        .eq_ignore_ascii_case(ONTOLOGY_MEMORY_TYPE)
+    {
+        return None;
+    }
+    Some(
+        match validate_ontology_memory_source(namespace, effective_id, payload) {
+            Ok(source) => json!({
+                "graph": source.graph.graph_iri(),
+                "sourceKind": source.graph.source_kind().as_str(),
+                "namespaceKey": source.graph.namespace_key(),
+                "graphKey": source.graph.graph_key(),
+                "sourceId": source.graph.source_id(),
+                "sha256": source.sha256,
+                "triples": source.triple_count,
+                "imports": source.imports,
+                "format": source.metadata.format.as_str(),
+                "schemaRole": source.metadata.schema_role.as_str(),
+            }),
+            Err(err) => json!({
+                "graph": ManagedOntologyGraphId::memory(namespace, effective_id)
+                    .ok()
+                    .map(|graph| graph.graph_iri().to_string()),
+                "code": err.code,
+                "error": err.message,
+            }),
+        },
+    )
 }
 
 fn build_memory_node(params: BuildMemoryNodeParams<'_>) -> Option<Value> {
@@ -403,7 +449,7 @@ fn build_memory_node(params: BuildMemoryNodeParams<'_>) -> Option<Value> {
         "pageInfo": { "hasNextPage": has_next, "endCursor": if has_next { Some(end_cursor.clone()) } else { None } }
     });
 
-    Some(json!({
+    let mut node = json!({
         "id": id,
         "namespace": namespace,
         "memoryType": payload.memory_type,
@@ -418,7 +464,11 @@ fn build_memory_node(params: BuildMemoryNodeParams<'_>) -> Option<Value> {
         "metadata": metadata_clean,
         "mentions": mentions,
         "edges": edge_connection
-    }))
+    });
+    if let Some(report) = ontology_catalog_report(namespace, id, payload) {
+        node["ontology"] = report;
+    }
+    Some(node)
 }
 
 #[allow(clippy::type_complexity)]
@@ -524,6 +574,7 @@ pub fn execute_on_records(
         "metadata",
         "mentions",
         "edges",
+        "ontology",
         "__typename",
     ]
     .iter()
@@ -1243,6 +1294,109 @@ mod tests {
         assert_eq!(node_edges[0]["targetId"], target);
         assert_eq!(node_edges[0]["relation"], rel);
         assert_eq!(node_edges[0]["extractor"], "metadata");
+    }
+
+    fn ontology_payload(
+        content: &str,
+        metadata: serde_json::Value,
+    ) -> crate::traits::MemoryPayload {
+        crate::traits::MemoryPayload {
+            content: content.into(),
+            user_id: "u".into(),
+            memory_type: "ontology".into(),
+            agent_name: None,
+            location: "l".into(),
+            location_lines: "1".into(),
+            metadata,
+        }
+    }
+
+    #[test]
+    fn ontology_memory_node_reports_the_managed_graph_and_imports() {
+        let content = "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+                       <urn:o> owl:imports <urn:b> .";
+        let records = vec![(
+            "o1".into(),
+            ontology_payload(
+                content,
+                serde_json::json!({"ontology": {"imports": ["urn:a"], "schema_role": "shacl"}}),
+            ),
+        )];
+        let resp = execute_on_records(
+            &records,
+            &Default::default(),
+            "team.alpha",
+            "admin",
+            "{ memory(id: \"o1\") { ontology } }",
+            None,
+        );
+        assert!(resp.errors.is_empty(), "errors: {:?}", resp.errors);
+        let ontology = &resp.data.as_ref().unwrap()["memory"]["ontology"];
+        let graph =
+            crate::store::ontology_catalog::ManagedOntologyGraphId::memory("team.alpha", "o1")
+                .unwrap();
+        assert_eq!(ontology["graph"], serde_json::json!(graph.graph_iri()));
+        assert_eq!(ontology["sourceKind"], serde_json::json!("ontology_memory"));
+        assert_eq!(ontology["imports"], serde_json::json!(["urn:a", "urn:b"]));
+        assert_eq!(ontology["schemaRole"], serde_json::json!("shacl"));
+        assert_eq!(ontology["format"], serde_json::json!("turtle"));
+        assert_eq!(ontology["triples"], serde_json::json!(1));
+        assert_eq!(
+            ontology["sha256"],
+            serde_json::json!(crate::store::ontology_catalog::sha256_hex(
+                content.as_bytes()
+            ))
+        );
+    }
+
+    #[test]
+    fn ontology_memory_node_reports_bounds_refusals_with_the_graph() {
+        let records = vec![(
+            "o2".into(),
+            ontology_payload(
+                &" ".repeat(crate::store::ontology_catalog::MAX_ONTOLOGY_BYTES + 1),
+                serde_json::json!({}),
+            ),
+        )];
+        let resp = execute_on_records(
+            &records,
+            &Default::default(),
+            "team.alpha",
+            "admin",
+            "{ memory(id: \"o2\") { ontology } }",
+            None,
+        );
+        assert!(resp.errors.is_empty(), "errors: {:?}", resp.errors);
+        let ontology = &resp.data.as_ref().unwrap()["memory"]["ontology"];
+        assert_eq!(ontology["code"], serde_json::json!("ONTOLOGY_TOO_LARGE"));
+        assert!(
+            ontology["graph"]
+                .as_str()
+                .is_some_and(|g| g.starts_with("urn:neurostrata:ontology:team.alpha:memory:")),
+            "a refusal still names the managed graph: {ontology}"
+        );
+    }
+
+    #[test]
+    fn non_ontology_memory_node_has_no_ontology_report() {
+        let payload = crate::traits::MemoryPayload {
+            content: "plain".into(),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: "l".into(),
+            location_lines: "1".into(),
+            metadata: serde_json::json!({}),
+        };
+        let resp = execute_on_records(
+            &[("f1".into(), payload)],
+            &Default::default(),
+            "ns",
+            "admin",
+            "{ memory(id: \"f1\") { id } }",
+            None,
+        );
+        assert!(resp.data.as_ref().unwrap()["memory"]["ontology"].is_null());
     }
 
     #[test]
