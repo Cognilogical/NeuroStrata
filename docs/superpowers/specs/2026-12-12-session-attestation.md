@@ -52,7 +52,7 @@ config path, or dependency is added.
   file); domain separation keeps the attestation key from being the bearer
   itself, and rotating the secret invalidates both by design.
 - Message: `b"ns.session_attestation.v2\0" || folded_namespace || "\0" ||
-  session_id || "\0" || canonical_root || "\0" || issued_at`, where
+session_id || "\0" || canonical_root || "\0" || issued_at`, where
   `folded_namespace` is the resolved namespace, `canonical_root` is the
   canonicalized reporting-root string, and `issued_at` is the Unix second the
   value was minted. The presented value is `issued_at.tag`; the verifier parses

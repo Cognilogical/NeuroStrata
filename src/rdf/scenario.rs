@@ -1489,8 +1489,11 @@ pub async fn apply_action_in_scenario(
                     &before_payload,
                     new_status,
                     &note,
-                    &effective_principal,
-                    &session_tag,
+                    &crate::task::TransitionBy {
+                        actor: &effective_principal,
+                        session: &session_tag,
+                        caller_session: security.session_id.as_deref(),
+                    },
                     now_ts,
                 )
                 .map_err(|e| {
@@ -2113,6 +2116,7 @@ mod tests {
 
     fn admin_sec() -> ActionSecurityContext {
         ActionSecurityContext {
+            session_id: None,
             authenticated_principal: "admin".to_string(),
             requested_principal: Some("bosun".to_string()),
         }
