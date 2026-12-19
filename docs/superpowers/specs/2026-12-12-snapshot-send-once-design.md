@@ -135,7 +135,7 @@ still given those community rows as candidates (it filters and sorts them
 itself), so community summaries remain strap candidates; its output is not
 byte-identical, because delivered ids are excluded from it (§3.2 step 3). Then:
 
-1. Feed `plan_once` a lazy `DeliveryItems` source over the remaining rows: `id`
+1. Feed `plan_once` a lazy `DeliveryItems` source over the remaining rows (task `neurostrata-3z1r`): `id`
    and the same decorated content the body shows (`decorate_content`), computed
    per row examined rather than cloned into a parallel list.
 2. Call `plan_once(ledger, scope.as_ref(), &source, 5)`.
