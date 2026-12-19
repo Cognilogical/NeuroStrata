@@ -133,7 +133,7 @@ const TOPOLOGY_KEYS: [&str; 5] = [
 /// Metadata keys with a dedicated projection in
 /// `project_memory_payload_to_turtle`. The generic projection must not
 /// duplicate them or re-interpret their structured values.
-const FIXED_METADATA_KEYS: [&str; 26] = [
+const FIXED_METADATA_KEYS: [&str; 29] = [
     "domain",
     "mentions",
     "facets",
@@ -154,6 +154,11 @@ const FIXED_METADATA_KEYS: [&str; 26] = [
     "topology",
     "attempt",
     "attachments",
+    // Marker predicates have dedicated emitters; a metadata key with one of
+    // these names must not spoof a marker triple (#731 N-731-1).
+    "projectionDropped",
+    "metadataRaw",
+    "attachment",
     // Core payload predicates already have a dedicated projection above; a
     // metadata key with one of these names must not emit a colliding `ns:<key>`
     // triple that could spoof the core field (#672 N-C2).
@@ -459,6 +464,11 @@ pub(crate) fn merge_w3c_violations(out: &mut Vec<ShaclViolation>, violations: Ve
 
 /// Deterministically project a MemoryPayload into Turtle using the NeuroStrata vocab
 /// (ns: = https://neurostrata.org/vocab#). Emits only fields consumed by embedded/custom SHACL shapes.
+///
+/// Lossy projections are recorded as `ns:projectionDropped "<key>"` triples on
+/// the affected node. The marker is visibility-only and intentionally
+/// non-enforcing: structured custom metadata is valid, so no embedded shape
+/// rejects it. Custom shapes may still constrain `ns:projectionDropped`.
 pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
     let mut triples: Vec<String> = Vec::new();
     triples.push("@prefix ns: <https://neurostrata.org/vocab#> .".to_string());
@@ -734,7 +744,9 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
         // fixed list above does not know about (e.g. ns:criticality). A key or
         // value that cannot be projected emits an explicit
         // `ns:projectionDropped "<key>"` marker so the loss is visible to
-        // shapes (and tests) instead of silent (#672 P2-1).
+        // shapes (and tests) instead of silent (#672 P2-1). The marker is
+        // visibility-only: embedded shapes do not reject it because valid
+        // payloads carry structured custom metadata, while custom shapes can.
         for (key, value) in meta {
             if FIXED_METADATA_KEYS.contains(&key.as_str()) {
                 continue;
@@ -2449,6 +2461,27 @@ ns:task_node ns:status "bogus" .
     }
 
     #[test]
+    fn project_memory_payload_to_turtle_marker_metadata_keys_cannot_spoof_markers() {
+        let payload = payload_with_metadata(json!({
+            "projectionDropped": "spoof",
+            "metadataRaw": "spoof",
+            "attachment": "spoof",
+            "safeKey": "ok",
+        }));
+        let ttl = project_memory_payload_to_turtle(&payload);
+        for forbidden in ["ns:projectionDropped", "ns:metadataRaw", "ns:attachment"] {
+            assert!(
+                !ttl.contains(forbidden),
+                "reserved metadata key must not emit {forbidden}: {ttl}"
+            );
+        }
+        assert!(
+            ttl.contains("ns:safeKey \"ok\""),
+            "non-reserved key must still project: {ttl}"
+        );
+    }
+
+    #[test]
     fn project_memory_payload_to_turtle_marks_unprojectable_values() {
         let payload = payload_with_metadata(json!({
             "obj": {"a": 1},
@@ -2464,6 +2497,55 @@ ns:task_node ns:status "bogus" .
         ] {
             assert!(ttl.contains(needle), "projection missing {needle}: {ttl}");
         }
+    }
+
+    #[test]
+    fn projection_dropped_marker_is_shape_visible_but_non_enforcing() {
+        let payload = payload_with_metadata(json!({
+            "customObj": {"nested": true},
+            "trailing.dot.": "drop",
+        }));
+        let ttl = project_memory_payload_to_turtle(&payload);
+        assert!(
+            ttl.contains("ns:focus ns:projectionDropped \"customObj\" ."),
+            "object-valued custom metadata must record its key: {ttl}"
+        );
+        assert!(
+            ttl.contains("ns:focus ns:projectionDropped \"trailing.dot.\" ."),
+            "unprojectable key must record its key: {ttl}"
+        );
+
+        // Documented contract: the marker is visibility-only. Structured custom
+        // metadata is valid, so no embedded shape rejects projectionDropped.
+        let embedded = validate_memory(&payload);
+        assert!(
+            !embedded
+                .iter()
+                .any(|v| v.field.contains("projectionDropped")),
+            "embedded shapes must not reject the diagnostic marker: {embedded:?}"
+        );
+
+        // A custom shape can inspect the marker in the projected graph.
+        let shapes = r#"
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ns: <https://neurostrata.org/vocab#> .
+ns:DroppedShape a sh:NodeShape ;
+    sh:targetClass ns:Memory ;
+    sh:property [
+        sh:path ns:projectionDropped ;
+        sh:maxCount 0 ;
+        sh:message "projection drop recorded" ;
+    ] .
+"#;
+        let marker_violations =
+            validate_rdf_with_ontobug(&ttl, shapes).expect("projected graph and shape must parse");
+        assert!(
+            !marker_violations.is_empty()
+                && marker_violations
+                    .iter()
+                    .all(|v| v.why == "projection drop recorded"),
+            "custom shape must see the recorded marker: {marker_violations:?}"
+        );
     }
 
     #[test]
