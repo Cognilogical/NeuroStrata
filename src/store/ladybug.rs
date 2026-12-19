@@ -31485,17 +31485,17 @@ eurostrata\src\daemon.rs",
                 .await
                 .unwrap();
             let shown: Vec<String> = store
-                .related(
-                    "probe",
+                .related(crate::traits::RelatedRequest {
+                    namespace: "probe",
                     seed,
-                    &[],
-                    crate::graph_read::related::Direction::Both,
-                    1,
-                    &[],
-                    50,
-                    None,
-                    &policy,
-                )
+                    relations: &[],
+                    direction: crate::graph_read::related::Direction::Both,
+                    max_hops: 1,
+                    memory_types: &[],
+                    limit: 50,
+                    cursor: None,
+                    cross_namespace: &policy,
+                })
                 .await
                 .unwrap()
                 .nodes
