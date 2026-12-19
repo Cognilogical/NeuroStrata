@@ -6305,9 +6305,11 @@ export function sessionOwnParent(
       session_id: sessionId
     }
     delete view.active_task_id
-    // The saved task block belongs to the top-level task.
-    if (asString(parent.task_id ?? parent.active_task_id) !== own.taskId)
+    // The saved task block and handoff note belong to the top-level task.
+    if (asString(parent.task_id ?? parent.active_task_id) !== own.taskId) {
       delete view.subagent_prompt_injection
+      delete view.handoff_note
+    }
     return view
   }
   // No own entry. The per-session map is authoritative: another session's
@@ -6319,6 +6321,7 @@ export function sessionOwnParent(
     delete view.active_task_id
     delete view.status
     delete view.subagent_prompt_injection
+    delete view.handoff_note
     delete view.session_id
     return view
   }
@@ -9329,9 +9332,10 @@ export async function sessionContextHandler(
         event.system,
         tier0.text
       )
+      // The plugin's own frame is not history, so it does not count there.
       if (cycle.changed)
         event.messages = projectWorkingSetMessages(
-          event.messages,
+          event.messages.filter((message: unknown) => !wsIsOwnMessage(message)),
           state
         ).messages
       upsertWorkingSetMessageTailDelta(event.messages, delta.text)

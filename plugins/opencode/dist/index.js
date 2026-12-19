@@ -5075,9 +5075,11 @@ export function sessionOwnParent(parent, sessionId) {
             session_id: sessionId
         };
         delete view.active_task_id;
-        // The saved task block belongs to the top-level task.
-        if (asString(parent.task_id ?? parent.active_task_id) !== own.taskId)
+        // The saved task block and handoff note belong to the top-level task.
+        if (asString(parent.task_id ?? parent.active_task_id) !== own.taskId) {
             delete view.subagent_prompt_injection;
+            delete view.handoff_note;
+        }
         return view;
     }
     // No own entry. The per-session map is authoritative: another session's
@@ -5089,6 +5091,7 @@ export function sessionOwnParent(parent, sessionId) {
         delete view.active_task_id;
         delete view.status;
         delete view.subagent_prompt_injection;
+        delete view.handoff_note;
         delete view.session_id;
         return view;
     }
@@ -7533,8 +7536,9 @@ export async function sessionContextHandler(event, config) {
                 omitImmortalRules: true
             });
             const tier0Changed = upsertWorkingSetSystemPrefix(event.system, tier0.text);
+            // The plugin's own frame is not history, so it does not count there.
             if (cycle.changed)
-                event.messages = projectWorkingSetMessages(event.messages, state).messages;
+                event.messages = projectWorkingSetMessages(event.messages.filter((message) => !wsIsOwnMessage(message)), state).messages;
             upsertWorkingSetMessageTailDelta(event.messages, delta.text);
             // Persist the golden mark only when this call demonstrably delivered the
             // tier-0 text that carries the golden rules. A no-op tier-0 insertion must

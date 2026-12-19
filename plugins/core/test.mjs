@@ -11870,6 +11870,15 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       assert.equal(folded.at(-2), history.at(-1))
       assert.ok(folded.at(-1).startsWith(WORKING_SET_FRAME_OPEN))
       assert.deepEqual(messageTexts(await call(history)).slice(0, -1), history)
+
+      // A stored frame is not history: 19 messages stay whole, 20 would fold.
+      const kept = await call(history.slice(0, 18))
+      kept.messages.push(OpenCodeMessage.user('message 18'))
+      parent.golden_rules = ['a fourth rule']
+      writeFileSync(parentPath, JSON.stringify(parent, null, 2))
+      await sessionContextHandler(kept, config)
+      assert.ok(kept.system[1].text.includes('a fourth rule'))
+      assert.deepEqual(messageTexts(kept).slice(0, -1), history.slice(0, 19))
     } finally {
       rmSync(root, { recursive: true, force: true })
       resetModuleState()
@@ -14801,12 +14810,13 @@ describe("two sessions in one project folder: each frame shows its session's own
     }
   })
 
-  it("the saved task block is not shown with another session's task", () => {
+  it("the saved task block and handoff are not shown with another session's task", () => {
     const view = sessionOwnParent(
       {
         task_id: 'task-b',
         session_id: 'session-b',
         subagent_prompt_injection: "B's block",
+        handoff_note: "B's note",
         sessions: { 'session-a': { task_id: 'task-a', status: 'blocked' } }
       },
       'session-a'
@@ -14815,15 +14825,17 @@ describe("two sessions in one project folder: each frame shows its session's own
     assert.equal(view.status, 'blocked')
     assert.equal(view.session_id, 'session-a')
     assert.equal(view.subagent_prompt_injection, undefined)
+    assert.equal(view.handoff_note, undefined)
   })
 
-  it("a session with no own entry does not surface another session's task or block", () => {
+  it("a session with no own entry does not surface another session's task, block or handoff", () => {
     const view = sessionOwnParent(
       {
         task_id: 'task-b',
         session_id: 'session-b',
         status: 'in_progress',
         subagent_prompt_injection: "B's block",
+        handoff_note: "B's note",
         sessions: { 'session-a': { task_id: 'task-a', status: 'blocked' } }
       },
       'session-c'
@@ -14832,6 +14844,7 @@ describe("two sessions in one project folder: each frame shows its session's own
     assert.equal(view.session_id, undefined)
     assert.equal(view.status, undefined)
     assert.equal(view.subagent_prompt_injection, undefined)
+    assert.equal(view.handoff_note, undefined)
   })
 
   it("intake candidates are credited only to this session's own task", () => {
