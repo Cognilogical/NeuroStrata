@@ -27,7 +27,7 @@
 
 - `plugins/core/index.ts` — source fixes:
   - `sessionContextHandler` (V2 and non-V2 delivery binding, reloaded parent)
-  - `renderWorkingSetTier0Prefix` (`goldenFingerprint`, `manifestOnly`)
+  - `renderWorkingSetTier0Prefix` (`goldenFingerprint`, `rulesLeftOut`)
   - `persistInjectionMarks` (tri-state outcome wording; exported)
   - `extractPatchPaths`, `isUnifiedHunkHeader`, `isDiffIndexLine`,
     `isDiffGitHeader`
@@ -42,7 +42,7 @@
 - `V2 reload-divergence: delivers reloaded B tier0, persists B golden, remembers B frame`
 - `non-V2 reload-divergence: delivers cycle A frame, persists A golden, next call delivers B`
 - `rejects pathological diff --git anchor in linear time (CodeQL #136)`
-- `V2 manifest-only tier-0 (over-cap) does not persist golden mark`
+- `V2 tier-0 that names some rules instead of showing them does not persist golden mark`
 - `V2 no-op tier-0 insertion does not persist the golden mark`
 - `rejects decoy ---/+++ pair followed by non-hunk @@ line`
 - `rejects decoy ---/+++ pair preceded by prose starting with index`
@@ -63,8 +63,8 @@
 - [x] V2: reload state and active parent after the cycle; render tier-0/delta
       from the reloaded parent; persist `tier0.goldenFingerprint`; remember the
       reloaded render fingerprint.
-- [x] V2 over-cap: use renderer `manifestOnly` flag; do not persist full golden
-      mark for a manifest-only tier-0.
+- [x] V2 over-cap: use renderer `rulesLeftOut` flag; do not persist full golden
+      mark for a tier-0 that only names rules.
 - [x] V2 no-op: persist and remember nothing when tier-0 insertion is unchanged.
 - [x] Non-V2: deliver `cycle.frame`; persist `cycle.goldenFingerprint`.
 - [x] RED/GREEN V2 fixture: RED on `90aabdbf`
