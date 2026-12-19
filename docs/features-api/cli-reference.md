@@ -527,4 +527,4 @@ Tests in the CLI binary that override the process-wide `NEUROSTRATA_MODEL` varia
 
 ## Test-Only Environment Lock Recovery
 
-Tests in the CLI binary that mutate process environment variables share a poison-tolerant lock guard and restore prior values on drop, so a panicking test cannot poison later tests or leak overrides into parallel tests. No CLI command or runtime behavior changes.
+Tests in the CLI binary that mutate process environment variables share a poison-tolerant lock guard, so a panicking test cannot poison later tests. Sites using an `EnvRestore` guard or explicit restore code restore prior values; sites without one can still leak an override after a panic. No CLI command or runtime behavior changes.

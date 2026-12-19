@@ -197,7 +197,7 @@ Note: request-principal resolution comments were clarified in `src/server.rs`; n
 
 ## Verification Note — Test Environment Lock Recovery
 
-The `src/server.rs` and `src/daemon.rs` changes are test-only: environment-mutating tests take a poison-tolerant shared lock, so a panicking test cannot poison later tests. Sites using an `EnvRestore` guard or explicit restore code also restore prior values on drop; sites without one can still leak an override after a panic. No MCP tool, JSON-RPC error code, or HTTP route behavior changed.
+The `src/server.rs` and `src/daemon.rs` changes are test-only: environment-mutating tests take a poison-tolerant shared lock, so a panicking test cannot poison later tests. Sites using an `EnvRestore` guard restore prior values on drop and sites with explicit restore code restore them before test exit; sites without one can still leak an override after a panic. No MCP tool, JSON-RPC error code, or HTTP route behavior changed.
 
 ## Verification Note — P1 Residual Tests and Local Laya Pins
 
