@@ -65,3 +65,13 @@ row that is already fixed on main is dispositioned as fixed, not re-fixed.
 - TDD for the code leg: a discriminating RED test first, then the minimal fix.
 - Targeted tests only; never the full-workspace `cargo test`.
 - No merges and no fork writes.
+
+## Scenario staging API note (Refs #799)
+
+- Internal Rust API refactor (not MCP/HTTP wire): `stage_scenario_memory` and
+  `stage_scenario_twin` now take typed stage structs (`ScenarioMemoryStage`,
+  `ScenarioTwinStage`) instead of long positional argument lists. This was done
+  in `9979cbac` (`src/rdf/scenario.rs`) to carry the staged row/stage shape needed
+  by action-batch CAS/fingerprint verification for inactive stored rows without
+  collapsing them to the absent sentinel. Callers/tests were updated in the same
+  change; no external MCP/HTTP contract changed.

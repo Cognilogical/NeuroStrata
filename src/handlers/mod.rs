@@ -8,6 +8,7 @@
 pub mod archive_memory;
 pub mod bus_metrics;
 pub mod memory;
+pub mod ontology_catalog;
 pub mod taxonomy;
 
 // Test-only re-export: `src/main.rs`'s `bus-metrics` CLI test calls the handler

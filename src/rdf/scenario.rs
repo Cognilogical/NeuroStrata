@@ -308,6 +308,18 @@ fn fingerprint_digest_u64(fingerprint: &str) -> u64 {
     u64::from_be_bytes(bytes)
 }
 
+/// Row-level content fingerprint for a stored payload, independent of
+/// active/retired status. Used by CAS verification for inactive stored rows so a
+/// concurrent in-place update is still detected.
+///
+/// Scenario staging API refactor (#799 follow-up): this stored-row fingerprint
+/// and the staged memory/twin stage structs (`ScenarioMemoryStage`,
+/// `ScenarioTwinStage`) expose the row/stage shape action-batch CAS needs to
+/// verify inactive stored rows without collapsing them to the absent sentinel.
+pub(crate) fn fingerprint_stored_row(payload: &MemoryPayload) -> u64 {
+    fingerprint_digest_u64(&sha256_fingerprint(payload))
+}
+
 /// Row-level content fingerprint for the transactional
 /// `ExpectedHead::RowFingerprint` CAS arm. Absent (or retired) rows collapse to
 /// the sentinel fingerprint so staged scenarios can expect either state.
@@ -590,18 +602,35 @@ pub fn create_scenario(
     store.scenarios().insert_new(state, now_ts)
 }
 
+/// Arguments of one `stage_scenario_memory` call, grouped so the staging API
+/// stays readable. Crate-internal: every call site lives in this binary and was
+/// updated with the grouping, so there is no external compatibility surface.
+pub struct ScenarioMemoryStage<'a> {
+    pub namespace: &'a str,
+    pub scenario_id: &'a str,
+    pub memory_id: Option<String>,
+    pub memory_type: &'a str,
+    pub content: &'a str,
+    pub metadata: serde_json::Value,
+    pub retire_id: Option<String>,
+    pub edges: Vec<StagedEdge>,
+}
+
 pub async fn stage_scenario_memory(
     store: &crate::store::ladybug::LadybugStore,
-    namespace: &str,
-    scenario_id: &str,
-    memory_id: Option<String>,
-    memory_type: &str,
-    content: &str,
-    metadata: serde_json::Value,
-    retire_id: Option<String>,
-    edges: Vec<StagedEdge>,
     security: &ActionSecurityContext,
+    stage: ScenarioMemoryStage<'_>,
 ) -> Result<ScenarioStageOutcome, String> {
+    let ScenarioMemoryStage {
+        namespace,
+        scenario_id,
+        memory_id,
+        memory_type,
+        content,
+        metadata,
+        retire_id,
+        edges,
+    } = stage;
     let now_ts = chrono::Utc::now().timestamp();
     let target_id = memory_id
         .map(|s| s.trim().to_string())
@@ -762,18 +791,34 @@ async fn resolve_scenario_or_live_twin_row(
     Ok(best.map(|(_ver, id, payload)| (id, payload, true)))
 }
 
+/// Arguments of one `stage_scenario_twin` call, grouped for the same reason as
+/// [`ScenarioMemoryStage`].
+pub struct ScenarioTwinStage<'a> {
+    pub namespace: &'a str,
+    pub scenario_id: &'a str,
+    pub twin_id: &'a str,
+    pub variables: BTreeMap<String, f64>,
+    pub attributes: Option<BTreeMap<String, TwinAttrValue>>,
+    pub merge: bool,
+    pub schema_id: Option<String>,
+    pub source: Option<String>,
+}
+
 pub async fn stage_scenario_twin(
     store: &crate::store::ladybug::LadybugStore,
-    namespace: &str,
-    scenario_id: &str,
-    twin_id: &str,
-    variables: BTreeMap<String, f64>,
-    attributes: Option<BTreeMap<String, TwinAttrValue>>,
-    merge: bool,
-    schema_id: Option<String>,
-    source: Option<String>,
     security: &ActionSecurityContext,
+    stage: ScenarioTwinStage<'_>,
 ) -> Result<ScenarioStageOutcome, String> {
+    let ScenarioTwinStage {
+        namespace,
+        scenario_id,
+        twin_id,
+        variables,
+        attributes,
+        merge,
+        schema_id,
+        source,
+    } = stage;
     if twin_id.trim().is_empty() {
         return Err("twin_id must be non-empty".to_string());
     }
@@ -1037,7 +1082,7 @@ pub async fn apply_action_in_scenario(
         match spec.param_type.as_str() {
             "f64" => match raw_val.as_f64().filter(|v| v.is_finite()) {
                 Some(f) => {
-                    if spec.min.map_or(false, |lo| f < lo) || spec.max.map_or(false, |hi| f > hi) {
+                    if spec.min.is_some_and(|lo| f < lo) || spec.max.is_some_and(|hi| f > hi) {
                         submission_failures.push(ActionSubmissionFailure {
                             code: "out_of_bounds".to_string(),
                             target: name.clone(),
@@ -1058,8 +1103,8 @@ pub async fn apply_action_in_scenario(
             },
             "i64" => match raw_val.as_i64() {
                 Some(i) => {
-                    if spec.min.map_or(false, |lo| (i as f64) < lo)
-                        || spec.max.map_or(false, |hi| (i as f64) > hi)
+                    if spec.min.is_some_and(|lo| (i as f64) < lo)
+                        || spec.max.is_some_and(|hi| (i as f64) > hi)
                     {
                         submission_failures.push(ActionSubmissionFailure {
                             code: "out_of_bounds".to_string(),
@@ -1240,7 +1285,7 @@ pub async fn apply_action_in_scenario(
                     });
                     continue;
                 };
-                if min.map_or(false, |lo| val < lo) || max.map_or(false, |hi| val > hi) {
+                if min.is_some_and(|lo| val < lo) || max.is_some_and(|hi| val > hi) {
                     submission_failures.push(ActionSubmissionFailure {
                         code: "twin_precondition_failed".to_string(),
                         target: target_label,
@@ -1738,16 +1783,16 @@ pub async fn commit_scenario(
                 .await
                 .map_err(|e| format!("failed to read live row '{row_id}' for ReBAC check: {e}"))?
             {
-                if is_active_payload(&live_payload, now_ts) {
-                    if !crate::rebac::can_execute_action_on_row(
+                if is_active_payload(&live_payload, now_ts)
+                    && !crate::rebac::can_execute_action_on_row(
                         &effective_principal,
                         &live_payload.user_id,
                         "editor",
                         &live_payload.metadata,
-                    ) {
-                        rebac_authorized = false;
-                        break;
-                    }
+                    )
+                {
+                    rebac_authorized = false;
+                    break;
                 }
             }
         }
@@ -2076,7 +2121,7 @@ mod tests {
     #[tokio::test]
     async fn scenario_overlay_isolates_live_sparql_diffs_and_enforces_cas_on_commit() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::new(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
         let ns = "scen-test";
         store.init(ns).await.expect("init");
@@ -2150,15 +2195,17 @@ mod tests {
         new_vars.insert("temperature".to_string(), 180.0);
         let stage_twin_out = stage_scenario_twin(
             &store,
-            ns,
-            "scen-overheat",
-            "pump-1",
-            new_vars,
-            None,
-            true,
-            None,
-            None,
             &sec,
+            ScenarioTwinStage {
+                namespace: ns,
+                scenario_id: "scen-overheat",
+                twin_id: "pump-1",
+                variables: new_vars,
+                attributes: None,
+                merge: true,
+                schema_id: None,
+                source: None,
+            },
         )
         .await
         .expect("stage twin warn-first");
@@ -2170,19 +2217,21 @@ mod tests {
 
         let _stage_rule_out = stage_scenario_memory(
             &store,
-            ns,
-            "scen-overheat",
-            Some("rule-emergency-cutoff".to_string()),
-            "rule",
-            "Emergency cutoff engages when pump temperature exceeds 150C.",
-            serde_json::json!({ "domain": "thermal" }),
-            None,
-            vec![StagedEdge {
-                source: "rule-emergency-cutoff".to_string(),
-                relation: "GOVERNS".to_string(),
-                target: "pump-1".to_string(),
-            }],
             &sec,
+            ScenarioMemoryStage {
+                namespace: ns,
+                scenario_id: "scen-overheat",
+                memory_id: Some("rule-emergency-cutoff".to_string()),
+                memory_type: "rule",
+                content: "Emergency cutoff engages when pump temperature exceeds 150C.",
+                metadata: serde_json::json!({ "domain": "thermal" }),
+                retire_id: None,
+                edges: vec![StagedEdge {
+                    source: "rule-emergency-cutoff".to_string(),
+                    relation: "GOVERNS".to_string(),
+                    target: "pump-1".to_string(),
+                }],
+            },
         )
         .await
         .expect("stage rule");
@@ -2293,15 +2342,17 @@ mod tests {
         nominal_vars.insert("temperature".to_string(), 110.0);
         stage_scenario_twin(
             &store,
-            ns,
-            "scen-nominal",
-            "pump-1",
-            nominal_vars,
-            None,
-            true,
-            None,
-            None,
             &sec,
+            ScenarioTwinStage {
+                namespace: ns,
+                scenario_id: "scen-nominal",
+                twin_id: "pump-1",
+                variables: nominal_vars,
+                attributes: None,
+                merge: true,
+                schema_id: None,
+                source: None,
+            },
         )
         .await
         .expect("stage nominal twin");
@@ -2334,7 +2385,7 @@ mod tests {
     #[tokio::test]
     async fn commit_scenario_rejects_live_mutation_via_transactional_expected_heads() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::new(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
         let ns = "scen-cas-tx";
         store.init(ns).await.expect("init");
@@ -2406,15 +2457,17 @@ mod tests {
         new_vars.insert("temperature".to_string(), 180.0);
         let stage_twin_out = stage_scenario_twin(
             &store,
-            ns,
-            "scen-cas-tx",
-            "pump-1",
-            new_vars,
-            None,
-            true,
-            None,
-            None,
             &sec,
+            ScenarioTwinStage {
+                namespace: ns,
+                scenario_id: "scen-cas-tx",
+                twin_id: "pump-1",
+                variables: new_vars,
+                attributes: None,
+                merge: true,
+                schema_id: None,
+                source: None,
+            },
         )
         .await
         .expect("stage twin warn-first");
@@ -2480,7 +2533,7 @@ mod tests {
     #[tokio::test]
     async fn plan_ontology_diff_is_zero_mutation_on_empty_namespace() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::new(tmp.path().join("db"), 4).expect("store");
         let ns = "plan-test";
         store.init(ns).await.expect("init");
         let req = crate::rdf::ontology::OntologyPlanRequest {
@@ -2512,7 +2565,7 @@ mod tests {
     #[tokio::test]
     async fn plan_ontology_diff_excludes_private_edges_from_entailments() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::new(tmp.path().join("db"), 4).expect("store");
         let ns = "rebac-plan-test";
         store.init(ns).await.expect("init");
 

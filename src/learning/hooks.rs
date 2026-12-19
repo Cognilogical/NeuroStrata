@@ -1302,7 +1302,7 @@ mod tests {
         }
         let outcome = ActionApplyOutcome::Applied {
             receipt_id: "r1".to_string(),
-            receipt: ActionReceiptPayload::from_payload(&r.payload).unwrap(),
+            receipt: Box::new(ActionReceiptPayload::from_payload(&r.payload).unwrap()),
         };
         let rep = on_action_applied(ls, "ns-e", &outcome, &root).await;
         assert!(!rep.linked_completed_task);
@@ -1312,7 +1312,7 @@ mod tests {
         let r = receipt_row("r2", "t1", "do-thing", true);
         let outcome = ActionApplyOutcome::Applied {
             receipt_id: "r2".to_string(),
-            receipt: ActionReceiptPayload::from_payload(&r.payload).unwrap(),
+            receipt: Box::new(ActionReceiptPayload::from_payload(&r.payload).unwrap()),
         };
         let rep = on_action_applied(ls, "ns-e", &outcome, &root).await;
         assert_eq!(rep.positive_reflections, 0);
@@ -1409,7 +1409,7 @@ mod tests {
         let learning_dir = tmp_dir("revert-learning-dir");
         std::fs::create_dir_all(&project_root).unwrap();
         let _env = RootEnvGuard {
-            _lock: crate::daemon::project_root_env_test_lock(),
+            _lock: crate::daemon::project_root_env_test_lock_blocking(),
             previous: [
                 (
                     "NEUROSTRATA_PROJECT_ROOT",
