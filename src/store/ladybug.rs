@@ -2085,14 +2085,14 @@ impl FormScanCounts {
 type LexicalLoads = HashMap<String, (usize, Vec<LexicalWrite>)>;
 
 enum LexicalWrite {
-    Upsert(crate::fts::LexicalDoc),
+    Upsert(Box<crate::fts::LexicalDoc>),
     Remove(String),
 }
 
 fn apply_lexical_write(index: &mut crate::fts::LexicalIndex, namespace: &str, write: LexicalWrite) {
     match write {
         LexicalWrite::Upsert(doc) => {
-            index.upsert(doc);
+            index.upsert(*doc);
         }
         LexicalWrite::Remove(id) => {
             index.remove(namespace, &id);
@@ -13215,7 +13215,7 @@ impl LadybugStore {
             return;
         }
         let namespace = doc.namespace.clone();
-        self.lexical_write(&namespace, LexicalWrite::Upsert(doc));
+        self.lexical_write(&namespace, LexicalWrite::Upsert(Box::new(doc)));
     }
 
     /// Applies a write to the in-house index. While the namespace is not
@@ -13663,14 +13663,20 @@ impl LadybugStore {
         }
     }
 
-    /// Drop a namespace's in-memory partition. Bumps the epoch before
-    /// clearing so a load that fetched before this point sees the new epoch
-    /// under the index lock and refetches instead of marking the namespace
-    /// loaded with superseded or stale documents.
+    /// Drop a namespace's in-memory partition. Bumps the epoch under the index
+    /// lock, so a load that fetched before this point refetches instead of
+    /// marking the namespace loaded with superseded or stale documents. The
+    /// writes kept for running loads go too: each was committed before it was
+    /// kept, so the refetch reads it, and applying it later could bring back a
+    /// row that has been removed since.
     fn invalidate_inhouse_lexical(&self, namespace: &str) {
+        let mut index = self.lexical.write().unwrap_or_else(|e| e.into_inner());
+        let mut loads = self.lexical_loads.lock().unwrap_or_else(|e| e.into_inner());
         self.lexical_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mut index = self.lexical.write().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, missed)) = loads.get_mut(namespace) {
+            missed.clear();
+        }
         index.clear_namespace(namespace);
         self.lexical_loaded
             .write()
@@ -37225,6 +37231,15 @@ eurostrata\src\daemon.rs",
         store.invalidate_inhouse_lexical("probe");
         store.lexical_apply_doc(doc("saved", "unread"));
         assert!(store.lexical_loads.lock().unwrap().is_empty());
+
+        // A save that a removal by condition takes out again stays out.
+        let load = store.mark_lexical_load("probe");
+        store.lexical_apply_doc(doc("saved", "removed again"));
+        store.lexical_remove_where("probe", |_| true);
+        assert!(store.install_lexical_docs("probe", epoch(), Vec::new()));
+        assert!(contents().is_empty());
+        drop(load);
+        store.invalidate_inhouse_lexical("probe");
 
         // A rebuild turns away a load that read before it.
         let before = epoch();
