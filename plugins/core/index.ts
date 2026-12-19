@@ -4338,7 +4338,7 @@ function wsWritableWorkingSet(
     owner.session_id !== active.sessionId &&
     wsSameWorkingSetIdentity({ ...owner, session_id: active.sessionId }, active)
   ) {
-    if (!wsText(owner.session_id, 256)) {
+    if (!owner.session_id || !wsText(owner.session_id, 256)) {
       warnSessionFile(
         `working-set-unreadable:${sessionPath}`,
         `${sessionPath} holds a working set with no verifiable owner or epoch; leaving it untouched`
