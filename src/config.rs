@@ -48,6 +48,17 @@ pub struct DeduplicationConfig {
     /// temperatures must agree with this pin, never override it.
     #[serde(default)]
     pub laya_temperature: Option<f32>,
+    /// External pin for the manifest candidate identity (`model_version`).
+    /// Defaults to the compiled-in shipped version; a manifest declaring any
+    /// other identity is refused, so it cannot promote itself into the active
+    /// slot for write blocking.
+    #[serde(default)]
+    pub laya_model_version: Option<String>,
+    /// External pin for the manifest calibration tier that controls write
+    /// blocking. Defaults to the compiled-in shipped `proxy_internal` tier;
+    /// `gold` must be explicitly selected by the operator.
+    #[serde(default)]
+    pub laya_calibration_tier: Option<crate::judgment::CalibrationTier>,
     #[serde(default = "default_cb_failure_threshold")]
     pub cb_failure_threshold: u32,
     #[serde(default = "default_cb_backoff_initial")]
@@ -95,6 +106,8 @@ impl Default for DeduplicationConfig {
             laya_model_sha256: None,
             laya_calibration_sha256: None,
             laya_temperature: None,
+            laya_model_version: None,
+            laya_calibration_tier: None,
             cb_failure_threshold: default_cb_failure_threshold(),
             cb_backoff_initial_seconds: default_cb_backoff_initial(),
             cb_backoff_max_seconds: default_cb_backoff_max(),

@@ -14,7 +14,7 @@ use ort::session::Session;
 use ort::value::TensorElementType;
 use tokenizers::Tokenizer;
 
-use crate::judgment::{DuplicateJudgment, JudgmentProvider};
+use crate::judgment::{CalibrationTier, DuplicateJudgment, JudgmentProvider};
 use crate::traits::{MemoryPayload, SearchResult};
 
 /// Size cap below which ONNX bytes cannot be a real exported Laya graph.
@@ -32,15 +32,28 @@ pub const DEFAULT_LAYA_MODEL_SHA256: &str =
     "695a4fbb2fc63288f2e6a29054304b9f0f157b08e4c5da8bada9bdb6072aa5e8";
 /// Default external temperature pin for the shipped bundle.
 pub const DEFAULT_LAYA_TEMPERATURE: f32 = 1.0;
+/// Compiled-in model identity pin for the shipped bundle. The manifest must
+/// resolve to this identity; it cannot promote another version into the
+/// active slot.
+pub const DEFAULT_LAYA_MODEL_VERSION: &str = "v1.11.1";
+/// Compiled-in calibration-tier pin for the shipped bundle. Write blocking is
+/// off unless an operator explicitly pins a Gold-tier bundle.
+pub const DEFAULT_LAYA_CALIBRATION_TIER: CalibrationTier = CalibrationTier::ProxyInternal;
 
 /// External trust anchor for a Laya bundle. It comes from operator config or
 /// compiled-in shipped defaults, never from the bundle being validated, so a
-/// tampered manifest or calibration file cannot authenticate itself.
+/// tampered manifest or calibration file cannot authenticate itself or
+/// promote its policy-driving identity/tier.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayaTrustAnchor {
     pub model_sha256: String,
     pub calibration_sha256: Option<String>,
     pub temperature: f32,
+    /// Trusted candidate identity: the manifest `model_version` must match.
+    pub model_version: String,
+    /// Trusted policy tier: the manifest `calibration_tier` must match, and
+    /// only a pinned Gold tier may gate writes.
+    pub calibration_tier: CalibrationTier,
 }
 
 impl Default for LayaTrustAnchor {
@@ -49,6 +62,8 @@ impl Default for LayaTrustAnchor {
             model_sha256: DEFAULT_LAYA_MODEL_SHA256.to_string(),
             calibration_sha256: None,
             temperature: DEFAULT_LAYA_TEMPERATURE,
+            model_version: DEFAULT_LAYA_MODEL_VERSION.to_string(),
+            calibration_tier: DEFAULT_LAYA_CALIBRATION_TIER,
         }
     }
 }
@@ -76,6 +91,11 @@ impl LayaTrustAnchor {
                 "Laya trust anchor temperature out of range (0 < t <= {MAX_CALIBRATION_TEMPERATURE} required)"
             ));
         }
+        if self.model_version.trim().is_empty() {
+            return Err(anyhow!(
+                "Laya trust anchor model_version must be a non-empty string"
+            ));
+        }
         Ok(())
     }
 
@@ -89,10 +109,19 @@ impl LayaTrustAnchor {
             .as_ref()
             .map(|value| value.trim().to_string());
         let temperature = config.laya_temperature.unwrap_or(DEFAULT_LAYA_TEMPERATURE);
+        let model_version = match &config.laya_model_version {
+            Some(value) => value.trim().to_string(),
+            None => DEFAULT_LAYA_MODEL_VERSION.to_string(),
+        };
+        let calibration_tier = config
+            .laya_calibration_tier
+            .unwrap_or(DEFAULT_LAYA_CALIBRATION_TIER);
         let anchor = Self {
             model_sha256,
             calibration_sha256,
             temperature,
+            model_version,
+            calibration_tier,
         };
         anchor.validate()?;
         Ok(anchor)
@@ -105,6 +134,9 @@ impl LayaTrustAnchor {
 #[cfg(test)]
 pub(crate) fn fixture_anchor(bundle_dir: &std::path::Path) -> LayaTrustAnchor {
     use sha2::{Digest, Sha256};
+    let manifest = std::fs::read(bundle_dir.join("manifest.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
     let model_sha256 = std::fs::read(bundle_dir.join("model.onnx"))
         .map(|bytes| hex::encode(Sha256::digest(&bytes)))
         .unwrap_or_default();
@@ -123,10 +155,20 @@ pub(crate) fn fixture_anchor(bundle_dir: &std::path::Path) -> LayaTrustAnchor {
         .map(|t| t as f32)
         .filter(|t| t.is_finite() && *t > 0.0 && *t <= MAX_CALIBRATION_TEMPERATURE)
         .unwrap_or(DEFAULT_LAYA_TEMPERATURE);
+    let model_version = manifest
+        .as_ref()
+        .and_then(resolve_manifest_identity)
+        .unwrap_or_default();
+    let calibration_tier = manifest
+        .as_ref()
+        .map(parse_manifest_calibration_tier)
+        .unwrap_or(DEFAULT_LAYA_CALIBRATION_TIER);
     LayaTrustAnchor {
         model_sha256,
         calibration_sha256,
         temperature,
+        model_version,
+        calibration_tier,
     }
 }
 
@@ -431,6 +473,19 @@ pub fn resolve_manifest_identity(manifest: &serde_json::Value) -> Option<String>
         .map(str::to_string)
 }
 
+/// Map the manifest's declared calibration tier to the policy enum. Any
+/// missing, unknown, or non-string declaration is treated as uncalibrated
+/// (ProxyInternal); only an explicit Gold declaration maps to Gold, and `load`
+/// additionally refuses it unless the external anchor pins the same tier.
+fn parse_manifest_calibration_tier(manifest: &serde_json::Value) -> CalibrationTier {
+    match manifest.get("calibration_tier").and_then(|x| x.as_str()) {
+        Some("GoldShipped" | "gold_shipped" | "DatasetCalibrated" | "dataset_calibrated") => {
+            CalibrationTier::Gold
+        }
+        _ => CalibrationTier::ProxyInternal,
+    }
+}
+
 /// Journal written before an installed bundle is set aside. `target` is a
 /// symlink into a content directory, so normal replacement is one atomic
 /// rename; the journal exists only for the legacy real-directory conversion,
@@ -479,13 +534,14 @@ impl LayaOnnxProvider {
     /// embedder identity) against the external `anchor` before attaching.
     ///
     /// The anchor lives outside the bundle: model bytes, calibration bytes when
-    /// present, and the effective temperature must match it. Manifest-declared
-    /// hashes/temperature are checked for consistency with the anchor, never
-    /// trusted as their own root. Validation gates on anchor and declaration
-    /// integrity, while an ORT session that cannot be opened only degrades the
-    /// state to `Unavailable`/`Degraded` because explicit linear calibration
-    /// may still score. `validate_fetched_bundle` is load-equivalent by
-    /// calling this same function and rejecting any non-usable result.
+    /// present, the effective temperature, the candidate model identity, and
+    /// the calibration tier must match it. Manifest-declared hashes/temperature/
+    /// tier/version are checked for consistency with the anchor, never trusted
+    /// as their own root. Validation gates on anchor and declaration integrity,
+    /// while an ORT session that cannot be opened only degrades the state to
+    /// `Unavailable`/`Degraded` because explicit linear calibration may still
+    /// score. `validate_fetched_bundle` is load-equivalent by calling this same
+    /// function and rejecting any non-usable result.
     pub fn load(
         bundle_dir: &Path,
         semaphore: Arc<Semaphore>,
@@ -521,6 +577,22 @@ impl LayaOnnxProvider {
             anyhow!("Bundle manifest declares no model_version, version or bundle_version")
         })?;
 
+        // Policy-driving manifest fields are never trusted on their own: both
+        // the identity and the calibration tier must match the external anchor.
+        // A manifest edit cannot promote a model to active or Gold tier.
+        if model_version != anchor.model_version {
+            return Err(anyhow!(
+                "Manifest model_version does not match external trust anchor"
+            ));
+        }
+        let declared_tier = parse_manifest_calibration_tier(&manifest);
+        if declared_tier != anchor.calibration_tier {
+            return Err(anyhow!(
+                "Manifest calibration_tier does not match external trust anchor"
+            ));
+        }
+        let calibration_tier = anchor.calibration_tier;
+
         // Manifest temperature: explicit presence must be valid (fail closed).
         let manifest_temperature: Option<f32> = match manifest.get("temperature") {
             None => None,
@@ -536,20 +608,6 @@ impl LayaOnnxProvider {
             }
         };
 
-        let calibration_tier = if let Some(t) =
-            manifest.get("calibration_tier").and_then(|x| x.as_str())
-        {
-            match t {
-                "GoldShipped" | "gold_shipped" | "DatasetCalibrated" | "dataset_calibrated" => {
-                    crate::judgment::CalibrationTier::Gold
-                }
-                "Uncalibrated" | "uncalibrated" => crate::judgment::CalibrationTier::ProxyInternal,
-                _ => crate::judgment::CalibrationTier::ProxyInternal,
-            }
-        } else {
-            crate::judgment::CalibrationTier::ProxyInternal
-        };
-
         // Read model bytes once: SHA-256 verification against the external
         // anchor and stub detection both judge the same artifact.
         let model_bytes =
@@ -563,11 +621,9 @@ impl LayaOnnxProvider {
                 "Model SHA-256 mismatch against external trust anchor"
             ));
         }
-        let gold_tier_declared = matches!(
-            manifest.get("calibration_tier").and_then(|x| x.as_str()),
-            Some("GoldShipped" | "gold_shipped" | "DatasetCalibrated" | "dataset_calibrated")
-        );
-        if gold_tier_declared && manifest.get("model_sha256").is_none() {
+        if matches!(calibration_tier, CalibrationTier::Gold)
+            && manifest.get("model_sha256").is_none()
+        {
             return Err(anyhow!("Gold-tier manifest missing required model_sha256"));
         }
         if let Some(sha_val) = manifest.get("model_sha256") {
@@ -756,9 +812,11 @@ impl LayaOnnxProvider {
     /// bundle with no live inference session (calibration-only) never gates
     /// either: calibration may score in shadow, but only an opened model is a
     /// validity-probed artifact that can block a write. Model bytes are
-    /// verified against the external trust anchor at load; the manifest's
-    /// optional `model_sha256` is checked for consistency with that anchor,
-    /// never trusted on its own. Integrity does not substitute for the session
+    /// verified against the external trust anchor at load, and the policy
+    /// fields (`calibration_tier`, `model_version`) come from that anchor after
+    /// the manifest is checked to agree; the manifest's optional
+    /// `model_sha256` is checked for consistency with that anchor, never
+    /// trusted on its own. Integrity does not substitute for the session
     /// probe, which is what proves the bytes are a usable graph.
     pub fn may_block(&self, active_version: Option<&str>, is_bare_standalone_add: bool) -> bool {
         if self.is_stub_model || self.inference_session.is_none() {
@@ -2576,12 +2634,17 @@ mod tests {
             .collect()
     }
 
-    fn fetched_model_anchor() -> LayaTrustAnchor {
+    fn fetched_model_anchor(
+        model_version: &str,
+        calibration_tier: CalibrationTier,
+    ) -> LayaTrustAnchor {
         let model = crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
         LayaTrustAnchor {
             model_sha256: sha256_hex(&model),
             calibration_sha256: None,
             temperature: DEFAULT_LAYA_TEMPERATURE,
+            model_version: model_version.to_string(),
+            calibration_tier,
         }
     }
 
@@ -2604,7 +2667,7 @@ mod tests {
         assert!(LayaOnnxProvider::fetch_model_with_anchor(
             "laya-test",
             target.to_str().unwrap(),
-            &fetched_model_anchor()
+            &fetched_model_anchor("new-v2", CalibrationTier::Gold)
         )
         .await
         .is_err());
@@ -2641,7 +2704,7 @@ mod tests {
         LayaOnnxProvider::fetch_model_with_anchor(
             "laya-test",
             target.to_str().unwrap(),
-            &fetched_model_anchor(),
+            &fetched_model_anchor("new-v2", CalibrationTier::Gold),
         )
         .await
         .expect("valid downloaded bundle installs");
@@ -2688,7 +2751,7 @@ mod tests {
         assert!(LayaOnnxProvider::fetch_model_with_anchor(
             "laya-test",
             target.to_str().unwrap(),
-            &fetched_model_anchor()
+            &fetched_model_anchor("new-v2", CalibrationTier::ProxyInternal)
         )
         .await
         .is_err());
@@ -3075,7 +3138,7 @@ mod tests {
         std::fs::create_dir_all(&target).unwrap();
         std::fs::copy(root.join("registry.json"), target.join("registry.json")).unwrap();
         let target_str = target.to_str().unwrap().to_string();
-        let anchor = fetched_model_anchor();
+        let anchor = fetched_model_anchor("new-v2", CalibrationTier::Gold);
 
         let (first, second) = tokio::join!(
             LayaOnnxProvider::fetch_model_with_anchor("laya-test", &target_str, &anchor),
@@ -4840,6 +4903,8 @@ mod ensure_ready_tests {
             model_sha256: sha256_hex(model),
             calibration_sha256: None,
             temperature: DEFAULT_LAYA_TEMPERATURE,
+            model_version: "v1".to_string(),
+            calibration_tier: CalibrationTier::ProxyInternal,
         };
         manifest["model_sha256"] = serde_json::Value::String("00".repeat(32));
         write_laya_bundle(&dir, manifest, model, None);
@@ -4867,6 +4932,8 @@ mod ensure_ready_tests {
             model_sha256: sha256_hex(model),
             calibration_sha256: None,
             temperature: 1.0,
+            model_version: "v1".to_string(),
+            calibration_tier: CalibrationTier::ProxyInternal,
         };
         manifest["temperature"] = serde_json::json!(1.5);
         write_laya_bundle(&dir, manifest, model, None);
@@ -4885,6 +4952,122 @@ mod ensure_ready_tests {
     }
 
     #[test]
+    fn load_rejects_tampered_manifest_calibration_tier() {
+        let dir =
+            std::env::temp_dir().join(format!("ns-laya-anchor-tier-{}", uuid::Uuid::new_v4()));
+        let model = b"fake";
+        let mut manifest = base_manifest(model);
+        manifest["calibration_tier"] = serde_json::json!("GoldShipped");
+        write_laya_bundle(&dir, manifest, model, None);
+        let anchor = LayaTrustAnchor {
+            model_sha256: sha256_hex(model),
+            calibration_sha256: None,
+            temperature: DEFAULT_LAYA_TEMPERATURE,
+            model_version: "v1".to_string(),
+            calibration_tier: CalibrationTier::ProxyInternal,
+        };
+        let err = LayaOnnxProvider::load(
+            &dir,
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            &anchor,
+        )
+        .err()
+        .expect("a manifest cannot promote its own calibration tier");
+        assert!(
+            format!("{err}")
+                .contains("Manifest calibration_tier does not match external trust anchor"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_rejects_tampered_manifest_model_version() {
+        let dir = std::env::temp_dir().join(format!("ns-laya-anchor-ver-{}", uuid::Uuid::new_v4()));
+        let model = b"fake";
+        let mut manifest = base_manifest(model);
+        manifest["model_version"] = serde_json::json!("candidate-7");
+        write_laya_bundle(&dir, manifest, model, None);
+        let anchor = LayaTrustAnchor {
+            model_sha256: sha256_hex(model),
+            calibration_sha256: None,
+            temperature: DEFAULT_LAYA_TEMPERATURE,
+            model_version: "v1".to_string(),
+            calibration_tier: CalibrationTier::ProxyInternal,
+        };
+        let err = LayaOnnxProvider::load(
+            &dir,
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            &anchor,
+        )
+        .err()
+        .expect("a manifest cannot promote its own model identity");
+        assert!(
+            format!("{err}")
+                .contains("Manifest model_version does not match external trust anchor"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anchored_policy_metadata_cannot_flip_may_block() {
+        let dir =
+            std::env::temp_dir().join(format!("ns-laya-anchor-block-{}", uuid::Uuid::new_v4()));
+        let model = crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        let anchor = LayaTrustAnchor {
+            model_sha256: sha256_hex(&model),
+            calibration_sha256: None,
+            temperature: DEFAULT_LAYA_TEMPERATURE,
+            model_version: "v1".to_string(),
+            calibration_tier: CalibrationTier::ProxyInternal,
+        };
+        let manifest = serde_json::json!({
+            "embedder_id": "laya",
+            "model_version": "v1",
+            "model_sha256": sha256_hex(&model),
+            "calibration_tier": "Uncalibrated"
+        });
+        write_laya_bundle(&dir, manifest, &model, None);
+        let p = LayaOnnxProvider::load(
+            &dir,
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            &anchor,
+        )
+        .expect("policy fields match the external anchor");
+        assert_eq!(p.model_version(), "v1");
+        assert_eq!(p.calibration_tier(), CalibrationTier::ProxyInternal);
+        assert!(!p.may_block(Some("v1"), true));
+        assert!(!p.may_block(Some("v2"), true));
+
+        // Manifest-only edits claiming the active/different version and Gold
+        // tier cannot flip may_block: load and fetch validation both refuse.
+        let tampered = serde_json::json!({
+            "embedder_id": "laya",
+            "model_version": "v2",
+            "model_sha256": sha256_hex(&model),
+            "calibration_tier": "GoldShipped"
+        });
+        write_laya_bundle(&dir, tampered, &model, None);
+        let err = LayaOnnxProvider::load(
+            &dir,
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            &anchor,
+        )
+        .err()
+        .expect("tampered policy metadata must not load");
+        assert!(
+            format!("{err}").contains("does not match external trust anchor"),
+            "{err}"
+        );
+        assert!(
+            LayaOnnxProvider::validate_fetched_bundle(&dir, &anchor).is_err(),
+            "fetch validation must reject the same tampered policy metadata"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn load_rejects_model_bytes_tamper_even_when_manifest_matches_model() {
         let dir =
             std::env::temp_dir().join(format!("ns-laya-anchor-model-{}", uuid::Uuid::new_v4()));
@@ -4894,6 +5077,8 @@ mod ensure_ready_tests {
             model_sha256: sha256_hex(original),
             calibration_sha256: None,
             temperature: DEFAULT_LAYA_TEMPERATURE,
+            model_version: "v1".to_string(),
+            calibration_tier: CalibrationTier::ProxyInternal,
         };
         let manifest = base_manifest(tampered);
         write_laya_bundle(&dir, manifest, tampered, None);
@@ -4923,6 +5108,8 @@ mod ensure_ready_tests {
             model_sha256: sha256_hex(model),
             calibration_sha256: None,
             temperature: 1.0,
+            model_version: "v1".to_string(),
+            calibration_tier: CalibrationTier::ProxyInternal,
         };
         let err = LayaOnnxProvider::load(
             &dir,
@@ -4969,9 +5156,22 @@ mod ensure_ready_tests {
         assert_eq!(anchor.model_sha256, DEFAULT_LAYA_MODEL_SHA256);
         assert!(anchor.calibration_sha256.is_none());
         assert_eq!(anchor.temperature, DEFAULT_LAYA_TEMPERATURE);
+        assert_eq!(anchor.model_version, DEFAULT_LAYA_MODEL_VERSION);
+        assert_eq!(anchor.calibration_tier, DEFAULT_LAYA_CALIBRATION_TIER);
 
-        let mut bad = default_cfg;
+        let mut custom = default_cfg.clone();
+        custom.laya_model_version = Some("candidate-7".to_string());
+        custom.laya_calibration_tier = Some(CalibrationTier::Gold);
+        let custom_anchor = LayaTrustAnchor::from_config(&custom).unwrap();
+        assert_eq!(custom_anchor.model_version, "candidate-7");
+        assert_eq!(custom_anchor.calibration_tier, CalibrationTier::Gold);
+
+        let mut bad = default_cfg.clone();
         bad.laya_temperature = Some(0.0);
+        assert!(LayaTrustAnchor::from_config(&bad).is_err());
+
+        bad = default_cfg;
+        bad.laya_model_version = Some("   ".to_string());
         assert!(LayaTrustAnchor::from_config(&bad).is_err());
     }
 }

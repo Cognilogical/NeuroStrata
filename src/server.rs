@@ -17821,6 +17821,8 @@ mod tests {
                 laya_model_sha256: None,
                 laya_calibration_sha256: None,
                 laya_temperature: None,
+                laya_model_version: None,
+                laya_calibration_tier: None,
             };
             let _ = &mut cfg;
             let checker = Arc::new(crate::judgment::DeduplicationChecker::new_with_provider(
@@ -17877,6 +17879,8 @@ mod tests {
                 laya_model_sha256: None,
                 laya_calibration_sha256: None,
                 laya_temperature: None,
+                laya_model_version: None,
+                laya_calibration_tier: None,
                 cb_backoff_max_seconds: 60,
             };
             let checker = Arc::new(crate::judgment::DeduplicationChecker::new_with_provider(
@@ -17945,6 +17949,8 @@ mod tests {
                 laya_model_sha256: None,
                 laya_calibration_sha256: None,
                 laya_temperature: None,
+                laya_model_version: None,
+                laya_calibration_tier: None,
                 cb_backoff_initial_seconds: 1,
                 cb_backoff_max_seconds: 60,
             };
