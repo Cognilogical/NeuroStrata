@@ -40,8 +40,8 @@ pub mod registry;
 pub mod validate;
 
 pub use catalog::{
-    default_registry_path, format_of, parse_graph, parse_targets, sha256_hex, AddOptions, Catalog,
-    Drift, ValidateOptions, Validation,
+    default_registry_path, format_of, parse_graph, parse_targets, sha256_hex, AddOnRequest,
+    AddOptions, Catalog, Drift, ValidateOptions, Validation,
 };
 pub use diff::{
     diff_ontologies, generate_cypher_ddl, OntologyClassDiff, OntologyDiff, OntologyEdgeDiff,
