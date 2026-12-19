@@ -57,7 +57,7 @@ const MAX_FUZZY_EXPANSIONS: usize = 50;
 
 /// A document as the lexical index sees it. The store derives the filter flags
 /// from metadata when it builds the document; the engine never parses JSON.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LexicalDoc {
     pub id: String,
     pub namespace: String,
@@ -179,8 +179,15 @@ impl NamespaceIndex {
 
     fn add(&mut self, doc: LexicalDoc) {
         let key = doc.key();
-        if self.docs.contains_key(&key) {
-            self.remove_key(&key);
+        match self.docs.get(&key) {
+            // Replacing a row walks all postings. A second load of a whole
+            // project did that for every row and kept a thread busy for a
+            // minute.
+            Some(current) if *current == doc => return,
+            Some(_) => {
+                self.remove_key(&key);
+            }
+            None => {}
         }
 
         let mut terms: BTreeSet<String> = BTreeSet::new();
