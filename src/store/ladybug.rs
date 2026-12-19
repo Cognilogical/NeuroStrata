@@ -53090,22 +53090,24 @@ eurostrata\src\daemon.rs",
             limit: usize,
             write: impl Fn(&Connection) -> Result<()> + Clone + Send + 'static,
         ) -> (Result<DomainSearchOutcome>, Vec<&'static str>) {
-            let held = Arc::clone(&store.write_lock).lock_owned().await;
+            let held = store.hold_turn_for_tests().await;
             let finished = std::sync::Mutex::new(Vec::new());
             let (found, (), ()) = tokio::join!(
                 async {
                     let found = search_inner(
                         store,
-                        "probe",
-                        vec![1.0, 0.0, 0.0, 0.0],
-                        limit,
-                        false,
-                        false,
-                        true,
-                        HashSet::new(),
-                        None,
-                        true,
-                        crate::traits::SearchMode::Default,
+                        SearchInnerRequest {
+                            namespace: "probe",
+                            vector: vec![1.0, 0.0, 0.0, 0.0],
+                            limit,
+                            include_tasks: false,
+                            include_archived: false,
+                            include_code_ast: true,
+                            domain_keys: HashSet::new(),
+                            query_text: None,
+                            exact: true,
+                            search_mode: crate::traits::SearchMode::Default,
+                        },
                     )
                     .await;
                     finished.lock().unwrap().push("search");
@@ -53359,18 +53361,18 @@ eurostrata\src\daemon.rs",
                 ),
             ] {
                 let found = store
-                    .search_hybrid_with_domain(
-                        "probe",
-                        vec![1.0, 0.0, 0.0, 0.0],
-                        5,
+                    .search_hybrid_with_domain(HybridDomainSearchRequest {
+                        namespace: "probe",
+                        vector: vec![1.0, 0.0, 0.0, 0.0],
+                        limit: 5,
                         include_tasks,
-                        false,
+                        include_archived: false,
                         include_code_ast,
-                        &[],
-                        Some("wanted name"),
-                        true,
-                        crate::traits::SearchMode::Default,
-                    )
+                        domains: &[],
+                        query_text: Some("wanted name"),
+                        exact: true,
+                        search_mode: crate::traits::SearchMode::Default,
+                    })
                     .await
                     .unwrap();
                 let mut exact: Vec<&str> = found
