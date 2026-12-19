@@ -1,0 +1,12 @@
+diff --git a/src/server.rs b/src/server.rs
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -6094,7 +6094,7 @@
+
+     let new_id = uuid::Uuid::new_v4().to_string();
+     let report = store
+-        .upsert(namespace, &new_id, vector, payload.clone())
++        .upsert("__mutated__", &new_id, vector, payload.clone())
+         .await
+         .map_err(|e| {
+             tracing::warn!("store.upsert failed in handle_add_memory for '{namespace}': {e}");

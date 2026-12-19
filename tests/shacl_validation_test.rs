@@ -83,6 +83,64 @@ pub mod store {
             Ok(Self)
         }
     }
+
+    /// Stand-in for `src/store/ontology_catalog.rs`'s metadata contract.
+    /// `src/rdf/shacl.rs` is compiled here via `#[path]`, so this mirrors the
+    /// accept/reject surface the ontology SHACL rule calls. The production
+    /// parser remains authoritative.
+    pub mod ontology_catalog {
+        use serde_json::Value;
+
+        pub const ONTOLOGY_MEMORY_TYPE: &str = "ontology";
+
+        pub struct OntologyMetadata;
+
+        impl OntologyMetadata {
+            pub fn from_metadata(metadata: &Value) -> Result<Self, String> {
+                let Some(envelope) = metadata.get("ontology") else {
+                    return Ok(Self);
+                };
+                let Some(envelope) = envelope.as_object() else {
+                    return Err("metadata.ontology must be an object".to_string());
+                };
+                if let Some(format) = envelope.get("format") {
+                    let Some(format) = format.as_str() else {
+                        return Err("metadata.ontology.format must be a string".to_string());
+                    };
+                    if !format.eq_ignore_ascii_case("turtle") && !format.eq_ignore_ascii_case("ttl")
+                    {
+                        return Err(format!("unsupported ontology format '{format}'"));
+                    }
+                }
+                if let Some(role) = envelope.get("schema_role") {
+                    match role.as_str() {
+                        Some("ontology") | Some("shacl") => {}
+                        _ => return Err("schema_role must be ontology or shacl".to_string()),
+                    }
+                }
+                for key in ["ontology_iri", "version"] {
+                    if envelope.get(key).is_some_and(|v| !v.is_string()) {
+                        return Err(format!("metadata.ontology.{key} must be a string"));
+                    }
+                }
+                for key in ["imports", "applies_to"] {
+                    if let Some(value) = envelope.get(key) {
+                        let Some(items) = value.as_array() else {
+                            return Err(format!(
+                                "metadata.ontology.{key} must be an array of strings"
+                            ));
+                        };
+                        if items.iter().any(|item| !item.is_string()) {
+                            return Err(format!(
+                                "metadata.ontology.{key} must be an array of strings"
+                            ));
+                        }
+                    }
+                }
+                Ok(Self)
+            }
+        }
+    }
 }
 
 pub mod rdf {
@@ -271,7 +329,7 @@ pub mod rdf {
             match explicit.as_deref() {
                 Some(tier @ ("formal_verified" | "human_governed" | "empirical_verified")) => {
                     let has_evidence = |needles: &[&str]| {
-                        source.as_deref().map_or(false, |s| {
+                        source.as_deref().is_some_and(|s| {
                             let lower = s.to_lowercase();
                             needles.iter().any(|needle| lower.contains(needle))
                         })
@@ -334,7 +392,7 @@ pub mod rdf {
         pub fn stale_after_parse(value: &Value, now: i64) -> Option<bool> {
             // A negative epoch is malformed, not "stale since 1970" — coercing it to
             // zero would make every corrupt row look expired.
-            let epoch = |secs: i64| (secs >= 0).then(|| secs < now);
+            let epoch = |secs: i64| (secs >= 0).then_some(secs < now);
             match value {
                 Value::String(s) => {
                     // Try RFC3339 first, then bare epoch-seconds string.
