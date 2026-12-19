@@ -2607,8 +2607,8 @@ fn push_bounded_candidate(
 /// global cap fails closed when total work is exhausted.
 const MAX_SAME_AS_WORK_OPS: usize = 250_000;
 
-fn charge_same_as_work(work: &mut usize) -> Result<(), ReasoningMaterializeError> {
-    *work += 1;
+fn charge_same_as_work_n(work: &mut usize, ops: usize) -> Result<(), ReasoningMaterializeError> {
+    *work = work.saturating_add(ops);
     if *work > MAX_SAME_AS_WORK_OPS {
         return Err(ReasoningMaterializeError::InferredLimitExceeded {
             max: MAX_SAME_AS_WORK_OPS,
@@ -2616,6 +2616,10 @@ fn charge_same_as_work(work: &mut usize) -> Result<(), ReasoningMaterializeError
         });
     }
     Ok(())
+}
+
+fn charge_same_as_work(work: &mut usize) -> Result<(), ReasoningMaterializeError> {
+    charge_same_as_work_n(work, 1)
 }
 
 /// Deterministic `owl:sameAs` post-pass for `prp-fp`/`prp-ifp`.
@@ -2875,6 +2879,12 @@ fn equality_closure_post_pass(
         }
     }
 
+    // eq-rep-o lookup index, built lazily on the first active class so a
+    // graph with no active class pays nothing. Building it is charged per
+    // graph triple, and each matching triple scanned below is charged too:
+    // a full-graph scan per equality pair was the quadratic time-axis DoS.
+    let mut object_index: Option<HashMap<&oxrdf::Term, Vec<&oxrdf::Triple>>> = None;
+
     for root in active {
         let Some(members) = classes.get(&root) else {
             continue;
@@ -2972,20 +2982,31 @@ fn equality_closure_post_pass(
                             return Ok((out.into_values().collect(), true));
                         }
                     }
-                    // eq-rep-o
-                    let object_triples: Vec<oxrdf::Triple> = g
-                        .all
-                        .iter()
-                        .filter(|m| m.object == from_term)
-                        .cloned()
-                        .collect();
-                    for m in object_triples {
-                        charge_same_as_work(work)?;
-                        if !emit(
-                            oxrdf::Triple::new(m.subject, m.predicate, nb_to_term(to)),
-                            &mut out,
-                        ) {
-                            return Ok((out.into_values().collect(), true));
+                    // eq-rep-o: use an object index instead of scanning the
+                    // whole graph per pair, charging index construction once
+                    // and every scanned matching triple.
+                    if object_index.is_none() {
+                        let mut idx: HashMap<&oxrdf::Term, Vec<&oxrdf::Triple>> = HashMap::new();
+                        for m in &g.all {
+                            idx.entry(&m.object).or_default().push(m);
+                        }
+                        charge_same_as_work_n(work, g.all.len())?;
+                        object_index = Some(idx);
+                    }
+                    if let Some(matches) = object_index.as_ref().and_then(|idx| idx.get(&from_term))
+                    {
+                        for m in matches {
+                            charge_same_as_work(work)?;
+                            if !emit(
+                                oxrdf::Triple::new(
+                                    m.subject.clone(),
+                                    m.predicate.clone(),
+                                    nb_to_term(to),
+                                ),
+                                &mut out,
+                            ) {
+                                return Ok((out.into_values().collect(), true));
+                            }
                         }
                     }
                     // eq-rep-p
@@ -4240,8 +4261,14 @@ impl ReasoningAdapter {
             loop {
                 let mut all = base_triples.to_vec();
                 all.extend(inferred.iter().cloned());
+                charge_same_as_work_n(&mut same_as_work, all.len())?;
                 let graph = AuditGraph::new_with_base(all, base_triples.to_vec());
+                charge_same_as_work_n(
+                    &mut same_as_work,
+                    graph.all.len().saturating_add(base_triples.len()),
+                )?;
                 let existing: HashSet<String> = graph.all.iter().map(nt_triple).collect();
+                charge_same_as_work_n(&mut same_as_work, graph.all.len())?;
                 let remaining = max_inferred_triples.saturating_sub(inferred.len());
                 let (same_as, same_as_truncated) = same_as_post_pass(
                     &graph,
@@ -4254,9 +4281,15 @@ impl ReasoningAdapter {
 
                 let mut closure_all = graph.all.clone();
                 closure_all.extend(same_as.iter().cloned());
+                charge_same_as_work_n(&mut same_as_work, closure_all.len())?;
                 let closure_graph = AuditGraph::new_with_base(closure_all, base_triples.to_vec());
+                charge_same_as_work_n(
+                    &mut same_as_work,
+                    closure_graph.all.len().saturating_add(base_triples.len()),
+                )?;
                 let mut closure_existing = existing;
                 closure_existing.extend(same_as.iter().map(nt_triple));
+                charge_same_as_work_n(&mut same_as_work, same_as.len())?;
                 let remaining = max_inferred_triples
                     .saturating_sub(inferred.len())
                     .saturating_sub(same_as.len());
@@ -6924,9 +6957,9 @@ mod tests {
             base.push(ex_tb(&x, &p, &a));
             base.push(ex_tb(&x, &p, &b));
         }
-        // One pass alone fits the budget: the failure below therefore proves the
-        // budget accumulates across fixpoint rounds, not that the fixture is
-        // oversized for a single scan.
+        // One pass alone fits the budget; materialize must still fail closed
+        // once the shared global budget charges driver rebuild/clone work,
+        // eq-rep scans, and fixpoint rounds (#707 P1-2).
         let graph = AuditGraph::new_with_base(base.clone(), base.clone());
         let existing: HashSet<String> = base.iter().map(nt_triple).collect();
         let mut first_pass_work = 0usize;
@@ -7009,6 +7042,77 @@ mod tests {
             ReasoningMaterializeError::InferredLimitExceeded { max, actual } => {
                 assert_eq!(max, MAX_SAME_AS_WORK_OPS);
                 assert_eq!(actual, MAX_SAME_AS_WORK_OPS + 1);
+            }
+            other => panic!("expected InferredLimitExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn same_as_eq_rep_o_scan_charges_budget() {
+        // #707 P1-2: eq-rep-o must charge every scanned matching triple and
+        // the one-time object-index build instead of rescanning all of `g.all`
+        // for each equality pair. An 8-member class is 28 pairs x 2 directions
+        // = 56 scans; dense duplicate matches (4,700 per member) plus the
+        // index build exceed the 250k global cap rather than running unbounded.
+        let mut base = Vec::with_capacity(8 * 4_700);
+        for member in 0..8usize {
+            let object = format!("http://ex.org/m{member}");
+            for _ in 0..4_700usize {
+                base.push(ex_tb("http://ex.org/s", "http://ex.org/q", &object));
+            }
+        }
+        let same: Vec<oxrdf::Triple> = (0..7)
+            .map(|i| {
+                ex_tb(
+                    &format!("http://ex.org/m{i}"),
+                    OWL_SAME_AS,
+                    &format!("http://ex.org/m{}", i + 1),
+                )
+            })
+            .collect();
+        let mut all = base.clone();
+        all.extend(same);
+        let graph = AuditGraph::new_with_base(all, base.clone());
+        let existing: HashSet<String> = base.iter().map(nt_triple).collect();
+        let mut work = 0usize;
+        let err = equality_closure_post_pass(&graph, &existing, 500_000, 500_000, 0, &mut work)
+            .expect_err("eq-rep-o heavy scans must exhaust the global budget");
+        match err {
+            ReasoningMaterializeError::InferredLimitExceeded { max, actual } => {
+                assert_eq!(max, MAX_SAME_AS_WORK_OPS);
+                assert!(actual > MAX_SAME_AS_WORK_OPS);
+            }
+            other => panic!("expected InferredLimitExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn same_as_per_round_rebuild_and_clone_charges_budget() {
+        // #707 P1-2: the driver's per-round vector clones, AuditGraph
+        // rebuilds, and existing-set rebuilds must charge the global budget.
+        // This graph has zero sameAs-pass work, so only the rebuild/clone
+        // charges can trip the cap; 40k triples x ~7 charge sites exceeds it.
+        let mut base = Vec::with_capacity(40_000);
+        for i in 0..40_000usize {
+            base.push(ex_tb(
+                &format!("http://ex.org/s{i}"),
+                "http://ex.org/q",
+                &format!("http://ex.org/o{i}"),
+            ));
+        }
+        let graph = AuditGraph::new_with_base(base.clone(), base.clone());
+        let existing: HashSet<String> = base.iter().map(nt_triple).collect();
+        let mut work = 0usize;
+        same_as_post_pass(&graph, &existing, 50_000, 50_000, 0, &mut work)
+            .expect("no sameAs rules apply to this graph");
+        assert_eq!(work, 0, "post-pass itself does no sameAs work here");
+        let err = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect_err("per-round rebuild/clone charges must fail closed");
+        match err {
+            ReasoningMaterializeError::InferredLimitExceeded { max, actual } => {
+                assert_eq!(max, MAX_SAME_AS_WORK_OPS);
+                assert!(actual > MAX_SAME_AS_WORK_OPS);
             }
             other => panic!("expected InferredLimitExceeded, got {other:?}"),
         }
