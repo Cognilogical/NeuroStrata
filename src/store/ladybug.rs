@@ -13203,6 +13203,42 @@ impl LadybugStore {
         Ok(outcome)
     }
 
+    /// Puts the rows read for `namespace` at `epoch` into the in-house index,
+    /// unless another call loaded the namespace meanwhile. `false` when the
+    /// index was invalidated since the read.
+    ///
+    /// Adding a row that is there already takes the old one out first, which
+    /// walks the index: for a whole project that kept one worker thread busy
+    /// for most of a minute, and every call waiting on that thread with it.
+    fn install_lexical_docs(
+        &self,
+        namespace: &str,
+        epoch: u64,
+        docs: Vec<crate::fts::LexicalDoc>,
+    ) -> bool {
+        let mut index = self.lexical.write().unwrap_or_else(|e| e.into_inner());
+        if self.lexical_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+            return false;
+        }
+        // Only changed under the index lock, so the answer holds until the end.
+        let is_loaded = self
+            .lexical_loaded
+            .read()
+            .expect("lexical loaded lock")
+            .contains(namespace);
+        if !is_loaded {
+            for doc in docs {
+                index.add(doc);
+            }
+            // Last, so that a load cut short is not taken for a whole one.
+            self.lexical_loaded
+                .write()
+                .expect("lexical loaded lock")
+                .insert(namespace.to_string());
+        }
+        true
+    }
+
     async fn ensure_lexical_loaded(&self, namespace: &str) -> Result<()> {
         // `#8`: never index the recovery namespace into a tenant lexical
         // partition.
@@ -13272,19 +13308,9 @@ impl LadybugStore {
                 })
                 .await?;
 
-            {
-                let mut index = self.lexical.write().unwrap_or_else(|e| e.into_inner());
-                if self.lexical_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch {
-                    // Invalidated mid-load: fetch the active view again.
-                    continue;
-                }
-                for doc in docs {
-                    index.add(doc);
-                }
-                self.lexical_loaded
-                    .write()
-                    .expect("lexical loaded lock")
-                    .insert(namespace.to_string());
+            if !self.install_lexical_docs(namespace, epoch, docs) {
+                // Invalidated mid-load: fetch the active view again.
+                continue;
             }
             return Ok(());
         }
@@ -35382,6 +35408,78 @@ eurostrata\src\daemon.rs",
             .expect("graph read succeeds");
         let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
         assert_eq!(ids, vec!["narrow", "broad"]);
+    }
+
+    /// A refused load must leave the namespace unloaded, so that the next
+    /// searches load it, here two at once, and find its rows.
+    #[tokio::test]
+    async fn searches_after_a_refused_load_fill_the_index() {
+        let dir = std::env::temp_dir().join(format!("ns-refused-load-{}", uuid::Uuid::new_v4()));
+        let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        store.init("probe").await.expect("create the schema");
+        for n in 0..3 {
+            let mut payload = retired_test_payload("fact", "owner", json!({}));
+            payload.content = format!("keyword row {n}");
+            store
+                .upsert(
+                    "probe",
+                    &format!("row-{n}"),
+                    vec![1.0, 0.0, 0.0, 0.0],
+                    payload,
+                )
+                .await
+                .unwrap();
+        }
+        let is_loaded = || store.lexical_loaded.read().unwrap().contains("probe");
+        assert!(!is_loaded());
+
+        let held = store.hold_turn_for_tests().await;
+        let refused = store.ensure_lexical_loaded("probe").await;
+        assert!(is_store_busy(&refused.expect_err("the turn is held")));
+        assert!(!is_loaded(), "a refused load must not count as one");
+        drop(held);
+
+        let (first, second) = tokio::join!(
+            store.ensure_lexical_loaded("probe"),
+            store.ensure_lexical_loaded("probe")
+        );
+        first.unwrap();
+        second.unwrap();
+        assert!(is_loaded());
+        let mut index = store.lexical.write().unwrap();
+        let rows = index.remove_where("probe", |doc| doc.content.starts_with("keyword row"));
+        assert_eq!(rows, 3);
+    }
+
+    /// Two searches can load a namespace at the same time. The later one must
+    /// not add every row again: that took most of a minute on a real project.
+    #[tokio::test]
+    async fn a_namespace_loaded_meanwhile_is_not_added_again() {
+        let dir = std::env::temp_dir().join(format!("ns-one-load-{}", uuid::Uuid::new_v4()));
+        let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        let docs = |content: &str| {
+            let mut payload = retired_test_payload("fact", "owner", json!({}));
+            payload.content = content.to_string();
+            vec![LadybugStore::lexical_doc("probe", "row", &payload)]
+        };
+        let epoch = store
+            .lexical_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(store.install_lexical_docs("probe", epoch, docs("first")));
+        assert!(store.install_lexical_docs("probe", epoch, docs("second")));
+        {
+            let mut index = store.lexical.write().unwrap();
+            assert_eq!(
+                index.remove_where("probe", |doc| doc.content == "second"),
+                0
+            );
+            assert_eq!(index.remove_where("probe", |doc| doc.content == "first"), 1);
+        }
+        store
+            .lexical_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(!store.install_lexical_docs("other", epoch, docs("stale")));
+        assert!(!store.lexical_loaded.read().unwrap().contains("other"));
     }
 
     /// Superseded-generation targets left behind after re-ingestion do not
