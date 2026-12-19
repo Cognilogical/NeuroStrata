@@ -3333,8 +3333,11 @@ export const WORKING_SET_MAX_TOOL_DIGESTS = 128
 export const WORKING_SET_MAX_EVENT_IDS = 128
 export const WORKING_SET_MAX_INJECTION_KEYS = 128
 export const WORKING_SET_MAX_ACTIVE_SESSION_BYTES = 1048576
+/** @deprecated Whole read results are never shortened; retained for compatibility. */
 export const TOOL_GC_INLINE_THRESHOLD_BYTES = 3072
+/** @deprecated Whole read results are never shortened; retained for compatibility. */
 export const TOOL_GC_HEAD_BYTES = 512
+/** @deprecated Whole read results are never shortened; retained for compatibility. */
 export const TOOL_GC_TAIL_BYTES = 512
 export const TOOL_GC_STUB_MAX_BYTES = 512
 export const WORKING_SET_SUMMARY_MAX_BYTES = 512
@@ -3701,19 +3704,6 @@ function wsTruncateUtf8(text: string, maxBytes: number): string {
     used += size
   }
   return out
-}
-function wsTailUtf8(text: string, maxBytes: number): string {
-  if (maxBytes <= 0) return ''
-  const chars = Array.from(text)
-  let used = 0
-  let start = chars.length
-  while (start > 0) {
-    const size = Buffer.byteLength(chars[start - 1])
-    if (used + size > maxBytes) break
-    start--
-    used += size
-  }
-  return chars.slice(start).join('')
 }
 function wsSha(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex')
@@ -4271,6 +4261,107 @@ function wsNormalizeState(
 ): WorkingSetState {
   return wsValidateState(value, scope) ?? wsBlankState(scope)
 }
+/** True when a persisted working set names this exact project, namespace and session. */
+function wsSameWorkingSetIdentity(
+  value: Record<string, unknown>,
+  scope: WorkingSetScope
+): boolean {
+  return (
+    value.project_id === scope.projectId &&
+    value.namespace === scope.namespace &&
+    value.session_id === scope.sessionId
+  )
+}
+/**
+ * Adopt a same-identity working set written under another epoch. Everything
+ * epoch-derived is cleared; only durable graph state (roots, generation) is
+ * carried forward. The caller decides which epoch the adopted state lives in.
+ */
+function wsAdoptPersistedWorkingSet(
+  raw: unknown,
+  active: WorkingSetScope,
+  persisted: Record<string, unknown>
+): WorkingSetState | null {
+  const adoptedScope = { ...active, epoch: persisted.epoch as number }
+  const adopted = wsValidateState(raw, adoptedScope)
+  if (adopted === null) return null
+  adopted.tool_output_stubs = []
+  adopted.tool_output_digests = []
+  adopted.recent_event_ids = []
+  adopted.frame_fingerprint = wsEmptyFingerprint()
+  adopted.last_injected_fingerprint = wsEmptyFingerprint()
+  adopted.golden_injected_fingerprint = wsEmptyFingerprint()
+  return adopted
+}
+type WsHeldRefusal = 'foreign' | 'unreadable' | 'newer'
+interface WsHeldWorkingSet {
+  state: WorkingSetState | null
+  refusal: WsHeldRefusal | null
+}
+/**
+ * Resolve a persisted working set for this scope. A state that names a
+ * different project, namespace or session, has no usable identity or epoch, or
+ * was written under a newer epoch is refused: a caller must leave it untouched
+ * rather than overwrite it with a blank or older state. A same-identity state
+ * at this or an older epoch that is not usable resolves to a blank state (the
+ * epoch-derived bookkeeping is dropped, as supersession requires); a valid
+ * newer epoch is adopted without that bookkeeping.
+ */
+function wsInspectWorkingSet(
+  raw: unknown,
+  active: WorkingSetScope
+): WsHeldWorkingSet {
+  const exact = wsValidateState(raw, active)
+  if (exact !== null) return { state: exact, refusal: null }
+  const persisted = wsRecord(raw)
+  if (persisted === null) return { state: null, refusal: 'unreadable' }
+  if (!wsSameWorkingSetIdentity(persisted, active))
+    return { state: null, refusal: 'foreign' }
+  if (!wsU32(persisted.epoch)) return { state: null, refusal: 'unreadable' }
+  if (persisted.epoch <= active.epoch)
+    return { state: wsBlankState(active), refusal: null }
+  const adopted = wsAdoptPersistedWorkingSet(raw, active, persisted)
+  return adopted === null
+    ? { state: null, refusal: 'newer' }
+    : { state: adopted, refusal: null }
+}
+/**
+ * Writer policy: only a state that is this session's at this epoch may be
+ * mutated. Anything else is named in a warning and left byte-identical, so an
+ * older caller can never downgrade a newer working set or claim a foreign one.
+ */
+function wsWritableWorkingSet(
+  sessionPath: string,
+  active: WorkingSetScope,
+  raw: unknown
+): WorkingSetState | null {
+  const held = wsInspectWorkingSet(raw, active)
+  if (held.refusal === 'foreign') {
+    warnSessionFile(
+      `working-set:${sessionPath}`,
+      `${sessionPath} holds a working set for another project, namespace or session; leaving it untouched`
+    )
+    return null
+  }
+  if (held.refusal === 'unreadable') {
+    warnSessionFile(
+      `working-set-unreadable:${sessionPath}`,
+      `${sessionPath} holds a working set with no verifiable owner or epoch; leaving it untouched`
+    )
+    return null
+  }
+  if (
+    held.refusal === 'newer' ||
+    (held.state !== null && held.state.epoch > active.epoch)
+  ) {
+    warnSessionFile(
+      `working-set-newer:${sessionPath}`,
+      `${sessionPath} holds a working set from a newer epoch; leaving it untouched`
+    )
+    return null
+  }
+  return held.state
+}
 function wsReadBounded(path: string): string | null {
   let fd: number | null = null
   // Same pre-open gate as the session-file reader: refuse a symlink or FIFO
@@ -4448,28 +4539,24 @@ export async function loadWorkingSet(
   )
     return clean
   const raw = loaded.parent!.working_set
-  const exact = wsValidateState(raw, active)
-  if (exact !== null) return exact
-  const persisted = wsRecord(raw)
-  if (
-    !persisted ||
-    persisted.project_id !== active.projectId ||
-    persisted.namespace !== active.namespace ||
-    persisted.session_id !== active.sessionId ||
-    !wsU32(persisted.epoch) ||
-    persisted.epoch < active.epoch
-  )
-    return clean
-  const adoptedScope = { ...active, epoch: persisted.epoch }
-  const adopted = wsValidateState(raw, adoptedScope)
-  if (adopted === null) return clean
-  adopted.tool_output_stubs = []
-  adopted.tool_output_digests = []
-  adopted.recent_event_ids = []
-  adopted.frame_fingerprint = wsEmptyFingerprint()
-  adopted.last_injected_fingerprint = wsEmptyFingerprint()
-  adopted.golden_injected_fingerprint = wsEmptyFingerprint()
-  return adopted
+  const inspected = wsInspectWorkingSet(raw, active)
+  if (inspected.refusal === 'newer') {
+    // A newer-epoch working set that this build cannot adopt is refused:
+    // leave it untouched instead of replacing it with a blank state, and warn
+    // the operator. A same-epoch malformed or older state still resolves to a
+    // blank state below.
+    warnSessionFile(
+      `working-set-newer-read:${loaded.path}`,
+      `${loaded.path} holds a working set from a newer epoch that could not be` +
+        ` adopted; leaving it untouched`
+    )
+    // The raw state is unvalidated (the inspection refused it), so it must
+    // never reach a caller as a WorkingSetState: render, touch and mark code
+    // walks its fields and would throw. View it as blank at this epoch; the
+    // file itself stays byte-identical.
+    return inspected.state ?? clean
+  }
+  return inspected.state ?? clean
 }
 
 /** Merge only working_set into a valid parent session file, best effort. */
@@ -4487,12 +4574,29 @@ export async function persistWorkingSet(
   // working-set persist and a task, bridge or session-dir update cannot lose
   // each other's fields. The parent read is bounded and symlink-refusing: a
   // file over the cap stays untouched rather than being buffered or replaced.
+  const sessionPath = join(
+    scope.projectRoot,
+    '.NeuroStrata',
+    'active_session.json'
+  )
   mutateSessionFileLocked(
     scope.projectRoot,
-    join(scope.projectRoot, '.NeuroStrata', 'active_session.json'),
+    sessionPath,
     (current) => {
       const parent = current ?? {}
-      parent.working_set = state
+      if (!Object.hasOwn(parent, 'working_set')) {
+        parent.working_set = state
+        return parent
+      }
+      // A foreign, unverifiable or newer-epoch working set is not this
+      // caller's to replace: the writer warns and keeps its bytes.
+      const held = wsWritableWorkingSet(sessionPath, scope, parent.working_set)
+      if (held === null) return undefined
+      parent.working_set = {
+        ...state,
+        tool_output_stubs: held.tool_output_stubs,
+        tool_output_digests: held.tool_output_digests
+      }
       return parent
     },
     WORKING_SET_MAX_ACTIVE_SESSION_BYTES
@@ -5142,16 +5246,12 @@ function wsEligibleTool(toolName: string): string | null {
 function wsToolPath(
   filePath: string | null,
   toolName: string,
-  projectRoot?: string
+  projectRoot: string
 ): string | null {
   if (toolName === 'grep' || toolName === 'glob' || toolName === 'mcp_glob')
     return '-'
   if (filePath === null || filePath.trim() === '') return null
-  return projectRoot === undefined
-    ? wsRelPath(filePath.trim())
-      ? filePath.trim()
-      : null
-    : wsNormalizeTouchPath(filePath, projectRoot)
+  return wsNormalizeTouchPath(filePath, projectRoot)
 }
 function wsGoverningIds(value: string[]): string[] | null {
   if (!Array.isArray(value) || value.length > 8) return null
@@ -5173,61 +5273,23 @@ function wsToolPointer(
       : `${base} | governing_ids=[]]`
   return Buffer.byteLength(pointer) <= TOOL_GC_STUB_MAX_BYTES ? pointer : null
 }
-function wsOutputSummary(raw: string): { head: string; tail: string } {
-  const normalized = wsNormalizedText(raw)
-  const bytes = Buffer.byteLength(normalized)
-  if (bytes <= 1024) return { head: normalized, tail: '' }
-  return {
-    head: wsTruncateUtf8(normalized, TOOL_GC_HEAD_BYTES),
-    tail: wsTailUtf8(normalized, TOOL_GC_TAIL_BYTES)
-  }
-}
-function wsDehydratedText(raw: string, pointer: string): string {
-  const { head, tail } = wsOutputSummary(raw)
-  return [
-    '[NeuroStrata GC Summary — head]',
-    head,
-    '[NeuroStrata GC Summary — tail]',
-    tail,
-    pointer,
-    ''
-  ].join('\n')
+interface ReadOutputMetadata {
+  tool: string
+  path: string
+  ids: string[]
+  bytes: number
+  sha256: string
+  pointer: string
+  id: string
 }
 
-/** Pure size-based dehydration; duplicate history belongs to the scoped helper. */
-export function dehydrateToolOutput(
-  rawText: string,
-  toolName: string,
-  filePath: string | null,
-  governingIds: string[]
-): { text: string; dehydrated: boolean; digest?: ToolOutputDigest } {
-  const tool = wsEligibleTool(toolName)
-  const path = tool === null ? null : wsToolPath(filePath, tool)
-  const ids = wsGoverningIds(governingIds)
-  if (
-    tool === null ||
-    path === null ||
-    ids === null ||
-    typeof rawText !== 'string'
-  )
-    return { text: rawText, dehydrated: false }
-  const normalized = wsNormalizedText(rawText)
-  const bytes = Buffer.byteLength(normalized)
-  if (bytes <= TOOL_GC_INLINE_THRESHOLD_BYTES)
-    return { text: rawText, dehydrated: false }
-  const sha256 = wsSha(normalized).slice(0, 12)
-  const pointer = wsToolPointer(path, sha256, bytes, ids)
-  if (pointer === null) return { text: rawText, dehydrated: false }
-  return { text: wsDehydratedText(rawText, pointer), dehydrated: true }
-}
-function wsRecordToolOutput(
-  state: WorkingSetState,
+function wsReadOutputMetadata(
   scope: WorkingSetScope,
   rawText: string,
   toolName: string,
   filePath: string | null,
   governingIds: string[]
-): { text: string; dehydrated: boolean; digest?: ToolOutputDigest } {
+): ReadOutputMetadata | null {
   const tool = wsEligibleTool(toolName)
   const path =
     tool === null ? null : wsToolPath(filePath, tool, scope.projectRoot)
@@ -5238,16 +5300,22 @@ function wsRecordToolOutput(
     ids === null ||
     typeof rawText !== 'string'
   )
-    return { text: rawText, dehydrated: false }
+    return null
   const normalized = wsNormalizedText(rawText)
   const bytes = Buffer.byteLength(normalized)
   const sha256 = wsSha(normalized).slice(0, 12)
   const pointer = wsToolPointer(path, sha256, bytes, ids)
-  if (pointer === null) return { text: rawText, dehydrated: false }
+  if (pointer === null) return null
   const id = `tool:${wsSha(`${scope.projectId}\n${scope.namespace}\n${scope.sessionId}\n${scope.epoch}\n${tool}\n${path}\n${sha256}`)}`
-  const repeated = state.tool_output_digests.some(
-    (digest) => digest.path_key === path && digest.epoch === scope.epoch
-  )
+  return { tool, path, ids, bytes, sha256, pointer, id }
+}
+
+function wsRecordToolOutput(
+  state: WorkingSetState,
+  scope: WorkingSetScope,
+  output: ReadOutputMetadata
+): void {
+  const { tool, path, ids, bytes, sha256, pointer, id } = output
   const prior = state.tool_output_digests.find((digest) => digest.id === id)
   const digest: ToolOutputDigest = {
     id,
@@ -5281,15 +5349,22 @@ function wsRecordToolOutput(
     stub
   ]
   wsCapToolPairs(state)
-  const dehydrated = repeated || bytes > TOOL_GC_INLINE_THRESHOLD_BYTES
-  return {
-    text: dehydrated ? wsDehydratedText(rawText, pointer) : rawText,
-    dehydrated,
-    digest
-  }
 }
 
-/** Scoped duplicate-aware read dehydration with digest/stub pair persistence. */
+/**
+ * @deprecated Read results always reach the agent whole. Retained for one
+ * compatibility release; callers should use runWorkingSetToolCycle.
+ */
+export function dehydrateToolOutput(
+  rawText: string,
+  _toolName: string,
+  _filePath: string | null,
+  _governingIds: string[]
+): { text: string; dehydrated: boolean; digest?: ToolOutputDigest } {
+  return { text: rawText, dehydrated: false }
+}
+
+/** @deprecated Use recordReadOutput; this compatibility wrapper never cuts text. */
 export async function dehydrateRepeatedReadOutput(
   scopeInput: WorkingSetScope,
   rawText: string,
@@ -5297,20 +5372,68 @@ export async function dehydrateRepeatedReadOutput(
   filePath: string | null,
   governingIds: string[]
 ): Promise<{ text: string; dehydrated: boolean; digest?: ToolOutputDigest }> {
+  await recordReadOutput(scopeInput, rawText, toolName, filePath, governingIds)
+  return { text: rawText, dehydrated: false }
+}
+
+/**
+ * Record a read result's digest and stub for the working-set frame. The
+ * result itself always reaches the agent whole.
+ */
+export async function recordReadOutput(
+  scopeInput: WorkingSetScope,
+  rawText: string,
+  toolName: string,
+  filePath: string | null,
+  governingIds: string[]
+): Promise<void> {
   const scope = wsScope(scopeInput)
-  if (scope === null) return { text: rawText, dehydrated: false }
-  const state = await loadWorkingSet(scope)
-  const result = wsRecordToolOutput(
-    state,
+  if (scope === null) return
+  const output = wsReadOutputMetadata(
     scope,
     rawText,
     toolName,
     filePath,
     governingIds
   )
-  const swept = sweepWorkingSet(state)
-  await persistWorkingSet(scope, swept)
-  return result
+  if (output === null) return
+  const sessionPath = join(
+    scope.projectRoot,
+    '.NeuroStrata',
+    'active_session.json'
+  )
+  mutateSessionFileLocked(
+    scope.projectRoot,
+    sessionPath,
+    (current) => {
+      const parent = current ?? {}
+      const held = Object.hasOwn(parent, 'working_set')
+        ? wsWritableWorkingSet(sessionPath, scope, parent.working_set)
+        : wsBlankState(scope)
+      if (held === null) {
+        warnSessionFile(
+          `working-set-sweep:${sessionPath}`,
+          `${sessionPath}: the read record was not persisted because the working set refused update`
+        )
+        return undefined
+      }
+      wsRecordToolOutput(held, scope, output)
+      const next = wsValidateState(sweepWorkingSet(held), scope)
+      if (next === null) {
+        // The locked mutation did run, so returning silently would look like
+        // a successful record. Name the refusal: the frame may under-report
+        // this read, but the caller and the operator can see why.
+        warnSessionFile(
+          `working-set-sweep:${sessionPath}`,
+          `${sessionPath}: the read record was not persisted because the swept working set failed validation`
+        )
+        return undefined
+      }
+      parent.working_set = next
+      return parent
+    },
+    WORKING_SET_MAX_ACTIVE_SESSION_BYTES
+  )
 }
 function wsRecallStub(
   state: WorkingSetState,
@@ -6300,9 +6423,11 @@ export function sessionOwnParent(
       session_id: sessionId
     }
     delete view.active_task_id
-    // The saved task block belongs to the top-level task.
-    if (asString(parent.task_id ?? parent.active_task_id) !== own.taskId)
+    // The saved task block and handoff note belong to the top-level task.
+    if (asString(parent.task_id ?? parent.active_task_id) !== own.taskId) {
       delete view.subagent_prompt_injection
+      delete view.handoff_note
+    }
     return view
   }
   // No own entry. The per-session map is authoritative: another session's
@@ -6314,6 +6439,7 @@ export function sessionOwnParent(
     delete view.active_task_id
     delete view.status
     delete view.subagent_prompt_injection
+    delete view.handoff_note
     delete view.session_id
     return view
   }
@@ -6826,7 +6952,7 @@ export async function markWorkingSetTouches(
   await persistWorkingSet(scope, final.state)
 }
 
-/** Shared tool cycle: observe touches, dehydrate text, and return one frame. */
+/** Shared tool cycle: observe touches, record the read, and return one frame. */
 export async function runWorkingSetToolCycle(input: {
   scope: WorkingSetScope
   turnId?: string
@@ -6839,21 +6965,23 @@ export async function runWorkingSetToolCycle(input: {
   advanceTurn: boolean
   subagent?: boolean
 }): Promise<{
-  replacementText: string | null
   frame: string
   fingerprint: string
   goldenFingerprint?: string
-  dehydrated: boolean
   changed: boolean
+  /** @deprecated Results are never replaced; always null. */
+  replacementText: null
+  /** @deprecated Results are never shortened; always false. */
+  dehydrated: false
 }> {
   const scope = wsScope(input.scope)
   if (!scope)
     return {
-      replacementText: null,
       frame: '',
       fingerprint: wsEmptyFingerprint(),
-      dehydrated: false,
-      changed: false
+      changed: false,
+      replacementText: null,
+      dehydrated: false
     }
   const current = await loadWorkingSet(scope)
   const beforeFingerprint = current.frame_fingerprint
@@ -6866,12 +6994,12 @@ export async function runWorkingSetToolCycle(input: {
   ) {
     const rendered = renderWorkingSetFrame(current, wsActiveParent(scope))
     return {
-      replacementText: null,
       frame: rendered.text,
       fingerprint: rendered.fingerprint,
       goldenFingerprint: rendered.goldenFingerprint,
-      dehydrated: false,
-      changed: false
+      changed: false,
+      replacementText: null,
+      dehydrated: false
     }
   }
   const args = asRecord(input.toolInput) ?? {}
@@ -6897,22 +7025,18 @@ export async function runWorkingSetToolCycle(input: {
   } else {
     await markWorkingSetTouches(scope, touched, input.eventId)
   }
-  let replacementText: string | null = null
-  let dehydrated = false
   if (
     !input.isError &&
     input.outputIsText &&
     typeof input.rawText === 'string'
   ) {
-    const result = await dehydrateRepeatedReadOutput(
+    await recordReadOutput(
       scope,
       input.rawText,
       input.toolName,
       filePath ?? null,
       []
     )
-    dehydrated = result.dehydrated
-    if (dehydrated) replacementText = result.text
   }
   const state = await loadWorkingSet(scope)
   const parent = wsActiveParent(scope)
@@ -6935,12 +7059,12 @@ export async function runWorkingSetToolCycle(input: {
   }
   await persistWorkingSet(scope, final.state)
   return {
-    replacementText,
     frame: final.frame,
     fingerprint: final.fingerprint,
     goldenFingerprint: final.goldenFingerprint,
-    dehydrated,
-    changed
+    changed,
+    replacementText: null,
+    dehydrated: false
   }
 }
 
@@ -7058,20 +7182,51 @@ export async function persistInjectionMarks(
   // failure mode is a duplicate resend, never a lost rule (#706 F2).
   let ran = false
   let validated = false
+  let refused = false
+  const sessionPath = join(
+    active.projectRoot,
+    '.NeuroStrata',
+    'active_session.json'
+  )
   const persisted = mutateSessionFileLocked(
     active.projectRoot,
-    join(active.projectRoot, '.NeuroStrata', 'active_session.json'),
+    sessionPath,
     (current) => {
       ran = true
       const parent = current ?? {}
-      const base = (parent.working_set ?? fallback) as WorkingSetState
+      let base: WorkingSetState
+      let baseScope = active
+      if (Object.hasOwn(parent, 'working_set')) {
+        const held = wsWritableWorkingSet(
+          sessionPath,
+          active,
+          parent.working_set
+        )
+        if (held === null) {
+          refused = true
+          return undefined
+        }
+        base = held
+      } else {
+        const fallbackScope = {
+          ...active,
+          epoch: wsU32(fallback.epoch) ? fallback.epoch : active.epoch
+        }
+        const validFallback = wsValidateState(fallback, fallbackScope)
+        if (validFallback !== null) {
+          base = validFallback
+          baseScope = fallbackScope
+        } else {
+          base = wsBlankState(active)
+        }
+      }
       const next = wsValidateState(
         {
           ...base,
           golden_injected_fingerprint: golden,
           ...(last === null ? {} : { last_injected_fingerprint: last })
         },
-        active
+        baseScope
       )
       if (next === null) return parent
       validated = true
@@ -7085,7 +7240,7 @@ export async function persistInjectionMarks(
       `persistInjectionMarks:unavailable:${active.projectRoot}`,
       'Golden Rule injection marks could not be persisted because the session state could not be locked/read; the rules may be sent again.'
     )
-  else if (!validated)
+  else if (!validated && !refused)
     warnSessionFile(
       `persistInjectionMarks:invalid:${active.projectRoot}`,
       'Golden Rule injection marks were rejected by working-set validation; the rules may be sent again.'
@@ -9295,9 +9450,10 @@ export async function sessionContextHandler(
         event.system,
         tier0.text
       )
+      // The plugin's own frame is not history, so it does not count there.
       if (cycle.changed)
         event.messages = projectWorkingSetMessages(
-          event.messages,
+          event.messages.filter((message: unknown) => !wsIsOwnMessage(message)),
           state
         ).messages
       upsertWorkingSetMessageTailDelta(event.messages, delta.text)
@@ -9928,10 +10084,9 @@ const executeAfterHandler = async (
     event?.isError === true ||
     targetRec?.isError === true ||
     asRecord(event?.result).isError === true
-  let replacementText: string | null = null
   if (scope) {
     try {
-      const cycle = await runWorkingSetToolCycle({
+      await runWorkingSetToolCycle({
         scope,
         turnId: asString(
           event?.turnID ?? event?.turn_id ?? meta?.turnID ?? meta?.turn_id
@@ -9944,7 +10099,6 @@ const executeAfterHandler = async (
         isError,
         advanceTurn: true
       })
-      replacementText = cycle.replacementText
     } catch {
       // Working-set collection is advisory and must not block tool execution.
     }
@@ -10031,16 +10185,14 @@ const executeAfterHandler = async (
 
   const legacyPrefix = pendingBlock ? `${pendingBlock}\n\n` : ''
   const newSuffix = suffixParts.slice(pendingBlock ? 1 : 0).join('\n\n')
-  const outputText = replacementText ?? rawText
-  const combined = outputText
-    ? `${legacyPrefix}${outputText}${newSuffix ? '\n\n' + newSuffix : ''}`
+  const combined = rawText
+    ? `${legacyPrefix}${rawText}${newSuffix ? '\n\n' + newSuffix : ''}`
     : `${legacyPrefix}${newSuffix}`
 
   // Only mutate the event when there is actually something to prepend or
   // append; otherwise leave event.result.content / output / content untouched
   // (preserving the tool's original output, including V2 content arrays).
-  const hasAnything =
-    !!pendingBlock || newSuffix !== '' || replacementText !== null
+  const hasAnything = !!pendingBlock || newSuffix !== ''
   if (hasAnything && event && typeof event === 'object') {
     // OpenCode V2: mutate event.result.content in-place (and result.output).
     // Content stays a list of parts unless the host sent a string: OpenCode

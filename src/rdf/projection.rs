@@ -1004,7 +1004,7 @@ pub fn memory_to_quads(
     quads.push(Quad {
         subject: subject.clone(),
         predicate: NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
-        object: Term::NamedNode(NamedNode::new_unchecked(format!("urn:neurostrata:Memory"))),
+        object: Term::NamedNode(NamedNode::new_unchecked("urn:neurostrata:Memory")),
         graph_name: graph.clone(),
     });
 
@@ -1112,19 +1112,34 @@ pub fn edge_to_quads(
     quads
 }
 
+/// Everything a row's twin projection needs beyond the row itself: the graph
+/// coordinates it is written under and the namespace snapshot its reducers
+/// read.
+pub struct TwinProjectionContext<'a> {
+    pub namespace: &'a str,
+    pub tier: Tier,
+    pub generation: u64,
+    pub schemas: &'a BTreeMap<String, crate::digital_twin::TwinSchema>,
+    pub rows: &'a [(String, MemoryPayload)],
+    pub edges: &'a [(String, String, String, Option<EdgeProvenance>)],
+}
+
 /// Emit schema-resolved `rdf:type urn:neurostrata:interface:<slug>` and
 /// `ns:twinDerived_<name>` quads for a `digital_twin` row given the namespace's
 /// active schema map, rows, and edges.
 pub fn twin_schema_and_reducer_quads_for_row(
     id: &str,
     payload: &MemoryPayload,
-    namespace: &str,
-    tier: Tier,
-    generation: u64,
-    schemas: &BTreeMap<String, crate::digital_twin::TwinSchema>,
-    rows: &[(String, MemoryPayload)],
-    edges: &[(String, String, String, Option<EdgeProvenance>)],
+    ctx: &TwinProjectionContext<'_>,
 ) -> Vec<Quad> {
+    let TwinProjectionContext {
+        namespace,
+        tier,
+        generation,
+        schemas,
+        rows,
+        edges,
+    } = ctx;
     let mut quads = Vec::new();
     if payload.memory_type != "digital_twin" {
         return quads;
@@ -1380,7 +1395,16 @@ pub fn rows_to_quads(
         let mut qs = memory_to_quads(id, payload, namespace, tier, generation);
         if !schemas.is_empty() && payload.memory_type == "digital_twin" {
             let extra = twin_schema_and_reducer_quads_for_row(
-                id, payload, namespace, tier, generation, &schemas, rows, edges,
+                id,
+                payload,
+                &TwinProjectionContext {
+                    namespace,
+                    tier,
+                    generation,
+                    schemas: &schemas,
+                    rows,
+                    edges,
+                },
             );
             for eq in extra {
                 if !qs.contains(&eq) {
@@ -1553,7 +1577,7 @@ mod tests {
         let qs = memory_to_quads("m1", &p, "ns", Tier::Domain, 0);
 
         // All subjects should be the memory subject
-        let subj = format!("urn:neurostrata:memory:m1");
+        let subj = "urn:neurostrata:memory:m1";
         assert!(qs.iter().all(|q| {
             match &q.subject {
                 NamedOrBlankNode::NamedNode(nn) => nn.as_str() == subj,
@@ -1571,9 +1595,7 @@ mod tests {
         let qs2 = memory_to_quads("m2", &p, "ns", Tier::Domain, 0);
         assert!(qs2.iter().all(|q| {
             match &q.subject {
-                NamedOrBlankNode::NamedNode(nn) => {
-                    nn.as_str() == format!("urn:neurostrata:memory:m2")
-                }
+                NamedOrBlankNode::NamedNode(nn) => nn.as_str() == "urn:neurostrata:memory:m2",
                 _ => false,
             }
         }));
@@ -2060,16 +2082,16 @@ mod tests {
 
         // 2. Default lexical recall excludes action_type and action_receipt
         let lex_hits = store
-            .search_lexical(
-                "ns-recall",
-                "cryogenicmanifold77",
-                10,
-                false,
-                false,
-                &[],
-                "alice",
-                0,
-            )
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "ns-recall",
+                query: "cryogenicmanifold77",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "alice",
+                fuzzy_max_distance: 0,
+            })
             .await
             .unwrap();
         let lex_ids: Vec<&str> = lex_hits.results.iter().map(|r| r.id.as_str()).collect();

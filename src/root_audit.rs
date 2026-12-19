@@ -337,22 +337,13 @@ fn bound_elsewhere(reference: &Value, root: &Path, bindings: &HashMap<String, Pa
     !crate::root_marker::same_folder(bound_root, root)
 }
 
-/// Audit rows already read from a namespace. Rows are taken as given apart
-/// from the active filter, so a caller that read them through the daemon gets
-/// the same report as [`audit_namespace`].
-pub fn audit_rows(
-    rows: &[SearchResult],
-    namespace: &str,
-    root: &Path,
-    bindings: &HashMap<String, PathBuf>,
-) -> AuditReport {
-    audit_rows_for(rows, namespace, root, None, bindings)
-}
-
-/// [`audit_rows`] with corrections spelled relative to `planned` (`root
-/// audit --for-root`) when given: keys that name files under `root` today
-/// are rewritten to the keys the planned root produces for them, so applying
-/// the calls and then moving the root there loses nothing.
+/// Audit rows already read from a namespace, with corrections spelled
+/// relative to `planned` (`root audit --for-root`) when given: keys that name
+/// files under `root` today are rewritten to the keys the planned root
+/// produces for them, so applying the calls and then moving the root there
+/// loses nothing. Rows are taken as given apart from the active filter, so a
+/// caller that read them through the daemon gets the same report as
+/// [`audit_namespace`].
 pub fn audit_rows_for(
     rows: &[SearchResult],
     namespace: &str,
@@ -750,6 +741,12 @@ mod tests {
         async fn init(&self, ns: &str) -> anyhow::Result<()> {
             self.bump();
             self.inner.init(ns).await
+        }
+        async fn active_generation_snapshot(
+            &self,
+            ns: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.inner.active_generation_snapshot(ns).await
         }
         async fn upsert(
             &self,
