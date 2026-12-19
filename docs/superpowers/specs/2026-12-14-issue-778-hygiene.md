@@ -13,7 +13,7 @@ main for a batch of merged PRs. This lane handles the task/docs hygiene rows fro
 #742, #745, #754 and #763: documentation that no longer matches the shipped
 graph or the shipped reply shapes, one under-asserting test, and the one
 "once per context" gap for related rulings (R5, tracked as
-`neurostrata-nng4`).
+`neurostrata-nng4`, closed in this lane).
 
 No unintended production behaviour drift. The one intended behaviour change is
 R5: related rulings are sent once per context on claim and task_get. Every

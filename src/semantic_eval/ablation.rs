@@ -544,18 +544,18 @@ async fn search_arm(
     let vector = embedder.embed(&query.text).await?;
     let started = Instant::now();
     let outcome = store
-        .search_hybrid_with_domain(
-            NAMESPACE,
+        .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
+            namespace: NAMESPACE,
             vector,
-            TOP_K,
-            false,
-            false,
-            true,
-            &[query.domain.clone()],
-            Some(query.text.as_str()),
+            limit: TOP_K,
+            include_tasks: false,
+            include_archived: false,
+            include_code_ast: true,
+            domains: std::slice::from_ref(&query.domain),
+            query_text: Some(query.text.as_str()),
             exact,
-            SearchMode::Default,
-        )
+            search_mode: SearchMode::Default,
+        })
         .await?;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok((
@@ -774,8 +774,6 @@ pub async fn run_ablation(
 mod tests {
     use super::*;
     use serde_json::{json, Value};
-
-    const NS: &str = "semantic-eval-ablation-test";
 
     fn bundled_path() -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("eval/semantic/retrieval.json")

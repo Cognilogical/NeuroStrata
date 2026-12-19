@@ -1915,13 +1915,6 @@ fn triples_to_dataset(triples: &[oxrdf::Triple]) -> oxrdf::Dataset {
     ds
 }
 
-fn certified_closure(
-    triples: &[oxrdf::Triple],
-    namespace: &str,
-) -> Result<MaterializationCertificate, OntologyPlanError> {
-    certified_closure_with_limit(triples, namespace, 50_000)
-}
-
 fn certified_closure_with_limit(
     triples: &[oxrdf::Triple],
     namespace: &str,
@@ -2184,6 +2177,15 @@ impl OntologyIndex {
         request: &OntologyPlanRequest,
         input: &OntologyPlanInput,
     ) -> Result<OntologyPlanReport, OntologyPlanError> {
+        self.plan_mutation_diff_with_closure_limit(request, input, 50_000)
+    }
+
+    fn plan_mutation_diff_with_closure_limit(
+        &self,
+        request: &OntologyPlanRequest,
+        input: &OntologyPlanInput,
+        max_inferred_triples: usize,
+    ) -> Result<OntologyPlanReport, OntologyPlanError> {
         let base = parse_turtle_triples(&input.base_turtle)?;
         let adds = parse_add_triples(request.add_turtle.as_deref())?;
         let rets = parse_retract_triples(&request.retract_triples)?;
@@ -2196,8 +2198,10 @@ impl OntologyIndex {
         let pre_turtle = triples_to_turtle(&base)?;
         let post_turtle = triples_to_turtle(&post)?;
 
-        let pre_closure = certified_closure(&base, &request.namespace)?;
-        let post_closure = certified_closure(&post, &request.namespace)?;
+        let pre_closure =
+            certified_closure_with_limit(&base, &request.namespace, max_inferred_triples)?;
+        let post_closure =
+            certified_closure_with_limit(&post, &request.namespace, max_inferred_triples)?;
 
         let pre_conclusions: HashSet<String> = pre_closure
             .certificate
@@ -2377,9 +2381,10 @@ mod tests {
 
     #[test]
     fn certified_closure_rejects_truncated_materialization() {
-        // A functional-property group of 5,000 values would drive ~12.5M
-        // prp-fp sameAs pairs inside the upstream reasoner. certified_closure
-        // must reject the cross product before that materialization runs.
+        // A functional-property group of 5,000 values would drive 25,000,000
+        // prp-fp sameAs pairs (n^2, reflexive pairs included) inside the
+        // upstream reasoner. certified_closure must reject the cross product
+        // before that materialization runs.
         let mut base: Vec<oxrdf::Triple> = Vec::new();
         base.push(oxrdf::Triple::new(
             oxrdf::NamedNode::new_unchecked("http://ex.org/p"),
@@ -2422,6 +2427,45 @@ mod tests {
             ));
         }
         let err = certified_closure_with_limit(&base, "test/consumer-truncation", 32)
+            .expect_err("a flag-truncated certificate must never escape as success");
+        match err {
+            OntologyPlanError::Reasoning(msg) => {
+                assert_eq!(msg, "OWL-RL materialization truncated: closure incomplete")
+            }
+            other => panic!("expected exact truncation rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_mutation_diff_rejects_truncated_closure() {
+        // F-P2-3: the fail-closed truncation rejection must be reachable from
+        // the real consumer, not only from a direct certificate call. The same
+        // symmetric-property fixture that flag-truncates at a cap of 32 must
+        // make the plan fail instead of returning a partial report.
+        let mut base = String::from(
+            "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+             @prefix ex: <http://ex.org/> .\n\
+             ex:p a owl:SymmetricProperty .\n",
+        );
+        for i in 0..120usize {
+            base.push_str(&format!("ex:s{i} ex:p ex:o{i} .\n"));
+        }
+        let request = OntologyPlanRequest {
+            namespace: "test/ns".to_string(),
+            scenario_id: None,
+            add_turtle: None,
+            retract_triples: Vec::new(),
+            candidate_shacl_turtle: None,
+        };
+        let plan_input = OntologyPlanInput {
+            base_turtle: base,
+            shapes_turtle: None,
+            visible_memory_ids: Vec::new(),
+            visible_file_paths: Vec::new(),
+            visible_action_asks: Vec::new(),
+        };
+        let err = OntologyIndex::empty()
+            .plan_mutation_diff_with_closure_limit(&request, &plan_input, 32)
             .expect_err("a flag-truncated certificate must never escape as success");
         match err {
             OntologyPlanError::Reasoning(msg) => {
@@ -3379,7 +3423,8 @@ ns:CustomRuleDomainShape a sh:NodeShape ;
 ns:CustomRuleDomainShape a sh:NodeShape ;
     sh:targetClass ns:Rule ;
     sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "custom domain required" ] ;
-    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "custom domain required (second)" ] .
+    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "custom domain required (second)" ] ;
+    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "custom domain required" ] .
 "#,
         )
         .expect("shapes load");
@@ -3409,10 +3454,67 @@ ns:CustomRuleDomainShape a sh:NodeShape ;
             domain_reasons.contains(&"custom domain required (second)"),
             "second distinct reason missing: {domain_reasons:?}"
         );
-        // no exact duplicate (same field+same why) doubled
-        let mut seen = std::collections::BTreeSet::new();
-        for r in &domain_reasons {
-            assert!(seen.insert((*r).to_string()), "duplicate field+why: {r}");
-        }
+        // exact duplicate (same field+same why) is collapsed to one, while the
+        // distinct reason survives: the third constraint repeats the first.
+        assert_eq!(
+            domain_reasons
+                .iter()
+                .filter(|r| **r == "custom domain required")
+                .count(),
+            1,
+            "exact duplicate must be deduped: {domain_reasons:?}"
+        );
+    }
+
+    #[test]
+    fn shacl_validate_custom_shape_e2e_pins_and_merge_table() {
+        // #707 P1-3: through the production wiring path, same-field/different
+        // reason, same-reason/different-field, and exact duplicate all follow
+        // AND-merge semantics (one fixture per condition pair).
+        let mut idx = OntologyIndex::from_entries(Vec::new());
+        idx.load_shacl_shapes(
+            r#"
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ns: <https://neurostrata.org/vocab#> .
+ns:AndMergeShape a sh:NodeShape ;
+    sh:targetClass ns:Rule ;
+    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "shared msg" ] ;
+    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "shared msg" ] ;
+    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "distinct msg" ] ;
+    sh:property [ sh:path ns:trigger ; sh:minCount 1 ; sh:message "shared msg" ] .
+"#,
+        )
+        .expect("shapes load");
+        let payload = MemoryPayload {
+            content: "rule body".to_string(),
+            user_id: "u1".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: "".to_string(),
+            location_lines: "".to_string(),
+            metadata: serde_json::json!({"source": "owner", "enforcement": "ENFORCED"}),
+        };
+        let v = idx.validate_strict_post_image(&payload);
+        let domain: Vec<&str> = v
+            .iter()
+            .filter(|x| x.field == "metadata.domain")
+            .map(|x| x.why.as_str())
+            .collect();
+        assert_eq!(
+            domain.iter().filter(|w| **w == "shared msg").count(),
+            1,
+            "same field + same why collapses to one: {domain:?}"
+        );
+        assert!(domain.contains(&"distinct msg"), "{domain:?}");
+        assert!(
+            v.iter()
+                .any(|x| x.field == "metadata.trigger" && x.why == "shared msg"),
+            "same why + different field must remain: {v:?}"
+        );
+        assert_eq!(
+            v.iter().filter(|x| x.why == "shared msg").count(),
+            2,
+            "shared msg survives once per field: {v:?}"
+        );
     }
 }

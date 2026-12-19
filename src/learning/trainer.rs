@@ -9,12 +9,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::judgment::laya_onnx::{LocalTrainingRuntime, ModelVersion};
 
-/// Legacy compact stub graph (128 bytes, `builtin-graph` marker) kept only for
-/// tests that explicitly exercise stub detection. Defined in
-/// `judgment::laya_onnx` so the production dependency stays one-way
-/// (`learning` -> `judgment`); re-exported here for training fixtures.
-pub use crate::judgment::laya_onnx::builtin_onnx_model_bytes;
-
 /// Canonical name of the 6-feature pairwise schema shared with
 /// `judgment::laya_onnx`. A calibration file that declares any other schema is
 /// not interpretable and is refused by the loader.
@@ -943,29 +937,10 @@ fn similarity_from_observation_row(value: &serde_json::Value) -> Option<f64> {
     best_conf.or_else(|| best_dist.map(|d| (1.0 - d).clamp(0.0, 1.0)))
 }
 
-/// Reads labeled calibration pairs from a JSONL training file, projecting
-/// each row onto the 6-feature schema and reducing it to the scalar similarity
-/// proxy the temperature fitter and evaluator consume. Kept for existing call
-/// sites; the rich form is `read_training_examples`.
-///
-/// Every pair is pushed as a probability in `[0, 1]` — never a logit —
-/// because `TemperatureFitter::fit` and `evaluator::evaluate_pairs` both
-/// consume `(prob, label)` pairs and logit-scale values would be clamped
-/// inside their `ln(p / (1 - p))` conversions.
-pub fn read_calibration_pairs(path: &std::path::Path) -> Vec<(f32, bool)> {
-    read_training_examples(path)
-        .into_iter()
-        .map(|ex| {
-            let f = example_to_features(&ex);
-            let score = (f[0] * 0.4 + f[1] * 0.3 + f[2] * 0.2 + f[3] * 0.1).clamp(0.0, 1.0);
-            (score, ex.label)
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::judgment::laya_onnx::builtin_onnx_model_bytes;
     use std::path::PathBuf;
 
     #[test]
@@ -1397,8 +1372,10 @@ mod tests {
             hex::encode(cal_hasher.finalize()),
             "manifest must hash the calibration.json it ships"
         );
+        let anchor = crate::judgment::laya_onnx::fixture_anchor(&cand_dir);
         let provider =
-            LayaOnnxProvider::load(&cand_dir, Arc::new(tokio::sync::Semaphore::new(1))).unwrap();
+            LayaOnnxProvider::load(&cand_dir, Arc::new(tokio::sync::Semaphore::new(1)), &anchor)
+                .unwrap();
         assert_eq!(provider.state(), crate::judgment::RuntimeState::Ready);
         let mem = crate::traits::MemoryPayload {
             content: String::new(),
