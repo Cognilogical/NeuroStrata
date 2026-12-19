@@ -1982,6 +1982,73 @@ ns:CriticalityShape a sh:NodeShape ;
     }
 
     #[test]
+    fn merge_w3c_violations_pins_all_and_condition_pairs() {
+        // #707 P1-3: the merge rule is AND (field AND why). Pin the full
+        // truth table, one fixture per pair, not only the same-field row.
+        let seed = || {
+            vec![ShaclViolation {
+                field: "metadata.source".to_string(),
+                why: "reason A".to_string(),
+            }]
+        };
+        let cases: [(&str, ShaclViolation, usize); 4] = [
+            (
+                "same field + same why dedups",
+                ShaclViolation {
+                    field: "metadata.source".to_string(),
+                    why: "reason A".to_string(),
+                },
+                1,
+            ),
+            (
+                "same field + different why both remain",
+                ShaclViolation {
+                    field: "metadata.source".to_string(),
+                    why: "reason B".to_string(),
+                },
+                2,
+            ),
+            (
+                "different field + same why both remain",
+                ShaclViolation {
+                    field: "metadata.enforcement".to_string(),
+                    why: "reason A".to_string(),
+                },
+                2,
+            ),
+            (
+                "different field + different why both remain",
+                ShaclViolation {
+                    field: "metadata.enforcement".to_string(),
+                    why: "reason B".to_string(),
+                },
+                2,
+            ),
+        ];
+        for (label, incoming, expected_len) in cases {
+            let mut out = seed();
+            let want = incoming.clone();
+            merge_w3c_violations(&mut out, vec![incoming]);
+            assert_eq!(out.len(), expected_len, "{label}: {out:?}");
+            if expected_len == 2 {
+                assert_eq!(out[1], want, "{label}: incoming retained: {out:?}");
+            }
+        }
+
+        // Incoming raw field normalizes before comparison; a stored normalized
+        // field with the same why dedups too.
+        let mut out = seed();
+        merge_w3c_violations(
+            &mut out,
+            vec![ShaclViolation {
+                field: "ns:source".to_string(),
+                why: "reason A".to_string(),
+            }],
+        );
+        assert_eq!(out.len(), 1, "normalized field must dedup: {out:?}");
+    }
+
+    #[test]
     fn validate_memory_w3c_catches_shape_violation_missing_rule_source() {
         // #685 F5: W3C-only catch. Legacy accepts trigger strings that merely
         // start with the recognized prefix; W3C ProcedureShape enforces \d+1
