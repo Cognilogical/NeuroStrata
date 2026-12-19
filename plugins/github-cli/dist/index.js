@@ -2414,12 +2414,13 @@ export class NeuroStrataMCPClient {
         const pending = readPendingSessionEvents(projectRoot, now);
         this.pendingRoot = null;
         // Only reports queued under this client's authority go out with its
-        // token (P2-11); a planted entry stays on disk until it expires and is
-        // never delivered by a mismatched flusher. Entries queued before the
-        // binding existed carry no auth and are accepted as legacy.
+        // token (P2-11): a planted or missing-auth entry is never delivered by a
+        // tokened client. Legacy no-auth entries are accepted only for no-token
+        // clients (cannot bypass a real token binding).
         const binding = sessionEventAuthBinding(this.endpoint, this.token);
         for (const e of pending) {
-            if (e.auth && e.auth !== binding)
+            const legacyNoToken = !this.token && !e.auth;
+            if (!legacyNoToken && e.auth !== binding)
                 continue;
             const result = await this.postSessionEvent(pendingBody(e));
             if (!result.ok && sessionEventRetriable(result.status)) {
@@ -4618,7 +4619,12 @@ export function renderWorkingSetFrame(state, activeSession, options) {
                 .join('\n'));
             const manifest = `[NeuroStrata Golden Rule Manifest] count=${golden.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`;
             goldenLines.push(manifest);
+            // Mark ALL rules (not only the shown window) so an out-of-window edit
+            // changes the fingerprint and the frame is re-sent (F0459).
             goldenMarkLines.push(manifest);
+            for (const node of golden) {
+                goldenMarkLines.push(wsGoldenProjection(node, node.summary));
+            }
             // Rules the frame could not hold still arrive: each call renders the
             // window after the last one. rule_window_seq advances once per tool
             // cycle in runWorkingSetToolCycle (tool cycles are not turns, so
@@ -4640,13 +4646,19 @@ export function renderWorkingSetFrame(state, activeSession, options) {
                     summaryBudget = Math.floor(summaryBudget / 2);
                     line = wsGoldenProjection(node, wsTruncateUtf8(node.summary, summaryBudget));
                 }
-                if (deferredUsed + Buffer.byteLength(line) > availableBytes)
+                if (deferredUsed + Buffer.byteLength(line) > availableBytes) {
+                    // F0461: guarantee progress — always place at least one rule per
+                    // window, even if it must be shrunk to the remaining bytes.
+                    if (deferredUsed === 0 && availableBytes > 0) {
+                        line = wsTruncateUtf8(line, availableBytes);
+                        if (Buffer.byteLength(line) > 0) {
+                            goldenLines.push(line);
+                            deferredUsed += Buffer.byteLength(line);
+                        }
+                    }
                     continue;
+                }
                 goldenLines.push(line);
-                // The full projection of a shown rule: a tail edit changes the mark
-                // even when the rendered window is byte-identical, and the rotating
-                // window still changes it because the shown set changes.
-                goldenMarkLines.push(wsGoldenProjection(node, node.summary));
                 deferredUsed += Buffer.byteLength(line);
             }
         }

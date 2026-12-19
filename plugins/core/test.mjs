@@ -7353,7 +7353,8 @@ export default {}
           .filter(Boolean)
           .map((line) => JSON.parse(line))
 
-      // J-17: oversized tool output is bounded before it reaches the working set.
+      // J-17/F0222: oversized tool output is bounded before it reaches the working set.
+      // The truncation marker is reserved inside the 16 KiB byte budget.
       await runPost({
         tool_response: 'z'.repeat(20000),
         tool_use_id: 'toolu_1'
@@ -7362,8 +7363,14 @@ export default {}
       assert.equal(call.eventId, 'opencode:PostToolUse:toolu_1')
       assert.equal(call.outputIsText, true)
       const marker = '\n[truncated by NeuroStrata hook]'
-      assert.equal(call.rawText.length, 16384 + marker.length)
+      assert.ok(
+        Buffer.byteLength(call.rawText) <= 16384,
+        `byte cap exceeded: ${Buffer.byteLength(call.rawText)}`
+      )
       assert.ok(call.rawText.endsWith(marker))
+      const body = call.rawText.slice(0, -marker.length)
+      assert.equal(body, 'z'.repeat(16384 - Buffer.byteLength(marker)))
+      assert.ok(Buffer.byteLength(body + 'z' + marker) > 16384)
 
       // J-22: an empty content[] is not successful text output.
       rmSync(capture, { force: true })
@@ -7391,8 +7398,9 @@ export default {}
       assert.notEqual(ids[0], ids[2], 'different events yield different ids')
       assert.match(ids[0], /^opencode:PostToolUse:fallback:[0-9a-f]{16}$/)
 
-      // J-17: the cap is a UTF-8 BYTE budget, so multibyte text is measured
-      // honestly and an astral character that fits is kept whole.
+      // J-17/F0222/F0223: the cap is a UTF-8 BYTE budget that includes the
+      // truncation marker. Multibyte text is measured honestly and truncation
+      // never splits a code point.
       rmSync(capture, { force: true })
       await runPost({
         tool_response: 'a'.repeat(16380) + '🧠tail',
@@ -7400,25 +7408,31 @@ export default {}
       })
       ;[call] = calls()
       assert.equal(call.outputIsText, true)
-      assert.ok(Buffer.byteLength(call.rawText) <= 16384 + marker.length)
-      assert.ok(
-        call.rawText.startsWith('a'.repeat(16380) + '🧠'),
-        'the astral character that fits the byte budget survives whole'
-      )
+      assert.ok(Buffer.byteLength(call.rawText) <= 16384)
+      assert.ok(call.rawText.endsWith(marker))
       assert.ok(
         !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/u.test(call.rawText),
         'truncation never leaves a lone surrogate'
       )
+      // Marker bytes are reserved inside the 16 KiB budget, so content gets
+      // (16384 - markerBytes). The astral char at the boundary would exceed it.
+      const budget = 16384 - Buffer.byteLength(marker)
+      assert.equal(call.rawText, 'a'.repeat(budget) + marker)
+
       rmSync(capture, { force: true })
       await runPost({
         tool_response: '🧠'.repeat(5000),
         tool_use_id: 'toolu_3'
       })
       ;[call] = calls()
-      assert.ok(
-        Buffer.byteLength(call.rawText) <= 16384 + marker.length,
-        'the byte cap holds for 4-byte code points'
-      )
+      assert.ok(Buffer.byteLength(call.rawText) <= 16384)
+      assert.ok(call.rawText.endsWith(marker))
+      assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/u.test(call.rawText))
+      const astralBody = call.rawText.slice(0, -marker.length)
+      // Every kept char is a whole 🧠 and adding one more would exceed budget.
+      assert.ok(/^(🧠)+$/u.test(astralBody))
+      assert.equal(Buffer.byteLength(astralBody), Math.floor(budget / 4) * 4)
+      assert.ok(Buffer.byteLength(astralBody + '🧠' + marker) > 16384)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -10636,6 +10650,33 @@ describe('working-set GC cycles, sweep, and rendering', () => {
     assert.notEqual(frames[0].fingerprint, frames[1].fingerprint)
   })
 
+  it('F0459: manifest-branch fingerprint changes when an out-of-window rule is edited', () => {
+    const scope = wsScope(REPO_ROOT)
+    const rules = Array.from({ length: 5 }, (_, i) =>
+      wsNode(`rule:deferred-${i}-${'x'.repeat(900)}`, 'golden_rule', {
+        summary: 's'.repeat(512)
+      })
+    )
+    const base = renderWorkingSetFrame(
+      wsState(scope, { roots: rules, turn_seq: 0 }),
+      {}
+    )
+    assert.ok(base.text.includes('[NeuroStrata Golden Rule Manifest]'))
+    const shownIds = rules
+      .filter((r) => base.text.includes(r.id))
+      .map((r) => r.id)
+    const hidden = rules.find((r) => !shownIds.includes(r.id))
+    assert.ok(hidden, 'test setup: need an out-of-window rule')
+    const edited = rules.map((r) =>
+      r.id === hidden.id ? { ...r, summary: 'CHANGED-' + r.summary } : r
+    )
+    const after = renderWorkingSetFrame(
+      wsState(scope, { roots: edited, turn_seq: 0 }),
+      {}
+    )
+    assert.notEqual(after.goldenFingerprint, base.goldenFingerprint)
+  })
+
   it('sends a stored frame the agent has not seen on a tool call that leaves it unchanged, once', async () => {
     const root = canonicalTempDir('ns-core-ws-unsent-frame-')
     try {
@@ -10775,6 +10816,16 @@ describe('working-set GC cycles, sweep, and rendering', () => {
     assert.ok(
       !/%[0-9A-F]?$/u.test(payload),
       'the cut never leaves a partial escape'
+    )
+    // F0224 maximality: the escaped payload fills the byte budget; adding one
+    // more escaped token (% -> %25, 3 bytes) would exceed it.
+    assert.equal(
+      payload,
+      '%25'.repeat(Math.floor(WORKING_SET_SUMMARY_MAX_BYTES / 3))
+    )
+    assert.ok(
+      Buffer.byteLength(payload) + Buffer.byteLength('%25') >
+        WORKING_SET_SUMMARY_MAX_BYTES
     )
   })
 
@@ -15779,13 +15830,22 @@ describe('session lifecycle reports reach the daemon', () => {
         token: null,
         timeoutMs: 100
       })
-      const started = Date.now()
-      await assert.rejects(
-        client.listToolNames(0),
-        /request timed out after 100ms/
-      )
-      const took = Date.now() - started
-      assert.ok(took >= 80, `0 must not abort immediately: ${took} ms`)
+      for (const invalid of [0, -1, Number.NaN]) {
+        const started = Date.now()
+        await assert.rejects(
+          client.listToolNames(invalid),
+          /request timed out after 100ms/
+        )
+        const took = Date.now() - started
+        assert.ok(
+          took >= 80,
+          `${String(invalid)} must not abort immediately: ${took} ms`
+        )
+        assert.ok(
+          took < 1000,
+          `${String(invalid)} must use the 100ms client timeout, not 5000ms: ${took} ms`
+        )
+      }
     } finally {
       server.closeAllConnections?.()
       server.close()
@@ -16368,6 +16428,37 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       assert.equal(d.reports.length, 1)
       assert.equal(d.reports[0].session_id, 'ses-a')
       assert.deepEqual(pendingOf(root), [])
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a queued report with no auth is not flushed (F0402)', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      // No auth (legacy/planted) and mismatched auth must both be skipped.
+      queuePendingSessionEvent(root, report('end', 'ses-noauth'), Date.now())
+      queuePendingSessionEvent(
+        root,
+        report('end', 'ses-bad'),
+        Date.now(),
+        undefined,
+        sessionEventAuthBinding(d.endpoint, 'token-other')
+      )
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: 'token-a',
+        timeoutMs: 5000
+      })
+      assert.equal(await client.flushSessionEvents(root), true)
+      assert.deepEqual(d.reports, [], 'no unauthenticated report delivered')
+      assert.equal(
+        pendingOf(root).length,
+        2,
+        'both stay queued (not delivered)'
+      )
     } finally {
       d.close()
       rmSync(root, { recursive: true, force: true })
