@@ -274,6 +274,56 @@ fn legacy_alias_for_read(conn: &Connection, namespace: &str, id: &str) -> Result
     exact_prefixed_bare_row(conn, namespace, id)
 }
 
+/// `rows_by_id`, also finding a legacy row by the qualified id it is known by,
+/// as a lexical hit can carry. Keyed by the id asked for.
+fn rows_by_known_id<'a>(
+    conn: &Connection,
+    namespace: &str,
+    ids: impl Iterator<Item = &'a str> + Clone,
+) -> Result<HashMap<String, MemoryPayload>> {
+    let mut rows = rows_by_id(conn, Some(namespace), ids.clone())?;
+    for id in ids {
+        if rows.contains_key(id) {
+            continue;
+        }
+        let Some(stored_id) = legacy_alias_for_read(conn, namespace, id)? else {
+            continue;
+        };
+        if let Some(payload) =
+            rows_by_id(conn, Some(namespace), [stored_id.as_str()])?.remove(&stored_id)
+        {
+            rows.insert(id.to_string(), payload);
+        }
+    }
+    Ok(rows)
+}
+
+/// Rows read per store turn while a lexical search loads its hits, so a
+/// waiting writer gets in between.
+const LEXICAL_ROWS_PER_TURN: usize = 128;
+
+/// The current rows of lexical hits, keyed by hit id; a hit without a row is
+/// absent.
+async fn lexical_rows<'a>(
+    store: &LadybugStore,
+    namespace: &str,
+    ids: impl Iterator<Item = &'a str>,
+) -> Result<HashMap<String, MemoryPayload>> {
+    let ids: Vec<String> = ids.map(str::to_string).collect();
+    let mut rows = HashMap::with_capacity(ids.len());
+    for turn in ids.chunks(LEXICAL_ROWS_PER_TURN) {
+        let (namespace, turn) = (namespace.to_string(), turn.to_vec());
+        rows.extend(
+            store
+                .with_conn(move |conn| {
+                    rows_by_known_id(conn, &namespace, turn.iter().map(String::as_str))
+                })
+                .await?,
+        );
+    }
+    Ok(rows)
+}
+
 /// Brings rows picked in an earlier store turn up to date: each gets its
 /// current payload, and a row that is gone is dropped. So is a row that
 /// `rejections` now turns away for a reason that did not hold when it was
@@ -286,24 +336,12 @@ fn recheck_rows<const N: usize>(
     picked: Vec<SearchResult>,
     rejections: impl Fn(&SearchResult, bool) -> [bool; N],
 ) -> Result<Vec<SearchResult>> {
-    let mut current = rows_by_id(conn, Some(namespace), picked.iter().map(|r| r.id.as_str()))?;
+    let mut current = rows_by_known_id(conn, namespace, picked.iter().map(|r| r.id.as_str()))?;
     let mut kept = Vec::with_capacity(picked.len());
     for mut row in picked {
         let before = rejections(&row, true);
-        let payload = match current.remove(&row.id) {
-            Some(payload) => payload,
-            // A lexical hit can carry the id a legacy row is known by.
-            None => {
-                let Some(stored_id) = legacy_alias_for_read(conn, namespace, &row.id)? else {
-                    continue;
-                };
-                let Some(payload) =
-                    rows_by_id(conn, Some(namespace), [stored_id.as_str()])?.remove(&stored_id)
-                else {
-                    continue;
-                };
-                payload
-            }
+        let Some(payload) = current.remove(&row.id) else {
+            continue;
         };
         row.payload = payload;
         let now_rejected = rejections(&row, false);
@@ -13567,15 +13605,15 @@ impl LadybugStore {
         active: &ActiveGenerations,
         options: &LexicalHydrationOptions<'_>,
     ) -> Result<Vec<crate::traits::SearchResult>> {
+        // Defense in depth: the index query already scopes to `namespace`,
+        // but a hit whose stored namespace drifted (stale cross-namespace
+        // row) must not surface outside its own namespace.
+        let hits = hits.iter().filter(|hit| hit.namespace == namespace);
+        let mut rows =
+            lexical_rows(self, namespace, hits.clone().map(|hit| hit.id.as_str())).await?;
         let mut candidates = Vec::new();
         for hit in hits {
-            // Defense in depth: the index query already scopes to `namespace`,
-            // but a hit whose stored namespace drifted (stale cross-namespace
-            // row) must not surface outside its own namespace.
-            if hit.namespace != namespace {
-                continue;
-            }
-            let Some((_, payload)) = self.get(namespace, &hit.id).await? else {
+            let Some(payload) = rows.remove(&hit.id) else {
                 continue;
             };
             // #149 C2.4: a superseded or still-staged row must not surface
@@ -19008,15 +19046,24 @@ async fn hydrate_lexical_hits(
     let mut accepted = Vec::new();
     let mut domain_vetoed = std::collections::HashSet::new();
     let mut examined = 0usize;
-    for hit in hits {
+    let mut rows = HashMap::new();
+    for (position, hit) in hits.iter().enumerate() {
         if accepted.len() >= remaining {
             break;
+        }
+        if position % LEXICAL_ROWS_PER_TURN == 0 {
+            let turn = &hits[position..hits.len().min(position + LEXICAL_ROWS_PER_TURN)];
+            let unread = turn
+                .iter()
+                .map(|hit| hit.id.as_str())
+                .filter(|id| !skip.contains(*id) && !seen.contains(*id));
+            rows = lexical_rows(store, namespace, unread).await?;
         }
         examined += 1;
         if skip.contains(&hit.id) || !seen.insert(hit.id.clone()) {
             continue;
         }
-        let Some((_, payload)) = store.get(namespace, &hit.id).await? else {
+        let Some(payload) = rows.remove(&hit.id) else {
             continue;
         };
         if !active.reaches_source(
@@ -19034,11 +19081,11 @@ async fn hydrate_lexical_hits(
             continue;
         }
         if check_domain && !crate::fts::domain_matches(&derived, &options.domains) {
-            domain_vetoed.insert(hit.id);
+            domain_vetoed.insert(hit.id.clone());
             continue;
         }
         accepted.push(crate::traits::SearchResult {
-            id: hit.id,
+            id: hit.id.clone(),
             score: hit.score,
             payload,
             evidence: Some(vec![crate::traits::SearchEvidence {
@@ -19158,12 +19205,13 @@ async fn revalidate_lexical_results(
         domains,
         check_domain,
     } = request;
+    let mut rows = lexical_rows(store, namespace, results.iter().map(|r| r.id.as_str())).await?;
     // Fresh at the seam: a row that expires while hydration is in flight must
     // not be admitted against a timestamp captured before that work.
     let now = chrono::Utc::now().timestamp();
     let mut kept = Vec::with_capacity(results.len());
     for mut result in results {
-        let Some((_, payload)) = store.get(namespace, &result.id).await? else {
+        let Some(payload) = rows.remove(&result.id) else {
             continue;
         };
         if !active.reaches_source(
@@ -53272,6 +53320,105 @@ eurostrata\src\daemon.rs",
                 .unwrap();
             assert_eq!(found_ids(&kept), ["probe::src/a.rs"]);
             assert_eq!(kept[0].payload.content, "current");
+        }
+
+        /// Lexical search reads its hits in batches. Each must come out as `get`
+        /// returns it, past the first batch too, and a legacy row under the id it
+        /// is known by.
+        #[tokio::test]
+        async fn lexical_rows_read_in_batches_are_the_rows_get_returns() {
+            let (_dir, store) = searchable_store().await;
+            store
+                .write_with_deadline("seeding", |conn| {
+                    for n in 0..=LEXICAL_ROWS_PER_TURN {
+                        conn.query(&format!("CREATE (:Memory {{id: 'row-{n}', namespace: 'probe', content: 'text {n}', user_id: 'owner', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{{}}'}})"))?;
+                    }
+                    conn.query("CREATE (:Memory {id: 'src/a.rs', namespace: 'probe', content: 'legacy', user_id: 'owner', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{}'})")?;
+                    conn.query("CREATE (:LegacyIdAlias {canonical_id: 'probe::src/a.rs', id: 'src/a.rs', namespace: 'probe'})")?;
+                    conn.query("CREATE (:Memory {id: 'elsewhere', namespace: 'other', content: 'other', user_id: 'owner', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{}'})")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let mut ids: Vec<String> = (0..=LEXICAL_ROWS_PER_TURN)
+                .map(|n| format!("row-{n}"))
+                .collect();
+            ids.extend(
+                ["probe::src/a.rs", "probe::src/gone.rs", "gone", "elsewhere"].map(String::from),
+            );
+            let rows = lexical_rows(&store, "probe", ids.iter().map(String::as_str))
+                .await
+                .unwrap();
+            // Not the legacy id: `get` finds it through a cache that tests
+            // running beside this one reset. Its row is checked below.
+            for id in ids.iter().filter(|id| *id != "probe::src/a.rs") {
+                let alone = store.get("probe", id).await.unwrap().map(|(_, row)| row);
+                assert_eq!(
+                    serde_json::to_value(rows.get(id)).unwrap(),
+                    serde_json::to_value(alone).unwrap(),
+                    "{id}"
+                );
+            }
+            assert_eq!(rows.len(), LEXICAL_ROWS_PER_TURN + 2);
+            assert_eq!(rows["probe::src/a.rs"].content, "legacy");
+
+            // A writer waiting since the first batch gets in before the second.
+            let held = store.hold_turn_for_tests().await;
+            let finished = std::sync::Mutex::new(Vec::new());
+            tokio::join!(
+                async {
+                    lexical_rows(&store, "probe", ids.iter().map(String::as_str))
+                        .await
+                        .unwrap();
+                    finished.lock().unwrap().push("rows");
+                },
+                async {
+                    store
+                        .write_with_deadline("writing between", |_| Ok(()))
+                        .await
+                        .unwrap();
+                    finished.lock().unwrap().push("write");
+                },
+                async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    drop(held);
+                }
+            );
+            assert_eq!(finished.into_inner().unwrap(), ["write", "rows"]);
+
+            // Hits past the first batch are kept, in rank order, when that
+            // batch was skipped or already seen.
+            let hits = ids
+                .iter()
+                .map(|id| crate::fts::LexicalHit {
+                    id: id.clone(),
+                    score: 1.0,
+                })
+                .collect();
+            let active = store
+                .with_conn(|conn| Ok(ActiveGenerations::read(conn, "probe")))
+                .await
+                .unwrap();
+            let skip = ids[..100].iter().cloned().collect();
+            let mut seen = ids[100..LEXICAL_ROWS_PER_TURN - 1]
+                .iter()
+                .cloned()
+                .collect();
+            let (kept, _, examined) = hydrate_lexical_hits(
+                &store,
+                "probe",
+                hits,
+                &crate::fts::SearchOptions::default(),
+                &active,
+                false,
+                &skip,
+                &mut seen,
+                10,
+            )
+            .await
+            .unwrap();
+            assert_eq!(found_ids(&kept), ["row-127", "row-128", "probe::src/a.rs"]);
+            assert_eq!(examined, ids.len());
         }
 
         /// The server checks access on the payload a search hands back, so the
