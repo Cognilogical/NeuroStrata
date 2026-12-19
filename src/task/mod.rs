@@ -1573,17 +1573,35 @@ async fn save_task(
         .map_err(|e| format!("Failed to store task '{}': {}", id, e))
 }
 
+/// Who makes a staged transition: `actor` and `session` are what the history
+/// entry records, `caller_session` the session the call came from, which the
+/// holder check compares with the claim.
+#[derive(Clone, Copy, Debug)]
+pub struct TransitionBy<'a> {
+    pub actor: &'a str,
+    pub session: &'a str,
+    pub caller_session: Option<&'a str>,
+}
+
 /// Pure staging helper for kinetic `TransitionTask` effects.
 /// Never writes to storage and unconditionally forbids transitioning to `done` (Lock 2).
+/// A status change runs the same holder check as `neurostrata_task_update`
+/// against `caller_session`, the session the call came from; a note on the
+/// same status is open to every session, as there. `session` is only the tag
+/// the history entry records.
 pub fn stage_task_transition_at(
     id: &str,
     payload: &MemoryPayload,
     new_status: &str,
     note: &str,
-    actor: &str,
-    session: &str,
+    by: &TransitionBy<'_>,
     now_ts: i64,
 ) -> Result<(String, String, MemoryPayload), String> {
+    let TransitionBy {
+        actor,
+        session,
+        caller_session,
+    } = *by;
     let target_status = machine::Status::parse(new_status)
         .ok_or_else(|| format!("invalid task status '{new_status}'"))?;
     let task = machine::Task {
@@ -1639,6 +1657,16 @@ pub fn stage_task_transition_at(
             if let Some(last) = history.last_mut().and_then(|e| e.as_object_mut()) {
                 last.insert("at".to_string(), serde_json::json!(now_ts));
             }
+        }
+    }
+
+    // Claim liveness is wall time; `now_ts` may be the action clock, which
+    // can run ahead of it under load.
+    if from_status != target_status {
+        let row = payload.metadata.get("task").cloned().unwrap_or_default();
+        let wall = chrono::Utc::now().timestamp();
+        if let Some(why) = claim::refuse_non_holder(&row, caller_session, wall) {
+            return Err(format!("task {id} {why}"));
         }
     }
 
@@ -21765,16 +21793,14 @@ exit 0
         // Paths that bypass the tools (action staging, legacy rows) still
         // get store-layer redaction, exercised on the same seeded task.
 
-        let (_, _, staged) = stage_task_transition_at(
-            &first_id,
-            &first,
-            "open",
-            &format!("use {key}"),
-            "a",
-            "s",
-            1,
-        )
-        .expect("staged");
+        let by = TransitionBy {
+            actor: "a",
+            session: "s",
+            caller_session: None,
+        };
+        let (_, _, staged) =
+            stage_task_transition_at(&first_id, &first, "open", &format!("use {key}"), &by, 1)
+                .expect("staged");
         let row = staged.metadata.to_string();
         assert!(
             row.contains("use [REDACTED:github_pat]") && !row.contains(key),
@@ -24902,7 +24928,20 @@ exit 0
             let id = create_task(&store, "MyProj", "the work", 2).await;
             claim_from(&store, &id, "ses_a", root.path()).await;
             let before = stored_task(&store, &id).await;
-            assert!(before["worktree"].is_string());
+            let before_scope = claim::scope_of(Some(&before));
+            assert_eq!(
+                before_scope,
+                (
+                    before["branch"].as_str().map(str::to_string),
+                    before["worktree"].as_str().map(str::to_string),
+                ),
+                "{status}: {before}"
+            );
+            assert!(
+                before_scope.0.as_deref().is_some_and(|b| !b.is_empty())
+                    && before_scope.1.as_deref().is_some_and(|w| !w.is_empty()),
+                "{status}: branch and worktree are set: {before}"
+            );
             let reply = update_with(
                 &store,
                 &id,
@@ -24920,11 +24959,46 @@ exit 0
             // The ended claim still says where the work was done.
             assert_eq!(
                 claim::scope_of(Some(&task)),
-                claim::scope_of(Some(&before)),
+                before_scope,
                 "{status}: {task}"
             );
             let view = claim::view_of(Some(&task), chrono::Utc::now().timestamp());
             assert_eq!(view["live"], false, "{view}");
+        }
+    }
+
+    /// A releasing update that supplies an assignee ends the claim first, then
+    /// names the supplied assignee on the unheld task.
+    #[tokio::test]
+    async fn a_releasing_update_assigns_its_supplied_assignee_after_the_release() {
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        for status in ["open", "blocked"] {
+            let id = create_task(&store, "MyProj", "the work", 2).await;
+            claim_from(&store, &id, "ses_a", root.path()).await;
+            let before = stored_task(&store, &id).await;
+            let before_scope = claim::scope_of(Some(&before));
+            let reply = update_with(
+                &store,
+                &id,
+                json!({ "session_id": "ses_a", "status": status,
+                        "assignee": "agent-next", "note": "handing it back" }),
+            )
+            .await;
+            assert!(!reply.starts_with("ERROR"), "{status}: {reply}");
+            let task = stored_task(&store, &id).await;
+            assert_eq!(task["status"], status, "{status}: {task}");
+            assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+            for key in ["session_id", "branch", "worktree"] {
+                assert!(task.get(key).is_none(), "{status}: {key} stays: {task}");
+            }
+            assert_eq!(task["assignee"], "agent-next", "{status}: {task}");
+            assert_eq!(
+                claim::scope_of(Some(&task)),
+                before_scope,
+                "{status}: {task}"
+            );
+            assert!(claim::is_unheld(Some(&task)), "{status}: {task}");
         }
     }
 
@@ -25012,12 +25086,36 @@ exit 0
     async fn blocking_an_open_task_leaves_no_claim_whatever_the_row_recorded() {
         let store = store_with_namespace("MyProj").await;
         let ended_at = "2026-01-01T00:00:00Z";
-        for (shape, reason, assignee) in [
-            ("session id only", "released", None),
-            ("stale claim", "released", None),
-            ("ended claim, assigned since", "released", Some("agent-b")),
-            ("blocked before", "released", None),
-            ("finished and reopened", "completed", Some("agent-ses_a")),
+        for (shape, reason, assignee, pre_session, pre_assignee) in [
+            (
+                "session id only",
+                "released",
+                None,
+                Some("ses_a"),
+                Some("agent-a"),
+            ),
+            (
+                "stale claim",
+                "released",
+                None,
+                Some("ses_a"),
+                Some("agent-ses_a"),
+            ),
+            (
+                "ended claim, assigned since",
+                "released",
+                Some("agent-b"),
+                None,
+                Some("agent-b"),
+            ),
+            ("blocked before", "released", None, None, None),
+            (
+                "finished and reopened",
+                "completed",
+                Some("agent-ses_a"),
+                Some("ses_a"),
+                Some("agent-ses_a"),
+            ),
         ] {
             let id = create_task(&store, "MyProj", shape, 2).await;
             let step =
@@ -25063,13 +25161,47 @@ exit 0
                 edit_task(&store, &id, |t| t["claim"]["ended"]["at"] = json!(ended_at)).await;
             }
             // What the stored row says before the block decides the release.
+            // The compatibility copies are the stored-row inputs the machine's
+            // session/assignee state derives from; pin them per shape.
             let before = stored_task(&store, &id).await;
             assert_eq!(before["status"], "open", "{shape}");
+            assert_eq!(
+                before["session_id"].as_str(),
+                pre_session,
+                "{shape}: {before}"
+            );
+            assert_eq!(
+                before["assignee"].as_str(),
+                pre_assignee,
+                "{shape}: {before}"
+            );
+            let fields = claim::legacy_view(&before);
+            assert_eq!(
+                !claim::is_blank(fields.session_id),
+                pre_session.is_some(),
+                "{shape}: {before}"
+            );
+            assert_eq!(
+                !claim::is_blank(fields.assignee),
+                pre_assignee.is_some(),
+                "{shape}: {before}"
+            );
+            assert_eq!(
+                claim::holder_of(Some(&before)),
+                pre_session,
+                "{shape}: {before}"
+            );
             assert_eq!(
                 claim::is_unheld(Some(&before)),
                 already_ended,
                 "{shape}: {before}"
             );
+            if shape == "finished and reopened" {
+                // The ended-claim clause of `is_unheld`: the finished row keeps
+                // its `session_id`, yet the ended claim leaves it unheld.
+                assert_eq!(before["session_id"], "ses_a", "{before}");
+                assert!(claim::is_unheld(Some(&before)), "{before}");
+            }
             if shape == "stale claim" {
                 let view = claim::view_of(Some(&before), chrono::Utc::now().timestamp());
                 assert_eq!(view["live"], false, "{view}");
@@ -25089,6 +25221,8 @@ exit 0
             assert_eq!(ended["reason"], reason, "{shape}: {task}");
             assert_eq!(ended["at"] == ended_at, already_ended, "{shape}: {task}");
             assert_eq!(task["assignee"].as_str(), assignee, "{shape}: {task}");
+            let post_session = if already_ended { pre_session } else { None };
+            assert_eq!(task["session_id"].as_str(), post_session, "{shape}: {task}");
             assert!(claim::is_unheld(Some(&task)), "{shape}: {task}");
 
             let reply = update_with(
@@ -25130,6 +25264,146 @@ exit 0
         }
     }
 
+    /// The task step of an action refuses a session that does not hold the
+    /// task, and a call without a session; a note on the same status stays
+    /// open to every session.
+    #[tokio::test]
+    async fn an_action_step_refuses_a_session_that_does_not_hold_the_task() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        for session in [Some("ses_b"), None] {
+            let by = TransitionBy {
+                actor: "op",
+                session: "",
+                caller_session: session,
+            };
+            let err = stage_task_transition_at(&id, &payload, "open", "go", &by, now).unwrap_err();
+            assert!(err.contains("is held by"), "{session:?}: {err}");
+        }
+        let by = TransitionBy {
+            actor: "op",
+            session: "",
+            caller_session: None,
+        };
+        stage_task_transition_at(&id, &payload, "in_progress", "a note", &by, now).expect("note");
+    }
+
+    /// Defines three actions on the store: `pause` blocks a task, `start`
+    /// moves it to in progress and `release` moves it back to open.
+    async fn define_task_actions(store: &Arc<dyn VectorStore>) {
+        for (slug, status) in [
+            ("pause", "blocked"),
+            ("start", "in_progress"),
+            ("release", "open"),
+        ] {
+            let out = run_action(
+                store,
+                json!({ "namespace": "MyProj", "action": "define", "definition": {
+                    "slug": slug, "title": slug, "description": slug,
+                    "required_role": "editor",
+                    "parameters": { "task_id": { "param_type": "memory_id",
+                        "required": true, "target_memory_type": "task" } },
+                    "submission_criteria": [],
+                    "effects": [{ "op": "transition_task", "target_param": "task_id",
+                        "new_status": status, "note_template": slug }]
+                } }),
+            )
+            .await;
+            assert_eq!(out["ok"], true, "define {slug}: {out}");
+        }
+    }
+
+    async fn run_action(store: &Arc<dyn VectorStore>, args: Value) -> Value {
+        let out =
+            crate::server::handle_action_with_auth(&args, "admin", emb(), store.clone()).await;
+        serde_json::from_str(&out).unwrap()
+    }
+
+    /// An action changes the status of a claimed task only from the session
+    /// that holds it, the same check `neurostrata_task_update` runs.
+    #[tokio::test]
+    async fn an_action_changes_a_claimed_task_only_from_the_holder_session() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let call = |op: &str, session: Option<&str>| {
+            let mut args = json!({ "namespace": "MyProj", "action": op, "slug": "pause",
+                                   "params": { "task_id": id } });
+            if let Some(s) = session {
+                args["session_id"] = json!(s);
+            }
+            args
+        };
+
+        for session in [Some("ses_b"), None] {
+            let out = run_action(&store, call("apply", session)).await;
+            assert_eq!(out["ok"], false, "{session:?}: {out}");
+            let failure = &out["submission_failures"][0];
+            assert_eq!(failure["code"], "task_transition_failed", "{out}");
+            assert!(
+                failure["message"].as_str().unwrap().contains("is held by"),
+                "{out}"
+            );
+            let out = run_action(&store, call("validate", session)).await;
+            assert_eq!(out["valid"], false, "validate {session:?}: {out}");
+        }
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
+        assert!(task["claim"]["ended"].is_null(), "{task}");
+
+        let out = run_action(&store, call("apply", Some("ses_a"))).await;
+        assert_eq!(out["ok"], true, "{out}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "blocked", "{task}");
+        assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+    }
+
+    /// A scenario's `apply_action` runs the same holder check against its
+    /// session; the live task stays untouched either way.
+    #[tokio::test]
+    async fn a_scenario_apply_action_checks_the_holder_session() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let scenario = |args: Value| {
+            let store = store.clone();
+            async move {
+                let out =
+                    crate::server::handle_scenario_with_auth(&args, "admin", emb(), store).await;
+                serde_json::from_str::<Value>(&out).unwrap()
+            }
+        };
+        let out = scenario(json!({ "namespace": "MyProj", "action": "create",
+                                   "scenario_id": "sc", "title": "sc" }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let before = stored_task(&store, &id).await;
+        for session in [Some("ses_b"), None] {
+            let mut args = json!({ "namespace": "MyProj", "action": "apply_action",
+                                   "scenario_id": "sc", "slug": "pause",
+                                   "params": { "task_id": id } });
+            if let Some(s) = session {
+                args["session_id"] = json!(s);
+            }
+            let out = scenario(args).await;
+            assert_eq!(out["ok"], false, "{session:?}: {out}");
+            assert!(out.to_string().contains("is held by"), "{session:?}: {out}");
+            assert_eq!(stored_task(&store, &id).await, before, "{session:?}");
+        }
+        let out = scenario(json!({ "namespace": "MyProj", "action": "apply_action",
+                                   "scenario_id": "sc", "slug": "pause",
+                                   "params": { "task_id": id }, "session_id": "ses_a" }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(stored_task(&store, &id).await, before);
+    }
+
     /// The kinetic action's transition ends the claim by the same rule, and
     /// leaves the row as a task update does.
     #[tokio::test]
@@ -25139,13 +25413,32 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_from(&store, &id, "ses_a", root.path()).await;
         let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
-        for key in ["assignee", "session_id", "worktree"] {
-            assert!(payload.metadata["task"][key].is_string(), "{key} is set");
+        let before = &payload.metadata["task"];
+        for key in ["assignee", "session_id", "branch", "worktree"] {
+            assert!(
+                before[key].as_str().is_some_and(|v| !v.is_empty()),
+                "{key} is set: {before}"
+            );
         }
+        let before_scope = claim::scope_of(Some(before));
+        assert_eq!(
+            before_scope,
+            (
+                before["branch"].as_str().map(str::to_string),
+                before["worktree"].as_str().map(str::to_string),
+            ),
+            "{before}"
+        );
+        let by = TransitionBy {
+            actor: "op",
+            session: "",
+            caller_session: Some("ses_a"),
+        };
         let (_, _, staged) =
-            stage_task_transition_at(&id, &payload, "blocked", "waits", "op", "", 1).unwrap();
+            stage_task_transition_at(&id, &payload, "blocked", "waits", &by, 1).unwrap();
         let task = &staged.metadata["task"];
         assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+        assert_eq!(claim::scope_of(Some(task)), before_scope, "{task}");
         for key in ["assignee", "session_id", "branch", "worktree"] {
             assert!(task.get(key).is_none(), "{key} stays: {task}");
         }
