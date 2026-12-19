@@ -684,6 +684,14 @@ pub async fn stage_scenario_memory(
         metadata: meta_obj,
     };
 
+    let mut proposed = vec![(target_id.clone(), Some(payload.clone()))];
+    if let Some(ref rid) = retire_id {
+        if rid != &target_id {
+            proposed.push((rid.clone(), None));
+        }
+    }
+    refuse_task_rows(store, namespace, proposed, ScenarioStep::Stage).await?;
+
     let mut retired_row_ids = Vec::new();
     let updated_state = store
         .scenarios()
@@ -921,6 +929,14 @@ pub async fn stage_scenario_twin(
             }
         }
     }
+
+    refuse_task_rows(
+        store,
+        namespace,
+        vec![(target_row_id.clone(), Some(next_payload.clone()))],
+        ScenarioStep::Stage,
+    )
+    .await?;
 
     let updated_state = store
         .scenarios()
@@ -1467,45 +1483,45 @@ pub async fn apply_action_in_scenario(
                     target: dst_id.clone(),
                 });
             }
-            ActionEffectTemplate::TransitionTask {
-                target_param,
-                new_status,
-                note_template,
-            } => {
-                let Some((task_id, before_payload)) = targets.get(target_param).cloned() else {
-                    return Err(ActionError::SubmissionRejected(vec![
-                        ActionSubmissionFailure {
-                            code: "target_not_found".to_string(),
-                            target: effect_target,
-                            message: format!("unresolved task '{target_param}'"),
-                        },
-                    ]));
-                };
-                let note = render_template_string(note_template, &bound_params)
-                    .map_err(|f| ActionError::SubmissionRejected(vec![f]))?;
-                let session_tag = format!("scenario_action:{}", definition.slug);
-                let (_bstat, _astat, after_payload) = crate::task::stage_task_transition_at(
-                    &task_id,
-                    &before_payload,
-                    new_status,
-                    &note,
-                    &effective_principal,
-                    &session_tag,
-                    now_ts,
-                )
-                .map_err(|e| {
-                    ActionError::SubmissionRejected(vec![ActionSubmissionFailure {
-                        code: "task_transition_failed".to_string(),
+            ActionEffectTemplate::TransitionTask { target_param, .. } => {
+                let task_id = targets
+                    .get(target_param)
+                    .map_or(target_param.as_str(), |(id, _)| id.as_str());
+                return Err(ActionError::SubmissionRejected(vec![
+                    ActionSubmissionFailure {
+                        code: "scenario_task_change".to_string(),
                         target: effect_target,
-                        message: e,
-                    }])
-                })?;
-                staged_upserts_patch.insert(task_id.clone(), after_payload.clone());
-                targets.insert(target_param.clone(), (task_id.clone(), after_payload));
-                last_staged_id = task_id;
+                        message: scenario_task_error(
+                            ScenarioStep::Stage,
+                            "it would change a task",
+                            task_id,
+                        ),
+                    },
+                ]));
             }
         }
     }
+
+    // The whole proposed change is checked before any of it is published.
+    let proposed: Vec<(String, Option<MemoryPayload>)> = staged_upserts_patch
+        .iter()
+        .map(|(id, p)| (id.clone(), Some(p.clone())))
+        .chain(
+            staged_retirements_patch
+                .iter()
+                .filter(|id| !staged_upserts_patch.contains_key(*id))
+                .map(|id| (id.clone(), None)),
+        )
+        .collect();
+    refuse_task_rows(store, namespace, proposed, ScenarioStep::Stage)
+        .await
+        .map_err(|why| {
+            ActionError::SubmissionRejected(vec![ActionSubmissionFailure {
+                code: "scenario_task_change".to_string(),
+                target: "effects".to_string(),
+                message: why,
+            }])
+        })?;
 
     let retired_row_ids: Vec<String> = staged_retirements_patch.iter().cloned().collect();
     let updated_state = store
@@ -1758,6 +1774,80 @@ pub async fn diff_scenario(
     })
 }
 
+/// Why a scenario may not stage `staged` over this row id (or retire it,
+/// when `staged` is `None`), given `stored`, the row stored under the id
+/// whether active or not; `None` when it may. A scenario never touches
+/// tasks, which change only through the task tools and an action's task
+/// step, nor action receipts, which only actions write.
+fn scenario_task_refusal(
+    stored: Option<&MemoryPayload>,
+    staged: Option<&MemoryPayload>,
+) -> Option<&'static str> {
+    match (stored.map(|s| s.memory_type.as_str()), staged) {
+        (Some("task"), None) => Some("it would retire a task"),
+        (Some("task"), Some(_)) => Some("it would change a task"),
+        (_, Some(s)) if s.memory_type == "task" => Some("it would create a task"),
+        // Receipts are written by actions only; undo trusts them.
+        (Some("action_receipt"), _) => Some("it would change an action receipt"),
+        (_, Some(s)) if s.memory_type == "action_receipt" => {
+            Some("it would write an action receipt")
+        }
+        _ => None,
+    }
+}
+
+/// When a scenario row check runs: as a change is staged, or as the whole
+/// overlay is committed.
+#[derive(Clone, Copy)]
+enum ScenarioStep {
+    Stage,
+    Commit,
+}
+
+impl ScenarioStep {
+    fn verb(self) -> &'static str {
+        match self {
+            ScenarioStep::Stage => "stage",
+            ScenarioStep::Commit => "commit",
+        }
+    }
+}
+
+/// Refuses a scenario change that would touch a task or an action receipt
+/// (see [`scenario_task_refusal`]). `rows` pairs each row id with the payload
+/// staged under it, `None` for a retirement. Staging runs it before anything
+/// is staged; commit runs it again over the whole overlay before any write,
+/// so a row that became a task after staging is refused too. The check
+/// reads only stored rows and the given payloads, never writes, so a refusal
+/// leaves the overlay and the store exactly as they were.
+async fn refuse_task_rows(
+    store: &crate::store::ladybug::LadybugStore,
+    namespace: &str,
+    rows: Vec<(String, Option<MemoryPayload>)>,
+    step: ScenarioStep,
+) -> Result<(), String> {
+    use crate::traits::VectorStore;
+    let verb = step.verb();
+    for (uid, staged) in rows {
+        let stored = store
+            .get(namespace, &uid)
+            .await
+            .map_err(|e| format!("failed to read row '{uid}' before scenario {verb}: {e}"))?
+            .map(|(_vec, row)| row);
+        if let Some(why) = scenario_task_refusal(stored.as_ref(), staged.as_ref()) {
+            return Err(scenario_task_error(step, why, &uid));
+        }
+    }
+    Ok(())
+}
+
+fn scenario_task_error(step: ScenarioStep, why: &str, uid: &str) -> String {
+    format!(
+        "a scenario cannot {} changes to tasks or action receipts: {why} ({uid}). Change tasks with the task tools",
+        step.verb()
+    )
+}
+
 pub async fn commit_scenario(
     store: &crate::store::ladybug::LadybugStore,
     embedder: &dyn crate::traits::Embedder,
@@ -1770,6 +1860,23 @@ pub async fn commit_scenario(
     let now_ts = chrono::Utc::now().timestamp();
     let scenario = store.scenarios().get(namespace, scenario_id, now_ts)?;
     let expired = now_ts >= scenario.expires_at;
+
+    // Staging refuses task and receipt rows, but the commit checks the whole
+    // overlay again before any write: a row may have become a task since it
+    // was staged.
+    let overlay_rows = scenario
+        .staged_upserts
+        .iter()
+        .map(|(uid, payload)| (uid.clone(), Some(payload.clone())))
+        .chain(
+            scenario
+                .staged_retirements
+                .iter()
+                .filter(|rid| !scenario.staged_upserts.contains_key(*rid))
+                .map(|rid| (rid.clone(), None)),
+        )
+        .collect();
+    refuse_task_rows(store, namespace, overlay_rows, ScenarioStep::Commit).await?;
 
     let base_conflicts = detect_base_conflicts(store, namespace, &scenario, now_ts).await?;
     let all_base_fingerprints_match = base_conflicts.is_empty();
@@ -2113,6 +2220,7 @@ mod tests {
 
     fn admin_sec() -> ActionSecurityContext {
         ActionSecurityContext {
+            session_id: None,
             authenticated_principal: "admin".to_string(),
             requested_principal: Some("bosun".to_string()),
         }

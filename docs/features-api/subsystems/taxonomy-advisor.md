@@ -38,3 +38,5 @@ Note: review-record comment tags were replaced with rationale prose in `src/rdf/
 Note: `render_snapshot_taxonomy_section` is a test-only rendering helper; the production snapshot path is `snapshot_taxonomy_section_and_readiness` (`src/rdf/taxonomy.rs`); no behavior change.
 
 Follow-up: legacy taxonomy migration planner shares one thesis/concept mapping step (`note_legacy_mapping`, #695 N5) in `src/rdf/taxonomy.rs`; inactive legacy rows are deferred so planning is independent of inventory order (task `neurostrata-m9pc`).
+
+Taxonomy writes build their action security context with no caller session (`session_id: None`). They never change a task's status, so the task holder check that actions run does not apply to them.

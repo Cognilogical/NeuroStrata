@@ -467,6 +467,12 @@ pub struct ActionSecurityContext {
     pub authenticated_principal: String,
     #[serde(default)]
     pub requested_principal: Option<String>,
+    /// The caller's session, as the harness plugin stamps it on the call. A
+    /// `TransitionTask` status change uses it for the same holder check as
+    /// `neurostrata_task_update`; without one, a task with a live claim is
+    /// refused. An undo never changes a task, so it does not use it.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 impl ActionSecurityContext {
@@ -511,6 +517,8 @@ pub struct ActionEvaluation {
     pub rdf_bindings: Vec<(oxrdf::Variable, oxrdf::Term)>,
     pub targets: BTreeMap<String, ActionTargetRecord>,
     pub submission_failures: Vec<ActionSubmissionFailure>,
+    /// The caller's session, for the holder check on `TransitionTask`.
+    pub caller_session: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1595,6 +1603,7 @@ pub async fn evaluate_action(
         rdf_bindings,
         targets,
         submission_failures,
+        caller_session: invocation.security.session_id.clone(),
     })
 }
 
@@ -1900,6 +1909,103 @@ fn stage_payload(
         staged_order.push(row_id.clone());
     }
     staged_rows.insert(row_id, payload);
+}
+
+/// Every staged row that is a task, or is written over a stored task, must
+/// be this action's own task step (`task_deltas`): the one part that runs
+/// the holder check. Any other effect reaching a task (an upsert, a
+/// supersede, a twin step, a forged receipt's row change), forced or not, is
+/// refused, in apply and in undo alike.
+async fn refuse_task_rows_outside_task_step(
+    store: &crate::store::ladybug::LadybugStore,
+    namespace: &str,
+    staged_rows: &BTreeMap<String, MemoryPayload>,
+    task_deltas: &[TaskDelta],
+) -> Result<(), ActionError> {
+    use crate::traits::VectorStore;
+    for (row_id, payload) in staged_rows {
+        // A task step's own row passes only as that step wrote it: another
+        // effect on the same id after the step would otherwise ride on the
+        // step's holder check.
+        if let Some(step) = task_deltas.iter().rev().find(|d| &d.task_id == row_id) {
+            if same_payload(payload, &step.after_payload) {
+                continue;
+            }
+            return Err(ActionError::PermissionDenied(format!(
+                "row {row_id} is a task: only a TransitionTask step changes a task"
+            )));
+        }
+        let is_task = payload.memory_type == "task"
+            || store
+                .get(namespace, row_id)
+                .await
+                .map_err(|e| ActionError::Storage(e.to_string()))?
+                .is_some_and(|(_v, stored)| stored.memory_type == "task");
+        if is_task {
+            return Err(ActionError::PermissionDenied(format!(
+                "row {row_id} is a task: only a TransitionTask step changes a task"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn stored_is_task(
+    store: &crate::store::ladybug::LadybugStore,
+    namespace: &str,
+    row_id: &str,
+) -> Result<bool, ActionError> {
+    use crate::traits::VectorStore;
+    Ok(store
+        .get(namespace, row_id)
+        .await
+        .map_err(|e| ActionError::Storage(e.to_string()))?
+        .is_some_and(|(_v, stored)| stored.memory_type == "task"))
+}
+
+fn same_payload(a: &MemoryPayload, b: &MemoryPayload) -> bool {
+    a.memory_type == b.memory_type
+        && a.content == b.content
+        && a.user_id == b.user_id
+        && a.agent_name == b.agent_name
+        && a.location == b.location
+        && a.location_lines == b.location_lines
+        && a.metadata == b.metadata
+}
+
+/// Why an undo of `receipt` is refused, or `None`. An undo leaves tasks as
+/// they are: task changes go through the task tools, which check who holds
+/// the task. A receipt changed a task when it has a task step, or any row
+/// change whose before or after payload is a task, or whose row stored now
+/// is one. Until only the action service writes receipts, a receipt may be
+/// hand-written, so the refusal names no task and yields to no `force`.
+async fn undo_task_refusal(
+    store: &crate::store::ladybug::LadybugStore,
+    namespace: &str,
+    receipt: &ActionReceiptPayload,
+    asked_for: &str,
+) -> Result<Option<String>, ActionError> {
+    let mut touches_task = !receipt.task_deltas.is_empty();
+    for delta in &receipt.row_deltas {
+        if touches_task {
+            break;
+        }
+        touches_task = delta.kind == "transition_task"
+            || delta.after_payload.memory_type == "task"
+            || delta
+                .before_payload
+                .as_ref()
+                .is_some_and(|b| b.memory_type == "task")
+            || stored_is_task(store, namespace, &delta.after_id).await?;
+        if let (false, Some(before_id)) = (touches_task, &delta.before_id) {
+            touches_task = stored_is_task(store, namespace, before_id).await?;
+        }
+    }
+    Ok(touches_task.then(|| {
+        format!(
+            "receipt {asked_for} changed a task: an undo leaves tasks as they are. Change tasks with neurostrata_task_update"
+        )
+    }))
 }
 
 pub async fn stage_action(
@@ -2419,8 +2525,11 @@ pub async fn stage_action(
                         &target_rec.payload,
                         new_status,
                         &note,
-                        &eval.effective_principal,
-                        &session_tag,
+                        &crate::task::TransitionBy {
+                            actor: &eval.effective_principal,
+                            session: &session_tag,
+                            caller_session: eval.caller_session.as_deref(),
+                        },
                         now_ts,
                     ) {
                         Ok(res) => res,
@@ -2501,7 +2610,7 @@ pub async fn stage_action(
         twin_deltas,
         edge_deltas: edge_deltas.clone(),
         row_deltas,
-        task_deltas,
+        task_deltas: task_deltas.clone(),
         reverted_at: None,
         reverted_by_receipt_id: None,
         reverts_receipt_id: None,
@@ -2531,6 +2640,8 @@ pub async fn stage_action(
         receipt_id.clone(),
         receipt_payload,
     );
+
+    refuse_task_rows_outside_task_step(store, &eval.namespace, &staged_rows, &task_deltas).await?;
 
     // Run strict SHACL + custom shapes + reasoning validation on every staged active post-image and receipt.
     let ont = store.get_ontology(&eval.namespace);
@@ -2848,22 +2959,6 @@ pub async fn revert_action(
     let active_receipt = ActionReceiptPayload::from_payload(&active_receipt_payload)
         .map_err(ActionError::Storage)?;
 
-    // Task handlers hold the per-task lock across load -> save. Revert takes
-    // the same locks across its read -> stage -> commit sequence, so a handler
-    // cannot save a stale payload over the restored status and history.
-    let mut task_ids = std::collections::BTreeSet::new();
-    for delta in &active_receipt.task_deltas {
-        task_ids.insert(delta.task_id.clone());
-    }
-    let mut locks = Vec::with_capacity(task_ids.len());
-    for id in &task_ids {
-        locks.push(crate::task::claim_lock(id));
-    }
-    let mut _held = Vec::with_capacity(locks.len());
-    for lock in &locks {
-        _held.push(lock.lock().await);
-    }
-
     let receipt_state = if active_receipt.reverted_by_receipt_id.is_some()
         || active_receipt.reverted_at.is_some()
     {
@@ -2935,6 +3030,20 @@ pub async fn revert_action(
         )))
     };
 
+    // An undo leaves tasks as they are (see `undo_task_refusal`). Checked
+    // after the already-reverted and liveness checks, so those keep their
+    // own errors.
+    if let Some(why) = undo_task_refusal(
+        store,
+        &invocation.namespace,
+        &active_receipt,
+        &invocation.receipt_id,
+    )
+    .await?
+    {
+        return Err(ActionError::PermissionDenied(why));
+    }
+
     // Verify receipt access when there are no row/edge deltas, or check every target below.
     if active_receipt.row_deltas.is_empty() && active_receipt.edge_deltas.is_empty() {
         check_target_auth(&active_receipt_payload, &active_receipt.receipt_id)?;
@@ -2976,7 +3085,8 @@ pub async fn revert_action(
     let mut revert_twin_deltas: Vec<ActionTwinDelta> = Vec::new();
     let mut revert_edge_deltas: Vec<EdgeDelta> = Vec::new();
     let mut revert_row_deltas: Vec<RowDelta> = Vec::new();
-    let mut revert_task_deltas: Vec<TaskDelta> = Vec::new();
+    // Undo never changes a task (see `undo_task_refusal`).
+    let revert_task_deltas: Vec<TaskDelta> = Vec::new();
 
     // 3. Stage inverse edge mutations in reverse order.
     for ed in active_receipt.edge_deltas.iter().rev() {
@@ -3590,108 +3700,8 @@ pub async fn revert_action(
                     });
                 }
             }
-            "transition_task" => {
-                // Repeated transitions of one task land here in reverse: the
-                // persisted row already carries the chain's final status, so
-                // the comparison head is the before-image staged by the newer
-                // delta. The persisted row still anchors the commit CAS.
-                let staged_task = staged_rows.get(&delta.after_id).cloned();
-                let Some((_v, persisted_task)) = store
-                    .get(&invocation.namespace, &delta.after_id)
-                    .await
-                    .map_err(|e| ActionError::Storage(e.to_string()))?
-                else {
-                    return Err(ActionError::ConflictWithNewerVersion {
-                        receipt_id: active_receipt.receipt_id.clone(),
-                        superseded_by: "missing_task".to_string(),
-                    });
-                };
-                let current_task = staged_task.unwrap_or_else(|| persisted_task.clone());
-
-                check_target_auth(&current_task, &delta.after_id)?;
-                if let Some(ref before_p) = delta.before_payload {
-                    check_target_auth(before_p, &delta.after_id)?;
-                }
-
-                let expected_status = delta
-                    .after_payload
-                    .metadata
-                    .get("task")
-                    .and_then(|t| t.get("status"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let expected_upd = delta
-                    .after_payload
-                    .metadata
-                    .get("task")
-                    .and_then(|t| t.get("updated_at"))
-                    .and_then(|v| v.as_i64());
-                let actual_status = current_task
-                    .metadata
-                    .get("task")
-                    .and_then(|t| t.get("status"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let actual_upd = current_task
-                    .metadata
-                    .get("task")
-                    .and_then(|t| t.get("updated_at"))
-                    .and_then(|v| v.as_i64());
-
-                if !invocation.force
-                    && (!is_active_payload(&current_task, now_ts)
-                        || actual_status != expected_status
-                        || actual_upd != expected_upd)
-                {
-                    return Err(ActionError::ConflictWithNewerVersion {
-                        receipt_id: active_receipt.receipt_id.clone(),
-                        superseded_by: format!("task:{}:{actual_status}", delta.after_id),
-                    });
-                }
-
-                record_expected_active_row(
-                    &mut expected_heads,
-                    &mut seen_expected_rows,
-                    &delta.after_id,
-                    &persisted_task,
-                );
-
-                let before_payload = delta.before_payload.as_ref().ok_or_else(|| {
-                    ActionError::Storage(
-                        "missing before_payload on transition_task delta".to_string(),
-                    )
-                })?;
-                let before_status = before_payload
-                    .metadata
-                    .get("task")
-                    .and_then(|t| t.get("status"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("open")
-                    .to_string();
-
-                let restored_task = before_payload.clone();
-                stage_payload(
-                    &mut staged_rows,
-                    &mut staged_order,
-                    delta.after_id.clone(),
-                    restored_task.clone(),
-                );
-                revert_task_deltas.push(TaskDelta {
-                    task_id: delta.after_id.clone(),
-                    before_status: actual_status.to_string(),
-                    after_status: before_status,
-                    before_payload: current_task.clone(),
-                    after_payload: restored_task.clone(),
-                });
-                revert_row_deltas.push(RowDelta {
-                    kind: "transition_task".to_string(),
-                    before_id: Some(delta.after_id.clone()),
-                    before_payload: Some(current_task),
-                    after_id: delta.after_id.clone(),
-                    after_payload: restored_task,
-                    created: false,
-                });
-            }
+            // A `transition_task` delta never gets here: `undo_task_refusal`
+            // refuses its receipt before staging.
             _ => {}
         }
     }
@@ -3757,7 +3767,7 @@ pub async fn revert_action(
         twin_deltas: revert_twin_deltas,
         edge_deltas: revert_edge_deltas.clone(),
         row_deltas: revert_row_deltas,
-        task_deltas: revert_task_deltas,
+        task_deltas: revert_task_deltas.clone(),
         reverted_at: None,
         reverted_by_receipt_id: None,
         reverts_receipt_id: Some(active_receipt.receipt_id.clone()),
@@ -3804,6 +3814,14 @@ pub async fn revert_action(
         revert_receipt_id.clone(),
         revert_receipt_payload,
     );
+
+    refuse_task_rows_outside_task_step(
+        store,
+        &invocation.namespace,
+        &staged_rows,
+        &revert_task_deltas,
+    )
+    .await?;
 
     // 6. Strict SHACL post-image validation on all active staged rows in the revert batch.
     let mut shacl_failures = Vec::new();
@@ -4431,6 +4449,7 @@ mod tests {
             namespace: "ns-params".to_string(),
             slug: "tune-pump".to_string(),
             security: ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "owner-1".to_string(),
                 requested_principal: None,
             },
@@ -4483,6 +4502,7 @@ mod tests {
             namespace: "ns-params".to_string(),
             slug: "tune-pump".to_string(),
             security: ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "owner-1".to_string(),
                 requested_principal: None,
             },
@@ -4554,6 +4574,7 @@ mod tests {
                 namespace: ns.to_string(),
                 slug: "connector-write-back".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -4719,6 +4740,7 @@ mod tests {
                 namespace: "ns-a".to_string(),
                 slug: "inspect-targets".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "owner-1".to_string(),
                     requested_principal: None,
                 },
@@ -4753,6 +4775,7 @@ mod tests {
                 namespace: "ns-a".to_string(),
                 slug: "inspect-targets".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "bob".to_string(),
                     requested_principal: None,
                 },
@@ -4858,6 +4881,7 @@ mod tests {
                 namespace: "ns-sec".to_string(),
                 slug: "update-rule".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "bob-viewer".to_string(),
                     requested_principal: Some("admin".to_string()),
                 },
@@ -4882,6 +4906,7 @@ mod tests {
                 namespace: "ns-sec".to_string(),
                 slug: "update-rule".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "bob-viewer".to_string(),
                     requested_principal: None,
                 },
@@ -4899,6 +4924,7 @@ mod tests {
                 namespace: "ns-sec".to_string(),
                 slug: "update-rule".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "carol-editor".to_string(),
                     requested_principal: None,
                 },
@@ -4916,6 +4942,7 @@ mod tests {
                 namespace: "ns-sec".to_string(),
                 slug: "update-rule".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "admin".to_string(),
                     requested_principal: Some("carol-editor".to_string()),
                 },
@@ -5194,6 +5221,7 @@ mod tests {
                     namespace: "ns-twin".to_string(),
                     slug: "adjust-valve".to_string(),
                     security: ActionSecurityContext {
+                        session_id: None,
                         authenticated_principal: "alice".to_string(),
                         requested_principal: None,
                     },
@@ -5321,6 +5349,7 @@ mod tests {
                 namespace: "ns-stage-twin".to_string(),
                 slug: "recalibrate-cooling-loop".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -5453,6 +5482,7 @@ mod tests {
                 namespace: ns.to_string(),
                 slug: "set-temp".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -5495,6 +5525,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id: receipt.receipt_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -5615,6 +5646,7 @@ mod tests {
                 namespace: "ns-stage-sup".to_string(),
                 slug: "supersede-and-log".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -5691,6 +5723,7 @@ mod tests {
                 namespace: "ns-stage-sup".to_string(),
                 slug: "supersede-and-log".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -5898,6 +5931,7 @@ mod tests {
                 namespace: "ns-stage-edge".to_string(),
                 slug: "link-and-transition".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -6045,6 +6079,7 @@ mod tests {
                 namespace: ns.to_string(),
                 slug: "link-legacy-file".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -6174,6 +6209,7 @@ mod tests {
                 namespace: ns.to_string(),
                 slug: "supersede-legacy-file".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -6303,6 +6339,7 @@ mod tests {
                 namespace: ns.to_string(),
                 slug: "transition-legacy-task".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -6455,6 +6492,7 @@ mod tests {
                 namespace: "ns-stage-shacl".to_string(),
                 slug: "upsert-sourceless-rule".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -6614,6 +6652,7 @@ mod tests {
                 namespace: "ns-batch-commit".to_string(),
                 slug: "combo-commit".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -6761,6 +6800,7 @@ mod tests {
                 namespace: "ns-batch-rb".to_string(),
                 slug: "rb-action".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -6892,6 +6932,7 @@ mod tests {
                 namespace: "ns-batch-cas".to_string(),
                 slug: "cas-action".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7002,6 +7043,7 @@ mod tests {
                 namespace: "ns-batch-idx".to_string(),
                 slug: "idx-action".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7064,182 +7106,189 @@ mod tests {
 
     #[tokio::test]
     async fn apply_all_effects_then_revert_restores_complete_pre_state() {
-        let tmp =
-            std::env::temp_dir().join(format!("ns-action-apply-revert-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
-        store.init("ns-all-five").await.unwrap();
+        // With its task step, the undo is refused whole and changes nothing:
+        // an undo leaves tasks as they are. Without it, every other effect
+        // is undone.
+        for with_task in [true, false] {
+            let tmp = std::env::temp_dir().join(format!(
+                "ns-action-apply-revert-{}-{with_task}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp);
+            let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+            store.init("ns-all-five").await.unwrap();
 
-        // 1. Seed twin, rule to supersede, existing deterministic upsert row, two facts for LinkEdge (one pre-existing edge, one fresh edge), and a task.
-        store
-            .upsert(
-                "ns-all-five",
-                "twin-row-v1",
-                vec![0.1; 4],
-                MemoryPayload {
-                    content: "Digital twin 'loop-a' v1".to_string(),
-                    user_id: "alice".to_string(),
-                    memory_type: "digital_twin".to_string(),
-                    agent_name: None,
-                    location: "".to_string(),
-                    location_lines: "".to_string(),
-                    metadata: json!({
-                        "valid_from": 1700000000,
-                        "twin": {
-                            "id": "loop-a",
-                            "version": 1,
-                            "schema_id": "cooling-loop",
-                            "variables": { "temperature": 65.0, "pressure": 101.3 }
-                        }
-                    }),
-                },
-            )
-            .await
-            .unwrap();
-        store
-            .upsert(
-                "ns-all-five",
-                "rule-orig",
-                vec![0.1; 4],
-                MemoryPayload {
-                    content: "Original safety rule v1".to_string(),
-                    user_id: "alice".to_string(),
-                    memory_type: "rule".to_string(),
-                    agent_name: None,
-                    location: "".to_string(),
-                    location_lines: "".to_string(),
-                    metadata: json!({
-                        "domain": "ops",
-                        "source": "owner 2026-10-01",
-                        "valid_from": 1700000000
-                    }),
-                },
-            )
-            .await
-            .unwrap();
-        store
-            .upsert(
-                "ns-all-five",
-                "fact-existing-edge",
-                vec![0.1; 4],
-                MemoryPayload {
-                    content: "Fact with pre-existing edge".to_string(),
-                    user_id: "alice".to_string(),
-                    memory_type: "fact".to_string(),
-                    agent_name: None,
-                    location: "".to_string(),
-                    location_lines: "".to_string(),
-                    metadata: json!({ "domain": "ops" }),
-                },
-            )
-            .await
-            .unwrap();
-        store
-            .upsert(
-                "ns-all-five",
-                "fact-fresh-edge",
-                vec![0.1; 4],
-                MemoryPayload {
-                    content: "Fact with fresh action edge".to_string(),
-                    user_id: "alice".to_string(),
-                    memory_type: "fact".to_string(),
-                    agent_name: None,
-                    location: "".to_string(),
-                    location_lines: "".to_string(),
-                    metadata: json!({ "domain": "ops" }),
-                },
-            )
-            .await
-            .unwrap();
-        store
-            .upsert(
-                "ns-all-five",
-                "edge-anchor-rule",
-                vec![0.1; 4],
-                MemoryPayload {
-                    content: "Anchor rule for edge tests".to_string(),
-                    user_id: "alice".to_string(),
-                    memory_type: "rule".to_string(),
-                    agent_name: None,
-                    location: "".to_string(),
-                    location_lines: "".to_string(),
-                    metadata: json!({
-                        "domain": "ops",
-                        "source": "owner 2026-10-01",
-                        "governs": ["fact-existing-edge"]
-                    }),
-                },
-            )
-            .await
-            .unwrap();
-        store
-            .upsert(
-                "ns-all-five",
-                "task-1",
-                vec![0.1; 4],
-                MemoryPayload {
-                    content: "[P1] [open] Inspect cooling valve — initial".to_string(),
-                    user_id: "alice".to_string(),
-                    memory_type: "task".to_string(),
-                    agent_name: None,
-                    location: "".to_string(),
-                    location_lines: "".to_string(),
-                    metadata: json!({
-                        "task": {
-                            "id": "task-1",
-                            "title": "Inspect cooling valve",
-                            "description": "initial",
-                            "status": "open",
-                            "priority": 1,
-                            "task_type": "task",
-                            "created_at": 1700000000,
-                            "updated_at": 1700000000,
-                            "history": []
-                        }
-                    }),
-                },
-            )
-            .await
-            .unwrap();
+            // 1. Seed twin, rule to supersede, existing deterministic upsert row, two facts for LinkEdge (one pre-existing edge, one fresh edge), and a task.
+            store
+                .upsert(
+                    "ns-all-five",
+                    "twin-row-v1",
+                    vec![0.1; 4],
+                    MemoryPayload {
+                        content: "Digital twin 'loop-a' v1".to_string(),
+                        user_id: "alice".to_string(),
+                        memory_type: "digital_twin".to_string(),
+                        agent_name: None,
+                        location: "".to_string(),
+                        location_lines: "".to_string(),
+                        metadata: json!({
+                            "valid_from": 1700000000,
+                            "twin": {
+                                "id": "loop-a",
+                                "version": 1,
+                                "schema_id": "cooling-loop",
+                                "variables": { "temperature": 65.0, "pressure": 101.3 }
+                            }
+                        }),
+                    },
+                )
+                .await
+                .unwrap();
+            store
+                .upsert(
+                    "ns-all-five",
+                    "rule-orig",
+                    vec![0.1; 4],
+                    MemoryPayload {
+                        content: "Original safety rule v1".to_string(),
+                        user_id: "alice".to_string(),
+                        memory_type: "rule".to_string(),
+                        agent_name: None,
+                        location: "".to_string(),
+                        location_lines: "".to_string(),
+                        metadata: json!({
+                            "domain": "ops",
+                            "source": "owner 2026-10-01",
+                            "valid_from": 1700000000
+                        }),
+                    },
+                )
+                .await
+                .unwrap();
+            store
+                .upsert(
+                    "ns-all-five",
+                    "fact-existing-edge",
+                    vec![0.1; 4],
+                    MemoryPayload {
+                        content: "Fact with pre-existing edge".to_string(),
+                        user_id: "alice".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: "".to_string(),
+                        location_lines: "".to_string(),
+                        metadata: json!({ "domain": "ops" }),
+                    },
+                )
+                .await
+                .unwrap();
+            store
+                .upsert(
+                    "ns-all-five",
+                    "fact-fresh-edge",
+                    vec![0.1; 4],
+                    MemoryPayload {
+                        content: "Fact with fresh action edge".to_string(),
+                        user_id: "alice".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: "".to_string(),
+                        location_lines: "".to_string(),
+                        metadata: json!({ "domain": "ops" }),
+                    },
+                )
+                .await
+                .unwrap();
+            store
+                .upsert(
+                    "ns-all-five",
+                    "edge-anchor-rule",
+                    vec![0.1; 4],
+                    MemoryPayload {
+                        content: "Anchor rule for edge tests".to_string(),
+                        user_id: "alice".to_string(),
+                        memory_type: "rule".to_string(),
+                        agent_name: None,
+                        location: "".to_string(),
+                        location_lines: "".to_string(),
+                        metadata: json!({
+                            "domain": "ops",
+                            "source": "owner 2026-10-01",
+                            "governs": ["fact-existing-edge"]
+                        }),
+                    },
+                )
+                .await
+                .unwrap();
+            store
+                .upsert(
+                    "ns-all-five",
+                    "task-1",
+                    vec![0.1; 4],
+                    MemoryPayload {
+                        content: "[P1] [open] Inspect cooling valve — initial".to_string(),
+                        user_id: "alice".to_string(),
+                        memory_type: "task".to_string(),
+                        agent_name: None,
+                        location: "".to_string(),
+                        location_lines: "".to_string(),
+                        metadata: json!({
+                            "task": {
+                                "id": "task-1",
+                                "title": "Inspect cooling valve",
+                                "description": "initial",
+                                "status": "open",
+                                "priority": 1,
+                                "task_type": "task",
+                                "created_at": 1700000000,
+                                "updated_at": 1700000000,
+                                "history": []
+                            }
+                        }),
+                    },
+                )
+                .await
+                .unwrap();
 
-        let mut params = BTreeMap::new();
-        params.insert("twin_id".to_string(), json!("loop-a"));
-        params.insert("rule_id".to_string(), json!("rule-orig"));
-        params.insert("anchor_id".to_string(), json!("edge-anchor-rule"));
-        params.insert("existing_fact_id".to_string(), json!("fact-existing-edge"));
-        params.insert("fresh_fact_id".to_string(), json!("fact-fresh-edge"));
-        params.insert("task_id".to_string(), json!("task-1"));
-        params.insert("temp".to_string(), json!(44.0));
+            let mut params = BTreeMap::new();
+            params.insert("twin_id".to_string(), json!("loop-a"));
+            params.insert("rule_id".to_string(), json!("rule-orig"));
+            params.insert("anchor_id".to_string(), json!("edge-anchor-rule"));
+            params.insert("existing_fact_id".to_string(), json!("fact-existing-edge"));
+            params.insert("fresh_fact_id".to_string(), json!("fact-fresh-edge"));
+            params.insert("task_id".to_string(), json!("task-1"));
+            params.insert("temp".to_string(), json!(44.0));
 
-        // Pre-seed deterministic upsert row for effect index 3 so we test both created=true (effect 2) and created=false (effect 3)
-        let replaced_upsert_id = deterministic_upsert_id("ns-all-five", "all-five-op", &params, 3);
-        store
-            .upsert(
-                "ns-all-five",
-                &replaced_upsert_id,
-                vec![0.1; 4],
-                MemoryPayload {
-                    content: "Pre-existing deterministic fact v1".to_string(),
-                    user_id: "alice".to_string(),
-                    memory_type: "fact".to_string(),
-                    agent_name: None,
-                    location: "".to_string(),
-                    location_lines: "".to_string(),
-                    metadata: json!({ "domain": "ops", "tag": "before-action" }),
-                },
-            )
-            .await
-            .unwrap();
+            // Pre-seed deterministic upsert row for effect index 3 so we test both created=true (effect 2) and created=false (effect 3)
+            let replaced_upsert_id =
+                deterministic_upsert_id("ns-all-five", "all-five-op", &params, 3);
+            store
+                .upsert(
+                    "ns-all-five",
+                    &replaced_upsert_id,
+                    vec![0.1; 4],
+                    MemoryPayload {
+                        content: "Pre-existing deterministic fact v1".to_string(),
+                        user_id: "alice".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: "".to_string(),
+                        location_lines: "".to_string(),
+                        metadata: json!({ "domain": "ops", "tag": "before-action" }),
+                    },
+                )
+                .await
+                .unwrap();
 
-        let pre_task = store.get("ns-all-five", "task-1").await.unwrap().unwrap().1;
-        let pre_replaced_upsert = store
-            .get("ns-all-five", &replaced_upsert_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .1;
+            let pre_task = store.get("ns-all-five", "task-1").await.unwrap().unwrap().1;
+            let pre_replaced_upsert = store
+                .get("ns-all-five", &replaced_upsert_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .1;
 
-        store
+            store
             .upsert(
                 "ns-all-five",
                 "act-all-five",
@@ -7318,136 +7367,51 @@ mod tests {
             .await
             .unwrap();
 
-        let apply_out = apply_action(
-            &store,
-            &ActionInvocation {
-                namespace: "ns-all-five".to_string(),
-                slug: "all-five-op".to_string(),
-                security: ActionSecurityContext {
-                    authenticated_principal: "alice".to_string(),
-                    requested_principal: None,
+            if !with_task {
+                let (v, mut def) = store
+                    .get("ns-all-five", "act-all-five")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let effects = def.metadata["action_type"]["effects"]
+                    .as_array_mut()
+                    .unwrap();
+                assert_eq!(effects.pop().unwrap()["op"], "transition_task");
+                store
+                    .upsert("ns-all-five", "act-all-five", v, def)
+                    .await
+                    .unwrap();
+                store.refresh_ontology("ns-all-five").await;
+            }
+
+            let apply_out = apply_action(
+                &store,
+                &ActionInvocation {
+                    namespace: "ns-all-five".to_string(),
+                    slug: "all-five-op".to_string(),
+                    security: ActionSecurityContext {
+                        session_id: None,
+                        authenticated_principal: "alice".to_string(),
+                        requested_principal: None,
+                    },
+                    params: params.clone(),
                 },
-                params: params.clone(),
-            },
-            &DummyActionEmbedder,
-        )
-        .await
-        .expect("apply_action");
-
-        let (receipt_id, receipt) = match apply_out {
-            ActionApplyOutcome::Applied {
-                receipt_id,
-                receipt,
-            } => (receipt_id, receipt),
-            other => panic!("expected Applied, got {other:?}"),
-        };
-
-        let created_upsert_id = deterministic_upsert_id("ns-all-five", "all-five-op", &params, 2);
-        assert!(store
-            .has_edge(
-                "ns-all-five",
-                "edge-anchor-rule",
-                "GOVERNS",
-                "fact-fresh-edge"
+                &DummyActionEmbedder,
             )
             .await
-            .unwrap());
-        let (_, task_after_apply) = store.get("ns-all-five", "task-1").await.unwrap().unwrap();
-        assert_eq!(
-            task_after_apply.metadata["task"]["status"],
-            json!("in_progress")
-        );
+            .expect("apply_action");
 
-        // Now revert via 1-call revert_action
-        let rev_out = revert_action(
-            &store,
-            &RevertInvocation {
-                namespace: "ns-all-five".to_string(),
-                receipt_id: receipt_id.clone(),
-                security: ActionSecurityContext {
-                    authenticated_principal: "alice".to_string(),
-                    requested_principal: None,
-                },
-                force: false,
-            },
-            &DummyActionEmbedder,
-        )
-        .await
-        .expect("revert_action");
+            let (receipt_id, receipt) = match apply_out {
+                ActionApplyOutcome::Applied {
+                    receipt_id,
+                    receipt,
+                } => (receipt_id, receipt),
+                other => panic!("expected Applied, got {other:?}"),
+            };
 
-        assert_eq!(rev_out.reverted_receipt_id, receipt_id);
-        assert!(!rev_out.forced);
-
-        // 1. Twin restored to temperature=65.0, pressure=101.3 via a new superseding version (v3)
-        let active_twin = resolve_namespace_target_row(&store, "ns-all-five", "loop-a", true)
-            .await
-            .unwrap()
-            .expect("active twin");
-        assert_eq!(active_twin.1.metadata["twin"]["version"], json!(3));
-        assert_eq!(
-            crate::digital_twin::get_state(&active_twin.1),
-            BTreeMap::from([
-                ("temperature".to_string(), 65.0),
-                ("pressure".to_string(), 101.3)
-            ])
-        );
-
-        // 2. Superseded rule: after_id is retired and a restored superseding version has original content
-        let sup_after_id = &receipt.superseded_pairs[1].after_id;
-        let (_, sup_after_row) = store
-            .get("ns-all-five", sup_after_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!is_active_payload(&sup_after_row, i64::MAX / 2));
-        let restored_rule_id = sup_after_row.metadata["superseded_by"]
-            .as_str()
-            .expect("superseded_by on reverted rule");
-        let (_, restored_rule) = store
-            .get("ns-all-five", restored_rule_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(is_active_payload(&restored_rule, i64::MAX / 2));
-        assert_eq!(restored_rule.content, "Original safety rule v1");
-
-        // 3. Created upsert row is retired; replaced upsert row is restored to pre-action payload
-        let (_, created_upsert_row) = store
-            .get("ns-all-five", &created_upsert_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            !is_active_payload(&created_upsert_row, i64::MAX / 2),
-            "action-created upsert row must be retired on revert"
-        );
-        let (_, restored_upsert_row) = store
-            .get("ns-all-five", &replaced_upsert_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(is_active_payload(&restored_upsert_row, i64::MAX / 2));
-        assert_eq!(restored_upsert_row.content, pre_replaced_upsert.content);
-        assert_eq!(
-            restored_upsert_row.metadata["tag"],
-            pre_replaced_upsert.metadata["tag"]
-        );
-
-        // 4. Pre-existing edge is preserved; action-created edge is removed
-        assert!(
-            store
-                .has_edge(
-                    "ns-all-five",
-                    "edge-anchor-rule",
-                    "GOVERNS",
-                    "fact-existing-edge"
-                )
-                .await
-                .unwrap(),
-            "pre-existing edge must be preserved on revert"
-        );
-        assert!(
-            !store
+            let created_upsert_id =
+                deterministic_upsert_id("ns-all-five", "all-five-op", &params, 2);
+            assert!(store
                 .has_edge(
                     "ns-all-five",
                     "edge-anchor-rule",
@@ -7455,22 +7419,166 @@ mod tests {
                     "fact-fresh-edge"
                 )
                 .await
-                .unwrap(),
-            "action-created edge must be removed on revert"
-        );
+                .unwrap());
+            let (_, task_after_apply) = store.get("ns-all-five", "task-1").await.unwrap().unwrap();
+            assert_eq!(
+                task_after_apply.metadata["task"]["status"],
+                json!(if with_task { "in_progress" } else { "open" })
+            );
 
-        // 5. Task restored to exact prior status, note/description, and history
-        let (_, task_after_revert) = store.get("ns-all-five", "task-1").await.unwrap().unwrap();
-        assert_eq!(task_after_revert.content, pre_task.content);
-        assert_eq!(
-            task_after_revert.metadata["task"]["status"],
-            pre_task.metadata["task"]["status"]
-        );
-        assert_eq!(
-            task_after_revert.metadata["task"]["history"],
-            pre_task.metadata["task"]["history"]
-        );
-        let _ = std::fs::remove_dir_all(&tmp);
+            let revert = |force: bool, principal: &str| RevertInvocation {
+                namespace: "ns-all-five".to_string(),
+                receipt_id: receipt_id.clone(),
+                security: ActionSecurityContext {
+                    session_id: None,
+                    authenticated_principal: principal.to_string(),
+                    requested_principal: None,
+                },
+                force,
+            };
+            if with_task {
+                for (force, principal) in [(false, "alice"), (true, "admin")] {
+                    let err =
+                        revert_action(&store, &revert(force, principal), &DummyActionEmbedder)
+                            .await
+                            .expect_err("an undo of a task change is refused");
+                    assert!(
+                    err.to_string().contains(
+                        "changed a task: an undo leaves tasks as they are. Change tasks with neurostrata_task_update"
+                    ),
+                    "{err}"
+                );
+                }
+                let (_, task_now) = store.get("ns-all-five", "task-1").await.unwrap().unwrap();
+                assert_eq!(task_now.metadata, task_after_apply.metadata);
+                assert!(store
+                    .has_edge(
+                        "ns-all-five",
+                        "edge-anchor-rule",
+                        "GOVERNS",
+                        "fact-fresh-edge"
+                    )
+                    .await
+                    .unwrap());
+                let (_, receipt_now) = store
+                    .get("ns-all-five", &receipt_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(is_active_payload(&receipt_now, i64::MAX / 2));
+                assert!(receipt_now.metadata["action_receipt"]["reverted_at"].is_null());
+                let _ = std::fs::remove_dir_all(&tmp);
+                continue;
+            }
+
+            // Now revert via 1-call revert_action
+            let rev_out = revert_action(
+                &store,
+                &RevertInvocation {
+                    namespace: "ns-all-five".to_string(),
+                    receipt_id: receipt_id.clone(),
+                    security: ActionSecurityContext {
+                        session_id: None,
+                        authenticated_principal: "alice".to_string(),
+                        requested_principal: None,
+                    },
+                    force: false,
+                },
+                &DummyActionEmbedder,
+            )
+            .await
+            .expect("revert_action");
+
+            assert_eq!(rev_out.reverted_receipt_id, receipt_id);
+            assert!(!rev_out.forced);
+
+            // 1. Twin restored to temperature=65.0, pressure=101.3 via a new superseding version (v3)
+            let active_twin = resolve_namespace_target_row(&store, "ns-all-five", "loop-a", true)
+                .await
+                .unwrap()
+                .expect("active twin");
+            assert_eq!(active_twin.1.metadata["twin"]["version"], json!(3));
+            assert_eq!(
+                crate::digital_twin::get_state(&active_twin.1),
+                BTreeMap::from([
+                    ("temperature".to_string(), 65.0),
+                    ("pressure".to_string(), 101.3)
+                ])
+            );
+
+            // 2. Superseded rule: after_id is retired and a restored superseding version has original content
+            let sup_after_id = &receipt.superseded_pairs[1].after_id;
+            let (_, sup_after_row) = store
+                .get("ns-all-five", sup_after_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!is_active_payload(&sup_after_row, i64::MAX / 2));
+            let restored_rule_id = sup_after_row.metadata["superseded_by"]
+                .as_str()
+                .expect("superseded_by on reverted rule");
+            let (_, restored_rule) = store
+                .get("ns-all-five", restored_rule_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(is_active_payload(&restored_rule, i64::MAX / 2));
+            assert_eq!(restored_rule.content, "Original safety rule v1");
+
+            // 3. Created upsert row is retired; replaced upsert row is restored to pre-action payload
+            let (_, created_upsert_row) = store
+                .get("ns-all-five", &created_upsert_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                !is_active_payload(&created_upsert_row, i64::MAX / 2),
+                "action-created upsert row must be retired on revert"
+            );
+            let (_, restored_upsert_row) = store
+                .get("ns-all-five", &replaced_upsert_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(is_active_payload(&restored_upsert_row, i64::MAX / 2));
+            assert_eq!(restored_upsert_row.content, pre_replaced_upsert.content);
+            assert_eq!(
+                restored_upsert_row.metadata["tag"],
+                pre_replaced_upsert.metadata["tag"]
+            );
+
+            // 4. Pre-existing edge is preserved; action-created edge is removed
+            assert!(
+                store
+                    .has_edge(
+                        "ns-all-five",
+                        "edge-anchor-rule",
+                        "GOVERNS",
+                        "fact-existing-edge"
+                    )
+                    .await
+                    .unwrap(),
+                "pre-existing edge must be preserved on revert"
+            );
+            assert!(
+                !store
+                    .has_edge(
+                        "ns-all-five",
+                        "edge-anchor-rule",
+                        "GOVERNS",
+                        "fact-fresh-edge"
+                    )
+                    .await
+                    .unwrap(),
+                "action-created edge must be removed on revert"
+            );
+
+            // 5. The task, which no effect touched, is as it was.
+            let (_, task_after_revert) = store.get("ns-all-five", "task-1").await.unwrap().unwrap();
+            assert_eq!(task_after_revert.content, pre_task.content);
+            assert_eq!(task_after_revert.metadata, pre_task.metadata);
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 
     #[tokio::test]
@@ -7550,6 +7658,7 @@ mod tests {
                 namespace: "ns-rev-stale".to_string(),
                 slug: "set-temp".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7571,6 +7680,7 @@ mod tests {
                 namespace: "ns-rev-stale".to_string(),
                 slug: "set-temp".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7593,6 +7703,7 @@ mod tests {
                 namespace: "ns-rev-stale".to_string(),
                 receipt_id: receipt1_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7618,6 +7729,7 @@ mod tests {
                 namespace: "ns-rev-stale".to_string(),
                 receipt_id: receipt2_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7636,6 +7748,7 @@ mod tests {
                 namespace: "ns-rev-stale".to_string(),
                 receipt_id: receipt2_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7738,6 +7851,7 @@ mod tests {
                 namespace: "ns-force".to_string(),
                 slug: "set-temp".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "bob".to_string(),
                     requested_principal: None,
                 },
@@ -7759,6 +7873,7 @@ mod tests {
                 namespace: "ns-force".to_string(),
                 slug: "set-temp".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "bob".to_string(),
                     requested_principal: None,
                 },
@@ -7783,6 +7898,7 @@ mod tests {
                 namespace: "ns-force".to_string(),
                 receipt_id: receipt1_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "bob".to_string(),
                     requested_principal: Some("admin".to_string()),
                 },
@@ -7805,6 +7921,7 @@ mod tests {
                 namespace: "ns-force".to_string(),
                 receipt_id: receipt1_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7897,6 +8014,7 @@ mod tests {
                 namespace: "ns-log".to_string(),
                 slug: "log-secret".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7920,6 +8038,7 @@ mod tests {
                 namespace: "ns-log".to_string(),
                 receipt_id: r1_id.clone(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7949,6 +8068,7 @@ mod tests {
                 namespace: "ns-log".to_string(),
                 slug: "log-secret".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -7965,6 +8085,7 @@ mod tests {
 
         // Query action_log with limit=2 and limit=10
         let sec = ActionSecurityContext {
+            session_id: None,
             authenticated_principal: "alice".to_string(),
             requested_principal: None,
         };
@@ -8093,6 +8214,7 @@ mod tests {
                 namespace: "ns-rej-val".to_string(),
                 slug: "guarded-temp".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8119,6 +8241,7 @@ mod tests {
                 namespace: "ns-rej-val".to_string(),
                 slug: "guarded-temp".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8176,6 +8299,7 @@ mod tests {
             ]
         });
         let sec = ActionSecurityContext {
+            session_id: None,
             authenticated_principal: "alice".to_string(),
             requested_principal: None,
         };
@@ -8259,6 +8383,7 @@ mod tests {
             &store,
             "ns-bounded-slug",
             &ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "alice".to_string(),
                 requested_principal: None,
             },
@@ -8382,6 +8507,7 @@ mod tests {
                 namespace: ns.to_string(),
                 slug: "two-step-twin".to_string(),
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8417,6 +8543,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id,
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8446,241 +8573,376 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// A task step's row passes the task-row guard only as the step wrote
+    /// it: another effect that changed the row after the step is refused.
     #[tokio::test]
-    async fn revert_multi_effect_transition_task_on_same_task_chains_through_staged_state() {
-        let tmp = std::env::temp_dir().join(format!(
-            "ns-action-multi-task-revert-{}",
-            std::process::id()
-        ));
+    async fn a_task_steps_row_passes_only_as_the_step_wrote_it() {
+        let tmp = std::env::temp_dir().join(format!("ns-action-step-row-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
-        let ns = "ns-multi-task-rev";
+        let ns = "ns-step-row";
         store.init(ns).await.unwrap();
-
-        store
-            .upsert(
-                ns,
-                "task-1",
-                vec![0.1; 4],
-                MemoryPayload {
-                    content: "Task 1".to_string(),
-                    user_id: "alice".to_string(),
-                    memory_type: "task".to_string(),
-                    agent_name: None,
-                    location: "".to_string(),
-                    location_lines: "".to_string(),
-                    metadata: json!({
-                        "task": {
-                            "title": "Task 1",
-                            "status": "open",
-                            "priority": 1,
-                            "created_at": 1700000000,
-                            "updated_at": 1700000000,
-                            "history": []
-                        }
-                    }),
-                },
-            )
-            .await
-            .unwrap();
-
-        store
-            .upsert(
-                ns,
-                "act-two-step-task",
-                vec![0.1; 4],
-                MemoryPayload {
-                    content: "Action: two-step-task".to_string(),
-                    user_id: "alice".to_string(),
-                    memory_type: "action_type".to_string(),
-                    agent_name: None,
-                    location: "".to_string(),
-                    location_lines: "".to_string(),
-                    metadata: json!({
-                        "action_type": {
-                            "slug": "two-step-task",
-                            "title": "Two Step Task",
-                            "description": "Applies two TransitionTask effects to the same task in one action",
-                            "required_role": "editor",
-                            "parameters": {
-                                "task_id": { "param_type": "memory_id", "required": true, "target_memory_type": "task" },
-                                "reason": { "param_type": "string", "required": true }
-                            },
-                            "submission_criteria": [],
-                            "effects": [
-                                {
-                                    "op": "transition_task",
-                                    "target_param": "task_id",
-                                    "new_status": "in_progress",
-                                    "note_template": "Claimed by two-step-task"
-                                },
-                                {
-                                    "op": "transition_task",
-                                    "target_param": "task_id",
-                                    "new_status": "blocked",
-                                    "note_template": "Blocked on {{reason}}"
-                                }
-                            ]
-                        }
-                    }),
-                },
-            )
-            .await
-            .unwrap();
-
-        let params = BTreeMap::from([
-            ("task_id".to_string(), json!("task-1")),
-            ("reason".to_string(), json!("upstream valve")),
-        ]);
-        let apply_out = apply_action(
-            &store,
-            &ActionInvocation {
-                namespace: ns.to_string(),
-                slug: "two-step-task".to_string(),
-                security: ActionSecurityContext {
-                    authenticated_principal: "alice".to_string(),
-                    requested_principal: None,
-                },
-                params: params.clone(),
-            },
-            &DummyActionEmbedder,
-        )
-        .await
-        .expect("apply two-step-task");
-        let (receipt_id, receipt) = match apply_out {
-            ActionApplyOutcome::Applied {
-                receipt_id,
-                receipt,
-            } => (receipt_id, receipt),
-            other => panic!("expected Applied, got {other:?}"),
+        let task = |status: &str| MemoryPayload {
+            content: "a task".to_string(),
+            user_id: "alice".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({ "task": { "status": status, "history": [] } }),
         };
-        assert_eq!(
-            receipt
-                .row_deltas
-                .iter()
-                .filter(|d| d.kind == "transition_task")
-                .count(),
-            2
-        );
-        assert_eq!(receipt.task_deltas.len(), 2);
-
-        let (_, applied_task) = store.get(ns, "task-1").await.unwrap().unwrap();
-        assert_eq!(applied_task.metadata["task"]["status"], json!("blocked"));
-
-        let rev_out = revert_action(
+        let step = TaskDelta {
+            task_id: "task-1".to_string(),
+            before_status: "open".to_string(),
+            after_status: "blocked".to_string(),
+            before_payload: task("open"),
+            after_payload: task("blocked"),
+        };
+        let staged = |p: MemoryPayload| BTreeMap::from([("task-1".to_string(), p)]);
+        refuse_task_rows_outside_task_step(
             &store,
-            &RevertInvocation {
-                namespace: ns.to_string(),
-                receipt_id: receipt_id.clone(),
-                security: ActionSecurityContext {
-                    authenticated_principal: "alice".to_string(),
-                    requested_principal: None,
-                },
-                force: false,
-            },
-            &DummyActionEmbedder,
+            ns,
+            &staged(task("blocked")),
+            std::slice::from_ref(&step),
         )
         .await
-        .expect("non-forced revert of a two-transition task action must succeed (#349)");
-
-        assert!(!rev_out.forced);
-        assert_eq!(rev_out.revert_receipt.task_deltas.len(), 2);
-        let statuses: Vec<(&str, &str)> = rev_out
-            .revert_receipt
-            .task_deltas
-            .iter()
-            .map(|d| (d.before_status.as_str(), d.after_status.as_str()))
-            .collect();
-        assert_eq!(
-            statuses,
-            vec![("blocked", "in_progress"), ("in_progress", "open")]
+        .expect("the step's own row passes");
+        let mut changed = task("blocked");
+        changed.metadata["task"]["priority"] = json!(0);
+        let err = refuse_task_rows_outside_task_step(&store, ns, &staged(changed), &[step])
+            .await
+            .expect_err("a row changed after the step is refused");
+        assert!(
+            err.to_string()
+                .contains("row task-1 is a task: only a TransitionTask step changes a task"),
+            "{err}"
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
-        let (_, reverted_task) = store.get(ns, "task-1").await.unwrap().unwrap();
-        assert_eq!(reverted_task.metadata["task"]["status"], json!("open"));
-
-        // A stale revert must still be refused and must write nothing.
-        let apply_again = apply_action(
-            &store,
-            &ActionInvocation {
-                namespace: ns.to_string(),
-                slug: "two-step-task".to_string(),
-                security: ActionSecurityContext {
-                    authenticated_principal: "alice".to_string(),
-                    requested_principal: None,
-                },
-                params,
-            },
-            &DummyActionEmbedder,
-        )
-        .await
-        .expect("re-apply two-step-task");
-        let stale_receipt_id = apply_again
-            .receipt_id()
-            .expect("applied receipt")
-            .to_string();
-
+    /// Undo's receipt check reads what the receipt records; the last check
+    /// reads what the undo would write. A receipt that names only facts, at
+    /// ids that hold no task, passes the first, but a forced undo follows the
+    /// supersede chain from its after row and lands on a task: the write
+    /// check refuses it, and the task and the facts stay as they were.
+    #[tokio::test]
+    async fn a_forced_undo_that_reaches_a_task_through_a_supersede_chain_is_refused() {
+        let tmp = std::env::temp_dir().join(format!("ns-action-undo-chain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        let ns = "ns-undo-chain";
+        store.init(ns).await.unwrap();
+        let row = |memory_type: &str, metadata: serde_json::Value| MemoryPayload {
+            content: format!("a {memory_type}"),
+            user_id: "alice".to_string(),
+            memory_type: memory_type.to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        let task = row(
+            "task",
+            json!({ "task": { "title": "Task 1", "status": "in_progress", "priority": 1,
+                              "created_at": 1700000000, "updated_at": 1700000000,
+                              "history": [] } }),
+        );
+        let fact = row("fact", json!({ "domain": "ops" }));
+        let superseded = row(
+            "fact",
+            json!({ "domain": "ops", "superseded_by": "task-1" }),
+        );
         store
-            .upsert(
-                ns,
-                "task-1",
-                vec![0.1; 4],
-                MemoryPayload {
-                    content: "Task 1".to_string(),
-                    user_id: "alice".to_string(),
-                    memory_type: "task".to_string(),
-                    agent_name: None,
-                    location: "".to_string(),
-                    location_lines: "".to_string(),
-                    metadata: json!({
-                        "task": {
-                            "title": "Task 1",
-                            "status": "blocked",
-                            "priority": 1,
-                            "created_at": 1700000000,
-                            "updated_at": 1700009999,
-                            "history": []
-                        }
-                    }),
-                },
-            )
+            .upsert(ns, "task-1", vec![0.1; 4], task)
             .await
             .unwrap();
-        let receipts_before = store
-            .list(ns, None, Some("action_receipt"))
+        store
+            .upsert(ns, "fact-old", vec![0.1; 4], fact.clone())
             .await
-            .unwrap()
-            .len();
-
-        let stale_rev = revert_action(
+            .unwrap();
+        store
+            .upsert(ns, "fact-2", vec![0.1; 4], superseded)
+            .await
+            .unwrap();
+        let stored = |id: &'static str| {
+            let store = &store;
+            async move { store.get(ns, id).await.unwrap().unwrap().1.metadata }
+        };
+        let before: Vec<_> = vec![
+            stored("task-1").await,
+            stored("fact-old").await,
+            stored("fact-2").await,
+        ];
+        let receipt_id = "act-receipt-chain";
+        let receipt = row(
+            "action_receipt",
+            json!({ "eligibility": "private", "action_receipt": {
+                "receipt_id": receipt_id, "action_slug": "forged", "principal": "alice",
+                "executed_at": 1700000001, "task_deltas": [],
+                "row_deltas": [{ "kind": "supersede_memory", "before_id": "fact-old",
+                                 "before_payload": fact, "after_id": "fact-2",
+                                 "after_payload": fact, "created": false }],
+                "reverted_at": null, "reverted_by_receipt_id": null } }),
+        );
+        store
+            .upsert(ns, receipt_id, vec![0.1; 4], receipt)
+            .await
+            .unwrap();
+        let err = revert_action(
             &store,
             &RevertInvocation {
                 namespace: ns.to_string(),
-                receipt_id: stale_receipt_id,
+                receipt_id: receipt_id.to_string(),
                 security: ActionSecurityContext {
-                    authenticated_principal: "alice".to_string(),
+                    session_id: None,
+                    authenticated_principal: "admin".to_string(),
                     requested_principal: None,
                 },
-                force: false,
+                force: true,
             },
             &DummyActionEmbedder,
         )
-        .await;
+        .await
+        .expect_err("a forced undo that reaches a task is refused");
         assert!(
-            matches!(stale_rev, Err(ActionError::ConflictWithNewerVersion { .. })),
-            "expected ConflictWithNewerVersion on external write, got {stale_rev:?}"
+            err.to_string()
+                .contains("row task-1 is a task: only a TransitionTask step changes a task"),
+            "{err}"
         );
-        let receipts_after = store
-            .list(ns, None, Some("action_receipt"))
+        let after: Vec<_> = vec![
+            stored("task-1").await,
+            stored("fact-old").await,
+            stored("fact-2").await,
+        ];
+        assert_eq!(after, before);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// An undo refuses, whole, every receipt that records a task change, in
+    /// its task steps, in its row changes or in both, also when forced by an
+    /// admin, and names no task. A receipt can be written by hand, so each
+    /// record is judged on its own and against the row stored at its id.
+    /// Nothing is written.
+    #[tokio::test]
+    async fn an_undo_refuses_every_receipt_that_records_a_task_change() {
+        let tmp = std::env::temp_dir().join(format!("ns-action-undo-task-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        let ns = "ns-undo-task";
+        store.init(ns).await.unwrap();
+        let row = |memory_type: &str, metadata: serde_json::Value| MemoryPayload {
+            content: format!("a {memory_type}"),
+            user_id: "alice".to_string(),
+            memory_type: memory_type.to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        let task = row(
+            "task",
+            json!({ "task": { "title": "Task 1", "status": "in_progress", "priority": 1,
+                              "created_at": 1700000000, "updated_at": 1700000000,
+                              "history": [] } }),
+        );
+        let fact = row("fact", json!({ "domain": "ops" }));
+        store
+            .upsert(ns, "task-1", vec![0.1; 4], task.clone())
             .await
-            .unwrap()
-            .len();
-        assert_eq!(receipts_before, receipts_after);
-        let (_, untouched_task) = store.get(ns, "task-1").await.unwrap().unwrap();
-        assert_eq!(untouched_task.metadata["task"]["status"], json!("blocked"));
-        assert_eq!(
-            untouched_task.metadata["task"]["updated_at"],
-            json!(1700009999)
+            .unwrap();
+        store
+            .upsert(ns, "fact-1", vec![0.1; 4], fact.clone())
+            .await
+            .unwrap();
+        let stored = |id: &'static str| {
+            let store = &store;
+            async move { store.get(ns, id).await.unwrap().unwrap().1.metadata }
+        };
+        let (task_before, fact_before) = (stored("task-1").await, stored("fact-1").await);
+
+        let step = |id: &str| {
+            json!({ "task_id": id, "before_status": "open", "after_status": "in_progress",
+                    "before_payload": task, "after_payload": task })
+        };
+        let change = |kind: &str, id: &str, before: &MemoryPayload, after: &MemoryPayload| {
+            json!({ "kind": kind, "before_id": id, "before_payload": before,
+                    "after_id": id, "after_payload": after, "created": false })
+        };
+        let changed =
+            "changed a task: an undo leaves tasks as they are. Change tasks with neurostrata_task_update";
+        let malformed = changed;
+        let cases = [
+            ("steps only", json!([step("task-1")]), json!([]), malformed),
+            (
+                "row change only",
+                json!([]),
+                json!([change("supersede_memory", "task-1", &task, &task)]),
+                changed,
+            ),
+            (
+                "row change at a task's id",
+                json!([]),
+                json!([change("upsert_memory", "task-1", &fact, &fact)]),
+                changed,
+            ),
+            (
+                "both",
+                json!([step("task-1")]),
+                json!([change("transition_task", "task-1", &task, &task)]),
+                changed,
+            ),
+            (
+                "disagreeing",
+                json!([step("task-1")]),
+                json!([change("transition_task", "task-2", &task, &task)]),
+                malformed,
+            ),
+            // Each check alone: ids that hold no task and plain payloads,
+            // except the one thing under test.
+            (
+                "task change kind only",
+                json!([]),
+                json!([change("transition_task", "none-1", &fact, &fact)]),
+                changed,
+            ),
+            (
+                "task before-image only",
+                json!([]),
+                json!([change("supersede_memory", "none-1", &task, &fact)]),
+                changed,
+            ),
+            (
+                "task after-image only",
+                json!([]),
+                json!([change("upsert_memory", "none-1", &fact, &task)]),
+                changed,
+            ),
+            (
+                "stored task at the before id only",
+                json!([]),
+                json!([{ "kind": "supersede_memory", "before_id": "task-1",
+                         "before_payload": fact, "after_id": "fact-1",
+                         "after_payload": fact, "created": false }]),
+                changed,
+            ),
+        ];
+        for (i, (name, task_deltas, row_deltas, expected)) in cases.into_iter().enumerate() {
+            let receipt_id = format!("act-receipt-forged-{i}");
+            let receipt = row(
+                "action_receipt",
+                json!({ "eligibility": "private", "action_receipt": {
+                    "receipt_id": receipt_id, "action_slug": "forged", "principal": "alice",
+                    "executed_at": 1700000001, "task_deltas": task_deltas,
+                    "row_deltas": row_deltas, "reverted_at": null,
+                    "reverted_by_receipt_id": null } }),
+            );
+            store
+                .upsert(ns, &receipt_id, vec![0.1; 4], receipt.clone())
+                .await
+                .unwrap();
+            let receipt_before = store
+                .get(ns, &receipt_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+                .metadata;
+            for (force, principal) in [(false, "alice"), (true, "admin")] {
+                let err = revert_action(
+                    &store,
+                    &RevertInvocation {
+                        namespace: ns.to_string(),
+                        receipt_id: receipt_id.clone(),
+                        security: ActionSecurityContext {
+                            session_id: None,
+                            authenticated_principal: principal.to_string(),
+                            requested_principal: None,
+                        },
+                        force,
+                    },
+                    &DummyActionEmbedder,
+                )
+                .await
+                .expect_err(name);
+                assert!(
+                    matches!(err, ActionError::PermissionDenied(_)),
+                    "{name} force={force}: {err:?}"
+                );
+                assert!(
+                    err.to_string().contains(expected),
+                    "{name} force={force}: {err}"
+                );
+            }
+            assert_eq!(stored("task-1").await, task_before);
+            assert_eq!(stored("fact-1").await, fact_before);
+            assert_eq!(
+                store
+                    .get(ns, &receipt_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .1
+                    .metadata,
+                receipt_before,
+                "{name}"
+            );
+            assert_eq!(
+                store
+                    .list(ns, None, Some("action_receipt"))
+                    .await
+                    .unwrap()
+                    .len(),
+                i + 1,
+                "{name}: no revert receipt is written"
+            );
+        }
+
+        // Someone without a role on the task learns nothing about it, and a
+        // receipt already undone says so, task or not.
+        let revert = |receipt_id: &str, principal: &str| RevertInvocation {
+            namespace: ns.to_string(),
+            receipt_id: receipt_id.to_string(),
+            security: ActionSecurityContext {
+                session_id: None,
+                authenticated_principal: principal.to_string(),
+                requested_principal: None,
+            },
+            force: false,
+        };
+        let err = revert_action(
+            &store,
+            &revert("act-receipt-forged-1", "mallory"),
+            &DummyActionEmbedder,
+        )
+        .await
+        .expect_err("refused");
+        // The refusal names no task, so a caller without a role on the task
+        // learns nothing about it.
+        assert!(err.to_string().contains("changed a task"), "{err}");
+        assert!(!err.to_string().contains("task-1"), "{err}");
+        let undone = row(
+            "action_receipt",
+            json!({ "eligibility": "private", "action_receipt": {
+                "receipt_id": "act-receipt-undone", "action_slug": "forged",
+                "principal": "alice", "executed_at": 1700000001,
+                "task_deltas": [step("task-1")],
+                "row_deltas": [change("transition_task", "task-1", &task, &task)],
+                "reverted_at": 1700000002, "reverted_by_receipt_id": "act-revert-x" } }),
+        );
+        store
+            .upsert(ns, "act-receipt-undone", vec![0.1; 4], undone)
+            .await
+            .unwrap();
+        let err = revert_action(
+            &store,
+            &revert("act-receipt-undone", "alice"),
+            &DummyActionEmbedder,
+        )
+        .await
+        .expect_err("already undone");
+        assert!(
+            matches!(err, ActionError::AlreadyReverted { .. }),
+            "{err:?}"
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -8735,6 +8997,7 @@ mod tests {
             namespace: ns.to_string(),
             slug: "upsert-same".to_string(),
             security: ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "alice".to_string(),
                 requested_principal: None,
             },
@@ -8765,6 +9028,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id: r1_id,
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8799,6 +9063,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id: r2_id,
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8883,6 +9148,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id: r3_id,
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -8958,6 +9224,7 @@ mod tests {
             namespace: ns.to_string(),
             slug: "legacy-topology".to_string(),
             security: ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "alice".to_string(),
                 requested_principal: None,
             },
@@ -9015,6 +9282,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id,
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -9094,6 +9362,7 @@ mod tests {
             namespace: ns.to_string(),
             slug: "legacy-raw-both".to_string(),
             security: ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "alice".to_string(),
                 requested_principal: None,
             },
@@ -9156,6 +9425,7 @@ mod tests {
                 namespace: ns.to_string(),
                 receipt_id,
                 security: ActionSecurityContext {
+                    session_id: None,
                     authenticated_principal: "alice".to_string(),
                     requested_principal: None,
                 },
@@ -9251,6 +9521,7 @@ mod tests {
             namespace: ns.to_string(),
             slug: "lock-transition".to_string(),
             security: ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "alice".to_string(),
                 requested_principal: None,
             },
