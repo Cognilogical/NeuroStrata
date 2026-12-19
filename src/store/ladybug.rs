@@ -26605,32 +26605,29 @@ fn fetch_related_subgraph(
             format!(" AND b.namespace = '{}'", safe_ns)
         };
 
-        let out_q = format!(
-            "MATCH (a:Memory)-[e]->(b:Memory) WHERE a.id IN [{}]{} RETURN a.id, label(e), b.id, b.namespace, b.memory_type, b.content, b.metadata, e.valid_from, e.valid_to LIMIT {}",
-            id_list, ns_filter, RELATED_FETCH_LIMIT
-        );
-        {
-            let rows = conn.query(&out_q)?;
-            for row in rows {
+        // Links first, then the rows of the new neighbors by primary key. One
+        // start node, which the first hop always has, is an index lookup; an
+        // `IN` list scans the table. A wider frontier keeps the list: there
+        // LIMIT can cut the links, and another plan would keep other ones.
+        let start = match frontier.as_slice() {
+            [only] => format!("a.id = '{}'", escape_ladybug_string(only)),
+            _ => format!("a.id IN [{id_list}]"),
+        };
+        for (link, outgoing) in [("-[e]->", true), ("<-[e]-", false)] {
+            let light = frontier.len() == 1;
+            let row_columns = if light { "" } else { ", b.content, b.metadata" };
+            let query = format!(
+                "MATCH (a:Memory){link}(b:Memory) WHERE {start}{ns_filter} RETURN a.id, label(e), b.id, b.namespace, b.memory_type, e.valid_from, e.valid_to{row_columns} LIMIT {RELATED_FETCH_LIMIT}"
+            );
+            let mut unread: Vec<String> = Vec::new();
+            for row in conn.query(&query)? {
                 let row = row.row_result()?;
                 let frontier_id = format!("{}", row[0]);
                 let relation = format!("{}", row[1]);
                 let neighbor_id = format!("{}", row[2]);
                 let neighbor_ns = format!("{}", row[3]);
-                let neighbor_type = format!("{}", row[4]);
-                let neighbor_content = format!("{}", row[5]);
-                let neighbor_meta_str = format!("{}", row[6]);
-                let neighbor_meta: Value = match serde_json::from_str(&neighbor_meta_str) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if !neighbor_meta_str.trim().is_empty() {
-                            tracing::warn!("corrupt metadata JSON in store row: {e}");
-                        }
-                        Value::Null
-                    }
-                };
-                let valid_from = format!("{}", row[7]).parse::<i64>().unwrap_or(0);
-                let valid_to = format!("{}", row[8]).parse::<i64>().unwrap_or(0);
+                let valid_from = format!("{}", row[5]).parse::<i64>().unwrap_or(0);
+                let valid_to = format!("{}", row[6]).parse::<i64>().unwrap_or(0);
                 if !allowed.contains(relation.as_str()) {
                     continue;
                 }
@@ -26647,95 +26644,43 @@ fn fetch_related_subgraph(
                 if !cross_namespace.is_allowed(namespace, target_ns) {
                     continue;
                 }
+                let (source, target) = if outgoing {
+                    (frontier_id, neighbor_id.clone())
+                } else {
+                    (neighbor_id.clone(), frontier_id)
+                };
                 edges.push(EdgeSpec {
-                    source: frontier_id.clone(),
-                    relation: relation.clone(),
-                    target: neighbor_id.clone(),
+                    source,
+                    relation,
+                    target,
                     valid_from,
                     valid_to,
                 });
                 if !nodes.contains_key(&neighbor_id) {
-                    nodes.insert(
-                        neighbor_id.clone(),
-                        to_node_spec(
+                    if light {
+                        unread.push(neighbor_id.clone());
+                    } else {
+                        let metadata = parse_metadata_or_warn(&format!("{}", row[8]), "metadata");
+                        nodes.insert(
                             neighbor_id.clone(),
-                            neighbor_type,
-                            neighbor_content,
-                            &neighbor_meta,
-                        ),
-                    );
+                            to_node_spec(
+                                neighbor_id.clone(),
+                                format!("{}", row[4]),
+                                format!("{}", row[7]),
+                                &metadata,
+                            ),
+                        );
+                    }
                 }
-                if !seen.contains(&neighbor_id) {
-                    seen.insert(neighbor_id.clone());
+                if seen.insert(neighbor_id.clone()) {
                     next_frontier.push(neighbor_id);
                 }
             }
-        }
-
-        let in_q = format!(
-            "MATCH (a:Memory)<-[e]-(b:Memory) WHERE a.id IN [{}]{} RETURN a.id, label(e), b.id, b.namespace, b.memory_type, b.content, b.metadata, e.valid_from, e.valid_to LIMIT {}",
-            id_list, ns_filter, RELATED_FETCH_LIMIT
-        );
-        {
-            let rows = conn.query(&in_q)?;
-            for row in rows {
-                let row = row.row_result()?;
-                let frontier_id = format!("{}", row[0]);
-                let relation = format!("{}", row[1]);
-                let neighbor_id = format!("{}", row[2]);
-                let neighbor_ns = format!("{}", row[3]);
-                let neighbor_type = format!("{}", row[4]);
-                let neighbor_content = format!("{}", row[5]);
-                let neighbor_meta_str = format!("{}", row[6]);
-                let neighbor_meta: Value = match serde_json::from_str(&neighbor_meta_str) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if !neighbor_meta_str.trim().is_empty() {
-                            tracing::warn!("corrupt metadata JSON in store row: {e}");
-                        }
-                        Value::Null
-                    }
-                };
-                let valid_from = format!("{}", row[7]).parse::<i64>().unwrap_or(0);
-                let valid_to = format!("{}", row[8]).parse::<i64>().unwrap_or(0);
-                if !allowed.contains(relation.as_str()) {
-                    continue;
-                }
-                // `#8`: skip a quarantined neighbour BEFORE reading its
-                // namespace prefix. A quarantined row keeps its id, which may
-                // still begin with `"alpha::"`, so `extract_namespace_prefix`
-                // would read it as a tenant and let `is_allowed` admit it.
-                if neighbor_ns == QUARANTINE_NAMESPACE {
-                    continue;
-                }
-                let target_ns =
-                    crate::graph_read::traversal::extract_namespace_prefix(&neighbor_id)
-                        .unwrap_or(neighbor_ns.as_str());
-                if !cross_namespace.is_allowed(namespace, target_ns) {
-                    continue;
-                }
-                edges.push(EdgeSpec {
-                    source: neighbor_id.clone(),
-                    relation: relation.clone(),
-                    target: frontier_id.clone(),
-                    valid_from,
-                    valid_to,
-                });
-                if !nodes.contains_key(&neighbor_id) {
-                    nodes.insert(
-                        neighbor_id.clone(),
-                        to_node_spec(
-                            neighbor_id.clone(),
-                            neighbor_type,
-                            neighbor_content,
-                            &neighbor_meta,
-                        ),
-                    );
-                }
-                if !seen.contains(&neighbor_id) {
-                    seen.insert(neighbor_id.clone());
-                    next_frontier.push(neighbor_id);
-                }
+            for (id, row) in rows_by_id(conn, None, unread.iter().map(String::as_str))? {
+                nodes.insert(
+                    id.clone(),
+                    to_node_spec(id, row.memory_type, row.content, &row.metadata),
+                );
             }
         }
 
@@ -30298,6 +30243,180 @@ eurostrata\src\daemon.rs",
         );
         assert_eq!(bridges(&cached), bridges(&reference));
     }
+
+    /// One hop from `seed` read the old way, kept as the oracle for
+    /// `fetch_related_subgraph`: an `IN` list with every row column. Returns
+    /// the links and the neighbor rows.
+    #[allow(clippy::type_complexity)]
+    fn one_hop_by_list_scan(
+        conn: &Connection,
+        seed: &str,
+    ) -> Result<(
+        std::collections::BTreeSet<(String, String, String)>,
+        std::collections::BTreeMap<String, (String, String)>,
+    )> {
+        let mut links = std::collections::BTreeSet::new();
+        let mut rows = std::collections::BTreeMap::new();
+        for (link, outgoing) in [("-[e]->", true), ("<-[e]-", false)] {
+            for row in conn.query(&format!(
+                "MATCH (a:Memory){link}(b:Memory) WHERE a.id IN ['{}'] AND b.namespace = 'probe' RETURN a.id, label(e), b.id, b.memory_type, b.content, b.metadata LIMIT {RELATED_FETCH_LIMIT}",
+                escape_ladybug_string(seed)
+            ))? {
+                let row = row.row_result()?;
+                let text = |i: usize| format!("{}", row[i]);
+                if !crate::graph_read::related::is_allowed_relation(&text(1))
+                    || text(2).starts_with("other::")
+                {
+                    continue;
+                }
+                links.insert(if outgoing {
+                    (text(0), text(1), text(2))
+                } else {
+                    (text(2), text(1), text(0))
+                });
+                rows.insert(text(2), (text(3), text(4)));
+            }
+        }
+        Ok((links, rows))
+    }
+
+    /// The first hop looks its start node up by key and reads the neighbor
+    /// rows afterwards. It must find the links and rows the list scan found,
+    /// and `related` must still cut, order and hide them the same way.
+    #[tokio::test]
+    async fn related_reads_the_same_links_and_rows_as_a_list_scan() {
+        let store = retired_test_store().await;
+        let past = chrono::Utc::now().timestamp() - 60;
+        store
+            .with_conn(move |conn| {
+                let mut row = |id: &str, kind: &str, meta: Value| {
+                    create_form_scan_row(conn, id, kind, "", meta)
+                };
+                for id in ["few", "many", "o'hub", "alone"] {
+                    row(id, "fact", json!({}))?;
+                }
+                row("gone", "fact", json!({"valid_to": past}))?;
+                for (id, meta) in [
+                    ("n-archived", json!({"archived": true})),
+                    ("n-conflict", json!({"mesh": {"conflict": true}})),
+                    ("n-plain", json!({"domain": "ui"})),
+                    ("n-registry", json!({"domain_registry": {"domains": []}})),
+                    ("n-retired", json!({"valid_to": past})),
+                    ("other::n-foreign", json!({})),
+                    ("probe::9::src/old.rs", json!({})),
+                    ("z-in", json!({})),
+                ] {
+                    row(id, "rule", meta)?;
+                }
+                for i in 0..45 {
+                    // Every third row is retired, so the cut falls after it.
+                    let meta = if i % 3 == 0 {
+                        json!({"valid_to": past})
+                    } else {
+                        json!({})
+                    };
+                    row(
+                        &format!("m-{i:02}"),
+                        if i % 2 == 0 { "rule" } else { "context" },
+                        meta,
+                    )?;
+                }
+                for id in [
+                    "n-archived",
+                    "n-conflict",
+                    "n-plain",
+                    "n-registry",
+                    "n-retired",
+                    "other::n-foreign",
+                    "probe::9::src/old.rs",
+                ] {
+                    create_form_scan_edge(conn, "few", id, "RELATES_TO")?;
+                }
+                // Both directions, and two relations to one node.
+                create_form_scan_edge(conn, "z-in", "few", "GOVERNS")?;
+                create_form_scan_edge(conn, "few", "z-in", "DEPENDS_ON")?;
+                create_form_scan_edge(conn, "few", "gone", "RELATES_TO")?;
+                create_form_scan_edge(conn, "o'hub", "n-plain", "CONTAINS")?;
+                for i in 0..45 {
+                    let id = format!("m-{i:02}");
+                    if i % 2 == 0 {
+                        create_form_scan_edge(conn, "many", &id, "CONTAINS")?;
+                    } else {
+                        create_form_scan_edge(conn, &id, "many", "EXTRACTED_FROM")?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let policy = crate::graph_read::traversal::CrossNamespacePolicy::default();
+        for (seed, count) in [
+            ("few", 3),
+            ("many", crate::graph_read::related::MAX_NODES),
+            ("o'hub", 2),
+            ("alone", 1),
+            ("gone", 0),
+        ] {
+            let p = policy.clone();
+            store
+                .with_conn(move |conn| {
+                    let (nodes, edges, _, _) = fetch_related_subgraph(
+                        conn,
+                        "probe",
+                        seed,
+                        &[],
+                        1,
+                        &p,
+                        &Default::default(),
+                    )?;
+                    let links = edges
+                        .iter()
+                        .map(|e| (e.source.clone(), e.relation.clone(), e.target.clone()))
+                        .collect::<std::collections::BTreeSet<_>>();
+                    let rows = nodes
+                        .into_iter()
+                        .filter(|n| n.id != seed)
+                        .map(|n| (n.id, (n.memory_type, n.content)))
+                        .collect::<std::collections::BTreeMap<_, _>>();
+                    assert_eq!(edges.len(), links.len(), "{seed}: a link is read once");
+                    assert_eq!((links, rows), one_hop_by_list_scan(conn, seed)?, "{seed}");
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let shown: Vec<String> = store
+                .related(
+                    "probe",
+                    seed,
+                    &[],
+                    crate::graph_read::related::Direction::Both,
+                    1,
+                    &[],
+                    50,
+                    None,
+                    &policy,
+                )
+                .await
+                .unwrap()
+                .nodes
+                .into_iter()
+                .map(|n| n.id)
+                .collect();
+            assert_eq!(shown.len(), count, "shown from {seed}: {shown:?}");
+            for hidden in ["n-archived", "n-conflict", "n-registry", "n-retired"] {
+                assert!(
+                    !shown.iter().any(|id| id == hidden),
+                    "{seed} shows {hidden}"
+                );
+            }
+            assert!(
+                shown.iter().skip(1).is_sorted(),
+                "neighbors come in id order: {shown:?}"
+            );
+        }
+    }
+
     /// Composite Recommendation #11: the first embedding descriptor recorded
     /// per namespace is authoritative; an incompatible descriptor (different
     /// dimensions or model) follows with an Err, a compatible one with Ok.
