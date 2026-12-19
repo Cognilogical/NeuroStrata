@@ -278,18 +278,18 @@ async fn ruling_search_round(
 ) -> anyhow::Result<Vec<SearchResult>> {
     if let Some(lb) = VectorStore::as_any(&**store).downcast_ref::<LadybugStore>() {
         Ok(lb
-            .search_hybrid_with_domain(
+            .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
                 namespace,
                 vector,
-                fetch,
-                false,
-                false,
-                false,
-                &[],
-                Some(note),
-                false,
-                crate::traits::SearchMode::Hybrid,
-            )
+                limit: fetch,
+                include_tasks: false,
+                include_archived: false,
+                include_code_ast: false,
+                domains: &[],
+                query_text: Some(note),
+                exact: false,
+                search_mode: crate::traits::SearchMode::Hybrid,
+            })
             .await?
             .results)
     } else {
@@ -2444,11 +2444,11 @@ fn leave_out_delivered_rulings(
         .collect();
     let plan = plan_once(ledger, Some(scope), &items, usize::MAX);
     if !plan.omitted.is_empty() {
-        let held: HashSet<&str> = plan.omitted.iter().map(|item| item.id.as_str()).collect();
+        let shown: HashSet<&str> = plan.show.iter().map(|item| item.id.as_str()).collect();
         let (left_out, sent): (Vec<_>, Vec<_>) = rulings
             .iter()
             .zip(&items)
-            .partition(|(_, item)| held.contains(item.id.as_str()));
+            .partition(|(_, item)| !shown.contains(item.id.as_str()));
         reply["related_rulings"] = sent.into_iter().map(|(r, _)| r.clone()).collect();
         reply["related_rulings_already_delivered"] = left_out
             .into_iter()
@@ -5737,18 +5737,18 @@ pub async fn build_task_graph_context_with_delivery(
     // Hybrid seed selection (R2.1): use the hybrid search path rather than raw
     // vector `store.search`, so graph-expanded IDs are available as seeds.
     let raw_hits = if let Some(lb) = VectorStore::as_any(&**store).downcast_ref::<LadybugStore>() {
-        lb.search_hybrid_with_domain(
+        lb.search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
             namespace,
-            vector.to_vec(),
-            12,
-            false,
-            false,
-            true,
-            &[],
-            Some(&payload.content),
-            false,
-            crate::traits::SearchMode::Hybrid,
-        )
+            vector: vector.to_vec(),
+            limit: 12,
+            include_tasks: false,
+            include_archived: false,
+            include_code_ast: true,
+            domains: &[],
+            query_text: Some(&payload.content),
+            exact: false,
+            search_mode: crate::traits::SearchMode::Hybrid,
+        })
         .await
         .map(|o| o.results)
         .unwrap_or_default()
@@ -21988,15 +21988,13 @@ exit 0
     }
 
     /// Serializes the tests that install the process-wide before-record hook.
-    static BEFORE_RECORD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static BEFORE_RECORD_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// A clear/compact after the final epoch recheck but before the record
     /// must restore the context and rulings whole too.
     #[tokio::test]
     async fn claim_restores_context_and_rulings_when_epoch_changes_after_recheck() {
-        let _serial = BEFORE_RECORD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _serial = BEFORE_RECORD_TEST_LOCK.lock().await;
         let store = store_with_namespace("MyProj").await;
         let pinned = "pinned-restore-1";
         store
@@ -22097,9 +22095,7 @@ exit 0
     /// must restore the ruling whole: the new context never got it.
     #[tokio::test]
     async fn repeat_claim_restores_rulings_when_epoch_changes_before_record() {
-        let _serial = BEFORE_RECORD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _serial = BEFORE_RECORD_TEST_LOCK.lock().await;
         let store = store_with_namespace("MyProj").await;
         let a = create_related_task(&store, "ruling source", json!({ "labels": ["y"] })).await;
         let b = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
@@ -22149,9 +22145,7 @@ exit 0
     /// its record lands.
     #[tokio::test]
     async fn task_get_restores_rulings_when_epoch_changes_before_record() {
-        let _serial = BEFORE_RECORD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _serial = BEFORE_RECORD_TEST_LOCK.lock().await;
         let store = store_with_namespace("MyProj").await;
         let a = create_related_task(&store, "ruling source", json!({ "labels": ["y"] })).await;
         let b = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
@@ -22200,9 +22194,7 @@ exit 0
     /// record lands.
     #[tokio::test]
     async fn task_create_restores_context_when_epoch_changes_before_record() {
-        let _serial = BEFORE_RECORD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _serial = BEFORE_RECORD_TEST_LOCK.lock().await;
         let store = store_with_namespace("MyProj").await;
         let pinned = "pinned-create-1";
         store
@@ -36604,12 +36596,19 @@ exit 0
             ),
             (0, true, false, Some("cross-domain bridges")),
             (0, false, true, Some("project background")),
-            (0, true, true, Some("cross-domain bridges, project background")),
+            (
+                0,
+                true,
+                true,
+                Some("cross-domain bridges, project background"),
+            ),
             (
                 1,
                 true,
                 true,
-                Some("code or document rows (1), cross-domain bridges, project background; neurostrata_search_memory finds the rows"),
+                Some(
+                    "code or document rows (1), cross-domain bridges, project background; neurostrata_search_memory finds the rows",
+                ),
             ),
         ] {
             assert_eq!(

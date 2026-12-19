@@ -163,21 +163,23 @@ function createMockDaemonServer(port = 0) {
                       type: 'text',
                       text: JSON.stringify({
                         files: (params.arguments?.files ?? []).map((path) => ({
-                        path,
-                        memories: [
-                          {
-                            id: 'mem-rule-1',
-                            valid_from: '2026-01-01T00:00:00Z',
-                            memory_type: 'rule',
-                            content: 'Always claim a task before editing files.'
-                          },
-                          {
-                            id: 'mem-fact-2',
-                            valid_from: '2026-01-02T00:00:00Z',
-                            memory_type: 'fact',
-                            content: 'The daemon serves MCP on 127.0.0.1:34343.'
-                          }
-                        ]
+                          path,
+                          memories: [
+                            {
+                              id: 'mem-rule-1',
+                              valid_from: '2026-01-01T00:00:00Z',
+                              memory_type: 'rule',
+                              content:
+                                'Always claim a task before editing files.'
+                            },
+                            {
+                              id: 'mem-fact-2',
+                              valid_from: '2026-01-02T00:00:00Z',
+                              memory_type: 'fact',
+                              content:
+                                'The daemon serves MCP on 127.0.0.1:34343.'
+                            }
+                          ]
                         }))
                       })
                     }
@@ -1242,7 +1244,10 @@ test('Stop strips hookSpecificOutput.additionalContext when a frame is pending (
     )
     // Stop must not feed additionalContext back to Claude (would wake model).
     assert.deepEqual(stop, { continue: true })
-    assert.equal(Object.prototype.hasOwnProperty.call(stop, 'hookSpecificOutput'), false)
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(stop, 'hookSpecificOutput'),
+      false
+    )
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })

@@ -61,6 +61,13 @@ pub struct MemoryPayload {
 
 /// One row of the task ledger as the executive port sees it: the task's id and
 /// its stored payload, without the surrounding vector or evidence paths.
+///
+/// Part of the documented executive-port surface (spec §3.2.2,
+/// `docs/features-api/agent-kernel-and-data-connectors.md`). Its only in-crate
+/// consumers today are the task-store round-trip tests, so the production bin
+/// sees it as unused; the port is kept because it is the kernel's task ledger
+/// contract, not test scaffolding.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskSummaryRow {
     pub id: String,
@@ -70,6 +77,13 @@ pub struct TaskSummaryRow {
 /// Read-side task ledger surface (spec §3.1). Separate from `VectorStore` so
 /// the central kernel's executive port can read tasks and count extractions
 /// without reaching into the concrete `LadybugStore`.
+///
+/// Part of the documented executive-port surface (spec §3.2.2,
+/// `docs/features-api/agent-kernel-and-data-connectors.md`). The bin has no
+/// production caller yet (the daemon exposes tasks through its task tools), and
+/// the task-store round-trip tests are the only consumers; the port stays
+/// because it is the kernel's task ledger contract, not test scaffolding.
+#[allow(dead_code)]
 #[async_trait]
 pub trait TaskStore: Send + Sync {
     /// Load one task row's payload by id, or `None` when it does not exist.
@@ -224,9 +238,9 @@ pub struct SearchEvidence {
 /// handler's access-count bump (server.rs). One definition, two callers,
 /// so they cannot drift.
 pub fn is_direct_match(evidence: &Option<Vec<SearchEvidence>>) -> bool {
-    evidence.as_ref().map_or(false, |evs| {
-        evs.iter().any(|e| e.kind == EvidenceKind::DirectMatch)
-    })
+    evidence
+        .as_ref()
+        .is_some_and(|evs| evs.iter().any(|e| e.kind == EvidenceKind::DirectMatch))
 }
 
 /// How the domain filter affected the search results.
@@ -738,15 +752,6 @@ pub trait VectorStore: Send + Sync + AsAny {
         )
     }
 
-    /// Monotonic publication stamp of the pointer, `0` for a store without
-    /// versioning. Ingest reads the stamp returned by its own publication and
-    /// requires it again in rollback: a generation number can be restored by a
-    /// later publisher, so the number alone cannot distinguish that ABA replay
-    /// from the publication the rollback belongs to.
-    async fn publication_version(&self, _namespace: &str, _source_key: &str) -> Result<u64> {
-        Ok(0)
-    }
-
     /// Compare-and-swap on both the active generation and its publication
     /// version. `expected_version` of `0` means "no version constraint" for
     /// callers that only know the generation. Returns the displaced generation
@@ -1036,6 +1041,11 @@ pub trait VectorStore: Send + Sync + AsAny {
 
     /// Search with an optional domain key set. The default implementation ignores
     /// the key set and reports `Vector`, so a store that cannot filter stays honest.
+    ///
+    /// The knobs are orthogonal and every caller names them; the concrete store
+    /// funnels them into one request struct. Same rationale as the documented
+    /// allow on `LadybugStore::search_tantivy_lexical_paged`.
+    #[allow(clippy::too_many_arguments)]
     async fn search_with_domain(
         &self,
         namespace: &str,
@@ -1062,6 +1072,11 @@ pub trait VectorStore: Send + Sync + AsAny {
     /// The default implementation refuses instead of returning an empty list:
     /// a backend that cannot do lexical search must not look like a namespace
     /// with no matching memories.
+    ///
+    /// The knobs are orthogonal and every caller names them; the concrete store
+    /// funnels them into one request struct. Same rationale as the documented
+    /// allow on `LadybugStore::search_tantivy_lexical_paged`.
+    #[allow(clippy::too_many_arguments)]
     async fn search_lexical(
         &self,
         _namespace: &str,
@@ -1138,6 +1153,11 @@ pub trait GraphRead: Send + Sync {
     /// `MAX_LIMIT` by the implementation. `exclude_ids` names memory ids to
     /// drop, and is applied *before* `limit` so an excluded hit never crowds
     /// out a live one.
+    ///
+    /// The knobs are orthogonal and every caller names them; the concrete store
+    /// funnels them into one request struct. Same rationale as the documented
+    /// allow on `LadybugStore::search_tantivy_lexical_paged`.
+    #[allow(clippy::too_many_arguments)]
     async fn memories_for_file(
         &self,
         namespace: &str,
@@ -1159,6 +1179,11 @@ pub trait GraphRead: Send + Sync {
     /// the boundary policy: same-namespace hops are always allowed, and a
     /// cross-namespace hop requires an explicit opt-in (plus an optional
     /// target allowlist).
+    ///
+    /// The knobs are orthogonal and every caller names them; the concrete store
+    /// funnels them into one request struct. Same rationale as the documented
+    /// allow on `LadybugStore::search_tantivy_lexical_paged`.
+    #[allow(clippy::too_many_arguments)]
     async fn related(
         &self,
         namespace: &str,

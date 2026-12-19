@@ -73,26 +73,6 @@ pub enum BracketFailure {
     },
 }
 
-impl BracketFailure {
-    /// Attempts spent before this failure.
-    pub fn attempts(&self) -> usize {
-        match self {
-            Self::Snapshot { attempts, .. }
-            | Self::RowRead { attempts, .. }
-            | Self::Unstable { attempts, .. } => *attempts,
-        }
-    }
-
-    /// Row reads attempted before this failure.
-    pub fn row_reads(&self) -> usize {
-        match self {
-            Self::Snapshot { row_reads, .. }
-            | Self::RowRead { row_reads, .. }
-            | Self::Unstable { row_reads, .. } => *row_reads,
-        }
-    }
-}
-
 /// A row set pinned to one active-generation state.
 #[derive(Debug)]
 pub struct BracketedRows {
@@ -102,10 +82,6 @@ pub struct BracketedRows {
     pub active_generations: HashSet<u64>,
     /// The full pinned `(source_key, generation, version)` rows, sorted.
     pub pinned: Vec<(String, u64, u64)>,
-    /// Attempts spent (one attempt is one before/after pair).
-    pub attempts: usize,
-    /// Row reads attempted (a failed read still counts).
-    pub row_reads: usize,
 }
 
 /// Read rows between two equal active-generation snapshots, retrying the whole
@@ -190,8 +166,6 @@ where
                 rows,
                 active_generations: after.iter().map(|(_, generation, _)| *generation).collect(),
                 pinned: after,
-                attempts,
-                row_reads,
             });
         }
         if !context.is_empty() {
