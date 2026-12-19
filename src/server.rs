@@ -5844,6 +5844,7 @@ pub(crate) async fn embed_dedup_and_upsert(
     namespace: &str,
     payload: &MemoryPayload,
     dedup: Option<&Arc<crate::judgment::DeduplicationChecker>>,
+    principal: &str,
 ) -> Result<crate::judgment::policy::MemoryWriteReport, String> {
     use crate::judgment::canonical::canonical_duplicate_key;
     use crate::judgment::policy::{DedupDecision, DedupHint, MemoryWriteReport};
@@ -5917,6 +5918,17 @@ pub(crate) async fn embed_dedup_and_upsert(
                         .unwrap_or_default();
                     let incoming_has_extracted = !incoming_ids.is_empty();
                     if has_extracted || incoming_has_extracted {
+                        // A link changes the stored row and the reply names it,
+                        // so the caller must be able to read it. Write permission
+                        // is not asked: it would refuse everyone but the owner of
+                        // an unrestricted row.
+                        if !crate::rebac::can_read_memory(
+                            principal,
+                            &ec.payload.user_id,
+                            &ec.payload.metadata,
+                        ) {
+                            return Err("Failed to save: the same memory is already stored, and you may not link to it. Nothing was stored.".to_string());
+                        }
                         linked_existing_id = Some(ec.id.clone());
                         decision = DedupDecision::LinkedExisting;
                         // Update existing candidate's metadata idempotently:
@@ -5941,19 +5953,24 @@ pub(crate) async fn embed_dedup_and_upsert(
                                     .upsert(namespace, &ec.id, existing_vec, existing_payload)
                                     .await
                                 {
-                                    tracing::warn!(
-                                        "dedup idempotent upsert failed for '{namespace}:{}': {e}",
+                                    return Err(format!(
+                                        "Failed to link existing memory {}: {e}. Nothing was changed; save it again later.",
                                         ec.id
-                                    );
+                                    ));
                                 }
                             }
                             Err(e) => {
-                                tracing::warn!(
-                                    "failed to fetch existing candidate {} for extracted_from merge: {e}",
+                                return Err(format!(
+                                    "Failed to read existing memory {} to link it: {e}. Nothing was changed; save it again later.",
                                     ec.id
-                                );
+                                ));
                             }
-                            Ok(None) => {}
+                            Ok(None) => {
+                                return Err(format!(
+                                    "Failed to link existing memory {}: it is gone now. Nothing was changed; save it again.",
+                                    ec.id
+                                ));
+                            }
                         }
                     } else {
                         decision = DedupDecision::BlockedExact;
@@ -6597,6 +6614,7 @@ async fn handle_add_memory(
             namespace,
             &payload,
             deduplication_checker.as_ref(),
+            principal,
         )
         .await
         {
@@ -6653,7 +6671,7 @@ async fn handle_add_memory(
                     );
                     // Read before the re-emit, whose error reply may name the row.
                     let exact_row = match (&decision, &linked_id) {
-                        (DedupDecision::BlockedExact, Some(id)) => {
+                        (DedupDecision::BlockedExact | DedupDecision::LinkedExisting, Some(id)) => {
                             Some(matched_row(&store, namespace, id, principal).await)
                         }
                         _ => None,
@@ -7171,8 +7189,15 @@ pub async fn handle_task_candidates(
                                 location_lines: String::new(),
                                 metadata: meta,
                             };
-                            match embed_dedup_and_upsert(&store, &emb, &namespace, &payload, None)
-                                .await
+                            match embed_dedup_and_upsert(
+                                &store,
+                                &emb,
+                                &namespace,
+                                &payload,
+                                None,
+                                &resolve_request_principal(None),
+                            )
+                            .await
                             {
                                 Ok(_) => {
                                     let resolve_req = ResolveCandidateRequest {
@@ -13172,8 +13197,8 @@ async fn nearest_live_claims(
     (listed, lookup_error)
 }
 
-/// What add_memory may say about the stored row a duplicate-judgment model
-/// matched.
+/// What add_memory may say about the stored row that a duplicate-judgment
+/// model, or the exact-copy check, matched.
 enum MatchedRow {
     /// Missing, or not readable by the caller: its id is not named.
     Unnamed,
@@ -18017,7 +18042,8 @@ mod tests {
             // no attempt
 
             let res =
-                embed_dedup_and_upsert(&store, &emb, "probe", &incoming, Some(&checker)).await;
+                embed_dedup_and_upsert(&store, &emb, "probe", &incoming, Some(&checker), "admin")
+                    .await;
             assert!(res.is_ok(), "write should succeed: {:?}", res);
             assert_eq!(
                 *calls.lock().unwrap(),
@@ -18081,7 +18107,8 @@ mod tests {
             });
 
             let res =
-                embed_dedup_and_upsert(&store, &emb, "probe", &incoming, Some(&checker)).await;
+                embed_dedup_and_upsert(&store, &emb, "probe", &incoming, Some(&checker), "admin")
+                    .await;
             assert!(res.is_ok(), "write should succeed: {:?}", res);
             assert_eq!(
                 *calls.lock().unwrap(),
@@ -18152,7 +18179,8 @@ mod tests {
             });
 
             let res =
-                embed_dedup_and_upsert(&store, &emb, "probe", &incoming, Some(&checker)).await;
+                embed_dedup_and_upsert(&store, &emb, "probe", &incoming, Some(&checker), "admin")
+                    .await;
             assert!(res.is_ok(), "write should succeed: {:?}", res);
             assert_eq!(
                 *calls.lock().unwrap(),
@@ -18300,7 +18328,7 @@ mod tests {
         // The pick lands while this process holds the store open.
         write_config("BGESmallENV15Q");
         let incoming = payload("a memory written after the pick");
-        let res = embed_dedup_and_upsert(&store, &emb, "probe", &incoming, None).await;
+        let res = embed_dedup_and_upsert(&store, &emb, "probe", &incoming, None, "admin").await;
         assert!(
             res.is_err(),
             "the pre-pick process's write must be refused through the write half: {res:?}"
@@ -18369,7 +18397,7 @@ mod tests {
         // The pick lands while this process holds the store open.
         write_config("BGESmallENV15Q");
         let incoming = payload("a memory written after the pick");
-        let err = embed_dedup_and_upsert(&store, &emb, "probe", &incoming, None)
+        let err = embed_dedup_and_upsert(&store, &emb, "probe", &incoming, None, "admin")
             .await
             .expect_err("the pre-pick process's write must be refused");
         assert!(
@@ -18444,7 +18472,7 @@ mod tests {
         store.init("probe").await.expect("init");
 
         let incoming = payload("a memory whose vector has the wrong width");
-        let err = embed_dedup_and_upsert(&store, &emb, "probe", &incoming, None)
+        let err = embed_dedup_and_upsert(&store, &emb, "probe", &incoming, None, "admin")
             .await
             .expect_err("a wrong-width upsert must fail");
         assert_eq!(
@@ -18519,9 +18547,16 @@ mod tests {
                 .with_serving_descriptor(Some(model_b)),
         );
         let emb: Arc<dyn Embedder> = Arc::new(ModelAServingEmbedder);
-        let err = embed_dedup_and_upsert(&store, &emb, "probe", &payload("a late write"), None)
-            .await
-            .expect_err("the write half must refuse at init under a different model");
+        let err = embed_dedup_and_upsert(
+            &store,
+            &emb,
+            "probe",
+            &payload("a late write"),
+            None,
+            "admin",
+        )
+        .await
+        .expect_err("the write half must refuse at init under a different model");
         assert!(
             err.contains("refusing to open a store that has recorded data"),
             "the caller must see the identity refusal, got: {err}"
@@ -23948,6 +23983,7 @@ mod tests {
             cb_backoff_initial_seconds: 1,
             cb_backoff_max_seconds: 60,
             laya_bundle_path: "artifacts/laya-bundle".to_string(),
+            ..Default::default()
         };
         Arc::new(crate::judgment::DeduplicationChecker::new_with_provider(
             cfg,
@@ -24206,6 +24242,85 @@ mod tests {
         assert!(reply.contains("could not be read"), "got {}", reply);
         assert!(!reply.contains("archive"), "got {}", reply);
         assert!(!reply.contains(&id), "got {}", reply);
+    }
+
+    /// Linking a task to an exact copy needs read access to the stored row: a
+    /// caller without it changes nothing and is not told the id.
+    #[tokio::test]
+    async fn add_memory_links_an_exact_copy_only_for_a_caller_who_may_read_it() {
+        for (stored, allowed) in [
+            (serde_json::json!({}), true),
+            (serde_json::json!({ "visible_to": ["stranger"] }), true),
+            (serde_json::json!({ "visible_to": ["owner-team"] }), false),
+        ] {
+            let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+            let store: Arc<dyn VectorStore> = Arc::new(
+                crate::store::ladybug::LadybugStore::for_testing(&dir, 4)
+                    .expect("open temp database"),
+            );
+            store.init("probe").await.unwrap();
+            let id = seed_rule(&store, "probe", "always use podman", stored).await;
+            let reply = with_authenticated_principal_for_test(
+                "stranger",
+                handle_add_memory(
+                    serde_json::json!({
+                        "content": "always use podman",
+                        "namespace": "probe",
+                        "memory_type": "rule",
+                        "metadata": { "extracted_from": ["task-1"] },
+                    }),
+                    Arc::new(StubEmbedder),
+                    store.clone(),
+                    None,
+                    quiet_bus(),
+                ),
+            )
+            .await;
+            assert_eq!(
+                reply.starts_with("Reused existing memory"),
+                allowed,
+                "got {}",
+                reply
+            );
+            assert_eq!(reply.contains(&id), allowed, "got {}", reply);
+            let (_, row) = store.get("probe", &id).await.unwrap().unwrap();
+            assert_eq!(
+                row.metadata.to_string().contains("task-1"),
+                allowed,
+                "got {}",
+                row.metadata
+            );
+        }
+    }
+
+    /// A link that could not be saved is reported, not called a reuse.
+    #[tokio::test]
+    async fn add_memory_reports_a_failed_link_to_an_exact_copy() {
+        for unreadable in [true, false] {
+            let (mut store, _) = failing_store(Some(Vec::new()), unreadable).await;
+            store.read_only = true;
+            let reply = handle_add_memory(
+                serde_json::json!({
+                    "content": "always use podman",
+                    "namespace": "probe",
+                    "memory_type": "rule",
+                    "metadata": { "extracted_from": ["task-1"] },
+                }),
+                Arc::new(StubEmbedder),
+                Arc::new(store),
+                None,
+                quiet_bus(),
+            )
+            .await;
+            let cause = if unreadable {
+                "read failure"
+            } else {
+                "write failure"
+            };
+            assert!(reply.starts_with("Failed to"), "got {}", reply);
+            assert!(reply.contains(cause), "got {}", reply);
+            assert!(reply.contains("Nothing was changed"), "got {}", reply);
+        }
     }
 
     /// When the sync record of an exact copy fails, the reply names the stored
@@ -24527,12 +24642,13 @@ mod tests {
     /// only for `only_for`, so a test can break one lookup and keep the rest.
     /// `unreadable` names a row whose `get` fails. `gone_on_reread` empties
     /// every nearest read larger than the first page, as if another writer had
-    /// retired the rows in between.
+    /// retired the rows in between. `read_only` fails every upsert.
     struct NearestFailingStore {
         inner: crate::store::ladybug::LadybugStore,
         only_for: Option<Vec<f32>>,
         unreadable: Option<String>,
         gone_on_reread: bool,
+        read_only: bool,
     }
     impl crate::traits::AsAny for NearestFailingStore {
         fn as_any(&self) -> &dyn std::any::Any {
@@ -24551,6 +24667,9 @@ mod tests {
             v: Vec<f32>,
             p: MemoryPayload,
         ) -> anyhow::Result<crate::traits::UpsertReport> {
+            if self.read_only {
+                anyhow::bail!("injected write failure");
+            }
             self.inner.upsert(ns, id, v, p).await
         }
         async fn search(
@@ -24691,6 +24810,7 @@ mod tests {
             only_for,
             unreadable,
             gone_on_reread: false,
+            read_only: false,
         };
         (store, id)
     }
