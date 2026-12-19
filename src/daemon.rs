@@ -451,7 +451,7 @@ async fn auth_middleware(
                 return forbidden(
                     "forbidden -- this route also requires the operator token \
                      (X-NeuroStrata-Operator; see operator.token in the config directory)",
-                )
+                );
             }
         }
     }
@@ -853,7 +853,7 @@ fn event_outbox_dir() -> Result<PathBuf, String> {
                     return Err(format!(
                         "cannot inspect outbox directory {}: {err}",
                         dir.display()
-                    ))
+                    ));
                 }
             }
             Ok(dir)
@@ -1065,7 +1065,7 @@ fn resolve_caller_path(raw: &Path) -> Result<PathBuf, String> {
                      on this machine, or its non-existent remainder is not plain \
                      relative components",
                     raw.display()
-                ))
+                ));
             }
         }
     }
@@ -1706,9 +1706,15 @@ pub(crate) async fn start_daemon_on(
                     // refuse the quiet moment for a while, and a warning per
                     // attempt would bury the log without adding anything.
                     if failures == 1 {
-                        eprintln!("WARNING: checkpoint failed, so recent writes stay in the log until one succeeds. Retrying: {}", e);
+                        eprintln!(
+                            "WARNING: checkpoint failed, so recent writes stay in the log until one succeeds. Retrying: {}",
+                            e
+                        );
                     } else if failures % 10 == 0 {
-                        eprintln!("WARNING: {} checkpoints in a row have failed -- everything written since the last success would be lost to a hard kill: {}", failures, e);
+                        eprintln!(
+                            "WARNING: {} checkpoints in a row have failed -- everything written since the last success would be lost to a hard kill: {}",
+                            failures, e
+                        );
                     }
                     wait = checkpoint_backoff(failures);
                 }
@@ -1746,7 +1752,9 @@ pub(crate) async fn start_daemon_on(
     // had rebuilt or relinked it. The periodic checkpoint keeps running
     // meanwhile, and is stopped only once the walk is done.
     if !ingests.wait_idle(ingest_wait_budget(cause)).await {
-        eprintln!("WARNING: an ingest was still running when the daemon had to stop, so its namespace may be only partly rebuilt. Ingest it again.");
+        eprintln!(
+            "WARNING: an ingest was still running when the daemon had to stop, so its namespace may be only partly rebuilt. Ingest it again."
+        );
     }
 
     let _ = stop_periodic.send(true);
@@ -2171,7 +2179,7 @@ async fn handle_cli_read(
                     "unknown read op '{}': expected 'namespaces', 'list' or 'project_root'",
                     other
                 ),
-            ))
+            ));
         }
     };
     Ok(value.to_string())
@@ -2232,7 +2240,7 @@ async fn cli_root_value(
                             "{} holds no project marker for '{ns}'; write the marker first (`neurostrata-mcp root set` or `hooks install`)",
                             marked.display()
                         ),
-                    ))
+                    ));
                 }
             }
             let ok = crate::registry::set_project_root(store, Some(emb), &ns, root).await;

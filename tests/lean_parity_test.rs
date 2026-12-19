@@ -1594,7 +1594,7 @@ fn ci_kani_wrapper_dispatches_standalone_file_to_driver() {
     let status = Command::new("bash")
         .arg("-c")
         .arg(format!(
-            "set -euo pipefail\nTC_LIB=/unused\nKANI_VER=0.68.0\n{setup}\nchmod +x \"$HOME/.cargo/bin/kani\"\n\"$HOME/.cargo/bin/kani\" src/formal_kernel.rs"
+            "set -euo pipefail\nTC_LIB=/unused\nKANI_VER=0.68.0\nKANI_HOME=\"$HOME/.kani/kani-${{KANI_VER}}\"\nKANI_WRAPPER=\"$HOME/.cargo/bin/kani\"\n{setup}\nchmod +x \"$KANI_WRAPPER\"\n\"$KANI_WRAPPER\" src/formal_kernel.rs"
         ))
         .env("HOME", temp.path())
         .env("KANI_ARGS_OUT", &args_out)

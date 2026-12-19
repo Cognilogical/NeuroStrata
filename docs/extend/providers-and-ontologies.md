@@ -67,8 +67,6 @@ Machine-made records written by the event bus, such as the guard's `guard_event`
 
 `append_record` defaults to `get`, refusing an existing id, then `upsert`; `put_record` defaults to `upsert`. That default refusal is best-effort, not atomic: two concurrent appends under one id can both pass the existence check and the second overwrites the first. If the existence check errors, the default fails closed and writes nothing -- it cannot prove the id free. A store that must uphold the refusal under concurrency overrides `append_record` with one atomic turn. `LadybugStore` writes each in one write turn, with the same facet stamping and lexical document as `upsert` but without its pre-write reads (ontology refresh, legacy-alias lookup, symbol list) and without mention detection on the text; an update in place removes the row's old mention-detector links. An override must never overwrite a row through `append_record` (`CREATE` refuses an existing id) and never move or touch another namespace's row through either. Both refuse what `upsert` would resolve first: edge fields, `topology`, `domain`, `mentions`, `action_type` rows and the namespace registry row.
 
-
-
 Both traits are generic over storage backend. The default implementation uses a local in-memory store; custom implementations can target GPU-accelerated indexes or distributed stores.
 
 ## Custom `JudgmentProvider` Adapters
