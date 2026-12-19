@@ -4374,10 +4374,9 @@ export async function recordReadOutput(scopeInput, rawText, toolName, filePath, 
         const held = Object.hasOwn(parent, 'working_set')
             ? wsWritableWorkingSet(sessionPath, scope, parent.working_set)
             : wsBlankState(scope);
-        if (held === null) {
-            warnSessionFile(`working-set-sweep:${sessionPath}`, `${sessionPath}: the read record was not persisted because the working set refused update`);
+        // wsWritableWorkingSet already warned, where there is a reason to.
+        if (held === null)
             return undefined;
-        }
         wsRecordToolOutput(held, scope, output);
         const next = wsValidateState(sweepWorkingSet(held), scope);
         if (next === null) {

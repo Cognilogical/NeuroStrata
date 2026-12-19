@@ -9703,13 +9703,22 @@ describe('working-set GC decision and strict state', () => {
       }
 
       // A subagent with its own session id leaves its running parent's record.
+      // That is normal, so nothing is warned about.
       const child = wsScope(root, { sessionId: 'child-session' })
       recordSessionParent(child.sessionId, scope.sessionId)
       const parentRecord = readFileSync(path, 'utf8')
-      await persistWorkingSet(child, wsState(child, { turn_seq: 7 }))
-      await persistInjectionMarks(child, golden, null, wsState(child))
-      await recordReadOutput(child, 'read text', 'read', 'src/a.ts', [])
+      const childWarnings = []
+      const originalError = console.error
+      console.error = (...args) => childWarnings.push(args.join(' '))
+      try {
+        await persistWorkingSet(child, wsState(child, { turn_seq: 7 }))
+        await persistInjectionMarks(child, golden, null, wsState(child))
+        await recordReadOutput(child, 'read text', 'read', 'src/a.ts', [])
+      } finally {
+        console.error = originalError
+      }
       assert.equal(readFileSync(path, 'utf8'), parentRecord)
+      assert.deepEqual(childWarnings, [])
 
       // A caller with a blank session id replaces nothing.
       wsParent(root, wsState(other))
