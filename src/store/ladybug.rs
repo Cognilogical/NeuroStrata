@@ -9853,6 +9853,12 @@ fn plan_hygiene_row(
 ) {
     let (id, mtype, loc) = (&row.id, &row.mtype, &row.loc);
     let safe = escape_ladybug_string(namespace);
+    // A repair starts from an empty object here, which would erase an access
+    // list inside the damaged text and make the row public. Tasks and
+    // procedures are still rebuilt: without their fields they cannot be used.
+    if metadata_is_unreadable(&row.meta_str) && mtype != "task" && mtype != "procedure" {
+        return;
+    }
     let mut meta: Value = serde_json::from_str(&row.meta_str).unwrap_or(serde_json::json!({}));
     if !meta.is_object() {
         meta = serde_json::json!({});
@@ -12694,16 +12700,7 @@ impl LadybugStore {
                 let location_lines: String = format!("{}", row[6]);
                 let metadata_str: String = format!("{}", row[7]);
 
-                let metadata_val: Value = match serde_json::from_str(&metadata_str) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if !metadata_str.trim().is_empty() {
-                            tracing::warn!("corrupt metadata JSON in store row: {e}");
-                        }
-                        Value::Null
-                    }
-                };
-                let metadata_unreadable = metadata_is_unreadable(&metadata_str);
+                let (metadata_val, metadata_unreadable) = decode_metadata(&metadata_str);
 
                 // Wave 2.1 row filter: same generation-scoped reachability the
                 // search path applies, so diagnostics never see superseded rows.
@@ -12793,8 +12790,10 @@ impl LadybugStore {
 
             // Only ids of rows that were kept: a dropped duplicate must not
             // leave its id behind.
-            let kept: HashSet<&str> = results.iter().map(|r| r.id.as_str()).collect();
-            unreadable_ids.retain(|id| kept.contains(id.as_str()));
+            if !unreadable_ids.is_empty() {
+                let kept: HashSet<&str> = results.iter().map(|r| r.id.as_str()).collect();
+                unreadable_ids.retain(|id| kept.contains(id.as_str()));
+            }
             Ok(ListedRows {
                 rows: results,
                 unreadable: unreadable_ids,
@@ -24994,6 +24993,15 @@ impl VectorStore for LadybugStore {
         namespaces: &[&str],
         ids: &[String],
     ) -> Result<Vec<(String, MemoryPayload)>> {
+        let (rows, _) = self.get_many_with_unreadable(namespaces, ids).await?;
+        Ok(rows)
+    }
+
+    async fn get_many_with_unreadable(
+        &self,
+        namespaces: &[&str],
+        ids: &[String],
+    ) -> Result<(Vec<(String, MemoryPayload)>, HashSet<String>)> {
         // The reserved `__neurostrata_migration_quarantine_408_b76e9591`
         // namespace is not bulk-readable by ordinary callers.
         let namespaces: Vec<&str> = namespaces
@@ -25002,7 +25010,7 @@ impl VectorStore for LadybugStore {
             .filter(|namespace| *namespace != QUARANTINE_NAMESPACE)
             .collect();
         if namespaces.is_empty() || ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), HashSet::new()));
         }
         let quoted = |items: Vec<&str>| {
             items
@@ -25041,17 +25049,15 @@ impl VectorStore for LadybugStore {
         );
         self.with_conn(move |conn| {
             let mut out = Vec::new();
+            let mut unreadable = HashSet::new();
             for row in conn.query(&query)? {
                 let row = row.row_result()?;
-                let metadata_str = format!("{}", row[7]);
-                let metadata = serde_json::from_str(&metadata_str).unwrap_or_else(|e| {
-                    if !metadata_str.trim().is_empty() {
-                        tracing::warn!("corrupt metadata JSON in store row: {e}");
-                    }
-                    Value::Null
-                });
+                let (metadata, metadata_unreadable) = decode_metadata(&format!("{}", row[7]));
                 let stored_id = format!("{}", row[0]);
                 let returned_id = requested_for.get(&stored_id).cloned().unwrap_or(stored_id);
+                if metadata_unreadable {
+                    unreadable.insert(returned_id.clone());
+                }
                 out.push((
                     returned_id,
                     MemoryPayload {
@@ -25065,7 +25071,7 @@ impl VectorStore for LadybugStore {
                     },
                 ));
             }
-            Ok(out)
+            Ok((out, unreadable))
         })
         .await
     }
@@ -29582,23 +29588,35 @@ async fn bounded<T>(
 /// True when stored metadata is text that is neither blank nor an object or
 /// `null`: a damaged blob that may hold an access list nobody can read.
 fn metadata_is_unreadable(raw: &str) -> bool {
+    decode_metadata(raw).1
+}
+
+/// Stored metadata as a value, and whether it is unreadable. Text that is not
+/// JSON becomes `Null`.
+fn decode_metadata(raw: &str) -> (Value, bool) {
     if raw.trim().is_empty() {
-        return false;
+        return (Value::Null, false);
     }
-    !matches!(
-        serde_json::from_str::<Value>(raw),
-        Ok(Value::Object(_)) | Ok(Value::Null)
-    )
+    match serde_json::from_str::<Value>(raw) {
+        Ok(value) => {
+            let unreadable = !value.is_object() && !value.is_null();
+            (value, unreadable)
+        }
+        Err(e) => {
+            tracing::warn!("corrupt metadata JSON in store row: {e}");
+            (Value::Null, true)
+        }
+    }
 }
 
 /// Adds one to `access_count` and leaves the rest of the blob alone. Empty or
 /// `null` metadata starts a fresh object at 1. Unreadable metadata returns
 /// `None`: replacing it would erase an access list that may be inside.
 fn bump_access_count(metadata: &str) -> Option<String> {
-    if metadata_is_unreadable(metadata) {
+    let (mut value, unreadable) = decode_metadata(metadata);
+    if unreadable {
         return None;
     }
-    let mut value: Value = serde_json::from_str(metadata).unwrap_or(Value::Null);
     if !value.is_object() {
         value = serde_json::json!({});
     }
@@ -44825,6 +44843,36 @@ eurostrata\src\daemon.rs",
             "the repair must not overwrite an object source with a string"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The repair adds a missing source. Done to damaged metadata it would
+    /// replace the text, and an access list inside it, with a public object.
+    #[tokio::test]
+    async fn repair_hygiene_leaves_unreadable_rule_metadata_alone() {
+        let store = retired_test_store().await;
+        let raws = [("bad-json", "not json"), ("bad-array", "[1,2,3]")];
+        for (id, raw) in raws {
+            let rule = retired_test_payload("rule", "agent", json!({}));
+            store.upsert("probe", id, vec![0.1; 4], rule).await.unwrap();
+            let q = format!("MATCH (m:Memory {{id: '{id}'}}) SET m.metadata = '{raw}'");
+            store
+                .with_conn(move |c| c.query(&q).map(|_| ()).map_err(Into::into))
+                .await
+                .unwrap();
+        }
+        store.repair_namespace_hygiene("probe").await.unwrap();
+        for (id, raw) in raws {
+            let q = format!("MATCH (m:Memory {{id: '{id}'}}) RETURN m.metadata");
+            let stored = store
+                .with_conn(move |c| {
+                    let mut rows = c.query(&q)?;
+                    let row = rows.next().expect("the row is still there").row_result()?;
+                    Ok(format!("{}", row[0]))
+                })
+                .await
+                .unwrap();
+            assert_eq!(stored, raw, "{id}");
+        }
     }
 
     /// `source` is published to mesh peers, so the repair fills a missing one

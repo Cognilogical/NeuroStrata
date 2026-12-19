@@ -928,10 +928,10 @@ pub trait VectorStore: Send + Sync + AsAny {
     ) -> Result<Vec<SearchResult>>;
 
     /// Every row of `namespace`, plus the ids whose stored metadata is text
-    /// that cannot be read as an object. Such a row's metadata reads as
-    /// `Null` in `rows`, which is indistinguishable from "no metadata"; the
-    /// set lets a caller refuse to treat it as public. Stores that decode
-    /// nothing report an empty set.
+    /// that cannot be read as an object. In `rows` such metadata is `Null`,
+    /// the same as no metadata, or the JSON value that is not an object, so
+    /// only the set tells a caller not to treat the row as public. Stores that
+    /// decode nothing report an empty set.
     async fn list_with_unreadable(&self, namespace: &str) -> Result<ListedRows> {
         Ok(ListedRows {
             rows: self.list(namespace, None, None).await?,
@@ -1079,6 +1079,16 @@ pub trait VectorStore: Send + Sync + AsAny {
             }
         }
         Ok(out)
+    }
+
+    /// [`Self::get_many`], plus the ids whose stored metadata is unreadable;
+    /// see [`Self::list_with_unreadable`].
+    async fn get_many_with_unreadable(
+        &self,
+        namespaces: &[&str],
+        ids: &[String],
+    ) -> Result<(Vec<(String, MemoryPayload)>, HashSet<String>)> {
+        Ok((self.get_many(namespaces, ids).await?, HashSet::new()))
     }
 
     /// Moves a memory to another namespace by changing that one field, so its

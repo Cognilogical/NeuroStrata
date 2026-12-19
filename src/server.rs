@@ -34927,6 +34927,7 @@ mod context_plan_tests {
         for (id, text) in [
             ("rule-open", "Run the tests before a deploy."),
             ("rule-later-private", "Page the owner before a deploy."),
+            ("rule-later-broken", "Freeze merges before a deploy."),
         ] {
             store
                 .upsert(
@@ -34959,7 +34960,7 @@ mod context_plan_tests {
             &task,
         )
         .await;
-        for id in ["rule-open", "rule-later-private"] {
+        for id in ["rule-open", "rule-later-private", "rule-later-broken"] {
             assert!(
                 cached.contains(id),
                 "precondition: the claim-time block quotes {id}: {cached}"
@@ -34983,6 +34984,17 @@ mod context_plan_tests {
                     serde_json::json!({ "pinned": true, "visible_to": ["bob"] }),
                 ),
             )
+            .await
+            .unwrap();
+        // Another rule's metadata is damaged after the claim.
+        crate::traits::VectorStore::as_any(&*store)
+            .downcast_ref::<crate::store::LadybugStore>()
+            .expect("a LadybugStore")
+            .with_conn(|conn| {
+                conn.query("MATCH (m:Memory {id: 'rule-later-broken'}) SET m.metadata = 'not json'")
+                    .map(|_| ())
+                    .map_err(Into::into)
+            })
             .await
             .unwrap();
 
@@ -35017,6 +35029,11 @@ mod context_plan_tests {
                 !text.contains("rule-later-private")
                     && !text.contains("Page the owner before a deploy."),
                 "{what} must not quote a rule restricted after the claim: {text}"
+            );
+            assert!(
+                !text.contains("rule-later-broken")
+                    && !text.contains("Freeze merges before a deploy."),
+                "{what} must not quote a rule whose metadata cannot be read: {text}"
             );
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);

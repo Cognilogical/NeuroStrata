@@ -47,6 +47,11 @@ such a row are listed under Not covered.
   of such rows; the Golden Rule step drops them for every caller, `admin`
   included. Empty, blank and `null` metadata stay public. The global snapshot
   uses the same read and passes the ids on.
+- The hygiene repair that `get_snapshot` runs after an upgrade skips rows with
+  unreadable metadata, except tasks and procedures. It used to replace the text
+  with an object without a `visible_to` list.
+- When the rules cannot be read, a hit that is known to be a public rule is
+  still shown.
 - `increment_access_count` no longer rewrites unreadable metadata. Empty or
   `null` metadata still starts a fresh object at 1.
 

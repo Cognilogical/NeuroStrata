@@ -2731,7 +2731,7 @@ pub(crate) async fn task_payload_without_retired_entries(
     } else {
         vec![namespace, "global"]
     };
-    let Ok(rows) = store.get_many(&namespaces, &ids).await else {
+    let Ok((rows, unreadable)) = store.get_many_with_unreadable(&namespaces, &ids).await else {
         return payload.clone();
     };
     let now = chrono::Utc::now().timestamp();
@@ -2756,10 +2756,11 @@ pub(crate) async fn task_payload_without_retired_entries(
     }
     let retired = retired_by(&rows, is_live);
     // The block is saved where any session reads it, so a rule restricted
-    // since the claim goes too.
-    let retired_golden = retired_by(&rows, |row| {
+    // since the claim goes too, and one whose metadata can no longer be read.
+    let mut retired_golden = retired_by(&rows, |row| {
         is_active_golden_payload(row) && crate::rebac::is_public_rule(&row.metadata)
     });
+    retired_golden.extend(unreadable.iter().map(String::as_str));
     let kept: Vec<&TaskBlockPart> = parts
         .iter()
         .filter(|p| {
@@ -5944,9 +5945,13 @@ pub async fn build_task_graph_context_with_delivery(
             || seen_ids.contains(&r.id)
             // A Golden Rule left out above (no access, or a copy of another)
             // must not come back as a hit. The row itself is checked too, for
-            // when the rules could not be read.
+            // when the rules could not be read; a rule known to be public may
+            // then come back, since nothing else shows it.
             || candidates.contains_id(&r.id)
-            || qualifies_as_golden_rule(&r, namespace == "global")
+            || (qualifies_as_golden_rule(&r, namespace == "global")
+                && !(candidates.read_error().is_some()
+                    && r.payload.metadata.is_object()
+                    && crate::rebac::is_public_rule(&r.payload.metadata)))
             || r.payload.memory_type == "task"
             || crate::registry::is_registry_row(&r.payload.metadata)
             || crate::handlers::archive_memory::is_archived(&r.payload)
@@ -40355,6 +40360,9 @@ exit 0
     /// caller who may read the hidden rules. A public control rule added just
     /// before each write shows that the write happened.
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn saved_rule_copies_are_public_only() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_rules().await;
@@ -40536,6 +40544,9 @@ exit 0
     /// Metadata that cannot be read may hide an access list, so the rule is
     /// shown to nobody; absent metadata is an ordinary public rule.
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn an_unreadable_global_rule_is_never_a_golden_rule() {
         const UNREADABLE: [&str; 2] = ["BROKEN-TEXT", "BROKEN-ARRAY"];
         const ABSENT: [&str; 3] = ["PLAIN-EMPTY", "PLAIN-BLANK", "PLAIN-NULL"];
@@ -40670,13 +40681,16 @@ exit 0
     }
 
     #[tokio::test]
-    async fn a_denied_rule_is_not_a_hit_when_the_rule_read_fails() {
+    async fn only_a_public_rule_is_a_hit_when_the_rule_read_fails() {
         let (store, id) = store_with_a_denied_match().await;
+        let public = json!({ "pinned": true });
+        seed_hit(&store, "MyProj", "public-rule", "rule", public).await;
         let mut fault = FaultStore::new(store);
         fault.fail_list = true;
         let store: Arc<dyn VectorStore> = Arc::new(fault);
         let reply = claim_reply(&store, "MyProj", &id, "mallory").await;
         assert_hits(&reply, "unpinned-rule", &["denied-rule"]);
+        assert_hits(&reply, "public-rule", &["denied-rule"]);
     }
 
     #[tokio::test]
@@ -40716,6 +40730,9 @@ exit 0
     }
 
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn each_operation_reads_the_rule_candidates_once() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let fault = Arc::new(FaultStore::new(store_with_rules().await));
@@ -40797,6 +40814,9 @@ exit 0
     }
 
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn a_rename_with_a_note_keeps_the_files_rules_when_they_cannot_be_read() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_rules().await;
