@@ -635,6 +635,13 @@ enum Commands {
         taxonomy: TaxonomyCommands,
     },
 
+    /// Inspect, verify or reconcile the persistent ontology catalog
+    #[command(name = "ontology-catalog")]
+    OntologyCatalog {
+        #[command(subcommand)]
+        catalog: OntologyCatalogCommands,
+    },
+
     /// Validate the 3-tier Documentation Manifest and surface-diff gate
     #[command(name = "doc-gate")]
     DocGate {
@@ -1733,6 +1740,149 @@ enum TaxonomyCommands {
     },
 }
 
+#[derive(Subcommand, Debug, Clone, PartialEq)]
+enum OntologyCatalogCommands {
+    /// Summarize the managed catalog for a namespace
+    Status {
+        /// Target namespace
+        namespace: String,
+        /// Include the managed graph entries
+        #[arg(long)]
+        include_graphs: bool,
+        /// Page size for included graphs (default 100, max 1000)
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Optional requested principal
+        #[arg(long)]
+        principal: Option<String>,
+    },
+    /// Report drift between authoritative sources and the catalog
+    Verify {
+        /// Target namespace
+        namespace: String,
+        /// Restrict to one managed graph IRI
+        #[arg(long)]
+        graph_iri: Option<String>,
+        /// Restrict to one authoritative source id
+        #[arg(long)]
+        source_id: Option<String>,
+        /// Optional requested principal
+        #[arg(long)]
+        principal: Option<String>,
+    },
+    /// Reconcile or rebuild the catalog from authoritative sources
+    Project {
+        /// Target namespace
+        namespace: String,
+        /// reconcile (repair drift) or rebuild (drop then project)
+        #[arg(long, default_value = "reconcile")]
+        mode: String,
+        /// all, embedded, registry or ontology_memory
+        #[arg(long, default_value = "all")]
+        source: String,
+        /// Optional requested principal
+        #[arg(long)]
+        principal: Option<String>,
+    },
+    /// List managed graph IRIs for a namespace
+    Graphs {
+        /// Target namespace
+        namespace: String,
+        /// Literal stored graph-IRI prefix filter
+        #[arg(long)]
+        prefix: Option<String>,
+        /// Page size (default 100, max 1000)
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Optional requested principal
+        #[arg(long)]
+        principal: Option<String>,
+    },
+}
+
+fn ontology_catalog_command_to_json(catalog: &OntologyCatalogCommands) -> serde_json::Value {
+    match catalog {
+        OntologyCatalogCommands::Status {
+            namespace,
+            include_graphs,
+            limit,
+            principal,
+        } => {
+            let mut body = serde_json::json!({
+                "namespace": namespace,
+                "action": "status",
+                "include_graphs": include_graphs,
+            });
+            if let Some(limit) = limit {
+                body["limit"] = serde_json::json!(limit);
+            }
+            if let Some(principal) = principal {
+                body["principal"] = serde_json::json!(principal);
+            }
+            body
+        }
+        OntologyCatalogCommands::Verify {
+            namespace,
+            graph_iri,
+            source_id,
+            principal,
+        } => {
+            let mut body = serde_json::json!({
+                "namespace": namespace,
+                "action": "verify",
+            });
+            if let Some(graph_iri) = graph_iri {
+                body["graph_iri"] = serde_json::json!(graph_iri);
+            }
+            if let Some(source_id) = source_id {
+                body["source_id"] = serde_json::json!(source_id);
+            }
+            if let Some(principal) = principal {
+                body["principal"] = serde_json::json!(principal);
+            }
+            body
+        }
+        OntologyCatalogCommands::Project {
+            namespace,
+            mode,
+            source,
+            principal,
+        } => {
+            let mut body = serde_json::json!({
+                "namespace": namespace,
+                "action": "project",
+                "mode": mode,
+                "source": source,
+            });
+            if let Some(principal) = principal {
+                body["principal"] = serde_json::json!(principal);
+            }
+            body
+        }
+        OntologyCatalogCommands::Graphs {
+            namespace,
+            prefix,
+            limit,
+            principal,
+        } => {
+            let mut body = serde_json::json!({
+                "namespace": namespace,
+                "action": "graphs",
+            });
+            if let Some(prefix) = prefix {
+                body["prefix"] = serde_json::json!(prefix);
+            }
+            if let Some(limit) = limit {
+                body["limit"] = serde_json::json!(limit);
+            }
+            if let Some(principal) = principal {
+                body["principal"] = serde_json::json!(principal);
+            }
+            body
+        }
+    }
+}
+
 fn parse_inline_or_file_json(raw: &str) -> anyhow::Result<serde_json::Value> {
     let trimmed = raw.trim();
     let content = if let Some(path) = trimmed.strip_prefix('@') {
@@ -2564,6 +2714,13 @@ fn store_path_present(db_path: &std::path::Path) -> bool {
     std::fs::symlink_metadata(db_path).is_ok()
 }
 
+/// The #390 no-open guard: a read-only fallback command with no store on
+/// disk is answered without constructing one, because construction would
+/// mint a bare `ladybug.db` that voids the pending setup-time model choice.
+fn answers_without_opening_store(db_path: &std::path::Path, cmd: &Commands) -> bool {
+    !store_path_present(db_path) && fallback_read_only_command(cmd)
+}
+
 /// Commands whose daemon-stopped fallback only reads the store.
 ///
 /// On a fresh install they have nothing to read. Constructing a store for
@@ -2586,6 +2743,11 @@ fn fallback_read_only_command(cmd: &Commands) -> bool {
             taxonomy,
             TaxonomyCommands::SetThesis { .. } | TaxonomyCommands::UpsertConcept { .. }
         ),
+        // The three catalog reads answer without opening a fresh store; the
+        // explicit project operator command must open (and may create) it.
+        Commands::OntologyCatalog { catalog } => {
+            !matches!(catalog, OntologyCatalogCommands::Project { .. })
+        }
         Commands::Chat { .. }
         | Commands::Metrics { .. }
         | Commands::Graphql { .. }
@@ -4324,6 +4486,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fallback_read_only_command_includes_ontology_catalog_reads_only() {
+        let parsed = |argv: &[&str]| -> Commands {
+            let cli = Cli::try_parse_from(argv).expect("valid CLI surface");
+            cli.command.expect("a command")
+        };
+        for argv in [
+            &["neurostrata-mcp", "ontology-catalog", "status", "ns"][..],
+            &["neurostrata-mcp", "ontology-catalog", "verify", "ns"][..],
+            &["neurostrata-mcp", "ontology-catalog", "graphs", "ns"][..],
+        ] {
+            let cmd = parsed(argv);
+            assert!(
+                fallback_read_only_command(&cmd),
+                "expected read-only fallback for {argv:?}"
+            );
+        }
+        // Explicit project is the one catalog action that mutates: it must
+        // open the store so the write is actually applied.
+        assert!(!fallback_read_only_command(&parsed(&[
+            "neurostrata-mcp",
+            "ontology-catalog",
+            "project",
+            "ns"
+        ])));
+    }
+
+    #[tokio::test]
+    async fn ontology_catalog_status_verify_graphs_do_not_mint_ladybug_db() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("ladybug.db");
+        let parsed = |argv: &[&str]| -> Commands {
+            let cli = Cli::try_parse_from(argv).expect("valid CLI surface");
+            cli.command.expect("a command")
+        };
+        for argv in [
+            &["neurostrata-mcp", "ontology-catalog", "status", "ns"][..],
+            &["neurostrata-mcp", "ontology-catalog", "verify", "ns"][..],
+            &["neurostrata-mcp", "ontology-catalog", "graphs", "ns"][..],
+        ] {
+            let cmd = parsed(argv);
+            assert!(
+                answers_without_opening_store(&db, &cmd),
+                "a fresh path must answer {argv:?} without opening the store"
+            );
+            assert!(
+                !store_path_present(&db),
+                "no catalog read may mint a bare ladybug.db"
+            );
+        }
+        assert!(
+            !db.exists(),
+            "the read fallback leaves the database path absent"
+        );
+        assert!(
+            !answers_without_opening_store(
+                &db,
+                &parsed(&["neurostrata-mcp", "ontology-catalog", "project", "ns"])
+            ),
+            "project is a mutation: it must open (and may create) the store"
+        );
+    }
+
     #[tokio::test]
     async fn direct_report_on_absent_store_creates_no_store_file() {
         let root = std::env::temp_dir().join(format!("ns-gate-absent-{}", uuid::Uuid::new_v4()));
@@ -4354,7 +4579,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn cli_root_registry_refuses_a_pristine_store_without_an_embedder() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let _env = crate::daemon::project_root_env_test_lock();
         let old_home = std::env::var_os("HOME");
         let old_model = std::env::var_os("NEUROSTRATA_MODEL");
@@ -7769,6 +7994,48 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn task_gate_request_waits_past_the_old_ten_second_bound() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let stub = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/tasks/gate",
+                axum::routing::post(|| async {
+                    tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+                    axum::Json(serde_json::json!({ "violations": [] }))
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let started = std::time::Instant::now();
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            request_task_gate(
+                &reqwest::Client::new(),
+                &addr,
+                "test",
+                true,
+                &crate::task::gate::GateScope::default(),
+            ),
+        )
+        .await
+        .expect("the gate request must finish within the test's outer bound");
+        assert!(
+            reply.is_ok(),
+            "a healthy daemon replying after eleven seconds must not time out: {:?}",
+            reply
+        );
+        assert!(started.elapsed() >= std::time::Duration::from_secs(11));
+        assert_eq!(
+            task_gate_timeout(),
+            std::time::Duration::from_secs(60),
+            "gate timeout must stay above observed busy-gate latency with margin"
+        );
+        stub.abort();
+    }
+
     /// An embedder serving GTEBaseENV15 at the fixture width: its descriptor
     /// is the shape `FastEmbedder::embedding_descriptor` produces for
     /// the GTEBaseENV15 entry, matching the descriptor the store synthesizes
@@ -7808,7 +8075,7 @@ mod tests {
     /// guard's restart guidance forever.
     #[tokio::test]
     async fn fallback_add_on_pristine_store_adopts_configured_model_and_writes() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
         let root =
@@ -7912,7 +8179,7 @@ mod tests {
     /// the pristine record is adopted.
     #[tokio::test]
     async fn fallback_edit_on_pristine_labelled_store_adopts_and_edits() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
         let root =
@@ -8040,7 +8307,7 @@ mod tests {
     /// as ingest performs it.
     #[tokio::test]
     async fn fallback_ingest_on_pristine_store_adopts_configured_model_and_writes() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
         let root =
@@ -8144,7 +8411,7 @@ mod tests {
     /// arms perform them.
     #[tokio::test]
     async fn fallback_write_arms_prepare_store_before_mutating() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
         let root =
@@ -9397,7 +9664,7 @@ mod tests {
 
     impl RustLogRestore {
         fn set(value: Option<&str>) -> Self {
-            let lock = crate::daemon::project_root_env_test_lock();
+            let lock = crate::daemon::project_root_env_test_lock_blocking();
             let prior = std::env::var_os("RUST_LOG");
             match value {
                 Some(v) => std::env::set_var("RUST_LOG", v),
@@ -9716,6 +9983,39 @@ fn daemon_operator_client() -> reqwest::Client {
 /// this machine hangs rather than refuses: untimed, this command can hang with
 /// no output at all instead of reporting a daemon that is not there.
 const BUS_METRICS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A gate scan reads the shared store and can exceed ten seconds under load.
+/// Keep the request bounded without treating a slow healthy daemon as absent.
+fn task_gate_timeout() -> std::time::Duration {
+    std::time::Duration::from_secs(60)
+}
+
+async fn request_task_gate(
+    client: &reqwest::Client,
+    daemon_addr: &str,
+    namespace: &str,
+    strict: bool,
+    scope: &crate::task::gate::GateScope,
+) -> Result<serde_json::Value, String> {
+    match client
+        .post(format!("http://{}/tasks/gate", daemon_addr))
+        .json(&task_gate_request(namespace, strict, scope))
+        .timeout(task_gate_timeout())
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.text().await {
+            Ok(body) => serde_json::from_str::<serde_json::Value>(&body)
+                .map_err(|e| format!("the daemon's gate reply could not be read: {}", e)),
+            Err(e) => Err(format!("the daemon's gate reply could not be read: {}", e)),
+        },
+        Ok(resp) => Err(format!(
+            "the daemon answered {} on /tasks/gate",
+            resp.status()
+        )),
+        Err(e) => Err(format!("the request to the daemon failed: {}", e)),
+    }
+}
 
 /// The exit code both refusal paths use. Non-zero so `bus-metrics | jq` and any
 /// `set -e` script see the failure rather than reading absence of data as
@@ -11521,6 +11821,25 @@ fn main() -> anyhow::Result<()> {
     runtime.block_on(run())
 }
 
+/// The daemon's pre-serving startup order: attest the store with `init`,
+/// eagerly reconcile the ontology catalog, then run `serve`.
+///
+/// Any failure before `serve` returns it without starting a listener, so a
+/// daemon never serves a store whose schema or ontology projections are
+/// half-ready. Extracted so the order itself is testable over a real store.
+pub(crate) async fn start_store_before_serving<T, F, Fut>(
+    store: &LadybugStore,
+    serve: F,
+) -> anyhow::Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    store.init("global").await?;
+    store.reconcile_ontology_catalog_on_startup().await?;
+    serve().await
+}
+
 async fn run() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let cli = Cli::parse();
@@ -11850,22 +12169,29 @@ async fn run() -> anyhow::Result<()> {
                     tracing::debug!("DAEMON_LOCK was already initialized");
                 }
                 let embedder = build_embedder()?;
-                let vector_store: Arc<dyn VectorStore> = Arc::new(
+                let store = Arc::new(
                     LadybugStore::new(
                         config.db_path.to_string_lossy().to_string(),
                         embedder.dimensions(),
                     )?
                     .with_serving_descriptor(Some(embedder.embedding_descriptor())),
                 );
-                vector_store.init("global").await?;
-                let outcome = daemon::start_daemon(
-                    embedder,
-                    vector_store,
-                    Some(config.deduplication.clone()),
-                )
-                .await;
-                record_final_checkpoint(&config.db_path, &outcome);
-                outcome?;
+                // Init attests the store, the eager reconcile repairs the
+                // ontology catalog, and only then does the daemon serve: a
+                // discovery or reconcile error fails startup with no listener.
+                start_store_before_serving(&store, || async {
+                    let store_handle: Arc<LadybugStore> = Arc::clone(&store);
+                    let vector_store: Arc<dyn VectorStore> = store_handle;
+                    let outcome = daemon::start_daemon(
+                        embedder,
+                        vector_store,
+                        Some(config.deduplication.clone()),
+                    )
+                    .await;
+                    record_final_checkpoint(&config.db_path, &outcome);
+                    outcome
+                })
+                .await?;
             }
             Commands::Laya { model, out_dir } => {
                 let model_id = model.unwrap_or_else(|| "v1.11.1".to_string());
@@ -12421,32 +12747,16 @@ async fn run() -> anyhow::Result<()> {
                             daemon::exe_fingerprint(),
                         ) {
                             Err(e) => Err(e),
-                            Ok(()) => match daemon_http_client()
-                                .post("http://127.0.0.1:34343/tasks/gate")
-                                .json(&task_gate_request(&namespace, strict, &scope))
-                                .timeout(std::time::Duration::from_secs(10))
-                                .send()
+                            Ok(()) => {
+                                request_task_gate(
+                                    &daemon_http_client(),
+                                    DAEMON_ADDR,
+                                    &namespace,
+                                    strict,
+                                    &scope,
+                                )
                                 .await
-                            {
-                                Ok(resp) if resp.status().is_success() => match resp.text().await {
-                                    Ok(body) => serde_json::from_str::<serde_json::Value>(&body)
-                                        .map_err(|e| {
-                                            format!(
-                                                "the daemon's gate reply could not be read: {}",
-                                                e
-                                            )
-                                        }),
-                                    Err(e) => Err(format!(
-                                        "the daemon's gate reply could not be read: {}",
-                                        e
-                                    )),
-                                },
-                                Ok(resp) => Err(format!(
-                                    "the daemon answered {} on /tasks/gate",
-                                    resp.status()
-                                )),
-                                Err(e) => Err(format!("the request to the daemon failed: {}", e)),
-                            },
+                            }
                         }
                     } else {
                         match Config::from_default_path() {
@@ -13418,6 +13728,25 @@ async fn run() -> anyhow::Result<()> {
                             }
                             std::process::exit(1);
                         }
+                        Commands::OntologyCatalog { catalog } => {
+                            let req_body = ontology_catalog_command_to_json(catalog);
+                            let res = daemon_http_client()
+                                .post(format!("http://{DAEMON_ADDR}/ontology-catalog"))
+                                .json(&req_body)
+                                .send()
+                                .await
+                                .map_err(|e| {
+                                    anyhow::anyhow!("ontology-catalog request failed: {e}")
+                                })?;
+                            let body = res.text().await.unwrap_or_default();
+                            println!("{}", body);
+                            let parsed: serde_json::Value =
+                                serde_json::from_str(&body).unwrap_or_default();
+                            if parsed.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                return Ok(());
+                            }
+                            std::process::exit(1);
+                        }
                         _ => {}
                     }
                     eprintln!("CRITICAL ERROR: The NeuroStrata daemon is currently running (likely via OpenCode) and holds the database lock.");
@@ -13438,7 +13767,7 @@ async fn run() -> anyhow::Result<()> {
                 // interactive command reads that bare file as "has data"
                 // and voids the pending setup-time model choice. Doctor is
                 // the one read arm with its own no-open diagnostics.
-                if !store_path_present(&config.db_path) && fallback_read_only_command(&other) {
+                if answers_without_opening_store(&config.db_path, &other) {
                     if matches!(&other, Commands::Doctor { .. }) {
                         let status = crate::storage::compute_storage_status(
                             &config.db_path,
@@ -13981,6 +14310,20 @@ async fn run() -> anyhow::Result<()> {
                         let out = crate::server::handle_taxonomy(
                             &args,
                             embedder.clone(),
+                            vector_store.clone(),
+                        )
+                        .await;
+                        println!("{}", out);
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(&out).unwrap_or_default();
+                        if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                            std::process::exit(1);
+                        }
+                    }
+                    Commands::OntologyCatalog { catalog } => {
+                        let args = ontology_catalog_command_to_json(&catalog);
+                        let out = crate::handlers::ontology_catalog::handle_ontology_catalog(
+                            &args,
                             vector_store.clone(),
                         )
                         .await;

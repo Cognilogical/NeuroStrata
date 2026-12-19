@@ -338,7 +338,7 @@ pub(crate) fn store_state_path(db_path: &Path) -> PathBuf {
 /// that consults recorded identity refuses on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StoreStateRead {
-    Recorded(StoreState),
+    Recorded(Box<StoreState>),
     Absent,
     Unparseable(String),
 }
@@ -373,7 +373,7 @@ fn read_store_state_file(db_path: &Path) -> StoreStateRead {
             "unsupported store-state version {} (this build expects version {})",
             state.version, STORE_STATE_VERSION
         )),
-        Ok(state) => StoreStateRead::Recorded(state),
+        Ok(state) => StoreStateRead::Recorded(Box::new(state)),
         Err(e) => {
             StoreStateRead::Unparseable(format!("it cannot be parsed as store-state JSON: {e}"))
         }
@@ -414,13 +414,18 @@ static STORE_STATE_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// test can observe another's override or restore a stale value (#457
 /// re-review).
 #[cfg(test)]
-pub(crate) static MODEL_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static MODEL_ENV_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
-pub(crate) fn model_env_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    MODEL_ENV_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+pub(crate) async fn model_env_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    MODEL_ENV_TEST_LOCK.lock().await
+}
+
+/// The blocking twin of [`model_env_test_lock`] for synchronous tests, which
+/// have no runtime and therefore must not await.
+#[cfg(test)]
+pub(crate) fn model_env_test_lock_blocking() -> tokio::sync::MutexGuard<'static, ()> {
+    MODEL_ENV_TEST_LOCK.blocking_lock()
 }
 
 /// Write the sidecar's identity fields (`has_data` / `descriptor`) while
@@ -988,7 +993,7 @@ mod tests {
         write_initial_embedders_file(&config_dir, bge_small_q(), &db_path)
             .expect("write choice file");
 
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock_blocking();
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         // An env-named model that is in the file wins over the first entry.
         std::env::set_var("NEUROSTRATA_MODEL", "NomicEmbedTextV15");
@@ -1769,7 +1774,7 @@ mod tests {
         // a bare db file plus its sidecar — no engine fixture is
         // needed, and the refusal must leave every byte (and the file
         // set) untouched.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock_blocking();
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
         let tmp = tempfile::tempdir().expect("temp dir");
@@ -1853,7 +1858,7 @@ mod tests {
         // unparseable local name falls back to a different model at
         // load — both pass here and remain gated by the store-level
         // check on the true serving descriptor.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock_blocking();
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
         let tmp = tempfile::tempdir().expect("temp dir");
@@ -1909,7 +1914,7 @@ mod tests {
 
     #[test]
     fn unparseable_sidecar_refuses_daemon_preflight() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock_blocking();
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
         let tmp = tempfile::tempdir().expect("temp dir");
@@ -1948,7 +1953,7 @@ mod tests {
 
     #[test]
     fn wrong_version_sidecar_refuses_daemon_preflight() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock_blocking();
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
         let tmp = tempfile::tempdir().expect("temp dir");
@@ -2412,7 +2417,7 @@ mod tests {
         fs::write(&db_path, b"db").expect("seed bare db");
         let state = |i: u64| {
             StoreState::new(
-                i % 2 == 0,
+                i.is_multiple_of(2),
                 crate::traits::EmbeddingDescriptor {
                     provider: "fastembed".to_string(),
                     model: format!("Model{i}"),
@@ -2447,6 +2452,6 @@ mod tests {
             .and_then(|rest| rest.parse().ok())
             .expect("the final sidecar is one whole written state, not a splice");
         assert!(written_i < 16);
-        assert_eq!(final_state.has_data, written_i % 2 == 0);
+        assert_eq!(final_state.has_data, written_i.is_multiple_of(2));
     }
 }

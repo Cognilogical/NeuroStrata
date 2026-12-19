@@ -155,7 +155,7 @@ neurostrata-mcp export-graph [output_json_path] [--source-id <id>] [--exclude-su
 
 ### `task gate`
 
-Runs the Central Executive enforcement check over a namespace. Executed automatically by `.git/hooks/pre-push`; a missing checker or non-zero gate result now blocks the push.
+Runs the Central Executive enforcement check over a namespace. Executed automatically by `.git/hooks/pre-push`; a missing checker or non-zero gate result now blocks the push. The CLI's daemon request has a 60-second timeout so a healthy but busy shared store can finish; a timeout remains an infrastructure error and blocks under `--strict`.
 
 ```bash
 neurostrata-mcp task gate <namespace> [--strict] [--self-test]
@@ -370,9 +370,9 @@ subsystems a poisoned lock (a thread panicked while holding it) never panics the
 adopts the half-mutated payload: `Result`-returning operations fail with `LockPoisoned`, and
 non-`Result` operations degrade that one operation (for example, a poisoned event-bus registry
 snapshot skips one pulse while the dispatcher keeps running). Every poison emits `tracing::error!`
-naming the site. This policy does not yet cover the daemon's other shared-state locks (for example
+naming the site. This policy does not cover the daemon's other shared-state locks (for example
 `src/buffer.rs`, the lexical index, and `TimeSeriesStore`), which still recover the guarded payload
-via `into_inner()`; converting them is follow-up work, not a guarantee this page makes today. (neurostrata-k02x).
+via `into_inner()`; converting them is outside this policy's scope, so this page makes no guarantee for those locks (neurostrata-k02x).
 
 ### `workflow`
 
@@ -418,6 +418,19 @@ neurostrata-mcp taxonomy gaps
 neurostrata-mcp taxonomy advise [--top-k 5]
 neurostrata-mcp taxonomy validate-dag
 ```
+
+### `ontology-catalog`
+
+Inspects, verifies and reconciles the persistent ontology catalog (MCP `neurostrata_ontology_catalog`, daemon `POST /ontology-catalog`).
+
+```bash
+neurostrata-mcp ontology-catalog status <namespace> [--include-graphs] [--limit <n>] [--principal <p>]
+neurostrata-mcp ontology-catalog verify <namespace> [--graph-iri <iri>] [--source-id <id>] [--principal <p>]
+neurostrata-mcp ontology-catalog project <namespace> [--mode reconcile|rebuild] [--source all|embedded|registry|ontology_memory] [--principal <p>]
+neurostrata-mcp ontology-catalog graphs <namespace> [--prefix <iri-prefix>] [--limit <n>] [--principal <p>]
+```
+
+Prints the JSON reply and exits nonzero unless `ok` is true, so a `verify` that reports drift exits 1. `status`, `verify` and `graphs` are read-only and offline-capable: they never mint a database. When a daemon holds the database lock the CLI forwards the same JSON body to `POST /ontology-catalog`.
 
 ### `migrate-taxonomy-ids`
 
@@ -511,6 +524,10 @@ Export writes one YAML-LD Markdown note per memory readable by `principal` (ReBA
 ## Test-Only Model Environment Serialization
 
 Tests in the CLI binary that override the process-wide `NEUROSTRATA_MODEL` variable acquire one shared `MODEL_ENV_TEST_LOCK` for the whole test. This keeps parallel tests from observing another test's override or restoring a stale value. No CLI command or runtime behavior changes.
+
+## Test-Only Environment Lock Recovery
+
+Tests in the CLI binary that mutate process environment variables share a poison-tolerant lock guard, so a panicking test cannot poison later tests. Sites using an `EnvRestore` guard or explicit restore code restore prior values; sites without one can still leak an override after a panic. No CLI command or runtime behavior changes.
 
 ## Verification Note — Laya Shared Module Wiring
 

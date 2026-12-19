@@ -6,6 +6,14 @@
 # the Git index.
 set -euo pipefail
 
+PRODUCTION_ONLY=0
+for arg in "$@"; do
+    case "$arg" in
+        --production-only) PRODUCTION_ONLY=1 ;;
+        *) echo "error: unknown argument: $arg" >&2; exit 1 ;;
+    esac
+done
+
 if ! ROOT="$(git rev-parse --show-toplevel 2>/dev/null)"; then
     echo "error: not inside a git repository" >&2
     exit 1
@@ -366,6 +374,70 @@ missing_tool() {
     exit 1
 }
 
+# Only the all-targets pass requires every staged `.rs` file to appear in a
+# Cargo dep-info set. Production targets omit test-only modules such as
+# `#[cfg(test)]` helpers, so the production pass still filters diagnostics to
+# staged files without rejecting staged files absent from production dep-info.
+run_clippy_pass() {
+    local label="$1"; shift
+    local require_dep_info=0
+    # Options must precede cargo args.
+    while [ "${1:-}" = "--require-dep-info" ]; do
+        require_dep_info=1
+        shift
+    done
+    if [ "${#ClippyStaged[@]}" -eq 0 ]; then
+        echo "error: run_clippy_pass requires at least one staged Rust or Cargo manifest file" >&2
+        exit 1
+    fi
+    local -a cargo_args=("$@")
+    local clippy_stderr="$STAGED_TMPDIR/${label}-stderr.log"
+    local filter_stderr="$STAGED_TMPDIR/${label}-filter-stderr.log"
+    local clippy_target_dir="$CLIPPY_TARGET_DIR"
+    local -a filter_args=(--root "$CHECK_ROOT")
+    mkdir -p "$clippy_target_dir"
+    if [ "$require_dep_info" -eq 1 ]; then
+        filter_args+=(--dep-info-root "$clippy_target_dir")
+    fi
+    filter_args+=(--staged "${ClippyStaged[@]}")
+    local NODE
+    NODE=$(resolve_tool node node_modules/.bin/node || true)
+    if [ -z "$NODE" ]; then
+        missing_tool node "install Node.js (https://nodejs.org)"
+    fi
+    set +e
+    (cd "$CHECK_ROOT" && CARGO_TARGET_DIR="$clippy_target_dir" "$CARGO" clippy ${cargo_args[@]+"${cargo_args[@]}"}) 2>"$clippy_stderr" \
+        | "$NODE" "$CLIPPY_FILTER" ${filter_args[@]+"${filter_args[@]}"} 2>"$filter_stderr"
+    local statuses=("${PIPESTATUS[@]}")
+    set -e
+    local cargo_status=${statuses[0]:-0}
+    local node_status=${statuses[1]:-0}
+    if [ "$cargo_status" -ne 0 ]; then
+        echo "error: cargo clippy failed (exit $cargo_status) [${cargo_args[*]}]" >&2
+        cat "$clippy_stderr" >&2 || true
+        exit 1
+    fi
+    if [ "$node_status" -eq 2 ]; then
+        echo "error: malformed Clippy NDJSON input" >&2
+        cat "$filter_stderr" >&2 || true
+        exit 1
+    elif [ "$node_status" -ne 0 ]; then
+        cat "$filter_stderr" >&2 || true
+        exit 1
+    fi
+}
+
+if [ "$PRODUCTION_ONLY" -eq 1 ]; then
+    if [ ${#ClippyStaged[@]} -gt 0 ]; then
+        CARGO=$(resolve_tool cargo node_modules/.bin/cargo || true)
+        if [ -z "$CARGO" ]; then
+            missing_tool cargo "install the Rust toolchain via https://rustup.rs"
+        fi
+        run_clippy_pass production --workspace --lib --bins --locked --message-format=json
+    fi
+    exit 0
+fi
+
 # ── Check 1: Rust formatting ────────────────────────────────────────────────
 # Read the crate edition from the staged snapshot (CHECK_ROOT), not the working
 # tree, so rustfmt matches the staged content it actually checks.
@@ -394,48 +466,8 @@ if [ ${#ClippyStaged[@]} -gt 0 ]; then
     if [ -z "$CARGO" ]; then
         missing_tool cargo "install the Rust toolchain via https://rustup.rs"
     fi
-
-    clippy_stderr="$STAGED_TMPDIR/clippy-stderr.log"
-    filter_stderr="$STAGED_TMPDIR/filter-stderr.log"
-    clippy_target_dir="$CLIPPY_TARGET_DIR"
-    mkdir -p "$clippy_target_dir"
-
-    # node must be available for the filter step — this produces a setup
-    # diagnostic before cargo+node pipeline runs.
-    NODE=$(resolve_tool node node_modules/.bin/node || true)
-    if [ -z "$NODE" ]; then
-        missing_tool node "install Node.js (https://nodejs.org)"
-    fi
-
-    set +e
-    # Pipeline: cargo writes JSON stdout, stderr goes to log;
-    # node filter receives the JSON stream on stdin and outputs matched
-    # diagnostics to stdout.  Any nonzero cargo exit or node exit is fatal
-    # (including cargo exit 1 with no diagnostics — it's captured via PIPESTATUS).
-    (cd "$CHECK_ROOT" && CARGO_TARGET_DIR="$clippy_target_dir" "$CARGO" clippy --workspace --all-targets --locked --message-format=json) 2>"$clippy_stderr" \
-        | "$NODE" "$CLIPPY_FILTER" --root "$CHECK_ROOT" --dep-info-root "$clippy_target_dir" --staged "${ClippyStaged[@]}" 2>"$filter_stderr"
-    statuses=("${PIPESTATUS[@]}")
-    set -e
-    cargo_status=${statuses[0]:-0}
-    node_status=${statuses[1]:-0}
-
-    # ANY nonzero cargo exit is fatal, including 1 with no diagnostics output
-    if [ "$cargo_status" -ne 0 ]; then
-        echo "error: cargo clippy failed (exit $cargo_status)" >&2
-        cat "$clippy_stderr" >&2 || true
-        exit 1
-    fi
-
-    # Node exited — any nonzero status is fatal.
-    if [ "$node_status" -eq 2 ]; then
-        echo "error: malformed Clippy NDJSON input" >&2
-        cat "$filter_stderr" >&2 || true
-        exit 1
-    elif [ "$node_status" -ne 0 ]; then
-        # exit 1 = staged diagnostics or Rust files absent from Cargo dep-info.
-        cat "$filter_stderr" >&2 || true
-        exit 1
-    fi
+    run_clippy_pass all-targets --require-dep-info --workspace --all-targets --locked --message-format=json
+    run_clippy_pass production --workspace --lib --bins --locked --message-format=json
 fi
 
 # ── Check 3: JavaScript/TypeScript formatting (Prettier) ─────────────────────
