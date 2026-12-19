@@ -64,15 +64,52 @@ pub fn delivery_key(id: &str, content: &str) -> String {
 }
 
 /// One item the planner may show once per context epoch.
+#[derive(Clone)]
 pub struct DeliveryItem {
     pub id: String,
     pub content: String,
+}
+
+/// Random access to ranked rows a reply may deliver, without materializing
+/// them all: a caller can map a store row to its displayed id and decorated
+/// content only when the planner examines it.
+pub trait DeliveryItems {
+    fn len(&self) -> usize;
+    fn item(&self, index: usize) -> DeliveryItem;
+}
+
+impl DeliveryItems for [DeliveryItem] {
+    fn len(&self) -> usize {
+        <[DeliveryItem]>::len(self)
+    }
+
+    fn item(&self, index: usize) -> DeliveryItem {
+        self[index].clone()
+    }
+}
+
+impl DeliveryItems for Vec<DeliveryItem> {
+    fn len(&self) -> usize {
+        <[DeliveryItem]>::len(self)
+    }
+
+    fn item(&self, index: usize) -> DeliveryItem {
+        self[index].clone()
+    }
 }
 
 /// The result of planning once-only delivery.
 pub struct OnceOnlyPlan<'a> {
     pub show: Vec<&'a DeliveryItem>,
     pub omitted: Vec<&'a DeliveryItem>,
+    pub keys: Vec<String>,
+}
+
+/// Index-based result for callers that need stable positions into an
+/// original row list (e.g. snapshot rows where two rows may share an id).
+pub struct OnceOnlyPlanIndexed {
+    pub show: Vec<usize>,
+    pub omitted: Vec<usize>,
     pub keys: Vec<String>,
 }
 
@@ -122,6 +159,56 @@ pub fn plan_once<'a>(
     }
 
     OnceOnlyPlan {
+        show,
+        omitted,
+        keys,
+    }
+}
+
+/// Index-based planning for callers that render by position.
+///
+/// A scoped plan reads every row, not just the first `limit`: a delivered row
+/// ranked past the fill point is still named in `omitted` so the caller can
+/// keep it out of the domain strap and name it in `Already delivered`.
+pub fn plan_once_indexed<S: DeliveryItems + ?Sized>(
+    ledger: &DeliveredLedger,
+    scope: Option<&SessionScope>,
+    items: &S,
+    limit: usize,
+) -> OnceOnlyPlanIndexed {
+    let mut show: Vec<usize> = Vec::new();
+    let mut omitted: Vec<usize> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    let mut shown_ids: HashSet<String> = HashSet::new();
+    let mut omitted_ids: HashSet<String> = HashSet::new();
+
+    for index in 0..items.len() {
+        let item = items.item(index);
+        let Some(scope) = scope else {
+            // Stateless: the first `limit` unique ids, in rank order.
+            if shown_ids.contains(&item.id) {
+                continue;
+            }
+            if show.len() >= limit {
+                break;
+            }
+            shown_ids.insert(item.id.clone());
+            show.push(index);
+            continue;
+        };
+        let key = delivery_key(&item.id, &item.content);
+        let already = ledger.suppresses_delivery(scope, &key);
+        if !already && show.len() < limit && !shown_ids.contains(&item.id) {
+            shown_ids.insert(item.id.clone());
+            keys.push(key);
+            show.push(index);
+        } else if (already || shown_ids.contains(&item.id)) && omitted_ids.insert(item.id.clone()) {
+            omitted.push(index);
+        }
+        // Past the limit and not delivered: skip (never shown, never omitted).
+    }
+
+    OnceOnlyPlanIndexed {
         show,
         omitted,
         keys,
@@ -522,6 +609,13 @@ impl DeliveredLedger {
                 "pending requires request_id: a pending touch holds its memories back, and only a request id lets them be settled or given back"
                     .to_string(),
             );
+        }
+        if let Some(agent) = args.get("agent_id") {
+            if !agent.is_null() && !agent.is_string() {
+                return Err(
+                    "agent_id must be a string: a subagent's id names its own context".to_string(),
+                );
+            }
         }
         if args.get("stateless").and_then(serde_json::Value::as_bool) == Some(true) {
             return Ok(None);
@@ -1406,6 +1500,23 @@ mod tests {
         let plan = plan_once(&l, Some(&s), &items, 5);
         let show_ids: Vec<&str> = plan.show.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(show_ids, ["a"]);
+    }
+
+    /// P2-1: a non-string agent_id must be refused before the stateless
+    /// branch, so a malformed request does not silently widen delivery.
+    #[test]
+    fn open_reply_refuses_a_non_string_agent_id() {
+        let ledger = DeliveredLedger::default();
+        let err = ledger
+            .open_reply(
+                &serde_json::json!({"session_id": "s1", "agent_id": 7, "stateless": true}),
+                "ns",
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("agent_id must be a string"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

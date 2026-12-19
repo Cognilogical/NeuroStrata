@@ -1030,6 +1030,381 @@ pub async fn cached_project_root(
     )
 }
 
+static ENRICHMENT_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Start an enrichment run: acquire the per-namespace lock. Returns Err if already locked.
+pub async fn enrichment_start(
+    store: &Arc<dyn VectorStore>,
+    emb: Option<&Arc<dyn Embedder>>,
+    namespace: &str,
+    holder_id: &str,
+) -> Result<Value, String> {
+    let _guard = ENRICHMENT_MUTEX.lock().await;
+    // Lock order: enrichment first, then the row lock; never the reverse.
+    let _row_guard = REGISTRY_ROW_LOCK.lock().await;
+    let registry_id = registry_row_id(namespace);
+    let (vector, mut payload) = match store.get(namespace, &registry_id).await {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            let Some(emb) = emb else {
+                return Err("registry row missing and no embedder provided".to_string());
+            };
+            let content = registry_content(namespace);
+            let vector = emb.embed(&content).await.map_err(|e| e.to_string())?;
+            (
+                vector,
+                MemoryPayload {
+                    content,
+                    user_id: "system".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: registry_metadata(&[]),
+                },
+            )
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let state = enrichment_state(&payload.metadata);
+    let running = state.get("state").and_then(|v| v.as_str()) == Some("running");
+    let lock_holder = state
+        .get("lock_holder")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let acquired_at = state
+        .get("lock_acquired_at")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let stale = if running {
+        match acquired_at.as_deref() {
+            Some(ts) => chrono::DateTime::parse_from_rfc3339(ts)
+                .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds() > 30 * 60)
+                .unwrap_or(true),
+            None => true,
+        }
+    } else {
+        false
+    };
+
+    if running && !stale {
+        return Ok(serde_json::json!({
+            "acquired": false,
+            "lock_held": true,
+            "holder": lock_holder,
+            "rerun_passes": state.get("rerun_passes").cloned().unwrap_or(serde_json::json!([])),
+        }));
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let new_state = enrichment_state_record(
+        "running",
+        state
+            .get("watermark")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+        Some(holder_id),
+        Some(now.clone()),
+        Vec::new(),
+        state
+            .get("telemetry")
+            .cloned()
+            .unwrap_or(serde_json::json!({})),
+    );
+    if let Some(obj) = payload.metadata.as_object_mut() {
+        obj.insert("enrichment_state".to_string(), new_state);
+    }
+    store
+        .upsert(namespace, &registry_id, vector, payload)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "acquired": true }))
+}
+
+/// Commit an enrichment run: set state=done, watermark, telemetry; clear lock.
+pub async fn enrichment_commit(
+    store: &Arc<dyn VectorStore>,
+    emb: Option<&Arc<dyn Embedder>>,
+    namespace: &str,
+    watermark: Value,
+    telemetry: Value,
+) -> Result<(), String> {
+    let _guard = ENRICHMENT_MUTEX.lock().await;
+    // Lock order: enrichment first, then the row lock; never the reverse.
+    let _row_guard = REGISTRY_ROW_LOCK.lock().await;
+    let registry_id = registry_row_id(namespace);
+    let (vector, mut payload) = match store.get(namespace, &registry_id).await {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            let Some(emb) = emb else {
+                return Err("registry row missing and no embedder provided".to_string());
+            };
+            let content = registry_content(namespace);
+            let vector = emb.embed(&content).await.map_err(|e| e.to_string())?;
+            (
+                vector,
+                MemoryPayload {
+                    content,
+                    user_id: "system".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: registry_metadata(&[]),
+                },
+            )
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let telemetry = normalize_telemetry(telemetry);
+    let watermark = normalize_watermark(watermark);
+    let state = enrichment_state_record("done", watermark, None, None, Vec::new(), telemetry);
+    if let Some(obj) = payload.metadata.as_object_mut() {
+        obj.insert("enrichment_state".to_string(), state);
+    }
+    store
+        .upsert(namespace, &registry_id, vector, payload)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Fail an enrichment run: set state=failed, record stage error in telemetry, clear lock.
+pub async fn enrichment_fail(
+    store: &Arc<dyn VectorStore>,
+    emb: Option<&Arc<dyn Embedder>>,
+    namespace: &str,
+    stage: &str,
+    error: &str,
+) -> Result<(), String> {
+    enrichment_fail_owned(store, emb, namespace, stage, error, None).await
+}
+
+/// Fail an enrichment only while the holder still owns the registry run. A
+/// publication loser reporting afterwards must not overwrite a different
+/// source's successful commit on the namespace-wide registry row.
+pub async fn enrichment_fail_owned(
+    store: &Arc<dyn VectorStore>,
+    emb: Option<&Arc<dyn Embedder>>,
+    namespace: &str,
+    stage: &str,
+    error: &str,
+    holder: Option<&str>,
+) -> Result<(), String> {
+    let _guard = ENRICHMENT_MUTEX.lock().await;
+    // Lock order: enrichment first, then the row lock; never the reverse.
+    let _row_guard = REGISTRY_ROW_LOCK.lock().await;
+    let registry_id = registry_row_id(namespace);
+    let (vector, mut payload) = match store.get(namespace, &registry_id).await {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            let Some(emb) = emb else {
+                return Err("registry row missing and no embedder provided".to_string());
+            };
+            let content = registry_content(namespace);
+            let vector = emb.embed(&content).await.map_err(|e| e.to_string())?;
+            (
+                vector,
+                MemoryPayload {
+                    content,
+                    user_id: "system".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: registry_metadata(&[]),
+                },
+            )
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut state = enrichment_state(&payload.metadata);
+    if let Some(holder) = holder {
+        if state.get("lock_holder").and_then(|v| v.as_str()) != Some(holder) {
+            return Ok(());
+        }
+    }
+    let mut telemetry = state
+        .get("telemetry")
+        .cloned()
+        .unwrap_or(serde_json::json!({}));
+    let mut stages = telemetry
+        .get("stages")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    // find or create stage entry
+    let mut found = false;
+    for st in stages.iter_mut() {
+        if st.get("name").and_then(|v| v.as_str()) == Some(stage) {
+            let failures = st.get("failures").and_then(|v| v.as_u64()).unwrap_or(0);
+            st.as_object_mut()
+                .unwrap()
+                .insert("failures".to_string(), serde_json::json!(failures + 1));
+            st.as_object_mut()
+                .unwrap()
+                .insert("last_error".to_string(), serde_json::json!(error));
+            found = true;
+        }
+    }
+    if !found {
+        stages.push(serde_json::json!({
+            "name": stage,
+            "count": 0,
+            "failures": 1,
+            "latency_ms": 0,
+            "fingerprint": "",
+            "last_error": error,
+        }));
+    }
+    telemetry = serde_json::json!({"stages": stages});
+    let watermark = state
+        .get("watermark")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let telemetry = normalize_telemetry(telemetry);
+    state = enrichment_state_record(
+        "failed",
+        normalize_watermark(watermark),
+        None,
+        None,
+        Vec::new(),
+        telemetry,
+    );
+    if let Some(obj) = payload.metadata.as_object_mut() {
+        obj.insert("enrichment_state".to_string(), state);
+    }
+    store
+        .upsert(namespace, &registry_id, vector, payload)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+pub fn enrichment_state(metadata: &Value) -> Value {
+    let base = metadata
+        .get("enrichment_state")
+        .cloned()
+        .unwrap_or(serde_json::json!({}));
+    normalize_enrichment_state(base)
+}
+
+fn normalize_enrichment_state(mut state: Value) -> Value {
+    if !state.is_object() {
+        state = serde_json::json!({});
+    }
+    let obj = state.as_object_mut().unwrap();
+    if !obj.contains_key("state") {
+        obj.insert("state".to_string(), serde_json::json!("pending"));
+    }
+    if !obj.contains_key("watermark") {
+        obj.insert("watermark".to_string(), serde_json::json!(null));
+    }
+    obj.insert(
+        "watermark".to_string(),
+        normalize_watermark(
+            obj.get("watermark")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+        ),
+    );
+    if !obj.contains_key("lock_holder") {
+        obj.insert("lock_holder".to_string(), serde_json::Value::Null);
+    }
+    if !obj.contains_key("lock_acquired_at") {
+        obj.insert("lock_acquired_at".to_string(), serde_json::Value::Null);
+    }
+    if !obj.contains_key("rerun_passes") {
+        obj.insert("rerun_passes".to_string(), serde_json::json!([]));
+    }
+    if !obj.contains_key("telemetry") {
+        obj.insert(
+            "telemetry".to_string(),
+            serde_json::json!({"stages":[],"totals":{"count":0,"failures":0,"latency_ms":0}}),
+        );
+    }
+    obj.insert(
+        "telemetry".to_string(),
+        normalize_telemetry(
+            obj.get("telemetry")
+                .cloned()
+                .unwrap_or(serde_json::json!({})),
+        ),
+    );
+    state
+}
+
+pub fn normalize_watermark(w: Value) -> Value {
+    match w {
+        Value::Object(_) => w,
+        Value::Number(n) => serde_json::json!({
+            "last_enriched_at": serde_json::Value::Null,
+            "enriched_count": n,
+            "extractor_fingerprint": "",
+            "source_digest": serde_json::Value::Null,
+        }),
+        Value::Null => serde_json::json!({
+            "last_enriched_at": serde_json::Value::Null,
+            "enriched_count": 0,
+            "extractor_fingerprint": "",
+            "source_digest": serde_json::Value::Null,
+        }),
+        _ => serde_json::json!({
+            "last_enriched_at": serde_json::Value::Null,
+            "enriched_count": 0,
+            "extractor_fingerprint": "",
+            "source_digest": serde_json::Value::Null,
+        }),
+    }
+}
+
+pub fn normalize_telemetry(t: Value) -> Value {
+    let mut stages: Vec<Value> = t
+        .get("stages")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    stages.sort_by(|a, b| {
+        let an = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let bn = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        an.cmp(bn)
+    });
+    let mut total_count = 0u64;
+    let mut total_failures = 0u64;
+    let mut total_latency = 0u64;
+    for st in &stages {
+        total_count += st.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+        total_failures += st.get("failures").and_then(|v| v.as_u64()).unwrap_or(0);
+        total_latency += st.get("latency_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+    }
+    serde_json::json!({
+        "stages": stages,
+        "totals": {
+            "count": total_count,
+            "failures": total_failures,
+            "latency_ms": total_latency,
+        }
+    })
+}
+
+/// Build an enrichment state record.
+pub fn enrichment_state_record(
+    state: &str,
+    watermark: Value,
+    lock_holder: Option<&str>,
+    lock_acquired_at: Option<String>,
+    rerun_passes: Vec<String>,
+    telemetry: Value,
+) -> Value {
+    serde_json::json!({
+        "state": state,
+        "watermark": normalize_watermark(watermark),
+        "lock_holder": lock_holder,
+        "lock_acquired_at": lock_acquired_at,
+        "rerun_passes": rerun_passes,
+        "telemetry": normalize_telemetry(telemetry),
+    })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1681,13 +2056,13 @@ pub(crate) mod tests {
             {"slug":"parent","parent":null,"aliases":["par","parent-alias"],"concept_iri":null},
             {"slug":"child","parent":"parent","aliases":["kid"],"concept_iri":null}
         ]);
-        assert!(validate_domain_entries(&valid.as_array().unwrap()).is_ok());
+        assert!(validate_domain_entries(valid.as_array().unwrap()).is_ok());
 
         // Alias dedup: duplicate alias within same entry -> collision
         let dup_alias = serde_json::json!([
             {"slug":"a","parent":null,"aliases":["z","z"],"concept_iri":null}
         ]);
-        let err = validate_domain_entries(&dup_alias.as_array().unwrap()).unwrap_err();
+        let err = validate_domain_entries(dup_alias.as_array().unwrap()).unwrap_err();
         assert!(err.contains("collides"), "duplicate alias: {}", err);
 
         // Parent cycle a -> b -> a
@@ -1695,14 +2070,14 @@ pub(crate) mod tests {
             {"slug":"a","parent":"b","aliases":[],"concept_iri":null},
             {"slug":"b","parent":"a","aliases":[],"concept_iri":null}
         ]);
-        let err = validate_domain_entries(&cycle.as_array().unwrap()).unwrap_err();
+        let err = validate_domain_entries(cycle.as_array().unwrap()).unwrap_err();
         assert!(err.contains("cycle"), "expected cycle error, got: {}", err);
 
         // Case-folded alias collision with slug across entries
         let case_collision = serde_json::json!([
             {"slug":"auth","parent":null,"aliases":["AUTH"],"concept_iri":null}
         ]);
-        let err = validate_domain_entries(&case_collision.as_array().unwrap()).unwrap_err();
+        let err = validate_domain_entries(case_collision.as_array().unwrap()).unwrap_err();
         assert!(
             err.contains("collides"),
             "expected alias collision, got: {}",
@@ -1917,379 +2292,4 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(res3["acquired"], true);
     }
-}
-
-static ENRICHMENT_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// Start an enrichment run: acquire the per-namespace lock. Returns Err if already locked.
-pub async fn enrichment_start(
-    store: &Arc<dyn VectorStore>,
-    emb: Option<&Arc<dyn Embedder>>,
-    namespace: &str,
-    holder_id: &str,
-) -> Result<Value, String> {
-    let _guard = ENRICHMENT_MUTEX.lock().await;
-    // Lock order: enrichment first, then the row lock; never the reverse.
-    let _row_guard = REGISTRY_ROW_LOCK.lock().await;
-    let registry_id = registry_row_id(namespace);
-    let (vector, mut payload) = match store.get(namespace, &registry_id).await {
-        Ok(Some(found)) => found,
-        Ok(None) => {
-            let Some(emb) = emb else {
-                return Err("registry row missing and no embedder provided".to_string());
-            };
-            let content = registry_content(namespace);
-            let vector = emb.embed(&content).await.map_err(|e| e.to_string())?;
-            (
-                vector,
-                MemoryPayload {
-                    content,
-                    user_id: "system".to_string(),
-                    memory_type: "fact".to_string(),
-                    agent_name: None,
-                    location: String::new(),
-                    location_lines: String::new(),
-                    metadata: registry_metadata(&[]),
-                },
-            )
-        }
-        Err(e) => return Err(e.to_string()),
-    };
-    let state = enrichment_state(&payload.metadata);
-    let running = state.get("state").and_then(|v| v.as_str()) == Some("running");
-    let lock_holder = state
-        .get("lock_holder")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let acquired_at = state
-        .get("lock_acquired_at")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let stale = if running {
-        match acquired_at.as_deref() {
-            Some(ts) => chrono::DateTime::parse_from_rfc3339(ts)
-                .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds() > 30 * 60)
-                .unwrap_or(true),
-            None => true,
-        }
-    } else {
-        false
-    };
-
-    if running && !stale {
-        return Ok(serde_json::json!({
-            "acquired": false,
-            "lock_held": true,
-            "holder": lock_holder,
-            "rerun_passes": state.get("rerun_passes").cloned().unwrap_or(serde_json::json!([])),
-        }));
-    }
-
-    let now = Utc::now().to_rfc3339();
-    let new_state = enrichment_state_record(
-        "running",
-        state
-            .get("watermark")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        Some(holder_id),
-        Some(now.clone()),
-        Vec::new(),
-        state
-            .get("telemetry")
-            .cloned()
-            .unwrap_or(serde_json::json!({})),
-    );
-    if let Some(obj) = payload.metadata.as_object_mut() {
-        obj.insert("enrichment_state".to_string(), new_state);
-    }
-    store
-        .upsert(namespace, &registry_id, vector, payload)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({ "acquired": true }))
-}
-
-/// Commit an enrichment run: set state=done, watermark, telemetry; clear lock.
-pub async fn enrichment_commit(
-    store: &Arc<dyn VectorStore>,
-    emb: Option<&Arc<dyn Embedder>>,
-    namespace: &str,
-    watermark: Value,
-    telemetry: Value,
-) -> Result<(), String> {
-    let _guard = ENRICHMENT_MUTEX.lock().await;
-    // Lock order: enrichment first, then the row lock; never the reverse.
-    let _row_guard = REGISTRY_ROW_LOCK.lock().await;
-    let registry_id = registry_row_id(namespace);
-    let (vector, mut payload) = match store.get(namespace, &registry_id).await {
-        Ok(Some(found)) => found,
-        Ok(None) => {
-            let Some(emb) = emb else {
-                return Err("registry row missing and no embedder provided".to_string());
-            };
-            let content = registry_content(namespace);
-            let vector = emb.embed(&content).await.map_err(|e| e.to_string())?;
-            (
-                vector,
-                MemoryPayload {
-                    content,
-                    user_id: "system".to_string(),
-                    memory_type: "fact".to_string(),
-                    agent_name: None,
-                    location: String::new(),
-                    location_lines: String::new(),
-                    metadata: registry_metadata(&[]),
-                },
-            )
-        }
-        Err(e) => return Err(e.to_string()),
-    };
-    let telemetry = normalize_telemetry(telemetry);
-    let watermark = normalize_watermark(watermark);
-    let state = enrichment_state_record("done", watermark, None, None, Vec::new(), telemetry);
-    if let Some(obj) = payload.metadata.as_object_mut() {
-        obj.insert("enrichment_state".to_string(), state);
-    }
-    store
-        .upsert(namespace, &registry_id, vector, payload)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-/// Fail an enrichment run: set state=failed, record stage error in telemetry, clear lock.
-pub async fn enrichment_fail(
-    store: &Arc<dyn VectorStore>,
-    emb: Option<&Arc<dyn Embedder>>,
-    namespace: &str,
-    stage: &str,
-    error: &str,
-) -> Result<(), String> {
-    enrichment_fail_owned(store, emb, namespace, stage, error, None).await
-}
-
-/// Fail an enrichment only while the holder still owns the registry run. A
-/// publication loser reporting afterwards must not overwrite a different
-/// source's successful commit on the namespace-wide registry row.
-pub async fn enrichment_fail_owned(
-    store: &Arc<dyn VectorStore>,
-    emb: Option<&Arc<dyn Embedder>>,
-    namespace: &str,
-    stage: &str,
-    error: &str,
-    holder: Option<&str>,
-) -> Result<(), String> {
-    let _guard = ENRICHMENT_MUTEX.lock().await;
-    // Lock order: enrichment first, then the row lock; never the reverse.
-    let _row_guard = REGISTRY_ROW_LOCK.lock().await;
-    let registry_id = registry_row_id(namespace);
-    let (vector, mut payload) = match store.get(namespace, &registry_id).await {
-        Ok(Some(found)) => found,
-        Ok(None) => {
-            let Some(emb) = emb else {
-                return Err("registry row missing and no embedder provided".to_string());
-            };
-            let content = registry_content(namespace);
-            let vector = emb.embed(&content).await.map_err(|e| e.to_string())?;
-            (
-                vector,
-                MemoryPayload {
-                    content,
-                    user_id: "system".to_string(),
-                    memory_type: "fact".to_string(),
-                    agent_name: None,
-                    location: String::new(),
-                    location_lines: String::new(),
-                    metadata: registry_metadata(&[]),
-                },
-            )
-        }
-        Err(e) => return Err(e.to_string()),
-    };
-    let mut state = enrichment_state(&payload.metadata);
-    if let Some(holder) = holder {
-        if state.get("lock_holder").and_then(|v| v.as_str()) != Some(holder) {
-            return Ok(());
-        }
-    }
-    let mut telemetry = state
-        .get("telemetry")
-        .cloned()
-        .unwrap_or(serde_json::json!({}));
-    let mut stages = telemetry
-        .get("stages")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    // find or create stage entry
-    let mut found = false;
-    for st in stages.iter_mut() {
-        if st.get("name").and_then(|v| v.as_str()) == Some(stage) {
-            let failures = st.get("failures").and_then(|v| v.as_u64()).unwrap_or(0);
-            st.as_object_mut()
-                .unwrap()
-                .insert("failures".to_string(), serde_json::json!(failures + 1));
-            st.as_object_mut()
-                .unwrap()
-                .insert("last_error".to_string(), serde_json::json!(error));
-            found = true;
-        }
-    }
-    if !found {
-        stages.push(serde_json::json!({
-            "name": stage,
-            "count": 0,
-            "failures": 1,
-            "latency_ms": 0,
-            "fingerprint": "",
-            "last_error": error,
-        }));
-    }
-    telemetry = serde_json::json!({"stages": stages});
-    let watermark = state
-        .get("watermark")
-        .cloned()
-        .unwrap_or(serde_json::Value::Null);
-    let telemetry = normalize_telemetry(telemetry);
-    state = enrichment_state_record(
-        "failed",
-        normalize_watermark(watermark),
-        None,
-        None,
-        Vec::new(),
-        telemetry,
-    );
-    if let Some(obj) = payload.metadata.as_object_mut() {
-        obj.insert("enrichment_state".to_string(), state);
-    }
-    store
-        .upsert(namespace, &registry_id, vector, payload)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-pub fn enrichment_state(metadata: &Value) -> Value {
-    let base = metadata
-        .get("enrichment_state")
-        .cloned()
-        .unwrap_or(serde_json::json!({}));
-    normalize_enrichment_state(base)
-}
-
-fn normalize_enrichment_state(mut state: Value) -> Value {
-    if !state.is_object() {
-        state = serde_json::json!({});
-    }
-    let obj = state.as_object_mut().unwrap();
-    if !obj.contains_key("state") {
-        obj.insert("state".to_string(), serde_json::json!("pending"));
-    }
-    if !obj.contains_key("watermark") {
-        obj.insert("watermark".to_string(), serde_json::json!(null));
-    }
-    obj.insert(
-        "watermark".to_string(),
-        normalize_watermark(
-            obj.get("watermark")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null),
-        ),
-    );
-    if !obj.contains_key("lock_holder") {
-        obj.insert("lock_holder".to_string(), serde_json::Value::Null);
-    }
-    if !obj.contains_key("lock_acquired_at") {
-        obj.insert("lock_acquired_at".to_string(), serde_json::Value::Null);
-    }
-    if !obj.contains_key("rerun_passes") {
-        obj.insert("rerun_passes".to_string(), serde_json::json!([]));
-    }
-    if !obj.contains_key("telemetry") {
-        obj.insert(
-            "telemetry".to_string(),
-            serde_json::json!({"stages":[],"totals":{"count":0,"failures":0,"latency_ms":0}}),
-        );
-    }
-    obj.insert(
-        "telemetry".to_string(),
-        normalize_telemetry(
-            obj.get("telemetry")
-                .cloned()
-                .unwrap_or(serde_json::json!({})),
-        ),
-    );
-    state
-}
-
-pub fn normalize_watermark(w: Value) -> Value {
-    match w {
-        Value::Object(_) => w,
-        Value::Number(n) => serde_json::json!({
-            "last_enriched_at": serde_json::Value::Null,
-            "enriched_count": n,
-            "extractor_fingerprint": "",
-            "source_digest": serde_json::Value::Null,
-        }),
-        Value::Null => serde_json::json!({
-            "last_enriched_at": serde_json::Value::Null,
-            "enriched_count": 0,
-            "extractor_fingerprint": "",
-            "source_digest": serde_json::Value::Null,
-        }),
-        _ => serde_json::json!({
-            "last_enriched_at": serde_json::Value::Null,
-            "enriched_count": 0,
-            "extractor_fingerprint": "",
-            "source_digest": serde_json::Value::Null,
-        }),
-    }
-}
-
-pub fn normalize_telemetry(t: Value) -> Value {
-    let mut stages: Vec<Value> = t
-        .get("stages")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    stages.sort_by(|a, b| {
-        let an = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let bn = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        an.cmp(bn)
-    });
-    let mut total_count = 0u64;
-    let mut total_failures = 0u64;
-    let mut total_latency = 0u64;
-    for st in &stages {
-        total_count += st.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
-        total_failures += st.get("failures").and_then(|v| v.as_u64()).unwrap_or(0);
-        total_latency += st.get("latency_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-    }
-    serde_json::json!({
-        "stages": stages,
-        "totals": {
-            "count": total_count,
-            "failures": total_failures,
-            "latency_ms": total_latency,
-        }
-    })
-}
-
-/// Build an enrichment state record.
-pub fn enrichment_state_record(
-    state: &str,
-    watermark: Value,
-    lock_holder: Option<&str>,
-    lock_acquired_at: Option<String>,
-    rerun_passes: Vec<String>,
-    telemetry: Value,
-) -> Value {
-    serde_json::json!({
-        "state": state,
-        "watermark": normalize_watermark(watermark),
-        "lock_holder": lock_holder,
-        "lock_acquired_at": lock_acquired_at,
-        "rerun_passes": rerun_passes,
-        "telemetry": normalize_telemetry(telemetry),
-    })
 }

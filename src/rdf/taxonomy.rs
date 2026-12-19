@@ -2574,18 +2574,18 @@ async fn execute_briefing(
     if !query_str.is_empty() {
         if let Ok(q_vec) = embedder.embed(query_str).await {
             if let Ok(rrf_out) = store
-                .search_hybrid_with_domain(
+                .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
                     namespace,
-                    q_vec,
-                    limit.saturating_mul(2).max(10),
-                    false,
-                    false,
-                    false,
-                    &[],
-                    Some(query_str),
-                    false,
-                    crate::traits::SearchMode::Hybrid,
-                )
+                    vector: q_vec,
+                    limit: limit.saturating_mul(2).max(10),
+                    include_tasks: false,
+                    include_archived: false,
+                    include_code_ast: false,
+                    domains: &[],
+                    query_text: Some(query_str),
+                    exact: false,
+                    search_mode: crate::traits::SearchMode::Hybrid,
+                })
                 .await
             {
                 for (rank_idx, hit) in rrf_out.results.iter().enumerate() {
@@ -3777,7 +3777,7 @@ async fn load_autobriefing_taxonomy_view(
 
 /// Render the context-budgeted `### Project Thesis & Domain Expertise:` section (`<= 800` chars)
 /// for `neurostrata_get_snapshot`. Only includes unrestricted (`is_public_access_policy`) rows.
-#[allow(dead_code)] // public snapshot helper, exercised by the taxonomy tests
+#[cfg(test)]
 pub async fn render_snapshot_taxonomy_section(store: &LadybugStore, namespace: &str) -> String {
     match load_autobriefing_taxonomy_view(store, namespace).await {
         Some(view) => render_taxonomy_section_from_view(&view),
