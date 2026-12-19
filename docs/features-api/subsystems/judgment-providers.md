@@ -1,11 +1,12 @@
 ---
-domain: "judgment_providers"
-description: "Typed decision providers, Laya/Jev protocol facts, and evaluation constraints for optional memory deduplication judgments."
+domain: 'judgment_providers'
+description: 'Typed decision providers, Laya/Jev protocol facts, and evaluation constraints for optional memory deduplication judgments.'
 governs_paths:
-  - "src/judgment/"
-  - "src/config.rs"
-  - "src/server.rs"
+  - 'src/judgment/'
+  - 'src/config.rs'
+  - 'src/server.rs'
 ---
+
 # Judgment providers: Laya and Jev evaluation notes
 
 **Status:** research only; no provider or model-order decision adopted.
@@ -25,6 +26,25 @@ The shared `embed_dedup_and_upsert` path rejects a write when a duplicate is
 reported. Task-completion extraction uses this same path. A false positive can
 therefore suppress new knowledge or interrupt task completion; this decision
 path needs a higher bar than a non-blocking classifier suggestion.
+
+## External trust anchor for local Laya bundles
+
+`LayaOnnxProvider::load` validates bundle bytes against an external
+`LayaTrustAnchor` rather than trusting hashes, temperature, policy metadata, or
+identity declared inside the bundle manifest. The anchor pins `model.onnx`
+SHA-256, an optional `calibration.json` SHA-256, temperature, the candidate
+`model_version`, and the `calibration_tier` that controls write blocking;
+`DeduplicationConfig` supplies overrides through `laya_model_sha256` (default:
+compiled shipped-model pin), `laya_calibration_sha256` (required whenever
+calibration data is present), `laya_temperature` (default `1.0`),
+`laya_model_version` (default: compiled shipped version), and
+`laya_calibration_tier` (default: `proxy_internal`; `gold` is opt-in).
+Manifest-declared hashes, temperature, identity, and tier must agree with the
+anchor, calibrated declarations are bounded and finite-checked, and a
+Gold-tier manifest must declare `model_sha256` matching the anchor. Loading an
+unanchored calibration, or a bundle whose model, calibration, temperature,
+identity, or tier diverges from the anchor, fails closed; a manifest edit alone
+cannot promote a model to the active version or Gold-gating tier.
 
 ## Laya facts and limits
 
