@@ -153,7 +153,7 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
                             || task.get("status").and_then(Value::as_str)
                                 != Some("in_progress")) =>
                 {
-                    return Some(claim)
+                    return Some(claim);
                 }
                 // Another session (or the same one, as above) claimed through
                 // the fields: it holds the task by main's rules, and the
@@ -1677,6 +1677,11 @@ mod tests {
             "src/synaptic_mesh/attention.rs",
             r#"arguments.get("session_id")"#,
             "tool arguments of a recorded MCP call",
+        ),
+        (
+            "src/task/mod.rs",
+            r#"args.get("assignee")"#,
+            "tool arguments (task_list's assignee filter), not a task row",
         ),
         (
             "src/task/mod.rs",
