@@ -13,6 +13,61 @@ use chrono::Utc;
 use serde_json::Value;
 use std::sync::Arc;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AmbiguousRegistryRows {
+    pub namespace: String,
+    pub ids: Vec<String>,
+}
+
+impl std::fmt::Display for AmbiguousRegistryRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ambiguous registry rows for namespace '{}': multiple candidates ({})",
+            self.namespace,
+            self.ids.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for AmbiguousRegistryRows {}
+
+pub(crate) fn is_ambiguous_registry_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|c| c.downcast_ref::<AmbiguousRegistryRows>().is_some())
+}
+
+/// Stable, client-safe classification for registry lookup/read failures.
+pub(crate) fn registry_error_code(err: &anyhow::Error) -> &'static str {
+    if is_ambiguous_registry_error(err) {
+        "AMBIGUOUS_REGISTRY_ROWS"
+    } else {
+        "STORE_ERROR"
+    }
+}
+
+pub(crate) fn registry_error_message(namespace: &str, err: &anyhow::Error) -> String {
+    if is_ambiguous_registry_error(err) {
+        format!("AMBIGUOUS_REGISTRY_ROWS: ambiguous registry rows for namespace '{namespace}'")
+    } else {
+        format!("STORE_ERROR: registry row unreadable for namespace '{namespace}'")
+    }
+}
+
+/// Preserve ambiguity classification but strip raw store/backend details.
+pub(crate) fn sanitize_registry_error(namespace: &str, err: anyhow::Error) -> anyhow::Error {
+    if let Some(ambig) = err
+        .chain()
+        .find_map(|c| c.downcast_ref::<AmbiguousRegistryRows>())
+    {
+        return anyhow::Error::new(AmbiguousRegistryRows {
+            namespace: ambig.namespace.clone(),
+            ids: ambig.ids.clone(),
+        });
+    }
+    anyhow::anyhow!("STORE_ERROR: registry row unreadable for namespace '{namespace}'")
+}
+
 /// One registry row per namespace. The id is a deterministic UUID because the
 /// mesh skips any row whose id is not a parseable UUID.
 pub fn registry_row_id(namespace: &str) -> String {
@@ -31,6 +86,149 @@ pub fn registry_content(namespace: &str) -> String {
 /// mark. Nothing else in the store declares that key.
 pub fn is_registry_row(metadata: &Value) -> bool {
     metadata.get("domain_registry").is_some()
+}
+
+/// True when the stored row carries a registry identity: the metadata mark, or
+/// the legacy canonical-id shape (the derived id holding the generated
+/// registry content). The canonical id alone is not trusted.
+pub(crate) fn is_registry_row_payload(id: &str, namespace: &str, payload: &MemoryPayload) -> bool {
+    is_registry_row(&payload.metadata)
+        || (id == registry_row_id(namespace) && payload.content == registry_content(namespace))
+}
+
+/// Archived, retired (`valid_to`), and mesh-conflicting rows are inactive for
+/// index/catalog authority. This is the shared read predicate used by the
+/// ontology index, catalog authority, and active registry selection.
+pub(crate) fn index_row_is_inactive(metadata: &Value, now_ts: i64) -> bool {
+    crate::lexical::archived_flag(metadata)
+        || crate::store::ladybug::is_retired_at(metadata, now_ts)
+        || crate::synaptic_mesh::conflict::is_conflicting_metadata(metadata)
+}
+
+/// Which registry row a caller is asking for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegistryLookupMode {
+    /// Catalog/index authority: only a live registry row counts.
+    Active { now_ts: i64 },
+    /// Plain readers and in-place writers: the stored canonical row counts
+    /// regardless of shape or activity, and a relocated marked row is found
+    /// even when it is inactive.
+    Stored,
+}
+
+/// Shared pure registry-row selector for the VectorStore and in-connection
+/// lookups. Canonical id wins when it qualifies in `mode`; otherwise a single
+/// metadata-marked noncanonical row is accepted. Two or more marked rows are
+/// ambiguous and refused with their sorted ids instead of picking the lowest.
+pub(crate) fn select_registry_row(
+    namespace: &str,
+    canonical_id: &str,
+    rows: impl IntoIterator<Item = (String, MemoryPayload)>,
+    mode: RegistryLookupMode,
+) -> anyhow::Result<Option<(String, MemoryPayload)>> {
+    let mut canonical = None;
+    let mut marked: std::collections::BTreeMap<String, MemoryPayload> =
+        std::collections::BTreeMap::new();
+    for (id, payload) in rows {
+        if id == canonical_id {
+            match mode {
+                RegistryLookupMode::Active { now_ts } => {
+                    if is_registry_row_payload(&id, namespace, &payload)
+                        && !index_row_is_inactive(&payload.metadata, now_ts)
+                    {
+                        canonical = Some((id, payload));
+                    }
+                }
+                RegistryLookupMode::Stored => canonical = Some((id, payload)),
+            }
+            continue;
+        }
+        let qualifies = match mode {
+            RegistryLookupMode::Active { now_ts } => {
+                is_registry_row(&payload.metadata)
+                    && !index_row_is_inactive(&payload.metadata, now_ts)
+            }
+            RegistryLookupMode::Stored => is_registry_row(&payload.metadata),
+        };
+        if qualifies {
+            marked.entry(id).or_insert(payload);
+        }
+    }
+    if let Some(row) = canonical {
+        return Ok(Some(row));
+    }
+    if marked.len() > 1 {
+        let ids: Vec<String> = marked.keys().cloned().collect();
+        return Err(anyhow::Error::new(AmbiguousRegistryRows {
+            namespace: namespace.to_string(),
+            ids,
+        }));
+    }
+    Ok(marked.into_iter().next())
+}
+
+async fn find_registry_row_in_mode(
+    store: &dyn VectorStore,
+    namespace: &str,
+    mode: RegistryLookupMode,
+) -> anyhow::Result<Option<(String, Vec<f32>, MemoryPayload)>> {
+    let canonical_id = registry_row_id(namespace);
+    if let Some((vector, payload)) = store.get(namespace, &canonical_id).await? {
+        let canonical = (canonical_id.clone(), payload);
+        if let Some((id, payload)) =
+            select_registry_row(namespace, &canonical_id, [canonical], mode)?
+        {
+            return Ok(Some((id, vector, payload)));
+        }
+    }
+    // Bounded miss lookup: scoped marked-registry query (no full namespace list).
+    // Limit 2 is enough to detect ambiguity deterministically; rows are ordered by id.
+    let rows = store.list_marked_registry_rows(namespace, 2).await?;
+    let candidates = rows
+        .into_iter()
+        .filter(|row| row.id != canonical_id)
+        .map(|row| (row.id, row.payload));
+    let Some((id, _listed_payload)) =
+        select_registry_row(namespace, &canonical_id, candidates, mode)?
+    else {
+        return Ok(None);
+    };
+    let Some((vector, stored_payload)) = store.get(namespace, &id).await? else {
+        return Ok(None);
+    };
+    let verified = select_registry_row(
+        namespace,
+        &canonical_id,
+        [(id.clone(), stored_payload)],
+        mode,
+    )?;
+    let Some((id, payload)) = verified else {
+        return Ok(None);
+    };
+    Ok(Some((id, vector, payload)))
+}
+
+/// Locate the namespace's stored registry row for plain readers and in-place
+/// writers: the canonical derived id counts regardless of shape or activity,
+/// otherwise a single metadata-marked relocated row is returned. This is what
+/// keeps cache/doctor/insight writes from overwriting or duplicating an
+/// existing inactive or legacy-shaped canonical row.
+pub(crate) async fn find_stored_registry_row(
+    store: &dyn VectorStore,
+    namespace: &str,
+) -> anyhow::Result<Option<(String, Vec<f32>, MemoryPayload)>> {
+    find_registry_row_in_mode(store, namespace, RegistryLookupMode::Stored).await
+}
+
+/// Locate the namespace's active registry row for scope/governance readers.
+/// An archived/retired/conflicting canonical row must not win over an active
+/// relocated/marked row, so this uses [`RegistryLookupMode::Active`].
+pub(crate) async fn find_active_registry_row(
+    store: &dyn VectorStore,
+    namespace: &str,
+    now_ts: i64,
+) -> anyhow::Result<Option<(String, Vec<f32>, MemoryPayload)>> {
+    find_registry_row_in_mode(store, namespace, RegistryLookupMode::Active { now_ts }).await
 }
 
 /// The registry row's domains, sorted and deduplicated. An absent or malformed
@@ -338,13 +536,14 @@ pub async fn check_domain(
         return Ok(ungoverned());
     }
 
-    let cached = match store.get(namespace, &registry_row_id(namespace)).await {
-        Ok(Some((_, payload))) => Some(registry_domains(&payload.metadata)),
+    let now_ts = chrono::Utc::now().timestamp();
+    let cached = match find_active_registry_row(store.as_ref(), namespace, now_ts).await {
+        Ok(Some((_, _, payload))) => Some(registry_domains(&payload.metadata)),
         Ok(None) => None,
         Err(e) => {
             return Err(format!(
-                "ERROR [DOMAIN]: the registry row of namespace '{}' could not be read: {}. Nothing was written.",
-                namespace, e
+                "ERROR [DOMAIN]: {}. Nothing was written.",
+                registry_error_message(namespace, &e)
             ))
         }
     };
@@ -399,15 +598,20 @@ pub async fn check_domain(
     Err(rejection(namespace, &still_missing[0], &cached))
 }
 
-/// Build an updated `domain_registry` `MemoryPayload` merging `new_slugs` into `existing_meta`
-/// while preserving any existing v2 domain entries and unrelated metadata keys.
+/// Build an updated `domain_registry` `MemoryPayload` merging `new_slugs` into the
+/// existing registry payload's metadata while preserving any existing v2 domain
+/// entries and unrelated metadata keys (including inactive marks such as
+/// `archived`/`valid_to`/`superseded_by`). When `existing` is `Some`, the
+/// existing payload's content/user_id/memory_type/agent_name/location/
+/// location_lines are preserved and only metadata is merged; when `None`, a fresh
+/// canonical registry payload is created.
 pub fn build_merged_registry_payload(
     namespace: &str,
-    existing_meta: Option<&Value>,
+    existing: Option<&MemoryPayload>,
     new_slugs: &[String],
 ) -> MemoryPayload {
-    let existing_meta = existing_meta
-        .cloned()
+    let existing_meta = existing
+        .map(|p| p.metadata.clone())
         .unwrap_or_else(|| serde_json::json!({}));
     let existing_domains_slugs: Vec<String> = if existing_meta.get("domain_registry").is_some() {
         registry_domain_entries(&existing_meta)
@@ -421,11 +625,12 @@ pub fn build_merged_registry_payload(
     } else {
         vec![]
     };
-    let is_v2 = existing_meta
-        .get("domain_registry")
-        .and_then(|r| r.get("version"))
-        .and_then(|v| v.as_u64())
-        == Some(2)
+    let is_v2 = existing.is_none()
+        || existing_meta
+            .get("domain_registry")
+            .and_then(|r| r.get("version"))
+            .and_then(|v| v.as_u64())
+            == Some(2)
         || existing_meta
             .get("domain_registry")
             .and_then(|r| r.get("domains"))
@@ -483,20 +688,32 @@ pub fn build_merged_registry_payload(
         }
     }
 
-    MemoryPayload {
-        content: registry_content(namespace),
-        user_id: "system".to_string(),
-        memory_type: "fact".to_string(),
-        agent_name: None,
-        location: String::new(),
-        location_lines: String::new(),
-        metadata: meta,
+    if let Some(existing) = existing {
+        let mut p = existing.clone();
+        p.metadata = meta;
+        p
+    } else {
+        MemoryPayload {
+            content: registry_content(namespace),
+            user_id: "system".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: meta,
+        }
     }
 }
 
 /// Serializes every read-modify-write of a registry row in this process.
 /// A `tokio` mutex (guards are held across awaits) and not reentrant: a
 /// function that holds it must not call another function that takes it.
+///
+/// Non-CAS merge writers (domain slugs, project root, doctor state, insights)
+/// rely on this lock alone for their no-lost-update guarantee: a CAS
+/// fingerprint check detects a changed head, it does not serialize a
+/// read→mutate→commit against another writer. `concurrent_write_registry_is_serialized_no_lost_update_p3c`
+/// exercises the invariant.
 pub(crate) static REGISTRY_ROW_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// across awaits, so this is a `tokio` mutex). `None` on success; `Some(warning)`
 /// when the cache did not stick -- the write it belongs to has already been
@@ -520,19 +737,24 @@ pub(crate) async fn write_registry_locked(
     namespace: &str,
     domains: &[String],
 ) -> Option<String> {
-    let registry_id = registry_row_id(namespace);
+    let canonical_id = registry_row_id(namespace);
     // Read existing row (metadata + vector) for merge. Fail the write on a
     // read error: merging `wanted_slugs` into an empty "existing" would
     // overwrite the registry and clobber existing domain slugs.
-    let existing = match store.get(namespace, &registry_id).await {
+    let found = match find_stored_registry_row(store.as_ref(), namespace).await {
         Ok(row) => row,
         Err(e) => {
             return Some(format!(
-                "ERROR [DOMAIN]: the registry row of namespace '{}' could not be read: {}. Nothing was written.",
-                namespace, e
+                "ERROR [DOMAIN]: {}. Nothing was written.",
+                registry_error_message(namespace, &e)
             ))
         }
     };
+    let mut registry_id = found
+        .as_ref()
+        .map(|(id, _, _)| id.clone())
+        .unwrap_or_else(|| canonical_id.clone());
+    let existing = found.map(|(_, vector, payload)| (vector, payload));
     let existing_meta = existing
         .as_ref()
         .map(|(_, p)| p.metadata.clone())
@@ -576,8 +798,16 @@ pub(crate) async fn write_registry_locked(
     let mut base = existing;
     for attempt in 0..3 {
         if attempt > 0 {
-            match store.get(namespace, &registry_id).await {
-                Ok(row) => base = row,
+            match find_stored_registry_row(store.as_ref(), namespace).await {
+                Ok(found) => {
+                    base = found.map(|(id, vector, payload)| {
+                        registry_id = id;
+                        (vector, payload)
+                    });
+                    if base.is_none() {
+                        registry_id = canonical_id.clone();
+                    }
+                }
                 Err(e) => return Some(format!("the registry row could not be re-read: {}", e)),
             }
             if let Some((_, p)) = &base {
@@ -593,88 +823,27 @@ pub(crate) async fn write_registry_locked(
                 wanted_slugs = merge(&wanted_slugs, &registry_domains(&p.metadata));
             }
         }
-        let existing_meta = base
-            .as_ref()
-            .map(|(_, p)| p.metadata.clone())
-            .unwrap_or(serde_json::json!({}));
-        let is_v2 = existing_meta
-            .get("domain_registry")
-            .and_then(|r| r.get("version"))
-            .and_then(|v| v.as_u64())
-            == Some(2)
-            || existing_meta
-                .get("domain_registry")
-                .and_then(|r| r.get("domains"))
-                .and_then(|d| d.as_array())
-                .map(|a| a.iter().any(|v| v.is_object()))
-                .unwrap_or(false);
+        // One payload builder for every registry writer: preserves the stored
+        // payload fields and inactive marks, and creates fresh rows with the v2
+        // metadata shape.
+        let payload =
+            build_merged_registry_payload(namespace, base.as_ref().map(|(_, p)| p), &wanted_slugs);
+        let meta = payload.metadata.clone();
 
-        // Build metadata preserving v2 entries + unrelated keys.
-        let mut meta = existing_meta.clone();
-        if meta.is_null() || !meta.is_object() {
-            meta = serde_json::json!({});
+        // The registry's SHACL document is the namespace's highest-priority
+        // shapes source: refuse the refresh rather than persist one the catalog
+        // cannot parse within bounds. The row is a cache, so a refused write
+        // leaves the previous row intact and the next write reconciles it.
+        if let Err(err) = crate::store::ontology_catalog::validate_registry_shacl_source(
+            namespace,
+            &registry_id,
+            &meta,
+        ) {
+            return Some(format!(
+                "ERROR [ONTOLOGY]: the registry SHACL document is invalid ({}): {}. The registry row was not updated.",
+                err.code, err.message
+            ));
         }
-        // Ensure object
-        if !meta.is_object() {
-            meta = serde_json::json!({});
-        }
-        let obj = meta.as_object_mut().unwrap();
-
-        if is_v2
-            || base.is_none()
-            || obj
-                .get("domain_registry")
-                .and_then(|r| r.get("domains"))
-                .and_then(|d| d.as_array())
-                .map(|a| a.iter().any(|v| v.is_object()))
-                .unwrap_or(false)
-        {
-            // v2 path: preserve entries, add new slugs.
-            let mut entries = registry_domain_entries(&existing_meta);
-            // add missing slugs
-            for slug in &wanted_slugs {
-                if !entries
-                    .iter()
-                    .any(|e| e.get("slug").and_then(|s| s.as_str()) == Some(slug.as_str()))
-                {
-                    entries.push(serde_json::json!({
-                        "slug": slug,
-                        "parent": serde_json::Value::Null,
-                        "aliases": [],
-                        "concept_iri": serde_json::Value::Null,
-                    }));
-                }
-            }
-            // sort entries by slug
-            entries.sort_by(|a, b| {
-                let sa = a.get("slug").and_then(|v| v.as_str()).unwrap_or("");
-                let sb = b.get("slug").and_then(|v| v.as_str()).unwrap_or("");
-                sa.cmp(sb)
-            });
-            let v2meta = registry_metadata_v2(&entries);
-            // merge v2meta.domain_registry into meta, preserving other keys
-            if let Some(dr) = v2meta.get("domain_registry").cloned() {
-                obj.insert("domain_registry".to_string(), dr);
-            }
-            obj.insert("eligibility".to_string(), serde_json::json!("private"));
-        } else {
-            // v1 path
-            let v1meta = registry_metadata(&wanted_slugs);
-            if let Some(dr) = v1meta.get("domain_registry").cloned() {
-                obj.insert("domain_registry".to_string(), dr);
-            }
-            obj.insert("eligibility".to_string(), serde_json::json!("private"));
-        }
-
-        let payload = MemoryPayload {
-            content: registry_content(namespace),
-            user_id: "system".to_string(),
-            memory_type: "fact".to_string(),
-            agent_name: None,
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: meta,
-        };
         // vector reuse if existing
         let vec_to_use = base
             .as_ref()
@@ -730,8 +899,8 @@ pub(crate) async fn write_registry_locked(
 /// The number of domains the cache holds (0 when the row is absent). Task 7's
 /// `single_domain_bypasses` counter reads this.
 pub async fn registry_domain_count(store: &Arc<dyn VectorStore>, namespace: &str) -> usize {
-    match store.get(namespace, &registry_row_id(namespace)).await {
-        Ok(Some((_, payload))) => registry_domains(&payload.metadata).len(),
+    match find_stored_registry_row(store.as_ref(), namespace).await {
+        Ok(Some((_, _, payload))) => registry_domains(&payload.metadata).len(),
         Ok(None) => 0,
         Err(e) => {
             tracing::warn!("registry_domain_count failed for '{namespace}': {e}");
@@ -751,10 +920,11 @@ async fn read_domains(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
 ) -> Result<Vec<String>, String> {
-    match store.get(namespace, &registry_row_id(namespace)).await {
-        Ok(Some((_, payload))) => Ok(registry_domains(&payload.metadata)),
+    let now_ts = chrono::Utc::now().timestamp();
+    match find_active_registry_row(store.as_ref(), namespace, now_ts).await {
+        Ok(Some((_, _, payload))) => Ok(registry_domains(&payload.metadata)),
         Ok(None) => Ok(Vec::new()),
-        Err(e) => Err(format!("the registry row could not be read: {}", e)),
+        Err(e) => Err(registry_error_message(namespace, &e)),
     }
 }
 
@@ -772,7 +942,7 @@ async fn derived_domains(
     })?;
     let domains: Vec<String> = rows
         .iter()
-        .filter(|row| !is_registry_row(&row.payload.metadata))
+        .filter(|row| !is_registry_row_payload(&row.id, namespace, &row.payload))
         .flat_map(|row| crate::domain::domain_keys(&row.payload.metadata))
         .collect();
     Ok(sorted_unique(domains))
@@ -895,33 +1065,38 @@ async fn cache_project_root_locked(
     namespace: &str,
     project_root: &str,
 ) -> bool {
-    let registry_id = registry_row_id(namespace);
-    let (vector, mut payload) = match store.get(namespace, &registry_id).await {
-        Ok(Some(found)) => found,
-        _ => {
-            let Some(emb) = emb else { return false };
-            let content = registry_content(namespace);
-            let vector = match emb.embed(&content).await {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!("cache_project_root embed failed for '{namespace}': {e}");
-                    return false;
-                }
-            };
-            (
-                vector,
-                MemoryPayload {
-                    content,
-                    user_id: "system".to_string(),
-                    memory_type: "fact".to_string(),
-                    agent_name: None,
-                    location: String::new(),
-                    location_lines: String::new(),
-                    metadata: registry_metadata(&[]),
-                },
-            )
-        }
-    };
+    let (registry_id, vector, mut payload) =
+        match find_stored_registry_row(store.as_ref(), namespace).await {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                let Some(emb) = emb else { return false };
+                let content = registry_content(namespace);
+                let vector = match emb.embed(&content).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::warn!("cache_project_root embed failed for '{namespace}': {e}");
+                        return false;
+                    }
+                };
+                (
+                    registry_row_id(namespace),
+                    vector,
+                    MemoryPayload {
+                        content,
+                        user_id: "system".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: registry_metadata(&[]),
+                    },
+                )
+            }
+            Err(e) => {
+                tracing::warn!("registry row read failed for '{namespace}': {e}");
+                return false;
+            }
+        };
     if let Some(obj) = payload.metadata.as_object_mut() {
         obj.insert(
             "project_root".to_string(),
@@ -944,15 +1119,15 @@ pub async fn write_doctor_state(
     doctor_state: Value,
 ) {
     let _guard = REGISTRY_ROW_LOCK.lock().await;
-    let registry_id = registry_row_id(namespace);
-    let (vector, mut payload) = match store.get(namespace, &registry_id).await {
-        Ok(Some(found)) => found,
-        Ok(None) => return,
-        Err(e) => {
-            tracing::warn!("registry row read failed for '{namespace}': {e}");
-            return;
-        }
-    };
+    let (registry_id, vector, mut payload) =
+        match find_stored_registry_row(store.as_ref(), namespace).await {
+            Ok(Some(found)) => found,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!("registry row read failed for '{namespace}': {e}");
+                return;
+            }
+        };
     if let Some(obj) = payload.metadata.as_object_mut() {
         obj.insert("doctor_state".to_string(), doctor_state);
     }
@@ -971,15 +1146,15 @@ pub async fn merge_doctor_state_fields(
     fields: serde_json::Map<String, Value>,
 ) -> Option<Value> {
     let _guard = REGISTRY_ROW_LOCK.lock().await;
-    let registry_id = registry_row_id(namespace);
-    let (vector, mut payload) = match store.get(namespace, &registry_id).await {
-        Ok(Some(found)) => found,
-        Ok(None) => return None,
-        Err(e) => {
-            tracing::warn!("registry row read failed for '{namespace}': {e}");
-            return None;
-        }
-    };
+    let (registry_id, vector, mut payload) =
+        match find_stored_registry_row(store.as_ref(), namespace).await {
+            Ok(Some(found)) => found,
+            Ok(None) => return None,
+            Err(e) => {
+                tracing::warn!("registry row read failed for '{namespace}': {e}");
+                return None;
+            }
+        };
     let previous = payload
         .metadata
         .get("doctor_state")
@@ -999,9 +1174,11 @@ pub async fn merge_doctor_state_fields(
     Some(previous)
 }
 
-/// The `project_root` cached on the namespace's registry row by
-/// [`cache_project_root`]. A missing row or field is `Ok(None)`; a failed
-/// store read is an error, so a caller can tell "no root" from "unknown".
+/// The `project_root` cached on the namespace's active registry row by
+/// [`cache_project_root`]. A missing/inactive row or field is `Ok(None)`; a
+/// failed or ambiguous store read is an error, so a caller can tell "no root"
+/// from "unknown". Uses the active registry lookup so an archived canonical
+/// row does not win over an active relocated/marked row (P2-1).
 pub async fn cached_project_root(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -1009,25 +1186,20 @@ pub async fn cached_project_root(
     #[cfg(test)]
     crate::server::context_plan_benchmark_instrumentation::record_registry_root_read();
 
-    Ok(
-        match store
-            .get(namespace, &registry_row_id(namespace))
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "failed to read cached project_root for namespace '{namespace}': {e}"
-                )
-            })? {
-            Some((_, payload)) if is_registry_row(&payload.metadata) => payload
-                .metadata
-                .get("project_root")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            _ => None,
-        },
-    )
+    let now_ts = chrono::Utc::now().timestamp();
+    match find_active_registry_row(store.as_ref(), namespace, now_ts)
+        .await
+        .map_err(|e| sanitize_registry_error(namespace, e))?
+    {
+        Some((_, _, payload)) => Ok(payload
+            .metadata
+            .get("project_root")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)),
+        None => Ok(None),
+    }
 }
 
 static ENRICHMENT_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -1042,30 +1214,31 @@ pub async fn enrichment_start(
     let _guard = ENRICHMENT_MUTEX.lock().await;
     // Lock order: enrichment first, then the row lock; never the reverse.
     let _row_guard = REGISTRY_ROW_LOCK.lock().await;
-    let registry_id = registry_row_id(namespace);
-    let (vector, mut payload) = match store.get(namespace, &registry_id).await {
-        Ok(Some(found)) => found,
-        Ok(None) => {
-            let Some(emb) = emb else {
-                return Err("registry row missing and no embedder provided".to_string());
-            };
-            let content = registry_content(namespace);
-            let vector = emb.embed(&content).await.map_err(|e| e.to_string())?;
-            (
-                vector,
-                MemoryPayload {
-                    content,
-                    user_id: "system".to_string(),
-                    memory_type: "fact".to_string(),
-                    agent_name: None,
-                    location: String::new(),
-                    location_lines: String::new(),
-                    metadata: registry_metadata(&[]),
-                },
-            )
-        }
-        Err(e) => return Err(e.to_string()),
-    };
+    let (registry_id, vector, mut payload) =
+        match find_stored_registry_row(store.as_ref(), namespace).await {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                let Some(emb) = emb else {
+                    return Err("registry row missing and no embedder provided".to_string());
+                };
+                let content = registry_content(namespace);
+                let vector = emb.embed(&content).await.map_err(|e| e.to_string())?;
+                (
+                    registry_row_id(namespace),
+                    vector,
+                    MemoryPayload {
+                        content,
+                        user_id: "system".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: registry_metadata(&[]),
+                    },
+                )
+            }
+            Err(e) => return Err(e.to_string()),
+        };
     let state = enrichment_state(&payload.metadata);
     let running = state.get("state").and_then(|v| v.as_str()) == Some("running");
     let lock_holder = state
@@ -1132,30 +1305,31 @@ pub async fn enrichment_commit(
     let _guard = ENRICHMENT_MUTEX.lock().await;
     // Lock order: enrichment first, then the row lock; never the reverse.
     let _row_guard = REGISTRY_ROW_LOCK.lock().await;
-    let registry_id = registry_row_id(namespace);
-    let (vector, mut payload) = match store.get(namespace, &registry_id).await {
-        Ok(Some(found)) => found,
-        Ok(None) => {
-            let Some(emb) = emb else {
-                return Err("registry row missing and no embedder provided".to_string());
-            };
-            let content = registry_content(namespace);
-            let vector = emb.embed(&content).await.map_err(|e| e.to_string())?;
-            (
-                vector,
-                MemoryPayload {
-                    content,
-                    user_id: "system".to_string(),
-                    memory_type: "fact".to_string(),
-                    agent_name: None,
-                    location: String::new(),
-                    location_lines: String::new(),
-                    metadata: registry_metadata(&[]),
-                },
-            )
-        }
-        Err(e) => return Err(e.to_string()),
-    };
+    let (registry_id, vector, mut payload) =
+        match find_stored_registry_row(store.as_ref(), namespace).await {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                let Some(emb) = emb else {
+                    return Err("registry row missing and no embedder provided".to_string());
+                };
+                let content = registry_content(namespace);
+                let vector = emb.embed(&content).await.map_err(|e| e.to_string())?;
+                (
+                    registry_row_id(namespace),
+                    vector,
+                    MemoryPayload {
+                        content,
+                        user_id: "system".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: registry_metadata(&[]),
+                    },
+                )
+            }
+            Err(e) => return Err(e.to_string()),
+        };
     let telemetry = normalize_telemetry(telemetry);
     let watermark = normalize_watermark(watermark);
     let state = enrichment_state_record("done", watermark, None, None, Vec::new(), telemetry);
@@ -1194,30 +1368,31 @@ pub async fn enrichment_fail_owned(
     let _guard = ENRICHMENT_MUTEX.lock().await;
     // Lock order: enrichment first, then the row lock; never the reverse.
     let _row_guard = REGISTRY_ROW_LOCK.lock().await;
-    let registry_id = registry_row_id(namespace);
-    let (vector, mut payload) = match store.get(namespace, &registry_id).await {
-        Ok(Some(found)) => found,
-        Ok(None) => {
-            let Some(emb) = emb else {
-                return Err("registry row missing and no embedder provided".to_string());
-            };
-            let content = registry_content(namespace);
-            let vector = emb.embed(&content).await.map_err(|e| e.to_string())?;
-            (
-                vector,
-                MemoryPayload {
-                    content,
-                    user_id: "system".to_string(),
-                    memory_type: "fact".to_string(),
-                    agent_name: None,
-                    location: String::new(),
-                    location_lines: String::new(),
-                    metadata: registry_metadata(&[]),
-                },
-            )
-        }
-        Err(e) => return Err(e.to_string()),
-    };
+    let (registry_id, vector, mut payload) =
+        match find_stored_registry_row(store.as_ref(), namespace).await {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                let Some(emb) = emb else {
+                    return Err("registry row missing and no embedder provided".to_string());
+                };
+                let content = registry_content(namespace);
+                let vector = emb.embed(&content).await.map_err(|e| e.to_string())?;
+                (
+                    registry_row_id(namespace),
+                    vector,
+                    MemoryPayload {
+                        content,
+                        user_id: "system".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: registry_metadata(&[]),
+                    },
+                )
+            }
+            Err(e) => return Err(e.to_string()),
+        };
     let mut state = enrichment_state(&payload.metadata);
     if let Some(holder) = holder {
         if state.get("lock_holder").and_then(|v| v.as_str()) != Some(holder) {
@@ -1408,6 +1583,39 @@ pub fn enrichment_state_record(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn registry_error_classification_survives_wrappers() {
+        let base = anyhow::Error::new(AmbiguousRegistryRows {
+            namespace: "ns".to_string(),
+            ids: vec!["a".to_string(), "b".to_string()],
+        });
+        let wrapped = base.context("outer").context("inner");
+        assert!(is_ambiguous_registry_error(&wrapped));
+        assert_eq!(registry_error_code(&wrapped), "AMBIGUOUS_REGISTRY_ROWS");
+        let msg = registry_error_message("ns", &wrapped);
+        assert!(msg.contains("AMBIGUOUS_REGISTRY_ROWS"));
+        assert!(!msg.contains("outer"));
+        assert!(!msg.contains("a, b"));
+
+        let other = anyhow::anyhow!("db exploded SECRET_RAW_DETAIL");
+        let wrapped_other = other.context("wrapper");
+        assert!(!is_ambiguous_registry_error(&wrapped_other));
+        assert_eq!(registry_error_code(&wrapped_other), "STORE_ERROR");
+        let msg2 = registry_error_message("ns", &wrapped_other);
+        assert_eq!(
+            msg2,
+            "STORE_ERROR: registry row unreadable for namespace 'ns'"
+        );
+        assert!(!msg2.contains("SECRET_RAW_DETAIL"));
+        assert!(!msg2.contains("db exploded"));
+
+        let sanitized = sanitize_registry_error("ns", anyhow::anyhow!("SECRET").context("x"));
+        assert_eq!(
+            sanitized.to_string(),
+            "STORE_ERROR: registry row unreadable for namespace 'ns'"
+        );
+    }
 
     fn write_marker(dir: &std::path::Path, ns: &str) {
         std::fs::create_dir_all(dir.join(".NeuroStrata")).unwrap();
@@ -1672,6 +1880,13 @@ pub(crate) mod tests {
         ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
             self.inner.list(ns, u, mt).await
         }
+        async fn list_marked_registry_rows(
+            &self,
+            namespace: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            self.inner.list_marked_registry_rows(namespace, limit).await
+        }
         async fn get(
             &self,
             ns: &str,
@@ -1744,6 +1959,48 @@ pub(crate) mod tests {
                 "round {i}: the domain registry"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn write_registry_refuses_an_invalid_registry_shacl_document() {
+        use crate::guard::testkit::{MockStore, StubEmbedder};
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let namespace = "example-project";
+        let registry_id = registry_row_id(namespace);
+        let mut metadata = registry_metadata(&["auth".to_string()]);
+        metadata.as_object_mut().unwrap().insert(
+            "shacl_shapes".to_string(),
+            serde_json::json!("not turtle @@@"),
+        );
+        store
+            .upsert(
+                namespace,
+                &registry_id,
+                vec![0.0; 4],
+                MemoryPayload {
+                    content: registry_content(namespace),
+                    user_id: "system".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata,
+                },
+            )
+            .await
+            .unwrap();
+
+        let warning = write_registry(&store, &emb, namespace, &["beta".to_string()])
+            .await
+            .expect("an invalid SHACL document must be reported, not written");
+        assert!(warning.contains("INVALID_ONTOLOGY_SYNTAX"), "{warning}");
+        let (_, payload) = store.get(namespace, &registry_id).await.unwrap().unwrap();
+        assert_eq!(
+            registry_domains(&payload.metadata),
+            vec!["auth".to_string()],
+            "the refused write must not mutate the registry row"
+        );
     }
 
     #[tokio::test]
@@ -1937,6 +2194,127 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn registry_caches_follow_a_relocated_registry_row() {
+        use crate::guard::testkit::{MockStore, StubEmbedder};
+        use crate::traits::VectorStore;
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let namespace = "example-project";
+        let canonical_id = registry_row_id(namespace);
+        let relocated_id = registry_row_id("elsewhere");
+        let mut metadata = registry_metadata(&["auth".to_string()]);
+        metadata["project_root"] = serde_json::json!("/work/old");
+        store
+            .upsert(
+                namespace,
+                &relocated_id,
+                vec![0.0; 4],
+                MemoryPayload {
+                    content: registry_content(namespace),
+                    user_id: "system".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata,
+                },
+            )
+            .await
+            .expect("seed relocated registry row");
+
+        assert_eq!(
+            cached_project_root(&store, namespace)
+                .await
+                .expect("cached root"),
+            Some("/work/old".to_string())
+        );
+        assert_eq!(registry_domain_count(&store, namespace).await, 1);
+        assert_eq!(
+            read_domains(&store, namespace).await.expect("read domains"),
+            vec!["auth".to_string()]
+        );
+        assert!(
+            cache_project_root(&store, Some(&emb), namespace, "/work/new").await,
+            "cache_project_root updates the relocated row"
+        );
+        write_doctor_state(&store, namespace, serde_json::json!({"session_counter": 1})).await;
+        let (_, relocated) = store
+            .get(namespace, &relocated_id)
+            .await
+            .expect("read relocated row")
+            .expect("relocated row present");
+        assert_eq!(relocated.metadata["project_root"], json!("/work/new"));
+        assert_eq!(
+            relocated.metadata["doctor_state"]["session_counter"],
+            json!(1)
+        );
+        assert!(
+            store
+                .get(namespace, &canonical_id)
+                .await
+                .expect("read canonical id")
+                .is_none(),
+            "no duplicate canonical registry row was seeded"
+        );
+
+        assert_eq!(
+            write_registry(&store, &emb, namespace, &["beta".to_string()]).await,
+            None,
+            "write_registry merges into the relocated row"
+        );
+        let (_, relocated) = store
+            .get(namespace, &relocated_id)
+            .await
+            .expect("read relocated row after domain write")
+            .expect("relocated row still present");
+        assert_eq!(
+            registry_domains(&relocated.metadata),
+            vec!["auth".to_string(), "beta".to_string()]
+        );
+        assert!(
+            store
+                .get(namespace, &canonical_id)
+                .await
+                .expect("read canonical id after write")
+                .is_none(),
+            "writing domains does not seed a duplicate canonical row"
+        );
+    }
+
+    #[test]
+    fn canonical_id_alone_is_not_a_registry_row() {
+        let row = |content: &str, metadata: Value| MemoryPayload {
+            content: content.to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        let namespace = "ns";
+        let canonical_id = registry_row_id(namespace);
+        assert!(is_registry_row_payload(
+            &canonical_id,
+            namespace,
+            &row(&registry_content(namespace), serde_json::json!({}))
+        ));
+        assert!(!is_registry_row_payload(
+            &canonical_id,
+            namespace,
+            &row("unrelated row", serde_json::json!({}))
+        ));
+        assert!(is_registry_row_payload(
+            "relocated-id",
+            namespace,
+            &row("relocated", registry_metadata(&[]))
+        ));
+    }
+
+    #[tokio::test]
     async fn cached_project_root_propagates_store_read_error() {
         use crate::guard::testkit::MockStore;
         use crate::traits::{AsAny, UpsertReport, VectorStore};
@@ -2045,7 +2423,10 @@ pub(crate) mod tests {
         let err = cached_project_root(&store, "ns")
             .await
             .expect_err("store read must fail closed");
-        assert!(err.to_string().contains("boom-read"));
+        // The raw store detail is classified and stripped, never leaked.
+        assert!(err.to_string().contains("STORE_ERROR"));
+        assert!(err.to_string().contains("'ns'"));
+        assert!(!err.to_string().contains("boom-read"));
     }
 
     // --- F15 (neurostrata-hs23) Domain DAG and aliases ---
@@ -2291,5 +2672,723 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(res3["acquired"], true);
+    }
+
+    fn reg_payload(ns: &str, meta: serde_json::Value) -> MemoryPayload {
+        MemoryPayload {
+            content: registry_content(ns),
+            user_id: "system".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: meta,
+        }
+    }
+
+    fn reg_meta_v1(slugs: &[&str]) -> serde_json::Value {
+        registry_metadata(&slugs.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn select_registry_row_active_vs_stored_and_ambiguity() {
+        let ns = "ns-reg-sel";
+        let cid = registry_row_id(ns);
+        let now = 1_800_000_000i64;
+        let canonical = reg_payload(ns, reg_meta_v1(&["a"]));
+        // Active canonical wins and requires strict shape + active.
+        let got = select_registry_row(
+            ns,
+            &cid,
+            vec![
+                ("z-marked".to_string(), {
+                    let mut p = canonical.clone();
+                    p.metadata["domain_registry"] =
+                        serde_json::json!({"version":2,"domains":["a"]});
+                    p
+                }),
+                (cid.clone(), canonical.clone()),
+            ],
+            RegistryLookupMode::Active { now_ts: now },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(got.0, cid);
+
+        // Active rejects malformed/inactive canonical and falls back to single marked active row.
+        let mut inactive = canonical.clone();
+        inactive.metadata["archived"] = serde_json::json!(true);
+        let marked = reg_payload(ns, reg_meta_v1(&["b"]));
+        let got = select_registry_row(
+            ns,
+            &cid,
+            vec![
+                (cid.clone(), inactive.clone()),
+                ("m1".to_string(), marked.clone()),
+            ],
+            RegistryLookupMode::Active { now_ts: now },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(got.0, "m1");
+
+        // A qualifying canonical row wins even when two marked rows would
+        // otherwise be ambiguous: canonical identity is not a tie to break.
+        for mode in [
+            RegistryLookupMode::Active { now_ts: now },
+            RegistryLookupMode::Stored,
+        ] {
+            let got = select_registry_row(
+                ns,
+                &cid,
+                vec![
+                    ("a-row".to_string(), marked.clone()),
+                    (cid.clone(), canonical.clone()),
+                    ("z-row".to_string(), marked.clone()),
+                ],
+                mode,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(got.0, cid, "{mode:?}");
+        }
+
+        // Unmarked arbitrary canonical content is not active-authority eligible,
+        // but stored lookup accepts canonical regardless of shape/activity.
+        let mut unmarked_arbitrary = canonical.clone();
+        unmarked_arbitrary.content = "other".to_string();
+        unmarked_arbitrary.metadata = serde_json::json!({"note":"no domain_registry"});
+        let got = select_registry_row(
+            ns,
+            &cid,
+            vec![(cid.clone(), unmarked_arbitrary.clone())],
+            RegistryLookupMode::Active { now_ts: now },
+        )
+        .unwrap();
+        assert!(got.is_none());
+
+        // Stored canonical accepted regardless shape/activity.
+        let got = select_registry_row(
+            ns,
+            &cid,
+            vec![(cid.clone(), unmarked_arbitrary.clone())],
+            RegistryLookupMode::Stored,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(got.0, cid);
+        assert_eq!(got.1.content, "other");
+
+        let mut retired = canonical.clone();
+        retired.metadata["valid_to"] = serde_json::json!(now - 10);
+        let got = select_registry_row(
+            ns,
+            &cid,
+            vec![(cid.clone(), retired.clone())],
+            RegistryLookupMode::Stored,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(got.0, cid);
+
+        // Stored finds inactive marked relocated row.
+        let mut inactive_marked = marked.clone();
+        inactive_marked.metadata["archived"] = serde_json::json!(true);
+        let got = select_registry_row(
+            ns,
+            &cid,
+            vec![("relocated".to_string(), inactive_marked.clone())],
+            RegistryLookupMode::Stored,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(got.0, "relocated");
+
+        // Ambiguity: >1 qualified noncanonical rows, no qualifying canonical.
+        let err = select_registry_row(
+            ns,
+            &cid,
+            vec![
+                ("z-row".to_string(), marked.clone()),
+                ("a-row".to_string(), marked.clone()),
+                ("a-row".to_string(), marked.clone()),
+            ],
+            RegistryLookupMode::Stored,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            "ambiguous registry rows for namespace 'ns-reg-sel': multiple candidates (a-row, z-row)"
+        );
+
+        // Active ambiguity also errors with sorted ids.
+        let err = select_registry_row(
+            ns,
+            &cid,
+            vec![
+                (cid.clone(), inactive.clone()),
+                ("z-row".to_string(), marked.clone()),
+                ("a-row".to_string(), marked.clone()),
+            ],
+            RegistryLookupMode::Active { now_ts: now },
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            "ambiguous registry rows for namespace 'ns-reg-sel': multiple candidates (a-row, z-row)"
+        );
+    }
+
+    #[tokio::test]
+    async fn marked_row_limit_keeps_headroom_for_the_canonical_row() {
+        // Ladybug lists `max(limit+1, 2)` rows because the canonical row is part
+        // of the marked set and can consume a slot. The test store must not
+        // truncate to `limit`, or it silently resolves an ambiguity production
+        // refuses: canonical inactive + two marked rows is ambiguous.
+        use crate::guard::testkit::MockStore;
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let ns = "ns-marked-limit";
+        let now = 1_800_000_000i64;
+        let cid = registry_row_id(ns);
+        let mut inactive_canonical = reg_payload(ns, reg_meta_v1(&["a"]));
+        inactive_canonical.metadata["archived"] = serde_json::json!(true);
+        store
+            .upsert(ns, &cid, vec![0.0; 4], inactive_canonical)
+            .await
+            .unwrap();
+        for id in ["z-row-a", "z-row-b"] {
+            store
+                .upsert(ns, id, vec![0.0; 4], reg_payload(ns, reg_meta_v1(&["b"])))
+                .await
+                .unwrap();
+        }
+        let err = find_active_registry_row(store.as_ref(), ns, now)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ambiguous registry rows"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn check_domain_governs_by_the_active_row_not_the_stored_canonical() {
+        // Disagreement shape: the stored canonical is archived and says
+        // `beta`; the active relocated row says `alpha`. Active authority
+        // governs, so alpha is registered and beta is not.
+        use crate::guard::testkit::MockStore;
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let ns = "ns-check-domain-active";
+        let cid = registry_row_id(ns);
+        let mut canonical = reg_payload(ns, reg_meta_v1(&["beta"]));
+        canonical.metadata["archived"] = serde_json::json!(true);
+        store
+            .upsert(ns, &cid, vec![0.0; 4], canonical)
+            .await
+            .unwrap();
+        store
+            .upsert(
+                ns,
+                "relocated-reg",
+                vec![0.0; 4],
+                reg_payload(ns, reg_meta_v1(&["alpha"])),
+            )
+            .await
+            .unwrap();
+        check_domain(&store, ns, &serde_json::json!("alpha"), false)
+            .await
+            .unwrap();
+        let err = check_domain(&store, ns, &serde_json::json!("beta"), false)
+            .await
+            .err()
+            .expect("beta is not registered");
+        assert!(err.contains("domain 'beta' is not registered"), "{err}");
+    }
+
+    #[test]
+    fn index_row_is_inactive_shared_shape_cases() {
+        let now = 1_800_000_000i64;
+        assert!(index_row_is_inactive(
+            &serde_json::json!({"archived": true}),
+            now
+        ));
+        assert!(index_row_is_inactive(
+            &serde_json::json!({"archived": 1}),
+            now
+        ));
+        // String "true" is treated as archived (fail-closed) for parity with explicit retirement markers.
+        assert!(index_row_is_inactive(
+            &serde_json::json!({"archived": "true"}),
+            now
+        ));
+
+        assert!(index_row_is_inactive(
+            &serde_json::json!({"valid_to": now - 1}),
+            now
+        ));
+        assert!(index_row_is_inactive(
+            &serde_json::json!({"valid_to": now as f64 - 1.0}),
+            now
+        ));
+        let past_rfc3339 = chrono::DateTime::<chrono::Utc>::from_timestamp(now - 10, 0)
+            .unwrap()
+            .to_rfc3339();
+        let future_rfc3339 = chrono::DateTime::<chrono::Utc>::from_timestamp(now + 10, 0)
+            .unwrap()
+            .to_rfc3339();
+        assert!(index_row_is_inactive(
+            &serde_json::json!({"valid_to": past_rfc3339}),
+            now
+        ));
+        assert!(!index_row_is_inactive(
+            &serde_json::json!({"valid_to": future_rfc3339}),
+            now
+        ));
+        assert!(index_row_is_inactive(
+            &serde_json::json!({"valid_to": 0}),
+            now
+        ));
+        assert!(index_row_is_inactive(
+            &serde_json::json!({"valid_to": "not-a-time"}),
+            now
+        ));
+        assert!(!index_row_is_inactive(
+            &serde_json::json!({"valid_to": null}),
+            now
+        ));
+        assert!(!index_row_is_inactive(&serde_json::json!({}), now));
+
+        assert!(index_row_is_inactive(
+            &serde_json::json!({"mesh": {"conflict": true}}),
+            now
+        ));
+        assert!(!index_row_is_inactive(
+            &serde_json::json!({"mesh": {"conflict": false}}),
+            now
+        ));
+    }
+
+    #[test]
+    fn build_merged_registry_payload_preserves_existing_fields_and_markers() {
+        let ns = "ns-merge";
+        let existing = MemoryPayload {
+            content: "legacy content".to_string(),
+            user_id: "u1".to_string(),
+            memory_type: "ontology".to_string(),
+            agent_name: Some("agent-x".to_string()),
+            location: "loc".to_string(),
+            location_lines: "1-2".to_string(),
+            metadata: serde_json::json!({
+                "domain_registry": {"version": 2, "domains": [{"slug":"a","parent":null,"aliases":[],"concept_iri":null}]},
+                "archived": true,
+                "valid_to": 123,
+                "superseded_by": "newer",
+                "custom": {"keep": true}
+            }),
+        };
+        let out = build_merged_registry_payload(ns, Some(&existing), &["b".to_string()]);
+        assert_eq!(out.content, "legacy content");
+        assert_eq!(out.user_id, "u1");
+        assert_eq!(out.memory_type, "ontology");
+        assert_eq!(out.agent_name.as_deref(), Some("agent-x"));
+        assert_eq!(out.location, "loc");
+        assert_eq!(out.location_lines, "1-2");
+        assert_eq!(out.metadata.get("archived"), Some(&serde_json::json!(true)));
+        assert_eq!(out.metadata.get("valid_to"), Some(&serde_json::json!(123)));
+        assert_eq!(
+            out.metadata.get("superseded_by"),
+            Some(&serde_json::json!("newer"))
+        );
+        assert_eq!(
+            out.metadata.get("custom"),
+            Some(&serde_json::json!({"keep": true}))
+        );
+        let slugs: Vec<String> = registry_domain_entries(&out.metadata)
+            .iter()
+            .filter_map(|e| e.get("slug").and_then(|s| s.as_str()).map(str::to_string))
+            .collect();
+        assert_eq!(slugs, vec!["a".to_string(), "b".to_string()]);
+
+        let fresh = build_merged_registry_payload(ns, None, &["z".to_string()]);
+        assert_eq!(fresh.content, registry_content(ns));
+        assert_eq!(fresh.user_id, "system");
+        assert_eq!(fresh.memory_type, "fact");
+        assert_eq!(
+            fresh.metadata["domain_registry"]["version"],
+            serde_json::json!(2)
+        );
+        assert_eq!(
+            fresh.metadata["domain_registry"]["domains"],
+            serde_json::json!([{
+                "slug": "z",
+                "parent": null,
+                "aliases": [],
+                "concept_iri": null,
+            }])
+        );
+    }
+
+    #[tokio::test]
+    async fn stored_lookup_finds_unmarked_inactive_and_conflicting_canonical() {
+        use crate::guard::testkit::MockStore;
+        use crate::traits::VectorStore;
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let ns = "ns-stored-canonical";
+        let cid = registry_row_id(ns);
+
+        let mut unmarked = reg_payload(ns, serde_json::json!({"note":"not-registry-shaped"}));
+        unmarked.content = "arbitrary".to_string();
+        store
+            .upsert(ns, &cid, vec![0.0; 4], unmarked.clone())
+            .await
+            .unwrap();
+        let got = find_stored_registry_row(store.as_ref(), ns)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.0, cid);
+        assert_eq!(got.2.content, "arbitrary");
+
+        let mut archived = reg_payload(ns, reg_meta_v1(&["a"]));
+        archived.metadata["archived"] = serde_json::json!(true);
+        store
+            .upsert(ns, &cid, vec![0.0; 4], archived)
+            .await
+            .unwrap();
+        let got = find_stored_registry_row(store.as_ref(), ns)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.0, cid);
+        assert_eq!(
+            got.2.metadata.get("archived"),
+            Some(&serde_json::json!(true))
+        );
+
+        let mut retired = reg_payload(ns, reg_meta_v1(&["a"]));
+        retired.metadata["valid_to"] = serde_json::json!(1);
+        store.upsert(ns, &cid, vec![0.0; 4], retired).await.unwrap();
+        let got = find_stored_registry_row(store.as_ref(), ns)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.0, cid);
+
+        let mut conflicting = reg_payload(ns, reg_meta_v1(&["a"]));
+        conflicting.metadata["mesh"] = serde_json::json!({"conflict": true});
+        store
+            .upsert(ns, &cid, vec![0.0; 4], conflicting)
+            .await
+            .unwrap();
+        let got = find_stored_registry_row(store.as_ref(), ns)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.0, cid);
+        assert!(crate::synaptic_mesh::conflict::is_conflicting_metadata(
+            &got.2.metadata
+        ));
+
+        // active authority rejects the conflicting/malformed canonical
+        let got = find_registry_row_in_mode(
+            store.as_ref(),
+            ns,
+            RegistryLookupMode::Active {
+                now_ts: chrono::Utc::now().timestamp(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(got.is_none());
+    }
+
+    #[tokio::test]
+    async fn stored_lookup_errors_on_multiple_marked_rows() {
+        use crate::guard::testkit::MockStore;
+        use crate::traits::VectorStore;
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let ns = "ns-ambig";
+        let p = reg_payload(ns, reg_meta_v1(&["a"]));
+        store
+            .upsert(ns, "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store.upsert(ns, "a-row", vec![0.0; 4], p).await.unwrap();
+        let err = find_stored_registry_row(store.as_ref(), ns)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(
+            "ambiguous registry rows for namespace 'ns-ambig': multiple candidates (a-row, z-row)"
+        ));
+    }
+
+    #[tokio::test]
+    async fn cached_project_root_prefers_active_relocated_over_inactive_canonical() {
+        use crate::guard::testkit::MockStore;
+        use crate::traits::VectorStore;
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let ns = "ns-root-canonical";
+        let cid = registry_row_id(ns);
+
+        // active canonical with valid shape is readable
+        let mut payload = reg_payload(ns, reg_meta_v1(&["a"]));
+        payload.metadata["project_root"] = serde_json::json!("/tmp/p1");
+        store.upsert(ns, &cid, vec![0.0; 4], payload).await.unwrap();
+        let got = cached_project_root(&store, ns).await.unwrap();
+        assert_eq!(got.as_deref(), Some("/tmp/p1"));
+
+        // inactive canonical must NOT win over active relocated marked row (P2-1)
+        let mut inactive = reg_payload(ns, reg_meta_v1(&["a"]));
+        inactive.metadata["project_root"] = serde_json::json!("/tmp/archived");
+        inactive.metadata["archived"] = serde_json::json!(true);
+        store
+            .upsert(ns, &cid, vec![0.0; 4], inactive)
+            .await
+            .unwrap();
+        let mut relocated = reg_payload(ns, reg_meta_v1(&["b"]));
+        relocated.metadata["project_root"] = serde_json::json!("/tmp/relocated");
+        store
+            .upsert(ns, "relocated-reg", vec![0.0; 4], relocated)
+            .await
+            .unwrap();
+        let got = cached_project_root(&store, ns).await.unwrap();
+        assert_eq!(got.as_deref(), Some("/tmp/relocated"));
+
+        // inactive canonical alone yields no authoritative scope root
+        store.delete(ns, "relocated-reg").await.unwrap();
+        let got = cached_project_root(&store, ns).await.unwrap();
+        assert_eq!(got, None);
+    }
+
+    #[tokio::test]
+    async fn write_registry_preserves_canonical_management_and_does_not_unmanage_p3b() {
+        // P3(b): strict catalog identity write path must not un-manage a canonical row.
+        // Pins same contract as write_registry_locked_preserves_payload_fields_and_inactive_markers_in_place.
+        use crate::guard::testkit::{MockStore, StubEmbedder};
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let ns = "p3b-ns";
+        let canonical = registry_row_id(ns);
+        let payload = MemoryPayload {
+            content: "Domain registry for p3b-ns".to_string(),
+            user_id: "system".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: "neurostrata://domain_registry/p3b-ns".to_string(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({
+                "domain_registry": {"version": 2, "domains": ["alpha"]},
+                "managed": true,
+                "custom": "keep"
+            }),
+        };
+        store
+            .upsert(ns, &canonical, vec![0.0; 4], payload)
+            .await
+            .unwrap();
+        let _ = write_registry(&store, &emb, ns, &["beta".to_string()]).await;
+        let (_rid, _rt, got) = find_stored_registry_row(store.as_ref(), ns)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            got.metadata.get("managed").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            got.metadata.get("custom").and_then(|v| v.as_str()),
+            Some("keep")
+        );
+        let domains = registry_domains(&got.metadata);
+        assert!(domains.contains(&"alpha".to_string()));
+        assert!(domains.contains(&"beta".to_string()));
+    }
+
+    #[tokio::test]
+    async fn concurrent_write_registry_is_serialized_no_lost_update_p3c() {
+        use crate::guard::testkit::{MockStore, StubEmbedder};
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let ns = "p3c-ns";
+        let s1 = store.clone();
+        let e1 = emb.clone();
+        let s2 = store.clone();
+        let e2 = emb.clone();
+        let (a, b) = tokio::join!(
+            async move { write_registry(&s1, &e1, ns, &["alpha".to_string()]).await },
+            async move { write_registry(&s2, &e2, ns, &["beta".to_string()]).await },
+        );
+        assert!(
+            a.is_none() && b.is_none(),
+            "writes should succeed: {a:?} {b:?}"
+        );
+        let (_rid, _rt, got) = find_stored_registry_row(store.as_ref(), ns)
+            .await
+            .unwrap()
+            .unwrap();
+        let domains = registry_domains(&got.metadata);
+        assert!(
+            domains.contains(&"alpha".to_string()),
+            "lost alpha: {domains:?}"
+        );
+        assert!(
+            domains.contains(&"beta".to_string()),
+            "lost beta: {domains:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_registry_locked_preserves_payload_fields_and_inactive_markers_in_place() {
+        use crate::guard::testkit::{MockStore, StubEmbedder};
+        use crate::traits::VectorStore;
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let emb: Arc<dyn crate::traits::Embedder> = Arc::new(StubEmbedder);
+        let ns = "ns-write-preserve";
+        let cid = registry_row_id(ns);
+        let existing = MemoryPayload {
+            content: "legacy".to_string(),
+            user_id: "user-7".to_string(),
+            memory_type: "ontology".to_string(),
+            agent_name: Some("agent-a".to_string()),
+            location: "some/path".to_string(),
+            location_lines: "10-20".to_string(),
+            metadata: serde_json::json!({
+                "domain_registry": {"version":2,"domains":[{"slug":"a","parent":null,"aliases":[],"concept_iri":null}]},
+                "archived": true,
+                "valid_to": 123,
+                "superseded_by": "old",
+                "custom": "keep"
+            }),
+        };
+        store
+            .upsert(ns, &cid, vec![1.0; 4], existing)
+            .await
+            .unwrap();
+        let err = write_registry_locked(&store, &emb, ns, &["b".to_string()]).await;
+        assert!(err.is_none(), "unexpected error: {:?}", err);
+        let (_v, landed) = store.get(ns, &cid).await.unwrap().unwrap();
+        assert_eq!(landed.content, "legacy");
+        assert_eq!(landed.user_id, "user-7");
+        assert_eq!(landed.memory_type, "ontology");
+        assert_eq!(landed.agent_name.as_deref(), Some("agent-a"));
+        assert_eq!(landed.location, "some/path");
+        assert_eq!(landed.location_lines, "10-20");
+        assert_eq!(
+            landed.metadata.get("archived"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            landed.metadata.get("valid_to"),
+            Some(&serde_json::json!(123))
+        );
+        assert_eq!(
+            landed.metadata.get("superseded_by"),
+            Some(&serde_json::json!("old"))
+        );
+        assert_eq!(
+            landed.metadata.get("custom"),
+            Some(&serde_json::json!("keep"))
+        );
+        let slugs = registry_domains(&landed.metadata);
+        assert!(slugs.contains(&"a".to_string()));
+        assert!(slugs.contains(&"b".to_string()));
+        // no duplicate canonical row created
+        let rows = store.list(ns, None, None).await.unwrap();
+        let reg_rows: Vec<_> = rows
+            .into_iter()
+            .filter(|r| is_registry_row(&r.payload.metadata) || r.id == cid)
+            .collect();
+        assert_eq!(reg_rows.len(), 1);
+        assert_eq!(reg_rows[0].id, cid);
+    }
+
+    #[tokio::test]
+    async fn write_registry_locked_updates_relocated_inactive_row_in_place() {
+        use crate::guard::testkit::{MockStore, StubEmbedder};
+        use crate::traits::VectorStore;
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let emb: Arc<dyn crate::traits::Embedder> = Arc::new(StubEmbedder);
+        let ns = "ns-write-relocated";
+        let relocated_id = "relocated-reg";
+        let existing = MemoryPayload {
+            content: "legacy".to_string(),
+            user_id: "user-9".to_string(),
+            memory_type: "ontology".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({
+                "domain_registry": {"version":1,"domains":["a"]},
+                "archived": true,
+                "kept": "yes"
+            }),
+        };
+        store
+            .upsert(ns, relocated_id, vec![1.0; 4], existing)
+            .await
+            .unwrap();
+        let err = write_registry_locked(&store, &emb, ns, &["b".to_string()]).await;
+        assert!(err.is_none(), "unexpected error: {:?}", err);
+        let (_v, landed) = store.get(ns, relocated_id).await.unwrap().unwrap();
+        assert_eq!(landed.content, "legacy");
+        assert_eq!(landed.user_id, "user-9");
+        assert_eq!(
+            landed.metadata.get("archived"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(landed.metadata.get("kept"), Some(&serde_json::json!("yes")));
+        let slugs = registry_domains(&landed.metadata);
+        assert!(slugs.contains(&"a".to_string()) && slugs.contains(&"b".to_string()));
+        // canonical row was not created as a duplicate
+        assert!(store.get(ns, &registry_row_id(ns)).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn doctor_state_writers_update_canonical_unmarked_and_archived_and_preserve() {
+        use crate::guard::testkit::MockStore;
+        use crate::traits::VectorStore;
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let ns = "ns-doctor-unmarked";
+        let cid = registry_row_id(ns);
+        let mut payload = reg_payload(ns, serde_json::json!({"archived": true, "custom":"keep"}));
+        payload.content = "arbitrary".to_string();
+        payload.user_id = "u".to_string();
+        payload.memory_type = "ontology".to_string();
+        store.upsert(ns, &cid, vec![0.0; 4], payload).await.unwrap();
+        write_doctor_state(&store, ns, serde_json::json!({"ok":true})).await;
+        let (_v, landed) = store.get(ns, &cid).await.unwrap().unwrap();
+        assert_eq!(landed.content, "arbitrary");
+        assert_eq!(landed.user_id, "u");
+        assert_eq!(landed.memory_type, "ontology");
+        assert_eq!(
+            landed.metadata.get("archived"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            landed.metadata.get("custom"),
+            Some(&serde_json::json!("keep"))
+        );
+        assert_eq!(
+            landed.metadata.get("doctor_state"),
+            Some(&serde_json::json!({"ok":true}))
+        );
+
+        let prev = merge_doctor_state_fields(
+            &store,
+            ns,
+            serde_json::Map::from_iter([("x".to_string(), serde_json::json!(1))]),
+        )
+        .await;
+        assert_eq!(prev, Some(serde_json::json!({"ok":true})));
+        let (_v, landed) = store.get(ns, &cid).await.unwrap().unwrap();
+        assert_eq!(
+            landed.metadata.get("doctor_state"),
+            Some(&serde_json::json!({"ok":true, "x":1}))
+        );
+        assert_eq!(
+            landed.metadata.get("archived"),
+            Some(&serde_json::json!(true))
+        );
     }
 }

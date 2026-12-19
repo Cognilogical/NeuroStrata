@@ -222,7 +222,7 @@ pub fn validate_node_provenance(target: &str, prov: &NodeProvenance) -> Vec<Prov
             message: "valid_to < valid_from".to_string(),
         });
     }
-    if prov.source.as_ref().map_or(false, |s| s.trim().is_empty()) {
+    if prov.source.as_ref().is_some_and(|s| s.trim().is_empty()) {
         warnings.push(ProvenanceWarning {
             target: target.to_string(),
             field: "source".to_string(),
@@ -244,7 +244,7 @@ pub fn validate_assertion_iri(iri: &str) -> bool {
     // Anchor by position so a namespace or ID named "memory" or "edge"
     // elsewhere in the IRI cannot confuse the validator.
     let parts: Vec<&str> = iri.split(':').collect();
-    if parts.get(0) != Some(&"urn")
+    if parts.first() != Some(&"urn")
         || parts.get(1) != Some(&"neurostrata")
         || parts.get(2) != Some(&"assertion")
     {
@@ -399,7 +399,7 @@ pub fn validate_epistemic_metadata(
     match explicit.as_deref() {
         Some(tier @ ("formal_verified" | "human_governed" | "empirical_verified")) => {
             let has_evidence = |needles: &[&str]| {
-                source.as_deref().map_or(false, |s| {
+                source.as_deref().is_some_and(|s| {
                     let lower = s.to_lowercase();
                     needles.iter().any(|needle| lower.contains(needle))
                 })
@@ -463,7 +463,7 @@ pub fn validate_epistemic_metadata(
 pub fn stale_after_parse(value: &Value, now: i64) -> Option<bool> {
     // A negative epoch is malformed, not "stale since 1970" — coercing it to
     // zero would make every corrupt row look expired.
-    let epoch = |secs: i64| (secs >= 0).then(|| secs < now);
+    let epoch = |secs: i64| (secs >= 0).then_some(secs < now);
     match value {
         Value::String(s) => {
             // Try RFC3339 first, then bare epoch-seconds string.
@@ -1263,13 +1263,13 @@ mod tests {
             object: Term::Literal(Literal::new_simple_literal("hello")),
             graph_name: GraphName::DefaultGraph,
         };
-        let res_t = serialize_rdf_star(&[q.clone()], "turtle-star", true);
+        let res_t = serialize_rdf_star(std::slice::from_ref(&q), "turtle-star", true);
         assert!(res_t.is_ok());
-        let res_n = serialize_rdf_star(&[q.clone()], "n-triples-star", true);
+        let res_n = serialize_rdf_star(std::slice::from_ref(&q), "n-triples-star", true);
         assert!(res_n.is_ok());
-        let res_trig = serialize_rdf_star(&[q.clone()], "trig-star", false);
+        let res_trig = serialize_rdf_star(std::slice::from_ref(&q), "trig-star", false);
         assert!(res_trig.is_ok());
-        let res_nq = serialize_rdf_star(&[q.clone()], "n-quads-star", false);
+        let res_nq = serialize_rdf_star(std::slice::from_ref(&q), "n-quads-star", false);
         assert!(res_nq.is_ok());
     }
 
