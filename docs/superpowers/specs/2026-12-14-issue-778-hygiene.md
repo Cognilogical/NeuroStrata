@@ -11,7 +11,7 @@
 Issue #778 consolidated the post-merge panel findings that were still present on
 main for a batch of merged PRs. This lane handles the task/docs hygiene rows from
 #742, #745, #754 and #763: documentation that no longer matches the shipped
-graph or the shipped reply shapes, one under-asserting test, and the
+graph or the shipped reply shapes, one under-asserting test, and the one
 "once per context" gap for related rulings (R5, tracked as
 `neurostrata-nng4`, closed in this lane).
 
