@@ -25010,7 +25010,10 @@ exit 0
         assert!(task["claim"]["ended"].is_null(), "{task}");
 
         let out = run_action(&store, call("apply", Some("ses_a"))).await;
-        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(
+            out["ok"], true,
+            "ACTION_TASK_HOLDER_GUARD_WITNESS: holder apply must succeed: {out}"
+        );
         assert_eq!(stored_task(&store, &id).await["status"], "blocked");
     }
 
