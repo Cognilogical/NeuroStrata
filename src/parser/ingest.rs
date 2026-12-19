@@ -2842,8 +2842,14 @@ pub async fn ingest_directory(
                         // the stamp fails, the CAS guard still fails closed on
                         // any mismatch with the captured pre-staging version.
                         let restore_version = vector_store
-                            .publication_version(namespace, &source_key)
+                            .active_generation_snapshot(namespace)
                             .await
+                            .ok()
+                            .and_then(|rows| {
+                                rows.into_iter()
+                                    .find(|(key, _, _)| key == &source_key)
+                                    .map(|(_, _, version)| version)
+                            })
                             .unwrap_or(prev_publication_version + 1);
                         match publish_for_ingest(
                             &vector_store,
@@ -6609,14 +6615,6 @@ use super::x;"#;
                 .await
         }
 
-        async fn publication_version(
-            &self,
-            namespace: &str,
-            source_key: &str,
-        ) -> anyhow::Result<u64> {
-            self.inner.publication_version(namespace, source_key).await
-        }
-
         async fn publish_generation_cas_versioned(
             &self,
             namespace: &str,
@@ -6864,14 +6862,6 @@ use super::x;"#;
                 .await
         }
 
-        async fn publication_version(
-            &self,
-            namespace: &str,
-            source_key: &str,
-        ) -> anyhow::Result<u64> {
-            self.inner.publication_version(namespace, source_key).await
-        }
-
         async fn publish_generation_cas_versioned(
             &self,
             namespace: &str,
@@ -7102,14 +7092,6 @@ use super::x;"#;
             self.inner
                 .publish_generation_cas(namespace, source_key, expected, target, pending)
                 .await
-        }
-
-        async fn publication_version(
-            &self,
-            namespace: &str,
-            source_key: &str,
-        ) -> anyhow::Result<u64> {
-            self.inner.publication_version(namespace, source_key).await
         }
 
         async fn publish_generation_cas_versioned(

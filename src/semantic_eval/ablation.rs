@@ -21,7 +21,7 @@ use crate::semantic_eval::metrics::{
     recall_at, relative_gain, summarize_arm, validate_arm_metrics, ArmMetrics, GateReport,
     QueryCategory, QueryMetrics, RelevanceLabel, RetrievalArm,
 };
-use crate::store::ladybug::{DomainQuery, SearchVisibility};
+
 use crate::store::LadybugStore;
 use crate::traits::{Embedder, MemoryPayload, SearchMode, VectorStore};
 
@@ -545,22 +545,18 @@ async fn search_arm(
     let vector = embedder.embed(&query.text).await?;
     let started = Instant::now();
     let outcome = store
-        .search_hybrid_with_domain(
-            NAMESPACE,
+        .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
+            namespace: NAMESPACE,
             vector,
-            TOP_K,
-            SearchVisibility {
-                include_tasks: false,
-                include_archived: false,
-            },
-            true,
-            DomainQuery {
-                domains: std::slice::from_ref(&query.domain),
-                query_text: Some(query.text.as_str()),
-                exact,
-                search_mode: SearchMode::Default,
-            },
-        )
+            limit: TOP_K,
+            include_tasks: false,
+            include_archived: false,
+            include_code_ast: true,
+            domains: std::slice::from_ref(&query.domain),
+            query_text: Some(query.text.as_str()),
+            exact,
+            search_mode: SearchMode::Default,
+        })
         .await?;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok((

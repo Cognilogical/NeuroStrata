@@ -1579,6 +1579,7 @@ pub fn enrichment_state_record(
         "telemetry": normalize_telemetry(telemetry),
     })
 }
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

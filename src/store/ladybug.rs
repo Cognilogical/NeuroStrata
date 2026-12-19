@@ -128,7 +128,7 @@ fn dot_product(query: &[f32], emb: &[f32]) -> Option<f32> {
     let mut acc = [0.0f32; 4];
     let (q_chunks, q_rest) = query.as_chunks::<4>();
     let (e_chunks, e_rest) = emb.as_chunks::<4>();
-    for (q, e) in q_chunks.iter().zip(e_chunks) {
+    for (q, e) in q_chunks.iter().zip(e_chunks.iter()) {
         acc[0] += q[0] * e[0];
         acc[1] += q[1] * e[1];
         acc[2] += q[2] * e[2];
@@ -186,23 +186,16 @@ fn finalize_prefilter(
     Some(scored.into_iter().collect())
 }
 
-/// Cached active-generation symbol ids for mention detection, per
-/// namespace. A generation counter is per namespace, so two namespaces can
-/// share a generation set; the namespace is part of the key.
-type MentionSymbolIds = Arc<
-    tokio::sync::RwLock<
-        std::collections::HashMap<String, (std::collections::HashSet<u64>, Arc<Vec<String>>)>,
-    >,
->;
-
-/// The query half of a [`search_inner`] call: the vector, the knobs that
-/// decide what may be returned, and the already-normalized domain keys.
-struct SearchRequest {
+/// Arguments for [`search_inner`], grouped so the shared routine stays within
+/// the argument-count lint without changing any caller's knobs.
+struct SearchInnerRequest<'a> {
+    namespace: &'a str,
     vector: Vec<f32>,
     limit: usize,
     include_tasks: bool,
     include_archived: bool,
     include_code_ast: bool,
+    /// Owned, already-normalized domain keys.
     domain_keys: HashSet<String>,
     query_text: Option<String>,
     exact: bool,
@@ -228,22 +221,13 @@ pub struct SearchPage {
     pub limit: usize,
 }
 
-/// The query-side knobs of a domain-expanded search: where to expand from,
-/// the text hybrid ranking fuses with, and how exact the match must be.
-pub struct DomainQuery<'a> {
-    pub domains: &'a [String],
-    pub query_text: Option<&'a str>,
-    pub exact: bool,
-    pub search_mode: crate::traits::SearchMode,
-}
-
 /// Internal search routine shared by `search`, `search_with_domain`, and `search_hybrid_with_domain`.
 async fn search_inner(
     store: &LadybugStore,
-    namespace: &str,
-    request: SearchRequest,
+    request: SearchInnerRequest<'_>,
 ) -> Result<DomainSearchOutcome> {
-    let SearchRequest {
+    let SearchInnerRequest {
+        namespace,
         vector,
         limit,
         include_tasks,
@@ -381,20 +365,16 @@ async fn search_inner(
                 let domain_vec: Vec<String> = domain_keys.iter().cloned().collect();
                 let lex_fetch = (limit.max(5) * 4).max(20);
                 if let Ok(tantivy_out) = store
-                    .search_tantivy_lexical_with_options(
-                        &namespace,
-                        q,
-                        lex_fetch,
-                        SearchVisibility {
-                            include_tasks,
-                            include_archived,
-                        },
-                        CallerScope {
-                            domains: &domain_vec,
-                            principal: "admin",
-                        },
+                    .search_tantivy_lexical_with_options(TantivyLexicalRequest {
+                        namespace: &namespace,
+                        query: q,
+                        limit: lex_fetch,
+                        include_tasks,
+                        include_archived,
+                        domains: &domain_vec,
+                        principal: "admin",
                         include_code_ast,
-                    )
+                    })
                     .await
                 {
                     hybrid_lexical_primaries = tantivy_out.results;
@@ -1834,6 +1814,42 @@ impl OpenProvenance {
     }
 }
 
+/// Active-generation symbol ids for mention detection, keyed by namespace.
+type MentionSymbolIdCache = std::sync::Arc<
+    tokio::sync::RwLock<
+        std::collections::HashMap<
+            String,
+            (std::collections::HashSet<u64>, std::sync::Arc<Vec<String>>),
+        >,
+    >,
+>;
+
+/// Arguments for the disk-backed Tantivy lexical search entry point.
+pub struct TantivyLexicalRequest<'a> {
+    pub namespace: &'a str,
+    pub query: &'a str,
+    pub limit: usize,
+    pub include_tasks: bool,
+    pub include_archived: bool,
+    pub domains: &'a [String],
+    pub principal: &'a str,
+    pub include_code_ast: bool,
+}
+
+/// Arguments for [`LadybugStore::search_hybrid_with_domain`].
+pub struct HybridDomainSearchRequest<'a> {
+    pub namespace: &'a str,
+    pub vector: Vec<f32>,
+    pub limit: usize,
+    pub include_tasks: bool,
+    pub include_archived: bool,
+    pub include_code_ast: bool,
+    pub domains: &'a [String],
+    pub query_text: Option<&'a str>,
+    pub exact: bool,
+    pub search_mode: crate::traits::SearchMode,
+}
+
 pub struct LadybugStore {
     local_path: PathBuf,
     /// Resolved byte-admission limit for the store (#414): a growing write
@@ -1878,7 +1894,10 @@ pub struct LadybugStore {
     ontology: Arc<arc_swap::ArcSwap<std::collections::BTreeMap<String, crate::rdf::OntologyIndex>>>,
     /// Per-namespace counterfactual scenario overlays (`neurostrata_scenario`).
     scenarios: Arc<crate::rdf::scenario::ScenarioRegistry>,
-    mention_symbol_ids: MentionSymbolIds,
+    /// Cached active-generation symbol ids for mention detection, per
+    /// namespace. A generation counter is per namespace, so two namespaces can
+    /// share a generation set; the namespace is part of the key.
+    mention_symbol_ids: MentionSymbolIdCache,
     /// Lazily built in-house lexical index, partitioned by namespace.
     lexical: Arc<std::sync::RwLock<crate::fts::LexicalIndex>>,
     /// Namespaces whose lexical partition is loaded. A namespace absent here is
@@ -2085,7 +2104,8 @@ impl Drop for TestCleanupDir {
 #[derive(Clone)]
 enum CachedStoreState {
     /// A sidecar exists on disk (written by us or a previous process):
-    /// its content is authoritative.
+    /// its content is authoritative. Boxed so the enum stays small: the
+    /// other variants carry no payload and this one is copied around a lot.
     Recorded(Box<crate::model_choice::StoreState>),
     /// No sidecar, and this process must not create a pristine one: the
     /// store predates the sidecar (or its sidecar is unreadable), so it
@@ -3943,6 +3963,7 @@ mod checkpoint_latch_tests {
     /// the latch wired into the status it reports `checkpoints_stopped` and a
     /// skip count that `checkpoint_failures` does not move for.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_skipped_checkpoint_counts_as_a_skip_not_a_failure() {
         use crate::traits::VectorStore;
         let _guard = counter_lock().await;
@@ -3992,6 +4013,7 @@ mod checkpoint_latch_tests {
     /// #211: a checkpoint that fits while the latch is set puts the engine's
     /// checkpointing back and clears the latch.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_successful_checkpoint_after_the_latch_reenables_the_engine() {
         use crate::traits::VectorStore;
         let _guard = counter_lock().await;
@@ -4053,6 +4075,7 @@ mod checkpoint_latch_tests {
     /// keeps the latch, disarms the probe, and the next checkpoint is skipped
     /// without touching the database.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_repeated_out_of_pool_failure_keeps_the_latch() {
         use crate::traits::VectorStore;
         let _guard = counter_lock().await;
@@ -4121,6 +4144,7 @@ mod checkpoint_latch_tests {
     /// #211: after the re-enable, a clean close checkpoints on the way out, so
     /// the next open has nothing to replay and does not call it unclean.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_clean_close_after_the_re_enable_leaves_no_write_ahead_log() {
         use crate::traits::VectorStore;
         let _guard = counter_lock().await;
@@ -5525,7 +5549,7 @@ pub struct ArmRequest<'a> {
 pub struct RecoveryArm {
     /// The arm's identity.
     pub id: RecoveryArmId,
-    /// The arm's operator-facing name. The census pins the order.
+    /// The arm's operator-facing name. Only the census test reads it.
     #[cfg(test)]
     pub name: &'static str,
     /// The opener the funnel calls for this arm.
@@ -11407,6 +11431,10 @@ async fn existing_row_is_vault(store: &LadybugStore, namespace: &str, id: &str) 
 /// `upsert` reads them from the payload being written; a rebind reads the same
 /// fields back from the stored row, so both paths compute the same evidence id
 /// for the same declaration.
+/// A graph edge with its source, validity window, generation, extractor and
+/// optional provenance, as read from a relationship table.
+type ProvenancedEdge = (String, String, String, Option<crate::rdf::EdgeProvenance>);
+
 struct EdgeProvenanceSource {
     file: Option<String>,
     content_hash: Option<String>,
@@ -13204,8 +13232,8 @@ impl LadybugStore {
     ) -> Result<Vec<SearchResult>> {
         let outcome = search_inner(
             self,
-            namespace,
-            SearchRequest {
+            SearchInnerRequest {
+                namespace,
                 vector,
                 limit,
                 include_tasks: false,
@@ -13225,23 +13253,20 @@ impl LadybugStore {
     /// configurable `SearchMode` (`Default` vs `Hybrid` RRF).
     pub async fn search_hybrid_with_domain(
         &self,
-        namespace: &str,
-        vector: Vec<f32>,
-        limit: usize,
-        visibility: SearchVisibility,
-        include_code_ast: bool,
-        query: DomainQuery<'_>,
+        request: HybridDomainSearchRequest<'_>,
     ) -> Result<DomainSearchOutcome> {
-        let SearchVisibility {
+        let HybridDomainSearchRequest {
+            namespace,
+            vector,
+            limit,
             include_tasks,
             include_archived,
-        } = visibility;
-        let DomainQuery {
+            include_code_ast,
             domains,
             query_text,
             exact,
             search_mode,
-        } = query;
+        } = request;
         self.refresh_ontology(namespace).await;
         let ontology = self.get_ontology(namespace);
 
@@ -13260,8 +13285,8 @@ impl LadybugStore {
         let query_owned = query_text.map(|s| s.to_string());
         let outcome = search_inner(
             self,
-            namespace,
-            SearchRequest {
+            SearchInnerRequest {
+                namespace,
                 vector,
                 limit,
                 include_tasks,
@@ -13650,7 +13675,11 @@ impl LadybugStore {
     }
 
     /// Search using the disk-backed Tantivy lexical index, hydrating payloads from LadybugDB.
+    ///
+    /// Test-only positional convenience over [`TantivyLexicalRequest`]; the
+    /// production entry point is [`Self::search_tantivy_lexical_with_options`].
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn search_tantivy_lexical(
         &self,
         namespace: &str,
@@ -13659,26 +13688,48 @@ impl LadybugStore {
         visibility: SearchVisibility,
         caller: CallerScope<'_>,
     ) -> Result<crate::traits::LexicalSearchOutcome> {
-        self.search_tantivy_lexical_with_options(namespace, query, limit, visibility, caller, true)
-            .await
+        let SearchVisibility {
+            include_tasks,
+            include_archived,
+        } = visibility;
+        let CallerScope { domains, principal } = caller;
+        self.search_tantivy_lexical_with_options(TantivyLexicalRequest {
+            namespace,
+            query,
+            limit,
+            include_tasks,
+            include_archived,
+            domains,
+            principal,
+            include_code_ast: true,
+        })
+        .await
     }
 
     /// Search using the disk-backed Tantivy lexical index with explicit `include_code_ast` gating.
     pub async fn search_tantivy_lexical_with_options(
         &self,
-        namespace: &str,
-        query: &str,
-        limit: usize,
-        visibility: SearchVisibility,
-        caller: CallerScope<'_>,
-        include_code_ast: bool,
+        request: TantivyLexicalRequest<'_>,
     ) -> Result<crate::traits::LexicalSearchOutcome> {
+        let TantivyLexicalRequest {
+            namespace,
+            query,
+            limit,
+            include_tasks,
+            include_archived,
+            domains,
+            principal,
+            include_code_ast,
+        } = request;
         self.search_tantivy_lexical_paged(
             namespace,
             query,
             SearchPage { offset: 0, limit },
-            visibility,
-            caller,
+            SearchVisibility {
+                include_tasks,
+                include_archived,
+            },
+            CallerScope { domains, principal },
             include_code_ast,
         )
         .await
@@ -13857,11 +13908,11 @@ impl LadybugStore {
         let before_revalidation = results.len();
         let results = revalidate_lexical_results(
             self,
-            namespace,
-            results,
-            &current,
-            principal,
-            LexicalVetoes {
+            RevalidateRequest {
+                namespace,
+                results,
+                active: &current,
+                principal,
                 include_tasks,
                 include_archived,
                 include_code_ast,
@@ -16237,8 +16288,8 @@ fn migrate_legacy_id_aliases(conn: &Connection) -> Result<usize> {
         ""
     };
 
-    type AliasRow = (String, Option<String>, Option<String>, Option<String>);
-    let mut rows: Vec<AliasRow> = Vec::new();
+    type MigrationRow = (String, Option<String>, Option<String>, Option<String>);
+    let mut rows: Vec<MigrationRow> = Vec::new();
     let row_query = format!(
         "MATCH (m:Memory) RETURN m.id, m.namespace, COALESCE(m.metadata, ''){location_projection}"
     );
@@ -17692,22 +17743,26 @@ impl RebuildEndpoint {
     }
 }
 
-/// One relationship table the rebuild recreates: its declared endpoint
-/// connections with `Memory` rewritten to the scratch node table, its
-/// property declarations, and the edges to copy.
-/// One relationship edge the rebuild copies: both endpoints and the
-/// properties carried across.
-type RebuildEdge = (
+/// Edges to copy for one relationship table: both endpoints and the
+/// property values carried on each edge.
+type RebuildEdges = Vec<(
     RebuildEndpoint,
     RebuildEndpoint,
     Vec<(String, Option<String>)>,
-);
+)>;
 
+/// Declared endpoint connections of a relationship table:
+/// `((source table, destination table), (source primary key, destination primary key))`.
+type RelTableConnections = Vec<((String, String), (String, String))>;
+
+/// One relationship table the rebuild recreates: its declared endpoint
+/// connections with `Memory` rewritten to the scratch node table, its
+/// property declarations, and the edges to copy.
 struct RebuildRelTable {
     table: String,
     connections: Vec<(String, String)>,
     declarations: String,
-    edges: Vec<RebuildEdge>,
+    edges: RebuildEdges,
 }
 
 /// The declared endpoint connections of a relationship table, straight from
@@ -17716,10 +17771,6 @@ struct RebuildRelTable {
 /// several connections, and they are the only authority on which node tables
 /// its rows bind — guessing `Memory` endpoints for a table that declares
 /// others is how relationship rows get lost.
-/// The declared connections of a relationship table, as
-/// `((source table, destination table), (source key, destination key))`.
-type RelTableConnections = Vec<((String, String), (String, String))>;
-
 fn rel_table_connections(conn: &Connection, table: &str) -> Result<RelTableConnections> {
     let mut connections = Vec::new();
     for row in conn.query(&format!("CALL show_connection('{table}') RETURN *"))? {
@@ -19513,11 +19564,11 @@ pub(crate) async fn revalidate_lexical_snapshot_page(
     let expanded = expanded_lexical_domains(store, namespace, domains).await;
     revalidate_lexical_results(
         store,
-        namespace,
-        results,
-        &active,
-        principal,
-        LexicalVetoes {
+        RevalidateRequest {
+            namespace,
+            results,
+            active: &active,
+            principal,
             include_tasks,
             include_archived,
             include_code_ast,
@@ -19533,8 +19584,11 @@ pub(crate) async fn revalidate_lexical_snapshot_page(
 /// archives a row or revokes its ACL between hydration and the response must
 /// not leave a revoked row in the page. Refreshed payloads are copied back so
 /// the response never carries pre-revocation metadata.
-/// The row-class and domain vetoes a hydrated lexical hit must survive.
-struct LexicalVetoes<'a> {
+struct RevalidateRequest<'a> {
+    namespace: &'a str,
+    results: Vec<crate::traits::SearchResult>,
+    active: &'a ActiveGenerations,
+    principal: &'a str,
     include_tasks: bool,
     include_archived: bool,
     include_code_ast: bool,
@@ -19544,19 +19598,19 @@ struct LexicalVetoes<'a> {
 
 async fn revalidate_lexical_results(
     store: &LadybugStore,
-    namespace: &str,
-    results: Vec<crate::traits::SearchResult>,
-    active: &ActiveGenerations,
-    principal: &str,
-    vetoes: LexicalVetoes<'_>,
+    request: RevalidateRequest<'_>,
 ) -> Result<Vec<crate::traits::SearchResult>> {
-    let LexicalVetoes {
+    let RevalidateRequest {
+        namespace,
+        results,
+        active,
+        principal,
         include_tasks,
         include_archived,
         include_code_ast,
         domains,
         check_domain,
-    } = vetoes;
+    } = request;
     // Fresh at the seam: a row that expires while hydration is in flight must
     // not be admitted against a timestamp captured before that work.
     let now = chrono::Utc::now().timestamp();
@@ -19805,11 +19859,11 @@ pub(crate) async fn search_lexical_paged(
     let before_revalidation = results.len();
     let results = revalidate_lexical_results(
         store,
-        namespace,
-        results,
-        &current,
-        principal,
-        LexicalVetoes {
+        RevalidateRequest {
+            namespace,
+            results,
+            active: &current,
+            principal,
             include_tasks,
             include_archived,
             include_code_ast: true,
@@ -22247,8 +22301,8 @@ impl VectorStore for LadybugStore {
     ) -> Result<Vec<SearchResult>> {
         let outcome = search_inner(
             self,
-            namespace,
-            SearchRequest {
+            SearchInnerRequest {
+                namespace,
                 vector,
                 limit,
                 include_tasks,
@@ -22278,22 +22332,18 @@ impl VectorStore for LadybugStore {
             query_text,
             exact,
         } = request;
-        self.search_hybrid_with_domain(
+        self.search_hybrid_with_domain(HybridDomainSearchRequest {
             namespace,
             vector,
             limit,
-            SearchVisibility {
-                include_tasks,
-                include_archived,
-            },
-            true,
-            DomainQuery {
-                domains,
-                query_text,
-                exact,
-                search_mode: crate::traits::SearchMode::Default,
-            },
-        )
+            include_tasks,
+            include_archived,
+            include_code_ast: true,
+            domains,
+            query_text,
+            exact,
+            search_mode: crate::traits::SearchMode::Default,
+        })
         .await
     }
 
@@ -23194,10 +23244,7 @@ impl VectorStore for LadybugStore {
         self.dirty.is_set()
     }
 
-    async fn list_edges(
-        &self,
-        namespace: &str,
-    ) -> Result<Vec<(String, String, String, Option<crate::rdf::EdgeProvenance>)>> {
+    async fn list_edges(&self, namespace: &str) -> Result<Vec<ProvenancedEdge>> {
         LadybugStore::list_edges(self, namespace).await
     }
 
@@ -24381,25 +24428,6 @@ impl VectorStore for LadybugStore {
         Ok(displaced)
     }
 
-    async fn publication_version(&self, namespace: &str, source_key: &str) -> Result<u64> {
-        let pointer_id = escape_ladybug_string(&crate::parser::ingest::generation_key(
-            namespace, source_key,
-        ));
-        self.with_conn(move |conn| {
-            let query = format!(
-                "MATCH (g:IngestGeneration) WHERE g.id = '{pointer_id}' RETURN g.publication_version"
-            );
-            Ok(conn
-                .query(&query)?
-                .next()
-                .map(|row| row.row_result())
-                .transpose()?
-                .map(|row| publication_version_of(&row[0]))
-                .unwrap_or(0))
-        })
-        .await
-    }
-
     async fn relink_committed_for(
         &self,
         namespace: &str,
@@ -25486,13 +25514,13 @@ fn edge_hits_from_rows(
         let fan_metadata = parse_metadata_or_warn(&format!("{}", row[9]), "metadata");
         if let Some(key) = census_target_key(
             CensusTarget {
-                id: &fan_id,
-                namespace: &fan_ns,
+                target: &fan_id,
+                target_ns: &fan_ns,
                 location: &fan_location,
                 target_type: &fan_type,
+                metadata: &fan_metadata,
+                active_by_ns,
             },
-            &fan_metadata,
-            active_by_ns,
             conn,
             now,
         ) {
@@ -26021,28 +26049,28 @@ const LINKED_FILES_ID_BATCH: usize = 128;
 /// This is the ONE place a census target is judged. The folded census and the
 /// batched oracle both call it with the same arguments, so the two cannot
 /// drift apart and the fold stays exact.
-/// The row a census hit points at, before its owner namespace and file are
-/// resolved.
 struct CensusTarget<'a> {
-    id: &'a str,
-    namespace: &'a str,
+    target: &'a str,
+    target_ns: &'a str,
     location: &'a str,
     target_type: &'a str,
+    metadata: &'a Value,
+    active_by_ns: &'a mut std::collections::HashMap<String, ActiveGenerations>,
 }
 
 fn census_target_key(
-    target: CensusTarget<'_>,
-    metadata: &Value,
-    active_by_ns: &mut std::collections::HashMap<String, ActiveGenerations>,
+    census_target: CensusTarget<'_>,
     conn: &Connection,
     now: i64,
 ) -> Option<(String, String, String)> {
     let CensusTarget {
-        id: target,
-        namespace: target_ns,
+        target,
+        target_ns,
         location,
         target_type,
-    } = target;
+        metadata,
+        active_by_ns,
+    } = census_target;
     if is_archived(metadata)
         || is_retired_at(metadata, now)
         || is_mesh_conflicting(metadata)
@@ -26158,13 +26186,13 @@ fn read_fan_out(
             let metadata = parse_metadata_or_warn(&format!("{}", row[5]), "metadata");
             let Some(key) = census_target_key(
                 CensusTarget {
-                    id: &target,
-                    namespace: &target_ns,
+                    target: &target,
+                    target_ns: &target_ns,
                     location: &location,
                     target_type: &target_type,
+                    metadata: &metadata,
+                    active_by_ns,
                 },
-                &metadata,
-                active_by_ns,
                 conn,
                 now,
             ) else {
@@ -26265,13 +26293,13 @@ fn read_fallback_fan_out(
         let metadata = parse_metadata_or_warn(&format!("{}", row[5]), "metadata");
         let Some(key) = census_target_key(
             CensusTarget {
-                id: &target,
-                namespace: &target_ns,
+                target: &target,
+                target_ns: &target_ns,
                 location: &location,
                 target_type: &target_type,
+                metadata: &metadata,
+                active_by_ns,
             },
-            &metadata,
-            active_by_ns,
             conn,
             now,
         ) else {
@@ -29743,6 +29771,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn export_database_prunes_to_the_configured_retention_count() {
         // Issue #89: the operator-configured retention must reach the
         // prune step even when it is below the five the old code clamped
@@ -45402,6 +45431,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn store_state_sidecar_records_pristine_then_flips_on_first_upsert() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
@@ -45447,6 +45477,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn store_state_failed_upsert_does_not_flip() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
@@ -45475,6 +45506,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn upsert_times_out_to_caller_but_committing_task_records_first_data() {
         // The finding's scenario: a first write that outlives the
         // caller's deadline inside its committing task. The deadline
@@ -45570,6 +45602,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn store_state_has_data_is_monotonic_across_delete_and_reinit() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
@@ -45611,6 +45644,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn store_state_upsert_refused_when_configured_model_changed_while_pristine() {
         // The guard-only path: the config changes and `upsert` is called
         // directly, with no intervening `init`. This does NOT cover the
@@ -45655,6 +45689,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn store_state_same_instance_reinit_after_pick_does_not_adopt_and_upsert_refuses() {
         // Regression, at the exact step the live write path
         // performs: the pre-pick daemon's add re-inits the
@@ -45738,6 +45773,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn store_state_post_pick_instance_adopts_serving_descriptor_and_first_write_passes() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
@@ -45855,6 +45891,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn unrecognized_configured_name_records_fresh_store_and_accepts_first_write() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
@@ -45888,6 +45925,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn pristine_record_under_unrecognized_name_is_adopted_by_fallback_server() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
@@ -45927,6 +45965,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn remote_switch_on_pristine_store_adopts_and_first_write_passes() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
@@ -45990,6 +46029,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn store_state_sidecar_records_configured_model_not_placeholder() {
         // NEUROSTRATA_MODEL is unset (pinned out by without_model_env).
         // The serving descriptor bound here is the one a daemon builds
@@ -46014,6 +46054,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn store_state_non_serving_open_never_adopts() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
@@ -46066,6 +46107,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn store_state_serving_config_mismatch_at_open_does_not_adopt() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
@@ -46114,6 +46156,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn store_state_guard_refuses_serving_config_record_mismatches() {
         // Guard-level triples (serving, configured, recorded), each
         // state built on disk by a serving instance, then faced by a
@@ -46203,6 +46246,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn setup_shortlist_same_width_switch_is_refused() {
         // The setup pair at its real
         // width. FP32 and Q are both 768, so only an identity check —
@@ -46282,6 +46326,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn data_bearing_reopen_under_recorded_model_succeeds() {
         // The refusal must not fire on the legitimate path.
         let _model_env = crate::model_choice::model_env_test_lock().await;
@@ -46315,6 +46360,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn data_bearing_different_width_switch_refuses_with_identity_error() {
         // The identity refusal precedes the width backstop — a
         // different-width switch reports the identity error, not an
@@ -46343,6 +46389,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn data_bearing_remote_recorded_store_reopens_under_same_remote_serving() {
         // R recorded from a remote serving descriptor. A
         // config-keyed refusal would compare the local configured
@@ -46396,6 +46443,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn data_bearing_unbound_backup_and_report_opens_are_never_refused() {
         // The S == None allow-list under a changed config —
         // backup (construct, no init, export) and direct_report (init,
@@ -46439,6 +46487,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn data_bearing_initless_vector_paths_refuse_and_unbound_recycle_passes() {
         // The vector paths that never init — fallback Add
         // (upsert directly) and Chat Ask (search_with_domain) — refuse
@@ -46504,6 +46553,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn unparseable_sidecar_refuses_init_and_is_not_reclassified() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
@@ -46551,6 +46601,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn wrong_version_sidecar_refuses_init_and_is_not_stamped_over() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
@@ -46597,6 +46648,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn unparseable_sidecar_refuses_upsert_without_init() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
@@ -46664,6 +46716,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn registry_records_serving_descriptor_when_bound() {
         // A bound init records S in the registry — S verifies,
         // the legacy placeholder does not.
@@ -46693,6 +46746,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn registry_seeds_from_recorded_descriptor_when_unbound() {
         // An unbound init of a recorded store seeds the
         // registry from R — R verifies, the (changed) configured
@@ -46729,6 +46783,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn feature_created_store_never_records_local_fastembed_placeholder() {
         // With NEUROSTRATA_MODEL unset, the placeholder the old
         // init recorded ("local-fastembed") must not verify after a
@@ -46753,6 +46808,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn locked_unknown_opens_exactly_as_today() {
         // A pre-sidecar store (db predates this process, no
         // sidecar ever written) opens, writes, and searches under a
@@ -46803,6 +46859,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn locked_unknown_width_change_fails_at_the_engine_not_the_identity_check() {
         // The width backstop is unchanged for pre-sidecar
         // stores — a different width fails at vector use with the
@@ -46881,6 +46938,7 @@ eurostrata\src\daemon.rs",
     ];
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn open_provenance_variants_gate_reconciliation_and_upgrade() {
         // #84: only the normal verified open authenticates the
         // engine's view; every recovery variant is unverified, and
@@ -47029,6 +47087,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn schema_ready_fast_path_retries_locked_unknown_upgrade_and_migrates_data_bearing() {
         // #91, #81: the schema-ready fast path used to return
         // before the LockedUnknown upgrade could run, so a store
@@ -47283,6 +47342,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn locked_unknown_stamp_step_reattests_and_skips_store_with_landed_row() {
         // Panel condition 3 (findings SA-F1 + N1): the #74 upgrade
         // attested emptiness inside init's schema closure but stamped
@@ -47369,6 +47429,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn locked_unknown_stamp_step_attests_and_stamps_in_one_turn() {
         // Split-turn follow-up finding: condition 3's re-attestation
         // (above) closed the attestation→stamp window at init level,
@@ -47497,6 +47558,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn locked_unknown_concurrent_upsert_never_lands_under_a_pristine_stamp() {
         // The window at the production seam: the stamp step and an
         // upsert from the SAME instance race for the instance's
@@ -47761,6 +47823,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn recovery_open_never_upgrades_empty_locked_unknown_store() {
         // Panel condition 1 (finding P1-F1): a pre-sidecar store
         // whose rows exist only in an uncheckpointed WAL can present
@@ -47845,6 +47908,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn recovery_open_of_genuinely_empty_store_stays_locked_unknown() {
         // Companion case: a genuinely empty pre-sidecar store (its
         // WAL writes insert and delete the same rows, so the table
@@ -48019,6 +48083,7 @@ eurostrata\src\daemon.rs",
     /// touching that cache. The first data write must not carry the cached
     /// (stale) health back over the newer file.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn first_data_write_preserves_health_recorded_after_the_cache_loaded() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
@@ -50052,6 +50117,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn recovery_open_never_reconciles_or_adopts_recorded_pristine_store() {
         // Overseer panel condition 1 (findings AC-F1/SA-F2): the
         // recovery gate landed for the LockedUnknown provenance
@@ -50161,6 +50227,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn pristine_store_reconciles_width_on_different_width_adoption() {
         // A pristine store created under the default-width model
         // adopts a different-width pick end-to-end: init reconciles
@@ -50229,6 +50296,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn pristine_labelled_store_with_rows_refuses_width_reconciliation() {
         // The stale-label state (the F1 residual class): the sidecar
         // says pristine but the table holds a row. Reconciliation
@@ -50322,6 +50390,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn set_serving_descriptor_binds_post_construction() {
         // The fallback binding setter — a store constructed
         // unbound refuses after being bound to a different model, and
@@ -50383,6 +50452,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn fresh_unrecorded_first_write_refuses_stale_serving_until_restart() {
         // Regression test for issue #73 (Codex finding T5 on PR #66).
         // During the first daemon start, the pending model-choice
@@ -50478,6 +50548,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn fresh_unrecorded_flip_records_serving_only_when_it_matches_configured() {
         // PREMISE REVISED (issue #73): this test was
         // `fresh_unrecorded_flip_prefers_the_serving_descriptor` and
@@ -50557,6 +50628,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn direct_report_first_open_then_normal_start_records_and_enforces_identity() {
         // Regression test for issue #74 (Codex finding T4 on PR #66).
         // A fresh install whose first DB touch is the metadata-only
@@ -50644,6 +50716,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn refused_first_write_then_restart_under_chosen_model_records_identity() {
         // The combined path from issue #74's additional requirement
         // (the restart leg of issue #73's scenario): a first write is
@@ -50740,6 +50813,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn backup_restore_round_trip_preserves_store_state_sidecar() {
         // A snapshot that does not carry the sidecar
         // restores a store with no recorded identity — silently
@@ -50818,6 +50892,7 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn export_into_a_reused_snapshot_dir_drops_the_stale_sidecar() {
         // Issue #76: export_database tolerates an existing destination
         // directory and overwrites the store, WAL, and manifest in
@@ -53380,22 +53455,18 @@ eurostrata\src\daemon.rs",
             .unwrap();
 
         let hybrid_with_ast = store
-            .search_hybrid_with_domain(
-                "hyb",
-                vec![1.0, 0.0, 0.0, 0.0],
-                5,
-                SearchVisibility {
-                    include_tasks: false,
-                    include_archived: false,
-                },
-                true,
-                DomainQuery {
-                    domains: &[],
-                    query_text: Some("parseCypherQuery"),
-                    exact: false,
-                    search_mode: crate::traits::SearchMode::Hybrid,
-                },
-            )
+            .search_hybrid_with_domain(HybridDomainSearchRequest {
+                namespace: "hyb",
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                limit: 5,
+                include_tasks: false,
+                include_archived: false,
+                include_code_ast: true,
+                domains: &[],
+                query_text: Some("parseCypherQuery"),
+                exact: false,
+                search_mode: crate::traits::SearchMode::Hybrid,
+            })
             .await
             .unwrap()
             .results;
@@ -53407,22 +53478,18 @@ eurostrata\src\daemon.rs",
         );
 
         let hybrid_without_ast = store
-            .search_hybrid_with_domain(
-                "hyb",
-                vec![1.0, 0.0, 0.0, 0.0],
-                5,
-                SearchVisibility {
-                    include_tasks: false,
-                    include_archived: false,
-                },
-                false,
-                DomainQuery {
-                    domains: &[],
-                    query_text: Some("parseCypherQuery"),
-                    exact: false,
-                    search_mode: crate::traits::SearchMode::Hybrid,
-                },
-            )
+            .search_hybrid_with_domain(HybridDomainSearchRequest {
+                namespace: "hyb",
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                limit: 5,
+                include_tasks: false,
+                include_archived: false,
+                include_code_ast: false,
+                domains: &[],
+                query_text: Some("parseCypherQuery"),
+                exact: false,
+                search_mode: crate::traits::SearchMode::Hybrid,
+            })
             .await
             .unwrap()
             .results;
@@ -53488,22 +53555,18 @@ eurostrata\src\daemon.rs",
             .unwrap();
 
         let outcome = store
-            .search_hybrid_with_domain(
-                "hyb",
-                vec![1.0, 0.0, 0.0, 0.0],
-                25,
-                SearchVisibility {
-                    include_tasks: false,
-                    include_archived: false,
-                },
-                true,
-                DomainQuery {
-                    domains: &[],
-                    query_text: Some("hybrid_rrf_fusion_engine"),
-                    exact: false,
-                    search_mode: crate::traits::SearchMode::Hybrid,
-                },
-            )
+            .search_hybrid_with_domain(HybridDomainSearchRequest {
+                namespace: "hyb",
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                limit: 25,
+                include_tasks: false,
+                include_archived: false,
+                include_code_ast: true,
+                domains: &[],
+                query_text: Some("hybrid_rrf_fusion_engine"),
+                exact: false,
+                search_mode: crate::traits::SearchMode::Hybrid,
+            })
             .await
             .unwrap();
 
@@ -54579,11 +54642,11 @@ eurostrata\src\daemon.rs",
             .unwrap();
         let kept = revalidate_lexical_results(
             &store,
-            "probe",
-            vec![result],
-            &active,
-            "owner",
-            LexicalVetoes {
+            RevalidateRequest {
+                namespace: "probe",
+                results: vec![result],
+                active: &active,
+                principal: "owner",
                 include_tasks: false,
                 include_archived: false,
                 include_code_ast: true,
@@ -54628,11 +54691,11 @@ eurostrata\src\daemon.rs",
             .unwrap();
         let kept = revalidate_lexical_results(
             &store,
-            "probe",
-            vec![result],
-            &active,
-            "owner",
-            LexicalVetoes {
+            RevalidateRequest {
+                namespace: "probe",
+                results: vec![result],
+                active: &active,
+                principal: "owner",
                 include_tasks: false,
                 include_archived: false,
                 include_code_ast: true,
@@ -54670,11 +54733,11 @@ eurostrata\src\daemon.rs",
             .unwrap();
         let kept = revalidate_lexical_results(
             &store,
-            "probe",
-            vec![result],
-            &active,
-            "owner",
-            LexicalVetoes {
+            RevalidateRequest {
+                namespace: "probe",
+                results: vec![result],
+                active: &active,
+                principal: "owner",
                 include_tasks: false,
                 include_archived: false,
                 include_code_ast: true,
@@ -58599,10 +58662,6 @@ mod wal_preservation {
     }
 }
 
-/// One projected edge: source id, relationship table, target id, and the
-/// provenance recorded on the relationship.
-type EdgeRow = (String, String, String, Option<crate::rdf::EdgeProvenance>);
-
 /// Store state a catalog write on a caller-owned connection needs.
 ///
 /// Detached from `&LadybugStore` so it can be moved into the `'static` write
@@ -59643,16 +59702,17 @@ impl LadybugStore {
         .await
     }
 
-    pub async fn list_edges(&self, namespace: &str) -> Result<Vec<EdgeRow>> {
+    pub async fn list_edges(&self, namespace: &str) -> Result<Vec<ProvenancedEdge>> {
         // `#8`: quarantined edges are recovery evidence, never ordinary graph
         // data.
         if namespace == QUARANTINE_NAMESPACE {
             return Ok(Vec::new());
         }
         let namespace_owned = namespace.to_string();
-        self.with_conn(move |conn: &Connection| -> Result<Vec<EdgeRow>> {
+        self.with_conn(move |conn: &Connection| -> Result<Vec<ProvenancedEdge>> {
             let safe_ns = escape_ladybug_string(&namespace_owned);
-            let mut out: Vec<EdgeRow> = Vec::new();
+            let mut out: Vec<ProvenancedEdge> =
+                Vec::new();
             let tables = ["RELATES_TO", "CONTAINS", "GOVERNS", "EXTRACTED_FROM", "DEPENDS_ON"];
             for table in tables {
                 let query = format!(
@@ -62765,6 +62825,7 @@ mod store_migration {
     /// already read the old mapping must not send the write to the archived
     /// bare row. The writer turn re-reads the alias and targets the new row.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_publication_repointing_the_alias_mid_upsert_writes_to_the_new_target() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
@@ -62845,6 +62906,7 @@ mod store_migration {
     /// at write time even though neither the raw nor canonical spelling exists
     /// here.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_foreign_owned_alias_target_is_refused_at_write_time() {
         let dir = tempfile::tempdir().unwrap();
         let store = LadybugStore::for_testing(dir.path().join("legacy.lbug"), DIMS).unwrap();
@@ -63648,6 +63710,7 @@ mod store_migration {
     /// The canonical-spelling delete must still refuse a protected alias
     /// target: a case-variant request is not license to overwrite sovereignty.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_case_variant_qualified_delete_refuses_a_protected_alias_target() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
@@ -63714,6 +63777,7 @@ mod store_migration {
     /// legacy row. The writer turn retires the alias and writes the canonical
     /// identity instead.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_deleted_legacy_row_is_not_resurrected_through_a_stale_alias() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
@@ -66808,6 +66872,7 @@ mod store_migration {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_cached_alias_is_revalidated_after_another_handle_publishes() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
@@ -66853,6 +66918,7 @@ mod store_migration {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn an_alias_load_racing_a_publication_is_not_installed() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
@@ -66948,6 +67014,7 @@ mod store_migration {
     /// PR #741 P2: recovery + alias refresh must run in ONE writer turn so a
     /// concurrent upsert cannot observe recovered namespaces with stale aliases.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn load_legacy_aliases_runs_migration_under_migration_write_budget() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
@@ -68627,6 +68694,7 @@ mod store_migration {
     /// state from its unauthenticated view, and a qualified write that would
     /// depend on a migration it did not run fails closed.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn an_unverified_pre_init_open_does_not_mutate_aliases_or_null_rows() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
@@ -68669,6 +68737,7 @@ mod store_migration {
     /// to publish that partial map and must fail a qualified write closed instead
     /// of duplicating the row the missing alias would hide.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn an_unverified_open_refuses_incomplete_alias_ledger() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
@@ -69801,6 +69870,7 @@ mod store_migration {
     /// `#11`: a legacy bare path that begins with `"alpha::"` is aliased onto
     /// its doubled qualified id and updated/read through both spellings.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_bare_prefixed_identity_is_updated_through_the_qualified_id() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
@@ -69976,6 +70046,7 @@ mod store_migration {
     /// re-ingest lands on it instead of adding a duplicate, and the write turn
     /// records the durable bridge for the reads that follow.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_symbol_under_a_prefixed_bare_path_is_updated_in_place() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
@@ -70866,6 +70937,7 @@ mod store_migration {
         );
     }
 }
+
 #[cfg(test)]
 mod store_identity {
     use super::*;
@@ -71386,6 +71458,7 @@ mod store_identity {
     /// check -- and the in-turn alias resolution would then update the legacy
     /// row under a marker that belongs to another embedding space.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_metadata_only_upsert_through_an_alias_is_gated_by_a_conflicting_marker() {
         let fx = fixture("alias-probe-order");
         seeded_store(&fx, "legacy-row", "owner").await;

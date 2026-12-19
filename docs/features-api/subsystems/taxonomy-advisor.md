@@ -35,6 +35,6 @@ Source of truth: `src/rdf/taxonomy.rs`.
 
 Note: review-record comment tags were replaced with rationale prose in `src/rdf/taxonomy.rs`; no behavior change.
 
-Note: the legacy taxonomy migration planner shares one thesis/concept mapping step (`note_legacy_mapping`, #695 N5) in `src/rdf/taxonomy.rs`; inactive legacy rows are skipped so planning is independent of inventory order.
+Note: `render_snapshot_taxonomy_section` is a test-only rendering helper; the production snapshot path is `snapshot_taxonomy_section_and_readiness` (`src/rdf/taxonomy.rs`); no behavior change.
 
-Implementation note: briefing retrieval passes the `SearchVisibility` and `DomainQuery` request structs into `search_hybrid_with_domain` (hybrid mode unchanged); test-only snapshot helpers are compiled under `#[cfg(test)]`; no behavior change.
+Follow-up: legacy taxonomy migration planner shares one thesis/concept mapping step (`note_legacy_mapping`, #695 N5) in `src/rdf/taxonomy.rs`; inactive legacy rows are deferred so planning is independent of inventory order.

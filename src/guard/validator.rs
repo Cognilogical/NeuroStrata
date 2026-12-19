@@ -818,7 +818,7 @@ impl GuardValidator {
         let mut in_double = false;
         let mut escaped = false;
 
-        while let Some(c) = chars.next() {
+        while let Some(c) = std::iter::Iterator::next(&mut chars) {
             if escaped {
                 current.push(c);
                 escaped = false;
@@ -964,7 +964,7 @@ impl GuardValidator {
         let mut in_single = false;
         let mut escaped = false;
 
-        while let Some(c) = chars.next() {
+        while let Some(c) = std::iter::Iterator::next(&mut chars) {
             if escaped {
                 escaped = false;
                 continue;

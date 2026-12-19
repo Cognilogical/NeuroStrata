@@ -7,7 +7,6 @@ use serde_json::{json, Value};
 use crate::formal_kernel::allocate_hybrid_slots;
 use crate::graph_read::hybrid::{compute_symbol_match, SymbolMatchGrade};
 use crate::rebac::{can_read_memory, resolve_principal};
-use crate::store::ladybug::{CallerScope, DomainQuery, SearchVisibility};
 use crate::traits::{Embedder, GraphRead, SearchMode, SearchResult, VectorStore};
 
 fn rrf_gain(rank: usize) -> f32 {
@@ -741,20 +740,16 @@ pub async fn execute_locate(
         .downcast_ref::<crate::store::LadybugStore>()
     {
         if let Ok(lex_outcome) = ls
-            .search_tantivy_lexical_with_options(
-                &namespace,
-                &query,
-                fetch_limit,
-                SearchVisibility {
-                    include_tasks: false,
-                    include_archived: false,
-                },
-                CallerScope {
-                    domains: &[],
-                    principal: &principal,
-                },
-                true,
-            )
+            .search_tantivy_lexical_with_options(crate::store::ladybug::TantivyLexicalRequest {
+                namespace: &namespace,
+                query: &query,
+                limit: fetch_limit,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: &principal,
+                include_code_ast: true,
+            })
             .await
         {
             for (rank, hit) in lex_outcome.results.iter().enumerate() {
@@ -773,22 +768,18 @@ pub async fn execute_locate(
                     + slot_plan.expansion_taken
                     + slot_plan.remaining_taken) as usize;
                 if let Ok(hyb_outcome) = ls
-                    .search_hybrid_with_domain(
-                        &namespace,
-                        vec,
-                        hyb_limit.max(fetch_limit),
-                        SearchVisibility {
-                            include_tasks: false,
-                            include_archived: false,
-                        },
-                        true,
-                        DomainQuery {
-                            domains: &[],
-                            query_text: Some(&query),
-                            exact: false,
-                            search_mode: SearchMode::Hybrid,
-                        },
-                    )
+                    .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
+                        namespace: &namespace,
+                        vector: vec,
+                        limit: hyb_limit.max(fetch_limit),
+                        include_tasks: false,
+                        include_archived: false,
+                        include_code_ast: true,
+                        domains: &[],
+                        query_text: Some(&query),
+                        exact: false,
+                        search_mode: SearchMode::Hybrid,
+                    })
                     .await
                 {
                     for (rank, hit) in hyb_outcome.results.iter().enumerate() {

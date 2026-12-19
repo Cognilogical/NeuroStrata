@@ -28,7 +28,7 @@ use crate::rdf::action::{
     is_active_payload, ActionError, ActionSecurityContext, ActionWriteSet, EdgeDelta,
     EdgeMutationOp, ExpectedHead, StagedMemoryWrite,
 };
-use crate::store::ladybug::{DomainQuery, LadybugStore, SearchVisibility};
+use crate::store::ladybug::LadybugStore;
 use crate::traits::{Embedder, MemoryPayload, SearchResult, VectorStore};
 
 fn default_realization_status() -> String {
@@ -1179,8 +1179,8 @@ fn compute_axis_alignment_bps(scores: &BTreeMap<String, u32>, thesis: Option<&Th
                     count += 1;
                 }
             }
-            if count > 0 {
-                return (sum.checked_div(count).unwrap_or(0) as u32).min(10000);
+            if let Some(avg) = sum.checked_div(count) {
+                return (avg as u32).min(10000);
             }
         }
     }
@@ -2591,22 +2591,18 @@ async fn execute_briefing(
     if !query_str.is_empty() {
         if let Ok(q_vec) = embedder.embed(query_str).await {
             if let Ok(rrf_out) = store
-                .search_hybrid_with_domain(
+                .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
                     namespace,
-                    q_vec,
-                    limit.saturating_mul(2).max(10),
-                    SearchVisibility {
-                        include_tasks: false,
-                        include_archived: false,
-                    },
-                    false,
-                    DomainQuery {
-                        domains: &[],
-                        query_text: Some(query_str),
-                        exact: false,
-                        search_mode: crate::traits::SearchMode::Hybrid,
-                    },
-                )
+                    vector: q_vec,
+                    limit: limit.saturating_mul(2).max(10),
+                    include_tasks: false,
+                    include_archived: false,
+                    include_code_ast: false,
+                    domains: &[],
+                    query_text: Some(query_str),
+                    exact: false,
+                    search_mode: crate::traits::SearchMode::Hybrid,
+                })
                 .await
             {
                 for (rank_idx, hit) in rrf_out.results.iter().enumerate() {
