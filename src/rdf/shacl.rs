@@ -219,12 +219,79 @@ fn emit_str(triples: &mut Vec<String>, pred: &str, value: &str) {
 fn emit_i64(triples: &mut Vec<String>, pred: &str, value: i64) {
     triples.push(format!("ns:focus ns:{} \"{}\"^^xsd:integer .", pred, value));
 }
+/// Expand shortest scientific notation into plain `xsd:decimal` lexical form.
+///
+/// `xsd:decimal` has no exponent component, so a magnitude whose shortest
+/// round-trip form is scientific must have its exponent folded into explicit
+/// leading/trailing zeros instead of shedding the growth component.
+fn expand_scientific_decimal(s: &str) -> String {
+    let (mantissa, exp_str) = match s.split_once('e').or_else(|| s.split_once('E')) {
+        Some(parts) => parts,
+        None => (s, "0"),
+    };
+    let exp: i32 = exp_str
+        .parse()
+        .expect("scientific exponent must be an integer");
+    let (negative, mantissa) = match mantissa.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, mantissa.strip_prefix('+').unwrap_or(mantissa)),
+    };
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut digits: String = format!("{int_part}{frac_part}");
+    let mut decimal_pos: i32 = int_part.len() as i32 + exp;
+    let leading_zeros = digits.chars().take_while(|c| *c == '0').count();
+    if leading_zeros == digits.len() {
+        return if negative {
+            "-0".to_string()
+        } else {
+            "0".to_string()
+        };
+    }
+    digits.drain(..leading_zeros);
+    decimal_pos -= leading_zeros as i32;
+    while digits.ends_with('0') {
+        digits.pop();
+    }
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+    if decimal_pos <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-decimal_pos) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else if decimal_pos >= digits.len() as i32 {
+        out.push_str(&digits);
+        for _ in 0..(decimal_pos - digits.len() as i32) {
+            out.push('0');
+        }
+    } else {
+        let split = decimal_pos as usize;
+        out.push_str(&digits[..split]);
+        out.push('.');
+        out.push_str(&digits[split..]);
+    }
+    out
+}
+
+/// Format a finite f64 as the shortest plain round-trip `xsd:decimal` literal.
+fn format_xsd_decimal(value: f64) -> String {
+    debug_assert!(value.is_finite());
+    expand_scientific_decimal(&format!("{:e}", value))
+}
+
 fn emit_f64(triples: &mut Vec<String>, pred: &str, value: f64) {
     if value.is_finite() {
-        // Shortest round-trip form (Rust's f64 Display), not a fixed
-        // six-decimal truncation: a fixed width silently rounds custom values
-        // and makes the projected graph disagree with the payload (#672 P3-7).
-        triples.push(format!("ns:focus ns:{} \"{}\"^^xsd:decimal .", pred, value));
+        // Shortest round-trip decimal, not a fixed six-decimal truncation: a
+        // fixed width silently rounds custom values (#672 P3-7), and an
+        // exponent must be expanded explicitly for xsd:decimal (#731 P3-8).
+        triples.push(format!(
+            "ns:focus ns:{} \"{}\"^^xsd:decimal .",
+            pred,
+            format_xsd_decimal(value)
+        ));
     }
 }
 fn emit_bool(triples: &mut Vec<String>, pred: &str, value: bool) {
@@ -250,7 +317,12 @@ fn emit_node_number(
         triples.push(format!("{} ns:{} \"{}\"^^xsd:integer .", subject, pred, u));
     } else if let Some(f) = value.as_f64() {
         if f.is_finite() {
-            triples.push(format!("{} ns:{} \"{}\"^^xsd:decimal .", subject, pred, f));
+            triples.push(format!(
+                "{} ns:{} \"{}\"^^xsd:decimal .",
+                subject,
+                pred,
+                format_xsd_decimal(f)
+            ));
         } else {
             triples.push(format!(
                 "{} ns:projectionDropped {} .",
@@ -643,7 +715,12 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
                         // Non-integral numbers are contract-invalid; project as
                         // decimal so the shape rejects them instead of the value
                         // vanishing from the validation input (#672 P3-8).
-                        triples.push(format!("{} ns:{} \"{}\"^^xsd:decimal .", node, pred, n));
+                        triples.push(format!(
+                            "{} ns:{} \"{}\"^^xsd:decimal .",
+                            node,
+                            pred,
+                            format_xsd_decimal(n)
+                        ));
                     } else if o.get(k).is_some() {
                         triples.push(format!("{} ns:projectionDropped {} .", node, ttl_string(k)));
                     }
@@ -1845,6 +1922,45 @@ ns:CriticalityShape a sh:NodeShape ;
             !ttl_null.contains("ns:stale_after"),
             "null stale_after must be omitted: {ttl_null}"
         );
+    }
+
+    #[test]
+    fn xsd_decimal_formatter_handles_exponent_growth_and_round_trips_extremes() {
+        assert_eq!(expand_scientific_decimal("1.5e3"), "1500");
+        assert_eq!(
+            expand_scientific_decimal("5e-324"),
+            format!("0.{}5", "0".repeat(323))
+        );
+        assert_eq!(expand_scientific_decimal("-2.5e-2"), "-0.025");
+
+        for value in [f64::MAX, f64::MIN_POSITIVE, 5e-324, 1e30, 1e-30, 0.1] {
+            let mut emitted = Vec::new();
+            emit_f64(&mut emitted, "stale_after", value);
+            assert_eq!(emitted.len(), 1);
+            let literal = emitted[0].split('"').nth(1).expect("quoted literal");
+            assert!(
+                !literal.contains(['e', 'E']),
+                "xsd:decimal must not contain exponent syntax: {literal}"
+            );
+            let parsed: f64 = literal.parse().expect("plain decimal must parse");
+            assert_eq!(
+                parsed.to_bits(),
+                value.to_bits(),
+                "decimal {literal} must round-trip {value:e}"
+            );
+        }
+
+        // A JSON number outside i64/u64 also reaches emit_f64 via generic metadata.
+        let payload = payload_with_metadata(json!({"retry.budget": 1e308}));
+        let ttl = project_memory_payload_to_turtle(&payload);
+        let literal = ttl
+            .split("ns:retry.budget \"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("retry.budget decimal literal");
+        assert!(!literal.contains(['e', 'E']), "{literal}");
+        let parsed: f64 = literal.parse().expect("plain decimal must parse");
+        assert_eq!(parsed.to_bits(), 1e308f64.to_bits());
     }
 
     #[test]
