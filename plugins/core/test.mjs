@@ -10778,7 +10778,9 @@ describe('working-set GC cycles, sweep, and rendering', () => {
 
   it('a long handoff never pushes a Golden Rule out of the OpenCode prefix', () => {
     const state = wsState(wsScope(REPO_ROOT))
-    const rules = Array.from({ length: 7 }, (_, i) => `rule ${i} `.padEnd(180, 'w'))
+    const rules = Array.from({ length: 7 }, (_, i) =>
+      `rule ${i} `.padEnd(180, 'w')
+    )
     const parent = { golden_rules: rules, handoff_note: 'h'.repeat(2000) }
     const tier0 = renderWorkingSetTier0Prefix(state, parent)
     for (const rule of rules) assert.ok(tier0.text.includes(rule), tier0.text)
@@ -14477,7 +14479,10 @@ describe('Task 5: quantized stride window projection', () => {
     const delta = (note) =>
       `${WORKING_SET_FRAME_OPEN} ${note}\n${WORKING_SET_FRAME_CLOSE}\n`
     const part = (text) => ({ type: 'text', text })
-    const ownPart = (text) => ({ ...part(text), metadata: { neurostrata: true } })
+    const ownPart = (text) => ({
+      ...part(text),
+      metadata: { neurostrata: true }
+    })
     const hostSystem = [
       part(`AGENTS.md says: ${tier0('old')}`),
       part(`${tier0('old')}Host instructions after the block.`),
@@ -14491,7 +14496,10 @@ describe('Task 5: quantized stride window projection', () => {
     assert.deepEqual(system, [...hostSystem, ownPart(tier0('two'))])
 
     const user = (content) => ({ role: 'user', content })
-    const ownFrame = (content) => ({ ...user(content), id: 'neurostrata-frame' })
+    const ownFrame = (content) => ({
+      ...user(content),
+      id: 'neurostrata-frame'
+    })
     const hostMessages = [
       // A pasted frame that is the whole message, early and as the newest one.
       user(delta('pasted')),
