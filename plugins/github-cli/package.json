@@ -9,7 +9,12 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test test.mjs"
   },
-  "files": ["index.ts", "dist", "cli-hook.mjs", "README.md"],
+  "files": [
+    "index.ts",
+    "dist",
+    "cli-hook.mjs",
+    "README.md"
+  ],
   "devDependencies": {
     "@types/node": "^26.6.6",
     "typescript": "~6.0.3"
@@ -17,7 +22,7 @@
   "engines": {
     "node": ">=22.13.0"
   },
-  "version": "1.14.3",
+  "version": "1.14.4",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",

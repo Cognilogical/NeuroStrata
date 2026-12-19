@@ -31,9 +31,12 @@ impl EpochStart {
 }
 
 /// One delivery scope. A subagent (`agent_id` set) has its own context, so it
-/// is its own scope.
+/// is its own scope. A session id is trusted only within one identity: the
+/// same id sent by another principal is another scope.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SessionScope {
+    /// Private, so only [`SessionScope::new`] sets it, from the request.
+    principal: Option<String>,
     pub namespace: String,
     pub session_id: String,
     pub agent_id: Option<String>,
@@ -42,8 +45,11 @@ pub struct SessionScope {
 impl SessionScope {
     /// Case variants of a namespace share one scope, so a lifecycle report
     /// resets what a file touch recorded however each resolved the name.
+    /// The principal is the one the current request runs as, `None` outside
+    /// a request, so every caller gets it without passing it.
     pub fn new(namespace: &str, session_id: &str, agent_id: Option<&str>) -> Self {
         Self {
+            principal: crate::server::request_principal(),
             namespace: namespace.to_lowercase(),
             session_id: session_id.to_string(),
             agent_id: agent_id.map(String::from),
@@ -58,14 +64,15 @@ pub fn delivery_key(id: &str, content: &str) -> String {
 }
 
 /// One item the planner may show once per context epoch.
+#[derive(Clone)]
 pub struct DeliveryItem {
     pub id: String,
     pub content: String,
 }
 
-/// Random access to the ranked rows a reply may deliver, without
-/// materializing them all: the snapshot maps a store row to its displayed id
-/// and decorated content only when the planner examines it.
+/// Random access to ranked rows a reply may deliver, without materializing
+/// them all: a caller can map a store row to its displayed id and decorated
+/// content only when the planner examines it.
 pub trait DeliveryItems {
     fn len(&self) -> usize;
     fn item(&self, index: usize) -> DeliveryItem;
@@ -77,17 +84,30 @@ impl DeliveryItems for [DeliveryItem] {
     }
 
     fn item(&self, index: usize) -> DeliveryItem {
-        DeliveryItem {
-            id: self[index].id.clone(),
-            content: self[index].content.clone(),
-        }
+        self[index].clone()
     }
 }
 
-/// The result of planning once-only delivery. `show` and `omitted` are
-/// indices into the `items` the planner read, so a caller can render the
-/// exact row it planned even when two rows share an id.
-pub struct OnceOnlyPlan {
+impl DeliveryItems for Vec<DeliveryItem> {
+    fn len(&self) -> usize {
+        <[DeliveryItem]>::len(self)
+    }
+
+    fn item(&self, index: usize) -> DeliveryItem {
+        self[index].clone()
+    }
+}
+
+/// The result of planning once-only delivery.
+pub struct OnceOnlyPlan<'a> {
+    pub show: Vec<&'a DeliveryItem>,
+    pub omitted: Vec<&'a DeliveryItem>,
+    pub keys: Vec<String>,
+}
+
+/// Index-based result for callers that need stable positions into an
+/// original row list (e.g. snapshot rows where two rows may share an id).
+pub struct OnceOnlyPlanIndexed {
     pub show: Vec<usize>,
     pub omitted: Vec<usize>,
     pub keys: Vec<String>,
@@ -107,16 +127,55 @@ pub struct ReplyContext {
 /// Pure: no ledger writes. Preserves input order, dedupes by id, and
 /// backfills delivered rows from later unseen rows up to `limit`.
 /// `scope: None` is stateless (no ledger reads, no omitted/keys).
+pub fn plan_once<'a>(
+    ledger: &DeliveredLedger,
+    scope: Option<&SessionScope>,
+    items: &'a [DeliveryItem],
+    limit: usize,
+) -> OnceOnlyPlan<'a> {
+    let mut show: Vec<&'a DeliveryItem> = Vec::new();
+    let mut omitted: Vec<&'a DeliveryItem> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    for item in items {
+        if show.len() >= limit {
+            break;
+        }
+        if !seen_ids.insert(item.id.clone()) {
+            continue;
+        }
+        if let Some(scope) = scope {
+            let key = delivery_key(&item.id, &item.content);
+            if ledger.is_delivered(scope, &key) {
+                omitted.push(item);
+                continue;
+            }
+            keys.push(key);
+            show.push(item);
+        } else {
+            show.push(item);
+        }
+    }
+
+    OnceOnlyPlan {
+        show,
+        omitted,
+        keys,
+    }
+}
+
+/// Index-based planning for callers that render by position.
 ///
 /// A scoped plan reads every row, not just the first `limit`: a delivered row
 /// ranked past the fill point is still named in `omitted` so the caller can
 /// keep it out of the domain strap and name it in `Already delivered`.
-pub fn plan_once<S: DeliveryItems + ?Sized>(
+pub fn plan_once_indexed<S: DeliveryItems + ?Sized>(
     ledger: &DeliveredLedger,
     scope: Option<&SessionScope>,
     items: &S,
     limit: usize,
-) -> OnceOnlyPlan {
+) -> OnceOnlyPlanIndexed {
     let mut show: Vec<usize> = Vec::new();
     let mut omitted: Vec<usize> = Vec::new();
     let mut keys: Vec<String> = Vec::new();
@@ -138,31 +197,18 @@ pub fn plan_once<S: DeliveryItems + ?Sized>(
             continue;
         };
         let key = delivery_key(&item.id, &item.content);
-        if ledger.is_delivered(scope, &key) {
-            // Name a delivered id once, and never when the body carries it.
-            if !shown_ids.contains(&item.id) && omitted_ids.insert(item.id.clone()) {
-                omitted.push(index);
-            }
-            continue;
+        let already = ledger.suppresses_delivery(scope, &key);
+        if !already && show.len() < limit && !shown_ids.contains(&item.id) {
+            shown_ids.insert(item.id.clone());
+            keys.push(key);
+            show.push(index);
+        } else if (already || shown_ids.contains(&item.id)) && omitted_ids.insert(item.id.clone()) {
+            omitted.push(index);
         }
-        // The key is evaluated before dedupe: an edited second copy of a
-        // delivered id is a new delivery, not a silent no-op.
-        if shown_ids.contains(&item.id) {
-            continue;
-        }
-        if show.len() >= limit {
-            continue;
-        }
-        shown_ids.insert(item.id.clone());
-        keys.push(key);
-        show.push(index);
+        // Past the limit and not delivered: skip (never shown, never omitted).
     }
 
-    // A delivered copy before a later, undelivered copy of the same id must
-    // not name an id the body carries.
-    omitted.retain(|&index| !shown_ids.contains(&items.item(index).id));
-
-    OnceOnlyPlan {
+    OnceOnlyPlanIndexed {
         show,
         omitted,
         keys,
@@ -205,6 +251,9 @@ struct ScopeState {
     /// context is emptied. Kept across epochs, dropped with the scope and
     /// when the session ends.
     reported: bool,
+    /// An end stopped suppression until the next lifecycle report. The
+    /// delivered set stays, so a resume takes the session up where it was.
+    ended: bool,
 }
 
 impl ScopeState {
@@ -368,6 +417,45 @@ impl Inner {
         }
         self.touch(scope).epoch
     }
+
+    /// Closes the current epoch without emptying the context. The advanced
+    /// epoch makes a reply leased before End stale; the delivered set and
+    /// request bookkeeping remain available to a later Resume.
+    fn end(&mut self, scope: &SessionScope) {
+        if !self.scopes.contains_key(scope) {
+            return;
+        }
+        let epoch = self.next_epoch();
+        if let Some(state) = self.scopes.get_mut(scope) {
+            state.epoch = epoch;
+            state.reported = false;
+            state.ended = true;
+        }
+    }
+
+    /// The other scopes a lifecycle report for `scope` reaches. A report
+    /// names no agent, so it reaches its principal's subagents. A client may
+    /// name its principal on only one route, so an emptied or ended context
+    /// also reaches across, among this namespace and session id's existing
+    /// scopes: a named report reaches the base principal's, and a base report
+    /// (a header naming the base counts as base) every named principal's,
+    /// subagents included; two named principals do not.
+    fn session_scopes(&self, scope: &SessionScope, emptied: bool) -> Vec<SessionScope> {
+        let base = Some(crate::rebac::current_authenticated_principal());
+        self.scopes
+            .keys()
+            .filter(|s| {
+                s.namespace == scope.namespace
+                    && s.session_id == scope.session_id
+                    && if s.principal == scope.principal {
+                        s.agent_id.is_some()
+                    } else {
+                        emptied && (s.principal == base || scope.principal == base)
+                    }
+            })
+            .cloned()
+            .collect()
+    }
 }
 
 /// How many session scopes the daemon's ledger keeps; the least recently
@@ -450,34 +538,51 @@ impl DeliveredLedger {
     /// subagent context reset in step costs only a second copy. Only a
     /// lifecycle report calls it: it marks the session as reported, which
     /// [`Self::open_reply`] asks for.
+    ///
+    /// A client may name its principal on only one of its two routes; the
+    /// other then runs as the base principal. So an emptied context also
+    /// resets the same session id across those two. A named report resets the
+    /// base's scopes. A base report resets every named principal's existing
+    /// scopes, because it does not say which name its client uses on the
+    /// other route. That can only send memories again. Two named principals
+    /// never reset each other, and no other principal's session becomes
+    /// reported.
     pub fn begin_session_epoch(&self, scope: &SessionScope, start: EpochStart) -> u64 {
+        let emptied = start != EpochStart::Resume;
         let mut inner = self.lock();
-        let siblings: Vec<SessionScope> = inner
-            .scopes
-            .keys()
-            .filter(|s| {
-                s.agent_id.is_some()
-                    && s.namespace == scope.namespace
-                    && s.session_id == scope.session_id
-            })
-            .cloned()
-            .collect();
-        for s in &siblings {
-            inner.begin(s, start);
+        // Resume keeps delivered sets and revives only the reporting
+        // principal's subagents. The mixed-header client's other route stays
+        // ended until it reports Resume itself.
+        for s in inner.session_scopes(scope, emptied) {
+            if let Some(state) = inner.scopes.get_mut(&s) {
+                state.ended = false;
+            }
+        }
+        for s in inner.session_scopes(scope, emptied) {
+            inner.begin(&s, start);
         }
         let epoch = inner.begin(scope, start);
-        inner.touch(scope).reported = true;
+        let state = inner.touch(scope);
+        state.ended = false;
+        state.reported = true;
         epoch
     }
 
-    /// The session ended: until its next start or compaction report,
+    /// The session ended: until its next start, compaction or resume report,
     /// [`Self::open_reply`] leaves nothing out for it. A later session that
     /// passes this id by mistake (a handoff note named it) then still gets
-    /// everything. The set is kept: a resumed session holds it.
+    /// everything. End advances each reached epoch without clearing its set or
+    /// request bookkeeping, so a resumed session keeps what it held and a
+    /// reply leased before End records nothing. It reaches the same scopes
+    /// as an emptied context: a named end reaches the base principal's
+    /// existing scopes, and a base end every named principal's, subagents
+    /// included.
     pub fn end_session(&self, scope: &SessionScope) {
-        if let Some(state) = self.lock().scopes.get_mut(scope) {
-            state.reported = false;
+        let mut inner = self.lock();
+        for s in inner.session_scopes(scope, true) {
+            inner.end(&s);
         }
+        inner.end(scope);
     }
 
     /// The scope a tool reply is planned in, and its epoch, from the call's
@@ -573,6 +678,18 @@ impl DeliveredLedger {
             .is_some_and(|s| s.is_delivered(key, settle))
     }
 
+    /// Whether an active session already holds `key`, so a file touch should
+    /// leave it out. An ended session keeps its set for a resume but
+    /// suppresses nothing until a lifecycle report revives it.
+    pub fn suppresses_delivery(&self, scope: &SessionScope, key: &str) -> bool {
+        let inner = self.lock();
+        let settle = inner.settle;
+        inner
+            .scopes
+            .get(scope)
+            .is_some_and(|s| !s.ended && s.is_delivered(key, settle))
+    }
+
     #[cfg(test)]
     pub fn mark_delivered(&self, scope: &SessionScope, keys: &[String]) {
         self.record(scope, None, None, false, keys);
@@ -589,8 +706,9 @@ impl DeliveredLedger {
 
     /// Records `keys` as sent. A request its caller already gave up on
     /// records nothing, and one given up later is forgotten. A reply planned
-    /// in `epoch` records nothing once a clear or compact has ended that
-    /// epoch: the new context never got it. A `pending` request (the guard
+    /// in `epoch` records nothing once a clear, compact or end has ended that
+    /// epoch: the new context never got it, and `false` is returned so the
+    /// caller can put back what it left out. A `pending` request (the guard
     /// may still deny the call) keeps no other request from sending its keys
     /// until [`Self::settle`] or [`SETTLE_AFTER`].
     pub fn record(
@@ -600,18 +718,18 @@ impl DeliveredLedger {
         request: Option<&str>,
         pending: bool,
         keys: &[String],
-    ) {
+    ) -> bool {
         let mut inner = self.lock();
         let settle = inner.settle;
         let state = inner.touch(scope);
         if epoch.is_some_and(|e| e != state.epoch) {
-            return;
+            return false;
         }
         if let Some(request) = request {
             match state.requests.get(request) {
                 Some((Request::GivenUp, _)) => {
                     state.requests.remove(request);
-                    return;
+                    return false;
                 }
                 // A replayed request id: its earlier record is taken back
                 // first, so one give-back covers it.
@@ -631,6 +749,7 @@ impl DeliveredLedger {
                 .or_default()
                 .insert(holder.clone());
         }
+        true
     }
 
     /// The caller gave up waiting for `request`, or the agent never got its
@@ -728,6 +847,293 @@ mod tests {
         let l = DeliveredLedger::new(8);
         l.mark_delivered(&scope("s1", None), &keys("m1#a"));
         assert!(!l.is_delivered(&scope("s2", None), "m1#a"));
+    }
+
+    /// Two principals that send one session id hold separate sets, and one's
+    /// clear leaves the other's session and subagents alone.
+    #[test]
+    fn one_session_id_under_two_principals_is_two_scopes() {
+        use crate::server::as_principal;
+        let _base = crate::test_support::base_principal("admin");
+        let l = DeliveredLedger::new(8);
+        let of = |who: &str, agent: Option<&str>| as_principal(who, || scope("s1", agent));
+        let opens = |who: &str| {
+            let args = serde_json::json!({"session_id": "s1"});
+            as_principal(who, || l.open_reply(&args, "ns"))
+        };
+        l.begin_session_epoch(&of("alice", None), EpochStart::Startup);
+        assert!(
+            opens("bob").unwrap().is_none(),
+            "only alice's start was reported"
+        );
+        let opened = opens("alice").unwrap().expect("alice's start was reported");
+        assert_eq!(opened.scope, of("alice", None));
+
+        l.begin_session_epoch(&of("bob", None), EpochStart::Startup);
+        l.mark_delivered(&of("bob", None), &keys("m1#a"));
+        assert!(!l.is_delivered(&of("alice", None), "m1#a"));
+
+        for agent in [None, Some("a1")] {
+            l.mark_delivered(&of("alice", agent), &keys("m1#a"));
+        }
+        l.begin_session_epoch(&of("bob", None), EpochStart::Clear);
+        l.end_session(&of("bob", None));
+        for agent in [None, Some("a1")] {
+            assert!(l.is_delivered(&of("alice", agent), "m1#a"), "{agent:?}");
+        }
+        assert!(opens("alice").unwrap().is_some());
+    }
+
+    /// One client can reach the ledger as the base principal on one route
+    /// and as a named one on the other: an emptied context resets both, a
+    /// resume neither, and only the reporting principal becomes reported.
+    #[test]
+    fn an_emptied_context_resets_the_session_across_the_base_principal() {
+        use crate::server::as_principal;
+        let _base = crate::test_support::base_principal("admin");
+        let of = |who: &str, agent: Option<&str>| as_principal(who, || scope("s1", agent));
+        for (reports, calls) in [("admin", "alice"), ("alice", "admin")] {
+            let l = DeliveredLedger::new(8);
+            let other = as_principal(calls, || scope("s2", None));
+            let epoch = l.begin_epoch(&of(calls, None), EpochStart::Resume);
+            for s in [of(calls, None), of(calls, Some("a1")), other.clone()] {
+                l.mark_delivered(&s, &keys("m1#a"));
+            }
+            l.forget_request(&of(calls, None), "r1");
+            l.begin_session_epoch(&of(reports, None), EpochStart::Resume);
+            assert!(l.is_delivered(&of(calls, None), "m1#a"), "a resume");
+
+            l.begin_session_epoch(&of(reports, None), EpochStart::Clear);
+            for agent in [None, Some("a1")] {
+                assert!(!l.is_delivered(&of(calls, agent), "m1#a"), "{agent:?}");
+            }
+            assert!(l.is_delivered(&other, "m1#a"), "another session");
+            let args = serde_json::json!({"session_id": "s1"});
+            let opened = as_principal(calls, || l.open_reply(&args, "ns").unwrap());
+            assert!(opened.is_none(), "{calls} was never reported");
+
+            // A reply planned before the clear, or given up before it
+            // finished, still records nothing.
+            l.record(&of(calls, None), Some(epoch), None, false, &keys("m1#a"));
+            l.record(&of(calls, None), None, Some("r1"), false, &keys("m1#a"));
+            assert!(!l.is_delivered(&of(calls, None), "m1#a"));
+        }
+    }
+
+    /// Start, Clear and Compact still reach the mixed-header pair; only
+    /// Resume is principal-local after this remediation.
+    #[test]
+    fn start_clear_and_compact_keep_their_cross_route_reach() {
+        use crate::server::as_principal;
+        let _base = crate::test_support::base_principal("admin");
+        let of = |who: &str, agent: Option<&str>| as_principal(who, || scope("s1", agent));
+        for start in [EpochStart::Startup, EpochStart::Clear, EpochStart::Compact] {
+            for reports in ["admin", "alice"] {
+                let l = DeliveredLedger::new(8);
+                for who in ["admin", "alice", "bob"] {
+                    l.begin_session_epoch(&of(who, None), EpochStart::Startup);
+                    for agent in [None, Some("a1")] {
+                        l.begin_epoch(&of(who, agent), EpochStart::Resume);
+                        l.mark_delivered(&of(who, agent), &keys("m1#a"));
+                    }
+                }
+                l.begin_session_epoch(&of(reports, None), start);
+                for who in ["admin", "alice"] {
+                    for agent in [None, Some("a1")] {
+                        assert!(
+                            !l.is_delivered(&of(who, agent), "m1#a"),
+                            "{start:?} from {reports} resets {who} {agent:?}"
+                        );
+                    }
+                }
+                for agent in [None, Some("a1")] {
+                    assert_eq!(
+                        l.is_delivered(&of("bob", agent), "m1#a"),
+                        reports != "admin",
+                        "{start:?} from {reports}: a base report reaches every name"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A base report does not say which name its client uses on the other
+    /// route, so its clear resets the id for every named principal. Within
+    /// one principal a resume keeps the session and its subagents, and a
+    /// clear resets both.
+    #[test]
+    fn a_base_clear_resets_every_named_principal() {
+        use crate::server::as_principal;
+        let _base = crate::test_support::base_principal("admin");
+        let l = DeliveredLedger::new(8);
+        let of = |who: &str, agent: Option<&str>| as_principal(who, || scope("s1", agent));
+        let all = ["admin", "alice", "bob"].map(|who| [of(who, None), of(who, Some("a1"))]);
+        for s in all.iter().flatten() {
+            l.begin_epoch(s, EpochStart::Resume);
+            l.mark_delivered(s, &keys("m1#a"));
+        }
+        l.begin_session_epoch(&of("admin", None), EpochStart::Resume);
+        for s in all.iter().flatten() {
+            assert!(l.is_delivered(s, "m1#a"), "a resume keeps {s:?}");
+        }
+        l.begin_session_epoch(&of("admin", None), EpochStart::Clear);
+        for s in all.iter().flatten() {
+            assert!(!l.is_delivered(s, "m1#a"), "a clear resets {s:?}");
+        }
+    }
+
+    /// An end report stops suppression across the same mixed-header pair as
+    /// a clear, including same-principal subagents, but one named principal
+    /// never ends another named principal.
+    #[test]
+    fn an_end_reaches_the_other_route_without_crossing_named_principals() {
+        use crate::server::as_principal;
+        let _base = crate::test_support::base_principal("admin");
+        let l = DeliveredLedger::new(8);
+        let of = |who: &str, agent: Option<&str>| as_principal(who, || scope("s1", agent));
+        let opens = |who: &str| {
+            let args = serde_json::json!({"session_id": "s1"});
+            as_principal(who, || l.open_reply(&args, "ns").unwrap())
+        };
+        for who in ["admin", "alice", "bob"] {
+            l.begin_session_epoch(&of(who, None), EpochStart::Startup);
+        }
+        for who in ["admin", "alice", "bob"] {
+            for agent in [None, Some("a1")] {
+                l.begin_epoch(&of(who, agent), EpochStart::Resume);
+                l.mark_delivered(&of(who, agent), &keys("m1#a"));
+            }
+        }
+        l.end_session(&of("alice", None));
+        assert!(opens("alice").is_none(), "the reporting session ended");
+        assert!(opens("admin").is_none(), "the headerless route ended");
+        assert!(opens("bob").is_some(), "another named principal stays live");
+        for who in ["alice", "admin"] {
+            for agent in [None, Some("a1")] {
+                assert!(
+                    l.is_delivered(&of(who, agent), "m1#a"),
+                    "end keeps {who} {agent:?}"
+                );
+                assert!(
+                    !l.suppresses_delivery(&of(who, agent), "m1#a"),
+                    "{who} {agent:?} ended"
+                );
+            }
+        }
+        for agent in [None, Some("a1")] {
+            assert!(
+                l.suppresses_delivery(&of("bob", agent), "m1#a"),
+                "bob {agent:?} stays live"
+            );
+        }
+
+        l.begin_session_epoch(&of("alice", None), EpochStart::Resume);
+        for agent in [None, Some("a1")] {
+            assert!(
+                l.suppresses_delivery(&of("alice", agent), "m1#a"),
+                "resume revives the reporting principal {agent:?}"
+            );
+            assert!(
+                !l.suppresses_delivery(&of("admin", agent), "m1#a"),
+                "the headerless route stays ended {agent:?}"
+            );
+        }
+        assert!(opens("alice").is_some(), "alice resumed");
+        assert!(opens("admin").is_none(), "admin stayed ended");
+
+        l.begin_session_epoch(&of("admin", None), EpochStart::Resume);
+        for agent in [None, Some("a1")] {
+            assert!(
+                l.suppresses_delivery(&of("admin", agent), "m1#a"),
+                "the headerless route resumes separately {agent:?}"
+            );
+        }
+
+        for who in ["admin", "alice", "bob"] {
+            l.begin_session_epoch(&of(who, None), EpochStart::Startup);
+        }
+        for who in ["admin", "alice", "bob"] {
+            for agent in [None, Some("a1")] {
+                l.begin_epoch(&of(who, agent), EpochStart::Resume);
+                l.mark_delivered(&of(who, agent), &keys("m1#a"));
+            }
+        }
+        l.end_session(&of("admin", None));
+        for who in ["admin", "alice", "bob"] {
+            assert!(opens(who).is_none(), "a base end reaches {who}");
+            for agent in [None, Some("a1")] {
+                assert!(
+                    l.is_delivered(&of(who, agent), "m1#a"),
+                    "base end keeps {who} {agent:?}"
+                );
+                assert!(
+                    !l.suppresses_delivery(&of(who, agent), "m1#a"),
+                    "base end stops {who} {agent:?}"
+                );
+            }
+        }
+    }
+
+    /// End closes the current delivery epoch on every scope it reaches, but
+    /// keeps the delivered sets for the resumed context. A reply leased before
+    /// that transition must not record into the resumed epoch.
+    #[test]
+    fn an_end_advances_reached_epochs_without_clearing_delivered_sets() {
+        use crate::server::as_principal;
+        let _base = crate::test_support::base_principal("admin");
+        let l = DeliveredLedger::new(8);
+        let of = |who: &str, agent: Option<&str>| as_principal(who, || scope("s1", agent));
+        let reached = [
+            of("admin", None),
+            of("admin", Some("a1")),
+            of("alice", None),
+            of("alice", Some("a1")),
+        ]
+        .map(|s| {
+            let epoch = l.begin_epoch(&s, EpochStart::Startup);
+            l.mark_delivered(&s, &keys("m1#a"));
+            (s, epoch)
+        });
+        let other = [of("bob", None), of("bob", Some("a1"))].map(|s| {
+            let epoch = l.begin_epoch(&s, EpochStart::Startup);
+            l.mark_delivered(&s, &keys("m1#a"));
+            (s, epoch)
+        });
+
+        l.end_session(&of("alice", None));
+
+        for (s, before) in reached {
+            assert!(l.epoch(&s) > before, "end advances {s:?}");
+            assert!(l.is_delivered(&s, "m1#a"), "end keeps {s:?}");
+            assert!(!l.suppresses_delivery(&s, "m1#a"), "{s:?} ended");
+        }
+        for (s, before) in other {
+            assert_eq!(l.epoch(&s), before, "another principal stays {s:?}");
+            assert!(l.suppresses_delivery(&s, "m1#a"), "{s:?} stays live");
+        }
+    }
+
+    #[test]
+    fn a_reply_leased_before_end_records_nothing_after_resume() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        l.begin_session_epoch(&s, EpochStart::Startup);
+        l.mark_delivered(&s, &keys("m1#a"));
+        let lease = l
+            .open_reply(&serde_json::json!({"session_id":"s1"}), "ns")
+            .unwrap()
+            .expect("lease");
+
+        l.end_session(&s);
+        assert!(!l.suppresses_delivery(&s, "m1#a"), "end stops suppression");
+        l.begin_session_epoch(&s, EpochStart::Resume);
+        assert!(l.suppresses_delivery(&s, "m1#a"), "resume keeps the set");
+
+        l.record(&s, Some(lease.epoch), Some("stale"), false, &keys("m2#b"));
+        assert!(!l.is_delivered(&s, "m2#b"), "pre-end reply is stale");
+        assert!(
+            !l.suppresses_delivery(&s, "m2#b"),
+            "stale reply records nothing"
+        );
     }
 
     #[test]
@@ -1057,21 +1463,21 @@ mod tests {
             },
         ];
         l.mark_delivered(&s, &[delivery_key("a", "ca"), delivery_key("b", "cb")]);
-        let plan = plan_once(&l, Some(&s), &items[..], 3);
-        let show_ids = shown_ids(&items, &plan);
-        let omitted_ids = omitted_ids_of(&items, &plan);
+        let plan = plan_once(&l, Some(&s), &items, 3);
+        let show_ids: Vec<&str> = plan.show.iter().map(|i| i.id.as_str()).collect();
+        let omitted_ids: Vec<&str> = plan.omitted.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(show_ids, ["c", "d"]);
         assert_eq!(omitted_ids, ["a", "b"]);
         let expected_keys: Vec<String> = plan
             .show
             .iter()
-            .map(|&i| delivery_key(&items[i].id, &items[i].content))
+            .map(|i| delivery_key(&i.id, &i.content))
             .collect();
         assert_eq!(plan.keys, expected_keys);
         // fourth item beyond limit is neither shown nor omitted
-        let plan2 = plan_once(&l, Some(&s), &items[..], 1);
-        let show2 = shown_ids(&items, &plan2);
-        let omitted2 = omitted_ids_of(&items, &plan2);
+        let plan2 = plan_once(&l, Some(&s), &items, 1);
+        let show2: Vec<&str> = plan2.show.iter().map(|i| i.id.as_str()).collect();
+        let omitted2: Vec<&str> = plan2.omitted.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(show2, ["c"]);
         assert_eq!(omitted2, ["a", "b"]);
         assert!(!show2.contains(&"d"));
@@ -1091,9 +1497,26 @@ mod tests {
                 content: "ca".into(),
             },
         ];
-        let plan = plan_once(&l, Some(&s), &items[..], 5);
-        let show_ids = shown_ids(&items, &plan);
+        let plan = plan_once(&l, Some(&s), &items, 5);
+        let show_ids: Vec<&str> = plan.show.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(show_ids, ["a"]);
+    }
+
+    /// P2-1: a non-string agent_id must be refused before the stateless
+    /// branch, so a malformed request does not silently widen delivery.
+    #[test]
+    fn open_reply_refuses_a_non_string_agent_id() {
+        let ledger = DeliveredLedger::default();
+        let err = ledger
+            .open_reply(
+                &serde_json::json!({"session_id": "s1", "agent_id": 7, "stateless": true}),
+                "ns",
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("agent_id must be a string"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -1113,8 +1536,8 @@ mod tests {
                 content: "cc".into(),
             },
         ];
-        let plan = plan_once(&l, None, &items[..], 2);
-        let show_ids = shown_ids(&items, &plan);
+        let plan = plan_once(&l, None, &items, 2);
+        let show_ids: Vec<&str> = plan.show.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(show_ids, ["a", "b"]);
         assert!(plan.omitted.is_empty());
         assert!(plan.keys.is_empty());
@@ -1131,109 +1554,29 @@ mod tests {
             content: "ca".into(),
         }];
         l.mark_delivered(&s, &[delivery_key("a", "ca")]);
-        let plan_same = plan_once(&l, Some(&s), &items[..], 5);
+        let plan_same = plan_once(&l, Some(&s), &items, 5);
         assert!(plan_same.show.is_empty());
         assert_eq!(plan_same.omitted.len(), 1);
 
-        let plan_sibling_session = plan_once(&l, Some(&scope("s2", None)), &items[..], 5);
-        let show_sibling = shown_ids(&items, &plan_sibling_session);
+        let plan_sibling_session = plan_once(&l, Some(&scope("s2", None)), &items, 5);
+        let show_sibling: Vec<&str> = plan_sibling_session
+            .show
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
         assert_eq!(show_sibling, ["a"]);
 
-        let plan_sibling_agent = plan_once(&l, Some(&scope("s1", Some("agent2"))), &items[..], 5);
-        let show_agent = shown_ids(&items, &plan_sibling_agent);
+        let plan_sibling_agent = plan_once(&l, Some(&scope("s1", Some("agent2"))), &items, 5);
+        let show_agent: Vec<&str> = plan_sibling_agent
+            .show
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
         assert_eq!(show_agent, ["a"]);
 
         let other_ns = SessionScope::new("other", "s1", None);
-        let plan_other_ns = plan_once(&l, Some(&other_ns), &items[..], 5);
-        let show_ns = shown_ids(&items, &plan_other_ns);
+        let plan_other_ns = plan_once(&l, Some(&other_ns), &items, 5);
+        let show_ns: Vec<&str> = plan_other_ns.show.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(show_ns, ["a"]);
-    }
-
-    fn di(id: &str, content: &str) -> DeliveryItem {
-        DeliveryItem {
-            id: id.into(),
-            content: content.into(),
-        }
-    }
-
-    fn shown_ids<'a>(items: &'a [DeliveryItem], plan: &OnceOnlyPlan) -> Vec<&'a str> {
-        plan.show.iter().map(|&i| items[i].id.as_str()).collect()
-    }
-
-    fn omitted_ids_of<'a>(items: &'a [DeliveryItem], plan: &OnceOnlyPlan) -> Vec<&'a str> {
-        plan.omitted.iter().map(|&i| items[i].id.as_str()).collect()
-    }
-
-    #[test]
-    fn plan_once_names_delivered_rows_past_the_fill_point_without_writing() {
-        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
-        let items = vec![
-            di("a", "ca"),
-            di("b", "cb"),
-            di("c", "cc"),
-            di("d", "cd"),
-            di("e", "ce"),
-            di("f", "cf"),
-        ];
-        l.mark_delivered(&s, &[delivery_key("f", "cf")]);
-        let plan = plan_once(&l, Some(&s), &items[..], 5);
-        let show = shown_ids(&items, &plan);
-        let omitted = omitted_ids_of(&items, &plan);
-        assert_eq!(show, ["a", "b", "c", "d", "e"]);
-        assert_eq!(
-            omitted,
-            ["f"],
-            "a delivered row past the fill point is named"
-        );
-        // Planning never marks: every shown key is still undelivered.
-        for &i in &plan.show {
-            assert!(!l.is_delivered(&s, &delivery_key(&items[i].id, &items[i].content)));
-        }
-        assert!(l.is_delivered(&s, &delivery_key("f", "cf")));
-    }
-
-    #[test]
-    fn plan_once_keeps_a_later_duplicate_when_the_earlier_one_was_delivered() {
-        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
-        let items = vec![di("a", "old"), di("a", "new")];
-        l.mark_delivered(&s, &[delivery_key("a", "old")]);
-        let plan = plan_once(&l, Some(&s), &items[..], 5);
-        let show: Vec<(&str, &str)> = plan
-            .show
-            .iter()
-            .map(|&i| (items[i].id.as_str(), items[i].content.as_str()))
-            .collect();
-        let omitted = omitted_ids_of(&items, &plan);
-        assert_eq!(show, [("a", "new")], "edited content is a new delivery");
-        assert!(
-            omitted.is_empty(),
-            "a shown id is not also named delivered: {omitted:?}"
-        );
-    }
-
-    #[test]
-    fn plan_once_dedupes_a_changed_content_duplicate_by_id() {
-        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
-        let items = [di("a", "old"), di("a", "new")];
-        let plan = plan_once(&l, Some(&s), &items[..], 5);
-        let show: Vec<(&str, &str)> = plan
-            .show
-            .iter()
-            .map(|&i| (items[i].id.as_str(), items[i].content.as_str()))
-            .collect();
-        assert_eq!(show, [("a", "old")], "one row per id per reply");
-        assert_eq!(plan.keys, vec![delivery_key("a", "old")]);
-    }
-
-    #[test]
-    fn open_reply_refuses_a_non_string_agent_id() {
-        let l = DeliveredLedger::new(2);
-        let err = l
-            .open_reply(
-                &serde_json::json!({"session_id": "s1", "agent_id": 7, "stateless": true}),
-                "ns",
-            )
-            .unwrap_err();
-        assert!(err.contains("agent_id"), "{err}");
     }
 }

@@ -173,6 +173,29 @@ line refers only to body rows.
 - Ledger is memory-only; a daemon restart resends a context, which is safe and
   matches `src/context/delivered.rs:1-3`.
 
+### 3.4 Lifecycle reach
+
+`Resume` keeps the context and its delivered set. It revives only the
+reporting principal's main and subagent scopes. If a client sends its principal
+header on only one route, the other route stays ended after an `end` and safely
+receives its delivered memories again until that route also reports `resume`.
+`Startup`, `Clear`, `Compact` and `End` reach the same scopes, among those the
+ledger already holds for that namespace and session id: a named report also
+reaches the base principal, and a base report (no header, or a header naming
+the base principal) reaches every named principal. Each reach includes that
+principal's subagent scopes; two different named principals remain isolated.
+A `Startup` whose reason is `resume`, or names no known reason, is a `Resume`.
+Characterization tests pin the reach of `Startup`, `Clear` and `Compact`. For
+`End` they pin a base report's reach to every named principal and a named
+report's epoch advance, and a named-principal-stays-ended test pins the Resume
+exception.
+
+`End` advances every reached scope's epoch while preserving its delivered set
+and request bookkeeping. `Resume` keeps that advanced epoch. A reply leased
+before `End` is therefore stale after `End` -> `Resume`: the snapshot replans
+without a scope, re-sends its rows, and records nothing, while file-touch
+suppression follows the preserved set once `Resume` revives the scope.
+
 ## 4. Testing
 
 `src/context/delivered.rs` unit tests:

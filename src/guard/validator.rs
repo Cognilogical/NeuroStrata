@@ -144,19 +144,36 @@ impl GuardValidator {
         cwd: &str,
         use_sandbox: bool,
     ) -> (ValidateVerdict, Vec<String>) {
+        let retry = crate::store::ladybug::BusyRetry::start();
+        self.validate_within(action_type, payload, cwd, use_sandbox, retry)
+            .await
+    }
+
+    /// [`Self::validate`] for a caller that already read the store in this
+    /// call: its rule reads share the caller's busy-retry window.
+    pub(crate) async fn validate_within(
+        &self,
+        action_type: &str,
+        payload: &str,
+        cwd: &str,
+        use_sandbox: bool,
+        retry: crate::store::ladybug::BusyRetry,
+    ) -> (ValidateVerdict, Vec<String>) {
         info!(
             "Validating action: {} in namespace: {}",
             action_type, self.namespace
         );
 
         // Step 1: Semantic evaluation - find matching behavioral rules
-        let matching_rules = match self.semantic.candidate_rules().await {
+        // Busy reads are retried within `retry`; a store still busy after that
+        // rejects below, as any rule-listing error does.
+        let matching_rules = match self.semantic.candidate_rules_within(retry).await {
             Ok(rules) => rules,
             Err(e) => {
-                tracing::error!("Semantic evaluation failed: {}", e);
+                tracing::error!("Semantic evaluation failed: {e:#}");
                 return (
                     ValidateVerdict::DeterministicReject {
-                        reasons: vec![format!("Semantic evaluation error: {}", e)],
+                        reasons: vec![format!("Semantic evaluation error: {e:#}")],
                         constraints: vec![],
                     },
                     vec![],
@@ -561,10 +578,16 @@ impl GuardValidator {
                         serde_json::Value::String(s) => {
                             Self::collect_mutation_string(key, s, paths, shebangs);
                         }
-                        serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
-                            if !Self::walk_mutation_json(val, depth + 1, budget, paths, shebangs) {
-                                complete = false;
-                            }
+                        serde_json::Value::Object(_) | serde_json::Value::Array(_)
+                            if !Self::walk_mutation_json(
+                                val,
+                                depth + 1,
+                                budget,
+                                paths,
+                                shebangs,
+                            ) =>
+                        {
+                            complete = false;
                         }
                         _ => {}
                     }
@@ -803,7 +826,7 @@ impl GuardValidator {
         let mut in_double = false;
         let mut escaped = false;
 
-        while let Some(c) = chars.next() {
+        while let Some(c) = std::iter::Iterator::next(&mut chars) {
             if escaped {
                 current.push(c);
                 escaped = false;
@@ -863,7 +886,7 @@ impl GuardValidator {
         let mut in_double = false;
         let mut escaped = false;
 
-        while let Some(c) = chars.next() {
+        for c in chars.by_ref() {
             if escaped {
                 current.push(c);
                 in_token = true;
@@ -949,7 +972,7 @@ impl GuardValidator {
         let mut in_single = false;
         let mut escaped = false;
 
-        while let Some(c) = chars.next() {
+        while let Some(c) = std::iter::Iterator::next(&mut chars) {
             if escaped {
                 escaped = false;
                 continue;
@@ -966,7 +989,7 @@ impl GuardValidator {
                 let _ = chars.next();
                 let mut depth = 1usize;
                 let mut inner = String::new();
-                while let Some(ic) = chars.next() {
+                for ic in chars.by_ref() {
                     if ic == '(' {
                         depth += 1;
                     } else if ic == ')' {
@@ -983,7 +1006,7 @@ impl GuardValidator {
             } else if !in_single && c == '`' {
                 let mut inner = String::new();
                 let mut bt_escaped = false;
-                while let Some(ic) = chars.next() {
+                for ic in chars.by_ref() {
                     if bt_escaped {
                         inner.push(ic);
                         bt_escaped = false;
@@ -1139,7 +1162,7 @@ impl GuardValidator {
         self.semantic
             .candidate_rules()
             .await
-            .map_err(|e| format!("Failed to list rules: {}", e))
+            .map_err(|e| format!("Failed to list rules: {e:#}"))
     }
 }
 
@@ -1154,12 +1177,9 @@ mod tests {
     #[test]
     fn json_payloads_are_bounded_before_deserialization() {
         let too_deep = format!(
-            "{{\"command\": {}}}",
-            format!(
-                "{}0{}",
-                "[".repeat(MAX_JSON_NESTING_DEPTH + 1),
-                "]".repeat(MAX_JSON_NESTING_DEPTH + 1)
-            )
+            "{{\"command\": {}0{}}}",
+            "[".repeat(MAX_JSON_NESTING_DEPTH + 1),
+            "]".repeat(MAX_JSON_NESTING_DEPTH + 1)
         );
         assert!(GuardValidator::validated_json_object(&too_deep).is_none());
 
@@ -1187,12 +1207,9 @@ mod tests {
         assert_eq!(cmds, vec![too_large.clone()]);
 
         let too_deep = format!(
-            "{{\"path\": {}}}",
-            format!(
-                "{}0{}",
-                "[".repeat(MAX_JSON_NESTING_DEPTH + 1),
-                "]".repeat(MAX_JSON_NESTING_DEPTH + 1)
-            )
+            "{{\"path\": {}0{}}}",
+            "[".repeat(MAX_JSON_NESTING_DEPTH + 1),
+            "]".repeat(MAX_JSON_NESTING_DEPTH + 1)
         );
         let (paths, _shebangs, complete) =
             GuardValidator::extract_file_mutation_targets_and_shebangs(&too_deep);
