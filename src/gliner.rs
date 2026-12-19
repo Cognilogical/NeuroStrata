@@ -938,19 +938,35 @@ mod tests {
         assert!(decode_gliner_outputs(&[1, 0, 2, 2], &[], 0, 2, 0.5).is_none());
     }
 
+    /// Zero labels has no spans to emit; every matching layout must return
+    /// `None` rather than treating it as a successful empty decode.
+    #[test]
+    fn decode_gliner_outputs_rejects_zero_labels() {
+        assert!(
+            decode_gliner_outputs(&[1, 4, 0], &[], 4, 0, 0.5).is_none(),
+            "token-classification layout with zero labels must be rejected"
+        );
+        assert!(
+            decode_gliner_outputs(&[1, 4, 1, 0], &[], 4, 0, 0.5).is_none(),
+            "span-matrix layout with zero labels must be rejected"
+        );
+    }
+
     /// The triangular window count must use checked arithmetic: an overflowing
     /// token count must reject the shape, not panic or wrap into a match.
     #[test]
     fn decode_gliner_outputs_checks_triangular_window_overflow() {
-        // Addition overflow (`num_tokens + 1`); pre-fix wrapping yields s=0
-        // and would decode the empty tensor as a successful span shape.
+        // Addition overflow (`num_tokens + 1`): wrapping add/mul yields s=0,
+        // which matches `[1, 0, 2]` and would return Some(empty).
         assert!(
             decode_gliner_outputs(&[1, 0, 2], &[], usize::MAX, 2, 0.5).is_none(),
             "addition-overflow triangular window must not panic or decode"
         );
-        // Multiplication overflow with a non-overflowing `num_tokens + 1`.
+        // Multiplication overflow with a non-overflowing `num_tokens + 1`:
+        // `(MAX-2) * (MAX-1)` wraps to 6, so wrapping arithmetic yields s=3
+        // and matches `[1, 3, 2]` instead of rejecting it.
         assert!(
-            decode_gliner_outputs(&[1, 0, 2], &[], usize::MAX / 2, 2, 0.5).is_none(),
+            decode_gliner_outputs(&[1, 3, 2], &[], usize::MAX - 2, 2, 0.5).is_none(),
             "multiplication-overflow triangular window must not decode"
         );
     }

@@ -28890,6 +28890,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prefilter_accepts_exactly_at_scan_cap() {
+        let store = retired_test_store().await;
+        // One upsert seeds the store's embedding marker; the bulk raw rows
+        // bring the namespace to exactly PREFILTER_SCAN_CAP rows.
+        store
+            .upsert(
+                "probe",
+                "cap-seed",
+                vec![1.0, 0.0, 0.0, 0.0],
+                retired_test_payload("fact", "agent", json!({})),
+            )
+            .await
+            .unwrap();
+        store
+            .with_conn(|conn| {
+                conn.query(&format!(
+                    "UNWIND range(1, {}) AS n CREATE (:Memory {{id: 'cap-' + string(n), namespace: 'probe', content: 'row', user_id: 'agent', memory_type: 'fact', agent_name: 'agent', location: '', location_lines: '', metadata: '{{}}', embedding: [1.0, 0.0, 0.0, 0.0]}})",
+                    PREFILTER_SCAN_CAP - 1
+                ))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let at_cap_rows = store
+            .with_conn(|conn| {
+                let count = conn
+                    .query(&prefilter_query("probe", "", PREFILTER_SCAN_CAP))?
+                    .get_num_tuples() as usize;
+                Ok(count)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            at_cap_rows, PREFILTER_SCAN_CAP,
+            "fixture must sit exactly at the > cap boundary"
+        );
+        let query = vec![1.0, 0.0, 0.0, 0.0];
+        let baseline = search_with_prefilter_override(&store, query.clone(), 5, false)
+            .await
+            .unwrap();
+        let filtered = search_with_prefilter_override(&store, query, 5, true)
+            .await
+            .unwrap();
+        let ids = |outcome: &DomainSearchOutcome| -> Vec<String> {
+            outcome.results.iter().map(|r| r.id.clone()).collect()
+        };
+        assert_eq!(ids(&filtered), ids(&baseline));
+        assert!(filtered
+            .results
+            .iter()
+            .all(
+                |r| r.evidence.as_ref().is_some_and(|evs| evs.iter().any(|e| e
+                    .derivation
+                    .iter()
+                    .any(|d| d.contains("exact_dot_prefilter"))))
+            ));
+    }
+
+    #[tokio::test]
     async fn legacy_row_presence_is_rechecked_inside_the_write_turn() {
         let store = retired_test_store().await;
         store

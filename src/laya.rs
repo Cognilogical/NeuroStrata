@@ -249,6 +249,9 @@ impl<'a> ProtoFields<'a> {
             .find(|(f, _)| *f == n)
             .map(|(_, v)| *v)
     }
+    fn count_varint_field(&self, n: u32) -> usize {
+        self.varint_fields.iter().filter(|(f, _)| *f == n).count()
+    }
     fn first_len_field(&self, n: u32) -> Option<&'a [u8]> {
         self.len_fields
             .iter()
@@ -322,6 +325,25 @@ fn scan_proto_fields(mut buf: &[u8]) -> std::result::Result<ProtoFields<'_>, Str
     Ok(out)
 }
 
+fn reject_duplicate_singular(
+    fields: &ProtoFields<'_>,
+    varint_fields: &[u32],
+    len_fields: &[u32],
+    context: &str,
+) -> Result<()> {
+    for &n in varint_fields {
+        if fields.count_varint_field(n) > 1 {
+            return Err(anyhow!("{context} has duplicate singular field {n}"));
+        }
+    }
+    for &n in len_fields {
+        if fields.count_len_field(n) > 1 {
+            return Err(anyhow!("{context} has duplicate singular field {n}"));
+        }
+    }
+    Ok(())
+}
+
 fn utf8_field<'a>(fields: &ProtoFields<'a>, n: u32, label: &str) -> Result<Option<&'a str>> {
     match fields.first_len_field(n) {
         None => Ok(None),
@@ -333,11 +355,26 @@ fn utf8_field<'a>(fields: &ProtoFields<'a>, n: u32, label: &str) -> Result<Optio
     }
 }
 
-/// Validate that ONNX bytes are a structurally valid Laya model graph. Fail
-/// closed: malformed, truncated, empty, or contract-violating graphs are
+/// Validate ONNX bytes against Laya's structural graph contract.
+///
+/// Every graph must carry a positive `ir_version`, at least one opset import,
+/// a graph with nodes/inputs/outputs, named inputs and outputs, a non-empty
+/// `op_type` and at least one output on each node, and matching
+/// `feature_schema`/`feature_names` metadata when those entries are present.
+/// Duplicate singular protobuf fields are rejected so validation cannot read
+/// a different occurrence than protobuf/ORT runtime semantics.
+///
+/// A single-node compact graph must be a `Gemm` with data/weight/bias inputs,
+/// weight and bias initializers, and `feature_schema=laya_pair_v1`. Multi-node
+/// exported graphs are checked for protobuf structure only: they use the
+/// exporter's op set and need no schema metadata; their input shape is
+/// validated when the ORT session loads the model.
+///
+/// Fail closed: malformed, truncated, empty, or contract-violating graphs are
 /// rejected without relying on size thresholds or stub marker substrings.
 pub fn validate_laya_onnx_graph_structure(bytes: &[u8]) -> Result<()> {
     let top = scan_proto_fields(bytes).map_err(|e| anyhow!("invalid ONNX protobuf: {e}"))?;
+    reject_duplicate_singular(&top, &[1, 5], &[2, 3, 4, 6, 7], "ONNX model")?;
     let ir_version = top
         .varint(1)
         .ok_or_else(|| anyhow!("ONNX model missing ir_version"))?;
@@ -348,6 +385,7 @@ pub fn validate_laya_onnx_graph_structure(bytes: &[u8]) -> Result<()> {
     for opset_bytes in top.all_len_fields(8) {
         let opset = scan_proto_fields(opset_bytes)
             .map_err(|e| anyhow!("invalid ONNX opset_import protobuf: {e}"))?;
+        reject_duplicate_singular(&opset, &[2], &[1], "ONNX opset_import")?;
         let version = opset
             .varint(2)
             .ok_or_else(|| anyhow!("ONNX opset_import missing version"))?;
@@ -365,6 +403,7 @@ pub fn validate_laya_onnx_graph_structure(bytes: &[u8]) -> Result<()> {
         .ok_or_else(|| anyhow!("ONNX model missing graph"))?;
     let graph =
         scan_proto_fields(graph_bytes).map_err(|e| anyhow!("invalid ONNX graph protobuf: {e}"))?;
+    reject_duplicate_singular(&graph, &[], &[2, 10], "ONNX graph")?;
 
     // GraphProto.name is optional in the ONNX schema; validate UTF-8 only
     // when present.
@@ -382,6 +421,7 @@ pub fn validate_laya_onnx_graph_structure(bytes: &[u8]) -> Result<()> {
     for value_info_bytes in graph.all_len_fields(11).chain(graph.all_len_fields(12)) {
         let value_info = scan_proto_fields(value_info_bytes)
             .map_err(|e| anyhow!("invalid ONNX value_info protobuf: {e}"))?;
+        reject_duplicate_singular(&value_info, &[], &[1, 2, 3], "ONNX value_info")?;
         let name = utf8_field(&value_info, 1, "ONNX graph input/output name")?
             .map(str::trim)
             .filter(|name| !name.is_empty())
@@ -390,9 +430,11 @@ pub fn validate_laya_onnx_graph_structure(bytes: &[u8]) -> Result<()> {
     }
 
     let mut single_node_op: Option<String> = None;
+    let mut single_node_inputs = 0usize;
     for node_bytes in graph.all_len_fields(1) {
         let node = scan_proto_fields(node_bytes)
             .map_err(|e| anyhow!("invalid ONNX node protobuf: {e}"))?;
+        reject_duplicate_singular(&node, &[], &[3, 4, 6, 7], "ONNX node")?;
         let op_type = utf8_field(&node, 4, "ONNX node op_type")?
             .map(str::trim)
             .filter(|op| !op.is_empty())
@@ -402,6 +444,7 @@ pub fn validate_laya_onnx_graph_structure(bytes: &[u8]) -> Result<()> {
         }
         if node_count == 1 {
             single_node_op = Some(op_type.to_string());
+            single_node_inputs = node.count_len_field(1);
         }
     }
 
@@ -410,6 +453,7 @@ pub fn validate_laya_onnx_graph_structure(bytes: &[u8]) -> Result<()> {
     for entry_bytes in top.all_len_fields(14) {
         let entry = scan_proto_fields(entry_bytes)
             .map_err(|e| anyhow!("invalid ONNX metadata_props protobuf: {e}"))?;
+        reject_duplicate_singular(&entry, &[], &[1, 2], "ONNX metadata_props entry")?;
         let key = utf8_field(&entry, 1, "ONNX metadata key")?
             .ok_or_else(|| anyhow!("ONNX metadata_props entry missing key"))?;
         let value = utf8_field(&entry, 2, "ONNX metadata value")?
@@ -437,6 +481,16 @@ pub fn validate_laya_onnx_graph_structure(bytes: &[u8]) -> Result<()> {
         if op_type != "Gemm" {
             return Err(anyhow!(
                 "single-node ONNX graph op must be Gemm, got {op_type:?}"
+            ));
+        }
+        if single_node_inputs < 3 {
+            return Err(anyhow!(
+                "single-node Gemm must declare data, weight, and bias inputs"
+            ));
+        }
+        if graph.count_len_field(5) < 2 {
+            return Err(anyhow!(
+                "single-node Gemm requires weight and bias initializers"
             ));
         }
         if feature_schema.is_none() {
@@ -487,5 +541,142 @@ mod tests {
     fn validate_accepts_graph_without_optional_name() {
         let bytes = model_without_graph_name();
         validate_laya_onnx_graph_structure(&bytes).expect("GraphProto.name is optional in ONNX");
+    }
+
+    fn rebuild_with_graph(model: &[u8], edit: impl FnOnce(&ProtoFields<'_>) -> Vec<u8>) -> Vec<u8> {
+        let top = scan_proto_fields(model).expect("valid model");
+        let graph_bytes = top.first_len_field(7).expect("model has graph");
+        let graph = scan_proto_fields(graph_bytes).expect("valid graph");
+        let new_graph = edit(&graph);
+        let mut out = Vec::new();
+        for (field, value) in &top.varint_fields {
+            pb_int(&mut out, *field, *value as i64);
+        }
+        for (field, bytes) in &top.len_fields {
+            if *field == 7 {
+                pb_msg(&mut out, 7, &new_graph);
+            } else {
+                pb_bytes(&mut out, *field, bytes);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_singular_fields() {
+        let valid = build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        validate_laya_onnx_graph_structure(&valid).expect("baseline model must validate");
+
+        // A second ir_version (7 then 0): first-wins validation would accept.
+        let mut duplicate_ir = valid.clone();
+        pb_int(&mut duplicate_ir, 1, 0);
+        let err = validate_laya_onnx_graph_structure(&duplicate_ir)
+            .expect_err("duplicate ir_version must be rejected");
+        assert!(
+            err.to_string().contains("duplicate singular"),
+            "unexpected error: {err}"
+        );
+
+        // A second graph field after a compliant first graph: runtime
+        // last-wins semantics would execute the other graph.
+        let top = scan_proto_fields(&valid).expect("valid model");
+        let graph = top.first_len_field(7).expect("model has graph");
+        let mut duplicate_graph = valid.clone();
+        pb_msg(&mut duplicate_graph, 7, graph);
+        let err = validate_laya_onnx_graph_structure(&duplicate_graph)
+            .expect_err("duplicate graph field must be rejected");
+        assert!(
+            err.to_string().contains("duplicate singular"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_weightless_or_inputless_single_gemm() {
+        let valid = build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        let weightless = rebuild_with_graph(&valid, |graph| {
+            let mut out = Vec::new();
+            for (field, value) in &graph.varint_fields {
+                pb_int(&mut out, *field, *value as i64);
+            }
+            for (field, bytes) in &graph.len_fields {
+                if *field != 5 {
+                    pb_bytes(&mut out, *field, bytes);
+                }
+            }
+            out
+        });
+        let err = validate_laya_onnx_graph_structure(&weightless)
+            .expect_err("single Gemm without weight/bias initializers is a stub");
+        assert!(
+            err.to_string().contains("initializers"),
+            "unexpected error: {err}"
+        );
+
+        let fewer_inputs = rebuild_with_graph(&valid, |graph| {
+            let mut out = Vec::new();
+            for (field, value) in &graph.varint_fields {
+                pb_int(&mut out, *field, *value as i64);
+            }
+            for (field, bytes) in &graph.len_fields {
+                if *field == 1 {
+                    let node = scan_proto_fields(bytes).expect("node");
+                    let mut node_out = Vec::new();
+                    for (nf, nv) in &node.varint_fields {
+                        pb_int(&mut node_out, *nf, *nv as i64);
+                    }
+                    let mut kept_inputs = 0usize;
+                    for (nf, nb) in &node.len_fields {
+                        if *nf == 1 {
+                            if kept_inputs < 2 {
+                                pb_bytes(&mut node_out, *nf, nb);
+                                kept_inputs += 1;
+                            }
+                        } else {
+                            pb_bytes(&mut node_out, *nf, nb);
+                        }
+                    }
+                    pb_bytes(&mut out, 1, &node_out);
+                } else {
+                    pb_bytes(&mut out, *field, bytes);
+                }
+            }
+            out
+        });
+        let err = validate_laya_onnx_graph_structure(&fewer_inputs)
+            .expect_err("single Gemm without data/weight/bias inputs is a stub");
+        assert!(
+            err.to_string().contains("inputs"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_multi_node_exported_graph_without_schema_metadata() {
+        // Multi-node exporters use their own op set and need no
+        // feature_schema metadata; the documented contract pins this
+        // exception instead of pretending the compact Gemm check applies.
+        let mut node1 = Vec::new();
+        pb_str(&mut node1, 1, "x");
+        pb_str(&mut node1, 1, "w");
+        pb_str(&mut node1, 2, "h");
+        pb_str(&mut node1, 4, "MatMul");
+        let mut node2 = Vec::new();
+        pb_str(&mut node2, 1, "h");
+        pb_str(&mut node2, 2, "y");
+        pb_str(&mut node2, 4, "CustomExportOp");
+        let mut graph = Vec::new();
+        pb_msg(&mut graph, 1, &node1);
+        pb_msg(&mut graph, 1, &node2);
+        pb_msg(&mut graph, 11, &onnx_value_info("x", &[1, 6]));
+        pb_msg(&mut graph, 12, &onnx_value_info("y", &[1, 1]));
+        let mut opset = Vec::new();
+        pb_int(&mut opset, 2, 13);
+        let mut model = Vec::new();
+        pb_int(&mut model, 1, 7);
+        pb_msg(&mut model, 8, &opset);
+        pb_msg(&mut model, 7, &graph);
+        validate_laya_onnx_graph_structure(&model)
+            .expect("multi-node exported graph without schema metadata must validate");
     }
 }
