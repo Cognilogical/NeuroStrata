@@ -692,7 +692,7 @@ async fn _with_watch_inner(
                     },
                     {
                         "name": "neurostrata_supersede_memory",
-                        "description": "Correct a memory that is wrong or out of date. Stores your new text as a new memory and retires the old one, which keeps its original wording as history and stops being returned by search. Re-embeds, so search matches the new wording and not the words you replaced. The reply has a similar_memories line, on its own line and last in this tool's reply: a JSON list of the 3 other live rules, facts and memories of the corrected memory's own type in the namespace nearest in meaning to the new or the old text, closest first (id, memory_type, content), [] when there are none. A procedure is compared with the live procedures that share its trigger. Being near does not make them copies, so read each one and supersede or archive each one that states the same claim.",
+                        "description": "Correct a memory that is wrong or out of date. Stores your new text as a new memory and retires the old one, which keeps its original wording as history and stops being returned by search. Re-embeds, so search matches the new wording and not the words you replaced. The reply has a similar_memories line, on its own line and last in this tool's reply: a JSON list of the 3 other live rules, facts and memories of the corrected memory's own type in the namespace nearest in meaning to the new or the old text, closest first (id, memory_type, content), [] when there are none, and always [] when the corrected memory is a task or records a failed attempt. A procedure is compared with the live procedures that share its trigger. Being near does not make them copies, so read each one and supersede or archive each one that states the same claim.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -6728,7 +6728,7 @@ async fn handle_add_memory(
                             match matched_row(&store, namespace, &hint.candidate_id, principal)
                                 .await
                             {
-                                MatchedRow::Unnamed => RETIRE_ADVICE.to_string(),
+                                MatchedRow::Unnamed => " Nothing was stored.".to_string(),
                                 MatchedRow::Unread => " The stored memory it matched could not be read, so it is not named. Nothing was stored; save it again later.".to_string(),
                                 MatchedRow::Retirable => format!(
                                     " It judged this a duplicate of stored memory {}.{RETIRE_ADVICE}",
@@ -23988,6 +23988,40 @@ mod tests {
         );
     }
 
+    /// A blocked write whose matched row the caller may not read gives no
+    /// advice to retire anything: there is no row to name, and it may be one
+    /// from the mesh.
+    #[tokio::test]
+    async fn add_memory_blocked_on_a_row_the_caller_may_not_read_gives_no_retirement_advice() {
+        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        seed_rule(
+            &store,
+            "probe",
+            "always use podman",
+            serde_json::json!({
+                "visible_to": ["owner-team"],
+                "mesh": { "lifecycle_state": "active" },
+            }),
+        )
+        .await;
+        let reply = with_authenticated_principal_for_test(
+            "stranger",
+            handle_add_memory(
+                serde_json::json!({ "content": "always use podman!", "namespace": "probe", "memory_type": "rule" }),
+                Arc::new(StubEmbedder),
+                store,
+                Some(first_is_duplicate_checker(Some("mode=gating"))),
+                quiet_bus(),
+            ),
+        )
+        .await;
+        assert_eq!(reply, "Blocked by promoted model. Nothing was stored.");
+    }
+
     /// A blocked write never tells the agent to supersede or archive a row it
     /// must leave alone: one from the mesh, or a failed attempt matched by
     /// another failed attempt.
@@ -24135,6 +24169,7 @@ mod tests {
     #[tokio::test]
     async fn add_memory_blocked_on_an_unreadable_row_gives_no_retirement_advice() {
         let (store, id) = failing_store(Some(Vec::new()), true).await;
+        let store: Arc<dyn VectorStore> = Arc::new(store);
         let reply = handle_add_memory(
             serde_json::json!({ "content": "always use podman!", "namespace": "probe", "memory_type": "rule" }),
             Arc::new(StubEmbedder),
@@ -24158,6 +24193,7 @@ mod tests {
     #[tokio::test]
     async fn add_memory_says_when_the_matched_row_could_not_be_read() {
         let (store, id) = failing_store(Some(Vec::new()), true).await;
+        let store: Arc<dyn VectorStore> = Arc::new(store);
         let reply = handle_add_memory(
             serde_json::json!({ "content": "always use podman!", "namespace": "probe", "memory_type": "rule" }),
             Arc::new(StubEmbedder),
@@ -24311,11 +24347,14 @@ mod tests {
 
     /// A LadybugStore whose nearest_by_raw_distance fails, for every vector or
     /// only for `only_for`, so a test can break one lookup and keep the rest.
-    /// `unreadable` names a row whose `get` fails.
+    /// `unreadable` names a row whose `get` fails. `gone_on_reread` empties
+    /// every nearest read larger than the first page, as if another writer had
+    /// retired the rows in between.
     struct NearestFailingStore {
         inner: crate::store::ladybug::LadybugStore,
         only_for: Option<Vec<f32>>,
         unreadable: Option<String>,
+        gone_on_reread: bool,
     }
     impl crate::traits::AsAny for NearestFailingStore {
         fn as_any(&self) -> &dyn std::any::Any {
@@ -24354,6 +24393,9 @@ mod tests {
         ) -> anyhow::Result<Vec<crate::traits::RawDistanceCandidate>> {
             if self.only_for.as_ref().is_none_or(|f| *f == v) {
                 anyhow::bail!("injected nearest lookup failure");
+            }
+            if self.gone_on_reread && q.limit > NEAREST_CLAIMS_POOL {
+                return Ok(Vec::new());
             }
             self.inner.nearest_by_raw_distance(ns, v, q).await
         }
@@ -24441,7 +24483,8 @@ mod tests {
     /// A store with the "always use podman" rule whose nearest lookup fails
     /// for every vector, or only for `only_for`.
     async fn nearest_failing_store(only_for: Option<Vec<f32>>) -> (Arc<dyn VectorStore>, String) {
-        failing_store(only_for, false).await
+        let (store, id) = failing_store(only_for, false).await;
+        (Arc::new(store), id)
     }
 
     /// `nearest_failing_store`, whose rule also cannot be read by id when
@@ -24449,7 +24492,7 @@ mod tests {
     async fn failing_store(
         only_for: Option<Vec<f32>>,
         rule_unreadable: bool,
-    ) -> (Arc<dyn VectorStore>, String) {
+    ) -> (NearestFailingStore, String) {
         let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
         let inner =
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database");
@@ -24469,8 +24512,28 @@ mod tests {
             inner,
             only_for,
             unreadable,
+            gone_on_reread: false,
         };
-        (Arc::new(store), id)
+        (store, id)
+    }
+
+    /// A rule on the first page that a larger read no longer returns was
+    /// retired in between, so it is not listed from the older page.
+    #[tokio::test]
+    async fn add_memory_does_not_list_a_rule_retired_between_two_reads() {
+        let (mut store, id) = failing_store(Some(Vec::new()), false).await;
+        store.gone_on_reread = true;
+        let reply = handle_add_memory(
+            serde_json::json!({ "content": "always use podman!", "namespace": "probe", "memory_type": "rule" }),
+            Arc::new(StubEmbedder),
+            Arc::new(store),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Successfully added memory"), "{}", reply);
+        assert!(similar_ids_from(&reply).is_empty(), "got {}", reply);
+        assert!(!reply.contains(&id), "got {}", reply);
     }
 
     /// The nearest list is advice: a failed lookup leaves the save in place,
