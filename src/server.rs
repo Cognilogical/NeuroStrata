@@ -13168,6 +13168,8 @@ async fn nearest_live_claims(
             && (procedures || matches!(kind, "rule" | "fact") || also_type == Some(kind))
             && c.payload.metadata.get("mesh").is_none()
             && !crate::attempt::is_failed_attempt(&c.payload.metadata)
+            // The store drops registry rows by their mark; an older one has none.
+            && !crate::registry::is_registry_row_payload(&c.id, namespace, &c.payload)
             && crate::rebac::can_read_memory(principal, &c.payload.user_id, &c.payload.metadata)
     };
     let mut candidates: Vec<crate::traits::RawDistanceCandidate> = Vec::new();
@@ -23904,6 +23906,21 @@ mod tests {
         let fact = seed_memory_of_type(&store, "probe", "fact", "always use podman here").await;
         let context =
             seed_memory_of_type(&store, "probe", "context", "always use podman too").await;
+        // A domain registry row from before rows carried the registry mark.
+        let registry = crate::registry::registry_row_id("probe");
+        let registry_text = crate::registry::registry_content("probe");
+        let mut registry_row = payload(&registry_text);
+        registry_row.memory_type = "fact".to_string();
+        registry_row.metadata = serde_json::json!({});
+        store
+            .upsert(
+                "probe",
+                &registry,
+                StubEmbedder.embed(&registry_text).await.unwrap(),
+                registry_row,
+            )
+            .await
+            .expect("seed an unmarked registry row");
         let reply = handle_add_memory(
             serde_json::json!({
                 "content": "always use podman!",
