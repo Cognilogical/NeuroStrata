@@ -6651,6 +6651,13 @@ async fn handle_add_memory(
                         decision,
                         DedupDecision::LinkedExisting | DedupDecision::BlockedExact
                     );
+                    // Read before the re-emit, whose error reply may name the row.
+                    let exact_row = match (&decision, &linked_id) {
+                        (DedupDecision::BlockedExact, Some(id)) => {
+                            Some(matched_row(&store, namespace, id, principal).await)
+                        }
+                        _ => None,
+                    };
                     if reemit {
                         if let Some(id) = &existing_id {
                             if let Err(err) = bus
@@ -6664,9 +6671,12 @@ async fn handle_add_memory(
                                 )
                                 .await
                             {
+                                let named = match exact_row {
+                                    Some(MatchedRow::Unnamed | MatchedRow::Unread) => String::new(),
+                                    _ => format!(" {id}"),
+                                };
                                 return format!(
-                                    "Reused existing memory {}, but its durable sync record failed: {}. Nothing new was stored; retry after the outbox is healthy.",
-                                    id, err
+                                    "Reused existing memory{named}, but its durable sync record failed: {err}. Nothing new was stored; retry after the outbox is healthy."
                                 );
                             }
                         }
@@ -6693,23 +6703,17 @@ async fn handle_add_memory(
                         }
                         _ => RETIRE_ADVICE.to_string(),
                     };
-                    let exact_match = match (&decision, &linked_id) {
-                        (DedupDecision::BlockedExact, Some(id)) => {
-                            match matched_row(&store, namespace, id, principal).await {
-                                MatchedRow::Retirable => None,
-                                MatchedRow::Kept(why) => Some(format!(
-                                    "Nothing was stored, and that memory stays as it is: {why}."
-                                )),
-                                MatchedRow::Unnamed | MatchedRow::Unread => {
-                                    Some("Nothing was stored.".to_string())
-                                }
-                            }
-                        }
-                        _ => None,
-                    }
-                    .unwrap_or_else(|| {
-                        "Use neurostrata_supersede_memory to update the existing memory instead, or neurostrata_archive_memory to archive it.".to_string()
-                    });
+                    let exact_match = match exact_row {
+                        Some(MatchedRow::Kept(why)) => format!(
+                            "Nothing was stored, and that memory stays as it is: {why}."
+                        ),
+                        Some(MatchedRow::Unnamed) => "Nothing was stored.".to_string(),
+                        Some(MatchedRow::Unread) => "The existing memory could not be read, so it is not named. Nothing was stored; save it again later.".to_string(),
+                        Some(MatchedRow::Retirable) | None => format!(
+                            "Use neurostrata_supersede_memory to update the existing memory{} instead, or neurostrata_archive_memory to archive it.",
+                            linked_id.as_ref().map(|id| format!(" {id}")).unwrap_or_default()
+                        ),
+                    };
                     return match decision {
                         DedupDecision::LinkedExisting => {
                             let id = existing_id.unwrap_or_default();
@@ -24133,7 +24137,7 @@ mod tests {
         for (stored, expected) in [
             (
                 serde_json::json!({}),
-                "Use neurostrata_supersede_memory to update the existing memory instead, or neurostrata_archive_memory to archive it.",
+                "Use neurostrata_supersede_memory to update the existing memory <id> instead, or neurostrata_archive_memory to archive it.",
             ),
             (
                 serde_json::json!({ "mesh": { "lifecycle_state": "active" } }),
@@ -24150,7 +24154,8 @@ mod tests {
                     .expect("open temp database"),
             );
             store.init("probe").await.unwrap();
-            seed_rule(&store, "probe", "always use podman", stored).await;
+            let id = seed_rule(&store, "probe", "always use podman", stored).await;
+            let expected = expected.replace("<id>", &id);
             let reply = with_authenticated_principal_for_test(
                 "stranger",
                 handle_add_memory(
@@ -24166,6 +24171,62 @@ mod tests {
                 reply,
                 format!("Potential duplicate detected: Memory is similar to an existing memory. {expected}")
             );
+        }
+    }
+
+    /// An exact copy whose stored row cannot be read says so, without its id.
+    #[tokio::test]
+    async fn add_memory_of_an_exact_copy_says_when_the_row_could_not_be_read() {
+        let (store, id) = failing_store(Some(Vec::new()), true).await;
+        let reply = handle_add_memory(
+            serde_json::json!({ "content": "always use podman", "namespace": "probe", "memory_type": "rule" }),
+            Arc::new(StubEmbedder),
+            Arc::new(store),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Potential duplicate"), "got {}", reply);
+        assert!(reply.contains("could not be read"), "got {}", reply);
+        assert!(!reply.contains("archive"), "got {}", reply);
+        assert!(!reply.contains(&id), "got {}", reply);
+    }
+
+    /// When the sync record of an exact copy fails, the reply names the stored
+    /// row only to a caller who may read it.
+    #[tokio::test]
+    async fn add_memory_of_an_exact_copy_hides_a_restricted_row_when_the_sync_record_fails() {
+        for (stored, named) in [
+            (serde_json::json!({}), true),
+            (serde_json::json!({ "visible_to": ["owner-team"] }), false),
+        ] {
+            let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+            let store: Arc<dyn VectorStore> = Arc::new(
+                crate::store::ladybug::LadybugStore::for_testing(&dir, 4)
+                    .expect("open temp database"),
+            );
+            store.init("probe").await.unwrap();
+            let id = seed_rule(&store, "probe", "always use podman", stored).await;
+            // A mesh is required but there is no outbox, so the record fails.
+            let bus = Arc::new(ThalamicBus::new(4));
+            bus.expect_mesh_durability();
+            let reply = with_authenticated_principal_for_test(
+                "stranger",
+                handle_add_memory(
+                    serde_json::json!({ "content": "always use podman", "namespace": "probe", "memory_type": "rule" }),
+                    Arc::new(StubEmbedder),
+                    store,
+                    None,
+                    bus,
+                ),
+            )
+            .await;
+            assert!(
+                reply.contains("durable sync record failed"),
+                "got {}",
+                reply
+            );
+            assert_eq!(reply.contains(&id), named, "got {}", reply);
         }
     }
 
