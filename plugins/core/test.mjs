@@ -9687,6 +9687,24 @@ describe('working-set GC decision and strict state', () => {
       await recordReadOutput(scope, 'read text', 'read', 'src/a.ts', [])
       assert.equal(saved().session_id, scope.sessionId)
       assert.equal(saved().tool_output_digests.length, 1)
+
+      // Two live sessions take turns: each write holds only its own record.
+      const other = wsScope(root, { sessionId: 'other-live' })
+      for (const [turn, mark] of [
+        [other, 'b'],
+        [scope, 'c']
+      ]) {
+        await persistInjectionMarks(turn, mark.repeat(64), null, wsState(turn))
+        assert.equal(saved().session_id, turn.sessionId)
+        assert.equal(saved().golden_injected_fingerprint, mark.repeat(64))
+        assert.deepEqual(saved().tool_output_digests, [])
+      }
+
+      // Another session's damaged record is replaced too.
+      wsParent(root, { ...wsState(other), roots: 'damaged', epoch: 'x' })
+      await persistWorkingSet(scope, wsState(scope, { turn_seq: 6 }))
+      assert.equal(saved().session_id, scope.sessionId)
+      assert.equal(saved().turn_seq, 6)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
