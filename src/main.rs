@@ -30,6 +30,7 @@ mod ingest_watch;
 mod judgment;
 mod kernel;
 mod kge;
+mod laya;
 mod learning;
 mod lexical;
 mod mention;

@@ -8,22 +8,9 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::judgment::laya_onnx::{LocalTrainingRuntime, ModelVersion};
-
-/// Canonical name of the 6-feature pairwise schema shared with
-/// `judgment::laya_onnx`. A calibration file that declares any other schema is
-/// not interpretable and is refused by the loader.
-pub const LAYA_PAIR_FEATURE_SCHEMA_V1: &str = "laya_pair_v1";
-
-/// Feature names in schema order; the trainer writes them into
-/// `calibration.json` so a consumer never has to guess the vector layout.
-pub const LAYA_PAIR_FEATURE_NAMES: [&str; 6] = [
-    "vector_similarity",
-    "unigram_jaccard",
-    "char_trigram_jaccard",
-    "token_containment",
-    "length_ratio",
-    "structural_match",
-];
+use crate::laya::{
+    build_calibrated_linear_onnx, LAYA_PAIR_FEATURE_NAMES, LAYA_PAIR_FEATURE_SCHEMA_V1,
+};
 
 /// Every `laya_pair_v1` feature is a similarity or ratio in [0, 1]. Out-of-range
 /// or non-finite vectors are not "real" schema observations.
@@ -211,165 +198,6 @@ pub fn fit_logistic_regression(
         weights: w,
         bias: b,
     }
-}
-
-// ── Hand-rolled ONNX protobuf encoding ────────────────────────────────────────
-//
-// The calibrated linear graph is a single `Gemm` node:
-//   output[1,1] = input[1,6] * W[6,1] + B[1]
-// Encoding protobuf primitives directly keeps the ONNX dependency surface at
-// zero (no `prost`/`onnx` crate) while producing a real, ORT-loadable graph.
-
-fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
-    loop {
-        let mut byte = (v & 0x7f) as u8;
-        v >>= 7;
-        if v != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if v == 0 {
-            break;
-        }
-    }
-}
-
-fn pb_key(out: &mut Vec<u8>, field: u32, wire: u32) {
-    pb_varint(out, ((field << 3) | wire) as u64);
-}
-
-fn pb_int(out: &mut Vec<u8>, field: u32, v: i64) {
-    pb_key(out, field, 0);
-    pb_varint(out, v as u64);
-}
-
-fn pb_bytes(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
-    pb_key(out, field, 2);
-    pb_varint(out, bytes.len() as u64);
-    out.extend_from_slice(bytes);
-}
-
-fn pb_str(out: &mut Vec<u8>, field: u32, s: &str) {
-    pb_bytes(out, field, s.as_bytes());
-}
-
-fn pb_msg(out: &mut Vec<u8>, field: u32, msg: &[u8]) {
-    pb_bytes(out, field, msg);
-}
-
-/// TensorProto with float raw_data (field 9), dims packed (field 1).
-fn onnx_tensor_proto(name: &str, dims: &[i64], data: &[f32]) -> Vec<u8> {
-    let mut t = Vec::new();
-    let mut packed_dims = Vec::new();
-    for d in dims {
-        pb_varint(&mut packed_dims, *d as u64);
-    }
-    pb_bytes(&mut t, 1, &packed_dims);
-    pb_int(&mut t, 2, 1); // TensorProto.DataType.FLOAT
-    pb_str(&mut t, 8, name);
-    let mut raw = Vec::with_capacity(data.len() * 4);
-    for f in data {
-        raw.extend_from_slice(&f.to_le_bytes());
-    }
-    pb_bytes(&mut t, 9, &raw);
-    t
-}
-
-/// ValueInfoProto for a float tensor with concrete dimensions.
-fn onnx_value_info(name: &str, dims: &[i64]) -> Vec<u8> {
-    let mut shape = Vec::new();
-    for d in dims {
-        let mut dim = Vec::new();
-        pb_int(&mut dim, 1, *d);
-        pb_msg(&mut shape, 1, &dim);
-    }
-    let mut tensor = Vec::new();
-    pb_int(&mut tensor, 1, 1); // TensorProto.DataType.FLOAT
-    pb_msg(&mut tensor, 2, &shape);
-    let mut ty = Vec::new();
-    pb_msg(&mut ty, 1, &tensor);
-    let mut vi = Vec::new();
-    pb_str(&mut vi, 1, name);
-    pb_msg(&mut vi, 2, &ty);
-    vi
-}
-
-/// Build real ONNX ModelProto bytes for `output = input * W + B`:
-/// input `[1,6]` float, output `[1,1]` float, opset 13, IR version 7.
-/// Deterministic for the same weights/bias; never the legacy stub matrix.
-///
-/// The model carries standard ONNX metadata (producer, doc string, feature
-/// schema/names) so the graph exceeds `LAYA_MAX_STUB_BYTES` honestly instead of
-/// tripping the compact-stub heuristic on size alone.
-pub fn build_calibrated_linear_onnx(weights: &[f32; 6], bias: f32) -> Vec<u8> {
-    build_linear_onnx(weights, bias)
-}
-
-/// Test-only 2-feature legacy graph (`input [1,2]`), used to prove the runtime
-/// still accepts pre-schema bundles.
-#[cfg(test)]
-pub fn build_legacy_two_feature_onnx(weights: [f32; 2], bias: f32) -> Vec<u8> {
-    build_linear_onnx(&weights, bias)
-}
-
-/// Width-generic linear graph: `output[1,1] = input[1,width] * W[width,1] + B[1]`.
-pub(crate) fn build_linear_onnx(weights: &[f32], bias: f32) -> Vec<u8> {
-    let width = weights.len() as i64;
-    let w_tensor = onnx_tensor_proto("W", &[width, 1], weights);
-    let b_tensor = onnx_tensor_proto("B", &[1], &[bias]);
-    let input_info = onnx_value_info("input", &[1, width]);
-    let output_info = onnx_value_info("output", &[1, 1]);
-
-    let mut node = Vec::new();
-    pb_str(&mut node, 1, "input");
-    pb_str(&mut node, 1, "W");
-    pb_str(&mut node, 1, "B");
-    pb_str(&mut node, 2, "output");
-    pb_str(&mut node, 3, "gemm");
-    pb_str(&mut node, 4, "Gemm");
-
-    let mut graph = Vec::new();
-    pb_msg(&mut graph, 1, &node);
-    pb_str(&mut graph, 2, "laya_pair_v1");
-    pb_msg(&mut graph, 5, &w_tensor);
-    pb_msg(&mut graph, 5, &b_tensor);
-    pb_msg(&mut graph, 11, &input_info);
-    pb_msg(&mut graph, 12, &output_info);
-
-    let mut opset = Vec::new();
-    pb_int(&mut opset, 2, 13);
-
-    let mut model = Vec::new();
-    pb_int(&mut model, 1, 7); // ir_version
-    pb_str(&mut model, 2, "neurostrata");
-    pb_str(&mut model, 3, "1.0.0"); // producer_version
-    pb_str(&mut model, 4, "ai.neurostrata"); // domain
-    pb_str(
-        &mut model,
-        6,
-        "NeuroStrata calibrated linear pair scorer over the laya_pair_v1 feature schema.",
-    );
-    pb_msg(&mut model, 8, &opset);
-    pb_msg(&mut model, 7, &graph);
-    pb_msg(
-        &mut model,
-        14,
-        &onnx_metadata_prop("feature_schema", LAYA_PAIR_FEATURE_SCHEMA_V1),
-    );
-    pb_msg(
-        &mut model,
-        14,
-        &onnx_metadata_prop("feature_names", &LAYA_PAIR_FEATURE_NAMES.join(",")),
-    );
-    model
-}
-
-/// MetadataPropsEntry `{key: 1, value: 2}` carried by ModelProto field 14.
-fn onnx_metadata_prop(key: &str, value: &str) -> Vec<u8> {
-    let mut entry = Vec::new();
-    pb_str(&mut entry, 1, key);
-    pb_str(&mut entry, 2, value);
-    entry
 }
 
 /// Training job state machine.
@@ -985,7 +813,7 @@ fn similarity_from_observation_row(value: &serde_json::Value) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::judgment::laya_onnx::builtin_onnx_model_bytes;
+    use crate::laya::builtin_onnx_model_bytes;
     use std::path::PathBuf;
 
     #[test]
