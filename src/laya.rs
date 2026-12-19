@@ -434,7 +434,7 @@ pub fn validate_laya_onnx_graph_structure(bytes: &[u8]) -> Result<()> {
     for node_bytes in graph.all_len_fields(1) {
         let node = scan_proto_fields(node_bytes)
             .map_err(|e| anyhow!("invalid ONNX node protobuf: {e}"))?;
-        reject_duplicate_singular(&node, &[], &[3, 4, 6, 7], "ONNX node")?;
+        reject_duplicate_singular(&node, &[], &[3, 4, 5, 7], "ONNX node")?;
         let op_type = utf8_field(&node, 4, "ONNX node op_type")?
             .map(str::trim)
             .filter(|op| !op.is_empty())
@@ -678,5 +678,52 @@ mod tests {
         pb_msg(&mut model, 7, &graph);
         validate_laya_onnx_graph_structure(&model)
             .expect("multi-node exported graph without schema metadata must validate");
+    }
+
+    #[test]
+    fn validate_accepts_repeated_node_attributes_and_rejects_duplicate_node_domain() {
+        let mut node = Vec::new();
+        pb_str(&mut node, 1, "x");
+        pb_str(&mut node, 2, "h");
+        pb_str(&mut node, 4, "Gemm");
+        // Attribute (field 6) is repeated: a legitimate node may carry
+        // alpha and transB attributes and must still validate.
+        let mut alpha = Vec::new();
+        pb_str(&mut alpha, 1, "alpha");
+        pb_msg(&mut node, 6, &alpha);
+        let mut trans_b = Vec::new();
+        pb_str(&mut trans_b, 1, "transB");
+        pb_msg(&mut node, 6, &trans_b);
+        let mut second = Vec::new();
+        pb_str(&mut second, 1, "h");
+        pb_str(&mut second, 2, "y");
+        pb_str(&mut second, 4, "CustomExportOp");
+
+        let graph_with_node = |node: &[u8]| {
+            let mut graph = Vec::new();
+            pb_msg(&mut graph, 1, node);
+            pb_msg(&mut graph, 1, &second);
+            pb_msg(&mut graph, 11, &onnx_value_info("x", &[1, 6]));
+            pb_msg(&mut graph, 12, &onnx_value_info("y", &[1, 1]));
+            let mut opset = Vec::new();
+            pb_int(&mut opset, 2, 13);
+            let mut model = Vec::new();
+            pb_int(&mut model, 1, 7);
+            pb_msg(&mut model, 8, &opset);
+            pb_msg(&mut model, 7, &graph);
+            model
+        };
+        validate_laya_onnx_graph_structure(&graph_with_node(&node))
+            .expect("a node with two repeated attributes must validate");
+
+        let mut duplicate_domain = node.clone();
+        pb_str(&mut duplicate_domain, 5, "ai.onnx");
+        pb_str(&mut duplicate_domain, 5, "ai.onnx");
+        let err = validate_laya_onnx_graph_structure(&graph_with_node(&duplicate_domain))
+            .expect_err("duplicate singular node domain must be rejected");
+        assert!(
+            err.to_string().contains("duplicate singular"),
+            "unexpected error: {err}"
+        );
     }
 }
