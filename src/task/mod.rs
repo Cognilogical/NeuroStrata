@@ -20818,13 +20818,14 @@ exit 0
                 &rid,
                 reg_vec,
                 MemoryPayload {
-                    content: "registry".to_string(),
+                    content: crate::registry::registry_content("MyProj"),
                     user_id: "kenton".to_string(),
                     memory_type: "structural".to_string(),
                     agent_name: None,
                     location: String::new(),
                     location_lines: String::new(),
                     metadata: json!({
+                        "domain_registry": {"version": 1, "domains": []},
                         "project_root": git_wt.path().to_string_lossy().to_string()
                     }),
                 },
@@ -20923,13 +20924,16 @@ exit 0
                 &rid,
                 reg_vec,
                 MemoryPayload {
-                    content: "registry".to_string(),
+                    content: crate::registry::registry_content("MyProj"),
                     user_id: "kenton".to_string(),
                     memory_type: "structural".to_string(),
                     agent_name: None,
                     location: String::new(),
                     location_lines: String::new(),
-                    metadata: json!({ "project_root": main.to_string_lossy().to_string() }),
+                    metadata: json!({
+                        "domain_registry": {"version": 1, "domains": []},
+                        "project_root": main.to_string_lossy().to_string()
+                    }),
                 },
             )
             .await
@@ -21472,13 +21476,14 @@ exit 0
                 &rid,
                 reg_vec,
                 MemoryPayload {
-                    content: "registry".to_string(),
+                    content: crate::registry::registry_content("MyProj"),
                     user_id: "kenton".to_string(),
                     memory_type: "structural".to_string(),
                     agent_name: None,
                     location: String::new(),
                     location_lines: String::new(),
                     metadata: json!({
+                        "domain_registry": {"version": 1, "domains": []},
                         "project_root": dir_a.path().to_string_lossy().to_string()
                     }),
                 },
@@ -24264,7 +24269,7 @@ exit 0
         }
 
         let reason = "owner: session A's process was killed";
-        let principal = crate::test_support::base_principal_async("admin").await;
+        let principal = crate::test_support::base_principal("admin");
         let took = claim_with(
             &store,
             &id,
@@ -24308,7 +24313,7 @@ exit 0
         claim_as(&store, &id, "ses_a").await;
 
         // (a) unprivileged caller guessing the holder id is refused.
-        let principal = crate::test_support::base_principal_async("anonymous").await;
+        let principal = crate::test_support::base_principal("anonymous");
         let refused = claim_with(
             &store,
             &id,
@@ -24327,7 +24332,7 @@ exit 0
 
         // (b) authorized principal with the same args succeeds.
         drop(principal);
-        let principal = crate::test_support::base_principal_async("admin").await;
+        let principal = crate::test_support::base_principal("admin");
         let took = claim_with(
             &store,
             &id,
@@ -24350,7 +24355,9 @@ exit 0
     // dropping it at an await would let parallel tests race the environment.
     #[allow(clippy::await_holding_lock)]
     async fn delegated_principal_cannot_take_over_a_live_claim() {
-        let _env = crate::rebac::ENV_LOCK.lock().await;
+        let _env = crate::rebac::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
         std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
         let store = store_with_namespace("MyProj").await;
@@ -24393,7 +24400,7 @@ exit 0
         claim_as(&store, &id, "ses_a").await;
         let replace_a = json!({ "takeover": true, "reason": "owner: A was killed",
                                 "holder_session_id": "ses_a" });
-        let principal = crate::test_support::base_principal_async("admin").await;
+        let principal = crate::test_support::base_principal("admin");
         let first = claim_with(&store, &id, "ses_b", replace_a.clone()).await;
         drop(principal);
         assert!(!first.starts_with("ERROR"), "{first}");
@@ -24435,7 +24442,7 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_as(&store, &id, "ses_a").await;
         let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
-        let principal = crate::test_support::base_principal_async("admin").await;
+        let principal = crate::test_support::base_principal("admin");
         let took = claim_with(
             &store,
             &id,

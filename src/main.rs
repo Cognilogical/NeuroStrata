@@ -9658,7 +9658,7 @@ mod tests {
     /// process-global) and restores the caller's prior value on drop.
     struct RustLogRestore {
         prior: Option<std::ffi::OsString>,
-        _lock: tokio::sync::MutexGuard<'static, ()>,
+        _lock: std::sync::MutexGuard<'static, ()>,
     }
 
     impl RustLogRestore {

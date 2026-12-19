@@ -3370,7 +3370,7 @@ mod tests {
     /// Holds the crate's env lock with `NEUROSTRATA_NAMESPACE` unset, so a
     /// test asserting a config, ledger or folder-name answer cannot see
     /// another test's value.
-    fn no_namespace_env() -> tokio::sync::MutexGuard<'static, ()> {
+    fn no_namespace_env() -> std::sync::MutexGuard<'static, ()> {
         let guard = crate::daemon::project_root_env_test_lock_blocking();
         std::env::remove_var("NEUROSTRATA_NAMESPACE");
         guard

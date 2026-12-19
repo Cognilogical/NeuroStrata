@@ -3244,7 +3244,9 @@ mod tests {
         // Git-spawning fixtures must hold the crate-wide env lock: a
         // concurrent test may otherwise set a 1s git timeout or a git shim on
         // PATH for the whole process while this one runs.
-        let _env = crate::daemon::ENV_LOCK.lock().await;
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (_base, mesh) = mesh_with_commit("bundle-only");
         let id = Uuid::new_v4();
         let value = simple_rule(id, "shares via bundle only");
@@ -7826,7 +7828,9 @@ mod tests {
         };
         use std::time::{Duration, Instant};
 
-        let _env = crate::daemon::ENV_LOCK.blocking_lock();
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!(
             "neurostrata-mesh-import-hang-{}-{}",
             std::process::id(),
@@ -7877,7 +7881,9 @@ mod tests {
     fn bundle_scan_propagates_ls_files_failure() {
         use crate::synaptic_mesh::storage::git_test_support::{EnvRestore, GitShim};
 
-        let _env = crate::daemon::ENV_LOCK.blocking_lock();
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!(
             "neurostrata-mesh-bundle-scan-hang-{}-{}",
             std::process::id(),
@@ -8036,7 +8042,9 @@ mod tests {
     async fn apply_changed_does_not_advance_cursor_when_bundle_ls_files_fails() {
         use crate::synaptic_mesh::storage::git_test_support::{EnvRestore, GitShim};
 
-        let _env = crate::daemon::ENV_LOCK.lock().await;
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (base, mesh) = mesh_with_commit("cursor-pin");
         let mesh_id = mesh.manifest().mesh_id.to_string();
         // Create an initial commit so HEAD exists, then pin cursor to it.

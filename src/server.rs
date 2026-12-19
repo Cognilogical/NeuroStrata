@@ -15913,7 +15913,9 @@ mod tests {
     // Moved here from rebac.rs tests because integration-test shims compile rebac.rs without mod server.
     #[test]
     fn resolve_request_principal_uses_env_principal() {
-        let _lock = crate::rebac::ENV_LOCK.blocking_lock();
+        let _lock = crate::rebac::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _home = crate::rebac::tests::HomeGuard::empty();
         {
             let _p = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
@@ -15941,7 +15943,9 @@ mod tests {
     /// #683/#672 P1-1: strict mode overrides a config-file default principal.
     #[test]
     fn strict_mode_overrides_config_default_principal() {
-        let _lock = crate::rebac::ENV_LOCK.blocking_lock();
+        let _lock = crate::rebac::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _home = crate::rebac::tests::HomeGuard::with_default_principal("config-admin");
         let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
         let _s = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
@@ -15957,7 +15961,9 @@ mod tests {
     #[test]
     fn env_lock_poison_does_not_cascade_to_resolve_request_principal() {
         let poisoned = std::panic::catch_unwind(|| {
-            let _g = crate::rebac::ENV_LOCK.blocking_lock();
+            let _g = crate::rebac::ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             panic!("poison env lock");
         });
         assert!(poisoned.is_err(), "the lock must actually be poisoned");
@@ -15966,7 +15972,9 @@ mod tests {
         resolve_request_principal_uses_env_principal();
         strict_mode_overrides_config_default_principal();
         // And the request-path resolver itself still answers.
-        let _lock = crate::rebac::ENV_LOCK.blocking_lock();
+        let _lock = crate::rebac::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _home = crate::rebac::tests::HomeGuard::empty();
         let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
         let _s = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
@@ -17116,13 +17124,15 @@ mod tests {
         )
         .await;
         let v: serde_json::Value = serde_json::from_str(&out).expect("json");
+        let err = v.get("error").and_then(|e| e.as_str()).unwrap_or("");
         assert!(
-            v.get("error")
-                .and_then(|e| e.as_str())
-                .unwrap_or("")
-                .contains("registry-read-boom")
-                || out.contains("registry-read-boom"),
-            "handler must surface the registry-root read error: {out}"
+            err.contains("STORE_ERROR")
+                && err.contains("registry row unreadable for namespace 'ns'"),
+            "handler must surface the classified registry-root read error: {out}"
+        );
+        assert!(
+            !err.contains("registry-read-boom") && !out.contains("registry-read-boom"),
+            "handler must not leak raw backend details: {out}"
         );
         assert_eq!(v.get("unsupported").and_then(|b| b.as_bool()), Some(true));
     }
@@ -37505,11 +37515,14 @@ mod domain_registry_handler_tests {
                 v["error"]["code"], "AMBIGUOUS_REGISTRY_ROWS",
                 "action={action} out={out}"
             );
-            assert!(
-                v["error"]["message"].as_str().is_some_and(|m| m.contains(
-                    "ambiguous registry rows for namespace 'DR7': multiple candidates (a-row, z-row)"
-                )),
+            let msg = v["error"]["message"].as_str().unwrap_or("");
+            assert_eq!(
+                msg, "ambiguous registry rows for namespace 'DR7'",
                 "action={action} out={out}"
+            );
+            assert!(
+                !msg.contains("a-row") && !msg.contains("z-row"),
+                "raw row ids must not leak: action={action} out={out}"
             );
         }
     }

@@ -1389,7 +1389,7 @@ mod tests {
         /// Restores both variables on drop, so a panic inside the hook run
         /// cannot leave them pointing at temp dirs for later tests.
         struct RootEnvGuard {
-            _lock: tokio::sync::MutexGuard<'static, ()>,
+            _lock: std::sync::MutexGuard<'static, ()>,
             previous: [(&'static str, Option<std::ffi::OsString>); 2],
         }
         impl Drop for RootEnvGuard {

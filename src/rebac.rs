@@ -366,7 +366,7 @@ pub fn can_publish_to_mesh(metadata: &Value, peer_principals: &[String]) -> bool
 /// `HOME`/`USERPROFILE`). Daemon tests also take this lock so env-mutating
 /// principal tests do not race across modules.
 #[cfg(test)]
-pub(crate) static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -537,7 +537,7 @@ pub(crate) mod tests {
     // Called by the ENV_LOCK poison regression test in src/server.rs.
     #[test]
     pub(crate) fn current_authenticated_principal_trims_and_ignores_empty() {
-        let _lock = ENV_LOCK.blocking_lock();
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _home = HomeGuard::empty();
         let _p = EnvGuard::set("NEUROSTRATA_PRINCIPAL", "  alice  ");
         let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
@@ -548,7 +548,7 @@ pub(crate) mod tests {
     /// principal env var -- an override to "admin" included.
     #[test]
     fn strict_mode_overrides_the_env_principal() {
-        let _lock = ENV_LOCK.blocking_lock();
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _home = HomeGuard::empty();
         let _p = EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
         let _s = EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
@@ -564,7 +564,7 @@ pub(crate) mod tests {
     // Called by the ENV_LOCK poison regression test in src/server.rs.
     #[test]
     pub(crate) fn default_principal_without_config_or_env_is_not_admin() {
-        let _lock = ENV_LOCK.blocking_lock();
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _home = HomeGuard::empty();
         let _p = EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
         let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");

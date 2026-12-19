@@ -862,7 +862,7 @@ mod tests {
     /// Set `NEUROSTRATA_NAMESPACE` for one test under the crate's env lock,
     /// restoring the previous value on drop.
     struct NamespaceEnvGuard {
-        _lock: tokio::sync::MutexGuard<'static, ()>,
+        _lock: std::sync::MutexGuard<'static, ()>,
         previous: Option<std::ffi::OsString>,
     }
 
