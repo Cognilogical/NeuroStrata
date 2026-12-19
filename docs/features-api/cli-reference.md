@@ -511,3 +511,7 @@ Export writes one YAML-LD Markdown note per memory readable by `principal` (ReBA
 ## Test-Only Model Environment Serialization
 
 Tests in the CLI binary that override the process-wide `NEUROSTRATA_MODEL` variable acquire one shared `MODEL_ENV_TEST_LOCK` for the whole test. This keeps parallel tests from observing another test's override or restoring a stale value. No CLI command or runtime behavior changes.
+
+## Verification Note — Laya Shared Module Wiring
+
+The `src/main.rs` change in the #746 learn residual pass only wires the neutral `mod laya;` shared contract module into the crate for the judgment and learning subsystems. No CLI command, flag, output, or runtime behavior changes; the command reference above remains authoritative.

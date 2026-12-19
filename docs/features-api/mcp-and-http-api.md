@@ -196,3 +196,7 @@ The `src/server.rs` and `src/daemon.rs` changes in the #746 P1 residual pass are
 ## Verification Note — External Laya Policy Pins
 
 The `src/server.rs` change in the Laya trust-anchor follow-up is test-only: local deduplication config literals set the new `laya_model_version` and `laya_calibration_tier` anchor pins to their defaults. Manifest policy metadata (`model_version`, `calibration_tier`) is now validated against those external pins; no MCP tool, JSON-RPC error code, or HTTP route behavior changed. Tracked by `neurostrata-892p`.
+
+## Verification Note — Laya Contract Hardening Test Provider
+
+The `src/server.rs` change in the #746 learn residual pass is test-only: the `RecordingProvider` test double in `src/server.rs` implements the now-required `pair_feature_tokenizer()` trait method by returning `None`, matching its whitespace tokenization path. No MCP tool, JSON-RPC error code, or HTTP route behavior changed.
