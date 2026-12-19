@@ -5945,13 +5945,13 @@ pub async fn build_task_graph_context_with_delivery(
             || seen_ids.contains(&r.id)
             // A Golden Rule left out above (no access, or a copy of another)
             // must not come back as a hit. The row itself is checked too, for
-            // when the rules could not be read; a rule known to be public may
-            // then come back, since nothing else shows it.
+            // when the rules could not be read: then nothing names the global
+            // rows with unreadable metadata, so any without an object is out.
             || candidates.contains_id(&r.id)
-            || (qualifies_as_golden_rule(&r, namespace == "global")
-                && !(candidates.read_error().is_some()
-                    && r.payload.metadata.is_object()
-                    && crate::rebac::is_public_rule(&r.payload.metadata)))
+            || qualifies_as_golden_rule(&r, namespace == "global")
+            || (namespace == "global"
+                && candidates.read_error().is_some()
+                && !r.payload.metadata.is_object())
             || r.payload.memory_type == "task"
             || crate::registry::is_registry_row(&r.payload.metadata)
             || crate::handlers::archive_memory::is_archived(&r.payload)
@@ -40688,16 +40688,13 @@ exit 0
     }
 
     #[tokio::test]
-    async fn only_a_public_rule_is_a_hit_when_the_rule_read_fails() {
+    async fn a_denied_rule_is_not_a_hit_when_the_rule_read_fails() {
         let (store, id) = store_with_a_denied_match().await;
-        let public = json!({ "pinned": true });
-        seed_hit(&store, "MyProj", "public-rule", "rule", public).await;
         let mut fault = FaultStore::new(store);
         fault.fail_list = true;
         let store: Arc<dyn VectorStore> = Arc::new(fault);
         let reply = claim_reply(&store, "MyProj", &id, "mallory").await;
         assert_hits(&reply, "unpinned-rule", &["denied-rule"]);
-        assert_hits(&reply, "public-rule", &["denied-rule"]);
     }
 
     #[tokio::test]
@@ -40733,6 +40730,14 @@ exit 0
             !rules.iter().any(|id| id.starts_with("broken")),
             "{rules:?}"
         );
+        assert_hits(&reply, "open-fact", &["broken-fact", "broken-rule"]);
+
+        // Nor when the read that finds such rows fails.
+        let id = create_task(&store, "global", HIT_TEXT, 2).await;
+        let mut fault = FaultStore::new(store);
+        fault.fail_list = true;
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+        let reply = claim_reply(&store, "global", &id, "admin").await;
         assert_hits(&reply, "open-fact", &["broken-fact", "broken-rule"]);
     }
 

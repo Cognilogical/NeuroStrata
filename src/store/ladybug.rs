@@ -9854,9 +9854,10 @@ fn plan_hygiene_row(
     let (id, mtype, loc) = (&row.id, &row.mtype, &row.loc);
     let safe = escape_ladybug_string(namespace);
     // A repair starts from an empty object here, which would erase an access
-    // list inside the damaged text and make the row public. Tasks and
-    // procedures are still rebuilt: without their fields they cannot be used.
-    if metadata_is_unreadable(&row.meta_str) && mtype != "task" && mtype != "procedure" {
+    // list inside the damaged text and make the row public. A task is still
+    // rebuilt: it is never a Golden Rule, and without its fields it cannot be
+    // used.
+    if metadata_is_unreadable(&row.meta_str) && mtype != "task" {
         return;
     }
     let mut meta: Value = serde_json::from_str(&row.meta_str).unwrap_or(serde_json::json!({}));
@@ -44848,11 +44849,15 @@ eurostrata\src\daemon.rs",
     /// The repair adds a missing source. Done to damaged metadata it would
     /// replace the text, and an access list inside it, with a public object.
     #[tokio::test]
-    async fn repair_hygiene_leaves_unreadable_rule_metadata_alone() {
+    async fn repair_hygiene_leaves_unreadable_metadata_alone() {
         let store = retired_test_store().await;
-        let raws = [("bad-json", "not json"), ("bad-array", "[1,2,3]")];
-        for (id, raw) in raws {
-            let rule = retired_test_payload("rule", "agent", json!({}));
+        let rows = [
+            ("bad-json", "rule", "not json"),
+            ("bad-array", "rule", "[1,2,3]"),
+            ("bad-procedure", "procedure", "not json"),
+        ];
+        for (id, memory_type, raw) in rows {
+            let rule = retired_test_payload(memory_type, "agent", json!({}));
             store.upsert("probe", id, vec![0.1; 4], rule).await.unwrap();
             let q = format!("MATCH (m:Memory {{id: '{id}'}}) SET m.metadata = '{raw}'");
             store
@@ -44861,7 +44866,7 @@ eurostrata\src\daemon.rs",
                 .unwrap();
         }
         store.repair_namespace_hygiene("probe").await.unwrap();
-        for (id, raw) in raws {
+        for (id, _, raw) in rows {
             let q = format!("MATCH (m:Memory {{id: '{id}'}}) RETURN m.metadata");
             let stored = store
                 .with_conn(move |c| {
