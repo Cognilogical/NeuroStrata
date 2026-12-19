@@ -8,6 +8,25 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT_PATH="$REPO_ROOT/scripts/check-staged-quality.sh"
 HOOK_SCRIPT_PATH="$REPO_ROOT/scripts/hooks/pre-commit"
 
+# Keep default fixture runs out of the real user cache. Tests that exercise
+# cache resolution set their own NEUROSTRATA_STAGED_QUALITY_CACHE_DIR or
+# XDG_CACHE_HOME (with the suite override cleared) for their invocation.
+SUITE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/staged-quality-tests.XXXXXX")
+trap 'rm -rf "$SUITE_TMP"' EXIT
+export NEUROSTRATA_STAGED_QUALITY_CACHE_DIR="$SUITE_TMP/staged-quality-cache"
+
+# Write a single-line source map (~500 KB, no trailing newline) to exercise
+# the routing loop's large-file fast path.
+write_large_source_map() {
+    local path="$1" size="${2:-500000}"
+    mkdir -p "$(dirname "$path")"
+    {
+        printf '{"version":3,"sources":["demo.ts"],"names":[],"mappings":"'
+        head -c "$size" /dev/zero | tr '\0' 'A'
+        printf '"}'
+    } > "$path"
+}
+
 # Create fake tool wrappers that log invocations to FAKE_TOOL_LOG
 setup_fake_tools() {
     local bindir="$1"
@@ -1344,7 +1363,7 @@ CARGO_EOF
     printf 'fn main() { let staged_v1 = 1; }\n' > "$repo/src/main.rs"
     git add src/main.rs
 
-    PATH="$bindir:$PATH" XDG_CACHE_HOME="$cache_root" bash "$SCRIPT_PATH" > "$tmpdir/out1.log" 2>&1 || {
+    PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR='' XDG_CACHE_HOME="$cache_root" bash "$SCRIPT_PATH" > "$tmpdir/out1.log" 2>&1 || {
         echo "first run failed" >&2; cat "$tmpdir/out1.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
 
     local first_pwd first_target
@@ -1381,7 +1400,7 @@ exit 0
 RUSTFMT_EOF
     chmod +x "$bindir/rustfmt"
 
-    PATH="$bindir:$PATH" XDG_CACHE_HOME="$cache_root" bash "$SCRIPT_PATH" > "$tmpdir/out2.log" 2>&1 || {
+    PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR='' XDG_CACHE_HOME="$cache_root" bash "$SCRIPT_PATH" > "$tmpdir/out2.log" 2>&1 || {
         echo "second run failed" >&2; cat "$tmpdir/out2.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
 
     local second_pwd second_target
@@ -1437,7 +1456,7 @@ CARGO_EOF
     git config user.email "test@test.com"
     git config user.name "Test"
     git add src/main.rs
-    PATH="$bindir:$PATH" XDG_CACHE_HOME="$cache_root" NEUROSTRATA_STAGED_QUALITY_NO_CACHE=1 bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1 || {
+    PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR='' XDG_CACHE_HOME="$cache_root" NEUROSTRATA_STAGED_QUALITY_NO_CACHE=1 bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1 || {
         echo "run failed" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
     local target
     target=$(grep '^TARGET=' "$FAKE_TOOL_LOG" | tail -1 | cut -d= -f2-)
@@ -1582,8 +1601,8 @@ CARGO_EOF
     git config user.name "Test"
     git add src/main.rs
 
-    PATH="$bindir:$PATH" XDG_CACHE_HOME="$cache_root" bash "$SCRIPT_PATH" > "$tmpdir/out1.log" 2>&1 & local pid1=$!
-    PATH="$bindir:$PATH" XDG_CACHE_HOME="$cache_root" bash "$SCRIPT_PATH" > "$tmpdir/out2.log" 2>&1 & local pid2=$!
+    PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR='' XDG_CACHE_HOME="$cache_root" bash "$SCRIPT_PATH" > "$tmpdir/out1.log" 2>&1 & local pid1=$!
+    PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR='' XDG_CACHE_HOME="$cache_root" bash "$SCRIPT_PATH" > "$tmpdir/out2.log" 2>&1 & local pid2=$!
     wait "$pid1" || { echo "run1 failed" >&2; cat "$tmpdir/out1.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
     wait "$pid2" || { echo "run2 failed" >&2; cat "$tmpdir/out2.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
 
@@ -1672,14 +1691,14 @@ CARGO_EOF
 
     cd "$repo1"
     : > "$FAKE_TOOL_LOG"
-    PATH="$bindir:$PATH" XDG_CACHE_HOME="$cache_root" bash "$SCRIPT_PATH" > "$tmpdir/out1.log" 2>&1 || {
+    PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR='' XDG_CACHE_HOME="$cache_root" bash "$SCRIPT_PATH" > "$tmpdir/out1.log" 2>&1 || {
         echo "run1 failed" >&2; cat "$tmpdir/out1.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
     local t1
     t1=$(grep '^TARGET=' "$FAKE_TOOL_LOG" | tail -1 | cut -d= -f2-)
 
     cd "$repo2"
     : > "$FAKE_TOOL_LOG"
-    PATH="$bindir:$PATH" XDG_CACHE_HOME="$cache_root" bash "$SCRIPT_PATH" > "$tmpdir/out2.log" 2>&1 || {
+    PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR='' XDG_CACHE_HOME="$cache_root" bash "$SCRIPT_PATH" > "$tmpdir/out2.log" 2>&1 || {
         echo "run2 failed" >&2; cat "$tmpdir/out2.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
     local t2
     t2=$(grep '^TARGET=' "$FAKE_TOOL_LOG" | tail -1 | cut -d= -f2-)
@@ -1903,6 +1922,156 @@ test_outside_repo_fails_closed() {
     return 0
 }
 
+# The suite exports an isolated cache dir, so a default fixture run must not
+# create anything under the user's XDG cache.
+test_suite_cache_isolation() {
+    local tmpdir repo bindir sentinel
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    sentinel="$tmpdir/user-cache"
+    mkdir -p "$sentinel"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    mkdir -p "$repo/src"
+    printf 'fn main() {}\n' > "$repo/src/main.rs"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add src/main.rs
+
+    PATH="$bindir:$PATH" XDG_CACHE_HOME="$sentinel" bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1 || {
+        echo "run failed" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+
+    [ -n "${NEUROSTRATA_STAGED_QUALITY_CACHE_DIR:-}" ] || { echo "suite does not export an isolated cache dir" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    [ ! -e "$sentinel/neurostrata" ] || { echo "run polluted the user XDG cache: $sentinel/neurostrata" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    find "$NEUROSTRATA_STAGED_QUALITY_CACHE_DIR" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | grep -q . || {
+        echo "isolated suite cache was not used" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+
+    cd - >/dev/null
+    rm -rf "$tmpdir"
+    return 0
+}
+
+# Large single-line artifacts (source maps) must be skipped before the shebang
+# probe, and the probe itself reads a bounded 128-byte header.
+test_large_map_and_extensionless_fast_path() {
+    local tmpdir repo bindir start_ns end_ns elapsed_ms exit_code i
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    mkdir -p "$repo/plugins/demo/dist" "$repo/plugins/demo/maps" "$repo/hooks"
+    for i in $(seq 0 9); do
+        write_large_source_map "$repo/plugins/demo/dist/bundle-$i.js.map"
+    done
+    # A shebang-prefixed .map proves the skip arm wins over the shebang probe.
+    { printf '#!/usr/bin/env bash # '; head -c 1000 /dev/zero | tr '\0' 'x'; } > "$repo/plugins/demo/maps/shebang.map"
+    # A huge single-line extensionless blob bounds the header read.
+    { printf '{"blob":"'; head -c 500000 /dev/zero | tr '\0' 'B'; printf '"}'; } > "$repo/plugins/demo/blob"
+    printf '#!/usr/bin/env bash\necho hi\n' > "$repo/hooks/deploy"
+    chmod +x "$repo/hooks/deploy"
+    printf '[package]\nname = "fixture"\nversion = "0.1.0"\n' > "$repo/Cargo.toml"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add plugins hooks Cargo.toml
+
+    start_ns=$(date +%s%N)
+    PATH="$bindir:$PATH" bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1
+    exit_code=$?
+    end_ns=$(date +%s%N)
+    elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
+
+    if [ $exit_code -ne 0 ]; then
+        echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1
+    fi
+    if [ "$elapsed_ms" -ge 3000 ]; then
+        echo "large single-line artifacts took ${elapsed_ms}ms (limit 3000ms)" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1
+    fi
+    grep -q 'shellcheck .*hooks/deploy' "$FAKE_TOOL_LOG" || {
+        echo "extensionless shebang script was not shellchecked" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    if grep -q '\.map' "$FAKE_TOOL_LOG"; then
+        echo "a linter was invoked on a .map file" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1
+    fi
+    grep -q 'cargo clippy --workspace' "$FAKE_TOOL_LOG" || {
+        echo "staged Cargo.toml did not trigger clippy" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+
+    cd - >/dev/null
+    rm -rf "$tmpdir"
+    return 0
+}
+
+# Ephemeral fallback workspaces default to a disk-backed temp base when TMPDIR
+# is unset, and still honor an explicit TMPDIR.
+test_ephemeral_temp_base_prefers_disk() {
+    local tmpdir repo bindir cache_file target expected_base
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    cat > "$bindir/cargo" <<'CARGO_EOF'
+#!/usr/bin/env bash
+echo "TARGET=${CARGO_TARGET_DIR:-}" >> "$FAKE_TOOL_LOG"
+if [[ "$*" == *"clippy"* ]] && [[ "$*" == *"--message-format=json"* ]]; then
+    mkdir -p "$CARGO_TARGET_DIR/debug/deps"
+    {
+        printf 'fake-target:'
+        while IFS= read -r -d '' file; do
+            file=${file#./}
+            escaped=${file// /\\ }
+            printf ' %s/%s' "$PWD" "$escaped"
+        done < <(find . -type f -name '*.rs' -print0)
+        printf '\n'
+    } > "$CARGO_TARGET_DIR/debug/deps/fake.d"
+fi
+exit 0
+CARGO_EOF
+    chmod +x "$bindir/cargo"
+    mkdir -p "$repo/src"
+    printf 'fn main() {}\n' > "$repo/src/main.rs"
+    cache_file="$tmpdir/cache-file"
+    : > "$cache_file"
+    chmod 444 "$cache_file"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add src/main.rs
+
+    : > "$FAKE_TOOL_LOG"
+    env -u TMPDIR PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR="$cache_file" bash "$SCRIPT_PATH" > "$tmpdir/out1.log" 2>&1 || {
+        echo "run failed" >&2; cat "$tmpdir/out1.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    target=$(grep '^TARGET=' "$FAKE_TOOL_LOG" | tail -1 | cut -d= -f2-)
+    if [ -d /var/tmp ] && [ -w /var/tmp ]; then expected_base=/var/tmp; else expected_base=/tmp; fi
+    case "$target" in
+        "$expected_base"/*) ;;
+        *) echo "ephemeral workspace used '$target', expected base $expected_base" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1 ;;
+    esac
+
+    mkdir -p "$tmpdir/explicit-tmp"
+    : > "$FAKE_TOOL_LOG"
+    env TMPDIR="$tmpdir/explicit-tmp" PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR="$cache_file" bash "$SCRIPT_PATH" > "$tmpdir/out2.log" 2>&1 || {
+        echo "run failed with explicit TMPDIR" >&2; cat "$tmpdir/out2.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    target=$(grep '^TARGET=' "$FAKE_TOOL_LOG" | tail -1 | cut -d= -f2-)
+    case "$target" in
+        "$tmpdir/explicit-tmp"/*) ;;
+        *) echo "explicit TMPDIR ignored: $target" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1 ;;
+    esac
+
+    cd - >/dev/null
+    chmod 644 "$cache_file" 2>/dev/null || true
+    rm -rf "$tmpdir"
+    return 0
+}
+
+run_test "Suite cache isolation" test_suite_cache_isolation
+run_test "Large map and extensionless fast path" test_large_map_and_extensionless_fast_path
+run_test "Ephemeral temp base prefers disk" test_ephemeral_temp_base_prefers_disk
 run_test "Staged routing table" test_staged_routing
 run_test "Whitespace-safe arguments" test_whitespace_safe_args
 run_test "Deleted and internal filtering" test_deleted_and_internal_filtering

@@ -40,6 +40,18 @@ warn_staged_quality() {
     echo "warning: $*" >&2
 }
 
+# Prefer disk-backed /var/tmp over RAM-backed /tmp for transient workspaces
+# when TMPDIR is unset; an explicit TMPDIR always wins.
+staged_tmp_base() {
+    if [ -n "${TMPDIR:-}" ]; then
+        printf '%s' "$TMPDIR"
+    elif [ -d /var/tmp ] && [ -w /var/tmp ]; then
+        printf '/var/tmp'
+    else
+        printf '/tmp'
+    fi
+}
+
 sha256_hex() {
     local input="$1"
     if command -v sha256sum >/dev/null 2>&1; then
@@ -195,7 +207,8 @@ resolve_staged_quality_cache() {
 }
 
 # ── Staged paths (NUL-delimited; exclude .NeuroStrata/, deleted, unstaged-only) ─
-STAGED_LIST="$(mktemp "${TMPDIR:-/tmp}/staged-quality-list.XXXXXX")"
+STAGED_TMP_BASE="$(staged_tmp_base)"
+STAGED_LIST="$(mktemp "$STAGED_TMP_BASE/staged-quality-list.XXXXXX")"
 # shellcheck disable=SC2154  # rc is assigned by the trap trigger ($?)
 trap 'rc=$?; rm -f "$STAGED_LIST" "$STAGED_LIST.err"; exit "$rc"' EXIT
 if ! git diff --cached --name-only --diff-filter=ACMRT -z >"$STAGED_LIST" 2>"$STAGED_LIST.err"; then
@@ -221,7 +234,7 @@ STAGED_CACHE_KEY=""
 STAGED_CACHE_LOCK_FD=""
 CLIPPY_TARGET_DIR=""
 if [ ${#StagedFiles[@]} -gt 0 ]; then
-    STAGED_TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/staged-quality.XXXXXX")
+    STAGED_TMPDIR=$(mktemp -d "$STAGED_TMP_BASE/staged-quality.XXXXXX")
     # shellcheck disable=SC2154  # rc is assigned inside the trap itself
     trap 'rc=$?; trap - EXIT; rm -f "$STAGED_LIST" "$STAGED_LIST.err"; rm -rf "$STAGED_TMPDIR"; exit "$rc"' EXIT
 
@@ -293,9 +306,17 @@ for file in ${StagedFiles[@]+"${StagedFiles[@]}"}; do
         *.js|*.jsx|*.ts|*.tsx|*.mjs|*.cjs) JsTsFiles+=("$file") ;;
         *.json|*.css|*.scss|*.html|*.md|*.yml|*.yaml) OtherFiles+=("$file") ;;
         */Cargo.toml|Cargo.toml) ClippyStaged+=("$file") ;;
+        # Data/artifact formats with no dedicated linter here: never probe a
+        # (possibly multi-megabyte, single-line) file for a shebang. This arm
+        # sits below every explicit linter extension so their routing is intact.
+        *.map|*.lock|*.toml|*.png|*.jpg|*.jpeg|*.gif|*.webp|*.ico|*.woff|*.woff2|*.ttf|*.wasm|*.rlib|*.rmeta|*.d|dist/*|*/dist/*) ;;
         *)
             if [ -f "$CHECK_ROOT/$file" ] && [ ! -L "$CHECK_ROOT/$file" ]; then
-                IFS= read -r first_line < "$CHECK_ROOT/$file" || true
+                # Bound the header read: the shebang lives in the first line,
+                # and unbounded reads of huge single-line files are slow.
+                first_line=""
+                IFS= read -r -n 128 first_line < "$CHECK_ROOT/$file" || true
+                first_line="${first_line%%$'\n'*}"
                 shebang_kind="$(classify_shebang "$first_line")"
                 case "$shebang_kind" in
                     bash) ShellFiles+=("$file"); BashFiles+=("$file") ;;
