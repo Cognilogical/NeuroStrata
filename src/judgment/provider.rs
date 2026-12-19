@@ -79,7 +79,7 @@ impl JudgmentProvider for HeuristicJudgmentProvider {
             if new_memory.memory_type == cand.payload.memory_type && jaccard >= 0.85 {
                 judgments.push(DuplicateJudgment {
                     existing_memory_id: cand.id.clone(),
-                    confidence: jaccard as f32,
+                    confidence: jaccard,
                     reason: Some("heuristic-token-jaccard".to_string()),
                 });
             }
@@ -94,6 +94,10 @@ impl JudgmentProvider for HeuristicJudgmentProvider {
 
     fn name(&self) -> &str {
         "heuristic-local"
+    }
+
+    fn pair_feature_tokenizer(&self) -> Option<std::sync::Arc<tokenizers::Tokenizer>> {
+        None
     }
 }
 

@@ -131,8 +131,8 @@ pub async fn mine_procedures(
     }
 
     // pattern key -> (window steps, distinct task ids, distinct receipt ids)
-    let mut patterns: BTreeMap<String, (Vec<TrajectoryStep>, BTreeSet<String>, BTreeSet<String>)> =
-        BTreeMap::new();
+    type PatternEntry = (Vec<TrajectoryStep>, BTreeSet<String>, BTreeSet<String>);
+    let mut patterns: BTreeMap<String, PatternEntry> = BTreeMap::new();
 
     for task in tasks {
         if task.status != Status::Done {
@@ -449,6 +449,9 @@ mod tests {
         fn name(&self) -> &str {
             "no-dup"
         }
+        fn pair_feature_tokenizer(&self) -> Option<std::sync::Arc<tokenizers::Tokenizer>> {
+            None
+        }
     }
 
     struct AlwaysDupProvider;
@@ -475,6 +478,9 @@ mod tests {
         fn name(&self) -> &str {
             "always-dup"
         }
+        fn pair_feature_tokenizer(&self) -> Option<std::sync::Arc<tokenizers::Tokenizer>> {
+            None
+        }
     }
 
     struct ErrorProvider;
@@ -493,6 +499,9 @@ mod tests {
         }
         fn name(&self) -> &str {
             "error"
+        }
+        fn pair_feature_tokenizer(&self) -> Option<std::sync::Arc<tokenizers::Tokenizer>> {
+            None
         }
     }
 
@@ -520,6 +529,9 @@ mod tests {
         }
         fn name(&self) -> &str {
             "fixed-confidence"
+        }
+        fn pair_feature_tokenizer(&self) -> Option<std::sync::Arc<tokenizers::Tokenizer>> {
+            None
         }
     }
 
