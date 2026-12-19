@@ -5757,12 +5757,6 @@ export function renderWorkingSetFrame(
       )
       const manifest = `[NeuroStrata Golden Rule Manifest] count=${golden.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
       goldenLines.push(manifest)
-      // Mark ALL rules (not only the shown window) so an out-of-window edit
-      // changes the fingerprint and the frame is re-sent (F0459).
-      goldenMarkLines.push(manifest)
-      for (const node of golden) {
-        goldenMarkLines.push(wsGoldenProjection(node, node.summary))
-      }
       // Rules the frame could not hold still arrive: each call renders the
       // window after the last one. rule_window_seq advances once per tool
       // cycle in runWorkingSetToolCycle (tool cycles are not turns, so
@@ -5775,6 +5769,15 @@ export function renderWorkingSetFrame(
         golden.length > 0
           ? (state.turn_seq + (state.rule_window_seq ?? 0)) % golden.length
           : 0
+      // Mark ALL rules (not only the shown window) so an out-of-window edit
+      // changes the fingerprint and the frame is re-sent (F0459), and include
+      // the window start so rotation still advances one window per tool cycle
+      // (F0461) instead of latching the first window as sent forever.
+      goldenMarkLines.push(manifest)
+      goldenMarkLines.push(`[window] start=${start} count=${golden.length}\n`)
+      for (const node of golden) {
+        goldenMarkLines.push(wsGoldenProjection(node, node.summary))
+      }
       const rotated = [...golden.slice(start), ...golden.slice(0, start)]
       let deferredUsed = 0
       for (const node of rotated) {
@@ -5796,9 +5799,11 @@ export function renderWorkingSetFrame(
         }
         if (deferredUsed + Buffer.byteLength(line) > availableBytes) {
           // F0461: guarantee progress — always place at least one rule per
-          // window, even if it must be shrunk to the remaining bytes.
+          // window, even if it must be shrunk to the remaining bytes. Cut on
+          // an escape boundary so a truncated line never exposes a partial
+          // `%XX` token (F0227).
           if (deferredUsed === 0 && availableBytes > 0) {
-            line = wsTruncateUtf8(line, availableBytes)
+            line = wsTruncateEscapedToken(line, availableBytes)
             if (Buffer.byteLength(line) > 0) {
               goldenLines.push(line)
               deferredUsed += Buffer.byteLength(line)

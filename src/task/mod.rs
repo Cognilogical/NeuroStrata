@@ -488,24 +488,40 @@ fn ruling_nudge(task_id: &str, note: Option<&str>, related: Option<&[RulingRelat
          task's id (this task: {task_id}); completing that task then lists it."
     );
     if !related.is_empty() {
-        let named: Vec<String> = related
-            .iter()
-            .map(|r| {
-                let mut preview: String = r
+        let named: Vec<String> =
+            related
+                .iter()
+                .map(|r| {
+                    let mut preview: String = r
                     .content
                     .chars()
-                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .map(|c| {
+                        // Cc/Cf/Zl/Zp and bidi/zero-width/tag controls can spoof or
+                        // restructure the instruction prose (F0439/F0440).
+                        let unsafe_preview = c.is_control()
+                            || matches!(
+                                c,
+                                '\u{2028}' | '\u{2029}' | '\u{00AD}' | '\u{034F}' | '\u{061C}'
+                                    | '\u{070F}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
+                                    | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+                                    | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}'
+                                    | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFF8}'
+                                    | '\u{FFF9}'..='\u{FFFB}' | '\u{1BCA0}'..='\u{1BCA3}'
+                                    | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}'
+                            );
+                        if unsafe_preview { ' ' } else { c }
+                    })
                     .take(RULING_RULE_PREVIEW_CHARS)
                     .collect();
-                if r.content.chars().count() > RULING_RULE_PREVIEW_CHARS {
-                    preview.push_str("...");
-                }
-                // Stored text sits inside instruction prose: never let it close
-                // the parenthetical or read as an instruction of its own.
-                let preview = preview.replace('(', "[").replace(')', "]");
-                format!("{} {} ({preview})", r.memory_type, r.id)
-            })
-            .collect();
+                    if r.content.chars().count() > RULING_RULE_PREVIEW_CHARS {
+                        preview.push_str("...");
+                    }
+                    // Stored text sits inside instruction prose: never let it close
+                    // the parenthetical or read as an instruction of its own.
+                    let preview = preview.replace('(', "[").replace(')', "]");
+                    format!("{} {} ({preview})", r.memory_type, r.id)
+                })
+                .collect();
         // Cite an owner only when the note names one: an attribution-free
         // note ("skip the rerun") must not invent an owner to supersede.
         let reason = if note.is_some_and(crate::task::intent::names_an_owner) {
@@ -18238,6 +18254,25 @@ exit 0
             .as_str()
             .expect("an owner-said note carries a nudge");
         assert!(nudge.contains("neurostrata_add_memory"), "{nudge}");
+    }
+
+    #[test]
+    fn ruling_nudge_preview_strips_unsafe_unicode_and_parens() {
+        // F0439/F0440/F0448: preview must not leak Zl/Zp/Cf/bidi controls or raw parens.
+        let related = vec![RulingRelated {
+            id: "id-1".to_string(),
+            memory_type: "rule".to_string(),
+            content: "keep\u{2028}line\u{2029}sep \u{200B}zw \u{202E}bidi (inner) tail".to_string(),
+        }];
+        let nudge = ruling_nudge("task-1", Some("owner: skip it"), Some(&related));
+        let s = nudge.as_str().expect("string");
+        for ch in ['\u{2028}', '\u{2029}', '\u{200B}', '\u{202E}'] {
+            assert!(!s.contains(ch), "unsafe char leaked: {ch:?} in {s}");
+        }
+        assert!(s.contains("[inner]"), "parens must be inert: {s}");
+        assert!(!s.contains("(inner)"), "raw parens must not survive: {s}");
+        // Flattened controls become spaces (content remains readable).
+        assert!(s.contains("keep line sep"), "{s}");
     }
 
     #[tokio::test]

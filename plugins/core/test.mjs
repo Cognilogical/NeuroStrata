@@ -2549,18 +2549,26 @@ describe('file touch through context_plan', () => {
     const root = mkdtempSync(join(tmpdir(), 'ns-unsure-'))
     mkdirSync(join(root, '.git'))
     mkdirSync(join(root, '.NeuroStrata'))
-    // A compaction report the daemon has not taken (it answers 503).
-    queuePendingSessionEvent(root, {
-      namespace: 'pref-ns',
-      session_id: 's1',
-      folder: root,
-      kind: 'compact'
-    })
     const { server, calls } = await scriptedDaemon(
       (args) => ({ files: (args.files ?? []).map((path) => ({ path })) }),
       root
     )
     try {
+      // A compaction report the daemon has not taken (it answers 503). It is
+      // bound to the same tokened client that will flush it (F0402).
+      const endpoint = `http://127.0.0.1:${server.address().port}/mcp`
+      queuePendingSessionEvent(
+        root,
+        {
+          namespace: 'pref-ns',
+          session_id: 's1',
+          folder: root,
+          kind: 'compact'
+        },
+        Date.now(),
+        undefined,
+        sessionEventAuthBinding(endpoint, 'tok')
+      )
       await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
         sessionId: 's1'
       })
@@ -14879,6 +14887,45 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         assert.equal(saved.golden_injected_fingerprint, cycle.goldenFingerprint)
       }
       assert.equal(seen.size, 5, `rules sent: ${[...seen]}`)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: an over-budget rule larger than the window still makes progress (F0461)', async () => {
+    const root = canonicalTempDir('ns-gr-starv-')
+    try {
+      const core = await import('./dist/index.js')
+      const scope = wsScope(root)
+      const parent = { namespace: scope.namespace }
+      // Each single rule line exceeds the window left after the frame header,
+      // yet still fits the whole frame limit on its own.
+      const roots = Array.from({ length: 3 }, (_, i) =>
+        wsNode(`rule:huge-${i}-${'y'.repeat(3600)}`, 'golden_rule', {
+          summary: 's'
+        })
+      )
+      for (let i = 0; i < 3; i++) {
+        const frame = core.renderWorkingSetFrame(
+          wsState(scope, {
+            roots,
+            turn_seq: i,
+            rule_window_seq: 0
+          }),
+          parent
+        )
+        assert.ok(Buffer.byteLength(frame.text) <= 4096, frame.text)
+        // Each turn starts the window one rule later, and the oversized first
+        // rule is still placed (truncated) instead of skipped forever.
+        const shown = /^  - rule:huge-(\d+)-/m.exec(frame.text)
+        assert.ok(shown, frame.text)
+        assert.equal(Number(shown[1]), i, frame.text)
+        assert.ok(!frame.text.includes('\uFFFD'))
+        assert.ok(
+          !/%[0-9A-Fa-f]?(?:\n|$)/.test(frame.text),
+          'no partial escape token'
+        )
+      }
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
