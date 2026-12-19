@@ -9709,20 +9709,42 @@ describe('working-set GC decision and strict state', () => {
       await recordReadOutput(child, 'read text', 'read', 'src/a.ts', [])
       assert.equal(readFileSync(path, 'utf8'), parentRecord)
 
-      // An owner id no session can have is not replaced.
-      const warnings = []
-      const original = console.error
-      console.error = (...args) => warnings.push(args.join(' '))
-      for (const invalid of ['', '  ', 'x\u0000', 'x'.repeat(257), 7]) {
-        wsParent(root, { ...wsState(other), session_id: invalid })
-        const before = readFileSync(path, 'utf8')
-        await persistWorkingSet(scope, wsState(scope))
-        await persistInjectionMarks(scope, golden, null, wsState(scope))
-        await recordReadOutput(scope, 'read text', 'read', 'src/a.ts', [])
-        assert.equal(readFileSync(path, 'utf8'), before)
+      // A caller with a blank session id replaces nothing.
+      wsParent(root, wsState(other))
+      const otherRecord = readFileSync(path, 'utf8')
+      for (const sessionId of ['', '  ']) {
+        const blank = { ...scope, sessionId }
+        await persistWorkingSet(blank, wsState(blank))
+        await persistInjectionMarks(blank, golden, null, wsState(blank))
+        await recordReadOutput(blank, 'read text', 'read', 'src/a.ts', [])
+        assert.equal(readFileSync(path, 'utf8'), otherRecord)
       }
-      console.error = original
-      assert.ok(warnings.some((line) => line.includes('no verifiable owner')))
+
+      // An owner id no session can have is not replaced. Each case has its own
+      // folder, because a folder is warned about only once.
+      for (const invalid of ['', '  ', 'x\u0000', 'x'.repeat(257), 7]) {
+        const dir = canonicalTempDir('ns-core-ws-invalid-owner-')
+        const warnings = []
+        const original = console.error
+        console.error = (...args) => warnings.push(args.join(' '))
+        try {
+          const own = wsScope(dir)
+          wsParent(dir, { ...wsState(own), session_id: invalid })
+          const file = join(dir, '.NeuroStrata', 'active_session.json')
+          const before = readFileSync(file, 'utf8')
+          await persistWorkingSet(own, wsState(own))
+          await persistInjectionMarks(own, golden, null, wsState(own))
+          await recordReadOutput(own, 'read text', 'read', 'src/a.ts', [])
+          assert.equal(readFileSync(file, 'utf8'), before)
+          assert.ok(
+            warnings.some((line) => line.includes('no verifiable owner')),
+            `no warning for owner ${JSON.stringify(invalid)}`
+          )
+        } finally {
+          console.error = original
+          rmSync(dir, { recursive: true, force: true })
+        }
+      }
 
       // Another session's damaged record is replaced too.
       wsParent(root, { ...wsState(other), roots: 'damaged', epoch: 'x' })

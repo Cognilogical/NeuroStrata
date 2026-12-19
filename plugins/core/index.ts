@@ -3730,6 +3730,7 @@ function wsScope(value: WorkingSetScope): WorkingSetScope | null {
     return null
   if (!wsText(value.namespace, 128) || !wsText(value.sessionId, 256))
     return null
+  if (!value.sessionId.trim()) return null
   if (!wsU32(value.epoch)) return null
   return {
     projectRoot,
