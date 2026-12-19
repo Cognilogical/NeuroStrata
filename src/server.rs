@@ -13271,6 +13271,8 @@ async fn matched_row(
         MatchedRow::Kept("another instance wrote it through the mesh")
     } else if crate::attempt::is_failed_attempt(&payload.metadata) {
         MatchedRow::Kept("it records a failed attempt")
+    } else if crate::registry::is_registry_row_payload(id, namespace, &payload) {
+        MatchedRow::Kept("it is the namespace's domain registry")
     } else {
         MatchedRow::Retirable
     }
@@ -24238,6 +24240,34 @@ mod tests {
         )
         .await;
         assert_eq!(reply, "Blocked by promoted model. Nothing was stored.");
+    }
+
+    /// A domain registry row from before rows carried the registry mark gets
+    /// past the store's filter, so the matched-row check must keep it.
+    #[tokio::test]
+    async fn a_matched_registry_row_without_its_mark_is_kept() {
+        let (store, rule) = store_with_one_rule("probe").await;
+        let registry = crate::registry::registry_row_id("probe");
+        let text = crate::registry::registry_content("probe");
+        let mut row = payload(&text);
+        row.metadata = serde_json::json!({});
+        store
+            .upsert(
+                "probe",
+                &registry,
+                StubEmbedder.embed(&text).await.unwrap(),
+                row,
+            )
+            .await
+            .expect("seed an unmarked registry row");
+        assert!(matches!(
+            matched_row(&store, "probe", &registry, "admin").await,
+            MatchedRow::Kept("it is the namespace's domain registry")
+        ));
+        assert!(matches!(
+            matched_row(&store, "probe", &rule, "admin").await,
+            MatchedRow::Retirable
+        ));
     }
 
     /// A blocked write never tells the agent to supersede or archive a row it
