@@ -4338,7 +4338,7 @@ function wsWritableWorkingSet(
     owner.session_id !== active.sessionId &&
     wsSameWorkingSetIdentity({ ...owner, session_id: active.sessionId }, active)
   ) {
-    if (!owner.session_id || !wsText(owner.session_id, 256)) {
+    if (!wsText(owner.session_id, 256) || !owner.session_id.trim()) {
       warnSessionFile(
         `working-set-unreadable:${sessionPath}`,
         `${sessionPath} holds a working set with no verifiable owner or epoch; leaving it untouched`
@@ -9353,8 +9353,9 @@ export async function sessionContextHandler(
         event.system,
         tier0.text
       )
-      // The plugin's own frame is not history, so it does not count there.
-      if (cycle.changed)
+      // The plugin's own frame is not history, so it does not count there. A
+      // subagent saves no frame, so it cannot tell a change: it folds nothing.
+      if (cycle.changed && rootSessionOf(scope.sessionId) === scope.sessionId)
         event.messages = projectWorkingSetMessages(
           event.messages.filter((message: unknown) => !wsIsOwnMessage(message)),
           state

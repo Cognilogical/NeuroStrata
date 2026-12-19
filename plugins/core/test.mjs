@@ -9710,7 +9710,10 @@ describe('working-set GC decision and strict state', () => {
       assert.equal(readFileSync(path, 'utf8'), parentRecord)
 
       // An owner id no session can have is not replaced.
-      for (const invalid of ['', 'x\u0000', 'x'.repeat(257), 7]) {
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      for (const invalid of ['', '  ', 'x\u0000', 'x'.repeat(257), 7]) {
         wsParent(root, { ...wsState(other), session_id: invalid })
         const before = readFileSync(path, 'utf8')
         await persistWorkingSet(scope, wsState(scope))
@@ -9718,6 +9721,8 @@ describe('working-set GC decision and strict state', () => {
         await recordReadOutput(scope, 'read text', 'read', 'src/a.ts', [])
         assert.equal(readFileSync(path, 'utf8'), before)
       }
+      console.error = original
+      assert.ok(warnings.some((line) => line.includes('no verifiable owner')))
 
       // Another session's damaged record is replaced too.
       wsParent(root, { ...wsState(other), roots: 'damaged', epoch: 'x' })
@@ -9742,9 +9747,9 @@ describe('working-set GC decision and strict state', () => {
         intentDetection: { enabled: false, injectReminder: false }
       }
       const history = Array.from({ length: 30 }, (_, i) => `message ${i}`)
-      const call = async () => {
+      const call = async (sessionID = scope.sessionId) => {
         const event = {
-          sessionID: scope.sessionId,
+          sessionID,
           system: [],
           messages: history.map((text) => ({
             role: 'user',
@@ -9757,6 +9762,12 @@ describe('working-set GC decision and strict state', () => {
       }
       await call()
       assert.deepEqual(await call(), history)
+      // A subagent leaves its parent's record and keeps its history too.
+      recordSessionParent('later-child', scope.sessionId)
+      const file = join(root, '.NeuroStrata', 'active_session.json')
+      const parentRecord = readFileSync(file, 'utf8')
+      assert.deepEqual(await call('later-child'), history)
+      assert.equal(readFileSync(file, 'utf8'), parentRecord)
     } finally {
       rmSync(root, { recursive: true, force: true })
       resetModuleState()

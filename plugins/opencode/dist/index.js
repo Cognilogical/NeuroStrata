@@ -3468,7 +3468,7 @@ function wsWritableWorkingSet(sessionPath, active, raw) {
     if (owner !== null &&
         owner.session_id !== active.sessionId &&
         wsSameWorkingSetIdentity({ ...owner, session_id: active.sessionId }, active)) {
-        if (!owner.session_id || !wsText(owner.session_id, 256)) {
+        if (!wsText(owner.session_id, 256) || !owner.session_id.trim()) {
             warnSessionFile(`working-set-unreadable:${sessionPath}`, `${sessionPath} holds a working set with no verifiable owner or epoch; leaving it untouched`);
             return null;
         }
@@ -7553,8 +7553,9 @@ export async function sessionContextHandler(event, config) {
                 omitImmortalRules: true
             });
             const tier0Changed = upsertWorkingSetSystemPrefix(event.system, tier0.text);
-            // The plugin's own frame is not history, so it does not count there.
-            if (cycle.changed)
+            // The plugin's own frame is not history, so it does not count there. A
+            // subagent saves no frame, so it cannot tell a change: it folds nothing.
+            if (cycle.changed && rootSessionOf(scope.sessionId) === scope.sessionId)
                 event.messages = projectWorkingSetMessages(event.messages.filter((message) => !wsIsOwnMessage(message)), state).messages;
             upsertWorkingSetMessageTailDelta(event.messages, delta.text);
             // Persist the golden mark only when this call demonstrably delivered the
