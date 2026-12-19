@@ -196,6 +196,8 @@ pub struct McpCall {
 
 // The public entry-point signature is consumed by the daemon and external
 // callers; grouping its handles would break that API, so it stays positional.
+// It stays origin/main-compatible for daemon/CLI callers; the `McpCall`
+// grouping is internal to the dispatch.
 #[allow(clippy::too_many_arguments)]
 pub async fn process_mcp_request_with_watch_and_principal(
     request: JsonRpcRequest,
@@ -227,7 +229,9 @@ pub async fn process_mcp_request_with_watch_and_principal(
 }
 
 // Compatibility wrapper retained for existing callers and tests; callers that
-// carry a watch service go through `process_mcp_request_with_watch_and_principal`.
+// carry a watch service go through `process_mcp_request_with_watch_and_principal`,
+// which the daemon calls to pass its watch service and the authenticated
+// principal.
 #[allow(dead_code)]
 pub async fn process_mcp_request(
     request: JsonRpcRequest,
