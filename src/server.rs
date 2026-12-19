@@ -197,7 +197,9 @@ struct McpRequestContext {
 
 // The public entry-point signature is consumed by the daemon and external
 // callers; grouping its handles would break that API, so it stays positional.
-// Retained for its tests: the daemon drives the principal-scoped variant.
+// Test-only in this crate: the daemon and HTTP server call
+// `process_mcp_request_with_watch_and_principal`, which also installs the
+// authenticated principal; these tests exercise that same entry point.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn process_mcp_request_with_watch(
@@ -227,6 +229,8 @@ pub async fn process_mcp_request_with_watch(
 
 // The public entry-point signature is consumed by the daemon and external
 // callers; grouping its handles would break that API, so it stays positional.
+// It stays origin/main-compatible for daemon/CLI callers; the
+// `McpRequestContext` grouping is internal to the dispatch.
 #[allow(clippy::too_many_arguments)]
 pub async fn process_mcp_request_with_watch_and_principal(
     request: JsonRpcRequest,
@@ -256,7 +260,8 @@ pub async fn process_mcp_request_with_watch_and_principal(
 }
 
 // Compatibility wrapper retained for existing callers and tests; the daemon
-// uses `process_mcp_request_with_watch` to pass its watch service.
+// calls `process_mcp_request_with_watch_and_principal` to pass its watch
+// service and the authenticated principal.
 #[allow(dead_code)]
 pub async fn process_mcp_request(
     request: JsonRpcRequest,
@@ -25970,24 +25975,17 @@ mod tests {
         assert!(!line.contains("\"id\": \"6\""), "id 6 not omitted: {line}");
     }
 
+    // Three workers: the first snapshot parks inside the reply turn, the second
+    // parks on that turn, and the test itself must still be able to run.
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn snapshot_concurrent_same_scope_does_not_duplicate_delivery() {
         let (store, ids) = store_with_six_ranked_rows("probe", false).await;
         let delivered = reported_ledger();
         let args = serde_json::json!({"namespace": "probe", "session_id": "sess-a"});
-        struct ReleaseSender(Option<std::sync::mpsc::Sender<()>>);
-        impl ReleaseSender {
-            fn release(&mut self) {
-                if let Some(sender) = self.0.take() {
-                    let _ = sender.send(());
-                }
-            }
-        }
-        impl Drop for ReleaseSender {
-            fn drop(&mut self) {
-                self.release();
-            }
-        }
+        // Deterministic handshake instead of sleeps. The hook runs only after
+        // the first snapshot has planned under the reply turn, so `entered`
+        // proves the turn is held; the hook then parks until `release`, so the
+        // first snapshot stays inside the turn while the second is observed.
         struct ClearHookOnDrop;
         impl Drop for ClearHookOnDrop {
             fn drop(&mut self) {
@@ -25997,13 +25995,24 @@ mod tests {
             }
         }
         let _clear_hook = ClearHookOnDrop;
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let mut release = ReleaseSender(Some(release_tx));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         crate::task::set_task_delivery_after_plan_hook(move || {
             let _ = entered_tx.send(());
             let _ = release_rx.recv();
         });
+        // Release the parked snapshot even when an assertion panics, or the
+        // blocked worker would keep the test runtime from shutting down.
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let mut release = ReleaseOnDrop(Some(release_tx));
+
         let store_a = store.clone();
         let delivered_a = delivered.clone();
         let args_a = args.clone();
@@ -26011,28 +26020,40 @@ mod tests {
             tokio::spawn(
                 async move { get_snapshot_with_delivery(args_a, store_a, delivered_a).await },
             );
-        entered_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("first snapshot should reach planning");
-        let (second_started_tx, second_started_rx) = std::sync::mpsc::channel();
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered_rx)
+            .await
+            .expect("first snapshot must reach the held reply turn")
+            .expect("held-turn signal");
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let store_b = store.clone();
         let delivered_b = delivered.clone();
         let args_b = args.clone();
         let mut second = tokio::spawn(async move {
-            let _ = second_started_tx.send(());
+            let _ = started_tx.send(());
             get_snapshot_with_delivery(args_b, store_b, delivered_b).await
         });
-        second_started_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("second snapshot should start");
-        // A wall-clock wait avoids a runtime timer that needs a free worker
-        // while the first task is blocked in the hook and the second waits.
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        assert!(
-            !second.is_finished(),
-            "second snapshot must wait while reply_turn is held across planning"
-        );
-        release.release();
+        tokio::time::timeout(std::time::Duration::from_secs(10), started_rx)
+            .await
+            .expect("second snapshot must be polled")
+            .expect("second-started signal");
+
+        // Bounded cooperative yields while the first holds the turn: the
+        // second may progress up to (never past) the turn. If the turn did
+        // not serialize replies it would finish here. No sleeps.
+        for _ in 0..256 {
+            tokio::task::yield_now().await;
+            assert!(
+                !second.is_finished(),
+                "second snapshot must wait while reply_turn is held across planning"
+            );
+        }
+        release
+            .0
+            .take()
+            .expect("release handle")
+            .send(())
+            .expect("release reply turn");
         let first = tokio::time::timeout(std::time::Duration::from_secs(10), &mut first)
             .await
             .expect("first snapshot should finish")
