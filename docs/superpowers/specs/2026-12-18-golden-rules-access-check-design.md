@@ -2,9 +2,10 @@
 
 ## Outcome
 
-A Golden Rule with a `visible_to` list reaches only its owner, the principals
-on the list, and `admin`. Rules saved where later readers see them hold public
-rules only.
+Sent as a Golden Rule, a rule with a `visible_to` list reaches only its owner,
+the principals on the list, and `admin`. Copies saved where later readers see
+them hold only rules that were public when they were saved. Other ways to read
+such a row are listed under Not covered.
 
 ## Problem
 
@@ -71,6 +72,8 @@ rules only.
 - Other search hits, graph edges and bridges.
 - `task_decisions` and ruling previews.
 - Copies saved before this change; they keep what they had until rewritten.
+- A rule restricted after a claim, when the snapshot cannot read the rows of the
+  saved prompt block: the block is kept whole, as before.
 - Other store readers that decode metadata. A project rule whose metadata
   cannot be read does not count as pinned, so it can still come back as an
   ordinary search hit.
