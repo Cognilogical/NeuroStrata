@@ -99,3 +99,5 @@ The central agentic kernel consumes the serving layer through two narrow async p
 - `OntologyStore` — typed memory listing and scoped writes for the kernel's ontology port. `list_memories_by_types(namespace, memory_types) -> Result<Vec<(String, MemoryPayload)>>` and `get_memory_by_id(namespace, id) -> Result<Option<MemoryPayload>>` for reads, `put_scoped_memory(namespace, id, payload) -> Result<()>` for scoped writes.
 
 Both ports are implemented by `LadybugStore` (the default backend); the kernel holds them as `Arc<dyn ...>` trait objects rather than reaching into the concrete store, and custom storage backends in the kernel's `VectorStore` path implement the same contracts.
+
+Both ports are documented executive-port surface (`TaskSummaryRow { id, payload }` included, spec §3.2.2 in `docs/features-api/agent-kernel-and-data-connectors.md`). `TaskStore` has no production caller in the binary yet — the daemon exposes tasks through its task tools — so its task-store round-trip tests are currently the only consumers; the port stays because it is the kernel's task-ledger contract, not test scaffolding.
