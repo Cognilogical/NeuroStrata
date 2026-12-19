@@ -37057,27 +37057,35 @@ eurostrata\src\daemon.rs",
                 .collect::<Vec<_>>()
         };
         store.ensure_lexical_loaded("probe").await.unwrap();
-        let before = rows_with("shared");
-        assert_eq!(before.len(), 3);
+        let loaded = rows_with("shared");
+        assert_eq!(loaded.len(), 3);
+        // An order that no load gives, so a load that replaces every row shows.
+        {
+            let mut index = store.lexical.write().unwrap();
+            let first = index.namespaces["probe"].docs[&loaded[0]].clone();
+            assert!(index.remove("probe", &first.id));
+            index.add(first);
+        }
+        let [second, third, first] = <[String; 3]>::try_from(rows_with("shared")).unwrap();
+        assert_eq!(
+            [&first, &second, &third],
+            [&loaded[0], &loaded[1], &loaded[2]]
+        );
 
         // As if this load had started before the other one was done.
         store.lexical_loaded.write().unwrap().remove("probe");
         store.ensure_lexical_loaded("probe").await.unwrap();
-        assert_eq!(rows_with("shared"), before);
+        assert_eq!(rows_with("shared"), [second.as_str(), &third, &first]);
 
         store.lexical_loaded.write().unwrap().remove("probe");
-        let changed = before[0].clone();
         let id = ["first", "second", "third"]
             .into_iter()
-            .find(|id| changed.ends_with(id))
+            .find(|id| third.ends_with(*id))
             .unwrap();
         save(id, "shared new").await.unwrap();
         store.ensure_lexical_loaded("probe").await.unwrap();
-        assert_eq!(
-            rows_with("shared"),
-            [&before[1], &before[2], &changed].map(String::clone)
-        );
-        assert_eq!(rows_with("new"), [changed]);
+        assert_eq!(rows_with("shared"), [second.as_str(), &first, &third]);
+        assert_eq!(rows_with("new"), [third.as_str()]);
     }
 
     /// Without the generation pointers a load cannot tell superseded rows
