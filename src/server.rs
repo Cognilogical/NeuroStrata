@@ -3504,7 +3504,9 @@ async fn file_touch_plan(
     let max_chars = arguments
         .get("max_bytes")
         .and_then(Value::as_u64)
-        .map_or(FILE_TOUCH_MAX_CHARS, |n| n as usize);
+        .map_or(FILE_TOUCH_MAX_CHARS, |n| {
+            (n as usize).min(FILE_TOUCH_MAX_CHARS)
+        });
     let (mut reply, sent) = file_touch_render(
         &files,
         &per_file,

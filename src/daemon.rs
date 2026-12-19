@@ -3214,16 +3214,23 @@ async fn handle_http_session_event(
 ) -> impl axum::response::IntoResponse {
     let principal = request_authenticated_principal(&headers);
     let event = crate::task::session_events::SessionEvent::from_json(&req);
-    // The ledger folds the namespace's case, so the raw name reaches the
-    // scope a file touch wrote under its resolved name.
+    // Resolve to the stored namespace id so lifecycle reset reaches the same
+    // scope a file touch recorded (touch resolves; case-folding alone misses
+    // aliases). (#666 V20)
     if let Some(namespace) = event
         .namespace
         .as_deref()
         .filter(|ns| crate::server::check_namespace_arg(ns).is_ok())
     {
+        let resolved_namespace =
+            crate::server::resolve_namespace(&state.vector_store, namespace).await;
         // As the caller, like a tool call: both must reach the same scope.
         crate::server::as_principal(&principal, || {
-            crate::task::session_events::begin_recall_epoch(&event, namespace, &state.delivered)
+            crate::task::session_events::begin_recall_epoch(
+                &event,
+                &resolved_namespace,
+                &state.delivered,
+            )
         });
     }
     // A session the plugin does not report on (a child, another folder):

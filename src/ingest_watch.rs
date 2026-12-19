@@ -105,15 +105,18 @@ fn enqueue_coalesced(
     }
 }
 
-/// Whether a rename's old path, gone and unlabelled, counts as a file on this
-/// host. On non-Windows hosts it does: a moved file named `build` must drop
-/// its node, and the price is one extra ingest when a skipped folder itself is
-/// renamed. Windows keeps the gone-path-is-a-folder rule for every removal.
+/// Host default for a gone path whose kind is unlabelled/ambiguous (unlabelled
+/// rename source, generic Modify translated to Remove after NotFound, or
+/// RemoveKind::Any/Other). On non-Windows hosts this is `true`: a moved file
+/// named `build` must drop its node, and the price is one extra ingest when a
+/// skipped folder is renamed/removed unlabelled. On Windows this is `false`
+/// except when the backend labels the removal as a file (`RemoveKind::File` is
+/// handled explicitly, not by this default).
 ///
 /// This is a host-default heuristic (not a backend proof): TOCTOU races and
-/// unlabelled rename/remove kinds mean the answer can be approximate. The
-/// tradeoff is deliberate — preventing stale nodes is preferred over an
-/// occasional extra ingest.
+/// unlabelled kinds mean the answer can be approximate. The tradeoff is
+/// deliberate — preventing stale nodes is preferred over an occasional extra
+/// ingest.
 const UNLABELLED_GONE_PATH_IS_A_FILE: bool = !cfg!(windows);
 
 /// Was a rename's old path a file? A rename moves the entry, so a regular
@@ -152,8 +155,8 @@ fn rename_source_was_file(destination: &Path) -> bool {
 }
 
 /// Whether the unlabelled side of an FSEvents/kqueue rename is gone. Only
-/// `NotFound` proves it. Any other metadata error (permissions, race) is
-/// unknown; treat as not-gone so we do not convert a live path into a removal.
+/// `NotFound` proves it. Any other metadata error (permissions, race, ENOTDIR)
+/// is unknown; treat as not-gone so we do not convert a live path into a removal.
 fn unlabelled_rename_side_is_gone(path: &Path) -> bool {
     match std::fs::symlink_metadata(path) {
         Ok(_) => false,
@@ -183,11 +186,12 @@ fn removed_file_for(kind: WatchEventKind, native: &EventKind, new_path: Option<&
             // NotFound (raced modify-then-delete). Host default applies.
             EventKind::Modify(_) => UNLABELLED_GONE_PATH_IS_A_FILE,
             EventKind::Remove(RemoveKind::Folder) => false,
-            // Unlabelled removals: Windows reports Any for all removals;
-            // non-Windows hosts use the host default to avoid stale nodes.
-            EventKind::Remove(RemoveKind::Any) | EventKind::Remove(RemoveKind::Other) => {
-                UNLABELLED_GONE_PATH_IS_A_FILE
-            }
+            // RemoveKind::Any: backend did not label the kind (Windows
+            // ReadDirectoryChangesW / kqueue commonly report this).
+            EventKind::Remove(RemoveKind::Any) => UNLABELLED_GONE_PATH_IS_A_FILE,
+            // RemoveKind::Other: backend-specific removal kind outside
+            // File/Folder/Any; use the host default.
+            EventKind::Remove(RemoveKind::Other) => UNLABELLED_GONE_PATH_IS_A_FILE,
             _ => false,
         },
         WatchEventKind::Rename => new_path.is_some_and(rename_source_was_file),
@@ -520,7 +524,14 @@ fn translate_native_event(
             _ => (WatchEventKind::Modify, None),
         },
         EventKind::Remove(_) => (WatchEventKind::Remove, None),
-        EventKind::Any | EventKind::Other => (WatchEventKind::Modify, None),
+        // Unknown top-level kinds: apply the same NotFound translation as
+        // Modify so a raced delete is not silently kept as Modify.
+        EventKind::Any | EventKind::Other => match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                (WatchEventKind::Remove, None)
+            }
+            _ => (WatchEventKind::Modify, None),
+        },
     };
     // notify labels removals differently by backend: Linux/inotify may label a
     // file removal as RemoveKind::File; macOS/FSEvents may label File/Folder;

@@ -117,18 +117,31 @@ function noOpReply(name) {
   if (name === "Stop" || name === "SubagentStop") return { continue: true };
   return { hookSpecificOutput: { hookEventName: name } };
 }
-// Claude Code turns a Stop reply's context into a new model turn, so a Claude
-// Stop reply must never carry a wake-up field. The shape is enforced here, not
-// by each handler: only the user-facing systemMessage and the documented block
-// decision (decision: "block" with its reason) survive a handler reply, in both
-// the working-set and stand-in bundle paths.
+// Claude Code turns a Stop/SubagentStop reply's context into a new model
+// turn, so these replies must never carry wake-up context fields. The shape is
+// enforced here, not by each handler: only an explicit continue boolean, a
+// bounded user-facing systemMessage/stopReason, and a documented block
+// decision (decision: "block" with a reason) survive. Invalid/non-string kept
+// fields are dropped so they cannot throw during JSON serialization.
 function stopReply(reply) {
   const out = { continue: true };
   if (!reply || typeof reply !== "object") return out;
-  if (reply.systemMessage !== undefined) out.systemMessage = reply.systemMessage;
+  // Honor an explicit boolean; default only when absent.
+  if (typeof reply.continue === "boolean") out.continue = reply.continue;
+  if (typeof reply.systemMessage === "string" && reply.systemMessage.length <= 4096) {
+    out.systemMessage = reply.systemMessage;
+  }
+  if (typeof reply.stopReason === "string" && reply.stopReason.length <= 1024) {
+    out.stopReason = reply.stopReason;
+  }
+  // A block keeps Claude working: it is Stop decision control, not context
+  // that wakes the model with no user message. Always supply a reason.
   if (reply.decision === "block") {
     out.decision = "block";
-    if (reply.reason !== undefined) out.reason = reply.reason;
+    out.reason =
+      typeof reply.reason === "string" && reply.reason.length <= 1024 && reply.reason
+        ? reply.reason
+        : "Blocked by NeuroStrata hook";
   }
   return out;
 }
@@ -229,14 +242,22 @@ async function main() {
   const name = eventName(event);
   if (!hasWorkingSet && typeof handler === 'function') {
     const reply = await handler(event);
-    const out = HARNESS === "claude" && name === "Stop" ? stopReply(reply) : reply;
+    // SubagentStop is shaped like Stop: no wake-up context fields.
+    const out =
+      HARNESS === "claude" && (name === "Stop" || name === "SubagentStop")
+        ? stopReply(reply)
+        : reply;
     await writeStdout(JSON.stringify(out));
     return;
   }
   if (["PreToolUse", "Stop", "SubagentStop"].includes(name)) {
     if (typeof handler === "function") {
       const reply = await handler(event);
-      const out = HARNESS === "claude" && name === "Stop" ? stopReply(reply) : reply;
+      // SubagentStop is shaped like Stop: no wake-up context fields.
+      const out =
+        HARNESS === "claude" && (name === "Stop" || name === "SubagentStop")
+          ? stopReply(reply)
+          : reply;
       await writeStdout(JSON.stringify(out));
       return;
     }
@@ -1010,11 +1031,11 @@ fn strip_installer_env_prefix(mut command: &str) -> &str {
 /// the caller checks each. A command that runs anything after the runner is
 /// a user's own and is not claimed.
 fn hook_command_runners(command: &str) -> Vec<String> {
+    type LiteralParser = fn(&str) -> Option<(String, &str)>;
     let Some(quoted) = strip_installer_env_prefix(command).strip_prefix("node ") else {
         return Vec::new();
     };
-    let parsers: [fn(&str) -> Option<(String, &str)>; 2] =
-        [posix_literal_value, powershell_literal_value];
+    let parsers: [LiteralParser; 2] = [posix_literal_value, powershell_literal_value];
     let mut paths: Vec<String> = Vec::new();
     for parse in parsers {
         if let Some((path, rest)) = parse(quoted) {
@@ -3136,7 +3157,7 @@ fn wire_harness_config(
                             let runs = |command: &str| {
                                 installer_hook_parts(command, abs_runner, project_root).is_some()
                             };
-                            widen_legacy_session_scope(h_obj, &runs);
+                            widen_legacy_session_scope(h_obj, runs);
                             if may_add {
                                 // Each event gets the runner unless an entry
                                 // already runs it, beside the user's own hooks.
@@ -6154,6 +6175,159 @@ mod tests {
         );
     }
 
+    /// F0094/F0095/F0096/F0097: embedded runner under a Claude-named dir keeps
+    /// only the allowed Stop fields (typed/bounded), honors continue, forwards
+    /// stopReason, and supplies a reason when blocking without one.
+    #[test]
+    fn installed_runner_under_claude_keeps_stop_fields() {
+        use std::io::Write as _;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("claude");
+        std::fs::create_dir_all(dir.join("dist")).unwrap();
+        std::fs::write(dir.join("cli-hook.mjs"), CLI_HOOK_RUNNER_MJS).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"type":"module"}"#).unwrap();
+        std::fs::write(
+            dir.join("dist/index.js"),
+            r#"export async function handleHookEvent() {
+  return {
+    continue: false,
+    stopReason: "done",
+    systemMessage: "hello",
+    decision: "block",
+    reason: "because",
+    extra: "drop-me",
+    hookSpecificOutput: { bad: true }
+  };
+}
+export default {};
+"#,
+        )
+        .unwrap();
+        let mut command = std::process::Command::new("node");
+        command
+            .arg(dir.join("cli-hook.mjs"))
+            .current_dir(tmp.path())
+            .env_remove("NEUROSTRATA_HOOK_EVENT")
+            .env_remove("NEUROSTRATA_NAMESPACE")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(_) => {
+                eprintln!("skipped: node is not installed");
+                return;
+            }
+        };
+        let input = serde_json::json!({
+            "hook_event_name": "Stop",
+            "sessionId": "s1",
+            "cwd": tmp.path().to_string_lossy()
+        });
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let reply: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+            panic!(
+                "stdout {stdout:?} not JSON ({e}); stderr {}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        assert_eq!(out.status.code().unwrap_or(-1), 0);
+        assert_eq!(reply.get("continue"), Some(&serde_json::json!(false)));
+        assert_eq!(reply.get("stopReason"), Some(&serde_json::json!("done")));
+        assert_eq!(
+            reply.get("systemMessage"),
+            Some(&serde_json::json!("hello"))
+        );
+        assert_eq!(reply.get("decision"), Some(&serde_json::json!("block")));
+        assert_eq!(reply.get("reason"), Some(&serde_json::json!("because")));
+        assert!(
+            reply.get("extra").is_none(),
+            "unexpected field leaked: {reply}"
+        );
+        assert!(
+            reply.get("hookSpecificOutput").is_none(),
+            "wake-up field leaked: {reply}"
+        );
+    }
+
+    /// F0096/F0097: a block without reason gets a default reason; invalid kept
+    /// fields are dropped (not thrown).
+    #[test]
+    fn installed_runner_under_claude_sanitizes_invalid_stop_fields() {
+        use std::io::Write as _;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("claude");
+        std::fs::create_dir_all(dir.join("dist")).unwrap();
+        std::fs::write(dir.join("cli-hook.mjs"), CLI_HOOK_RUNNER_MJS).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"type":"module"}"#).unwrap();
+        // Non-string kept fields must be dropped, not copied/throw.
+        std::fs::write(
+            dir.join("dist/index.js"),
+            r#"export async function handleHookEvent() {
+  return {
+    continue: "nope",
+    stopReason: { bad: true },
+    systemMessage: 42,
+    decision: "block"
+  };
+}
+export default {};
+"#,
+        )
+        .unwrap();
+        let mut command = std::process::Command::new("node");
+        command
+            .arg(dir.join("cli-hook.mjs"))
+            .current_dir(tmp.path())
+            .env_remove("NEUROSTRATA_HOOK_EVENT")
+            .env_remove("NEUROSTRATA_NAMESPACE")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(_) => {
+                eprintln!("skipped: node is not installed");
+                return;
+            }
+        };
+        let input = serde_json::json!({
+            "hook_event_name": "Stop",
+            "sessionId": "s1",
+            "cwd": tmp.path().to_string_lossy()
+        });
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let reply: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+            panic!(
+                "stdout {stdout:?} not JSON ({e}); stderr {}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        assert_eq!(out.status.code().unwrap_or(-1), 0);
+        assert_eq!(reply.get("continue"), Some(&serde_json::json!(true)));
+        assert!(reply.get("stopReason").is_none());
+        assert!(reply.get("systemMessage").is_none());
+        assert_eq!(reply.get("decision"), Some(&serde_json::json!("block")));
+        assert_eq!(
+            reply.get("reason"),
+            Some(&serde_json::json!("Blocked by NeuroStrata hook"))
+        );
+    }
+
     /// The installed runner works with a plugin build that has no session
     /// handlers (merged in either order): it answers `{}` on a session event
     /// the bundle cannot handle, since that bundle's default reply carries a
@@ -6305,7 +6479,14 @@ export default {};
     fn installed_runner_replies_in_the_shape_of_the_event() {
         let ran = json!({ "ran": "handleHookEvent" });
         let empty = json!({});
-        let cases: [(Option<&str>, Option<&str>, &[&str], &Value, i32); 16] = [
+        type RunnerCase<'a> = (
+            Option<&'a str>,
+            Option<&'a str>,
+            &'a [&'a str],
+            &'a Value,
+            i32,
+        );
+        let cases: [RunnerCase<'_>; 16] = [
             (None, Some("postToolUse"), &[], &empty, 0),
             (None, Some("postToolUse"), &["HANDLERS"], &ran, 0),
             (None, Some("postToolUse"), &["HANDLERS", "THROW"], &empty, 0),
@@ -6366,7 +6547,8 @@ export default {};
             "permissionDecision": "deny",
             "permissionDecisionReason": "Error: boom"
         }});
-        let denies: [(Option<&str>, Option<&str>, &[&str], Value); 4] = [
+        type DenyCase<'a> = (Option<&'a str>, Option<&'a str>, &'a [&'a str], Value);
+        let denies: [DenyCase<'_>; 4] = [
             (
                 None,
                 Some("preToolUse"),

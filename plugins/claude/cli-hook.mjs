@@ -129,25 +129,36 @@ function noOpReply(name) {
   return {}
 }
 
-// Claude Code turns a Stop reply's context into a new model turn, so a Stop
-// reply must never carry a wake-up field. The shape is enforced here, not by
-// each handler: only the user-facing systemMessage and the documented block
-// decision (decision: 'block' with its reason) survive a handler reply.
-// Everything else, top-level or nested (hookSpecificOutput, stopReason,
-// suppressOutput), is dropped, in both the working-set and stand-in paths.
-const STOP_REPLY_KEPT_FIELDS = ['systemMessage']
+// Claude Code turns a Stop/SubagentStop reply's context into a new model
+// turn, so these replies must never carry wake-up context fields. The shape is
+// enforced here, not by each handler: only the explicit continue flag, a
+// bounded user-facing systemMessage/stopReason, and a documented block
+// decision (decision: 'block' with a reason) survive. Invalid/non-string
+// kept fields are dropped so they cannot throw during JSON serialization.
 function stopReply(reply) {
   const out = { continue: true }
-  if (reply && typeof reply === 'object') {
-    for (const field of STOP_REPLY_KEPT_FIELDS) {
-      if (reply[field] !== undefined) out[field] = reply[field]
-    }
-    // A block keeps Claude working: it is Stop decision control, not context
-    // that wakes the model with no user message.
-    if (reply.decision === 'block') {
-      out.decision = 'block'
-      if (reply.reason !== undefined) out.reason = reply.reason
-    }
+  if (!reply || typeof reply !== 'object') return out
+  // Honor an explicit boolean; default only when absent.
+  if (typeof reply.continue === 'boolean') out.continue = reply.continue
+  if (
+    typeof reply.systemMessage === 'string' &&
+    reply.systemMessage.length <= 4096
+  ) {
+    out.systemMessage = reply.systemMessage
+  }
+  if (typeof reply.stopReason === 'string' && reply.stopReason.length <= 1024) {
+    out.stopReason = reply.stopReason
+  }
+  // A block keeps Claude working: it is Stop decision control, not context
+  // that wakes the model with no user message. Always supply a reason.
+  if (reply.decision === 'block') {
+    out.decision = 'block'
+    out.reason =
+      typeof reply.reason === 'string' &&
+      reply.reason.length <= 1024 &&
+      reply.reason
+        ? reply.reason
+        : 'Blocked by NeuroStrata hook'
   }
   return out
 }
@@ -268,13 +279,13 @@ async function main() {
     plugin.handleHookEvent ?? plugin.handleClaudeHookEvent ?? plugin
   const name = eventName(event)
   // A bundle without working-set helpers keeps the plugin's own handling of
-  // the session events and PostToolUse, but Stop's reply shape is the runner's
-  // contract, not the bundle's.
+  // the session events and PostToolUse, but Stop/SubagentStop reply shape is
+  // the runner's contract, not the bundle's (no wake-up context fields).
   if (!hasWorkingSet && typeof handler === 'function') {
     const reply = await handler(event)
-    await writeStdout(
-      JSON.stringify(name === 'Stop' ? stopReply(reply) : reply)
-    )
+    const shaped =
+      name === 'Stop' || name === 'SubagentStop' ? stopReply(reply) : reply
+    await writeStdout(JSON.stringify(shaped))
     return
   }
   let out
@@ -329,7 +340,9 @@ async function main() {
     // it; stopReply keeps this reply from waking the agent meanwhile.
     out = stopReply(reply)
   } else if (name === 'SubagentStop') {
-    out = await handler(event)
+    // SubagentStop is shaped like Stop: no wake-up context fields.
+    const reply = await handler(event)
+    out = stopReply(reply)
   } else {
     out = noOpReply(name)
   }
