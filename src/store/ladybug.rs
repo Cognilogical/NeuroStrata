@@ -6,11 +6,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use lbug::{Connection, Database, SystemConfig};
+use oxrdf::{GraphName, GraphNameRef, NamedNode};
 
 use crate::parser::ingest::{is_unpinned_own_target, split_scoped_id};
+use crate::store::ontology_catalog::{
+    check_ontology_source_bounds, managed_batch_row_transition, managed_projection_transition,
+    parse_ontology_source, source_bytes, validate_managed_payload, ManagedBatchAccumulator,
+    ManagedOntologyGraphId, NamespaceProjectionScope, OntologyMetadata, OntologySchemaRole,
+    ONTOLOGY_MEMORY_TYPE,
+};
 use crate::traits::{
-    DomainMatchMode, DomainSearchOutcome, GraphMatchKind, GraphRead, MemoryHit, MemoryPayload,
-    OntologyStore, RelocateOutcome, SearchResult, TaskStore, TaskSummaryRow, VectorStore,
+    DomainMatchMode, DomainSearchOutcome, DomainSearchRequest, GraphMatchKind, GraphRead,
+    LexicalSearchRequest, MemoriesForFileRequest, MemoryHit, MemoryPayload, OntologyStore,
+    RelatedRequest, RelocateOutcome, SearchResult, TaskStore, TaskSummaryRow, VectorStore,
 };
 
 /// Seam over lbug's `QueryResult` item type: 0.22.3 yields `Vec<Value>`
@@ -330,6 +338,25 @@ struct SearchInnerRequest<'a> {
     search_mode: crate::traits::SearchMode,
 }
 
+/// Whether a search may return task rows and archived rows.
+pub struct SearchVisibility {
+    pub include_tasks: bool,
+    pub include_archived: bool,
+}
+
+/// The caller-side scope of a lexical search: the domains the answer is
+/// restricted to, and the principal it is read on behalf of.
+pub struct CallerScope<'a> {
+    pub domains: &'a [String],
+    pub principal: &'a str,
+}
+
+/// A page of a paged search: where to start and how many rows to return.
+pub struct SearchPage {
+    pub offset: usize,
+    pub limit: usize,
+}
+
 /// Internal search routine shared by `search`, `search_with_domain`, and `search_hybrid_with_domain`.
 ///
 /// The store is held in two turns, so a waiting writer gets in between: one
@@ -494,16 +521,16 @@ async fn search_inner(
                 }
                 if hybrid_lexical_primaries.is_empty() {
                     if let Ok(fts_out) = store
-                        .search_lexical(
-                            &namespace,
-                            q,
-                            lex_fetch,
+                        .search_lexical(crate::traits::LexicalSearchRequest {
+                            namespace: &namespace,
+                            query: q,
+                            limit: lex_fetch,
                             include_tasks,
                             include_archived,
-                            &domain_vec,
-                            "admin",
-                            1,
-                        )
+                            domains: &domain_vec,
+                            principal: "admin",
+                            fuzzy_max_distance: 1,
+                        })
                         .await
                     {
                         hybrid_lexical_primaries = fts_out
@@ -2015,8 +2042,13 @@ pub struct LadybugStore {
     /// Whether `legacy_aliases` has been read from the store this process.
     legacy_aliases_loaded: std::sync::atomic::AtomicBool,
     /// The publication epoch this handle last loaded its alias map at. A
-    /// different process-wide epoch means another handle repointed aliases.
+    /// different epoch for this database means another handle repointed
+    /// aliases.
     legacy_alias_epoch_loaded: std::sync::atomic::AtomicU64,
+    /// Publication epoch shared by every handle of this database. Keyed per
+    /// database path, never process-wide: a publication on one store must not
+    /// invalidate another store's cached alias map.
+    legacy_alias_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Test-only: bump the publication epoch once after the alias read so the
     /// stale-load rejection path can be exercised deterministically.
     #[cfg(test)]
@@ -2252,6 +2284,11 @@ struct DbAliasState {
     /// Who holds `write_lock` right now. Shared exactly like the lock, so
     /// every alias of one file reports the same holder.
     turn_holder: HolderSlot,
+    /// Bumped by every alias rewrite on this database, so each handle can
+    /// detect that its cached alias map predates a publication on a sibling
+    /// handle. Shared exactly like `write_lock`; a different database has its
+    /// own epoch.
+    legacy_alias_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// The request that is using the store: a label such as
@@ -2292,15 +2329,41 @@ impl StoreCaller {
 /// The longest tag shown, in characters.
 const MAX_TAG_CHARS: usize = 200;
 
-/// Escapes control characters, Unicode line separators and direction marks,
-/// and the backslash that marks an escape, and cuts an overlong tag. The
-/// namespace is the request's raw argument, tagged before any handler
-/// validates it, so a newline in it could otherwise start a forged log line.
+/// Escapes control characters, Unicode line separators, direction/format marks,
+/// invisible zero-width characters, non-ASCII whitespace, and the backslash
+/// that marks an escape, and cuts an overlong tag. The namespace is the
+/// request's raw argument, tagged before any handler validates it, so a crafted
+/// value could otherwise forge a log line or spoof field structure.
 fn one_line(tag: String) -> String {
     let escaped = |c: char| {
         c.is_control()
-            || matches!(c, '\\' | '\u{61c}' | '\u{200e}' | '\u{200f}')
-            || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            || matches!(c, '\\')
+            || (c.is_whitespace() && c != ' ')
+            || matches!(
+                c,
+                '\u{00ad}'
+                    | '\u{034f}'
+                    | '\u{061c}'
+                    | '\u{115f}'
+                    | '\u{1160}'
+                    | '\u{17b4}'
+                    | '\u{17b5}'
+                    | '\u{3164}'
+                    | '\u{feff}'
+                    | '\u{ffa0}'
+            )
+            || matches!(
+                c,
+                '\u{180b}'..='\u{180f}'
+                    | '\u{2000}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202f}'
+                    | '\u{205f}'..='\u{206f}'
+                    | '\u{fe00}'..='\u{fe0f}'
+                    | '\u{fff0}'..='\u{fff8}'
+                    | '\u{1bca0}'..='\u{1bca3}'
+                    | '\u{1d173}'..='\u{1d17a}'
+                    | '\u{e0000}'..='\u{e0fff}'
+            )
     };
     if !tag.contains(escaped) && tag.chars().nth(MAX_TAG_CHARS).is_none() {
         return tag;
@@ -2645,6 +2708,7 @@ fn db_alias_state(path: &std::path::Path) -> Arc<DbAliasState> {
                 write_lock: Arc::new(tokio::sync::Mutex::new(())),
                 write_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 turn_holder: HolderSlot::default(),
+                legacy_alias_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             })
         })
         .clone()
@@ -3802,12 +3866,11 @@ mod checkpoint_latch_tests {
     /// without the stop, each write's post-commit checkpoint and each periodic
     /// checkpoint failed again and grew the file each time.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_checkpoint_out_of_pool_is_not_retried() {
         use crate::traits::VectorStore;
         // `checkpoint_failures` is process-global, and the latch tests assert
         // it does not move for a skip (#211).
-        let _guard = counter_lock();
+        let _guard = counter_lock().await;
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("ladybug.db");
         let pool = |mb: u64| {
@@ -3917,9 +3980,9 @@ mod checkpoint_latch_tests {
     /// not run beside the one test that deliberately fails checkpoints. A
     /// poisoned lock is recovered: a panic elsewhere is not a reason to hide
     /// this assertion.
-    pub(super) fn counter_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    pub(super) async fn counter_lock() -> tokio::sync::MutexGuard<'static, ()> {
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        LOCK.lock().await
     }
 
     /// What the engine says when a standalone CHECKPOINT cannot fit.
@@ -3975,7 +4038,7 @@ mod checkpoint_latch_tests {
     #[allow(clippy::await_holding_lock)]
     async fn a_skipped_checkpoint_counts_as_a_skip_not_a_failure() {
         use crate::traits::VectorStore;
-        let _guard = counter_lock();
+        let _guard = counter_lock().await;
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("ladybug.db");
         let store = LadybugStore::for_testing(&path, 4).unwrap();
@@ -4025,7 +4088,7 @@ mod checkpoint_latch_tests {
     #[allow(clippy::await_holding_lock)]
     async fn a_successful_checkpoint_after_the_latch_reenables_the_engine() {
         use crate::traits::VectorStore;
-        let _guard = counter_lock();
+        let _guard = counter_lock().await;
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("ladybug.db");
         let store = LadybugStore::for_testing(&path, 4).unwrap();
@@ -4087,7 +4150,7 @@ mod checkpoint_latch_tests {
     #[allow(clippy::await_holding_lock)]
     async fn a_repeated_out_of_pool_failure_keeps_the_latch() {
         use crate::traits::VectorStore;
-        let _guard = counter_lock();
+        let _guard = counter_lock().await;
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("ladybug.db");
         let store = LadybugStore::for_testing(&path, 4).unwrap();
@@ -4156,7 +4219,7 @@ mod checkpoint_latch_tests {
     #[allow(clippy::await_holding_lock)]
     async fn a_clean_close_after_the_re_enable_leaves_no_write_ahead_log() {
         use crate::traits::VectorStore;
-        let _guard = counter_lock();
+        let _guard = counter_lock().await;
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("ladybug.db");
         {
@@ -6521,7 +6584,7 @@ impl VectorIdentityGate {
             if cache.is_none() {
                 let state = match crate::model_choice::read_store_state(&self.local_path) {
                     crate::model_choice::StoreStateRead::Recorded(recorded) => {
-                        CachedStoreState::Recorded(Box::new(recorded))
+                        CachedStoreState::Recorded(recorded)
                     }
                     crate::model_choice::StoreStateRead::Unparseable(reason) => {
                         CachedStoreState::Unparseable(reason)
@@ -6769,7 +6832,7 @@ impl StoreIdentityAdoption {
         }
         let state = match crate::model_choice::read_store_state(&self.local_path) {
             crate::model_choice::StoreStateRead::Recorded(recorded) => {
-                CachedStoreState::Recorded(Box::new(recorded))
+                CachedStoreState::Recorded(recorded)
             }
             crate::model_choice::StoreStateRead::Unparseable(reason) => {
                 CachedStoreState::Unparseable(reason)
@@ -6969,7 +7032,7 @@ impl FirstWriteFlip {
         }
         let state = match read_store_state_for_path(&self.local_path) {
             crate::model_choice::StoreStateRead::Recorded(recorded) => {
-                CachedStoreState::Recorded(Box::new(recorded))
+                CachedStoreState::Recorded(recorded)
             }
             crate::model_choice::StoreStateRead::Unparseable(reason) => {
                 CachedStoreState::Unparseable(reason)
@@ -7082,7 +7145,7 @@ impl LockedUnknownStamp {
         }
         let state = match read_store_state_for_path(&self.local_path) {
             crate::model_choice::StoreStateRead::Recorded(recorded) => {
-                CachedStoreState::Recorded(Box::new(recorded))
+                CachedStoreState::Recorded(recorded)
             }
             crate::model_choice::StoreStateRead::Unparseable(reason) => {
                 CachedStoreState::Unparseable(reason)
@@ -7506,6 +7569,7 @@ impl LadybugStore {
             legacy_aliases: std::sync::RwLock::new(HashMap::new()),
             legacy_aliases_loaded: std::sync::atomic::AtomicBool::new(false),
             legacy_alias_epoch_loaded: std::sync::atomic::AtomicU64::new(0),
+            legacy_alias_epoch: Arc::clone(&alias_state.legacy_alias_epoch),
             #[cfg(test)]
             legacy_alias_load_race: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -7633,7 +7697,9 @@ impl LadybugStore {
             namespace,
             logical_path_in_namespace(requested_id, namespace),
         );
-        let epoch = LEGACY_ALIAS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        let epoch = self
+            .legacy_alias_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
         if !self
             .legacy_aliases_loaded
             .load(std::sync::atomic::Ordering::Acquire)
@@ -7677,7 +7743,10 @@ impl LadybugStore {
     /// The next lookup re-derives the map from the store — the cache is a
     /// denormalization, never the source of truth.
     fn invalidate_legacy_aliases(&self) {
-        let epoch = LEGACY_ALIAS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let epoch = self
+            .legacy_alias_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
         self.legacy_alias_epoch_loaded
             .store(epoch, std::sync::atomic::Ordering::Release);
         self.legacy_aliases_loaded
@@ -7766,7 +7835,9 @@ impl LadybugStore {
         // Snapshot the epoch before reading. If a publication repoints aliases
         // while this read is in flight, the map describes a state that no
         // longer exists and must not be installed as current.
-        let epoch_at_start = LEGACY_ALIAS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        let epoch_at_start = self
+            .legacy_alias_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         struct AliasLoadDecision {
@@ -7906,17 +7977,36 @@ impl LadybugStore {
         {
             self.legacy_alias_load_race
                 .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            LEGACY_ALIAS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.legacy_alias_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
-        if epoch_at_start != LEGACY_ALIAS_EPOCH.load(std::sync::atomic::Ordering::Acquire) {
-            // A publication won the race. Leave the cache unloaded so the next
-            // lookup re-reads the store instead of serving the stale map.
-            return Ok(());
-        }
-        *self
+        // Publish (or discard) under the map lock so a racing load or
+        // invalidation cannot interleave between the epoch re-check and the
+        // flag stores: a reader must never see `loaded == true` beside a map
+        // from another epoch.
+        let mut aliases = self
             .legacy_aliases
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = loaded;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if epoch_at_start
+            != self
+                .legacy_alias_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            // A publication won the race. Drop whatever map this handle had
+            // cached and leave the cache unloaded so the next lookup re-reads
+            // the store instead of serving the stale map. Poisoning
+            // `epoch_loaded` closes the window where a reader that saw the old
+            // `loaded == true` could attribute the cleared map to the current
+            // epoch.
+            aliases.clear();
+            self.legacy_alias_epoch_loaded
+                .store(0, std::sync::atomic::Ordering::Release);
+            self.legacy_aliases_loaded
+                .store(false, std::sync::atomic::Ordering::Release);
+            return Ok(());
+        }
+        *aliases = loaded;
         self.legacy_alias_epoch_loaded
             .store(epoch_at_start, std::sync::atomic::Ordering::Release);
         self.legacy_aliases_loaded
@@ -8256,7 +8346,7 @@ impl LadybugStore {
         }
         let state = match read_store_state_for_path(&self.local_path) {
             crate::model_choice::StoreStateRead::Recorded(recorded) => {
-                CachedStoreState::Recorded(Box::new(recorded))
+                CachedStoreState::Recorded(recorded)
             }
             crate::model_choice::StoreStateRead::Unparseable(reason) => {
                 CachedStoreState::Unparseable(reason)
@@ -9315,6 +9405,19 @@ impl LadybugStore {
         F: FnOnce(&Connection) -> Result<T> + Send + 'static,
     {
         self.read_with_turn_within("reading the database", READ_TURN_BUDGET, f)
+    }
+
+    /// The namespace's stored registry row for plain readers and in-place
+    /// writers: the canonical derived id counts regardless of shape/activity,
+    /// and a single metadata-marked relocated row is found even when inactive.
+    /// Ambiguity/read errors propagate.
+    async fn stored_registry_row(
+        &self,
+        namespace: &str,
+    ) -> Result<Option<(String, MemoryPayload)>> {
+        let namespace = namespace.to_string();
+        self.with_conn(move |conn| stored_registry_row_in_conn(conn, &namespace))
+            .await
     }
 
     /// Tests only: take the store turn, as a long read elsewhere would.
@@ -10768,7 +10871,7 @@ fn normative_slot_limit(limit: usize) -> usize {
 /// verified `crate::formal_kernel::allocate_hybrid_slots` allocator:
 /// 1. Primary Normative Quota (`normative_slot_limit(limit)`) for `DirectMatch`
 ///    normative rows (`rule`, `fact`, `decision`, `procedure`) passing `MAX_NORMATIVE_DISTANCE`.
-/// 2. Graph-Expansion Quota (`expansion_slot_limit(limit)`) for graph-expanded rows
+/// 2. Graph-Expansion Quota for graph-expanded rows
 ///    (`OneHop`, `EpisodeSibling`, `Governs2hop`), prioritizing `GOVERNS` edges.
 /// 3. Remaining Slots filled in ascending hybrid distance order across all leftover
 ///    candidates, deduplicated by logical ID (`bare_id_of`).
@@ -12070,6 +12173,7 @@ impl LadybugStore {
         protect_previous: bool,
     ) -> Result<usize> {
         reject_quarantine_namespace(namespace, "deleting a generation")?;
+        reject_embedded_namespace(namespace, "deleting a generation")?;
         if generation == 0 {
             anyhow::bail!("generation 0 is not generation-scoped");
         }
@@ -12144,6 +12248,7 @@ impl LadybugStore {
     #[cfg(test)]
     pub async fn prune_generations(&self, namespace: &str, keep: usize) -> Result<usize> {
         reject_quarantine_namespace(namespace, "pruning generations")?;
+        reject_embedded_namespace(namespace, "pruning generations")?;
         let keep = keep.max(2);
         // A failed pointer read must fail the prune, not read as "nothing
         // active" (which would make every generation look superseded).
@@ -12736,6 +12841,7 @@ impl LadybugStore {
     /// retried.
     pub async fn repair_namespace_hygiene(&self, namespace: &str) -> Result<(usize, usize)> {
         reject_quarantine_namespace(namespace, "namespace hygiene repair")?;
+        reject_embedded_namespace(namespace, "namespace hygiene repair")?;
         const PAGE: usize = 500;
         self.repair_namespace_hygiene_with_page(namespace, PAGE)
             .await
@@ -13651,11 +13757,14 @@ impl LadybugStore {
         namespace: &str,
         query: &str,
         limit: usize,
-        include_tasks: bool,
-        include_archived: bool,
-        domains: &[String],
-        principal: &str,
+        visibility: SearchVisibility,
+        caller: CallerScope<'_>,
     ) -> Result<crate::traits::LexicalSearchOutcome> {
+        let SearchVisibility {
+            include_tasks,
+            include_archived,
+        } = visibility;
+        let CallerScope { domains, principal } = caller;
         self.search_tantivy_lexical_with_options(TantivyLexicalRequest {
             namespace,
             query,
@@ -13687,12 +13796,12 @@ impl LadybugStore {
         self.search_tantivy_lexical_paged(
             namespace,
             query,
-            0,
-            limit,
-            include_tasks,
-            include_archived,
-            domains,
-            principal,
+            SearchPage { offset: 0, limit },
+            SearchVisibility {
+                include_tasks,
+                include_archived,
+            },
+            CallerScope { domains, principal },
             include_code_ast,
         )
         .await
@@ -13709,19 +13818,21 @@ impl LadybugStore {
     /// the index runs out, or [`MAX_LEXICAL_SCAN_ROWS`] is reached; a page
     /// that still cannot be filled is reported as `incomplete` rather than
     /// silently presented as the end of the results.
-    #[allow(clippy::too_many_arguments)]
     pub async fn search_tantivy_lexical_paged(
         &self,
         namespace: &str,
         query: &str,
-        offset: usize,
-        limit: usize,
-        include_tasks: bool,
-        include_archived: bool,
-        domains: &[String],
-        principal: &str,
+        page: SearchPage,
+        visibility: SearchVisibility,
+        caller: CallerScope<'_>,
         include_code_ast: bool,
     ) -> Result<crate::traits::LexicalSearchOutcome> {
+        let SearchPage { offset, limit } = page;
+        let SearchVisibility {
+            include_tasks,
+            include_archived,
+        } = visibility;
+        let CallerScope { domains, principal } = caller;
         // Recovery-only rows must not enter the disk-backed tenant index.
         if namespace == QUARANTINE_NAMESPACE {
             return Ok(crate::traits::LexicalSearchOutcome::new(Vec::new(), false));
@@ -13790,16 +13901,16 @@ impl LadybugStore {
                     .read()
                     .unwrap_or_else(|e| e.into_inner());
                 let idx = guard.as_ref().expect("tantivy open");
-                idx.search_with_active_generations(
+                idx.search_with_active_generations(crate::lexical::LexicalSearchRequest {
                     namespace,
-                    query,
-                    fetch,
+                    query_str: query,
+                    limit: fetch,
                     include_tasks,
                     include_archived,
-                    None,
-                    active_set.as_ref(),
+                    as_of: None,
+                    active_generations: active_set.as_ref(),
                     include_code_ast,
-                )?
+                })?
             };
             let fetched = hits.len();
             // The caller's cursor skips candidates an earlier page already
@@ -14162,12 +14273,6 @@ fn memory_table_ddl(dimensions: usize) -> (String, [&'static str; 5]) {
 /// Quarantine is a namespace, not a separate table: the row keeps its id,
 /// content and edges, and every ordinary read stays scoped away from it. No
 /// row is ever deleted by the store-open migration.
-/// Bumped by every alias rewrite so every open handle can detect that its
-/// cached alias map predates a publication on a different handle.
-static LEGACY_ALIAS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(test)]
-static LEGACY_ALIAS_EPOCH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// Internal, collision-resistant namespace for rows whose owner could not be
 /// proven. A plain `_quarantine` name used to be a legal tenant namespace, so
 /// reserving it verbatim would hide pre-existing tenant data after an upgrade.
@@ -14195,6 +14300,21 @@ fn reject_quarantine_namespace(namespace: &str, operation: &str) -> Result<()> {
         anyhow::bail!(
             "namespace '{}' is reserved for store migration; {} is refused",
             QUARANTINE_NAMESPACE,
+            operation
+        );
+    }
+    Ok(())
+}
+
+/// Refuse a Memory write into `_embedded`: that scope stores the shared
+/// embedded SHACL graphs, so a tenant row there would share their storage
+/// identity. The internal embedded projection writes RDF rows, never Memory
+/// rows, and is unaffected.
+fn reject_embedded_namespace(namespace: &str, operation: &str) -> Result<()> {
+    if namespace == crate::store::ontology_catalog::EMBEDDED_NAMESPACE {
+        anyhow::bail!(
+            "namespace '{}' is reserved for the shared embedded ontology projection; {} is refused",
+            crate::store::ontology_catalog::EMBEDDED_NAMESPACE,
             operation
         );
     }
@@ -14332,6 +14452,12 @@ mod fault_injection {
         /// An incident edge table's `table_info` probe fails while reading the
         /// evidence used to recover a NULL namespace (`#4`).
         EdgeTableInfoProbe,
+        /// The managed ontology projection drop fails after the delete it
+        /// accompanies, so only the caller's transaction can restore both.
+        OntologyProjectionDrop,
+        /// The managed ontology projection sync fails after a relocate has
+        /// dropped the source and added the destination projection.
+        OntologyProjectionSync,
     }
 
     type Plan = Arc<Mutex<Vec<Fault>>>;
@@ -16886,6 +17012,405 @@ fn table_exists_checked(conn: &Connection, table: &str) -> Result<bool> {
             }
         }
     }
+}
+
+fn memory_payload_from_row(row: &[lbug::Value]) -> MemoryPayload {
+    let text = |index: usize| {
+        row.get(index)
+            .map(|value| format!("{value}"))
+            .unwrap_or_default()
+    };
+    let agent_name = text(3);
+    MemoryPayload {
+        content: text(0),
+        user_id: text(1),
+        memory_type: text(2),
+        agent_name: if agent_name.is_empty() || agent_name == "unknown" {
+            None
+        } else {
+            Some(agent_name)
+        },
+        location: text(4),
+        location_lines: text(5),
+        metadata: parse_metadata_or_warn(&text(6), "metadata"),
+    }
+}
+
+/// Read one memory row's mutable payload inside a caller-owned connection and
+/// transaction. `None` means the row is gone.
+fn memory_payload_in_conn(
+    conn: &Connection<'_>,
+    namespace: &str,
+    id: &str,
+) -> Result<Option<MemoryPayload>> {
+    let query = format!(
+        "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{}' RETURN m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata LIMIT 1",
+        escape_ladybug_string(id),
+        escape_ladybug_string(namespace)
+    );
+    let Some(row) = conn
+        .query(&query)?
+        .next()
+        .map(|row| row.row_result())
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(memory_payload_from_row(&row)))
+}
+
+/// Every registry-row candidate in a namespace: the canonical derived id plus
+/// any row whose metadata contains the durable `domain_registry` mark. This is a
+/// raw candidate set (no payload-shape or activity prefilter); the shared
+/// registry selector decides which row qualifies for active authority vs stored
+/// plain read/write use.
+fn registry_rows_in_conn(
+    conn: &Connection<'_>,
+    namespace: &str,
+) -> Result<Vec<(String, MemoryPayload)>> {
+    let canonical_id = crate::registry::registry_row_id(namespace);
+    let marker = escape_ladybug_string("\"domain_registry\"");
+    let query = format!(
+        "MATCH (m:Memory) WHERE m.namespace = '{}' AND (m.metadata CONTAINS '{}' OR m.id = '{}') RETURN m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata, m.id",
+        escape_ladybug_string(namespace),
+        marker,
+        escape_ladybug_string(&canonical_id)
+    );
+    let mut rows = Vec::new();
+    for row in conn.query(&query)? {
+        let row = row.row_result()?;
+        let payload = memory_payload_from_row(&row);
+        let id = format!("{}", row[7]);
+        rows.push((id, payload));
+    }
+    rows.sort_by(|(a, _), (b, _)| {
+        (a != &canonical_id)
+            .cmp(&(b != &canonical_id))
+            .then_with(|| a.cmp(b))
+    });
+    Ok(rows)
+}
+
+/// The active registry row for catalog and index authority: inactive rows own no
+/// managed source, so an archived, retired or mesh-conflicting canonical row
+/// does not shadow another active marked row. Ambiguity is refused.
+fn active_registry_row_in_conn(
+    conn: &Connection<'_>,
+    namespace: &str,
+    now_ts: i64,
+) -> Result<Option<(String, MemoryPayload)>> {
+    let canonical_id = crate::registry::registry_row_id(namespace);
+    let rows = registry_rows_in_conn(conn, namespace)?;
+    crate::registry::select_registry_row(
+        namespace,
+        &canonical_id,
+        rows,
+        crate::registry::RegistryLookupMode::Active { now_ts },
+    )
+}
+
+/// The stored registry row for plain readers and in-place writers: the canonical
+/// derived id counts regardless of shape/activity, and a single metadata-marked
+/// relocated row is found even when inactive. Ambiguity is refused.
+fn stored_registry_row_in_conn(
+    conn: &Connection<'_>,
+    namespace: &str,
+) -> Result<Option<(String, MemoryPayload)>> {
+    let canonical_id = crate::registry::registry_row_id(namespace);
+    let rows = registry_rows_in_conn(conn, namespace)?;
+    crate::registry::select_registry_row(
+        namespace,
+        &canonical_id,
+        rows,
+        crate::registry::RegistryLookupMode::Stored,
+    )
+}
+
+/// Commit a write transaction, rolling back on either an inner error or a
+/// failed COMMIT. The rollback is best-effort: the original error is the one
+/// the caller must see.
+fn finish_write_tx<T>(conn: &Connection<'_>, result: Result<T>) -> Result<T> {
+    match result {
+        Ok(value) => match conn.query("COMMIT") {
+            Ok(_) => Ok(value),
+            Err(error) => {
+                let error = anyhow::anyhow!("transaction commit failed: {error}");
+                Err(rollback_or_report(conn, error))
+            }
+        },
+        Err(error) => Err(rollback_or_report(conn, error)),
+    }
+}
+
+/// Roll back after a failed write and never swallow the rollback's own
+/// failure: a transaction left open (or half-rolled-back) is exactly the
+/// state an operator needs to hear about, so it is attached as context to
+/// the primary error instead of being dropped.
+fn rollback_or_report(conn: &Connection<'_>, error: anyhow::Error) -> anyhow::Error {
+    match conn.query("ROLLBACK") {
+        Ok(_) => error,
+        Err(rollback_error) => {
+            let message = format!("{error}; transaction rollback also failed: {rollback_error}");
+            error.context(message)
+        }
+    }
+}
+
+/// Roll back a failed action write without swallowing the rollback's own
+/// failure. `ActionError` is a closed vocabulary, so the primary variant is
+/// preserved: a `Storage` message carries the appended rollback failure, and
+/// any other variant is reported through the log instead of being rewritten.
+fn rollback_or_report_action(
+    conn: &Connection<'_>,
+    error: crate::rdf::action::ActionError,
+) -> crate::rdf::action::ActionError {
+    use crate::rdf::action::ActionError;
+    match conn.query("ROLLBACK") {
+        Ok(_) => error,
+        Err(rollback_error) => match error {
+            ActionError::Storage(message) => ActionError::Storage(format!(
+                "{message}; transaction rollback also failed: {rollback_error}"
+            )),
+            other => {
+                tracing::error!(
+                    "action transaction rollback also failed after '{other}': {rollback_error}"
+                );
+                other
+            }
+        },
+    }
+}
+
+fn strip_iri_token(value: &str) -> &str {
+    value
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+        .unwrap_or(value)
+}
+
+fn graph_name_in_scope(scope: &NamespaceProjectionScope, graph: &GraphName) -> bool {
+    match graph {
+        GraphName::NamedNode(node) => {
+            node.as_str().starts_with(&scope.graph_prefix)
+                || node.as_str().starts_with(&scope.embedded_prefix)
+        }
+        _ => false,
+    }
+}
+
+fn ontology_projection_role(metadata: &OntologyMetadata) -> ontobug::SchemaRole {
+    match metadata.schema_role {
+        crate::store::ontology_catalog::OntologySchemaRole::Ontology => {
+            ontobug::SchemaRole::Ontology
+        }
+        crate::store::ontology_catalog::OntologySchemaRole::Shacl => ontobug::SchemaRole::Shacl,
+    }
+}
+
+fn ontology_projection_options(metadata: &OntologyMetadata) -> ontobug::AddOptions {
+    ontobug::AddOptions {
+        applies_to: metadata
+            .applies_to
+            .iter()
+            .filter_map(|graph| NamedNode::new(graph).ok())
+            .map(GraphName::NamedNode)
+            .collect(),
+        version: metadata.version.clone(),
+        imports: metadata
+            .imports
+            .iter()
+            .filter_map(|import| NamedNode::new(import).ok())
+            .collect(),
+        inactive: false,
+    }
+}
+
+/// Test-only instrumentation at the real managed-projection helper: how many
+/// graphs a namespace projected, and in what order. Keyed by the projection
+/// scope's namespace key so concurrently running tests never share a counter.
+/// Production builds compile this out entirely.
+#[cfg(test)]
+pub(crate) mod managed_projection_probe {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    #[derive(Default)]
+    struct Probe {
+        count: AtomicUsize,
+        order: Mutex<Vec<String>>,
+    }
+
+    static PROBES: OnceLock<Mutex<HashMap<String, Arc<Probe>>>> = OnceLock::new();
+
+    fn probe(namespace_key: &str) -> Arc<Probe> {
+        let mut probes = PROBES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .expect("managed projection probe map");
+        Arc::clone(probes.entry(namespace_key.to_string()).or_default())
+    }
+
+    pub(crate) fn record(namespace_key: &str, graph_iri: &str) {
+        let probe = probe(namespace_key);
+        probe.count.fetch_add(1, Ordering::SeqCst);
+        probe
+            .order
+            .lock()
+            .expect("managed projection probe order")
+            .push(graph_iri.to_string());
+    }
+
+    pub(crate) fn count_for_namespace(namespace: &str) -> usize {
+        probe(&ontobug::ladybug::encode_namespace(namespace))
+            .count
+            .load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn order_for_namespace(namespace: &str) -> Vec<String> {
+        probe(&ontobug::ladybug::encode_namespace(namespace))
+            .order
+            .lock()
+            .expect("managed projection probe order")
+            .clone()
+    }
+
+    pub(crate) fn reset(namespace: &str) {
+        let probe = probe(&ontobug::ladybug::encode_namespace(namespace));
+        probe.count.store(0, Ordering::SeqCst);
+        probe
+            .order
+            .lock()
+            .expect("managed projection probe order")
+            .clear();
+    }
+}
+
+/// Drop one managed graph inside the caller's transaction. The test fault is
+/// checked after the drop so a rollback must restore the projection too.
+fn drop_managed_ontology_graph_on_conn(
+    catalog: &ontobug::Catalog,
+    conn: &Connection<'_>,
+    scope: &NamespaceProjectionScope,
+    graph: &ManagedOntologyGraphId,
+) -> ontobug::Result<()> {
+    let named = NamedNode::new(graph.graph_iri())?;
+    catalog.drop_graph_on(conn, GraphNameRef::NamedNode(named.as_ref()), scope)?;
+    if fault_injected!(OntologyProjectionDrop) {
+        return Err(ontobug::Error::Other(
+            "injected ontology projection drop failure".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Add one managed graph inside the caller's transaction. The test fault is
+/// checked after the add so a rollback must restore the source and remove the
+/// destination projection.
+fn add_managed_ontology_graph_on_conn(
+    catalog: &ontobug::Catalog,
+    conn: &Connection<'_>,
+    scope: &NamespaceProjectionScope,
+    graph: &ManagedOntologyGraphId,
+    document: &[u8],
+    role: ontobug::SchemaRole,
+    options: &ontobug::AddOptions,
+) -> ontobug::Result<()> {
+    let named = NamedNode::new(graph.graph_iri())?;
+    catalog.add_on(
+        conn,
+        ontobug::AddOnRequest {
+            role,
+            graph: GraphNameRef::NamedNode(named.as_ref()),
+            document,
+            format: ontobug::oxigraph::io::RdfFormat::Turtle,
+            options,
+            scope,
+        },
+    )?;
+    #[cfg(test)]
+    managed_projection_probe::record(&scope.namespace_key, graph.graph_iri());
+    // ontobug's registration writes empty provenance defaults. The store owns
+    // the source identity (§6.2), so it stamps the columns here, inside the
+    // same transaction as the registration it describes.
+    let provenance = format!(
+        "MATCH (e:SchemaEntry) WHERE e.graph = '{}' SET e.sourceKind = '{}', e.sourceId = '{}', e.projectorVersion = '{}'",
+        escape_ladybug_string(graph.graph_iri()),
+        escape_ladybug_string(graph.source_kind().as_str()),
+        escape_ladybug_string(graph.source_id()),
+        ontobug::ladybug::PROJECTOR_VERSION,
+    );
+    conn.query(&provenance)
+        .map_err(|error| ontobug::Error::Other(format!("stamp SchemaEntry provenance: {error}")))?;
+    if fault_injected!(OntologyProjectionSync) {
+        return Err(ontobug::Error::Other(
+            "injected ontology projection sync failure".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse to remove `target` while another active ontology in the same scope
+/// imports it, by graph name or ontology IRI. The check is deliberately before
+/// the drop: a refused mutation leaves rows and projections untouched.
+fn ensure_no_dependent_managed_imports_on_conn(
+    catalog: &ontobug::Catalog,
+    conn: &Connection<'_>,
+    scope: &NamespaceProjectionScope,
+    target: &ManagedOntologyGraphId,
+    extra_identities: &[String],
+) -> ontobug::Result<()> {
+    let entries = catalog.list_on(conn)?;
+    let target_token = format!("<{}>", target.graph_iri());
+    let mut identities: BTreeSet<String> = extra_identities.iter().cloned().collect();
+    identities.insert(target.graph_iri().to_string());
+    if let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.graph.to_string() == target_token)
+    {
+        if let Some(iri) = &entry.iri {
+            identities.insert(iri.as_str().to_string());
+        }
+    }
+    let rdf_type = format!("<{}>", ontobug::registry::RDF_TYPE);
+    let owl_ontology = format!("<{}>", ontobug::registry::owl::ONTOLOGY);
+    let owl_imports = format!("<{}>", ontobug::registry::owl::IMPORTS);
+    for triple in catalog.read_triples_on(conn, &target_token, scope)? {
+        if triple.predicate == rdf_type && triple.object == owl_ontology {
+            identities.insert(strip_iri_token(&triple.subject).to_string());
+        }
+    }
+
+    let mut dependents = BTreeSet::new();
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.active && entry.role == ontobug::SchemaRole::Ontology)
+    {
+        if entry.graph.to_string() == target_token || !graph_name_in_scope(scope, &entry.graph) {
+            continue;
+        }
+        let mut imports: BTreeSet<String> = entry
+            .imports
+            .iter()
+            .map(|import| import.as_str().to_string())
+            .collect();
+        for triple in catalog.read_triples_on(conn, &entry.graph.to_string(), scope)? {
+            if triple.predicate == owl_imports {
+                imports.insert(strip_iri_token(&triple.object).to_string());
+            }
+        }
+        if imports.iter().any(|import| identities.contains(import)) {
+            dependents.insert(entry.graph.to_string());
+        }
+    }
+    if dependents.is_empty() {
+        return Ok(());
+    }
+    Err(ontobug::Error::Other(format!(
+        "cannot remove ontology graph <{}>: still imported by active ontology graph(s) {}",
+        target.graph_iri(),
+        dependents.into_iter().collect::<Vec<_>>().join(", ")
+    )))
 }
 
 fn rebuild_state_table_exists(conn: &Connection) -> Result<bool> {
@@ -19461,6 +19986,7 @@ impl LadybugStore {
         if namespace == QUARANTINE_NAMESPACE {
             anyhow::bail!("namespace '{QUARANTINE_NAMESPACE}' is reserved for store migration");
         }
+        reject_embedded_namespace(namespace, "updating a legacy row")?;
         crate::domain::validate_namespace(namespace)?;
         if crate::domain::validate_id(id).is_ok() {
             anyhow::bail!("refusing to bypass DR-2 for the valid id '{id}'");
@@ -19656,6 +20182,15 @@ impl LadybugStore {
         if namespace == QUARANTINE_NAMESPACE {
             anyhow::bail!("namespace '_quarantine' is reserved for store migration");
         }
+        reject_embedded_namespace(namespace, "an ingested record")?;
+        // An ontology row owns a managed projection that only the upsert path
+        // validates and synchronizes; a machine record would desynchronize it.
+        if payload.memory_type == ONTOLOGY_MEMORY_TYPE {
+            anyhow::bail!("an ontology row owns a managed projection; use upsert");
+        }
+        if crate::registry::is_registry_row(&payload.metadata) {
+            anyhow::bail!("a registry row owns a managed projection; use upsert");
+        }
         if let Some(key) = [
             "related_to",
             "contained_by",
@@ -19672,7 +20207,9 @@ impl LadybugStore {
             anyhow::bail!("a machine-made record does not resolve metadata.{key}; use upsert");
         }
         // `upsert` refreshes the namespace's ontology after writing these two.
-        if payload.memory_type == "action_type" || id == crate::registry::registry_row_id(namespace)
+        if payload.memory_type == "action_type"
+            || crate::registry::is_registry_row(&payload.metadata)
+            || id == crate::registry::registry_row_id(namespace)
         {
             anyhow::bail!("an action type or registry row refreshes the ontology; use upsert");
         }
@@ -19752,12 +20289,67 @@ impl LadybugStore {
             "MATCH (a:Memory {{id: '{safe_id}'}})-[r:RELATES_TO]->(b:Memory) WHERE r.extractor = 'mention-detector' DELETE r"
         );
         let namespace_owned = namespace.to_string();
+        let id_for_turn = id.clone();
         let what = if replace {
             "writing a record"
         } else {
             "appending a record"
         };
         self.write_with_deadline(what, move |conn| {
+            // The target row may already own a managed projection even when
+            // this record's own payload is ordinary (a retype-out), and ids are
+            // globally unique: probe by id alone so a managed row in ANOTHER
+            // namespace gets the same actionable refusal instead of a raw
+            // primary-key violation. Ordinary cross-namespace collisions keep
+            // their existing handling below.
+            let target = conn
+                .query(&format!(
+                    "MATCH (m:Memory {{id: '{safe_id}'}}) RETURN m.namespace, m.memory_type, m.metadata LIMIT 1"
+                ))?
+                .next()
+                .map(|row| row.row_result())
+                .transpose()?;
+            if let Some(row) = target {
+                let target_namespace = row
+                    .first()
+                    .map(|value| format!("{value}"))
+                    .unwrap_or_default();
+                let target_type = row
+                    .get(1)
+                    .map(|value| format!("{value}"))
+                    .unwrap_or_default();
+                let target_metadata = row
+                    .get(2)
+                    .map(|value| format!("{value}"))
+                    .unwrap_or_default();
+                // Fail closed on unreadable metadata: defaulting it to `{}`
+                // would silently bypass the registry-target refusal below.
+                // Empty metadata is absence (legacy rows), not malformed JSON.
+                let target_metadata: Value = if target_metadata.trim().is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_str(&target_metadata).map_err(|error| {
+                        anyhow::anyhow!(
+                            "memory '{id_for_turn}' has unreadable metadata ({error}); refusing the machine-record write"
+                        )
+                    })?
+                };
+                let where_clause = if target_namespace == namespace_owned {
+                    String::new()
+                } else {
+                    format!(" in namespace '{target_namespace}'")
+                };
+                if target_type == ONTOLOGY_MEMORY_TYPE {
+                    anyhow::bail!(
+                        "memory '{id_for_turn}' is an ontology row{where_clause}; its managed projection is refreshed only by upsert -- use upsert"
+                    );
+                }
+                if crate::registry::is_registry_row(&target_metadata) {
+                    anyhow::bail!(
+                        "memory '{id_for_turn}' is a registry row{where_clause}; its managed projection is refreshed only by upsert -- use upsert"
+                    );
+                }
+            }
             if replace {
                 let owner = conn
                     .query(&owner_query)?
@@ -20401,6 +20993,10 @@ impl VectorStore for LadybugStore {
         Some(self)
     }
 
+    fn task_store(&self) -> Option<&dyn crate::traits::TaskStore> {
+        Some(self)
+    }
+
     async fn commit_action_batch(
         &self,
         namespace: &str,
@@ -20490,6 +21086,7 @@ impl VectorStore for LadybugStore {
         // moved out of tenant scope. Ordinary writes must never be able to
         // place a row there (#7).
         reject_quarantine_namespace(&namespace, "an upsert")?;
+        reject_embedded_namespace(&namespace, "an upsert")?;
         // First-write race guard: on a pristine store, refuse the first
         // write if the configured model changed since this process
         // recorded the store's descriptor (a setup pick landed while the
@@ -20718,12 +21315,11 @@ impl VectorStore for LadybugStore {
                 slugs.sort();
                 slugs.dedup();
                 if !slugs.is_empty() {
-                    // read registry (optional)
-                    let rid = crate::registry::registry_row_id(&namespace);
-                    let reg_payload_opt = match self.get(&namespace, &rid).await {
+                    // read the stored registry row, wherever it lives (optional)
+                    let reg_payload_opt = match self.stored_registry_row(&namespace).await {
                         Ok(p) => p,
                         Err(e) => {
-                            tracing::warn!("registry lookup failed for '{namespace}:{rid}': {e}");
+                            tracing::warn!("registry lookup failed for '{namespace}': {e}");
                             None
                         }
                     };
@@ -20885,7 +21481,8 @@ impl VectorStore for LadybugStore {
         // Keep a payload copy: the lexical id must be the one the write turn
         // actually chose, which can differ from the id resolved before it.
         let lexical_payload = payload.clone();
-        let refresh_ont_after_upsert = payload.memory_type == "action_type";
+        let refresh_ont_after_upsert = payload.memory_type == "action_type"
+            || crate::registry::is_registry_row(&payload.metadata);
         let registry_id = crate::registry::registry_row_id(&namespace);
         let ns_for_post_refresh = namespace.clone();
         // `#11`: a request whose stripped logical path still begins with
@@ -20906,6 +21503,12 @@ impl VectorStore for LadybugStore {
         // Snapshot provenance before the write turn so the unverified-open
         // guard below never observes a later state change.
         let open_verified = self.open_provenance.is_verified();
+        // Managed ontology/registry payloads are parsed and bounded before the
+        // write turn: a malformed document is refused before anything is
+        // locked or mutated (spec §8.2).
+        validate_managed_payload(&namespace, &id, &payload)?;
+        // Catalog handle for the managed-projection sync inside the row tx.
+        let catalog_context = self.ontobug_catalog_on_conn();
         let outcome = self.write_with_deadline_within_cap("writing a memory", Some(incoming_bytes), move |conn| {
             // `#8`/`#15`: an unverified recovery open must fail closed before
             // touching `Memory` when a qualified write would depend on migration
@@ -21080,6 +21683,10 @@ impl VectorStore for LadybugStore {
             }
             let row_exists = write_owner.is_some();
             let id = write_id;
+            // The final id decides managed validation: alias/staging/legacy
+            // precedence can rewrite the caller's spelling, so the pre-turn
+            // fail-fast check is repeated against the id this turn stores.
+            validate_managed_payload(&namespace, &id, &payload)?;
             // Legacy-shaped rows remain updatable only when they already
             // exist: the recheck lives in this turn so a row deleted after the
             // preflight read is not recreated by the write.
@@ -21093,6 +21700,30 @@ impl VectorStore for LadybugStore {
                     ),
                 });
             }
+            // Managed-source writes need the catalog tables. DDL runs before
+            // the row transaction (spec §7.1): `CALL table_info` ends an
+            // explicit transaction. The pre- and post-images decide whether
+            // the tables must exist; without them no managed projection can
+            // exist to drop either, so an ordinary write pays no catalog probe.
+            let pre_image = memory_payload_in_conn(conn, &namespace, &id)?;
+            let pre_managed = pre_image.as_ref().is_some_and(|pre| {
+                pre.memory_type == ONTOLOGY_MEMORY_TYPE
+                    || crate::registry::is_registry_row_payload(&id, &namespace, pre)
+            });
+            let post_managed = payload.memory_type == ONTOLOGY_MEMORY_TYPE
+                || crate::registry::is_registry_row_payload(&id, &namespace, &payload);
+            let catalog_tables = if pre_managed || post_managed {
+                let catalog = ontobug::Catalog::from_database_uninitialized(
+                    std::sync::Arc::clone(&catalog_context.db),
+                    &catalog_context.local_path,
+                );
+                catalog
+                    .ensure_table_on(conn)
+                    .map_err(|error| anyhow::anyhow!(error))?;
+                true
+            } else {
+                false
+            };
             let safe_id = escape_ladybug_string(&id);
             let safe_ns = escape_ladybug_string(&namespace);
             let safe_content = escape_ladybug_string(&payload.content);
@@ -21166,18 +21797,86 @@ impl VectorStore for LadybugStore {
                     );
                     conn.query(&insert_query)?;
                 }
+                // Project the managed ontology/registry graphs from the
+                // post-image and drop those the pre-image owned but the
+                // post-image no longer does, in this same transaction: a
+                // failed projection rolls the row write back with it.
+                if catalog_tables {
+                    let transition = managed_projection_transition(
+                        &namespace,
+                        &id,
+                        pre_image.as_ref(),
+                        &payload,
+                    )?;
+                    if !transition.is_empty() {
+                        let scope =
+                            crate::store::ontology_catalog::namespace_projection_scope(&namespace)?;
+                        let extra_identities: Vec<String> = pre_image
+                            .as_ref()
+                            .and_then(|payload| {
+                                OntologyMetadata::from_metadata(&payload.metadata).ok()
+                            })
+                            .and_then(|metadata| metadata.ontology_iri)
+                            .into_iter()
+                            .collect();
+                        Self::with_ontobug_catalog_on_conn(
+                            &catalog_context,
+                            conn,
+                            &scope,
+                            |catalog, conn, scope| {
+                                for graph in &transition.drops {
+                                    ensure_no_dependent_managed_imports_on_conn(
+                                        catalog,
+                                        conn,
+                                        scope,
+                                        graph,
+                                        &extra_identities,
+                                    )?;
+                                }
+                                for graph in &transition.drops {
+                                    drop_managed_ontology_graph_on_conn(
+                                        catalog, conn, scope, graph,
+                                    )?;
+                                }
+                                for write in &transition.writes {
+                                    let (role, options) = match &write.ontology {
+                                        Some(metadata) => (
+                                            ontology_projection_role(metadata),
+                                            ontology_projection_options(metadata),
+                                        ),
+                                        None => (
+                                            ontobug::SchemaRole::Shacl,
+                                            ontobug::AddOptions::default(),
+                                        ),
+                                    };
+                                    add_managed_ontology_graph_on_conn(
+                                        catalog,
+                                        conn,
+                                        scope,
+                                        &write.graph,
+                                        &write.document,
+                                        role,
+                                        &options,
+                                    )?;
+                                }
+                                Ok(())
+                            },
+                        )?;
+                    }
+                }
                 Ok(())
             })();
             match write {
                 Ok(()) => {
                     if let Err(error) = conn.query("COMMIT") {
-                        let _ = conn.query("ROLLBACK");
-                        return Err(anyhow::anyhow!("transaction commit failed: {error}"));
+                        return Err(rollback_or_report(
+                            conn,
+                            anyhow::anyhow!("transaction commit failed: {error}"),
+                        ));
                     }
                 }
                 Err(error) => {
-                    let _ = conn.query("ROLLBACK");
-                    return Err(error);
+                    return Err(rollback_or_report(conn, error));
                 }
             }
 
@@ -21615,6 +22314,7 @@ impl VectorStore for LadybugStore {
     /// separate get and upsert.
     async fn increment_metadata_counter(&self, namespace: &str, id: &str, key: &str) -> Result<()> {
         reject_quarantine_namespace(namespace, "a metadata counter increment")?;
+        reject_embedded_namespace(namespace, "a metadata counter increment")?;
         let namespace = namespace.to_string();
         let id = id.to_string();
         let key = key.to_string();
@@ -21692,15 +22392,18 @@ impl VectorStore for LadybugStore {
 
     async fn search_with_domain(
         &self,
-        namespace: &str,
-        vector: Vec<f32>,
-        limit: usize,
-        include_tasks: bool,
-        include_archived: bool,
-        domains: &[String],
-        query_text: Option<&str>,
-        exact: bool,
+        request: DomainSearchRequest<'_>,
     ) -> Result<DomainSearchOutcome> {
+        let DomainSearchRequest {
+            namespace,
+            vector,
+            limit,
+            include_tasks,
+            include_archived,
+            domains,
+            query_text,
+            exact,
+        } = request;
         self.search_hybrid_with_domain(HybridDomainSearchRequest {
             namespace,
             vector,
@@ -21718,15 +22421,18 @@ impl VectorStore for LadybugStore {
 
     async fn search_lexical(
         &self,
-        namespace: &str,
-        query: &str,
-        limit: usize,
-        include_tasks: bool,
-        include_archived: bool,
-        domains: &[String],
-        principal: &str,
-        fuzzy_max_distance: usize,
+        request: LexicalSearchRequest<'_>,
     ) -> Result<crate::traits::LexicalSearchOutcome> {
+        let LexicalSearchRequest {
+            namespace,
+            query,
+            limit,
+            include_tasks,
+            include_archived,
+            domains,
+            principal,
+            fuzzy_max_distance,
+        } = request;
         search_lexical_paged(
             self,
             namespace,
@@ -22053,6 +22759,7 @@ impl VectorStore for LadybugStore {
 
     async fn delete(&self, namespace: &str, id: &str) -> Result<()> {
         reject_quarantine_namespace(namespace, "a delete")?;
+        reject_embedded_namespace(namespace, "a delete")?;
         // A namespace that no release would have written is refused before
         // the write turn, so a malformed scope cannot reach a Cypher match.
         crate::domain::validate_namespace_legacy(namespace)?;
@@ -22099,6 +22806,7 @@ impl VectorStore for LadybugStore {
             format!("m.namespace = '{safe_ns_for_estimate}' AND m.id = '{safe_id_for_estimate}'");
         let (rows, edges) = self.count_delete_targets(&predicate).await?;
         let incoming = estimate_bulk_delete_bytes(&[&namespace, id], rows, edges);
+        let catalog_context = self.ontobug_catalog_on_conn();
         let outcome =
             self.write_with_deadline_recovery("deleting a memory", incoming, move |conn| {
 
@@ -22162,21 +22870,86 @@ impl VectorStore for LadybugStore {
                     anyhow::bail!("No memory with id '{}' in namespace '{}'. Note: stored ids are namespace-qualified for ingested nodes.", raw_id, namespace);
                 }
             };
-            conn.query(&format!(
-                "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{}' DETACH DELETE m",
-                escape_ladybug_string(&effective_id),
-                safe_ns
-            ))?;
-            // Retire any legacy identity that pointed at the row just removed.
-            // A surviving mapping would send the next qualified write back to
-            // this deleted bare id and recreate it.
-            if table_exists_checked(conn, "LegacyIdAlias")? {
-                conn.query(&format!(
-                    "MATCH (a:LegacyIdAlias) WHERE a.id = '{}' DELETE a",
-                    escape_ladybug_string(&effective_id)
-                ))?;
+
+            // DDL stays outside the row transaction (spec §7.1). Without a
+            // SchemaEntry table there can be no managed projection to drop.
+            let catalog_tables = table_exists_checked(conn, "SchemaEntry")?;
+            if catalog_tables {
+                let catalog = ontobug::Catalog::from_database_uninitialized(
+                    Arc::clone(&catalog_context.db),
+                    &catalog_context.local_path,
+                );
+                catalog
+                    .ensure_table_on(conn)
+                    .map_err(|error| anyhow::anyhow!(error))?;
             }
-            Ok(effective_id)
+
+            // `CALL table_info` is a catalog read that ends an explicit
+            // transaction, so the probe happens before BEGIN.
+            let legacy_aliases = table_exists_checked(conn, "LegacyIdAlias")?;
+            conn.query("BEGIN TRANSACTION")?;
+            let write = (|| -> Result<String> {
+                let payload = memory_payload_in_conn(conn, &namespace, &effective_id)?;
+                let graphs = match payload.as_ref() {
+                    Some(payload) => crate::store::ontology_catalog::managed_source_graphs(
+                        &namespace,
+                        &effective_id,
+                        payload,
+                    )?,
+                    None => Vec::new(),
+                };
+                if catalog_tables && !graphs.is_empty() {
+                    let scope =
+                        crate::store::ontology_catalog::namespace_projection_scope(&namespace)?;
+                    let extra_identities: Vec<String> = payload
+                        .as_ref()
+                        .and_then(|payload| {
+                            OntologyMetadata::from_metadata(&payload.metadata).ok()
+                        })
+                        .and_then(|metadata| metadata.ontology_iri)
+                        .into_iter()
+                        .collect();
+                    Self::with_ontobug_catalog_on_conn(
+                        &catalog_context,
+                        conn,
+                        &scope,
+                        |catalog, conn, scope| {
+                            for graph in &graphs {
+                                ensure_no_dependent_managed_imports_on_conn(
+                                    catalog,
+                                    conn,
+                                    scope,
+                                    graph,
+                                    &extra_identities,
+                                )?;
+                            }
+                            for graph in &graphs {
+                                drop_managed_ontology_graph_on_conn(
+                                    catalog, conn, scope, graph,
+                                )?;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                }
+
+                conn.query(&format!(
+                    "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{}' DETACH DELETE m",
+                    escape_ladybug_string(&effective_id),
+                    safe_ns
+                ))?;
+                // Retire any legacy identity that pointed at the row just removed.
+                // A surviving mapping would send the next qualified write back to
+                // this deleted bare id and recreate it.
+                if legacy_aliases {
+                    conn.query(&format!(
+                        "MATCH (a:LegacyIdAlias) WHERE a.id = '{}' DELETE a",
+                        escape_ladybug_string(&effective_id)
+                    ))?;
+                }
+                Ok(effective_id)
+            })();
+            finish_write_tx(conn, write)
         })
         .await;
         match outcome {
@@ -22215,7 +22988,9 @@ impl VectorStore for LadybugStore {
         // A quarantined row is not tenant data in any direction: neither its
         // source nor its destination may be the reserved namespace (#7).
         reject_quarantine_namespace(from, "relocating out of the namespace")?;
+        reject_embedded_namespace(from, "relocating out of the namespace")?;
         reject_quarantine_namespace(to, "relocating into the namespace")?;
+        reject_embedded_namespace(to, "relocating into the namespace")?;
         if !legacy_source && from == to {
             // A strict id in its own namespace is a no-op: no store read.
             return Ok(RelocateOutcome::SameNamespace);
@@ -22258,6 +23033,10 @@ impl VectorStore for LadybugStore {
         let index_id = effective_id.clone();
         let index_from = from.to_string();
         let index_to = to.to_string();
+        let preflight_managed = payload.memory_type
+            == crate::store::ontology_catalog::ONTOLOGY_MEMORY_TYPE
+            || crate::registry::is_registry_row_payload(&effective_id, from, &payload);
+        let catalog_context = self.ontobug_catalog_on_conn();
         let (id, from, to) = (effective_id, from.to_string(), to.to_string());
         let incoming = estimate_maintenance_wal_bytes(&[&id, &from, &to], 1);
         let outcome =
@@ -22280,14 +23059,130 @@ impl VectorStore for LadybugStore {
             if !present {
                 return Ok(RelocateOutcome::NotFound);
             }
-            let query = format!(
-                "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{}' AND m.user_id <> 'auto-ingestor' SET m.namespace = '{}'",
-                escape_ladybug_string(&id),
-                escape_ladybug_string(&from),
-                escape_ladybug_string(&to)
-            );
-            conn.query(&query)?;
-            Ok(RelocateOutcome::Moved)
+
+            // DDL stays outside the row transaction (spec §7.1). A managed
+            // source or destination needs the catalog tables even when the
+            // source projection was never created.
+            let catalog_tables = if preflight_managed {
+                let catalog = ontobug::Catalog::from_database_uninitialized(
+                    Arc::clone(&catalog_context.db),
+                    &catalog_context.local_path,
+                );
+                catalog
+                    .ensure_table_on(conn)
+                    .map_err(|error| anyhow::anyhow!(error))?;
+                true
+            } else {
+                table_exists_checked(conn, "SchemaEntry")?
+            };
+
+            conn.query("BEGIN TRANSACTION")?;
+            let moved = (|| -> Result<RelocateOutcome> {
+                let moved_payload = memory_payload_in_conn(conn, &from, &id)?.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "memory '{}' disappeared from namespace '{}' during relocation",
+                        id,
+                        from
+                    )
+                })?;
+                let source_graphs = crate::store::ontology_catalog::managed_source_graphs(
+                    &from,
+                    &id,
+                    &moved_payload,
+                )?;
+                let destination_ontology =
+                    crate::store::ontology_catalog::ontology_projection_document(
+                        &to,
+                        &id,
+                        &moved_payload,
+                    )?;
+                let destination_registry =
+                    crate::store::ontology_catalog::registry_projection_document(
+                        &to,
+                        &id,
+                        &moved_payload,
+                    )?;
+
+                if catalog_tables
+                    && (!source_graphs.is_empty()
+                        || destination_ontology.is_some()
+                        || destination_registry.is_some())
+                {
+                    let extra_identities: Vec<String> =
+                        OntologyMetadata::from_metadata(&moved_payload.metadata)
+                            .ok()
+                            .and_then(|metadata| metadata.ontology_iri)
+                            .into_iter()
+                            .collect();
+                    let source_scope =
+                        crate::store::ontology_catalog::namespace_projection_scope(&from)?;
+                    Self::with_ontobug_catalog_on_conn(
+                        &catalog_context,
+                        conn,
+                        &source_scope,
+                        |catalog, conn, scope| {
+                            for graph in &source_graphs {
+                                ensure_no_dependent_managed_imports_on_conn(
+                                    catalog,
+                                    conn,
+                                    scope,
+                                    graph,
+                                    &extra_identities,
+                                )?;
+                            }
+                            for graph in &source_graphs {
+                                drop_managed_ontology_graph_on_conn(
+                                    catalog, conn, scope, graph,
+                                )?;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    let destination_scope =
+                        crate::store::ontology_catalog::namespace_projection_scope(&to)?;
+                    Self::with_ontobug_catalog_on_conn(
+                        &catalog_context,
+                        conn,
+                        &destination_scope,
+                        |catalog, conn, scope| {
+                            if let Some((graph, document, metadata)) = &destination_ontology {
+                                let options = ontology_projection_options(metadata);
+                                add_managed_ontology_graph_on_conn(
+                                    catalog,
+                                    conn,
+                                    scope,
+                                    graph,
+                                    document,
+                                    ontology_projection_role(metadata),
+                                    &options,
+                                )?;
+                            }
+                            if let Some((graph, document)) = &destination_registry {
+                                add_managed_ontology_graph_on_conn(
+                                    catalog,
+                                    conn,
+                                    scope,
+                                    graph,
+                                    document,
+                                    ontobug::SchemaRole::Shacl,
+                                    &ontobug::AddOptions::default(),
+                                )?;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                }
+
+                let query = format!(
+                    "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{}' AND m.user_id <> 'auto-ingestor' SET m.namespace = '{}'",
+                    escape_ladybug_string(&id),
+                    escape_ladybug_string(&from),
+                    escape_ladybug_string(&to)
+                );
+                conn.query(&query)?;
+                Ok(RelocateOutcome::Moved)
+            })();
+            finish_write_tx(conn, moved)
         })
         .await;
         if matches!(outcome, Ok(RelocateOutcome::Moved)) {
@@ -22295,6 +23190,10 @@ impl VectorStore for LadybugStore {
             let mut doc = Self::lexical_doc(&index_to, &index_id, &payload);
             doc.namespace = index_to.clone();
             self.lexical_apply_doc(doc);
+            // Both caches changed: the source lost a row and the destination
+            // gained one, so refresh after the projection transaction commits.
+            self.refresh_ontology(&index_from).await;
+            self.refresh_ontology(&index_to).await;
         }
         outcome
     }
@@ -22429,6 +23328,7 @@ impl VectorStore for LadybugStore {
         keep: &[String],
     ) -> Result<usize> {
         reject_quarantine_namespace(namespace, "declared-edge reconciliation")?;
+        reject_embedded_namespace(namespace, "declared-edge reconciliation")?;
         let namespace = namespace.to_string();
         let id = id.to_string();
         let rel_type = rel_type.to_string();
@@ -22456,6 +23356,7 @@ impl VectorStore for LadybugStore {
         keep: &[String],
     ) -> Result<usize> {
         reject_quarantine_namespace(namespace, "declared-edge rebinding")?;
+        reject_embedded_namespace(namespace, "declared-edge rebinding")?;
         if !is_valid_relation_name(rel_type) {
             anyhow::bail!("invalid relation name for edge rebind: {rel_type}");
         }
@@ -22635,6 +23536,7 @@ impl VectorStore for LadybugStore {
 
     async fn relink_edges(&self, namespace: &str, source_key: &str) -> Result<usize> {
         reject_quarantine_namespace(namespace, "edge relinking")?;
+        reject_embedded_namespace(namespace, "edge relinking")?;
         // Declarations live in each memory's metadata, which survives ingestion;
         // only the edges themselves are lost with the nodes. Replaying them is
         // therefore a read of what is already stored, not a guess.
@@ -22990,10 +23892,12 @@ impl VectorStore for LadybugStore {
                 format!("{}", row[1]) == namespace_owned && format!("{}", row[2]) == source_key_owned
             });
             if current != active_gen || !owner_matches {
-                let _ = conn.query("ROLLBACK");
-                anyhow::bail!(
-                    "stale relink plan: generation {active_gen} no longer owns this pointer; refusing to apply its edges"
-                );
+                return Err(rollback_or_report(
+                    conn,
+                    anyhow::anyhow!(
+                        "stale relink plan: generation {active_gen} no longer owns this pointer; refusing to apply its edges"
+                    ),
+                ));
             }
             let inner: Result<usize> = (|| {
             // Update only mentions metadata rows that actually changed, batched
@@ -23151,8 +24055,7 @@ impl VectorStore for LadybugStore {
                     Ok(created)
                 }
                 Err(e) => {
-                    let _ = conn.query("ROLLBACK");
-                    Err(e)
+                    Err(rollback_or_report(conn, e))
                 }
             }
         })
@@ -23161,6 +24064,7 @@ impl VectorStore for LadybugStore {
 
     async fn clear_ingested(&self, namespace: &str) -> Result<()> {
         reject_quarantine_namespace(namespace, "clearing ingested rows")?;
+        reject_embedded_namespace(namespace, "clearing ingested rows")?;
         let namespace = namespace.to_string();
         let index_namespace = namespace.clone();
         let safe_ns = escape_ladybug_string(&namespace);
@@ -23191,6 +24095,7 @@ impl VectorStore for LadybugStore {
 
     async fn begin_generation(&self, namespace: &str, source_key: &str) -> Result<u64> {
         reject_quarantine_namespace(namespace, "beginning a generation")?;
+        reject_embedded_namespace(namespace, "beginning a generation")?;
         let namespace = namespace.to_string();
         let source_key = source_key.to_string();
         // #453: a begin creates the generation and pointer rows, so it is a
@@ -23288,6 +24193,7 @@ impl VectorStore for LadybugStore {
         generation: u64,
     ) -> Result<()> {
         reject_quarantine_namespace(namespace, "publishing a generation")?;
+        reject_embedded_namespace(namespace, "publishing a generation")?;
         #[cfg(test)]
         publication_phase_barrier("staged", generation);
         let namespace = namespace.to_string();
@@ -23501,6 +24407,8 @@ impl VectorStore for LadybugStore {
         target: u64,
         pending: bool,
     ) -> Result<Option<(u64, u64)>> {
+        reject_quarantine_namespace(namespace, "publishing a generation")?;
+        reject_embedded_namespace(namespace, "publishing a generation")?;
         #[cfg(test)]
         publication_phase_barrier("staged", target);
         let namespace = namespace.to_string();
@@ -23643,6 +24551,8 @@ impl VectorStore for LadybugStore {
     }
 
     async fn recover_pending_relink(&self, namespace: &str, source_key: &str) -> Result<usize> {
+        reject_quarantine_namespace(namespace, "recovering a pending relink")?;
+        reject_embedded_namespace(namespace, "recovering a pending relink")?;
         let namespace = namespace.to_string();
         let source_key = source_key.to_string();
         let pointer_id = escape_ladybug_string(&crate::parser::ingest::generation_key(
@@ -23720,6 +24630,7 @@ impl VectorStore for LadybugStore {
         generation: u64,
     ) -> Result<()> {
         reject_quarantine_namespace(namespace, "aborting a generation")?;
+        reject_embedded_namespace(namespace, "aborting a generation")?;
         let namespace = namespace.to_string();
         let refresh_ns = namespace.clone();
         let source_key = source_key.to_string();
@@ -23966,10 +24877,41 @@ impl VectorStore for LadybugStore {
         self.list_rows(namespace, None, None, Some(needle)).await
     }
 
+    async fn list_marked_registry_rows(
+        &self,
+        namespace: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchResult>> {
+        let namespace = namespace.to_string();
+        let lim = limit.saturating_add(1).max(2) as i64;
+        self.with_conn(move |conn| {
+            let safe_ns = escape_ladybug_string(&namespace);
+            let query = format!(
+                "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.metadata CONTAINS '\"domain_registry\"' RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata ORDER BY m.id LIMIT {lim}"
+            );
+            let rows = conn.query(&query).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let r = row.row_result().map_err(|e| anyhow::anyhow!("{e}"))?;
+                let id = r.first().map(|v| format!("{v}")).unwrap_or_default();
+                let payload = memory_payload_from_row(&r[1..]);
+                out.push(crate::traits::SearchResult {
+                    id,
+                    score: 0.0,
+                    payload,
+                    evidence: None,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// One query, at most one row back. Metadata is stored as the
     /// `serde_json` text of the row's metadata, which writes object keys
     /// unescaped, so a key's name is a substring of that text; `list_pinned`
     /// relies on the same property.
+    #[cfg(test)]
     async fn any_metadata_contains(
         &self,
         namespaces: &[&str],
@@ -24403,6 +25345,7 @@ impl VectorStore for LadybugStore {
     /// takes none (bead neurostrata-3fi.6). Touch one column instead.
     async fn increment_access_count(&self, namespace: &str, id: &str) -> Result<()> {
         reject_quarantine_namespace(namespace, "an access-count increment")?;
+        reject_embedded_namespace(namespace, "an access-count increment")?;
         let namespace = namespace.to_string();
         let id = id.to_string();
         // #453: retrieval rewrites a metadata column, so this is a metered
@@ -25485,7 +26428,18 @@ impl TaskStore for LadybugStore {
         namespace: &str,
         task_id: &str,
     ) -> Result<usize> {
-        let rows = self.list(namespace, None, None).await?;
+        // The id as it appears inside the stored metadata JSON text: the
+        // engine narrows the scan to rows mentioning it, and the exact field
+        // check below still decides. `list_metadata_containing` goes through
+        // `list_rows_where`, so generation/dedup/active-row rules match `list`.
+        let encoded = serde_json::to_string(task_id).map_err(|e| {
+            anyhow::anyhow!(
+                "could not encode task id '{}' for the metadata lookup: {}",
+                task_id,
+                e
+            )
+        })?;
+        let rows = self.list_metadata_containing(namespace, &encoded).await?;
         let now = chrono::Utc::now().timestamp();
         Ok(rows
             .into_iter()
@@ -25759,17 +26713,17 @@ impl LadybugStore {
             return Some(cached.clone());
         }
         let nodes = self
-            .related(
+            .related(crate::traits::RelatedRequest {
                 namespace,
-                id,
+                seed: id,
                 relations,
-                crate::graph_read::related::Direction::Both,
-                1,
-                &[],
-                50,
-                None,
-                &crate::graph_read::traversal::CrossNamespacePolicy::default(),
-            )
+                direction: crate::graph_read::related::Direction::Both,
+                max_hops: 1,
+                memory_types: &[],
+                limit: 50,
+                cursor: None,
+                cross_namespace: &crate::graph_read::traversal::CrossNamespacePolicy::default(),
+            })
             .await
             .ok()?
             .nodes
@@ -26156,15 +27110,18 @@ impl LadybugStore {
 impl GraphRead for LadybugStore {
     async fn memories_for_file(
         &self,
-        namespace: &str,
-        source: Option<&str>,
-        path: &str,
-        symbol: Option<&str>,
-        include_ancestors: bool,
-        memory_types: &[String],
-        exclude_ids: &[String],
-        limit: usize,
+        request: MemoriesForFileRequest<'_>,
     ) -> Result<Vec<MemoryHit>> {
+        let MemoriesForFileRequest {
+            namespace,
+            source,
+            path,
+            symbol,
+            include_ancestors,
+            memory_types,
+            exclude_ids,
+            limit,
+        } = request;
         self.memories_for_file_forms(
             namespace,
             source,
@@ -26181,16 +27138,19 @@ impl GraphRead for LadybugStore {
 
     async fn related(
         &self,
-        namespace: &str,
-        seed: &str,
-        relations: &[String],
-        direction: crate::graph_read::related::Direction,
-        max_hops: usize,
-        memory_types: &[String],
-        limit: usize,
-        cursor: Option<&crate::graph_read::related::Cursor>,
-        cross_namespace: &crate::graph_read::traversal::CrossNamespacePolicy,
+        request: RelatedRequest<'_>,
     ) -> Result<crate::graph_read::related::RelatedResult> {
+        let RelatedRequest {
+            namespace,
+            seed,
+            relations,
+            direction,
+            max_hops,
+            memory_types,
+            limit,
+            cursor,
+            cross_namespace,
+        } = request;
         if namespace == QUARANTINE_NAMESPACE {
             return Ok(crate::graph_read::related::RelatedResult {
                 nodes: Vec::new(),
@@ -28011,10 +28971,9 @@ pub static WRITE_COLLISIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// Reads that gave up waiting for the store turn before an engine call began.
 pub static READ_TURNS_BUSY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Held by every test that makes a read give up busy, so the test that
-/// counts [`READ_TURNS_BUSY`] sees only its own increment. A std mutex held
-/// across awaits on purpose (hence `clippy::await_holding_lock` on those
-/// tests): each `#[tokio::test]` runs on its own runtime and thread, so a
-/// holder never blocks a task it waits on.
+/// counts [`READ_TURNS_BUSY`] sees only its own increment. Async-aware, so
+/// a guard may be held across awaits: each `#[tokio::test]` runs on its own
+/// runtime and thread, and a waiter yields instead of blocking that runtime.
 #[cfg(test)]
 pub(crate) static READ_TURNS_BUSY_TEST_LOCK: tokio::sync::Mutex<()> =
     tokio::sync::Mutex::const_new(());
@@ -28221,6 +29180,37 @@ pub(crate) fn parse_valid_to_epoch(metadata: &Value) -> Option<i64> {
 /// imported row may carry only the pointer (retired at an unknown time,
 /// read as 0) or a later expiry. A real supersede time already in the past
 /// is kept.
+#[cfg(test)]
+mod valid_to_tests {
+    use super::parse_valid_to_epoch;
+    use serde_json::json;
+
+    #[test]
+    fn parse_valid_to_epoch_contract_p3a() {
+        assert_eq!(parse_valid_to_epoch(&json!({"valid_to": 123})), Some(123));
+        assert_eq!(parse_valid_to_epoch(&json!({"valid_to": 123.9})), Some(123));
+        assert_eq!(parse_valid_to_epoch(&json!({"valid_to": -5.0})), Some(-5));
+        let rfc = "2026-01-02T03:04:05Z";
+        let expected = chrono::DateTime::parse_from_rfc3339(rfc)
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            parse_valid_to_epoch(&json!({"valid_to": rfc})),
+            Some(expected)
+        );
+        assert_eq!(parse_valid_to_epoch(&json!({"valid_to": null})), None);
+        assert_eq!(parse_valid_to_epoch(&json!({})), None);
+        // Unreadable present value is fail-closed retired (Some(0)).
+        assert_eq!(
+            parse_valid_to_epoch(&json!({"valid_to": "not-a-date"})),
+            Some(0)
+        );
+        assert_eq!(parse_valid_to_epoch(&json!({"valid_to": true})), Some(0));
+        assert_eq!(parse_valid_to_epoch(&json!({"valid_to": "true"})), Some(0));
+        // JSON cannot represent non-finite floats; serde_json numbers are finite.
+    }
+}
+
 pub(crate) fn effective_valid_to(metadata: &Value, now: i64) -> Option<i64> {
     let valid_to = parse_valid_to_epoch(metadata);
     if is_superseded(metadata) || explicit_retirement_marker(metadata) {
@@ -28752,11 +29742,12 @@ mod tests {
         );
     }
 
-    pub(super) static RETENTION_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static RETENTION_ENV_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
 
     #[test]
     fn configured_snapshot_retention_count_honors_small_and_zero_values() {
-        let _env_guard = RETENTION_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env_guard = RETENTION_ENV_LOCK.blocking_lock();
         let previous = std::env::var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT").ok();
         let default_keep = crate::config::Config::from_default_path()
             .ok()
@@ -28802,7 +29793,7 @@ mod tests {
         // Issue #89: the operator-configured retention must reach the
         // prune step even when it is below the five the old code clamped
         // to, so the oldest snapshots expire at the configured count.
-        let _env_guard = RETENTION_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env_guard = RETENTION_ENV_LOCK.lock().await;
         let previous_retention = std::env::var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT").ok();
         let previous_prune = std::env::var("NEUROSTRATA_PRUNE_SNAPSHOTS").ok();
         std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", "2");
@@ -29129,6 +30120,75 @@ eurostrata\src\daemon.rs",
             store.dirty.is_set(),
             "a catalog mutation that ends in an error must leave the store dirty"
         );
+    }
+
+    #[tokio::test]
+    async fn ontobug_catalog_read_does_not_acquire_write_turn_or_run_ddl() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store =
+            LadybugStore::for_testing(dir.path().join("db"), 4).expect("open temp database");
+        let _ = store.dirty.take();
+        let namespace = "probe";
+
+        let status = store
+            .ontology_catalog_read(
+                namespace,
+                crate::store::ontology_catalog::CatalogReadRequest::status(false, None),
+                "admin",
+            )
+            .await
+            .expect("the fresh read answers");
+        assert_eq!(status["action"], json!("status"));
+        assert_eq!(status["namespace"], json!(namespace));
+        assert_eq!(status["initialized"], json!(false));
+        assert_eq!(status["ok"], json!(true));
+        assert_eq!(status["graphs"], json!([]));
+
+        let verify = store
+            .ontology_catalog_read(
+                namespace,
+                crate::store::ontology_catalog::CatalogReadRequest::verify(None, None),
+                "admin",
+            )
+            .await
+            .expect("the fresh verify answers");
+        assert_eq!(verify["initialized"], json!(false));
+        assert_eq!(verify["ok"], json!(false));
+        assert_eq!(verify["drift"], json!([]));
+        assert_eq!(
+            verify["error"]["code"],
+            json!(crate::store::ontology_catalog::CATALOG_UNINITIALIZED)
+        );
+
+        let graphs = store
+            .ontology_catalog_read(
+                namespace,
+                crate::store::ontology_catalog::CatalogReadRequest::graphs(None, None),
+                "admin",
+            )
+            .await
+            .expect("the fresh graphs read answers");
+        assert_eq!(graphs["initialized"], json!(false));
+        assert_eq!(graphs["ok"], json!(true));
+        assert_eq!(graphs["graphs"], json!([]));
+
+        assert!(
+            !store.dirty.is_set(),
+            "a catalog read must not mark the store dirty for a checkpoint"
+        );
+        // No DDL ran: the catalog tables are still absent after all three reads.
+        store
+            .with_conn(|conn| -> Result<()> {
+                for table in ["SchemaEntry", "ManagedNamespace", "Statement"] {
+                    assert!(
+                        !table_exists_checked(conn, table)?,
+                        "a read must not create the {table} table"
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .expect("probe the catalog tables");
     }
 
     #[test]
@@ -30005,17 +31065,17 @@ eurostrata\src\daemon.rs",
             .map(|s| s.to_string())
             .collect();
             if let Ok(related) = store
-                .related(
+                .related(crate::traits::RelatedRequest {
                     namespace,
-                    &hit.id,
-                    &relations_vec,
-                    crate::graph_read::related::Direction::Both,
-                    1,
-                    &[],
-                    50,
-                    None,
-                    &crate::graph_read::traversal::CrossNamespacePolicy::default(),
-                )
+                    seed: &hit.id,
+                    relations: &relations_vec,
+                    direction: crate::graph_read::related::Direction::Both,
+                    max_hops: 1,
+                    memory_types: &[],
+                    limit: 50,
+                    cursor: None,
+                    cross_namespace: &crate::graph_read::traversal::CrossNamespacePolicy::default(),
+                })
                 .await
             {
                 let via_ids: Vec<&str> = related
@@ -30039,17 +31099,18 @@ eurostrata\src\daemon.rs",
                     .map(|s| s.to_string())
                     .collect();
                     if let Ok(related2) = store
-                        .related(
+                        .related(crate::traits::RelatedRequest {
                             namespace,
-                            via_id,
-                            &relations_vec,
-                            crate::graph_read::related::Direction::Both,
-                            1,
-                            &[],
-                            50,
-                            None,
-                            &crate::graph_read::traversal::CrossNamespacePolicy::default(),
-                        )
+                            seed: via_id,
+                            relations: &relations_vec,
+                            direction: crate::graph_read::related::Direction::Both,
+                            max_hops: 1,
+                            memory_types: &[],
+                            limit: 50,
+                            cursor: None,
+                            cross_namespace:
+                                &crate::graph_read::traversal::CrossNamespacePolicy::default(),
+                        })
                         .await
                     {
                         for target_node in &related2.nodes {
@@ -31954,6 +33015,59 @@ eurostrata\src\daemon.rs",
             .await
             .unwrap();
 
+        // The count is exact, not a substring match over metadata text: a row
+        // that only mentions the task id in another field is not an extraction.
+        store
+            .upsert(
+                "probe",
+                "mention-only",
+                vec![0.0; 4],
+                retired_test_payload("fact", "agent", json!({ "related_to": ["task-1"] })),
+            )
+            .await
+            .unwrap();
+        // An array naming the task among others still counts.
+        store
+            .upsert(
+                "probe",
+                "lesson-multi",
+                vec![0.0; 4],
+                retired_test_payload(
+                    "fact",
+                    "agent",
+                    json!({ "extracted_from": ["other-task", "task-1"] }),
+                ),
+            )
+            .await
+            .unwrap();
+        // Retired rows do not count, whether expired or superseded.
+        store
+            .upsert(
+                "probe",
+                "lesson-expired",
+                vec![0.0; 4],
+                retired_test_payload(
+                    "fact",
+                    "agent",
+                    json!({ "extracted_from": ["task-1"], "valid_to": 1 }),
+                ),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                "probe",
+                "lesson-superseded",
+                vec![0.0; 4],
+                retired_test_payload(
+                    "fact",
+                    "agent",
+                    json!({ "extracted_from": ["task-1"], "superseded_by": "lesson-1" }),
+                ),
+            )
+            .await
+            .unwrap();
+
         let load = TaskStore::load_task_row(&store, "probe", "task-1")
             .await
             .expect("load_task_row");
@@ -31973,13 +33087,14 @@ eurostrata\src\daemon.rs",
         assert_eq!(rows.len(), 1, "list_task_rows returns only task rows");
         assert_eq!(rows[0].id, "task-1");
 
-        // The task row itself is excluded from the extraction count: only
-        // lesson-1 names task-1 in metadata.extracted_from.
+        // The task row itself is excluded from the extraction count: only the
+        // live rows naming task-1 in an `metadata.extracted_from` array count
+        // (lesson-1 and lesson-multi).
         assert_eq!(
             TaskStore::count_extracted_memories_for_task(&store, "probe", "task-1")
                 .await
                 .unwrap(),
-            1
+            2
         );
         assert_eq!(
             TaskStore::count_extracted_memories_for_task(&store, "probe", "missing-task")
@@ -32059,7 +33174,16 @@ eurostrata\src\daemon.rs",
 
         for principal in ["alice", "owner", "admin"] {
             let hits = store
-                .search_lexical("probe", "parityneedle", 10, false, false, &[], principal, 0)
+                .search_lexical(crate::traits::LexicalSearchRequest {
+                    namespace: "probe",
+                    query: "parityneedle",
+                    limit: 10,
+                    include_tasks: false,
+                    include_archived: false,
+                    domains: &[],
+                    principal,
+                    fuzzy_max_distance: 0,
+                })
                 .await
                 .unwrap()
                 .results;
@@ -32073,7 +33197,16 @@ eurostrata\src\daemon.rs",
         }
         for principal in ["bob", ""] {
             let hits = store
-                .search_lexical("probe", "parityneedle", 10, false, false, &[], principal, 0)
+                .search_lexical(crate::traits::LexicalSearchRequest {
+                    namespace: "probe",
+                    query: "parityneedle",
+                    limit: 10,
+                    include_tasks: false,
+                    include_archived: false,
+                    domains: &[],
+                    principal,
+                    fuzzy_max_distance: 0,
+                })
                 .await
                 .unwrap()
                 .results;
@@ -32092,7 +33225,16 @@ eurostrata\src\daemon.rs",
         store.init("probe").await.unwrap();
         // Load the empty index first, so upserts must update an already loaded index.
         assert!(store
-            .search_lexical("probe", "parityneedle", 100, false, false, &[], "admin", 0)
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "parityneedle",
+                limit: 100,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0
+            })
             .await
             .unwrap()
             .results
@@ -32182,16 +33324,16 @@ eurostrata\src\daemon.rs",
                     .map(|(id, _, _)| id.to_string())
                     .collect();
                 let hits = store
-                    .search_lexical(
-                        "probe",
-                        "parityneedle",
-                        100,
-                        false,
-                        false,
-                        &[],
+                    .search_lexical(crate::traits::LexicalSearchRequest {
+                        namespace: "probe",
+                        query: "parityneedle",
+                        limit: 100,
+                        include_tasks: false,
+                        include_archived: false,
+                        domains: &[],
                         principal,
-                        0,
-                    )
+                        fuzzy_max_distance: 0,
+                    })
                     .await
                     .unwrap()
                     .results;
@@ -32209,10 +33351,14 @@ eurostrata\src\daemon.rs",
                         "probe",
                         "parityneedle",
                         100,
-                        false,
-                        false,
-                        &[],
-                        principal,
+                        SearchVisibility {
+                            include_tasks: false,
+                            include_archived: false,
+                        },
+                        CallerScope {
+                            domains: &[],
+                            principal,
+                        },
                     )
                     .await
                     .unwrap()
@@ -32360,7 +33506,19 @@ eurostrata\src\daemon.rs",
         *store.tantivy_lexical.write().unwrap() = Some(idx);
 
         let outcome = store
-            .search_tantivy_lexical("probe", "zebratoken", 10, false, false, &[], "tester")
+            .search_tantivy_lexical(
+                "probe",
+                "zebratoken",
+                10,
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: "tester",
+                },
+            )
             .await
             .unwrap();
         let ids: Vec<&str> = outcome.results.iter().map(|r| r.id.as_str()).collect();
@@ -32401,16 +33559,16 @@ eurostrata\src\daemon.rs",
         }
         // Control: the vector/domain path already excludes both retired rows.
         let control = store
-            .search_with_domain(
-                "probe",
-                vec![1.0, 0.0, 0.0, 0.0],
-                10,
-                false,
-                false,
-                &[],
-                None,
-                false,
-            )
+            .search_with_domain(crate::traits::DomainSearchRequest {
+                namespace: "probe",
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                query_text: None,
+                exact: false,
+            })
             .await
             .unwrap();
         let control_ids: Vec<&str> = control.results.iter().map(|r| r.id.as_str()).collect();
@@ -32435,7 +33593,19 @@ eurostrata\src\daemon.rs",
         }
         *store.tantivy_lexical.write().unwrap() = Some(idx);
         let outcome = store
-            .search_tantivy_lexical("probe", "retiretoken", 10, false, false, &[], "tester")
+            .search_tantivy_lexical(
+                "probe",
+                "retiretoken",
+                10,
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: "tester",
+                },
+            )
             .await
             .unwrap();
         let ids: Vec<&str> = outcome.results.iter().map(|r| r.id.as_str()).collect();
@@ -32486,7 +33656,19 @@ eurostrata\src\daemon.rs",
         ));
         store.rebuild_tantivy_lexical(Some("probe")).await.unwrap();
         let outcome = store
-            .search_tantivy_lexical("probe", "rebuildtoken", 10, false, false, &[], "tester")
+            .search_tantivy_lexical(
+                "probe",
+                "rebuildtoken",
+                10,
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: "tester",
+                },
+            )
             .await
             .unwrap();
         let ids: Vec<&str> = outcome.results.iter().map(|r| r.id.as_str()).collect();
@@ -32537,7 +33719,19 @@ eurostrata\src\daemon.rs",
         *store.tantivy_lexical.write().unwrap() = Some(idx);
 
         let hidden = store
-            .search_tantivy_lexical("probe", "archivetoken", 10, false, false, &[], "tester")
+            .search_tantivy_lexical(
+                "probe",
+                "archivetoken",
+                10,
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: "tester",
+                },
+            )
             .await
             .unwrap();
         let hidden_ids: Vec<&str> = hidden.results.iter().map(|r| r.id.as_str()).collect();
@@ -32551,7 +33745,19 @@ eurostrata\src\daemon.rs",
         );
 
         let shown = store
-            .search_tantivy_lexical("probe", "archivetoken", 10, false, true, &[], "tester")
+            .search_tantivy_lexical(
+                "probe",
+                "archivetoken",
+                10,
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: true,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: "tester",
+                },
+            )
             .await
             .unwrap();
         let shown_ids: Vec<&str> = shown.results.iter().map(|r| r.id.as_str()).collect();
@@ -32588,7 +33794,19 @@ eurostrata\src\daemon.rs",
             ("eve", false),
         ] {
             let outcome = store
-                .search_tantivy_lexical("probe", "a1token", 10, false, false, &[], principal)
+                .search_tantivy_lexical(
+                    "probe",
+                    "a1token",
+                    10,
+                    SearchVisibility {
+                        include_tasks: false,
+                        include_archived: false,
+                    },
+                    CallerScope {
+                        domains: &[],
+                        principal,
+                    },
+                )
                 .await
                 .unwrap();
             let ids: Vec<&str> = outcome.results.iter().map(|r| r.id.as_str()).collect();
@@ -32708,16 +33926,16 @@ eurostrata\src\daemon.rs",
             "structural-row",
         ] {
             let outcome = store
-                .search_with_domain(
-                    "probe",
-                    vec4.clone(),
-                    1,
-                    false,
-                    false,
-                    &[],
-                    Some(excluded),
-                    false,
-                )
+                .search_with_domain(crate::traits::DomainSearchRequest {
+                    namespace: "probe",
+                    vector: vec4.clone(),
+                    limit: 1,
+                    include_tasks: false,
+                    include_archived: false,
+                    domains: &[],
+                    query_text: Some(excluded),
+                    exact: false,
+                })
                 .await
                 .unwrap();
             let ids: Vec<&str> = outcome.results.iter().map(|r| r.id.as_str()).collect();
@@ -32734,16 +33952,16 @@ eurostrata\src\daemon.rs",
         // Domain predicate: under an "auth" filter, a database-domain row
         // queried by id must not re-enter through the inferred merge.
         let outcome = store
-            .search_with_domain(
-                "probe",
-                vec4.clone(),
-                1,
-                false,
-                false,
-                &["auth".to_string()],
-                Some("other-domain-row"),
-                false,
-            )
+            .search_with_domain(crate::traits::DomainSearchRequest {
+                namespace: "probe",
+                vector: vec4.clone(),
+                limit: 1,
+                include_tasks: false,
+                include_archived: false,
+                domains: &["auth".to_string()],
+                query_text: Some("other-domain-row"),
+                exact: false,
+            })
             .await
             .unwrap();
         let ids: Vec<&str> = outcome.results.iter().map(|r| r.id.as_str()).collect();
@@ -32755,16 +33973,16 @@ eurostrata\src\daemon.rs",
         // Positive control: a clean row surfaces through the inferred merge
         // (limit 1 kept it out of the primaries).
         let outcome = store
-            .search_with_domain(
-                "probe",
-                vec4.clone(),
-                1,
-                false,
-                false,
-                &[],
-                Some("z-clean-row"),
-                false,
-            )
+            .search_with_domain(crate::traits::DomainSearchRequest {
+                namespace: "probe",
+                vector: vec4.clone(),
+                limit: 1,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                query_text: Some("z-clean-row"),
+                exact: false,
+            })
             .await
             .unwrap();
         let ids: Vec<&str> = outcome.results.iter().map(|r| r.id.as_str()).collect();
@@ -32779,16 +33997,16 @@ eurostrata\src\daemon.rs",
             [("task-row", true, false), ("archived-row", false, true)]
         {
             let outcome = store
-                .search_with_domain(
-                    "probe",
-                    vec4.clone(),
-                    1,
+                .search_with_domain(crate::traits::DomainSearchRequest {
+                    namespace: "probe",
+                    vector: vec4.clone(),
+                    limit: 1,
                     include_tasks,
                     include_archived,
-                    &[],
-                    Some(id),
-                    false,
-                )
+                    domains: &[],
+                    query_text: Some(id),
+                    exact: false,
+                })
                 .await
                 .unwrap();
             let ids: Vec<&str> = outcome.results.iter().map(|r| r.id.as_str()).collect();
@@ -32830,7 +34048,16 @@ eurostrata\src\daemon.rs",
             .unwrap();
 
         let outcome = store
-            .search_lexical("probe", "searchIndex", 10, false, false, &[], "admin", 2)
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "searchIndex",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 2,
+            })
             .await
             .expect("lexical search");
         assert_eq!(outcome.results.len(), 1);
@@ -32862,7 +34089,16 @@ eurostrata\src\daemon.rs",
         // Force the lazy index to load, then mutate through the normal write paths.
         assert_eq!(
             store
-                .search_lexical("probe", "alpha", 10, false, false, &[], "admin", 2)
+                .search_lexical(crate::traits::LexicalSearchRequest {
+                    namespace: "probe",
+                    query: "alpha",
+                    limit: 10,
+                    include_tasks: false,
+                    include_archived: false,
+                    domains: &[],
+                    principal: "admin",
+                    fuzzy_max_distance: 2
+                })
                 .await
                 .unwrap()
                 .results
@@ -32876,14 +34112,32 @@ eurostrata\src\daemon.rs",
             .await
             .unwrap();
         assert!(store
-            .search_lexical("probe", "alpha", 10, false, false, &[], "admin", 2)
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "alpha",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 2
+            })
             .await
             .unwrap()
             .results
             .is_empty());
         assert_eq!(
             store
-                .search_lexical("probe", "beta", 10, false, false, &[], "admin", 2)
+                .search_lexical(crate::traits::LexicalSearchRequest {
+                    namespace: "probe",
+                    query: "beta",
+                    limit: 10,
+                    include_tasks: false,
+                    include_archived: false,
+                    domains: &[],
+                    principal: "admin",
+                    fuzzy_max_distance: 2
+                })
                 .await
                 .unwrap()
                 .results
@@ -32893,7 +34147,16 @@ eurostrata\src\daemon.rs",
 
         store.delete("probe", "rule-1").await.unwrap();
         assert!(store
-            .search_lexical("probe", "beta", 10, false, false, &[], "admin", 2)
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "beta",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 2
+            })
             .await
             .unwrap()
             .results
@@ -33080,7 +34343,16 @@ eurostrata\src\daemon.rs",
         // Load the lexical partition, then mutate the row behind its back.
         assert_eq!(
             store
-                .search_lexical("probe", "alpha", 10, false, false, &[], "admin", 2)
+                .search_lexical(crate::traits::LexicalSearchRequest {
+                    namespace: "probe",
+                    query: "alpha",
+                    limit: 10,
+                    include_tasks: false,
+                    include_archived: false,
+                    domains: &[],
+                    principal: "admin",
+                    fuzzy_max_distance: 2
+                })
                 .await
                 .expect("lexical search before the update")
                 .results
@@ -33097,7 +34369,16 @@ eurostrata\src\daemon.rs",
 
         assert!(
             store
-                .search_lexical("probe", "alpha", 10, false, false, &[], "admin", 2)
+                .search_lexical(crate::traits::LexicalSearchRequest {
+                    namespace: "probe",
+                    query: "alpha",
+                    limit: 10,
+                    include_tasks: false,
+                    include_archived: false,
+                    domains: &[],
+                    principal: "admin",
+                    fuzzy_max_distance: 2
+                })
                 .await
                 .expect("lexical search after the update")
                 .results
@@ -33105,7 +34386,16 @@ eurostrata\src\daemon.rs",
             "the stale content must leave the lexical index"
         );
         let refreshed = store
-            .search_lexical("probe", "beta", 10, false, false, &[], "admin", 2)
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "beta",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 2,
+            })
             .await
             .expect("lexical search for the new content");
         assert_eq!(refreshed.results.len(), 1);
@@ -33526,16 +34816,16 @@ eurostrata\src\daemon.rs",
     async fn file_recall_leaves_out_a_superseded_memory_without_valid_to() {
         let store = superseded_chain_store().await;
         let hits = store
-            .memories_for_file(
-                "probe",
-                None,
-                "src/a.rs",
-                None,
-                true,
-                &["rule".to_string()],
-                &[],
-                10,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "src/a.rs",
+                symbol: None,
+                include_ancestors: true,
+                memory_types: &["rule".to_string()],
+                exclude_ids: &[],
+                limit: 10,
+            })
             .await
             .expect("graph read succeeds");
         let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
@@ -33567,7 +34857,16 @@ eurostrata\src\daemon.rs",
             ids
         };
         let lexical = store
-            .search_lexical("probe", "rule", 10, false, false, &[], "admin", 0)
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "rule",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
             .await
             .unwrap()
             .results;
@@ -34247,30 +35546,30 @@ eurostrata\src\daemon.rs",
         // Loading the namespace materializes both spellings as documents
         // keyed by the id each row is actually stored under.
         let warm = store
-            .search_lexical(
-                "probe",
-                "decanonicalonlyneedle",
-                10,
-                false,
-                false,
-                &[],
-                "admin",
-                0,
-            )
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "decanonicalonlyneedle",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
             .await
             .expect("lexical search");
         assert_eq!(result_ids(&warm.results), vec!["probe::row-1".to_string()]);
         let warm_raw = store
-            .search_lexical(
-                "probe",
-                "derawonlyneedle",
-                10,
-                false,
-                false,
-                &[],
-                "admin",
-                0,
-            )
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "derawonlyneedle",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
             .await
             .expect("lexical search");
         assert_eq!(
@@ -34289,16 +35588,16 @@ eurostrata\src\daemon.rs",
         );
 
         let deleted = store
-            .search_lexical(
-                "probe",
-                "derawonlyneedle",
-                10,
-                false,
-                false,
-                &[],
-                "admin",
-                0,
-            )
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "derawonlyneedle",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
             .await
             .expect("lexical search");
         assert!(
@@ -34307,16 +35606,16 @@ eurostrata\src\daemon.rs",
             result_ids(&deleted.results)
         );
         let survivor = store
-            .search_lexical(
-                "probe",
-                "decanonicalonlyneedle",
-                10,
-                false,
-                false,
-                &[],
-                "admin",
-                0,
-            )
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "decanonicalonlyneedle",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
             .await
             .expect("lexical search");
         assert_eq!(
@@ -34678,7 +35977,16 @@ eurostrata\src\daemon.rs",
         assert!(edge_present, "the edge resolves to the updated raw row");
 
         let outcome = store
-            .search_lexical("probe", "canonicalised", 10, false, false, &[], "admin", 2)
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "canonicalised",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 2,
+            })
             .await
             .expect("lexical search");
         assert!(
@@ -34686,6 +35994,333 @@ eurostrata\src\daemon.rs",
             "the lexical doc is keyed by the resolved raw id: {:?}",
             outcome.results.iter().map(|r| &r.id).collect::<Vec<_>>()
         );
+    }
+
+    #[tokio::test]
+    async fn registry_row_conn_selectors_active_vs_stored_and_ambiguity() {
+        let store = retired_test_store().await;
+        let ns = "probe";
+        let cid = crate::registry::registry_row_id(ns);
+        let now = crate::rdf::action::current_action_timestamp();
+
+        // Canonical strict/active.
+        let canonical = MemoryPayload {
+            content: crate::registry::registry_content(ns),
+            user_id: "system".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: crate::registry::registry_metadata(&["auth".to_string()]),
+        };
+        store
+            .upsert(ns, &cid, vec![0.0; 4], canonical.clone())
+            .await
+            .unwrap();
+        let (id, payload) = store
+            .with_conn({
+                let ns = ns.to_string();
+                move |conn| active_registry_row_in_conn(conn, &ns, now).map(|o| o.unwrap())
+            })
+            .await
+            .unwrap();
+        assert_eq!(id, cid);
+        assert!(crate::registry::is_registry_row_payload(&id, ns, &payload));
+        // The async locator must land on the same row as the SQL selector.
+        let located = crate::registry::find_active_registry_row(&store, ns, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(located.0, id);
+        let located = crate::registry::find_stored_registry_row(&store, ns)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(located.0, id);
+
+        // Stored canonical unmarked/inactive is found by stored selector but not active.
+        let mut unmarked = canonical.clone();
+        unmarked.content = "arbitrary".to_string();
+        unmarked.metadata = json!({"note":"x", "archived": true});
+        store
+            .upsert(ns, &cid, vec![0.0; 4], unmarked)
+            .await
+            .unwrap();
+        let active = store
+            .with_conn({
+                let ns = ns.to_string();
+                move |conn| active_registry_row_in_conn(conn, &ns, now)
+            })
+            .await
+            .unwrap();
+        assert!(active.is_none());
+        let (id, payload) = store
+            .with_conn({
+                let ns = ns.to_string();
+                move |conn| stored_registry_row_in_conn(conn, &ns).map(|o| o.unwrap())
+            })
+            .await
+            .unwrap();
+        assert_eq!(id, cid);
+        assert_eq!(payload.content, "arbitrary");
+        assert_eq!(payload.metadata.get("archived"), Some(&json!(true)));
+        assert!(
+            crate::registry::find_active_registry_row(&store, ns, now)
+                .await
+                .unwrap()
+                .is_none(),
+            "the locator must agree that an inactive canonical is not active authority"
+        );
+        assert_eq!(
+            crate::registry::find_stored_registry_row(&store, ns)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            cid,
+            "the locator must agree that stored lookup still reads the canonical row"
+        );
+
+        // Marked relocated row (inactive) found by stored selector.
+        delete_row_raw(&store, ns, &cid).await;
+        let mut relocated = canonical.clone();
+        relocated.metadata["archived"] = json!(true);
+        store
+            .upsert(ns, "relocated-reg", vec![0.0; 4], relocated)
+            .await
+            .unwrap();
+        let stored = store
+            .with_conn({
+                let ns = ns.to_string();
+                move |conn| stored_registry_row_in_conn(conn, &ns).map(|o| o.unwrap())
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored.0, "relocated-reg");
+        assert_eq!(
+            crate::registry::find_stored_registry_row(&store, ns)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            "relocated-reg"
+        );
+        assert!(
+            crate::registry::find_active_registry_row(&store, ns, now)
+                .await
+                .unwrap()
+                .is_none(),
+            "the locator must agree that an inactive relocated row is not active authority"
+        );
+
+        // Ambiguity error sorted ids (remove the relocated row so exactly two
+        // marked candidates remain).
+        delete_row_raw(&store, ns, "relocated-reg").await;
+        let marked = canonical.clone();
+        store
+            .upsert(ns, "z-row", vec![0.0; 4], marked.clone())
+            .await
+            .unwrap();
+        store
+            .upsert(ns, "a-row", vec![0.0; 4], marked)
+            .await
+            .unwrap();
+        let err = store
+            .with_conn({
+                let ns = ns.to_string();
+                move |conn| stored_registry_row_in_conn(conn, &ns)
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(
+            "ambiguous registry rows for namespace 'probe': multiple candidates (a-row, z-row)"
+        ));
+        let async_err = crate::registry::find_stored_registry_row(&store, ns)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            async_err.contains(
+                "ambiguous registry rows for namespace 'probe': multiple candidates (a-row, z-row)"
+            ),
+            "{async_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn action_batch_row_fingerprint_inactive_stored_row_accepts_only_stored() {
+        use crate::rdf::action::{ActionError, ActionWriteSet, ExpectedHead, StagedMemoryWrite};
+
+        let store = retired_test_store().await;
+        let mut inactive = retired_test_payload("fact", "agent", json!({"marker": "inactive"}));
+        inactive.metadata["archived"] = json!(true);
+        seed_foreign_prefixed_row(&store, "probe", "probe::inactive", &inactive).await;
+        let (_, stored) = store
+            .get("probe", "probe::inactive")
+            .await
+            .unwrap()
+            .unwrap();
+        let now_ts = crate::rdf::action::current_action_timestamp();
+        let stored_fp = crate::rdf::scenario::fingerprint_stored_row(&stored);
+        let live_fp = crate::rdf::scenario::fingerprint_live_row(Some(&stored), now_ts);
+        assert_ne!(
+            stored_fp, live_fp,
+            "inactive row should not collapse to sentinel when fingerprinted as stored content"
+        );
+
+        // Unchanged inactive row passes with stored fingerprint.
+        let mut updated = stored.clone();
+        updated.content = "updated inactive".to_string();
+        store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: vec![ExpectedHead::RowFingerprint {
+                        row_id: "probe::inactive".to_string(),
+                        expected_fingerprint: stored_fp,
+                    }],
+                    writes: vec![StagedMemoryWrite {
+                        id: "probe::inactive".to_string(),
+                        vector: vec![0.2; 4],
+                        payload: updated.clone(),
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect("stored fingerprint should guard inactive row");
+
+        // Changed inactive row conflicts when expected stored fingerprint no longer matches.
+        let (_, changed) = store
+            .get("probe", "probe::inactive")
+            .await
+            .unwrap()
+            .unwrap();
+        let err = store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: vec![ExpectedHead::RowFingerprint {
+                        row_id: "probe::inactive".to_string(),
+                        expected_fingerprint: stored_fp,
+                    }],
+                    writes: vec![StagedMemoryWrite {
+                        id: "probe::inactive".to_string(),
+                        vector: vec![0.3; 4],
+                        payload: changed.clone(),
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .unwrap_err();
+        match err {
+            ActionError::ConflictWithNewerVersion { superseded_by, .. } => {
+                let actual = crate::rdf::scenario::fingerprint_stored_row(&changed);
+                assert_eq!(superseded_by, format!("fingerprint:{actual:016x}"));
+            }
+            other => panic!("expected conflict, got {other:?}"),
+        }
+
+        // Legacy absent sentinel is NOT accepted for an inactive stored row.
+        let mut inactive2 = retired_test_payload("fact", "agent", json!({"marker": "inactive2"}));
+        inactive2.metadata["archived"] = json!(true);
+        seed_foreign_prefixed_row(&store, "probe", "probe::inactive2", &inactive2).await;
+        let (_, stored2) = store
+            .get("probe", "probe::inactive2")
+            .await
+            .unwrap()
+            .unwrap();
+        let sentinel = crate::rdf::scenario::fingerprint_live_row(Some(&stored2), now_ts);
+        let mut updated2 = stored2.clone();
+        updated2.content = "sentinel should not win".to_string();
+        let err = store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: vec![ExpectedHead::RowFingerprint {
+                        row_id: "probe::inactive2".to_string(),
+                        expected_fingerprint: sentinel,
+                    }],
+                    writes: vec![StagedMemoryWrite {
+                        id: "probe::inactive2".to_string(),
+                        vector: vec![0.4; 4],
+                        payload: updated2,
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .unwrap_err();
+        match err {
+            ActionError::ConflictWithNewerVersion { .. } => {}
+            other => panic!("expected sentinel-headed inactive row to conflict, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn action_batch_sentinel_head_read_mutate_commit_conflicts() {
+        use crate::rdf::action::{ActionError, ActionWriteSet, ExpectedHead, StagedMemoryWrite};
+
+        let store = retired_test_store().await;
+        let mut inactive = retired_test_payload("fact", "agent", json!({"marker": "sentinel-rmw"}));
+        inactive.metadata["archived"] = json!(true);
+        seed_foreign_prefixed_row(&store, "probe", "probe::sentinel-rmw", &inactive).await;
+        let (_, read) = store
+            .get("probe", "probe::sentinel-rmw")
+            .await
+            .unwrap()
+            .unwrap();
+        let now_ts = crate::rdf::action::current_action_timestamp();
+        let sentinel_head = crate::rdf::scenario::fingerprint_live_row(Some(&read), now_ts);
+
+        // Concurrent in-place mutation after the read.
+        let mut mutated = read.clone();
+        mutated.content = "concurrent mutation".to_string();
+        store
+            .upsert(
+                "probe",
+                "probe::sentinel-rmw",
+                vec![0.9; 4],
+                mutated.clone(),
+            )
+            .await
+            .unwrap();
+
+        let err = store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: vec![ExpectedHead::RowFingerprint {
+                        row_id: "probe::sentinel-rmw".to_string(),
+                        expected_fingerprint: sentinel_head,
+                    }],
+                    writes: vec![StagedMemoryWrite {
+                        id: "probe::sentinel-rmw".to_string(),
+                        vector: vec![0.8; 4],
+                        payload: {
+                            let mut p = mutated.clone();
+                            p.content = "should not commit".to_string();
+                            p
+                        },
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .unwrap_err();
+        match err {
+            ActionError::ConflictWithNewerVersion { .. } => {}
+            other => panic!("expected sentinel-head read->mutate->commit conflict, got {other:?}"),
+        }
+
+        let (_, after) = store
+            .get("probe", "probe::sentinel-rmw")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.content, "concurrent mutation");
     }
 
     #[tokio::test]
@@ -35559,16 +37194,16 @@ eurostrata\src\daemon.rs",
             .unwrap();
 
         let hits = store
-            .memories_for_file(
-                "probe",
-                None,
-                "src/a.rs",
-                None,
-                true,
-                &["rule".to_string()],
-                &[],
-                5,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "src/a.rs",
+                symbol: None,
+                include_ancestors: true,
+                memory_types: &["rule".to_string()],
+                exclude_ids: &[],
+                limit: 5,
+            })
             .await
             .expect("graph read succeeds");
         let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
@@ -35659,16 +37294,16 @@ eurostrata\src\daemon.rs",
             .unwrap();
 
         let hits = store
-            .memories_for_file(
-                "probe",
-                None,
-                "src/a.rs",
-                None,
-                true,
-                &["rule".to_string()],
-                &[],
-                5,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "src/a.rs",
+                symbol: None,
+                include_ancestors: true,
+                memory_types: &["rule".to_string()],
+                exclude_ids: &[],
+                limit: 5,
+            })
             .await
             .expect("graph read succeeds");
         let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
@@ -35728,16 +37363,16 @@ eurostrata\src\daemon.rs",
             .unwrap();
 
         let hits = store
-            .memories_for_file(
-                "probe",
-                None,
-                "src/lib.rs",
-                None,
-                true,
-                &["rule".to_string()],
-                &[],
-                5,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "src/lib.rs",
+                symbol: None,
+                include_ancestors: true,
+                memory_types: &["rule".to_string()],
+                exclude_ids: &[],
+                limit: 5,
+            })
             .await
             .expect("graph read succeeds");
         let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
@@ -35994,16 +37629,16 @@ eurostrata\src\daemon.rs",
         census_fixture(&store).await;
 
         let hits = store
-            .memories_for_file(
-                "probe",
-                None,
-                "src/a.rs",
-                None,
-                true,
-                &["rule".to_string()],
-                &[],
-                10,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "src/a.rs",
+                symbol: None,
+                include_ancestors: true,
+                memory_types: &["rule".to_string()],
+                exclude_ids: &[],
+                limit: 10,
+            })
             .await
             .expect("graph read succeeds");
         assert_eq!(
@@ -36096,16 +37731,16 @@ eurostrata\src\daemon.rs",
         }
 
         let hits = store
-            .memories_for_file(
-                "probe",
-                None,
-                "src/a.rs",
-                None,
-                true,
-                &["rule".to_string()],
-                &[],
-                5,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "src/a.rs",
+                symbol: None,
+                include_ancestors: true,
+                memory_types: &["rule".to_string()],
+                exclude_ids: &[],
+                limit: 5,
+            })
             .await
             .expect("graph read succeeds");
         assert_eq!(hits.len(), 5, "the page is bounded by the limit");
@@ -36128,16 +37763,16 @@ eurostrata\src\daemon.rs",
         census_fixture(&store).await;
 
         let hits = store
-            .memories_for_file(
-                "probe",
-                None,
-                "src/a.rs",
-                None,
-                true,
-                &["rule".to_string()],
-                &[],
-                10,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "src/a.rs",
+                symbol: None,
+                include_ancestors: true,
+                memory_types: &["rule".to_string()],
+                exclude_ids: &[],
+                limit: 10,
+            })
             .await
             .expect("graph read succeeds");
         let folded_order: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
@@ -36202,16 +37837,16 @@ eurostrata\src\daemon.rs",
         let small = retired_test_store().await;
         fallback_corpus(&small, 130).await;
         let small_hits = small
-            .memories_for_file(
-                "probe",
-                None,
-                "src/a.rs",
-                None,
-                true,
-                &["fact".to_string()],
-                &[],
-                20,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "src/a.rs",
+                symbol: None,
+                include_ancestors: true,
+                memory_types: &["fact".to_string()],
+                exclude_ids: &[],
+                limit: 20,
+            })
             .await
             .expect("graph read succeeds");
         assert_eq!(small_hits.len(), 20, "the page is bounded by the limit");
@@ -36219,16 +37854,16 @@ eurostrata\src\daemon.rs",
         let big = retired_test_store().await;
         fallback_corpus(&big, 260).await;
         let big_hits = big
-            .memories_for_file(
-                "probe",
-                None,
-                "src/a.rs",
-                None,
-                true,
-                &["fact".to_string()],
-                &[],
-                20,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "src/a.rs",
+                symbol: None,
+                include_ancestors: true,
+                memory_types: &["fact".to_string()],
+                exclude_ids: &[],
+                limit: 20,
+            })
             .await
             .expect("graph read succeeds");
         assert_eq!(big_hits.len(), 20, "the page is bounded by the limit");
@@ -36268,16 +37903,16 @@ eurostrata\src\daemon.rs",
             .unwrap();
 
         let hits = store
-            .memories_for_file(
-                "probe",
-                None,
-                "src/a.rs",
-                None,
-                true,
-                &["fact".to_string()],
-                &[],
-                20,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "src/a.rs",
+                symbol: None,
+                include_ancestors: true,
+                memory_types: &["fact".to_string()],
+                exclude_ids: &[],
+                limit: 20,
+            })
             .await
             .expect("graph read succeeds");
         assert_eq!(hits.len(), 1, "the declaration alone is a hit");
@@ -36348,16 +37983,16 @@ eurostrata\src\daemon.rs",
         }
 
         let hits = store
-            .memories_for_file(
-                "probe",
-                None,
-                "src/a.rs",
-                None,
-                true,
-                &["rule".to_string(), "fact".to_string()],
-                &[],
-                20,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "src/a.rs",
+                symbol: None,
+                include_ancestors: true,
+                memory_types: &["rule".to_string(), "fact".to_string()],
+                exclude_ids: &[],
+                limit: 20,
+            })
             .await
             .expect("graph read succeeds");
         let found: Vec<(&str, GraphMatchKind)> =
@@ -36409,16 +38044,16 @@ eurostrata\src\daemon.rs",
         }
 
         let hits = store
-            .memories_for_file(
-                "probe",
-                None,
-                "src/a.rs",
-                None,
-                false,
-                &["fact".to_string()],
-                &[],
-                20,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "src/a.rs",
+                symbol: None,
+                include_ancestors: false,
+                memory_types: &["fact".to_string()],
+                exclude_ids: &[],
+                limit: 20,
+            })
             .await
             .expect("graph read succeeds");
         let mut ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
@@ -36460,16 +38095,16 @@ eurostrata\src\daemon.rs",
         }
 
         let hits = store
-            .memories_for_file(
-                "probe",
-                None,
-                "src/a.rs",
-                None,
-                false,
-                &["fact".to_string()],
-                &[],
-                20,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "src/a.rs",
+                symbol: None,
+                include_ancestors: false,
+                memory_types: &["fact".to_string()],
+                exclude_ids: &[],
+                limit: 20,
+            })
             .await
             .expect("graph read succeeds");
         let mut ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
@@ -36510,16 +38145,16 @@ eurostrata\src\daemon.rs",
             ("key-b", ["pin-b", "pin-retired"]),
         ] {
             let hits = store
-                .memories_for_file(
-                    "probe",
-                    Some(source),
-                    "src/a.rs",
-                    None,
-                    false,
-                    &["fact".to_string()],
-                    &[],
-                    20,
-                )
+                .memories_for_file(crate::traits::MemoriesForFileRequest {
+                    namespace: "probe",
+                    source: Some(source),
+                    path: "src/a.rs",
+                    symbol: None,
+                    include_ancestors: false,
+                    memory_types: &["fact".to_string()],
+                    exclude_ids: &[],
+                    limit: 20,
+                })
                 .await
                 .expect("graph read succeeds");
             let mut ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
@@ -36615,16 +38250,16 @@ eurostrata\src\daemon.rs",
             .expect("seed the relates-to edge");
 
         let hits = store
-            .memories_for_file(
-                "probe",
-                None,
-                "src/a.rs",
-                None,
-                true,
-                &["fact".to_string()],
-                &[],
-                20,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "src/a.rs",
+                symbol: None,
+                include_ancestors: true,
+                memory_types: &["fact".to_string()],
+                exclude_ids: &[],
+                limit: 20,
+            })
             .await
             .expect("graph read succeeds");
         assert_eq!(hits.len(), 3, "the three fallback hits are found");
@@ -36691,16 +38326,16 @@ eurostrata\src\daemon.rs",
             .unwrap();
 
         let hits = store
-            .memories_for_file(
-                "probe",
-                None,
-                "src/a.rs",
-                None,
-                true,
-                &["fact".to_string()],
-                &[],
-                20,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "src/a.rs",
+                symbol: None,
+                include_ancestors: true,
+                memory_types: &["fact".to_string()],
+                exclude_ids: &[],
+                limit: 20,
+            })
             .await
             .expect("graph read succeeds");
         assert!(
@@ -36714,16 +38349,16 @@ eurostrata\src\daemon.rs",
             .await
             .unwrap();
         let hits = store
-            .memories_for_file(
-                "probe",
-                None,
-                "src/a.rs",
-                None,
-                true,
-                &["fact".to_string()],
-                &[],
-                20,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "src/a.rs",
+                symbol: None,
+                include_ancestors: true,
+                memory_types: &["fact".to_string()],
+                exclude_ids: &[],
+                limit: 20,
+            })
             .await
             .expect("graph read succeeds");
         assert_eq!(
@@ -36786,16 +38421,16 @@ eurostrata\src\daemon.rs",
 
         // The rule now finds the file through the graph-read capability.
         let hits = store
-            .memories_for_file(
-                "probe",
-                None,
-                "src/not-ingested.rs",
-                None,
-                true,
-                &["rule".to_string()],
-                &[],
-                5,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "src/not-ingested.rs",
+                symbol: None,
+                include_ancestors: true,
+                memory_types: &["rule".to_string()],
+                exclude_ids: &[],
+                limit: 5,
+            })
             .await
             .expect("graph read succeeds");
         assert!(
@@ -36832,16 +38467,16 @@ eurostrata\src\daemon.rs",
         assert_eq!(payload.memory_type, "directory");
 
         let hits = store
-            .memories_for_file(
-                "probe",
-                None,
-                "src/foo.rs",
-                None,
-                true,
-                &["rule".to_string()],
-                &[],
-                5,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "src/foo.rs",
+                symbol: None,
+                include_ancestors: true,
+                memory_types: &["rule".to_string()],
+                exclude_ids: &[],
+                limit: 5,
+            })
             .await
             .expect("graph read succeeds");
         assert!(
@@ -36889,16 +38524,16 @@ eurostrata\src\daemon.rs",
             .unwrap();
 
         let hits = store
-            .memories_for_file(
-                "probe",
-                None,
-                "src/a.rs",
-                None,
-                true,
-                &["fact".to_string()],
-                &[],
-                5,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "src/a.rs",
+                symbol: None,
+                include_ancestors: true,
+                memory_types: &["fact".to_string()],
+                exclude_ids: &[],
+                limit: 5,
+            })
             .await
             .expect("graph read succeeds");
         let hit = hits
@@ -36935,16 +38570,16 @@ eurostrata\src\daemon.rs",
             .unwrap();
 
         let hits = store
-            .memories_for_file(
-                "probe",
-                None,
-                "src/a.rs",
-                None,
-                true,
-                &["fact".to_string()],
-                &[],
-                5,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "src/a.rs",
+                symbol: None,
+                include_ancestors: true,
+                memory_types: &["fact".to_string()],
+                exclude_ids: &[],
+                limit: 5,
+            })
             .await
             .expect("graph read succeeds");
         assert!(
@@ -37023,16 +38658,16 @@ eurostrata\src\daemon.rs",
         }
 
         let hits = store
-            .memories_for_file(
-                "probe",
-                None,
-                "tests/cd/b.py",
-                None,
-                true,
-                &["rule".to_string()],
-                &[],
-                5,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "tests/cd/b.py",
+                symbol: None,
+                include_ancestors: true,
+                memory_types: &["rule".to_string()],
+                exclude_ids: &[],
+                limit: 5,
+            })
             .await
             .expect("graph read succeeds");
         let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
@@ -37050,16 +38685,16 @@ eurostrata\src\daemon.rs",
         );
 
         let on_governed_file = store
-            .memories_for_file(
-                "probe",
-                None,
-                "tests/cd/a.py",
-                None,
-                true,
-                &["rule".to_string()],
-                &[],
-                5,
-            )
+            .memories_for_file(crate::traits::MemoriesForFileRequest {
+                namespace: "probe",
+                source: None,
+                path: "tests/cd/a.py",
+                symbol: None,
+                include_ancestors: true,
+                memory_types: &["rule".to_string()],
+                exclude_ids: &[],
+                limit: 5,
+            })
             .await
             .expect("graph read succeeds");
         assert!(
@@ -37128,17 +38763,17 @@ eurostrata\src\daemon.rs",
             .unwrap();
 
         let result = store
-            .related(
-                "probe",
-                "seed",
-                &[],
-                crate::graph_read::related::Direction::Both,
-                2,
-                &[],
-                25,
-                None,
-                &crate::graph_read::traversal::CrossNamespacePolicy::default(),
-            )
+            .related(crate::traits::RelatedRequest {
+                namespace: "probe",
+                seed: "seed",
+                relations: &[],
+                direction: crate::graph_read::related::Direction::Both,
+                max_hops: 2,
+                memory_types: &[],
+                limit: 25,
+                cursor: None,
+                cross_namespace: &crate::graph_read::traversal::CrossNamespacePolicy::default(),
+            })
             .await
             .expect("related traversal succeeds");
 
@@ -41512,16 +43147,16 @@ eurostrata\src\daemon.rs",
 
         // Search with domain filter for "database" only
         let outcome = store
-            .search_with_domain(
-                "probe",
-                query_vec,
-                10,
-                false,
-                false,
-                &["database".to_string()],
-                None,
-                true,
-            )
+            .search_with_domain(crate::traits::DomainSearchRequest {
+                namespace: "probe",
+                vector: query_vec,
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &["database".to_string()],
+                query_text: None,
+                exact: true,
+            })
             .await
             .unwrap();
 
@@ -41558,16 +43193,16 @@ eurostrata\src\daemon.rs",
 
         // Search with domain filter for "database" (no match)
         let outcome = store
-            .search_with_domain(
-                "probe",
-                query_vec,
-                10,
-                false,
-                false,
-                &["database".to_string()],
-                None,
-                true,
-            )
+            .search_with_domain(crate::traits::DomainSearchRequest {
+                namespace: "probe",
+                vector: query_vec,
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &["database".to_string()],
+                query_text: None,
+                exact: true,
+            })
             .await
             .unwrap();
 
@@ -41601,16 +43236,16 @@ eurostrata\src\daemon.rs",
 
         // Search with the normalized slug "database-access"
         let outcome = store
-            .search_with_domain(
-                "probe",
-                query_vec,
-                10,
-                false,
-                false,
-                &["database-access".to_string()],
-                None,
-                true,
-            )
+            .search_with_domain(crate::traits::DomainSearchRequest {
+                namespace: "probe",
+                vector: query_vec,
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &["database-access".to_string()],
+                query_text: None,
+                exact: true,
+            })
             .await
             .unwrap();
 
@@ -41667,16 +43302,16 @@ eurostrata\src\daemon.rs",
 
         // Search with domain filter for "target" only, limit = 3
         let outcome = store
-            .search_with_domain(
-                "probe",
-                query_vec.clone(),
-                3,
-                false,
-                false,
-                &["target".to_string()],
-                None,
-                true,
-            )
+            .search_with_domain(crate::traits::DomainSearchRequest {
+                namespace: "probe",
+                vector: query_vec.clone(),
+                limit: 3,
+                include_tasks: false,
+                include_archived: false,
+                domains: &["target".to_string()],
+                query_text: None,
+                exact: true,
+            })
             .await
             .unwrap();
 
@@ -41763,29 +43398,29 @@ eurostrata\src\daemon.rs",
 
         // Case A: key set matches exactly one row → mode Domain, only that row returned
         let real_outcome = real
-            .search_with_domain(
+            .search_with_domain(crate::traits::DomainSearchRequest {
                 namespace,
-                query_vec.clone(),
-                10,
-                false,
-                false,
-                &["database".to_string()],
-                None,
-                true,
-            )
+                vector: query_vec.clone(),
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &["database".to_string()],
+                query_text: None,
+                exact: true,
+            })
             .await
             .unwrap();
         let mock_outcome = mock
-            .search_with_domain(
+            .search_with_domain(crate::traits::DomainSearchRequest {
                 namespace,
-                query_vec.clone(),
-                10,
-                false,
-                false,
-                &["database".to_string()],
-                None,
-                true,
-            )
+                vector: query_vec.clone(),
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &["database".to_string()],
+                query_text: None,
+                exact: true,
+            })
             .await
             .unwrap();
 
@@ -41804,29 +43439,29 @@ eurostrata\src\daemon.rs",
 
         // Case B: key set matches nothing → soft fallback → mode Vector, all rows returned
         let real_outcome = real
-            .search_with_domain(
+            .search_with_domain(crate::traits::DomainSearchRequest {
                 namespace,
-                query_vec.clone(),
-                10,
-                false,
-                false,
-                &["nonexistent".to_string()],
-                None,
-                true,
-            )
+                vector: query_vec.clone(),
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &["nonexistent".to_string()],
+                query_text: None,
+                exact: true,
+            })
             .await
             .unwrap();
         let mock_outcome = mock
-            .search_with_domain(
+            .search_with_domain(crate::traits::DomainSearchRequest {
                 namespace,
-                query_vec.clone(),
-                10,
-                false,
-                false,
-                &["nonexistent".to_string()],
-                None,
-                true,
-            )
+                vector: query_vec.clone(),
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &["nonexistent".to_string()],
+                query_text: None,
+                exact: true,
+            })
             .await
             .unwrap();
 
@@ -41845,29 +43480,29 @@ eurostrata\src\daemon.rs",
 
         // Case C: legacy free-text domain matches normalized slug at comparison time
         let real_outcome = real
-            .search_with_domain(
+            .search_with_domain(crate::traits::DomainSearchRequest {
                 namespace,
-                query_vec.clone(),
-                10,
-                false,
-                false,
-                &["database-access".to_string()],
-                None,
-                true,
-            )
+                vector: query_vec.clone(),
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &["database-access".to_string()],
+                query_text: None,
+                exact: true,
+            })
             .await
             .unwrap();
         let mock_outcome = mock
-            .search_with_domain(
+            .search_with_domain(crate::traits::DomainSearchRequest {
                 namespace,
-                query_vec.clone(),
-                10,
-                false,
-                false,
-                &["database-access".to_string()],
-                None,
-                true,
-            )
+                vector: query_vec.clone(),
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &["database-access".to_string()],
+                query_text: None,
+                exact: true,
+            })
             .await
             .unwrap();
 
@@ -41885,20 +43520,29 @@ eurostrata\src\daemon.rs",
 
         // Case D: no filter (empty key set) → mode Vector, all rows returned
         let real_outcome = real
-            .search_with_domain(
+            .search_with_domain(crate::traits::DomainSearchRequest {
                 namespace,
-                query_vec.clone(),
-                10,
-                false,
-                false,
-                &[],
-                None,
-                true,
-            )
+                vector: query_vec.clone(),
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                query_text: None,
+                exact: true,
+            })
             .await
             .unwrap();
         let mock_outcome = mock
-            .search_with_domain(namespace, query_vec, 10, false, false, &[], None, true)
+            .search_with_domain(crate::traits::DomainSearchRequest {
+                namespace,
+                vector: query_vec,
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                query_text: None,
+                exact: true,
+            })
             .await
             .unwrap();
 
@@ -41941,16 +43585,16 @@ eurostrata\src\daemon.rs",
 
         // Empty-key branch (domains = &[]): limit = 1 should return exactly 1 row
         let outcome = mock
-            .search_with_domain(
+            .search_with_domain(crate::traits::DomainSearchRequest {
                 namespace,
-                query_vec.clone(),
-                1,
-                false,
-                false,
-                &[],
-                None,
-                true,
-            )
+                vector: query_vec.clone(),
+                limit: 1,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                query_text: None,
+                exact: true,
+            })
             .await
             .unwrap();
         assert_eq!(outcome.mode, DomainMatchMode::Vector);
@@ -41963,16 +43607,16 @@ eurostrata\src\daemon.rs",
         // Filtered branch (domains = &["database"]): limit = 1 should return exactly 1 matching row
         // We seeded TWO "database" rows, so truncation must happen.
         let outcome = mock
-            .search_with_domain(
+            .search_with_domain(crate::traits::DomainSearchRequest {
                 namespace,
-                query_vec,
-                1,
-                false,
-                false,
-                &["database".to_string()],
-                None,
-                true,
-            )
+                vector: query_vec,
+                limit: 1,
+                include_tasks: false,
+                include_archived: false,
+                domains: &["database".to_string()],
+                query_text: None,
+                exact: true,
+            })
             .await
             .unwrap();
         assert_eq!(outcome.mode, DomainMatchMode::Domain);
@@ -42361,7 +44005,6 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn refresh_ontology_keeps_the_cached_index_when_the_store_is_busy() {
         let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
         let dir = std::env::temp_dir().join(format!("ns-ontology-busy-{}", uuid::Uuid::new_v4()));
@@ -42406,6 +44049,69 @@ eurostrata\src\daemon.rs",
         assert!(
             idx.expand_domain("auth").contains(&"tls".to_string()),
             "a busy refresh must keep the seeded domain tree"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_ontology_keeps_cached_index_on_ambiguous_registry_rows() {
+        let dir = std::env::temp_dir().join(format!("ns-ontology-ambig-{}", uuid::Uuid::new_v4()));
+        let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        store.init("probe").await.expect("create the schema");
+
+        let entries = vec![
+            serde_json::json!({"slug":"auth","parent":null,"aliases":["authentication"],"concept_iri":null}),
+            serde_json::json!({"slug":"tls","parent":"auth","aliases":["ssl"],"concept_iri":null}),
+        ];
+        let registry_id = crate::registry::registry_row_id("probe");
+        let payload = MemoryPayload {
+            content: crate::registry::registry_content("probe"),
+            user_id: "system".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: crate::registry::registry_metadata_v2(&entries),
+        };
+        store
+            .upsert(
+                "probe",
+                &registry_id,
+                vec![1.1, 0.0, 0.0, 0.0],
+                payload.clone(),
+            )
+            .await
+            .unwrap();
+        store.refresh_ontology("probe").await;
+        assert_eq!(
+            store.get_ontology("probe").canonical_slug("authentication"),
+            Some("auth".to_string()),
+            "the successful refresh seeds the cache"
+        );
+
+        // Introduce ambiguity: two marked noncanonical registry rows and no qualifying canonical.
+        let mut bad = payload.clone();
+        bad.metadata = crate::registry::registry_metadata(&["auth".to_string()]);
+        store
+            .upsert("probe", "z-reg-row", vec![1.1, 0.0, 0.0, 0.0], bad.clone())
+            .await
+            .unwrap();
+        store
+            .upsert("probe", "a-reg-row", vec![1.1, 0.0, 0.0, 0.0], bad)
+            .await
+            .unwrap();
+        // Remove canonical so selector sees ambiguous marked rows.
+        delete_row_raw(&store, "probe", &registry_id).await;
+
+        store.refresh_ontology("probe").await;
+        let idx = store.get_ontology("probe");
+        assert_eq!(
+            idx.canonical_slug("authentication"),
+            Some("auth".to_string()),
+            "ambiguous registry rows must keep the last good index"
+        );
+        assert!(
+            idx.expand_domain("auth").contains(&"tls".to_string()),
+            "ambiguous registry rows must keep the seeded domain tree"
         );
     }
 
@@ -42479,16 +44185,16 @@ eurostrata\src\daemon.rs",
             ),
         ] {
             let outcome = store
-                .search_with_domain(
-                    "probe",
-                    vec![0.9, 0.0, 0.0, 0.0],
-                    5,
-                    false,
-                    false,
-                    &[],
-                    Some(query),
-                    true,
-                )
+                .search_with_domain(crate::traits::DomainSearchRequest {
+                    namespace: "probe",
+                    vector: vec![0.9, 0.0, 0.0, 0.0],
+                    limit: 5,
+                    include_tasks: false,
+                    include_archived: false,
+                    domains: &[],
+                    query_text: Some(query),
+                    exact: true,
+                })
                 .await
                 .unwrap();
             let hit = outcome
@@ -42504,7 +44210,16 @@ eurostrata\src\daemon.rs",
             assert!(crate::traits::is_direct_match(&hit.evidence));
 
             let lex = store
-                .search_lexical("probe", query.trim(), 5, false, false, &[], "admin", 1)
+                .search_lexical(crate::traits::LexicalSearchRequest {
+                    namespace: "probe",
+                    query: query.trim(),
+                    limit: 5,
+                    include_tasks: false,
+                    include_archived: false,
+                    domains: &[],
+                    principal: "admin",
+                    fuzzy_max_distance: 1,
+                })
                 .await
                 .unwrap();
             assert!(
@@ -42516,16 +44231,16 @@ eurostrata\src\daemon.rs",
 
         // Negative probe: non-existent identifier should not get an exact-name 0.0 score
         let neg = store
-            .search_with_domain(
-                "probe",
-                vec![0.9, 0.0, 0.0, 0.0],
-                5,
-                false,
-                false,
-                &[],
-                Some("NON_EXISTENT_SYMBOL_XYZ_999"),
-                true,
-            )
+            .search_with_domain(crate::traits::DomainSearchRequest {
+                namespace: "probe",
+                vector: vec![0.9, 0.0, 0.0, 0.0],
+                limit: 5,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                query_text: Some("NON_EXISTENT_SYMBOL_XYZ_999"),
+                exact: true,
+            })
             .await
             .unwrap();
         assert!(neg.results.iter().all(|r| r.score > 0.0));
@@ -43909,7 +45624,7 @@ eurostrata\src\daemon.rs",
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn store_state_sidecar_records_pristine_then_flips_on_first_upsert() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("flip", "BGESmallENV15");
         let store = LadybugStore::for_testing(&fx.db, 4)
@@ -43955,7 +45670,7 @@ eurostrata\src\daemon.rs",
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn store_state_failed_upsert_does_not_flip() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("failed-upsert", "BGESmallENV15");
         let store = LadybugStore::for_testing(&fx.db, 4)
@@ -44001,7 +45716,7 @@ eurostrata\src\daemon.rs",
         // held turn deadlocks the upsert before its write task exists,
         // and a write still queued when its deadline fires is dropped
         // with the timed future, never committed.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("flip-timeout", "BGESmallENV15");
         let store = LadybugStore::for_testing(&fx.db, 4)
@@ -44080,7 +45795,7 @@ eurostrata\src\daemon.rs",
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn store_state_has_data_is_monotonic_across_delete_and_reinit() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("monotonic", "BGESmallENV15");
         let store = LadybugStore::for_testing(&fx.db, 4)
@@ -44128,7 +45843,7 @@ eurostrata\src\daemon.rs",
         // first, which is where config-keyed adoption disarmed this
         // guard; that path is covered by
         // store_state_same_instance_reinit_after_pick_does_not_adopt_and_upsert_refuses.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("race", "BGESmallENV15");
         let store = LadybugStore::for_testing(&fx.db, 4)
@@ -44174,7 +45889,7 @@ eurostrata\src\daemon.rs",
         // recorded descriptor to the picked model, disarming the guard
         // for the write that followed. Serving-keyed adoption must
         // leave the record untouched, and the write must refuse.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("reinit-after-pick", "BGESmallENV15");
         let store = LadybugStore::for_testing(&fx.db, 4)
@@ -44251,7 +45966,7 @@ eurostrata\src\daemon.rs",
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn store_state_post_pick_instance_adopts_serving_descriptor_and_first_write_passes() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("reopen-new-model", "BGESmallENV15");
         let store = LadybugStore::for_testing(&fx.db, 4)
@@ -44307,7 +46022,7 @@ eurostrata\src\daemon.rs",
 
     #[test]
     fn configured_descriptor_for_remote_entry_matches_remote_serving_shape() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock_blocking();
         let previous = without_model_env();
         let fx = store_state_fixture("remote-configured", "BGESmallENV15");
         write_remote_embedders_config(&fx.config_dir, Some("RemoteModel"));
@@ -44347,7 +46062,7 @@ eurostrata\src\daemon.rs",
 
     #[test]
     fn configured_descriptor_resolves_unrecognized_name_to_the_serving_name() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock_blocking();
         let previous = without_model_env();
         let fx = store_state_fixture("unrecognized-config", "UnrecognizedModel");
         let store = LadybugStore::for_testing(&fx.db, 4)
@@ -44369,7 +46084,7 @@ eurostrata\src\daemon.rs",
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn unrecognized_configured_name_records_fresh_store_and_accepts_first_write() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("unrecognized-fresh", "UnrecognizedModel");
         let serving = serving_descriptor_dims(crate::embed::FALLBACK_LOCAL_MODEL_NAME, 4);
@@ -44403,7 +46118,7 @@ eurostrata\src\daemon.rs",
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn pristine_record_under_unrecognized_name_is_adopted_by_fallback_server() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("unrecognized-pristine", "UnrecognizedModel");
         crate::model_choice::write_store_state_identity(
@@ -44443,7 +46158,7 @@ eurostrata\src\daemon.rs",
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn remote_switch_on_pristine_store_adopts_and_first_write_passes() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("remote-switch", "BGESmallENV15");
         let store = LadybugStore::for_testing(&fx.db, 4)
@@ -44513,7 +46228,7 @@ eurostrata\src\daemon.rs",
         // the configured model — and the record must be that descriptor
         // verbatim, never the "local-fastembed" placeholder the
         // in-memory registry records.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("provenance", "MultilingualE5Small");
         let store = LadybugStore::for_testing(&fx.db, 4)
@@ -44532,7 +46247,7 @@ eurostrata\src\daemon.rs",
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn store_state_non_serving_open_never_adopts() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("non-serving", "BGESmallENV15");
         let store = LadybugStore::for_testing(&fx.db, 4)
@@ -44585,7 +46300,7 @@ eurostrata\src\daemon.rs",
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn store_state_serving_config_mismatch_at_open_does_not_adopt() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("mismatch-at-open", "BGESmallENV15");
         let store = LadybugStore::for_testing(&fx.db, 4)
@@ -44638,7 +46353,7 @@ eurostrata\src\daemon.rs",
         // state built on disk by a serving instance, then faced by a
         // second instance whose upsert — with no intervening init —
         // must refuse. The guard never rewrites the record.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let cases: [(&str, &str, &str, &str); 3] = [
             // A process serving the old model after a pick landed.
@@ -44727,7 +46442,7 @@ eurostrata\src\daemon.rs",
         // The setup pair at its real
         // width. FP32 and Q are both 768, so only an identity check —
         // never the width backstop — can refuse this switch.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fp32_dims = crate::embed::default_acceptable_embedders()
             .iter()
@@ -44805,7 +46520,7 @@ eurostrata\src\daemon.rs",
     #[allow(clippy::await_holding_lock)]
     async fn data_bearing_reopen_under_recorded_model_succeeds() {
         // The refusal must not fire on the legitimate path.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = data_bearing_store_fixture("a5-legit-reopen").await;
         let store = LadybugStore::for_testing(&fx.db, 4)
@@ -44841,7 +46556,7 @@ eurostrata\src\daemon.rs",
         // The identity refusal precedes the width backstop — a
         // different-width switch reports the identity error, not an
         // engine/FLOAT error.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = data_bearing_store_fixture("a5-width-switch").await;
         write_embedders_config(&fx.config_dir, "GTEBaseENV15");
@@ -44872,7 +46587,7 @@ eurostrata\src\daemon.rs",
         // descriptor against the remote record and lock the owner out;
         // the serving-keyed check accepts the identical remote S, and
         // the unbound (backup-shaped) open.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("a5-remote-record", "BGESmallENV15");
         let blank = LadybugStore::for_testing(&fx.db, 4)
@@ -44924,7 +46639,7 @@ eurostrata\src\daemon.rs",
         // The S == None allow-list under a changed config —
         // backup (construct, no init, export) and direct_report (init,
         // no serving descriptor) both succeed and never move R.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = data_bearing_store_fixture("a5-unbound-opens").await;
         let sidecar_before = sidecar_identity(&fx.db);
@@ -44970,7 +46685,7 @@ eurostrata\src\daemon.rs",
         // under a mismatched serving descriptor; an unbound upsert of
         // a vector read back from the store itself (NormalizeMetadata's
         // shape) succeeds under a changed config.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = data_bearing_store_fixture("a5-initless-paths").await;
 
@@ -44995,16 +46710,16 @@ eurostrata\src\daemon.rs",
             .with_embed_config_dir(&fx.config_dir)
             .with_serving_descriptor(Some(serving_descriptor_for("GTEBaseENV15")));
         let err = chat
-            .search_with_domain(
-                "probe",
-                vec![0.1, 0.2, 0.3, 0.4],
-                5,
-                false,
-                false,
-                &[],
-                None,
-                true,
-            )
+            .search_with_domain(crate::traits::DomainSearchRequest {
+                namespace: "probe",
+                vector: vec![0.1, 0.2, 0.3, 0.4],
+                limit: 5,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                query_text: None,
+                exact: true,
+            })
             .await
             .expect_err("an init-less vector search under a different model must refuse");
         assert!(embedding_identity_refusal_message(&err).is_some(), "{err}");
@@ -45031,7 +46746,7 @@ eurostrata\src\daemon.rs",
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn unparseable_sidecar_refuses_init_and_is_not_reclassified() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("unparseable-init", "BGESmallENV15");
         // A valid pristine sidecar exists before the store is built;
@@ -45079,7 +46794,7 @@ eurostrata\src\daemon.rs",
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn wrong_version_sidecar_refuses_init_and_is_not_stamped_over() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         // The fixture's sidecar is created by a prior, dropped
         // instance; the test store below never inits before the
@@ -45126,7 +46841,7 @@ eurostrata\src\daemon.rs",
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn unparseable_sidecar_refuses_upsert_without_init() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = data_bearing_store_fixture("unparseable-upsert").await;
         // No serving descriptor and never init'ed: the unbound
@@ -45196,7 +46911,7 @@ eurostrata\src\daemon.rs",
     async fn registry_records_serving_descriptor_when_bound() {
         // A bound init records S in the registry — S verifies,
         // the legacy placeholder does not.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("a5-registry-serving", "BGESmallENV15");
         let store = LadybugStore::for_testing(&fx.db, 4)
@@ -45227,7 +46942,7 @@ eurostrata\src\daemon.rs",
         // An unbound init of a recorded store seeds the
         // registry from R — R verifies, the (changed) configured
         // descriptor does not.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = data_bearing_store_fixture("a5-registry-recorded").await;
         write_embedders_config(&fx.config_dir, "GTEBaseENV15");
@@ -45264,7 +46979,7 @@ eurostrata\src\daemon.rs",
         // With NEUROSTRATA_MODEL unset, the placeholder the old
         // init recorded ("local-fastembed") must not verify after a
         // bound init of a feature-created store.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("a5-registry-no-placeholder", "BGESmallENV15");
         let store = LadybugStore::for_testing(&fx.db, 4)
@@ -45290,7 +47005,7 @@ eurostrata\src\daemon.rs",
         // sidecar ever written) opens, writes, and searches under a
         // changed config exactly as it did before the feature — and
         // no sidecar is backfilled, at open or at first write.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("a5-locked-unknown", "BGESmallENV15");
         let creator = LadybugStore::for_testing(&fx.db, 4)
@@ -45340,7 +47055,7 @@ eurostrata\src\daemon.rs",
         // The width backstop is unchanged for pre-sidecar
         // stores — a different width fails at vector use with the
         // engine's error, never with the identity refusal.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("a5-locked-unknown-width", "BGESmallENV15");
         let creator = LadybugStore::for_testing(&fx.db, 4)
@@ -45425,7 +47140,7 @@ eurostrata\src\daemon.rs",
         assert!(!OpenProvenance::UnverifiedWalReplay.is_verified());
         assert!(!OpenProvenance::DiscardedUnreadableWal.is_verified());
 
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("open-provenance-normal", "BGESmallENV15");
         let store = LadybugStore::for_testing(&fx.db, 4)
@@ -45571,7 +47286,7 @@ eurostrata\src\daemon.rs",
         // unrecorded for the life of the instance. The fast path
         // now retries the upgrade when serving is bound, matches
         // the configuration, and the open is verified.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("fastpath-retry-latched", "BGESmallENV15");
 
@@ -45833,7 +47548,7 @@ eurostrata\src\daemon.rs",
         // a LockedUnknown store, serving == configured, with a row
         // now landed in the window — and invoke the stamp step
         // directly, exactly as init does.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("cond3-stamp-reattest", "BGESmallENV15");
 
@@ -45933,7 +47648,7 @@ eurostrata\src\daemon.rs",
         //     pre-fix shape: attest in the turn, stamp after the
         //     `.await` from a parked flag) fails the empty-store leg,
         //     because the unit then leaves the store unstamped.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
 
         // Row leg: the state the window produces — LockedUnknown,
@@ -46051,7 +47766,7 @@ eurostrata\src\daemon.rs",
         // Both orders are sound, so the invariant below — never a
         // pristine record over a landed row — holds deterministically
         // with the stamp inside the turn.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("p1-stamp-window", "BGESmallENV15");
         let creator = LadybugStore::for_testing(&fx.db, 4)
@@ -46317,7 +48032,7 @@ eurostrata\src\daemon.rs",
         // it is the arm upstream issue #69 measured recovering 0 of 6
         // records. The checksum-mismatch and WAL-discard arms set the
         // same recovery flag in `with_system_config`.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("cond1-recovery-wal-rows", "BGESmallENV15");
 
@@ -46392,7 +48107,7 @@ eurostrata\src\daemon.rs",
         // LockedUnknown. That is intended conservatism: a recovery
         // open cannot distinguish this store from one whose WAL-only
         // rows it failed to recover, so neither may be upgraded.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("cond1-recovery-empty", "BGESmallENV15");
         let creator = LadybugStore::for_testing(&fx.db, 8)
@@ -46561,7 +48276,7 @@ eurostrata\src\daemon.rs",
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn first_data_write_preserves_health_recorded_after_the_cache_loaded() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("a5-flip-health", "BGESmallENV15");
         // The sidecar a previous process left behind: pristine identity plus
@@ -48607,7 +50322,7 @@ eurostrata\src\daemon.rs",
         // `maintain_store_state` (which would rewrite the sidecar
         // descriptor to the serving descriptor on the sole basis
         // of the sidecar's has_data=false claim).
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("cond1-recovery-pristine", "BGESmallENV15");
         std::fs::write(
@@ -48710,7 +50425,7 @@ eurostrata\src\daemon.rs",
         // the physical FLOAT column to the serving width (the engine
         // attests the table is empty) before the descriptor is
         // adopted, so the first write under the pick lands.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("fwidth-reconcile", "NomicEmbedTextV15");
         std::fs::write(
@@ -48779,7 +50494,7 @@ eurostrata\src\daemon.rs",
         // must refuse the mismatched open with a truthful error and
         // leave the store byte-untouched — never alter a table the
         // engine attests is not empty.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("fwidth-stale-label", "BGESmallENV15");
         std::fs::write(
@@ -48871,7 +50586,7 @@ eurostrata\src\daemon.rs",
         // The fallback binding setter — a store constructed
         // unbound refuses after being bound to a different model, and
         // passes after being bound to the recorded one.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = data_bearing_store_fixture("a5-setter").await;
 
@@ -48890,16 +50605,16 @@ eurostrata\src\daemon.rs",
             .expect_err("a post-construction binding keys the write check");
         assert!(embedding_identity_refusal_message(&err).is_some(), "{err}");
         let err = store
-            .search_with_domain(
-                "probe",
-                vec![0.1, 0.2, 0.3, 0.4],
-                5,
-                false,
-                false,
-                &[],
-                None,
-                true,
-            )
+            .search_with_domain(crate::traits::DomainSearchRequest {
+                namespace: "probe",
+                vector: vec![0.1, 0.2, 0.3, 0.4],
+                limit: 5,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                query_text: None,
+                exact: true,
+            })
             .await
             .expect_err("a post-construction binding keys the search check");
         assert!(embedding_identity_refusal_message(&err).is_some(), "{err}");
@@ -48944,7 +50659,7 @@ eurostrata\src\daemon.rs",
         // the write committed FP32 vectors and the flip recorded FP32
         // as the data-bearing identity, after which the restart under
         // the chosen Q model refused to open the store at all.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let dims = 768;
         let fx = store_state_fixture("t5-q-pick-during-first-start", "NomicEmbedTextV15Q");
@@ -49042,7 +50757,7 @@ eurostrata\src\daemon.rs",
         // sound — when serving == configured, the serving descriptor
         // (the model that produced the vectors) is what the flip
         // records.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("a5-flip-prefers-serving", "BGESmallENV15");
         let store = LadybugStore::for_testing(&fx.db, 4)
@@ -49120,7 +50835,7 @@ eurostrata\src\daemon.rs",
         // (serving bound, serving == configured) on the still-empty
         // store records the pristine identity, and the store is
         // enforceable afterwards exactly like a Recorded store.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("t4-direct-report-first", "BGESmallENV15");
 
@@ -49204,7 +50919,7 @@ eurostrata\src\daemon.rs",
         // to end: the restart records the pristine identity under
         // the chosen model, and writes are accepted and recorded
         // under that identity.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = store_state_fixture("t4-refused-write-restart", "GTEBaseENV15");
 
@@ -49296,7 +51011,7 @@ eurostrata\src\daemon.rs",
         // LockedUnknown, outside the identity refusal's protection.
         // The round trip must preserve Recorded{has_data, R}, and the
         // identity refusal must still fire on the restored store.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = data_bearing_store_fixture("a5-backup-round-trip").await;
         let opener = LadybugStore::for_testing(&fx.db, 4)
@@ -49378,7 +51093,7 @@ eurostrata\src\daemon.rs",
         // into the new checksums, and restored as the wrong identity.
         // Reusing a snapshot directory for a pre-sidecar store must
         // leave a snapshot that carries no sidecar at all.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = without_model_env();
         let fx = data_bearing_store_fixture("t5-reuse-recorded").await;
         let out = fx.root.join("snapshot");
@@ -49575,13 +51290,34 @@ eurostrata\src\daemon.rs",
         // invalidate a loaded in-memory partition and an open Tantivy index.
         let warm_id = crate::parser::ingest::generation_scoped_id("gen", first, "src/a.rs");
         let warm_inhouse = store
-            .search_lexical("gen", "lexgenneedle", 10, false, false, &[], "admin", 0)
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "gen",
+                query: "lexgenneedle",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
             .await
             .unwrap()
             .results;
         assert_eq!(result_ids(&warm_inhouse), vec![warm_id.clone()]);
         let warm_tantivy = store
-            .search_tantivy_lexical("gen", "lexgenneedle", 10, false, false, &[], "admin")
+            .search_tantivy_lexical(
+                "gen",
+                "lexgenneedle",
+                10,
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: "admin",
+                },
+            )
             .await
             .unwrap()
             .results;
@@ -49598,7 +51334,16 @@ eurostrata\src\daemon.rs",
         let expected = crate::parser::ingest::generation_scoped_id("gen", second, "src/a.rs");
 
         let inhouse = store
-            .search_lexical("gen", "lexgenneedle", 10, false, false, &[], "admin", 0)
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "gen",
+                query: "lexgenneedle",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
             .await
             .unwrap()
             .results;
@@ -49609,7 +51354,19 @@ eurostrata\src\daemon.rs",
         );
 
         let tantivy = store
-            .search_tantivy_lexical("gen", "lexgenneedle", 10, false, false, &[], "admin")
+            .search_tantivy_lexical(
+                "gen",
+                "lexgenneedle",
+                10,
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: "admin",
+                },
+            )
             .await
             .unwrap()
             .results;
@@ -49638,13 +51395,34 @@ eurostrata\src\daemon.rs",
         .await;
         // Load generation 1 into both caches before it is superseded.
         let warm = store
-            .search_tantivy_lexical("gen", "gonefileneedle", 10, false, false, &[], "admin")
+            .search_tantivy_lexical(
+                "gen",
+                "gonefileneedle",
+                10,
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: "admin",
+                },
+            )
             .await
             .unwrap()
             .results;
         assert_eq!(warm.len(), 1, "fixture generation 1 must contain the file");
         let warm_inhouse = store
-            .search_lexical("gen", "gonefileneedle", 10, false, false, &[], "admin", 0)
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "gen",
+                query: "gonefileneedle",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
             .await
             .unwrap()
             .results;
@@ -49659,7 +51437,16 @@ eurostrata\src\daemon.rs",
         .await;
 
         let inhouse_gone = store
-            .search_lexical("gen", "gonefileneedle", 10, false, false, &[], "admin", 0)
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "gen",
+                query: "gonefileneedle",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
             .await
             .unwrap()
             .results;
@@ -49669,7 +51456,19 @@ eurostrata\src\daemon.rs",
             result_ids(&inhouse_gone)
         );
         let tantivy_gone = store
-            .search_tantivy_lexical("gen", "gonefileneedle", 10, false, false, &[], "admin")
+            .search_tantivy_lexical(
+                "gen",
+                "gonefileneedle",
+                10,
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: "admin",
+                },
+            )
             .await
             .unwrap()
             .results;
@@ -49681,7 +51480,19 @@ eurostrata\src\daemon.rs",
 
         let expected = crate::parser::ingest::generation_scoped_id("gen", second, "src/kept.rs");
         let kept = store
-            .search_tantivy_lexical("gen", "keptfileneedle", 10, false, false, &[], "admin")
+            .search_tantivy_lexical(
+                "gen",
+                "keptfileneedle",
+                10,
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: "admin",
+                },
+            )
             .await
             .unwrap()
             .results;
@@ -49709,22 +51520,34 @@ eurostrata\src\daemon.rs",
         .await;
         // Load both caches on the generation that still carries the row.
         let warm = store
-            .search_lexical(
-                "gen",
-                "leakedsecretneedle",
-                10,
-                false,
-                false,
-                &[],
-                "admin",
-                0,
-            )
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "gen",
+                query: "leakedsecretneedle",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
             .await
             .unwrap()
             .results;
         assert_eq!(warm.len(), 1, "fixture generation 1 must carry the row");
         let warm_tantivy = store
-            .search_tantivy_lexical("gen", "leakedsecretneedle", 10, false, false, &[], "admin")
+            .search_tantivy_lexical(
+                "gen",
+                "leakedsecretneedle",
+                10,
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: "admin",
+                },
+            )
             .await
             .unwrap()
             .results;
@@ -49740,16 +51563,16 @@ eurostrata\src\daemon.rs",
         .await;
 
         let inhouse = store
-            .search_lexical(
-                "gen",
-                "leakedsecretneedle",
-                10,
-                false,
-                false,
-                &[],
-                "admin",
-                0,
-            )
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "gen",
+                query: "leakedsecretneedle",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
             .await
             .unwrap()
             .results;
@@ -49759,7 +51582,19 @@ eurostrata\src\daemon.rs",
             result_ids(&inhouse)
         );
         let tantivy = store
-            .search_tantivy_lexical("gen", "leakedsecretneedle", 10, false, false, &[], "admin")
+            .search_tantivy_lexical(
+                "gen",
+                "leakedsecretneedle",
+                10,
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: "admin",
+                },
+            )
             .await
             .unwrap()
             .results;
@@ -49790,13 +51625,34 @@ eurostrata\src\daemon.rs",
             .unwrap();
 
         let inhouse = store
-            .search_lexical("gen", "nopointerneedle", 10, false, false, &[], "admin", 0)
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "gen",
+                query: "nopointerneedle",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
             .await
             .unwrap()
             .results;
         assert_eq!(result_ids(&inhouse), vec![id.clone()]);
         let tantivy = store
-            .search_tantivy_lexical("gen", "nopointerneedle", 10, false, false, &[], "admin")
+            .search_tantivy_lexical(
+                "gen",
+                "nopointerneedle",
+                10,
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: "admin",
+                },
+            )
             .await
             .unwrap()
             .results;
@@ -49826,16 +51682,16 @@ eurostrata\src\daemon.rs",
         .await;
         let active_id = crate::parser::ingest::generation_scoped_id("gen", first, "src/active.rs");
         let warm = store
-            .search_lexical(
-                "gen",
-                "stagedstarveneedle",
-                1,
-                false,
-                false,
-                &[],
-                "admin",
-                0,
-            )
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "gen",
+                query: "stagedstarveneedle",
+                limit: 1,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
             .await
             .unwrap()
             .results;
@@ -49864,16 +51720,16 @@ eurostrata\src\daemon.rs",
         }
 
         let inhouse = store
-            .search_lexical(
-                "gen",
-                "stagedstarveneedle",
-                1,
-                false,
-                false,
-                &[],
-                "admin",
-                0,
-            )
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "gen",
+                query: "stagedstarveneedle",
+                limit: 1,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
             .await
             .unwrap()
             .results;
@@ -49883,7 +51739,19 @@ eurostrata\src\daemon.rs",
             "unpublished staged rows must not consume the in-house page"
         );
         let tantivy = store
-            .search_tantivy_lexical("gen", "stagedstarveneedle", 1, false, false, &[], "admin")
+            .search_tantivy_lexical(
+                "gen",
+                "stagedstarveneedle",
+                1,
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: "admin",
+                },
+            )
             .await
             .unwrap()
             .results;
@@ -49912,7 +51780,16 @@ eurostrata\src\daemon.rs",
         let id = crate::parser::ingest::generation_scoped_id("gen", generation, "src/a.rs");
 
         let warm = store
-            .search_lexical("gen", "archiveneedle", 10, false, false, &[], "admin", 0)
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "gen",
+                query: "archiveneedle",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
             .await
             .unwrap()
             .results;
@@ -49933,7 +51810,16 @@ eurostrata\src\daemon.rs",
             .unwrap();
 
         let live = store
-            .search_lexical("gen", "archiveneedle", 10, false, false, &[], "admin", 0)
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "gen",
+                query: "archiveneedle",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
             .await
             .unwrap()
             .results;
@@ -49943,7 +51829,16 @@ eurostrata\src\daemon.rs",
             result_ids(&live)
         );
         let archived = store
-            .search_lexical("gen", "archiveneedle", 10, false, true, &[], "admin", 0)
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "gen",
+                query: "archiveneedle",
+                limit: 10,
+                include_tasks: false,
+                include_archived: true,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
             .await
             .unwrap()
             .results;
@@ -49954,7 +51849,19 @@ eurostrata\src\daemon.rs",
         );
 
         let tantivy = store
-            .search_tantivy_lexical("gen", "archiveneedle", 10, false, false, &[], "admin")
+            .search_tantivy_lexical(
+                "gen",
+                "archiveneedle",
+                10,
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: "admin",
+                },
+            )
             .await
             .unwrap()
             .results;
@@ -49980,16 +51887,16 @@ eurostrata\src\daemon.rs",
             .unwrap();
 
         let default_page = store
-            .search_lexical(
-                "probe",
-                "intarchivneedle",
-                10,
-                false,
-                false,
-                &[],
-                "admin",
-                0,
-            )
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "intarchivneedle",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
             .await
             .unwrap()
             .results;
@@ -50000,7 +51907,16 @@ eurostrata\src\daemon.rs",
         );
 
         let escape_hatch = store
-            .search_lexical("probe", "intarchivneedle", 10, false, true, &[], "admin", 0)
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "intarchivneedle",
+                limit: 10,
+                include_tasks: false,
+                include_archived: true,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
             .await
             .unwrap()
             .results;
@@ -50067,10 +51983,14 @@ eurostrata\src\daemon.rs",
                 "probe",
                 "backfillneedle",
                 CLEAN,
-                false,
-                false,
-                &[],
-                "tester",
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: "tester",
+                },
             )
             .await
             .unwrap()
@@ -50126,10 +52046,14 @@ eurostrata\src\daemon.rs",
                 "probe",
                 "domainfilterneedle",
                 1,
-                false,
-                false,
-                &["wanted".to_string()],
-                "tester",
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &["wanted".to_string()],
+                    principal: "tester",
+                },
             )
             .await
             .unwrap();
@@ -50176,7 +52100,19 @@ eurostrata\src\daemon.rs",
         *store.tantivy_lexical.write().unwrap() = Some(idx);
 
         let alice = store
-            .search_tantivy_lexical("probe", "aclobjneedle", 10, false, false, &[], "alice")
+            .search_tantivy_lexical(
+                "probe",
+                "aclobjneedle",
+                10,
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: "alice",
+                },
+            )
             .await
             .unwrap()
             .results;
@@ -50188,7 +52124,19 @@ eurostrata\src\daemon.rs",
         );
 
         let bob = store
-            .search_tantivy_lexical("probe", "aclobjneedle", 10, false, false, &[], "bob")
+            .search_tantivy_lexical(
+                "probe",
+                "aclobjneedle",
+                10,
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: "bob",
+                },
+            )
             .await
             .unwrap()
             .results;
@@ -50237,16 +52185,16 @@ eurostrata\src\daemon.rs",
             .unwrap();
 
         let inhouse = store
-            .search_lexical(
-                "legacy",
-                "legacypointerneedle",
-                10,
-                false,
-                false,
-                &[],
-                "admin",
-                0,
-            )
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "legacy",
+                query: "legacypointerneedle",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
             .await
             .unwrap()
             .results;
@@ -50260,10 +52208,14 @@ eurostrata\src\daemon.rs",
                 "legacy",
                 "legacypointerneedle",
                 10,
-                false,
-                false,
-                &[],
-                "admin",
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: "admin",
+                },
             )
             .await
             .unwrap()
@@ -50618,16 +52570,16 @@ eurostrata\src\daemon.rs",
 
         for (principal, expected) in [("alice", 1), ("bob", 1), ("eve", 0)] {
             let inhouse = store
-                .search_lexical(
-                    "probe",
-                    "ownerparityneedle",
-                    10,
-                    false,
-                    false,
-                    &[],
+                .search_lexical(crate::traits::LexicalSearchRequest {
+                    namespace: "probe",
+                    query: "ownerparityneedle",
+                    limit: 10,
+                    include_tasks: false,
+                    include_archived: false,
+                    domains: &[],
                     principal,
-                    0,
-                )
+                    fuzzy_max_distance: 0,
+                })
                 .await
                 .unwrap()
                 .results;
@@ -50636,10 +52588,14 @@ eurostrata\src\daemon.rs",
                     "probe",
                     "ownerparityneedle",
                     10,
-                    false,
-                    false,
-                    &[],
-                    principal,
+                    SearchVisibility {
+                        include_tasks: false,
+                        include_archived: false,
+                    },
+                    CallerScope {
+                        domains: &[],
+                        principal,
+                    },
                 )
                 .await
                 .unwrap()
@@ -51924,7 +53880,16 @@ eurostrata\src\daemon.rs",
             "doctored index doc for class {class} must be matched by the raw query before the backstop can be tested, got: {raw_ids:?}"
         );
         let outcome = store
-            .search_lexical("probe", "corrupttoken", 10, false, false, &[], "bob", 2)
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "corrupttoken",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "bob",
+                fuzzy_max_distance: 2,
+            })
             .await
             .expect("lexical search as bob");
         outcome.results.iter().map(|r| r.id.clone()).collect()
@@ -52030,16 +53995,16 @@ eurostrata\src\daemon.rs",
             "doctored domain index doc must be matched by the raw query, got: {raw_ids:?}"
         );
         let outcome = store
-            .search_lexical(
-                "probe",
-                "domaincorrupttoken",
-                10,
-                false,
-                false,
-                &["beta".to_string()],
-                "admin",
-                2,
-            )
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "domaincorrupttoken",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &["beta".to_string()],
+                principal: "admin",
+                fuzzy_max_distance: 2,
+            })
             .await
             .expect("lexical search as admin");
         assert!(
@@ -52077,7 +54042,16 @@ eurostrata\src\daemon.rs",
             }
         }
         let outcome = store
-            .search_lexical("probe", "overfetchtoken", 2, false, false, &[], "admin", 2)
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "overfetchtoken",
+                limit: 2,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 2,
+            })
             .await
             .expect("lexical search as admin");
         let ids = outcome
@@ -52118,16 +54092,16 @@ eurostrata\src\daemon.rs",
         }
         store.ensure_lexical_loaded("probe").await.unwrap();
         let outcome = store
-            .search_lexical(
-                "probe",
-                "hugelimittoken",
-                usize::MAX,
-                false,
-                false,
-                &[],
-                "admin",
-                2,
-            )
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "hugelimittoken",
+                limit: usize::MAX,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 2,
+            })
             .await
             .expect("an oversized limit must be clamped, not panic");
         assert_eq!(
@@ -52163,16 +54137,16 @@ eurostrata\src\daemon.rs",
             .expect("lexical index lock")
             .upsert(doctored);
         let outcome = store
-            .search_lexical(
-                "probe",
-                "domainfallbacktoken",
-                10,
-                false,
-                false,
-                &["beta".to_string()],
-                "admin",
-                2,
-            )
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "domainfallbacktoken",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &["beta".to_string()],
+                principal: "admin",
+                fuzzy_max_distance: 2,
+            })
             .await
             .expect("lexical search as admin");
         let ids = outcome
@@ -52215,7 +54189,16 @@ eurostrata\src\daemon.rs",
             }
         }
         let outcome = store
-            .search_lexical("probe", "prefixvetotoken", 2, false, false, &[], "admin", 2)
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "prefixvetotoken",
+                limit: 2,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 2,
+            })
             .await
             .expect("lexical search as admin");
         assert!(
@@ -52443,16 +54426,16 @@ eurostrata\src\daemon.rs",
         }
         store.ensure_lexical_loaded("probe").await.unwrap();
         let outcome = store
-            .search_lexical(
-                "probe",
-                "domainmissfallbacktoken",
-                3,
-                false,
-                false,
-                &["beta".to_string()],
-                "admin",
-                2,
-            )
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "domainmissfallbacktoken",
+                limit: 3,
+                include_tasks: false,
+                include_archived: false,
+                domains: &["beta".to_string()],
+                principal: "admin",
+                fuzzy_max_distance: 2,
+            })
             .await
             .expect("lexical search as admin");
         assert_eq!(
@@ -52522,16 +54505,16 @@ eurostrata\src\daemon.rs",
         }
         store.ensure_lexical_loaded("probe").await.unwrap();
         let outcome = store
-            .search_lexical(
-                "probe",
-                "captrunctoken",
-                MAX_LEXICAL_SCAN_ROWS + 4,
-                false,
-                false,
-                &[],
-                "admin",
-                2,
-            )
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "captrunctoken",
+                limit: MAX_LEXICAL_SCAN_ROWS + 4,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 2,
+            })
             .await
             .expect("lexical search as admin");
         assert_eq!(
@@ -52668,7 +54651,19 @@ eurostrata\src\daemon.rs",
         *store.tantivy_lexical.write().unwrap() = Some(idx);
 
         let outcome = store
-            .search_tantivy_lexical("probe", "tantivyshorttoken", 1, false, false, &[], "tester")
+            .search_tantivy_lexical(
+                "probe",
+                "tantivyshorttoken",
+                1,
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: "tester",
+                },
+            )
             .await
             .expect("tantivy lexical search");
         let ids: Vec<String> = outcome.results.iter().map(|r| r.id.clone()).collect();
@@ -52690,10 +54685,14 @@ eurostrata\src\daemon.rs",
                 "probe",
                 "tantivyshorttoken",
                 MAX_LEXICAL_SCAN_ROWS + 1,
-                false,
-                false,
-                &[],
-                "tester",
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: "tester",
+                },
             )
             .await
             .expect("capped tantivy lexical search");
@@ -52991,7 +54990,16 @@ eurostrata\src\daemon.rs",
         }
         store.ensure_lexical_loaded("probe").await.unwrap();
         let outcome = store
-            .search_lexical("probe", "exhausttoken", 300, false, false, &[], "admin", 2)
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "exhausttoken",
+                limit: 300,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 2,
+            })
             .await
             .expect("lexical search");
         assert_eq!(outcome.results.len(), 2);
@@ -53013,12 +55021,18 @@ eurostrata\src\daemon.rs",
             .search_tantivy_lexical_paged(
                 "probe",
                 "huge-offset-row",
-                usize::MAX,
-                2,
-                false,
-                false,
-                &[],
-                "admin",
+                SearchPage {
+                    offset: usize::MAX,
+                    limit: 2,
+                },
+                SearchVisibility {
+                    include_tasks: false,
+                    include_archived: false,
+                },
+                CallerScope {
+                    domains: &[],
+                    principal: "admin",
+                },
                 true,
             )
             .await
@@ -53055,7 +55069,16 @@ eurostrata\src\daemon.rs",
                 .unwrap();
         }
         let bob = store
-            .search_lexical("probe", "quixotic", 3, false, false, &[], "bob", 2)
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "quixotic",
+                limit: 3,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "bob",
+                fuzzy_max_distance: 2,
+            })
             .await
             .expect("lexical search as bob");
         let bob_ids: Vec<String> = bob.results.iter().map(|r| r.id.clone()).collect();
@@ -53134,7 +55157,6 @@ eurostrata\src\daemon.rs",
         }
 
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn store_busy_is_recoverable_in_under_five_seconds() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
@@ -53511,7 +55533,6 @@ eurostrata\src\daemon.rs",
         }
 
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn a_read_behind_a_held_turn_reports_busy_not_empty() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
@@ -53544,7 +55565,6 @@ eurostrata\src\daemon.rs",
         }
 
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn active_generations_behind_a_held_turn_report_busy() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
@@ -53560,7 +55580,6 @@ eurostrata\src\daemon.rs",
         }
 
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn mention_symbol_ids_behind_a_held_turn_report_busy() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
@@ -53576,7 +55595,6 @@ eurostrata\src\daemon.rs",
         }
 
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn shape_warnings_behind_a_held_turn_report_busy() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
@@ -53659,7 +55677,6 @@ eurostrata\src\daemon.rs",
         /// A busy refresh must leave the last good list in place: an empty list
         /// cached here would silently drop every mention the caller checks.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn mention_symbol_ids_keep_their_cache_when_a_refresh_is_busy() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let store = retired_test_store().await;
@@ -53721,7 +55738,6 @@ eurostrata\src\daemon.rs",
         /// `get` is a direct read: behind a held turn it must say busy, never
         /// report the row as absent.
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn get_behind_a_held_turn_reports_busy_not_a_missing_row() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
@@ -53760,7 +55776,6 @@ eurostrata\src\daemon.rs",
         }
 
         #[tokio::test]
-        #[allow(clippy::await_holding_lock)]
         async fn reads_recover_once_the_turn_is_released() {
             let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = fresh_store().await;
@@ -54373,6 +56388,24 @@ mod turn_holder_tests {
         // So do other line breaks, direction marks and a literal backslash.
         let odd = caller("mcp:x", Some("a\u{2028}b\u{202e}c\\n")).expect("a caller");
         assert_eq!(odd.full(), r"mcp:x ns=a\u{2028}b\u{202e}c\\n");
+        // Invisible format/zero-width chars are escaped so they cannot spoof fields.
+        let invis =
+            caller("mcp:x", Some("a\u{200b}b\u{2060}c\u{00a0}d\u{feff}e")).expect("a caller");
+        assert_eq!(
+            invis.full(),
+            r"mcp:x ns=a\u{200b}b\u{2060}c\u{a0}d\u{feff}e"
+        );
+        // Every Default_Ignorable range is covered, including variation selectors,
+        // tag characters, and the supplementary-plane format blocks.
+        let invis_ranges = caller(
+            "mcp:x",
+            Some("a\u{180b}b\u{fe0f}c\u{fff0}d\u{1bca0}e\u{1d173}f\u{e0001}g\u{e0100}h\u{e0fff}"),
+        )
+        .expect("a caller");
+        assert_eq!(
+            invis_ranges.full(),
+            r"mcp:x ns=a\u{180b}b\u{fe0f}c\u{fff0}d\u{1bca0}e\u{1d173}f\u{e0001}g\u{e0100}h\u{e0fff}"
+        );
         let long = caller("mcp:x", Some(&"n".repeat(5_000))).expect("a caller");
         assert_eq!(long.full().chars().count(), MAX_TAG_CHARS + 3);
     }
@@ -54659,7 +56692,6 @@ mod turn_holder_tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_reader_behind_a_held_turn_hears_who_holds_it() {
         let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
         let store = holder_test_store().await;
@@ -56934,9 +58966,7 @@ mod wal_preservation {
     fn preserve_wal_pair_keeps_both_current_copies_with_retention_one() {
         use std::time::{Duration, SystemTime};
 
-        let _env_guard = super::tests::RETENTION_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env_guard = super::tests::RETENTION_ENV_LOCK.blocking_lock();
         let previous = std::env::var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT").ok();
         std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", "1");
 
@@ -57172,10 +59202,417 @@ mod wal_preservation {
     }
 }
 
+/// Store state a catalog write on a caller-owned connection needs.
+///
+/// Detached from `&LadybugStore` so it can be moved into the `'static` write
+/// closures that own the connection: it carries no connection and takes no
+/// write turn.
+#[derive(Clone)]
+pub(crate) struct OntobugCatalogOnConn {
+    dirty: Arc<Dirty>,
+    db: Arc<Database>,
+    local_path: PathBuf,
+}
+
+/// One managed `SchemaEntry` row as the catalog read surface reports it.
+#[derive(Debug, Clone)]
+struct StoredCatalogEntry {
+    graph_iri: String,
+    sha256: String,
+    source_kind: String,
+    source_id: String,
+    projector_version: String,
+}
+
+/// One authoritative managed source the catalog should be projecting.
+struct AuthoritativeCatalogSource {
+    graph: ManagedOntologyGraphId,
+    document: std::result::Result<Vec<u8>, String>,
+    role: ontobug::SchemaRole,
+    options: ontobug::AddOptions,
+}
+
+impl AuthoritativeCatalogSource {
+    fn shacl(graph: ManagedOntologyGraphId, document: Vec<u8>) -> Self {
+        Self {
+            graph,
+            document: Ok(document),
+            role: ontobug::SchemaRole::Shacl,
+            options: ontobug::AddOptions::default(),
+        }
+    }
+}
+
+fn catalog_column_value(row: &[lbug::Value], index: usize) -> String {
+    match row.get(index) {
+        Some(value) => {
+            let text = format!("{value}");
+            if text == "null" {
+                String::new()
+            } else {
+                text
+            }
+        }
+        None => String::new(),
+    }
+}
+
+/// Every registered graph with its stored provenance, in graph order. The
+/// registrations come from the schema catalog itself (a read, never DDL); the
+/// provenance columns are the store-owned fields stamped beside them.
+fn stored_catalog_entries(
+    conn: &Connection<'_>,
+    catalog: &ontobug::Catalog,
+) -> Result<Vec<StoredCatalogEntry>> {
+    let registered = catalog.list_on(conn)?;
+    let mut metadata: HashMap<String, (String, String, String)> = HashMap::new();
+    let rows = conn.query(
+        "MATCH (e:SchemaEntry) RETURN e.graph, e.sourceKind, e.sourceId, e.projectorVersion",
+    )?;
+    for row in rows {
+        let row = row.row_result()?;
+        metadata.insert(
+            catalog_column_value(&row, 0),
+            (
+                catalog_column_value(&row, 1),
+                catalog_column_value(&row, 2),
+                catalog_column_value(&row, 3),
+            ),
+        );
+    }
+    let mut entries = Vec::new();
+    for entry in registered {
+        let graph_iri = match entry.graph {
+            GraphName::NamedNode(node) => node.as_str().to_string(),
+            _ => continue,
+        };
+        let (source_kind, source_id, projector_version) =
+            metadata.remove(&graph_iri).unwrap_or_default();
+        entries.push(StoredCatalogEntry {
+            graph_iri,
+            sha256: entry.sha256.unwrap_or_default(),
+            source_kind,
+            source_id,
+            projector_version,
+        });
+    }
+    entries.sort_by(|a, b| a.graph_iri.cmp(&b.graph_iri));
+    Ok(entries)
+}
+
+/// How many lossless `Statement` rows a managed graph stores. Presence is not
+/// enough: a partial or corrupt projection keeps at least one row, so callers
+/// compare this exact count with the source's expected projected count.
+fn catalog_projection_statement_count(conn: &Connection<'_>, graph_iri: &str) -> Result<usize> {
+    if !table_exists_checked(conn, "Statement")? {
+        return Ok(0);
+    }
+    let token = format!("<{graph_iri}>");
+    let query = format!(
+        "MATCH (a:RdfNode)-[s:Statement]->(b:RdfNode) WHERE s.graph = '{}' RETURN count(*)",
+        escape_ladybug_string(&token)
+    );
+    let mut rows = conn.query(&query)?;
+    let Some(row) = rows.next().map(|row| row.row_result()).transpose()? else {
+        return Ok(0);
+    };
+    Ok(catalog_column_value(&row, 0).parse::<usize>().unwrap_or(0))
+}
+
+/// The authoritative managed sources for one namespace: the shared embedded
+/// manifest, the active registry SHACL row, and every active ontology memory
+/// row. The registry row is located by its metadata mark (canonical id first)
+/// so a relocated row keeps owning its graph. A source that cannot be
+/// projected is returned as an error so callers can report `invalid_source`
+/// (verify) or fail closed (project).
+fn load_authoritative_catalog_sources(
+    conn: &Connection<'_>,
+    namespace: &str,
+) -> Result<Vec<AuthoritativeCatalogSource>> {
+    let mut sources: Vec<AuthoritativeCatalogSource> =
+        crate::store::ontology_catalog::embedded_manifest()
+            .into_iter()
+            .map(|(graph, document)| AuthoritativeCatalogSource::shacl(graph, document))
+            .collect();
+    let now_ts = chrono::Utc::now().timestamp();
+
+    if let Some((registry_id, payload)) = active_registry_row_in_conn(conn, namespace, now_ts)? {
+        match crate::store::ontology_catalog::registry_projection_document(
+            namespace,
+            &registry_id,
+            &payload,
+        ) {
+            Ok(Some((graph, document))) => {
+                sources.push(AuthoritativeCatalogSource::shacl(graph, document));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if let Ok(graph) =
+                    ManagedOntologyGraphId::registry_with_source(namespace, &registry_id)
+                {
+                    sources.push(AuthoritativeCatalogSource {
+                        graph,
+                        document: Err(error.to_string()),
+                        role: ontobug::SchemaRole::Shacl,
+                        options: ontobug::AddOptions::default(),
+                    });
+                }
+            }
+        }
+    }
+
+    let query = format!(
+        "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.memory_type = '{}' RETURN m.id",
+        escape_ladybug_string(namespace),
+        escape_ladybug_string(ONTOLOGY_MEMORY_TYPE)
+    );
+    let rows = conn.query(&query)?;
+    let mut ids = Vec::new();
+    for row in rows {
+        let row = row.row_result()?;
+        ids.push(catalog_column_value(&row, 0));
+    }
+    ids.sort();
+    ids.dedup();
+    for id in ids {
+        let Some(payload) = memory_payload_in_conn(conn, namespace, &id)? else {
+            continue;
+        };
+        if payload.memory_type != ONTOLOGY_MEMORY_TYPE {
+            continue;
+        }
+        let Some((_valid_from, id, payload)) = active_index_row(id, payload, now_ts) else {
+            continue;
+        };
+        match crate::store::ontology_catalog::ontology_projection_document(namespace, &id, &payload)
+        {
+            Ok(Some((graph, document, metadata))) => {
+                sources.push(AuthoritativeCatalogSource {
+                    graph,
+                    document: Ok(document),
+                    role: ontology_projection_role(&metadata),
+                    options: ontology_projection_options(&metadata),
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if let Ok(graph) = ManagedOntologyGraphId::memory(namespace, &id) {
+                    sources.push(AuthoritativeCatalogSource {
+                        graph,
+                        document: Err(error.to_string()),
+                        role: ontobug::SchemaRole::Shacl,
+                        options: ontobug::AddOptions::default(),
+                    });
+                }
+            }
+        }
+    }
+    sources.sort_by(|a, b| a.graph.graph_iri().cmp(b.graph.graph_iri()));
+    Ok(sources)
+}
+
+/// Namespace keys read per discovery page. The batch size is fixed at 256;
+/// keyset pagination means there is no total-row cap.
+const CATALOG_DISCOVERY_PAGE_SIZE: usize = 256;
+
+/// The authoritative sources a startup reconcile should project for one
+/// namespace: the active registry SHACL row and every active ontology memory
+/// row.
+///
+/// Inactive (archived, retired or mesh-conflicting) rows are non-authoritative:
+/// their managed graphs are omitted here and therefore become deterministic
+/// drop targets. A source that exists but cannot be projected fails the
+/// reconcile; it is reported, never destructively dropped.
+fn load_reconcile_authoritative_sources(
+    conn: &Connection<'_>,
+    namespace: &str,
+) -> Result<Vec<AuthoritativeCatalogSource>> {
+    use crate::store::ontology_catalog as catalog_surface;
+    let mut sources = Vec::new();
+    let now_ts = chrono::Utc::now().timestamp();
+
+    // The registry row is authoritative like an ontology row: an archived,
+    // retired or mesh-conflicting registry owns no projection and its managed
+    // graph becomes a drop target. Metadata locates a relocated row's actual
+    // id so its destination graph stays authoritative.
+    if let Some((registry_id, payload)) = active_registry_row_in_conn(conn, namespace, now_ts)? {
+        match catalog_surface::registry_projection_document(namespace, &registry_id, &payload) {
+            Ok(Some((graph, document))) => {
+                sources.push(AuthoritativeCatalogSource::shacl(graph, document));
+            }
+            Ok(None) => {}
+            Err(error) => anyhow::bail!(
+                "cannot reconcile invalid registry SHACL in namespace '{namespace}': {error}"
+            ),
+        }
+    }
+
+    let query = format!(
+        "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.memory_type = '{}' RETURN m.id",
+        escape_ladybug_string(namespace),
+        escape_ladybug_string(ONTOLOGY_MEMORY_TYPE)
+    );
+    let mut ids = Vec::new();
+    for row in conn.query(&query)? {
+        let row = row.row_result()?;
+        ids.push(catalog_column_value(&row, 0));
+    }
+    ids.sort();
+    ids.dedup();
+    for id in ids {
+        let Some(payload) = memory_payload_in_conn(conn, namespace, &id)? else {
+            continue;
+        };
+        if payload.memory_type != ONTOLOGY_MEMORY_TYPE {
+            continue;
+        }
+        if active_index_row(id.clone(), payload.clone(), now_ts).is_none() {
+            continue;
+        }
+        match catalog_surface::ontology_projection_document(namespace, &id, &payload) {
+            Ok(Some((graph, document, metadata))) => sources.push(AuthoritativeCatalogSource {
+                graph,
+                document: Ok(document),
+                role: ontology_projection_role(&metadata),
+                options: ontology_projection_options(&metadata),
+            }),
+            Ok(None) => {}
+            Err(error) => anyhow::bail!(
+                "cannot reconcile invalid ontology source '{id}' in namespace '{namespace}': {error}"
+            ),
+        }
+    }
+    sources.sort_by(|a, b| a.graph.graph_iri().cmp(b.graph.graph_iri()));
+    Ok(sources)
+}
+
+/// One scope's deterministic reconcile inside the caller's transaction.
+///
+/// For every managed graph in scope: skip when source kind, source id,
+/// projector version, SHA-256 and projection presence all match; replace
+/// otherwise; drop a managed graph whose authoritative source was removed or
+/// went inactive. Only managed NeuroStrata graph IRIs owned by this scope are
+/// ever considered, so unmanaged graphs survive untouched.
+fn reconcile_managed_graphs_in_tx(
+    catalog: &ontobug::Catalog,
+    conn: &Connection<'_>,
+    scope: &NamespaceProjectionScope,
+    namespace: &str,
+    embedded_only: bool,
+) -> Result<()> {
+    use crate::store::ontology_catalog as catalog_surface;
+
+    let mut desired: Vec<AuthoritativeCatalogSource> = if embedded_only {
+        catalog_surface::embedded_manifest()
+            .into_iter()
+            .map(|(graph, document)| AuthoritativeCatalogSource::shacl(graph, document))
+            .collect()
+    } else {
+        load_reconcile_authoritative_sources(conn, namespace)?
+    };
+    desired.sort_by(|a, b| a.graph.graph_iri().cmp(b.graph.graph_iri()));
+    // Fail closed on any invalid source before the first mutation: no partial
+    // managed set.
+    for source in &desired {
+        if let Err(error) = &source.document {
+            anyhow::bail!("cannot reconcile {}: {error}", source.graph.graph_iri());
+        }
+    }
+
+    let entries = stored_catalog_entries(conn, catalog)?;
+    let owned: Vec<&StoredCatalogEntry> = entries
+        .iter()
+        .filter(|entry| {
+            ManagedOntologyGraphId::parse(&entry.graph_iri).is_some_and(|graph| {
+                graph.namespace_key() == scope.namespace_key
+                    && if embedded_only {
+                        graph.source_kind()
+                            == catalog_surface::ManagedOntologySourceKind::EmbeddedShacl
+                    } else {
+                        graph.source_kind()
+                            != catalog_surface::ManagedOntologySourceKind::EmbeddedShacl
+                    }
+            })
+        })
+        .collect();
+    let stored: HashMap<&str, &StoredCatalogEntry> = owned
+        .iter()
+        .map(|entry| (entry.graph_iri.as_str(), *entry))
+        .collect();
+
+    let mut desired_iris: BTreeSet<&str> = BTreeSet::new();
+    for source in &desired {
+        let graph_iri = source.graph.graph_iri();
+        desired_iris.insert(graph_iri);
+        let document = source
+            .document
+            .as_ref()
+            .expect("invalid sources were refused above");
+        // The projection is exactly the Statement rows: compare the stored
+        // count with the source's expected projected count. A document with
+        // no triples legitimately expects zero, so it is healthy, not absent.
+        let expected_statements =
+            catalog_surface::projected_statement_count(graph_iri, document)
+                .map_err(|error| anyhow::anyhow!("cannot reconcile {graph_iri}: {error}"))?;
+        let existing = stored.get(graph_iri).copied();
+        let stored_statements = match existing {
+            None => 0,
+            Some(_) => catalog_projection_statement_count(conn, graph_iri)?,
+        };
+        let matching = existing.is_some_and(|entry| {
+            entry.sha256 == catalog_surface::sha256_hex(document)
+                && entry.source_kind == source.graph.source_kind().as_str()
+                && entry.source_id == source.graph.source_id()
+                && entry.projector_version == ontobug::ladybug::PROJECTOR_VERSION
+                && stored_statements == expected_statements
+        });
+        if matching {
+            continue;
+        }
+        if existing.is_some() {
+            drop_managed_ontology_graph_on_conn(catalog, conn, scope, &source.graph)?;
+        }
+        add_managed_ontology_graph_on_conn(
+            catalog,
+            conn,
+            scope,
+            &source.graph,
+            document,
+            source.role,
+            &source.options,
+        )?;
+    }
+
+    for entry in &owned {
+        if desired_iris.contains(entry.graph_iri.as_str()) {
+            continue;
+        }
+        let Some(graph) = ManagedOntologyGraphId::parse(&entry.graph_iri) else {
+            continue;
+        };
+        drop_managed_ontology_graph_on_conn(catalog, conn, scope, &graph)?;
+    }
+    Ok(())
+}
+
 impl LadybugStore {
+    /// Snapshot the store state
+    /// [`Self::with_ontobug_catalog_on_conn`] needs for a caller-owned
+    /// connection.
+    pub(crate) fn ontobug_catalog_on_conn(&self) -> OntobugCatalogOnConn {
+        OntobugCatalogOnConn {
+            dirty: Arc::clone(&self.dirty),
+            db: Arc::clone(&self.db),
+            local_path: self.local_path.clone(),
+        }
+    }
+
     /// Executes `f` against an `ontobug::Catalog` while holding `self.write_lock`
     /// across both schema initialization and the caller's catalog operation.
-    #[cfg(test)]
+    ///
+    /// Only the explicit catalog `project` operator command uses this wrapper:
+    /// ordinary reads use [`Self::ontology_catalog_read`] and ordinary source
+    /// mutations use [`Self::with_ontobug_catalog_on_conn`].
     pub async fn with_ontobug_catalog<F, R>(&self, f: F) -> anyhow::Result<R>
     where
         F: FnOnce(&mut ontobug::Catalog) -> ontobug::Result<R>,
@@ -57197,6 +59634,612 @@ impl LadybugStore {
         let mut catalog = ontobug::Catalog::from_database(self.db.clone(), &self.local_path)
             .map_err(|e| anyhow::anyhow!(e))?;
         f(&mut catalog).map_err(|e| anyhow::anyhow!(e))
+    }
+
+    /// Run catalog work on a connection and transaction the caller already
+    /// owns. No write turn is taken here and no connection is opened: the
+    /// helper only carries the store's database handle, path and dirty flag
+    /// into the caller's existing write callback.
+    pub(crate) fn with_ontobug_catalog_on_conn<T, F>(
+        context: &OntobugCatalogOnConn,
+        conn: &Connection<'_>,
+        scope: &NamespaceProjectionScope,
+        f: F,
+    ) -> anyhow::Result<T>
+    where
+        F: FnOnce(
+            &ontobug::Catalog,
+            &Connection<'_>,
+            &NamespaceProjectionScope,
+        ) -> ontobug::Result<T>,
+    {
+        Self::with_ontobug_catalog_on_conn_inner(
+            Arc::clone(&context.dirty),
+            Arc::clone(&context.db),
+            context.local_path.clone(),
+            conn,
+            scope,
+            f,
+        )
+    }
+
+    /// The body of [`Self::with_ontobug_catalog_on_conn`], taking the pieces a
+    /// `'static` write closure can capture instead of `&self`.
+    fn with_ontobug_catalog_on_conn_inner<T, F>(
+        dirty: Arc<Dirty>,
+        db: Arc<Database>,
+        local_path: PathBuf,
+        conn: &Connection<'_>,
+        scope: &NamespaceProjectionScope,
+        f: F,
+    ) -> anyhow::Result<T>
+    where
+        F: FnOnce(
+            &ontobug::Catalog,
+            &Connection<'_>,
+            &NamespaceProjectionScope,
+        ) -> ontobug::Result<T>,
+    {
+        // Marked before the callback can mutate anything: an error after a
+        // partial projection still leaves a checkpoint to flush the WAL.
+        dirty.mark();
+        let catalog = ontobug::Catalog::from_database_uninitialized(db, &local_path);
+        f(&catalog, conn, scope).map_err(|e| anyhow::anyhow!(e))
+    }
+
+    /// Answer one `status`/`verify`/`graphs` catalog read.
+    ///
+    /// The caller validates the namespace and resolves the principal. This
+    /// method never takes the catalog write wrapper, runs DDL or marks the
+    /// store dirty: after a schema-ready probe it reads over the ordinary read
+    /// connection, so a fresh or absent catalog is answered, never created.
+    /// Namespace-scoped entries are filtered by ReBAC here; the shared
+    /// embedded manifest stays readable by everyone.
+    pub async fn ontology_catalog_read(
+        &self,
+        namespace: &str,
+        request: crate::store::ontology_catalog::CatalogReadRequest,
+        principal: &str,
+    ) -> Result<Value> {
+        use crate::store::ontology_catalog as catalog_surface;
+        if catalog_surface::is_reserved_projection_namespace(namespace) {
+            return Ok(catalog_surface::catalog_refused_reply(
+                request.action,
+                namespace,
+                "QUARANTINE_NAMESPACE",
+                "the migration quarantine namespace has no ontology catalog",
+            ));
+        }
+        let namespace_owned = namespace.to_string();
+        let principal_owned = principal.to_string();
+        let db = Arc::clone(&self.db);
+        let local_path = self.local_path.clone();
+        self.with_conn(move |conn: &Connection| -> Result<Value> {
+            if !table_exists_checked(conn, "SchemaEntry")? {
+                return Ok(catalog_surface::catalog_uninitialized_reply(
+                    request.action,
+                    &namespace_owned,
+                ));
+            }
+            let catalog =
+                ontobug::Catalog::from_database_uninitialized(Arc::clone(&db), &local_path);
+            let scope = catalog_surface::namespace_projection_scope(&namespace_owned)
+                .map_err(|error| anyhow::anyhow!(error))?;
+            let now_ts = chrono::Utc::now().timestamp();
+            let registry = active_registry_row_in_conn(conn, &namespace_owned, now_ts)?
+                .map(|(_registry_id, payload)| payload);
+            let namespace_readable = registry.as_ref().is_some_and(|payload| {
+                crate::rebac::can_read_memory(&principal_owned, &payload.user_id, &payload.metadata)
+            });
+            // A namespace-scoped graph is readable through its own source row's
+            // policy; when the row is gone, only the namespace registry policy
+            // can speak for it. Missing or unreadable rows never become visible.
+            //
+            // `effective_source_id` is the identity the catalog stored beside
+            // the graph. Parsing a graph IRI cannot recover it: a memory IRI
+            // carries only a hash and a relocated registry IRI the namespace
+            // formula. Authoritative sources already carry their effective id,
+            // so they pass `None`; entries pass their stored `sourceId`.
+            let readable = |graph: &ManagedOntologyGraphId,
+                            effective_source_id: Option<&str>|
+             -> Result<bool> {
+                if graph.source_kind()
+                    == crate::store::ontology_catalog::ManagedOntologySourceKind::EmbeddedShacl
+                {
+                    return Ok(true);
+                }
+                let source_id = effective_source_id
+                    .filter(|id| !id.trim().is_empty())
+                    .unwrap_or_else(|| graph.source_id());
+                if let Some(payload) = memory_payload_in_conn(conn, &namespace_owned, source_id)? {
+                    return Ok(crate::rebac::can_read_memory(
+                        &principal_owned,
+                        &payload.user_id,
+                        &payload.metadata,
+                    ));
+                }
+                Ok(namespace_readable)
+            };
+            let in_scope = |graph: &ManagedOntologyGraphId| {
+                graph.source_kind()
+                    == crate::store::ontology_catalog::ManagedOntologySourceKind::EmbeddedShacl
+                    || graph.namespace_key() == scope.namespace_key
+            };
+
+            let entries = stored_catalog_entries(conn, &catalog)?;
+            let sources = load_authoritative_catalog_sources(conn, &namespace_owned)?;
+            let mut source_map: HashMap<String, &AuthoritativeCatalogSource> = HashMap::new();
+            for source in &sources {
+                if readable(&source.graph, None)? {
+                    source_map.insert(source.graph.graph_iri().to_string(), source);
+                }
+            }
+
+            let mut visible_entries: Vec<crate::store::ontology_catalog::CatalogGraphEntry> =
+                Vec::new();
+            for entry in &entries {
+                let Some(graph) = ManagedOntologyGraphId::parse(&entry.graph_iri) else {
+                    continue;
+                };
+                if !in_scope(&graph) || !readable(&graph, Some(entry.source_id.as_str()))? {
+                    continue;
+                }
+                let mut drift = Vec::new();
+                match source_map.get(entry.graph_iri.as_str()) {
+                    None => drift.push(catalog_surface::DRIFT_MISSING_SOURCE.to_string()),
+                    Some(source) => match &source.document {
+                        Err(_) => drift.push(catalog_surface::DRIFT_INVALID_SOURCE.to_string()),
+                        Ok(document) => {
+                            if entry.sha256 != catalog_surface::sha256_hex(document) {
+                                drift.push(catalog_surface::DRIFT_STALE_HASH.to_string());
+                            }
+                            let expected = catalog_surface::projected_statement_count(
+                                &entry.graph_iri,
+                                document,
+                            )
+                            .map_err(|error| {
+                                anyhow::anyhow!("cannot verify {}: {error}", entry.graph_iri)
+                            })?;
+                            if catalog_projection_statement_count(conn, &entry.graph_iri)?
+                                != expected
+                            {
+                                drift.push(catalog_surface::DRIFT_MISSING_PROJECTION.to_string());
+                            }
+                        }
+                    },
+                }
+                visible_entries.push(catalog_surface::CatalogGraphEntry {
+                    graph_iri: entry.graph_iri.clone(),
+                    source_kind: entry.source_kind.clone(),
+                    source_id: entry.source_id.clone(),
+                    projector_version: entry.projector_version.clone(),
+                    sha256: entry.sha256.clone(),
+                    drift,
+                });
+            }
+            visible_entries.sort_by(|a, b| a.graph_iri.cmp(&b.graph_iri));
+
+            if request.action == catalog_surface::CatalogAction::Verify {
+                let mut findings: Vec<catalog_surface::CatalogDriftFinding> = Vec::new();
+                // Like `readable`, the filter compares the effective source id
+                // when the caller has it (entries) and the graph's own id
+                // otherwise (authoritative sources).
+                let matches_filter =
+                    |graph: &ManagedOntologyGraphId, effective_source_id: Option<&str>| {
+                        let source_id = effective_source_id
+                            .filter(|id| !id.trim().is_empty())
+                            .unwrap_or_else(|| graph.source_id());
+                        request
+                            .graph_iri
+                            .as_deref()
+                            .is_none_or(|iri| iri == graph.graph_iri())
+                            && request
+                                .source_id
+                                .as_deref()
+                                .is_none_or(|id| id == source_id)
+                    };
+                for source in &sources {
+                    if !readable(&source.graph, None)? || !matches_filter(&source.graph, None) {
+                        continue;
+                    }
+                    let stored = entries
+                        .iter()
+                        .find(|entry| entry.graph_iri == source.graph.graph_iri());
+                    let code = match &source.document {
+                        Err(_) => Some(catalog_surface::DRIFT_INVALID_SOURCE),
+                        Ok(document) => {
+                            let expected = catalog_surface::projected_statement_count(
+                                source.graph.graph_iri(),
+                                document,
+                            )
+                            .map_err(|error| {
+                                anyhow::anyhow!(
+                                    "cannot verify {}: {error}",
+                                    source.graph.graph_iri()
+                                )
+                            })?;
+                            match stored {
+                                None => Some(catalog_surface::DRIFT_MISSING_PROJECTION),
+                                Some(entry)
+                                    if entry.sha256 != catalog_surface::sha256_hex(document) =>
+                                {
+                                    Some(catalog_surface::DRIFT_STALE_HASH)
+                                }
+                                Some(_)
+                                    if catalog_projection_statement_count(
+                                        conn,
+                                        source.graph.graph_iri(),
+                                    )? != expected =>
+                                {
+                                    Some(catalog_surface::DRIFT_MISSING_PROJECTION)
+                                }
+                                Some(_) => None,
+                            }
+                        }
+                    };
+                    if let Some(code) = code {
+                        findings.push(catalog_surface::CatalogDriftFinding {
+                            graph_iri: source.graph.graph_iri().to_string(),
+                            source_kind: source.graph.source_kind().as_str().to_string(),
+                            source_id: source.graph.source_id().to_string(),
+                            code: code.to_string(),
+                        });
+                    }
+                }
+                for entry in &entries {
+                    let Some(graph) = ManagedOntologyGraphId::parse(&entry.graph_iri) else {
+                        continue;
+                    };
+                    if !in_scope(&graph)
+                        || !readable(&graph, Some(entry.source_id.as_str()))?
+                        || !matches_filter(&graph, Some(entry.source_id.as_str()))
+                        || sources
+                            .iter()
+                            .any(|source| source.graph.graph_iri() == entry.graph_iri)
+                    {
+                        continue;
+                    }
+                    findings.push(catalog_surface::CatalogDriftFinding {
+                        graph_iri: entry.graph_iri.clone(),
+                        source_kind: entry.source_kind.clone(),
+                        source_id: entry.source_id.clone(),
+                        code: catalog_surface::DRIFT_MISSING_SOURCE.to_string(),
+                    });
+                }
+                findings.sort_by(|a, b| {
+                    (a.graph_iri.as_str(), a.code.as_str())
+                        .cmp(&(b.graph_iri.as_str(), b.code.as_str()))
+                });
+                findings.dedup_by(|a, b| a.graph_iri == b.graph_iri && a.code == b.code);
+                return Ok(catalog_surface::catalog_read_reply(
+                    request.action,
+                    &namespace_owned,
+                    &[],
+                    &findings,
+                    request.include_graphs,
+                ));
+            }
+
+            let total = visible_entries.len();
+            if let Some(prefix) = &request.prefix {
+                visible_entries.retain(|entry| entry.graph_iri.starts_with(prefix.as_str()));
+            }
+            visible_entries.truncate(request.graph_limit());
+            let shown: &[crate::store::ontology_catalog::CatalogGraphEntry] = if request.action
+                == catalog_surface::CatalogAction::Status
+                && !request.include_graphs
+            {
+                &[]
+            } else {
+                &visible_entries
+            };
+            let mut reply = catalog_surface::catalog_read_reply(
+                request.action,
+                &namespace_owned,
+                shown,
+                &[],
+                request.include_graphs,
+            );
+            if request.action == catalog_surface::CatalogAction::Status {
+                reply["graph_count"] = serde_json::json!(total);
+            }
+            Ok(reply)
+        })
+        .await
+    }
+
+    /// Reconcile or rebuild the managed catalog from authoritative sources.
+    ///
+    /// `project` is the one catalog operation that may run DDL: it takes the
+    /// write turn through [`Self::with_ontobug_catalog`], marks the store dirty
+    /// and mutates inside that turn. Authorization is decided before the turn,
+    /// so a denied request creates nothing.
+    pub async fn ontology_catalog_project(
+        &self,
+        namespace: &str,
+        mode: crate::store::ontology_catalog::CatalogProjectMode,
+        source: crate::store::ontology_catalog::CatalogProjectSource,
+        principal: &str,
+    ) -> Result<Value> {
+        use crate::store::ontology_catalog as catalog_surface;
+        if catalog_surface::is_reserved_projection_namespace(namespace) {
+            return Ok(catalog_surface::catalog_refused_reply(
+                catalog_surface::CatalogAction::Project,
+                namespace,
+                "QUARANTINE_NAMESPACE",
+                "the migration quarantine namespace has no ontology catalog",
+            ));
+        }
+        let namespace_owned = namespace.to_string();
+        let principal_owned = principal.to_string();
+        let registry = {
+            let namespace_for_read = namespace_owned.clone();
+            self.with_conn(move |conn: &Connection| -> Result<Option<MemoryPayload>> {
+                let now_ts = chrono::Utc::now().timestamp();
+                Ok(
+                    active_registry_row_in_conn(conn, &namespace_for_read, now_ts)?
+                        .map(|(_registry_id, payload)| payload),
+                )
+            })
+            .await?
+        };
+        let authorized = match registry {
+            Some(payload) => crate::rebac::can_write_memory(
+                &principal_owned,
+                &payload.user_id,
+                &payload.metadata,
+            ),
+            None => crate::rebac::can_write_namespace(self, namespace, Some(&principal_owned)),
+        };
+        if !authorized {
+            return Ok(catalog_surface::catalog_refused_reply(
+                catalog_surface::CatalogAction::Project,
+                namespace,
+                "FORBIDDEN",
+                "project requires an editor or admin role",
+            ));
+        }
+
+        self.with_ontobug_catalog(
+            move |catalog: &mut ontobug::Catalog| -> ontobug::Result<Value> {
+                let conn = catalog.connect()?;
+                let scope = catalog_surface::namespace_projection_scope(&namespace_owned)
+                    .map_err(|error| ontobug::Error::Other(error.to_string()))?;
+                let sources = load_authoritative_catalog_sources(&conn, &namespace_owned)
+                    .map_err(|error| ontobug::Error::Other(error.to_string()))?;
+                let selected: Vec<AuthoritativeCatalogSource> = sources
+                    .into_iter()
+                    .filter(|candidate| source.includes(candidate.graph.source_kind()))
+                    .collect();
+                for candidate in &selected {
+                    if let Err(error) = &candidate.document {
+                        return Err(ontobug::Error::Other(format!(
+                            "cannot project {}: {error}",
+                            candidate.graph.graph_iri()
+                        )));
+                    }
+                }
+                let entries = stored_catalog_entries(&conn, catalog)
+                    .map_err(|error| ontobug::Error::Other(error.to_string()))?;
+                let mut projected = Vec::new();
+                let mut skipped = Vec::new();
+                let mut dropped = Vec::new();
+                for candidate in selected {
+                    let document = candidate
+                        .document
+                        .expect("invalid selected sources were refused above");
+                    let graph_iri = candidate.graph.graph_iri().to_string();
+                    let existing = entries.iter().find(|entry| entry.graph_iri == graph_iri);
+                    let expected =
+                        catalog_surface::projected_statement_count(&graph_iri, &document)
+                            .map_err(|error| ontobug::Error::Other(error.to_string()))?;
+                    let stored_statements = if existing.is_some() {
+                        catalog_projection_statement_count(&conn, &graph_iri)
+                            .map_err(|error| ontobug::Error::Other(error.to_string()))?
+                    } else {
+                        0
+                    };
+                    let matching = existing.is_some_and(|entry| {
+                        entry.sha256 == catalog_surface::sha256_hex(&document)
+                            && entry.projector_version == ontobug::ladybug::PROJECTOR_VERSION
+                            && stored_statements == expected
+                    });
+                    if mode == catalog_surface::CatalogProjectMode::Reconcile && matching {
+                        skipped.push(graph_iri);
+                        continue;
+                    }
+                    if existing.is_some() {
+                        drop_managed_ontology_graph_on_conn(
+                            catalog,
+                            &conn,
+                            &scope,
+                            &candidate.graph,
+                        )?;
+                        dropped.push(graph_iri.clone());
+                    }
+                    add_managed_ontology_graph_on_conn(
+                        catalog,
+                        &conn,
+                        &scope,
+                        &candidate.graph,
+                        &document,
+                        candidate.role,
+                        &candidate.options,
+                    )?;
+                    projected.push(graph_iri);
+                }
+                Ok(serde_json::json!({
+                    "action": "project",
+                    "namespace": namespace_owned,
+                    "initialized": true,
+                    "ok": true,
+                    "mode": mode.as_str(),
+                    "source": source.as_str(),
+                    "projected": projected,
+                    "skipped": skipped,
+                    "dropped": dropped,
+                }))
+            },
+        )
+        .await
+    }
+
+    /// Discover every namespace that owns catalog state: registry rows,
+    /// ontology rows, and managed `SchemaEntry` graph IRIs, paged by namespace
+    /// key in batches of 256 with no total-row cap.
+    pub(crate) async fn discover_ontology_catalog_namespaces(&self) -> Result<Vec<String>> {
+        let mut namespaces: BTreeSet<String> = BTreeSet::new();
+        let registry_marker = escape_ladybug_string("\"domain_registry\"");
+        let registry_pages = self
+            .catalog_discovery_page(|after| match after {
+                Some(after) => format!(
+                    "MATCH (m:Memory) WHERE m.metadata CONTAINS '{}' AND m.namespace > '{}' \
+                     RETURN DISTINCT m.namespace ORDER BY m.namespace LIMIT {}",
+                    registry_marker,
+                    escape_ladybug_string(after),
+                    CATALOG_DISCOVERY_PAGE_SIZE
+                ),
+                None => format!(
+                    "MATCH (m:Memory) WHERE m.metadata CONTAINS '{}' \
+                     RETURN DISTINCT m.namespace ORDER BY m.namespace LIMIT {}",
+                    registry_marker, CATALOG_DISCOVERY_PAGE_SIZE
+                ),
+            })
+            .await?;
+        namespaces.extend(registry_pages);
+
+        let ontology_type = escape_ladybug_string(ONTOLOGY_MEMORY_TYPE);
+        let ontology_pages = self
+            .catalog_discovery_page(|after| match after {
+                Some(after) => format!(
+                    "MATCH (m:Memory) WHERE m.memory_type = '{}' AND m.namespace > '{}' \
+                     RETURN DISTINCT m.namespace ORDER BY m.namespace LIMIT {}",
+                    ontology_type,
+                    escape_ladybug_string(after),
+                    CATALOG_DISCOVERY_PAGE_SIZE
+                ),
+                None => format!(
+                    "MATCH (m:Memory) WHERE m.memory_type = '{}' \
+                     RETURN DISTINCT m.namespace ORDER BY m.namespace LIMIT {}",
+                    ontology_type, CATALOG_DISCOVERY_PAGE_SIZE
+                ),
+            })
+            .await?;
+        namespaces.extend(ontology_pages);
+
+        // A namespace whose Memory rows are already gone survives only as its
+        // managed SchemaEntry graphs; discovering them is what lets reopen
+        // reconcile drop the stale projection.
+        let schema_entries_present = self
+            .with_conn(|conn| table_exists_checked(conn, "SchemaEntry"))
+            .await?;
+        if schema_entries_present {
+            let graph_pages = self
+                .catalog_discovery_page(|after| match after {
+                    Some(after) => format!(
+                        "MATCH (e:SchemaEntry) WHERE e.graph > '{}' RETURN e.graph \
+                         ORDER BY e.graph LIMIT {}",
+                        escape_ladybug_string(after),
+                        CATALOG_DISCOVERY_PAGE_SIZE
+                    ),
+                    None => format!(
+                        "MATCH (e:SchemaEntry) RETURN e.graph ORDER BY e.graph LIMIT {}",
+                        CATALOG_DISCOVERY_PAGE_SIZE
+                    ),
+                })
+                .await?;
+            for graph_iri in graph_pages {
+                if let Some(namespace) =
+                    ManagedOntologyGraphId::parse(&graph_iri).and_then(|graph| graph.namespace())
+                {
+                    namespaces.insert(namespace);
+                }
+            }
+        }
+
+        Ok(namespaces.into_iter().collect())
+    }
+
+    /// Page one keyset query by its string key until a short page. The query
+    /// builder receives the last key of the previous page, so rows are never
+    /// skipped or repeated and there is no total-row cap.
+    async fn catalog_discovery_page<F>(&self, query: F) -> Result<BTreeSet<String>>
+    where
+        F: Fn(Option<&str>) -> String,
+    {
+        let mut found = BTreeSet::new();
+        let mut after: Option<String> = None;
+        loop {
+            let statement = query(after.as_deref());
+            let page: Vec<String> = self
+                .with_conn(move |conn| {
+                    let mut values = Vec::new();
+                    for row in conn.query(&statement)? {
+                        let row = row.row_result()?;
+                        values.push(catalog_column_value(&row, 0));
+                    }
+                    Ok(values)
+                })
+                .await?;
+            let short = page.len() < CATALOG_DISCOVERY_PAGE_SIZE;
+            for value in page {
+                after = Some(value.clone());
+                found.insert(value);
+            }
+            if short {
+                return Ok(found);
+            }
+        }
+    }
+
+    /// Eagerly reconcile every managed ontology projection before the daemon
+    /// serves. Runs only after `VectorStore::init` attested the store, takes one
+    /// write turn and one transaction per scope, and never touches an
+    /// authoritative `Memory` row.
+    pub(crate) async fn reconcile_ontology_catalog_on_startup(&self) -> Result<()> {
+        if !self.schema_ready.load(std::sync::atomic::Ordering::Acquire) {
+            anyhow::bail!(
+                "ontology catalog reconcile requires a completed VectorStore::init attestation \
+                 before it may run catalog DDL; call init first"
+            );
+        }
+        let namespaces = self.discover_ontology_catalog_namespaces().await?;
+        // Shared embedded graphs are physically singular: reconcile them once
+        // in their own storage scope before any namespace page.
+        self.reconcile_ontology_catalog_scope("_embedded", true)
+            .await?;
+        for namespace in namespaces {
+            if crate::store::ontology_catalog::is_reserved_projection_namespace(&namespace) {
+                // Migration quarantine is recovery evidence, never a
+                // projection target; startup does not fail because such rows
+                // exist, and it never projects them.
+                continue;
+            }
+            self.reconcile_ontology_catalog_scope(&namespace, false)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Reconcile one scope in one write turn and one transaction.
+    async fn reconcile_ontology_catalog_scope(
+        &self,
+        namespace: &str,
+        embedded_only: bool,
+    ) -> Result<()> {
+        let namespace = namespace.to_string();
+        self.with_ontobug_catalog(move |catalog| {
+            let scope = NamespaceProjectionScope::new(&namespace);
+            let conn = catalog.connect()?;
+            conn.query("BEGIN TRANSACTION").map_err(|error| {
+                ontobug::Error::Other(format!("begin ontology catalog reconcile: {error}"))
+            })?;
+            let outcome =
+                reconcile_managed_graphs_in_tx(catalog, &conn, &scope, &namespace, embedded_only);
+            finish_write_tx(&conn, outcome)
+                .map_err(|error| ontobug::Error::Other(format!("{error:#}")))
+        })
+        .await
     }
 
     pub async fn list_edges(&self, namespace: &str) -> Result<Vec<ProvenancedEdge>> {
@@ -57278,13 +60321,71 @@ impl LadybugStore {
     }
 }
 
+/// The ontology inputs a refresh reads in one store turn: the registry row id
+/// and metadata, plus the three payload sets (action, concept, ontology rows).
+type OntologyLoad = (
+    Option<(String, serde_json::Value)>,
+    Vec<(String, MemoryPayload)>,
+    Vec<(String, MemoryPayload)>,
+    Vec<(String, MemoryPayload)>,
+);
+
+/// Shared active-row filter for the ontology index: archived, retired
+/// (`valid_to`), and mesh-conflicting rows never load. Sorted callers use the
+/// returned `(valid_from, id)` prefix.
+fn active_index_row(
+    id: String,
+    payload: MemoryPayload,
+    now_ts: i64,
+) -> Option<(i64, String, MemoryPayload)> {
+    if crate::registry::index_row_is_inactive(&payload.metadata, now_ts) {
+        return None;
+    }
+    let valid_from = payload
+        .metadata
+        .get("valid_from")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    Some((valid_from, id, payload))
+}
+
+/// Revalidate a stored registry SHACL document before it can mutate the index.
+/// The registry row is historical input like an ontology row, so the same byte
+/// and triple bounds plus Turtle syntax gate applies.
+fn prevalidate_registry_shacl(ttl: &str) -> anyhow::Result<()> {
+    check_ontology_source_bounds(ttl.as_bytes(), 0)?;
+    let triples = parse_ontology_source(ttl.as_bytes())?;
+    check_ontology_source_bounds(ttl.as_bytes(), triples.len())?;
+    Ok(())
+}
+
+/// Load one stored ontology row into the in-memory index. Bounds and Turtle
+/// syntax are rechecked here because historical rows predate the write gate.
+fn load_ontology_row_into_index(
+    idx: &mut crate::rdf::OntologyIndex,
+    row_id: &str,
+    payload: &MemoryPayload,
+) -> anyhow::Result<()> {
+    let metadata = OntologyMetadata::from_metadata(&payload.metadata)?;
+    let source = source_bytes(payload);
+    check_ontology_source_bounds(source, 0)?;
+    let triples = parse_ontology_source(source)?;
+    check_ontology_source_bounds(source, triples.len())?;
+    match metadata.schema_role {
+        OntologySchemaRole::Shacl => {
+            idx.merge_shacl_document(&payload.content, row_id)?;
+        }
+        OntologySchemaRole::Ontology => {
+            let mut row_idx = crate::rdf::OntologyIndex::default();
+            row_idx.load_ontology_assertions(&triples, row_id);
+            idx.overlay_higher_priority(&row_idx, row_id);
+        }
+    }
+    Ok(())
+}
+
 impl LadybugStore {
     pub async fn refresh_ontology(&self, namespace: &str) {
-        type LoadedOntologyRows = (
-            Option<serde_json::Value>,
-            Vec<(String, MemoryPayload)>,
-            Vec<(String, MemoryPayload)>,
-        );
         // `#8`: the recovery namespace never contributes ontology rows.
         if namespace == QUARANTINE_NAMESPACE {
             return;
@@ -57292,23 +60393,18 @@ impl LadybugStore {
         let namespace_owned = namespace.to_string();
         let loaded = self
             .with_conn(
-                move |conn: &Connection| -> Result<LoadedOntologyRows> {
+                move |conn: &Connection| -> Result<OntologyLoad> {
                     let safe_ns = escape_ladybug_string(&namespace_owned);
-                    let rid = crate::registry::registry_row_id(&namespace_owned);
-                    let safe_id = escape_ladybug_string(&rid);
-                    let query = format!(
-                        "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{}' RETURN m.metadata",
-                        safe_id, safe_ns
-                    );
-                    let mut reg_meta = None;
-                    if let Ok(mut rows) = conn.query(&query) {
-                        // Disposition: registry metadata is best-effort (skipped on query failure); a failed row reads as no row, the same way.
-                        if let Some(Ok(row)) = rows.next().map(|r| r.row_result()) {
-                            let meta_str = format!("{}", row[0]);
-                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&meta_str) {
-                                reg_meta = Some(v);
-                            }
-                        }
+                    let mut registry = None;
+                    if let Some((id, payload)) = active_registry_row_in_conn(
+                        conn,
+                        &namespace_owned,
+                        chrono::Utc::now().timestamp(),
+                    )? {
+                        // Registry authority is shared with the catalog. Read/ambiguity
+                        // errors fail this load so the outer refresh path preserves the
+                        // last good cache instead of silently dropping registry input.
+                        registry = Some((id, payload.metadata));
                     }
 
                     let mut actions = Vec::new();
@@ -57387,11 +60483,50 @@ impl LadybugStore {
                         }
                     }
 
-                    Ok((reg_meta, actions, concepts))
+                    // Ontology rows are authoritative index input: a failed
+                    // read keeps the last good cache instead of silently
+                    // refreshing as if the namespace had no ontology rows.
+                    let mut ontologies = Vec::new();
+                    let ontology_query = format!(
+                        "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.memory_type = '{}' RETURN m.id, m.content, m.user_id, m.agent_name, m.location, m.location_lines, m.metadata",
+                        safe_ns, ONTOLOGY_MEMORY_TYPE
+                    );
+                    for row in conn.query(&ontology_query)? {
+                        let row = row.row_result()?;
+                        let id = format!("{}", row[0]);
+                        let content = format!("{}", row[1]);
+                        let user_id = format!("{}", row[2]);
+                        let agent_name_str = format!("{}", row[3]);
+                        let location = format!("{}", row[4]);
+                        let location_lines = format!("{}", row[5]);
+                        let meta_str = format!("{}", row[6]);
+                        let metadata = serde_json::from_str::<serde_json::Value>(&meta_str)
+                            .unwrap_or_else(|_| serde_json::json!({}));
+                        ontologies.push((
+                            id,
+                            MemoryPayload {
+                                content,
+                                user_id,
+                                memory_type: ONTOLOGY_MEMORY_TYPE.to_string(),
+                                agent_name: if agent_name_str.is_empty()
+                                    || agent_name_str == "unknown"
+                                {
+                                    None
+                                } else {
+                                    Some(agent_name_str)
+                                },
+                                location,
+                                location_lines,
+                                metadata,
+                            },
+                        ));
+                    }
+
+                    Ok((registry, actions, concepts, ontologies))
                 },
             )
             .await;
-        let (metadata, action_rows, concept_rows) = match loaded {
+        let (registry, action_rows, concept_rows, ontology_rows) = match loaded {
             Ok(loaded) => loaded,
             Err(error) => {
                 // A busy or failed read must leave the last good index in
@@ -57406,22 +60541,68 @@ impl LadybugStore {
                 return;
             }
         };
-        let mut idx = metadata
+        let now_ts = chrono::Utc::now().timestamp();
+        let mut idx = registry
             .as_ref()
-            .map(crate::rdf::OntologyIndex::from_registry_metadata)
+            .map(|(_, metadata)| crate::rdf::OntologyIndex::from_registry_metadata(metadata))
             .unwrap_or_default();
         // The shipped vocabulary relations (sub-classes, equivalences,
         // sub-properties, symmetric/transitive properties...) are always in
-        // the index; a registry row may refine or extend them.
+        // the index; ontology rows and the registry may refine or extend them.
         idx.load_vocabulary_value(crate::traits::memory_vocabulary());
-        if let Some(ref m) = metadata {
+
+        // Ontology rows load in deterministic (valid_from, id) order. Each
+        // row overlays the previous one, so the later row wins on a conflicting
+        // term or shape definition.
+        let mut active_ontology: Vec<(i64, String, MemoryPayload)> = ontology_rows
+            .into_iter()
+            .filter_map(|(id, payload)| active_index_row(id, payload, now_ts))
+            .collect();
+        active_ontology.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_vf, row_id, payload) in active_ontology {
+            if let Err(error) = load_ontology_row_into_index(&mut idx, &row_id, &payload) {
+                // A stored historical row can be malformed even though the
+                // write path refuses new ones: warn with the row id and skip
+                // it for index load only.
+                tracing::warn!(
+                    "skipping ontology row '{}' in namespace '{}': {}",
+                    row_id,
+                    namespace,
+                    error
+                );
+            }
+        }
+
+        // Registry metadata is the namespace control plane and loads last:
+        // its vocabulary and SHACL shapes outrank every ontology row.
+        if let Some((registry_id, m)) = registry.as_ref() {
             if let Some(v) = m.get("vocabulary") {
-                idx.load_vocabulary_value(v);
+                let mut registry_vocab = crate::rdf::OntologyIndex::default();
+                registry_vocab.load_vocabulary_value(v);
+                idx.overlay_higher_priority(&registry_vocab, registry_id);
             }
             if let Some(ttl) = m.get("shacl_shapes").and_then(|v| v.as_str()) {
-                let _ = idx.load_shacl_shapes(ttl);
-            } else {
-                idx.clear_shacl_shapes();
+                // Pre-validate before any index mutation: an oversize or
+                // malformed historical registry document must warn and skip,
+                // naming its source row, not allocate or panic mid-merge.
+                match prevalidate_registry_shacl(ttl) {
+                    Ok(()) => {
+                        if let Err(error) = idx.merge_shacl_document(ttl, registry_id) {
+                            tracing::warn!(
+                                "skipping registry SHACL shapes from '{}' in namespace '{}': {}",
+                                registry_id,
+                                namespace,
+                                error
+                            );
+                        }
+                    }
+                    Err(error) => tracing::warn!(
+                        "skipping registry SHACL shapes from '{}' in namespace '{}': {}",
+                        registry_id,
+                        namespace,
+                        error
+                    ),
+                }
             }
             if let Some(extra_dom) = m.get("default_domain").and_then(|v| v.as_str()) {
                 idx.add_domain(crate::rdf::ontology::DomainEntry {
@@ -57434,36 +60615,12 @@ impl LadybugStore {
         }
 
         // Hydrate concept taxonomy rows into the OntologyIndex cache.
-        let now_ts = chrono::Utc::now().timestamp();
         idx.load_concept_rows(&concept_rows, now_ts);
 
         // Compile active action_type rows in deterministic (valid_from, id) order.
         let mut active_actions: Vec<(i64, String, MemoryPayload)> = action_rows
             .into_iter()
-            .filter_map(|(id, payload)| {
-                let archived = payload
-                    .metadata
-                    .get("archived")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let retired = match payload.metadata.get("valid_to") {
-                    Some(v) if !v.is_null() => {
-                        v.as_i64().map(|ts| ts > 0 && ts <= now_ts).unwrap_or(true)
-                    }
-                    _ => false,
-                };
-                let conflicting =
-                    crate::synaptic_mesh::conflict::is_conflicting_metadata(&payload.metadata);
-                if archived || retired || conflicting {
-                    return None;
-                }
-                let vf = payload
-                    .metadata
-                    .get("valid_from")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                Some((vf, id, payload))
-            })
+            .filter_map(|(id, payload)| active_index_row(id, payload, now_ts))
             .collect();
         active_actions.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         for (_vf, row_id, payload) in active_actions {
@@ -57621,8 +60778,20 @@ impl LadybugStore {
                 slugs.sort();
                 slugs.dedup();
                 if !slugs.is_empty() {
-                    let rid = crate::registry::registry_row_id(namespace);
-                    let reg_payload_opt = self.get(namespace, &rid).await.unwrap_or_default();
+                    let reg_payload_opt = match self.stored_registry_row(namespace).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let reason = if crate::registry::is_ambiguous_registry_error(&e) {
+                                "ambiguous registry rows"
+                            } else {
+                                "store read failed"
+                            };
+                            tracing::warn!(
+                                "enrich_payload_for_batch registry read failed for '{namespace}': {reason}"
+                            );
+                            None
+                        }
+                    };
                     let mut iris: Vec<String> = Vec::new();
                     if let Some((_, reg_payload)) = &reg_payload_opt {
                         let entries =
@@ -57904,6 +61073,21 @@ impl LadybugStore {
         // batch, so a transaction never begins with a malformed address.
         crate::domain::validate_namespace(namespace)
             .map_err(|e| ActionError::Storage(e.to_string()))?;
+        // Kinetic action batches are tenant writes: the recovery-only
+        // quarantine namespace is not addressable (#7). Refused here, before
+        // id validation, vault provenance or any other pre-turn work.
+        if namespace == QUARANTINE_NAMESPACE {
+            return Err(ActionError::Storage(format!(
+                "namespace '{}' is reserved for store migration; a kinetic action batch is refused",
+                QUARANTINE_NAMESPACE
+            )));
+        }
+        // A batch stages arbitrary MemoryPayload rows under one namespace:
+        // `_embedded` stores the shared embedded graphs, so committing tenant
+        // rows there would recreate the scope collision refused everywhere
+        // else. Checked before any read, identity gate or write turn.
+        reject_embedded_namespace(namespace, "a kinetic action batch")
+            .map_err(|e| ActionError::Storage(e.to_string()))?;
         // Store-boundary vault provenance, as in `upsert`: a staged write
         // may not mint vault stamps unless it comes from the trusted vault
         // importer or updates a row that is already vault-owned.
@@ -58022,13 +61206,16 @@ impl LadybugStore {
             }
         }
         let ns = namespace.to_string();
-        // Kinetic action batches are tenant writes: the recovery-only
-        // quarantine namespace is not addressable (#7).
-        if ns == QUARANTINE_NAMESPACE {
-            return Err(ActionError::Storage(format!(
-                "namespace '{}' is reserved for store migration; a kinetic action batch is refused",
-                QUARANTINE_NAMESPACE
-            )));
+        // §8.2 before the write lock: a managed ontology/registry payload is
+        // parsed and bounded here, so a malformed source never holds a turn.
+        // The transaction repeats the check against each resolved row id.
+        for (index, write) in batch.writes.iter().enumerate() {
+            let address = id_pairs
+                .get(index)
+                .map(|pair| pair.canonical.as_str())
+                .unwrap_or(write.id.as_str());
+            validate_managed_payload(&ns, address, &write.payload)
+                .map_err(|e| ActionError::Storage(e.to_string()))?;
         }
         self.guard_first_write()
             .map_err(|e| ActionError::Storage(e.to_string()))?;
@@ -58065,7 +61252,6 @@ impl LadybugStore {
 
         let mut lexical_docs = Vec::with_capacity(batch.writes.len());
         let mut refresh_ont = false;
-        let rid = crate::registry::registry_row_id(&ns);
 
         for (index, w) in batch.writes.iter_mut().enumerate() {
             if let Some(topology) = w.payload.metadata.get_mut("topology") {
@@ -58078,16 +61264,35 @@ impl LadybugStore {
                     now_ts,
                 );
             }
+            let effective_id = id_pairs
+                .get(index)
+                .map(|pair| pair.canonical.as_str())
+                .unwrap_or(w.id.as_str());
             if w.payload.memory_type == "action_type"
                 || w.payload.memory_type == "thesis"
                 || w.payload.memory_type == "concept"
-                || w.id == rid
-                || id_pairs[index].canonical == rid
+                || crate::registry::is_registry_row_payload(effective_id, &ns, &w.payload)
             {
                 refresh_ont = true;
             }
             lexical_docs.push(Self::lexical_doc(&ns, &w.id, &w.payload));
         }
+
+        // A managed post-image needs the catalog tables before BEGIN: DDL is
+        // not allowed inside the transaction. Any other write may still
+        // retire or retype a managed pre-image, so a plain probe decides
+        // whether drops are possible; an ordinary fresh batch pays one
+        // metadata read and no DDL.
+        let post_managed = batch.writes.iter().enumerate().any(|(index, write)| {
+            let effective_id = id_pairs
+                .get(index)
+                .map(|pair| pair.canonical.as_str())
+                .unwrap_or(write.id.as_str());
+            write.payload.memory_type == ONTOLOGY_MEMORY_TYPE
+                || crate::registry::is_registry_row_payload(effective_id, &ns, &write.payload)
+        });
+        let probe_catalog = !batch.writes.is_empty();
+        let catalog_context = self.ontobug_catalog_on_conn();
 
         let fail_after = self.action_batch_fail_limit();
         let ns_for_tx = ns.clone();
@@ -58101,6 +61306,23 @@ impl LadybugStore {
                 "committing a kinetic action batch",
                 Some(incoming_bytes),
                 move |conn| {
+                // `CALL table_info` is a catalog read that ends an explicit
+                // transaction, so the probe and any DDL happen before BEGIN.
+                let catalog_tables = if post_managed {
+                    let catalog = ontobug::Catalog::from_database_uninitialized(
+                        Arc::clone(&catalog_context.db),
+                        &catalog_context.local_path,
+                    );
+                    catalog
+                        .ensure_table_on(conn)
+                        .map_err(|error| ActionError::Storage(error.to_string()))?;
+                    true
+                } else if probe_catalog {
+                    table_exists_checked(conn, "SchemaEntry")
+                        .map_err(|error| ActionError::Storage(error.to_string()))?
+                } else {
+                    false
+                };
                 conn.query("BEGIN TRANSACTION")?;
 
                 let inner: std::result::Result<Vec<String>, ActionError> = (|| {
@@ -58483,12 +61705,27 @@ impl LadybugStore {
                                             metadata,
                                         }
                                     });
-                                let actual_fp =
+                                let actual_live_fp =
                                     crate::rdf::scenario::fingerprint_live_row(live_payload.as_ref(), now_ts);
-                                if actual_fp != *expected_fingerprint {
+                                let (matches, reported_fp) = match live_payload.as_ref() {
+                                    Some(payload)
+                                        if !crate::rdf::action::is_active_payload(payload, now_ts) =>
+                                    {
+                                        let stored_fp =
+                                            crate::rdf::scenario::fingerprint_stored_row(payload);
+                                        // Inactive stored rows are guarded by the stored-content
+                                        // fingerprint so a read->mutate->commit cannot silently
+                                        // overwrite a concurrent in-place change. Legacy
+                                        // absent/retired sentinels are not accepted for stored rows.
+                                        let ok = *expected_fingerprint == stored_fp;
+                                        (ok, stored_fp)
+                                    }
+                                    _ => (*expected_fingerprint == actual_live_fp, actual_live_fp),
+                                };
+                                if !matches {
                                     return Err(ActionError::ConflictWithNewerVersion {
                                         receipt_id: row_id.clone(),
-                                        superseded_by: format!("fingerprint:{actual_fp:016x}"),
+                                        superseded_by: format!("fingerprint:{reported_fp:016x}"),
                                     });
                                 }
                             }
@@ -58566,6 +61803,9 @@ impl LadybugStore {
                     // 3. Apply staged memory writes inside the transaction.
                     let mut writes_done = 0usize;
                     let mut touches_taxonomy = false;
+                    // Managed-graph changes of this batch, folded per graph and
+                    // applied once before COMMIT.
+                    let mut projection = ManagedBatchAccumulator::default();
                     // `Some(0)` is the pre-commit fault: fail before the first
                     // row is written so the transaction aborts with zero rows.
                     if fail_after == Some(0) {
@@ -58591,15 +61831,19 @@ impl LadybugStore {
                         // Decide update-vs-create from the transaction's own
                         // view: a same-id row owned by another namespace was
                         // refused above, so this only asks whether this
-                        // namespace already owns the resolved address.
-                        let row_exists = conn
-                            .query(&format!(
-                                "MATCH (m:Memory {{id: '{}', namespace: '{safe_ns}'}}) RETURN m.id LIMIT 1",
-                                escape_ladybug_string(&w.id)
-                            ))
-                            .map_err(|e| ActionError::Storage(e.to_string()))?
-                            .next()
-                            .is_some();
+                        // namespace already owns the resolved address. The
+                        // pre-image is also what a managed projection must
+                        // diff against, and it must be read before the row
+                        // write overwrites it.
+                        let pre_image = memory_payload_in_conn(conn, &ns_for_tx, &w.id)
+                            .map_err(|e| ActionError::Storage(e.to_string()))?;
+                        let row_exists = pre_image.is_some();
+                        if catalog_tables {
+                            // The final id decides managed validation:
+                            // resolution can rewrite the caller's spelling.
+                            validate_managed_payload(&ns_for_tx, &w.id, &w.payload)
+                                .map_err(|e| ActionError::Storage(e.to_string()))?;
+                        }
                         conn_upsert_action_row(
                             conn,
                             &ns_for_tx,
@@ -58611,6 +61855,17 @@ impl LadybugStore {
                         )
                         .map_err(|e| ActionError::Storage(e.to_string()))?;
                         writes_done += 1;
+                        if catalog_tables {
+                            let transition = managed_batch_row_transition(
+                                &ns_for_tx,
+                                &w.id,
+                                pre_image.as_ref(),
+                                &w.payload,
+                                crate::rdf::action::is_active_payload(&w.payload, now_ts),
+                            )
+                            .map_err(|e| ActionError::Storage(e.to_string()))?;
+                            projection.apply(transition);
+                        }
                         if fail_after == Some(writes_done) {
                             return Err(ActionError::Storage(format!(
                                 "injected action batch fault after {writes_done} writes"
@@ -58736,23 +61991,100 @@ impl LadybugStore {
                         }
                     }
 
+                    // 5. Project the managed ontology/registry graphs once for
+                    // the whole batch, inside this transaction: imports are
+                    // ordered dependencies-first, and a failed projection
+                    // rolls every row and edge above back with it.
+                    if catalog_tables && !projection.is_empty() {
+                        let scope =
+                            crate::store::ontology_catalog::namespace_projection_scope(
+                                &ns_for_tx,
+                            )
+                            .map_err(|e| ActionError::Storage(e.to_string()))?;
+                        LadybugStore::with_ontobug_catalog_on_conn(
+                            &catalog_context,
+                            conn,
+                            &scope,
+                            |catalog, conn, scope| {
+                                let entries = catalog.list_on(conn)?;
+                                let mut registered: std::collections::BTreeMap<String, String> =
+                                    std::collections::BTreeMap::new();
+                                for entry in &entries {
+                                    // Only an active, in-scope graph can satisfy
+                                    // an import -- the same set the dependent-import
+                                    // refusal resolves over. An inactive or
+                                    // foreign-namespace registration would leave
+                                    // the importer with a dangling import.
+                                    if !entry.active || !graph_name_in_scope(scope, &entry.graph) {
+                                        continue;
+                                    }
+                                    let GraphName::NamedNode(node) = &entry.graph else {
+                                        continue;
+                                    };
+                                    let graph = node.as_str().to_string();
+                                    registered.insert(graph.clone(), graph.clone());
+                                    if let Some(iri) = &entry.iri {
+                                        registered.insert(iri.as_str().to_string(), graph);
+                                    }
+                                }
+                                let plan = projection
+                                    .finish(&registered)
+                                    .map_err(|e| ontobug::Error::Other(e.to_string()))?;
+                                for graph in &plan.drops {
+                                    ensure_no_dependent_managed_imports_on_conn(
+                                        catalog, conn, scope, graph, &[],
+                                    )?;
+                                }
+                                for graph in &plan.drops {
+                                    drop_managed_ontology_graph_on_conn(
+                                        catalog, conn, scope, graph,
+                                    )?;
+                                }
+                                for write in &plan.writes {
+                                    let (role, options) = match &write.ontology {
+                                        Some(metadata) => (
+                                            ontology_projection_role(metadata),
+                                            ontology_projection_options(metadata),
+                                        ),
+                                        None => (
+                                            ontobug::SchemaRole::Shacl,
+                                            ontobug::AddOptions::default(),
+                                        ),
+                                    };
+                                    add_managed_ontology_graph_on_conn(
+                                        catalog,
+                                        conn,
+                                        scope,
+                                        &write.graph,
+                                        &write.document,
+                                        role,
+                                        &options,
+                                    )?;
+                                }
+                                Ok(())
+                            },
+                        )
+                        .map_err(|e| ActionError::Storage(e.to_string()))?;
+                    }
+
                     Ok(effective_write_ids)
                 })();
 
                 match inner {
                     Ok(effective_write_ids) => {
                         if let Err(e) = conn.query("COMMIT") {
-                            let _ = conn.query("ROLLBACK");
-                            return Ok(Err(ActionError::Storage(format!(
-                                "transaction commit failed: {e}"
-                            ))));
+                            return Ok(Err(rollback_or_report_action(
+                                conn,
+                                ActionError::Storage(format!(
+                                    "transaction commit failed: {e}"
+                                )),
+                            )));
                         }
                         first_write_flip.flip_store_state_to_data(false);
                         Ok(Ok(effective_write_ids))
                     }
                     Err(action_err) => {
-                        let _ = conn.query("ROLLBACK");
-                        Ok(Err(action_err))
+                        Ok(Err(rollback_or_report_action(conn, action_err)))
                     }
                 }
             })
@@ -60035,9 +63367,6 @@ mod store_migration {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn a_publication_repointing_the_alias_mid_upsert_writes_to_the_new_target() {
-        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
         seed(
@@ -60078,7 +63407,9 @@ mod store_migration {
             .unwrap()
             .insert("alpha::src/main.rs".to_string(), "src/main.rs".to_string());
         store.legacy_alias_epoch_loaded.store(
-            LEGACY_ALIAS_EPOCH.load(std::sync::atomic::Ordering::Acquire),
+            store
+                .legacy_alias_epoch
+                .load(std::sync::atomic::Ordering::Acquire),
             std::sync::atomic::Ordering::Release,
         );
         store
@@ -60117,9 +63448,6 @@ mod store_migration {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn a_foreign_owned_alias_target_is_refused_at_write_time() {
-        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let store = LadybugStore::for_testing(dir.path().join("legacy.lbug"), DIMS).unwrap();
         store.init("alpha").await.unwrap();
@@ -60924,9 +64252,6 @@ mod store_migration {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn a_case_variant_qualified_delete_refuses_a_protected_alias_target() {
-        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
         seed(
@@ -60994,9 +64319,6 @@ mod store_migration {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn a_deleted_legacy_row_is_not_resurrected_through_a_stale_alias() {
-        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
         seed(
@@ -64052,12 +67374,46 @@ mod store_migration {
         assert_eq!(payload.content, "updated");
     }
 
+    /// A publication on another database must not invalidate this store's
+    /// cached alias map: the publication epoch is keyed per database path, not
+    /// shared process-wide.
+    #[tokio::test]
+    async fn an_alias_epoch_bump_on_another_database_does_not_invalidate_this_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row("src/main.rs", Some("alpha"), "{}")],
+        );
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        store.load_legacy_aliases().await.expect("cache the alias");
+        assert!(store
+            .legacy_aliases_loaded
+            .load(std::sync::atomic::Ordering::Acquire));
+
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = open(&other_dir.path().join("other.lbug"));
+        other.invalidate_legacy_aliases();
+
+        // A reload would hit the injected failure; a cache hit resolves.
+        store
+            .legacy_alias_load_failures
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            store
+                .resolve_legacy_alias("alpha", "alpha::src/main.rs")
+                .await
+                .expect("the other database's publication leaves this cache valid")
+                .as_deref(),
+            Some("src/main.rs")
+        );
+    }
+
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn a_cached_alias_is_revalidated_after_another_handle_publishes() {
-        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
         seed(
@@ -64077,7 +67433,7 @@ mod store_migration {
         );
         // The engine forbids two `Database` handles in one process, so model
         // the other handle's publication by repointing the stored alias and
-        // bumping the process-wide epoch exactly as that handle would.
+        // bumping the per-database epoch exactly as that handle would.
         store
             .with_conn(|conn| {
                 conn.query(
@@ -64088,7 +67444,9 @@ mod store_migration {
             })
             .await
             .expect("alias repointed");
-        LEGACY_ALIAS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        store
+            .legacy_alias_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         assert_eq!(
             store
                 .resolve_legacy_alias("alpha", "alpha::src/main.rs")
@@ -64102,9 +67460,6 @@ mod store_migration {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn an_alias_load_racing_a_publication_is_not_installed() {
-        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
         seed(
@@ -64129,6 +67484,71 @@ mod store_migration {
         );
     }
 
+    /// A load that races a publication on a handle which already cached an
+    /// alias map must discard that map and mark the cache unloaded. Leaving
+    /// `loaded == true` beside the pre-race map would serve the stale target on
+    /// the next lookup.
+    #[tokio::test]
+    async fn an_alias_load_racing_a_publication_clears_an_already_loaded_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row("src/main.rs", Some("alpha"), "{}")],
+        );
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        store
+            .load_legacy_aliases()
+            .await
+            .expect("cache the pre-publication alias");
+        assert_eq!(
+            alias_target(&store, "alpha::src/main.rs").await.as_deref(),
+            Some("src/main.rs")
+        );
+
+        // The other handle's publication repoints the stored alias; this
+        // handle's in-flight load reads the new map but loses the race to
+        // install it.
+        store
+            .with_conn(|conn| {
+                conn.query(
+                    "MATCH (a:LegacyIdAlias {canonical_id: 'alpha::src/main.rs'}) \
+                     SET a.id = 'alpha::9::src/main.rs'",
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("alias repointed");
+        store
+            .legacy_alias_load_race
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        store
+            .load_legacy_aliases()
+            .await
+            .expect("the read itself succeeds");
+        assert!(
+            !store
+                .legacy_aliases_loaded
+                .load(std::sync::atomic::Ordering::Acquire),
+            "a raced load must not leave the pre-race map marked current"
+        );
+        assert!(
+            store
+                .legacy_aliases
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "the pre-race map is discarded"
+        );
+        assert_eq!(
+            alias_target(&store, "alpha::src/main.rs").await.as_deref(),
+            Some("alpha::9::src/main.rs"),
+            "the next lookup re-reads the repointed target"
+        );
+    }
+
     /// Finding 1 (#590): legacy alias migration must run under the migration
     /// write budget, not the 250ms read turn budget used by `with_conn`.
     /// PR #741 P2: recovery + alias refresh must run in ONE writer turn so a
@@ -64136,9 +67556,6 @@ mod store_migration {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn load_legacy_aliases_runs_migration_under_migration_write_budget() {
-        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
         seed(
@@ -64162,9 +67579,9 @@ mod store_migration {
             .legacy_aliases_loaded
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            // A parallel test bumped the process-global LEGACY_ALIAS_EPOCH via a
-            // delete/publish path, so this load refused to publish a map that may
-            // be stale. The migration work already ran; reload to publish.
+            // A publication on this database bumped its alias epoch while this
+            // load was in flight, so it refused to publish a map that may be
+            // stale. The migration work already ran; reload to publish.
             store
                 .load_legacy_aliases()
                 .await
@@ -64834,17 +68251,20 @@ mod store_migration {
 
         // Direct traversal of the reserved namespace is empty.
         let direct = store
-            .related(
-                QUARANTINE_NAMESPACE,
-                "orphan-a",
-                &[],
-                crate::graph_read::related::Direction::Both,
-                2,
-                &[],
-                50,
-                None,
-                &crate::graph_read::traversal::CrossNamespacePolicy::new(true, vec![]),
-            )
+            .related(crate::traits::RelatedRequest {
+                namespace: QUARANTINE_NAMESPACE,
+                seed: "orphan-a",
+                relations: &[],
+                direction: crate::graph_read::related::Direction::Both,
+                max_hops: 2,
+                memory_types: &[],
+                limit: 50,
+                cursor: None,
+                cross_namespace: &crate::graph_read::traversal::CrossNamespacePolicy::new(
+                    true,
+                    vec![],
+                ),
+            })
             .await
             .expect("direct quarantine traversal");
         assert!(direct.nodes.is_empty() && direct.edges.is_empty());
@@ -64864,17 +68284,20 @@ mod store_migration {
         // Cross-namespace traversal from a tenant must not walk into it, even
         // though `alpha::7::orphan-b` still carries the `alpha` prefix.
         let cross = store
-            .related(
-                "alpha",
-                "alpha-file",
-                &[],
-                crate::graph_read::related::Direction::Both,
-                2,
-                &[],
-                50,
-                None,
-                &crate::graph_read::traversal::CrossNamespacePolicy::new(true, vec![]),
-            )
+            .related(crate::traits::RelatedRequest {
+                namespace: "alpha",
+                seed: "alpha-file",
+                relations: &[],
+                direction: crate::graph_read::related::Direction::Both,
+                max_hops: 2,
+                memory_types: &[],
+                limit: 50,
+                cursor: None,
+                cross_namespace: &crate::graph_read::traversal::CrossNamespacePolicy::new(
+                    true,
+                    vec![],
+                ),
+            })
             .await
             .expect("cross-namespace traversal");
         let leaked_nodes: Vec<&str> = cross
@@ -65813,9 +69236,6 @@ mod store_migration {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn an_unverified_pre_init_open_does_not_mutate_aliases_or_null_rows() {
-        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
         seed(
@@ -65859,9 +69279,6 @@ mod store_migration {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn an_unverified_open_refuses_incomplete_alias_ledger() {
-        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
         seed(
@@ -66995,9 +70412,6 @@ mod store_migration {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn a_bare_prefixed_identity_is_updated_through_the_qualified_id() {
-        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
         seed(
@@ -67174,9 +70588,6 @@ mod store_migration {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn a_symbol_under_a_prefixed_bare_path_is_updated_in_place() {
-        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
         seed(
@@ -68589,9 +72000,6 @@ mod store_identity {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn a_metadata_only_upsert_through_an_alias_is_gated_by_a_conflicting_marker() {
-        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let fx = fixture("alias-probe-order");
         seeded_store(&fx, "legacy-row", "owner").await;
         std::fs::remove_file(crate::model_choice::store_state_path(&fx.db))
@@ -68612,7 +72020,9 @@ mod store_identity {
         // The alias map is cached per process and loaded at init, before the
         // row above existed; bump the epoch as another handle's publication
         // would, so the next lookup revalidates instead of trusting the cache.
-        LEGACY_ALIAS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        store
+            .legacy_alias_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 
         let (before_vector, before_payload) = store
             .get("probe", "legacy-row")
@@ -69033,5 +72443,4233 @@ mod store_identity {
             .expect("the retried adoption records the marker");
         assert_eq!(marker.descriptor(), serving("BGESmallENV15"));
         assert_eq!(marker.adopted_from_model.as_deref(), Some("BGESmallENV15"));
+    }
+}
+
+#[cfg(test)]
+mod ontology_projection_tx_tests {
+    use super::*;
+    use crate::store::ontology_catalog::{
+        managed_source_graphs, namespace_projection_scope, ontology_projection_document,
+        ONTOLOGY_MEMORY_TYPE,
+    };
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    const OWL: &str = "http://www.w3.org/2002/07/owl#";
+
+    async fn test_store() -> (TempDir, LadybugStore) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = LadybugStore::for_testing(dir.path().join("db"), 4).expect("open database");
+        store.init("probe").await.expect("create schema");
+        (dir, store)
+    }
+
+    fn ontology_payload(ttl: &str, metadata: Value) -> MemoryPayload {
+        MemoryPayload {
+            content: ttl.to_string(),
+            user_id: "owner".to_string(),
+            memory_type: ONTOLOGY_MEMORY_TYPE.to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        }
+    }
+
+    fn ontology_metadata(iri: &str, imports: &[&str]) -> Value {
+        json!({
+            "ontology": {
+                "format": "turtle",
+                "schema_role": "ontology",
+                "ontology_iri": iri,
+                "imports": imports,
+            }
+        })
+    }
+
+    async fn seed_row(store: &LadybugStore, namespace: &str, id: &str, payload: &MemoryPayload) {
+        let query = format!(
+            "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
+            escape_ladybug_string(id),
+            escape_ladybug_string(namespace),
+            escape_ladybug_string(&payload.content),
+            escape_ladybug_string(&payload.user_id),
+            escape_ladybug_string(&payload.memory_type),
+            escape_ladybug_string(&payload.metadata.to_string()),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&query)?;
+                Ok(())
+            })
+            .await
+            .expect("seed ontology row");
+    }
+
+    async fn project_ontology(
+        store: &LadybugStore,
+        namespace: &str,
+        id: &str,
+        payload: &MemoryPayload,
+    ) {
+        project_ontology_as(store, namespace, id, payload, false).await
+    }
+
+    /// Project an ontology row into the catalog, optionally registering the
+    /// graph inactive: the entry keeps its graph and triples but must stop
+    /// satisfying imports.
+    async fn project_ontology_as(
+        store: &LadybugStore,
+        namespace: &str,
+        id: &str,
+        payload: &MemoryPayload,
+        inactive: bool,
+    ) {
+        let (graph, document, metadata) = ontology_projection_document(namespace, id, payload)
+            .expect("valid ontology source")
+            .expect("ontology row");
+        let scope = namespace_projection_scope(namespace).expect("scope");
+        let mut options = ontology_projection_options(&metadata);
+        options.inactive = inactive;
+        let role = ontology_projection_role(&metadata);
+        let graph_iri = graph.graph_iri().to_string();
+        let db = store.db.clone();
+        let path = store.local_path.clone();
+        store
+            .with_conn(move |conn| {
+                let catalog = ontobug::Catalog::from_database_uninitialized(db, &path);
+                catalog
+                    .ensure_table_on(conn)
+                    .map_err(|error| anyhow::anyhow!(error))?;
+                conn.query("BEGIN TRANSACTION")?;
+                let projected = (|| -> ontobug::Result<()> {
+                    let named = NamedNode::new(&graph_iri)?;
+                    catalog.add_on(
+                        conn,
+                        ontobug::AddOnRequest {
+                            role,
+                            graph: GraphNameRef::NamedNode(named.as_ref()),
+                            document: document.as_slice(),
+                            format: ontobug::oxigraph::io::RdfFormat::Turtle,
+                            options: &options,
+                            scope: &scope,
+                        },
+                    )?;
+                    Ok(())
+                })();
+                finish_write_tx(conn, projected.map_err(|error| anyhow::anyhow!(error)))
+            })
+            .await
+            .expect("project ontology graph");
+    }
+
+    async fn project_registry(store: &LadybugStore, namespace: &str, document: &[u8]) {
+        let graph = ManagedOntologyGraphId::registry(namespace).expect("registry graph");
+        let graph_iri = graph.graph_iri().to_string();
+        let scope = namespace_projection_scope(namespace).expect("scope");
+        let document = document.to_vec();
+        let db = store.db.clone();
+        let path = store.local_path.clone();
+        store
+            .with_conn(move |conn| {
+                let catalog = ontobug::Catalog::from_database_uninitialized(db, &path);
+                catalog
+                    .ensure_table_on(conn)
+                    .map_err(|error| anyhow::anyhow!(error))?;
+                conn.query("BEGIN TRANSACTION")?;
+                let projected = (|| -> ontobug::Result<()> {
+                    let named = NamedNode::new(&graph_iri)?;
+                    catalog.add_on(
+                        conn,
+                        ontobug::AddOnRequest {
+                            role: ontobug::SchemaRole::Shacl,
+                            graph: GraphNameRef::NamedNode(named.as_ref()),
+                            document: document.as_slice(),
+                            format: ontobug::oxigraph::io::RdfFormat::Turtle,
+                            options: &ontobug::AddOptions::default(),
+                            scope: &scope,
+                        },
+                    )?;
+                    Ok(())
+                })();
+                finish_write_tx(conn, projected.map_err(|error| anyhow::anyhow!(error)))
+            })
+            .await
+            .expect("project registry graph");
+    }
+
+    async fn graph_state(store: &LadybugStore, namespace: &str, graph_iri: &str) -> (bool, usize) {
+        let scope = namespace_projection_scope(namespace).expect("scope");
+        let graph_iri = graph_iri.to_string();
+        let db = store.db.clone();
+        let path = store.local_path.clone();
+        store
+            .with_conn(move |conn| {
+                if !table_exists_checked(conn, "SchemaEntry")? {
+                    return Ok((false, 0));
+                }
+                let catalog = ontobug::Catalog::from_database_uninitialized(db, &path);
+                let token = format!("<{graph_iri}>");
+                let registered = catalog
+                    .list_on(conn)?
+                    .iter()
+                    .any(|entry| entry.graph.to_string() == token);
+                let triples = catalog.read_triples_on(conn, &token, &scope)?.len();
+                Ok((registered, triples))
+            })
+            .await
+            .expect("read graph state")
+    }
+
+    struct FaultGuard {
+        key: usize,
+    }
+
+    impl FaultGuard {
+        fn arm(store: &LadybugStore, faults: &[fault_injection::Fault]) -> Self {
+            let key = store.test_fault_key();
+            fault_injection::arm(key, faults);
+            Self { key }
+        }
+    }
+
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            fault_injection::disarm(self.key);
+        }
+    }
+
+    #[test]
+    fn finish_write_tx_reports_a_failed_rollback_instead_of_ignoring_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store =
+            LadybugStore::for_testing(dir.path().join("db"), 4).expect("open temp database");
+        let conn = Connection::new(&store.db).expect("connection");
+        // No transaction is open, so the engine refuses ROLLBACK: that refusal
+        // must reach the caller, chained behind the primary failure.
+        let error = finish_write_tx::<()>(&conn, Err(anyhow::anyhow!("projection failed")))
+            .expect_err("the primary error is returned");
+        let display = error.to_string();
+        assert!(display.contains("projection failed"), "{display}");
+        assert!(display.contains("rollback also failed"), "{display}");
+        let chain = format!("{error:#}");
+        assert!(chain.contains("projection failed"), "{chain}");
+        assert!(chain.contains("rollback also failed"), "{chain}");
+    }
+
+    #[test]
+    fn rollback_or_report_action_preserves_the_primary_variant() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store =
+            LadybugStore::for_testing(dir.path().join("db"), 4).expect("open temp database");
+        let conn = Connection::new(&store.db).expect("connection");
+        // No transaction is open, so the engine refuses ROLLBACK: that refusal
+        // is appended to the Storage message, never dropped.
+        let reported = rollback_or_report_action(
+            &conn,
+            crate::rdf::action::ActionError::Storage("primary action failure".to_string()),
+        );
+        match reported {
+            crate::rdf::action::ActionError::Storage(message) => {
+                assert!(message.contains("primary action failure"), "{message}");
+                assert!(message.contains("rollback also failed"), "{message}");
+            }
+            other => panic!("Storage must stay Storage, got {other:?}"),
+        }
+        // A variant without a string payload keeps its identity: the rollback
+        // failure is reported through the log, never folded into the primary.
+        let preserved = rollback_or_report_action(
+            &conn,
+            crate::rdf::action::ActionError::PermissionDenied("not yours".to_string()),
+        );
+        assert!(matches!(
+            preserved,
+            crate::rdf::action::ActionError::PermissionDenied(ref message) if message == "not yours"
+        ));
+        // With an open transaction the rollback succeeds and the primary error
+        // is returned untouched.
+        conn.query("BEGIN TRANSACTION").expect("begin");
+        let unchanged = rollback_or_report_action(
+            &conn,
+            crate::rdf::action::ActionError::Storage("primary".to_string()),
+        );
+        match unchanged {
+            crate::rdf::action::ActionError::Storage(message) => assert_eq!(message, "primary"),
+            other => panic!("expected the untouched Storage variant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn with_ontobug_catalog_on_conn_runs_inside_existing_write_transaction() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store =
+            LadybugStore::for_testing(dir.path().join("db"), 4).expect("open temp database");
+        let _ = store.dirty.take();
+        let conn = Connection::new(&store.db).expect("connection");
+        let catalog =
+            ontobug::Catalog::from_database_uninitialized(store.db.clone(), &store.local_path);
+        catalog.ensure_table_on(&conn).expect("schema");
+        let scope = namespace_projection_scope("probe").expect("scope");
+        let graph_iri = ManagedOntologyGraphId::registry("probe")
+            .expect("registry graph")
+            .graph_iri()
+            .to_string();
+
+        conn.query("BEGIN TRANSACTION").expect("begin");
+        LadybugStore::with_ontobug_catalog_on_conn(
+            &store.ontobug_catalog_on_conn(),
+            &conn,
+            &scope,
+            |catalog, conn, scope| {
+                let named = NamedNode::new(&graph_iri)?;
+                catalog.add_on(
+                    conn,
+                    ontobug::AddOnRequest {
+                        role: ontobug::SchemaRole::Shacl,
+                        graph: GraphNameRef::NamedNode(named.as_ref()),
+                        document: b"<http://example.org/Shape> a <http://www.w3.org/ns/shacl#NodeShape> .",
+                        format: ontobug::oxigraph::io::RdfFormat::Turtle,
+                        options: &ontobug::AddOptions::default(),
+                        scope,
+                    },
+                )?;
+                Ok(())
+            },
+        )
+        .expect("catalog work on the caller's connection");
+        conn.query("ROLLBACK").expect("rollback");
+
+        assert!(
+            catalog.list_on(&conn).expect("read entries").is_empty(),
+            "the caller's rollback must remove the catalog write: a second connection would escape it"
+        );
+        assert!(
+            store.dirty.is_set(),
+            "catalog work marks the store dirty even when it ends in an error"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_rolls_back_row_when_projection_drop_fails() {
+        let (_dir, store) = test_store().await;
+        let id = "probe::onto-a";
+        let ontology = "http://example.org/onto/a";
+        let ttl = format!("@prefix owl: <{OWL}> .\n<{ontology}> a owl:Ontology .\n");
+        let payload = ontology_payload(&ttl, ontology_metadata(ontology, &[]));
+        seed_row(&store, "probe", id, &payload).await;
+        project_ontology(&store, "probe", id, &payload).await;
+        let graph = ManagedOntologyGraphId::memory("probe", id).expect("graph id");
+        let before = graph_state(&store, "probe", graph.graph_iri()).await;
+        assert!(before.0 && before.1 > 0, "projection seeded: {before:?}");
+
+        let _faults = FaultGuard::arm(&store, &[fault_injection::Fault::OntologyProjectionDrop]);
+        let error = store
+            .delete("probe", id)
+            .await
+            .expect_err("the injected projection drop fails the delete");
+
+        assert!(
+            error
+                .to_string()
+                .contains("injected ontology projection drop"),
+            "{error}"
+        );
+        assert!(
+            store.get("probe", id).await.expect("read row").is_some(),
+            "the row delete must roll back with the failed projection drop"
+        );
+        assert_eq!(
+            graph_state(&store, "probe", graph.graph_iri()).await,
+            before,
+            "the source projection must be restored by the rollback"
+        );
+    }
+
+    #[tokio::test]
+    async fn relocate_rolls_back_move_when_projection_sync_fails() {
+        let (_dir, store) = test_store().await;
+        let id = "onto-a";
+        let ontology = "http://example.org/onto/a";
+        let ttl = format!("@prefix owl: <{OWL}> .\n<{ontology}> a owl:Ontology .\n");
+        let payload = ontology_payload(&ttl, ontology_metadata(ontology, &[]));
+        seed_row(&store, "probe", id, &payload).await;
+        project_ontology(&store, "probe", id, &payload).await;
+        let source_graph = ManagedOntologyGraphId::memory("probe", id).expect("source graph");
+        let destination_graph = ManagedOntologyGraphId::memory("other", id).expect("dest graph");
+        let source_before = graph_state(&store, "probe", source_graph.graph_iri()).await;
+        let destination_before = graph_state(&store, "other", destination_graph.graph_iri()).await;
+        assert!(source_before.0 && source_before.1 > 0);
+        assert_eq!(destination_before, (false, 0));
+
+        let _faults = FaultGuard::arm(&store, &[fault_injection::Fault::OntologyProjectionSync]);
+        let error = store
+            .relocate(id, "probe", "other")
+            .await
+            .expect_err("the injected projection sync fails the relocate");
+
+        assert!(
+            error
+                .to_string()
+                .contains("injected ontology projection sync"),
+            "{error}"
+        );
+        assert!(
+            store.get("probe", id).await.expect("read source").is_some(),
+            "the row must remain in the source namespace"
+        );
+        assert!(
+            store.get("other", id).await.expect("read dest").is_none(),
+            "the row must not appear in the destination namespace"
+        );
+        assert_eq!(
+            graph_state(&store, "probe", source_graph.graph_iri()).await,
+            source_before,
+            "the source projection must be restored"
+        );
+        assert_eq!(
+            graph_state(&store, "other", destination_graph.graph_iri()).await,
+            destination_before,
+            "the destination projection must be rolled back"
+        );
+    }
+
+    #[tokio::test]
+    async fn imported_ontology_delete_or_relocate_is_refused_without_mutation() {
+        let (_dir, store) = test_store().await;
+        let a_id = "onto-a";
+        let b_id = "onto-b";
+        let a_iri = "http://example.org/onto/a";
+        let b_iri = "http://example.org/onto/b";
+        let a_ttl = format!("@prefix owl: <{OWL}> .\n<{a_iri}> a owl:Ontology .\n");
+        let b_ttl =
+            format!("@prefix owl: <{OWL}> .\n<{b_iri}> a owl:Ontology ; owl:imports <{a_iri}> .\n");
+        let a_payload = ontology_payload(&a_ttl, ontology_metadata(a_iri, &[]));
+        let b_payload = ontology_payload(&b_ttl, ontology_metadata(b_iri, &[a_iri]));
+        seed_row(&store, "probe", a_id, &a_payload).await;
+        seed_row(&store, "probe", b_id, &b_payload).await;
+        project_ontology(&store, "probe", a_id, &a_payload).await;
+        project_ontology(&store, "probe", b_id, &b_payload).await;
+        let a_graph = ManagedOntologyGraphId::memory("probe", a_id).expect("a graph");
+        let b_graph = ManagedOntologyGraphId::memory("probe", b_id).expect("b graph");
+        let a_before = graph_state(&store, "probe", a_graph.graph_iri()).await;
+        let b_before = graph_state(&store, "probe", b_graph.graph_iri()).await;
+        let destination = ManagedOntologyGraphId::memory("other", a_id).expect("dest graph");
+
+        let delete_error = store
+            .delete("probe", a_id)
+            .await
+            .expect_err("a still-imported ontology cannot be deleted");
+        assert!(
+            delete_error.to_string().contains("still imported"),
+            "{delete_error}"
+        );
+        assert!(
+            store.get("probe", a_id).await.expect("read a").is_some(),
+            "the refused delete leaves the source row"
+        );
+        assert_eq!(
+            graph_state(&store, "probe", a_graph.graph_iri()).await,
+            a_before
+        );
+        assert_eq!(
+            graph_state(&store, "probe", b_graph.graph_iri()).await,
+            b_before
+        );
+
+        let relocate_error = store
+            .relocate(a_id, "probe", "other")
+            .await
+            .expect_err("a still-imported ontology cannot be relocated");
+        assert!(
+            relocate_error.to_string().contains("still imported"),
+            "{relocate_error}"
+        );
+        assert!(
+            store.get("probe", a_id).await.expect("read a").is_some(),
+            "the refused relocate leaves the source row"
+        );
+        assert!(store.get("other", a_id).await.expect("read dest").is_none());
+        assert_eq!(
+            graph_state(&store, "probe", a_graph.graph_iri()).await,
+            a_before
+        );
+        assert_eq!(
+            graph_state(&store, "probe", b_graph.graph_iri()).await,
+            b_before
+        );
+        assert_eq!(
+            graph_state(&store, "other", destination.graph_iri()).await,
+            (false, 0),
+            "the refused relocate adds no destination projection"
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_row_imported_by_an_ontology_delete_or_relocate_is_refused_without_mutation() {
+        let (_dir, store) = test_store().await;
+        let registry_id = crate::registry::registry_row_id("probe");
+        let registry_graph = ManagedOntologyGraphId::registry("probe").expect("registry graph");
+        let registry_ttl = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/Shape> a sh:NodeShape .\n";
+        let mut registry_metadata = crate::registry::registry_metadata(&["auth".to_string()]);
+        registry_metadata["shacl_shapes"] = json!(registry_ttl);
+        let registry_payload = MemoryPayload {
+            content: crate::registry::registry_content("probe"),
+            user_id: "owner".to_string(),
+            memory_type: "context".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: registry_metadata,
+        };
+        seed_row(&store, "probe", &registry_id, &registry_payload).await;
+        project_registry(&store, "probe", registry_ttl.as_bytes()).await;
+
+        let importer_id = "onto-b";
+        let importer_iri = "http://example.org/onto/b";
+        let imported = registry_graph.graph_iri().to_string();
+        let importer_ttl = format!(
+            "@prefix owl: <{OWL}> .\n<{importer_iri}> a owl:Ontology ; owl:imports <{imported}> .\n"
+        );
+        let importer_payload =
+            ontology_payload(&importer_ttl, ontology_metadata(importer_iri, &[&imported]));
+        seed_row(&store, "probe", importer_id, &importer_payload).await;
+        project_ontology(&store, "probe", importer_id, &importer_payload).await;
+        let importer_graph =
+            ManagedOntologyGraphId::memory("probe", importer_id).expect("importer graph");
+        let registry_before = graph_state(&store, "probe", registry_graph.graph_iri()).await;
+        let importer_before = graph_state(&store, "probe", importer_graph.graph_iri()).await;
+
+        let delete_error = store
+            .delete("probe", &registry_id)
+            .await
+            .expect_err("a still-imported registry row cannot be deleted");
+        assert!(
+            delete_error.to_string().contains("still imported"),
+            "{delete_error}"
+        );
+        assert!(
+            store
+                .get("probe", &registry_id)
+                .await
+                .expect("read registry")
+                .is_some(),
+            "the refused delete leaves the registry row"
+        );
+        assert_eq!(
+            graph_state(&store, "probe", registry_graph.graph_iri()).await,
+            registry_before
+        );
+        assert_eq!(
+            graph_state(&store, "probe", importer_graph.graph_iri()).await,
+            importer_before
+        );
+
+        let relocate_error = store
+            .relocate(&registry_id, "probe", "other")
+            .await
+            .expect_err("a still-imported registry row cannot be relocated");
+        assert!(
+            relocate_error.to_string().contains("still imported"),
+            "{relocate_error}"
+        );
+        assert!(
+            store
+                .get("probe", &registry_id)
+                .await
+                .expect("read registry")
+                .is_some(),
+            "the refused relocate leaves the registry row in its namespace"
+        );
+        assert!(store
+            .get("other", &registry_id)
+            .await
+            .expect("read dest")
+            .is_none());
+        assert_eq!(
+            graph_state(&store, "probe", registry_graph.graph_iri()).await,
+            registry_before
+        );
+        assert_eq!(
+            graph_state(&store, "probe", importer_graph.graph_iri()).await,
+            importer_before
+        );
+        let destination = ManagedOntologyGraphId::registry("other").expect("dest registry graph");
+        assert_eq!(
+            graph_state(&store, "other", destination.graph_iri()).await,
+            (false, 0),
+            "the refused relocate adds no destination projection"
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_projection_stamps_the_actual_row_id_as_source_id() {
+        let (_dir, store) = test_store().await;
+        // A registry row id is not always the namespace-derived formula (a
+        // relocated or externally seeded registry row): provenance follows the
+        // row, not the formula.
+        let id = "probe::custom-registry";
+        assert_ne!(id, crate::registry::registry_row_id("probe"));
+        let ttl = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/shape> a sh:NodeShape .\n";
+        let mut metadata = crate::registry::registry_metadata(&["auth".to_string()]);
+        metadata["shacl_shapes"] = json!(ttl);
+        let mut payload = ordinary_payload("fact");
+        payload.metadata = metadata;
+        store
+            .upsert("probe", id, vec![], payload)
+            .await
+            .expect("upsert the registry row");
+        let graph = ManagedOntologyGraphId::registry("probe").expect("registry graph");
+        let entry = schema_entry(&store, graph.graph_iri())
+            .await
+            .expect("the registry graph has a SchemaEntry");
+        assert_eq!(
+            entry.2, id,
+            "sourceId is the stored row id, never the namespace formula"
+        );
+    }
+
+    #[tokio::test]
+    async fn relocated_registry_projection_keeps_the_moved_row_id_as_source_id() {
+        let (_dir, store) = test_store().await;
+        let id = crate::registry::registry_row_id("probe");
+        let ttl = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/shape> a sh:NodeShape .\n";
+        let mut metadata = crate::registry::registry_metadata(&["auth".to_string()]);
+        metadata["shacl_shapes"] = json!(ttl);
+        let mut payload = ordinary_payload("fact");
+        payload.metadata = metadata;
+        store
+            .upsert("probe", &id, vec![], payload)
+            .await
+            .expect("upsert the registry row");
+        assert_eq!(
+            store
+                .relocate(&id, "probe", "other")
+                .await
+                .expect("relocate the registry row"),
+            RelocateOutcome::Moved
+        );
+        let destination = ManagedOntologyGraphId::registry("other").expect("dest registry graph");
+        let entry = schema_entry(&store, destination.graph_iri())
+            .await
+            .expect("the destination registry graph has a SchemaEntry");
+        assert_eq!(
+            entry.2, id,
+            "the moved row keeps its id; the destination graph must not claim the destination formula"
+        );
+        assert_ne!(entry.2, crate::registry::registry_row_id("other"));
+    }
+
+    #[tokio::test]
+    async fn upsert_revalidates_the_managed_payload_against_the_final_alias_id() {
+        let (_dir, store) = test_store().await;
+        let registry_id = crate::registry::registry_row_id("probe");
+        // Seed the registry row so the alias below is honored, not retired. No
+        // `eligibility: private`, so the legacy-alias protection does not
+        // refuse the alias before the id is resolved.
+        let valid = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/shape> a sh:NodeShape .\n";
+        let mut seed = ordinary_payload("fact");
+        seed.metadata = json!({"domain_registry": {"domains": []}, "shacl_shapes": valid});
+        store
+            .upsert("probe", &registry_id, vec![], seed)
+            .await
+            .expect("seed the registry row");
+        // A legacy alias rewrites the caller's spelling to the registry id.
+        let alias_target = registry_id.clone();
+        store
+            .with_conn(move |conn| {
+                conn.query(&format!(
+                    "MERGE (a:LegacyIdAlias {{canonical_id: 'probe::alias-request'}}) SET a.id = '{}', a.namespace = 'probe'",
+                    escape_ladybug_string(&alias_target)
+                ))?;
+                Ok(())
+            })
+            .await
+            .expect("record the alias");
+        // Legacy canonical content is registry identity only at the canonical id,
+        // so this payload is managed only if alias resolution feeds `final_id`.
+        let mut payload = ordinary_payload("fact");
+        payload.content = crate::registry::registry_content("probe");
+        payload.metadata = json!({"shacl_shapes": "not turtle @@@"});
+        let error = store
+            .upsert("probe", "alias-request", vec![], payload)
+            .await
+            .expect_err("the final id is the registry row: its managed payload must validate");
+        assert!(
+            error.to_string().contains("INVALID_ONTOLOGY_SYNTAX"),
+            "the final-id validation reports the catalog error, not a projection-time parse: {error}"
+        );
+    }
+
+    #[test]
+    fn managed_source_graphs_tracks_registry_namespace_and_ontology_id() {
+        let registry = crate::registry::registry_row_id("probe");
+        let registry_payload = MemoryPayload {
+            content: crate::registry::registry_content("probe"),
+            user_id: "system".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: crate::registry::registry_metadata(&["auth".to_string()]),
+        };
+        let registry_graphs =
+            managed_source_graphs("probe", &registry, &registry_payload).expect("registry graphs");
+        assert_eq!(
+            registry_graphs,
+            vec![ManagedOntologyGraphId::registry("probe").expect("registry graph")]
+        );
+        assert_eq!(
+            registry_graphs[0].source_id(),
+            registry,
+            "the source identity is the actual row id"
+        );
+        let ontology_payload = MemoryPayload {
+            content: "x".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "ontology".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        assert_eq!(
+            managed_source_graphs("probe", "probe::onto", &ontology_payload)
+                .expect("ontology graphs"),
+            vec![ManagedOntologyGraphId::memory("probe", "probe::onto").expect("memory graph")]
+        );
+        let ordinary = MemoryPayload {
+            content: "x".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        assert!(managed_source_graphs("probe", "probe::fact", &ordinary)
+            .expect("ordinary row")
+            .is_empty());
+        let mut marked_relocated = ordinary.clone();
+        marked_relocated.metadata = crate::registry::registry_metadata(&["auth".to_string()]);
+        assert_eq!(
+            managed_source_graphs("probe", "probe::fact", &marked_relocated)
+                .expect("registry metadata"),
+            vec![ManagedOntologyGraphId::registry("probe").expect("registry graph")],
+            "registry metadata names the registry graph even under another id"
+        );
+    }
+
+    fn ordinary_payload(memory_type: &str) -> MemoryPayload {
+        MemoryPayload {
+            content: "ordinary content".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: memory_type.to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        }
+    }
+
+    /// `(sha256, sourceKind, sourceId, projectorVersion)` of the SchemaEntry
+    /// registered for `graph_iri`, or `None` when the graph is not registered.
+    async fn schema_entry(
+        store: &LadybugStore,
+        graph_iri: &str,
+    ) -> Option<(String, String, String, String)> {
+        let graph = graph_iri.to_string();
+        store
+            .with_conn(move |conn| {
+                let mut rows = conn.query(&format!(
+                    "MATCH (e:SchemaEntry) WHERE e.graph = '{}' RETURN e.sha256, e.sourceKind, e.sourceId, e.projectorVersion LIMIT 1",
+                    escape_ladybug_string(&graph)
+                ))?;
+                Ok(rows
+                    .next()
+                    .map(|row| row.row_result())
+                    .transpose()?
+                    .map(|row| {
+                        (
+                            format!("{}", row[0]),
+                            format!("{}", row[1]),
+                            format!("{}", row[2]),
+                            format!("{}", row[3]),
+                        )
+                    }))
+            })
+            .await
+            .expect("read the schema entry")
+    }
+
+    /// Ids of projected content rows of `table` in one managed graph.
+    async fn projected_ids(
+        store: &LadybugStore,
+        table: &'static str,
+        graph_iri: &str,
+    ) -> Vec<String> {
+        let graph = graph_iri.to_string();
+        store
+            .with_conn(move |conn| {
+                let rows = conn.query(&format!(
+                    "MATCH (n:{table}) WHERE n.graph = '{}' RETURN n.id ORDER BY n.id",
+                    escape_ladybug_string(&graph)
+                ))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let row = row.row_result()?;
+                    out.push(format!("{}", row[0]));
+                }
+                Ok(out)
+            })
+            .await
+            .expect("read the projected rows")
+    }
+
+    #[tokio::test]
+    async fn upsert_ontology_memory_projects_schema_entry_and_graph() {
+        let (_dir, store) = test_store().await;
+        let id = "probe::onto-a";
+        let iri = "http://example.org/onto/a";
+        let ttl = format!(
+            "@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n<http://example.org/A> a owl:Class .\n"
+        );
+        let payload = ontology_payload(&ttl, ontology_metadata(iri, &[]));
+        store
+            .upsert("probe", id, vec![], payload)
+            .await
+            .expect("upsert the ontology row");
+        let graph = ManagedOntologyGraphId::memory("probe", id).expect("memory graph");
+
+        let (registered, triples) = graph_state(&store, "probe", graph.graph_iri()).await;
+        assert!(registered, "the managed graph is registered");
+        assert_eq!(
+            triples,
+            crate::store::ontology_catalog::parse_ontology_source(ttl.as_bytes())
+                .expect("valid Turtle")
+                .len(),
+            "every source triple is projected"
+        );
+        let entry = schema_entry(&store, graph.graph_iri())
+            .await
+            .expect("the managed graph has a SchemaEntry");
+        assert_eq!(
+            entry.0,
+            crate::store::ontology_catalog::sha256_hex(ttl.as_bytes()),
+            "SchemaEntry.sha256 records the source document"
+        );
+        assert_eq!(entry.1, "ontology_memory", "sourceKind");
+        assert_eq!(
+            entry.2, id,
+            "sourceId is the stored effective memory id, never the graph hash"
+        );
+        assert_eq!(entry.3, ontobug::ladybug::PROJECTOR_VERSION);
+        assert!(
+            !projected_ids(&store, "OntologyClass", graph.graph_iri())
+                .await
+                .is_empty(),
+            "the class is projected as a content node"
+        );
+    }
+
+    #[tokio::test]
+    async fn upsert_ontology_memory_replaces_projection_on_changed_sha256() {
+        let (_dir, store) = test_store().await;
+        let id = "probe::onto-a";
+        let iri = "http://example.org/onto/a";
+        let first = format!(
+            "@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n<http://example.org/First> a owl:Class .\n"
+        );
+        let second = format!(
+            "@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n<http://example.org/Second> a owl:Class .\n"
+        );
+        store
+            .upsert(
+                "probe",
+                id,
+                vec![],
+                ontology_payload(&first, ontology_metadata(iri, &[])),
+            )
+            .await
+            .expect("first ontology upsert");
+        let graph = ManagedOntologyGraphId::memory("probe", id).expect("memory graph");
+        let first_classes = projected_ids(&store, "OntologyClass", graph.graph_iri()).await;
+        assert_eq!(first_classes.len(), 1, "{first_classes:?}");
+
+        store
+            .upsert(
+                "probe",
+                id,
+                vec![],
+                ontology_payload(&second, ontology_metadata(iri, &[])),
+            )
+            .await
+            .expect("replacing ontology upsert");
+
+        let second_classes = projected_ids(&store, "OntologyClass", graph.graph_iri()).await;
+        assert_eq!(
+            second_classes.len(),
+            1,
+            "the replaced graph keeps no stale projected rows: {second_classes:?}"
+        );
+        assert_ne!(first_classes, second_classes, "the projection changed");
+        let entry = schema_entry(&store, graph.graph_iri())
+            .await
+            .expect("schema entry after replace");
+        assert_eq!(
+            entry.0,
+            crate::store::ontology_catalog::sha256_hex(second.as_bytes()),
+            "SchemaEntry.sha256 tracks the replaced source"
+        );
+        let (_, triples) = graph_state(&store, "probe", graph.graph_iri()).await;
+        assert_eq!(
+            triples,
+            crate::store::ontology_catalog::parse_ontology_source(second.as_bytes())
+                .expect("valid Turtle")
+                .len(),
+            "the graph holds exactly the replaced document"
+        );
+    }
+
+    #[tokio::test]
+    async fn upsert_rejects_malformed_ontology_ttl_without_mutating_source_or_projection() {
+        let (_dir, store) = test_store().await;
+        let id = "probe::onto-a";
+        let iri = "http://example.org/onto/a";
+        let valid = format!("@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n");
+        store
+            .upsert(
+                "probe",
+                id,
+                vec![],
+                ontology_payload(&valid, ontology_metadata(iri, &[])),
+            )
+            .await
+            .expect("seed the valid ontology row");
+        let graph = ManagedOntologyGraphId::memory("probe", id).expect("memory graph");
+        let before = graph_state(&store, "probe", graph.graph_iri()).await;
+        let entry_before = schema_entry(&store, graph.graph_iri()).await;
+        assert!(before.0 && entry_before.is_some());
+
+        let error = store
+            .upsert(
+                "probe",
+                id,
+                vec![],
+                ontology_payload("not turtle @@@", ontology_metadata(iri, &[])),
+            )
+            .await
+            .expect_err("malformed ontology Turtle is refused");
+        assert!(
+            error.to_string().contains("INVALID_ONTOLOGY_SYNTAX"),
+            "{error}"
+        );
+        assert_eq!(
+            store
+                .get("probe", id)
+                .await
+                .expect("read the source row")
+                .expect("the row still exists")
+                .1
+                .content,
+            valid,
+            "the stored source is unchanged"
+        );
+        assert_eq!(
+            graph_state(&store, "probe", graph.graph_iri()).await,
+            before,
+            "the stored projection is unchanged"
+        );
+        assert_eq!(
+            schema_entry(&store, graph.graph_iri()).await,
+            entry_before,
+            "the SchemaEntry is unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn upsert_rolls_back_when_projection_fails_after_row_write() {
+        let (_dir, store) = test_store().await;
+        let id = "probe::onto-a";
+        let iri = "http://example.org/onto/a";
+        let ttl = format!("@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n");
+        let graph = ManagedOntologyGraphId::memory("probe", id).expect("memory graph");
+
+        let _faults = FaultGuard::arm(&store, &[fault_injection::Fault::OntologyProjectionSync]);
+        let error = store
+            .upsert(
+                "probe",
+                id,
+                vec![],
+                ontology_payload(&ttl, ontology_metadata(iri, &[])),
+            )
+            .await
+            .expect_err("the injected projection failure fails the upsert");
+        assert!(
+            error
+                .to_string()
+                .contains("injected ontology projection sync"),
+            "{error}"
+        );
+        assert!(
+            store
+                .get("probe", id)
+                .await
+                .expect("read the row")
+                .is_none(),
+            "the source row rolls back with the failed projection"
+        );
+        assert_eq!(
+            graph_state(&store, "probe", graph.graph_iri()).await,
+            (false, 0),
+            "no partial projection survives the rollback"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_machine_record_refuses_ontology_rows() {
+        let (_dir, store) = test_store().await;
+        let id = "probe::onto-a";
+        let iri = "http://example.org/onto/a";
+        let ttl = format!("@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n");
+        let payload = ontology_payload(&ttl, ontology_metadata(iri, &[]));
+
+        let append = store
+            .append_record("probe", id, vec![], payload.clone())
+            .await
+            .expect_err("append_record refuses an ontology row");
+        assert!(append.to_string().contains("use upsert"), "{append}");
+        let put = store
+            .put_record("probe", id, vec![], payload)
+            .await
+            .expect_err("put_record refuses an ontology row");
+        assert!(put.to_string().contains("use upsert"), "{put}");
+        assert!(
+            store
+                .get("probe", id)
+                .await
+                .expect("read the row")
+                .is_none(),
+            "a refused machine record writes nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn retype_into_or_out_of_ontology_updates_projection_by_post_image() {
+        let (_dir, store) = test_store().await;
+        let id = "probe::row";
+        let iri = "http://example.org/onto/a";
+        let ttl = format!("@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n");
+        let graph = ManagedOntologyGraphId::memory("probe", id).expect("memory graph");
+
+        store
+            .upsert("probe", id, vec![], ordinary_payload("fact"))
+            .await
+            .expect("seed an ordinary row");
+        assert_eq!(
+            graph_state(&store, "probe", graph.graph_iri()).await,
+            (false, 0)
+        );
+
+        store
+            .upsert(
+                "probe",
+                id,
+                vec![],
+                ontology_payload(&ttl, ontology_metadata(iri, &[])),
+            )
+            .await
+            .expect("retype into ontology");
+        assert!(
+            graph_state(&store, "probe", graph.graph_iri()).await.0,
+            "the post-image projects the graph"
+        );
+
+        store
+            .upsert("probe", id, vec![], ordinary_payload("fact"))
+            .await
+            .expect("retype out of ontology");
+        assert_eq!(
+            graph_state(&store, "probe", graph.graph_iri()).await,
+            (false, 0),
+            "the post-image drops the graph"
+        );
+        assert_eq!(
+            store
+                .get("probe", id)
+                .await
+                .expect("read the row")
+                .expect("the row exists")
+                .1
+                .memory_type,
+            "fact"
+        );
+    }
+
+    #[tokio::test]
+    async fn append_record_and_put_record_refuse_ontology_rows_and_targets() {
+        let (_dir, store) = test_store().await;
+        let id = "probe::onto-a";
+        let iri = "http://example.org/onto/a";
+        let ttl = format!("@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n");
+        store
+            .upsert(
+                "probe",
+                id,
+                vec![],
+                ontology_payload(&ttl, ontology_metadata(iri, &[])),
+            )
+            .await
+            .expect("seed the ontology row");
+
+        for error in [
+            store
+                .append_record("probe", id, vec![], ordinary_payload("fact"))
+                .await
+                .expect_err("append refuses an existing ontology target"),
+            store
+                .put_record("probe", id, vec![], ordinary_payload("fact"))
+                .await
+                .expect_err("put refuses an existing ontology target"),
+        ] {
+            assert!(error.to_string().contains("use upsert"), "{error}");
+        }
+        assert_eq!(
+            store
+                .get("probe", id)
+                .await
+                .expect("read the row")
+                .expect("the row exists")
+                .1
+                .memory_type,
+            "ontology",
+            "a refused retype leaves the ontology row untouched"
+        );
+
+        // Control: an ordinary row still flows through both surfaces.
+        let plain = "probe::plain";
+        store
+            .append_record("probe", plain, vec![], ordinary_payload("fact"))
+            .await
+            .expect("append an ordinary row");
+        store
+            .put_record("probe", plain, vec![], ordinary_payload("fact"))
+            .await
+            .expect("put an ordinary row");
+    }
+
+    #[tokio::test]
+    async fn machine_record_refuses_unreadable_target_metadata_instead_of_defaulting() {
+        let (_dir, store) = test_store().await;
+        let id = "probe::corrupt-metadata";
+        store
+            .append_record("probe", id, vec![], ordinary_payload("fact"))
+            .await
+            .expect("seed an ordinary row");
+        store
+            .with_conn(|conn| {
+                conn.query(&format!(
+                    "MATCH (m:Memory {{id: '{}'}}) SET m.metadata = 'not json'",
+                    escape_ladybug_string(id)
+                ))?;
+                Ok(())
+            })
+            .await
+            .expect("corrupt the stored metadata");
+        let error = store
+            .append_record("probe", id, vec![], ordinary_payload("fact"))
+            .await
+            .expect_err("unreadable metadata is refused, never read as empty");
+        assert!(error.to_string().contains("unreadable metadata"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn machine_record_refuses_a_cross_namespace_managed_target() {
+        let (_dir, store) = test_store().await;
+        // Ids are globally unique: a managed row in another namespace must get
+        // the actionable upsert refusal, not a raw primary-key violation.
+        let ontology_id = "shared-ontology-id";
+        let iri = "http://example.org/onto/shared";
+        let ttl = format!("@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n");
+        store
+            .upsert(
+                "probe",
+                ontology_id,
+                vec![],
+                ontology_payload(&ttl, ontology_metadata(iri, &[])),
+            )
+            .await
+            .expect("seed the ontology row");
+        let registry_id = "shared-registry-id";
+        let mut registry_payload = ordinary_payload("fact");
+        registry_payload.metadata = crate::registry::registry_metadata(&["auth".to_string()]);
+        store
+            .upsert("probe", registry_id, vec![], registry_payload)
+            .await
+            .expect("seed the registry row");
+        for (id, kind) in [(ontology_id, "ontology"), (registry_id, "registry")] {
+            for error in [
+                store
+                    .append_record("other", id, vec![], ordinary_payload("fact"))
+                    .await
+                    .expect_err("append refuses a cross-namespace managed target"),
+                store
+                    .put_record("other", id, vec![], ordinary_payload("fact"))
+                    .await
+                    .expect_err("put refuses a cross-namespace managed target"),
+            ] {
+                let message = error.to_string();
+                assert!(message.contains("use upsert"), "{message}");
+                assert!(
+                    message.contains(kind) && message.contains("namespace 'probe'"),
+                    "the refusal names the managed kind and its real namespace: {message}"
+                );
+            }
+        }
+        // Ordinary cross-namespace collisions keep their existing handling.
+        store
+            .append_record("probe", "ordinary-shared", vec![], ordinary_payload("fact"))
+            .await
+            .expect("seed an ordinary row");
+        assert!(
+            store
+                .append_record("other", "ordinary-shared", vec![], ordinary_payload("fact"))
+                .await
+                .is_err(),
+            "an ordinary cross-namespace collision still errors"
+        );
+    }
+
+    #[tokio::test]
+    async fn ontology_projection_refuses_store_internal_namespaces() {
+        // Every reserved form: the canonical quarantine constant, the legacy
+        // literal the spec names, and the shared embedded storage scope.
+        // General legacy rows of a tenant named `_quarantine` stay readable
+        // elsewhere; projection refuses all of them.
+        for reserved in [
+            QUARANTINE_NAMESPACE,
+            "_quarantine",
+            crate::store::ontology_catalog::EMBEDDED_NAMESPACE,
+        ] {
+            let error = namespace_projection_scope(reserved)
+                .expect_err("a store-internal namespace is not a projection namespace");
+            assert_eq!(error.code, "QUARANTINE_NAMESPACE_REFUSED");
+            assert!(
+                ManagedOntologyGraphId::registry(reserved).is_err(),
+                "a reserved registry graph is refused"
+            );
+            assert!(
+                ManagedOntologyGraphId::memory(reserved, "row").is_err(),
+                "a reserved memory graph is refused"
+            );
+            let reserved_payload = MemoryPayload {
+                content: crate::registry::registry_content(reserved),
+                user_id: "u".to_string(),
+                memory_type: "context".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({}),
+            };
+            assert!(
+                managed_source_graphs(
+                    reserved,
+                    &crate::registry::registry_row_id(reserved),
+                    &reserved_payload,
+                )
+                .is_err(),
+                "the managed-source detector refuses the reserved namespace"
+            );
+        }
+    }
+
+    fn action_batch(writes: Vec<(&str, MemoryPayload)>) -> crate::rdf::action::ActionWriteSet {
+        crate::rdf::action::ActionWriteSet {
+            expected_heads: Vec::new(),
+            writes: writes
+                .into_iter()
+                .map(|(id, payload)| crate::rdf::action::StagedMemoryWrite {
+                    id: id.to_string(),
+                    // A zero vector keeps the batch metadata-only: these tests
+                    // exercise projection, not embedding identity.
+                    vector: vec![0.0; 4],
+                    payload,
+                })
+                .collect(),
+            edge_deltas: Vec::new(),
+        }
+    }
+
+    fn plain_payload(content: &str) -> MemoryPayload {
+        MemoryPayload {
+            content: content.to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_action_batch_projects_ontology_rows_once_before_commit() {
+        let (_dir, store) = test_store().await;
+        let ns = "batch-project-once";
+        store.init(ns).await.expect("init");
+        let iri = "http://example.org/onto/batch-a";
+        let ttl = format!("@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n");
+        managed_projection_probe::reset(ns);
+
+        store
+            .commit_action_batch(
+                ns,
+                action_batch(vec![
+                    (
+                        "onto-a",
+                        ontology_payload(&ttl, ontology_metadata(iri, &[])),
+                    ),
+                    ("plain-a", plain_payload("ordinary row")),
+                ]),
+            )
+            .await
+            .expect("the batch commits its ontology row and its ordinary row together");
+
+        let effective = "onto-a";
+        assert!(
+            store
+                .get(ns, effective)
+                .await
+                .expect("read ontology row")
+                .is_some(),
+            "the ontology row is committed"
+        );
+        assert!(
+            store
+                .get(ns, "plain-a")
+                .await
+                .expect("read plain row")
+                .is_some(),
+            "the ordinary row is committed"
+        );
+        let graph = ManagedOntologyGraphId::memory(ns, effective).expect("graph id");
+        let (registered, triples) = graph_state(&store, ns, graph.graph_iri()).await;
+        assert!(
+            registered && triples > 0,
+            "the ontology graph is projected: registered={registered} triples={triples}"
+        );
+        assert_eq!(
+            managed_projection_probe::count_for_namespace(ns),
+            1,
+            "one projection pass for the whole batch"
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_action_batch_rolls_back_all_writes_when_projection_fails() {
+        let (_dir, store) = test_store().await;
+        let ns = "batch-rollback-ns";
+        store.init(ns).await.expect("init");
+        let iri = "http://example.org/onto/batch-rb";
+        let ttl = format!("@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n");
+        let _faults = FaultGuard::arm(&store, &[fault_injection::Fault::OntologyProjectionSync]);
+
+        let error = store
+            .commit_action_batch(
+                ns,
+                action_batch(vec![
+                    (
+                        "onto-rb",
+                        ontology_payload(&ttl, ontology_metadata(iri, &[])),
+                    ),
+                    (
+                        "plain-rb",
+                        plain_payload("must roll back with the projection"),
+                    ),
+                ]),
+            )
+            .await
+            .expect_err("the injected projection failure must fail the batch");
+
+        assert!(
+            error
+                .to_string()
+                .contains("injected ontology projection sync"),
+            "{error}"
+        );
+        assert!(
+            store
+                .get(ns, "onto-rb")
+                .await
+                .expect("read ontology row")
+                .is_none(),
+            "the ontology row rolls back with the failed projection"
+        );
+        assert!(
+            store
+                .get(ns, "plain-rb")
+                .await
+                .expect("read plain row")
+                .is_none(),
+            "the ordinary row rolls back with the failed projection"
+        );
+        let graph = ManagedOntologyGraphId::memory(ns, "onto-rb").expect("graph id");
+        assert_eq!(
+            graph_state(&store, ns, graph.graph_iri()).await,
+            (false, 0),
+            "no partial projection survives the rollback"
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_action_batch_orders_intra_batch_ontology_import_dependencies() {
+        let (_dir, store) = test_store().await;
+        let ns = "batch-topo-ns";
+        store.init(ns).await.expect("init");
+        let a_iri = "http://example.org/onto/topo-a";
+        let b_iri = "http://example.org/onto/topo-b";
+        let b_ttl = format!("@prefix owl: <{OWL}> .\n<{b_iri}> a owl:Ontology .\n");
+        let a_ttl =
+            format!("@prefix owl: <{OWL}> .\n<{a_iri}> a owl:Ontology ; owl:imports <{b_iri}> .\n");
+        managed_projection_probe::reset(ns);
+
+        store
+            .commit_action_batch(
+                ns,
+                action_batch(vec![
+                    // A is listed first on purpose: only dependency order succeeds.
+                    (
+                        "onto-a",
+                        ontology_payload(&a_ttl, ontology_metadata(a_iri, &[b_iri])),
+                    ),
+                    (
+                        "onto-b",
+                        ontology_payload(&b_ttl, ontology_metadata(b_iri, &[])),
+                    ),
+                ]),
+            )
+            .await
+            .expect("the importer is projected after the graph it imports");
+
+        let a_graph = ManagedOntologyGraphId::memory(ns, "onto-a").expect("a graph");
+        let b_graph = ManagedOntologyGraphId::memory(ns, "onto-b").expect("b graph");
+        assert_eq!(
+            managed_projection_probe::order_for_namespace(ns),
+            vec![
+                b_graph.graph_iri().to_string(),
+                a_graph.graph_iri().to_string()
+            ],
+            "the imported graph is projected before its importer"
+        );
+        assert!(graph_state(&store, ns, a_graph.graph_iri()).await.0);
+        assert!(graph_state(&store, ns, b_graph.graph_iri()).await.0);
+
+        // An import cycle fails closed and rolls the whole batch back.
+        let c_iri = "http://example.org/onto/topo-c";
+        let d_iri = "http://example.org/onto/topo-d";
+        let c_ttl =
+            format!("@prefix owl: <{OWL}> .\n<{c_iri}> a owl:Ontology ; owl:imports <{d_iri}> .\n");
+        let d_ttl =
+            format!("@prefix owl: <{OWL}> .\n<{d_iri}> a owl:Ontology ; owl:imports <{c_iri}> .\n");
+        let cycle_error = store
+            .commit_action_batch(
+                ns,
+                action_batch(vec![
+                    (
+                        "onto-c",
+                        ontology_payload(&c_ttl, ontology_metadata(c_iri, &[d_iri])),
+                    ),
+                    (
+                        "onto-d",
+                        ontology_payload(&d_ttl, ontology_metadata(d_iri, &[c_iri])),
+                    ),
+                ]),
+            )
+            .await
+            .expect_err("an import cycle fails closed");
+        assert!(cycle_error.to_string().contains("cycle"), "{cycle_error}");
+        assert!(
+            store.get(ns, "onto-c").await.expect("read c").is_none(),
+            "a cycle writes nothing"
+        );
+        assert!(
+            store.get(ns, "onto-d").await.expect("read d").is_none(),
+            "a cycle writes nothing"
+        );
+
+        // A dependency neither registered nor in the batch fails closed.
+        let e_iri = "http://example.org/onto/topo-e";
+        let missing_iri = "http://example.org/onto/topo-missing";
+        let e_ttl = format!(
+            "@prefix owl: <{OWL}> .\n<{e_iri}> a owl:Ontology ; owl:imports <{missing_iri}> .\n"
+        );
+        let missing_error = store
+            .commit_action_batch(
+                ns,
+                action_batch(vec![(
+                    "onto-e",
+                    ontology_payload(&e_ttl, ontology_metadata(e_iri, &[missing_iri])),
+                )]),
+            )
+            .await
+            .expect_err("a missing import fails closed");
+        assert!(
+            missing_error.to_string().contains("missing import"),
+            "{missing_error}"
+        );
+        assert!(
+            store.get(ns, "onto-e").await.expect("read e").is_none(),
+            "a missing dependency writes nothing"
+        );
+    }
+
+    struct ScenarioEmbedder(usize);
+
+    #[async_trait]
+    impl crate::traits::Embedder for ScenarioEmbedder {
+        async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+            Ok(vec![0.1; self.0])
+        }
+        fn dimensions(&self) -> usize {
+            self.0
+        }
+    }
+
+    #[tokio::test]
+    async fn scenario_commit_does_not_double_project_catalog() {
+        use crate::rdf::scenario::{
+            commit_scenario, create_scenario, stage_scenario_memory, ScenarioCommitOutcome,
+            ScenarioMemoryStage,
+        };
+
+        let (_dir, store) = test_store().await;
+        let embedder = ScenarioEmbedder(4);
+        let ns = "scenario-single-projection";
+        store.init(ns).await.expect("init");
+        let security = crate::rdf::action::ActionSecurityContext {
+            authenticated_principal: "admin".to_string(),
+            requested_principal: Some("bosun".to_string()),
+        };
+        create_scenario(
+            &store,
+            ns,
+            Some("scen-projection".to_string()),
+            None,
+            None,
+            &security,
+        )
+        .expect("create scenario");
+        let ontology_iri = "http://example.org/scenario/ontology";
+        let ttl = format!("@prefix owl: <{OWL}> .\n<{ontology_iri}> a owl:Ontology .\n");
+        stage_scenario_memory(
+            &store,
+            &security,
+            ScenarioMemoryStage {
+                namespace: ns,
+                scenario_id: "scen-projection",
+                memory_id: Some("scen-onto".to_string()),
+                memory_type: "ontology",
+                content: &ttl,
+                metadata: ontology_metadata(ontology_iri, &[]),
+                retire_id: None,
+                edges: Vec::new(),
+            },
+        )
+        .await
+        .expect("stage ontology row");
+
+        managed_projection_probe::reset(ns);
+        let outcome = commit_scenario(&store, &embedder, ns, "scen-projection", false, &security)
+            .await
+            .expect("commit scenario");
+        assert!(
+            matches!(outcome, ScenarioCommitOutcome::Committed { .. }),
+            "{outcome:?}"
+        );
+
+        assert_eq!(
+            managed_projection_probe::count_for_namespace(ns),
+            1,
+            "the scenario commit projects its managed source exactly once, through the batch transaction"
+        );
+        assert!(
+            store
+                .get(ns, "scen-onto")
+                .await
+                .expect("read committed row")
+                .is_some(),
+            "the scenario's ontology row is committed"
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_action_batch_refuses_import_satisfied_only_by_inactive_catalog_entry() {
+        let (_dir, store) = test_store().await;
+        let ns = "batch-import-inactive-ns";
+        store.init(ns).await.expect("init");
+        let active_iri = "http://example.org/onto/active-entry";
+        let inactive_iri = "http://example.org/onto/inactive-entry";
+        let active_ttl = format!("@prefix owl: <{OWL}> .\n<{active_iri}> a owl:Ontology .\n");
+        let inactive_ttl = format!("@prefix owl: <{OWL}> .\n<{inactive_iri}> a owl:Ontology .\n");
+        project_ontology(
+            &store,
+            ns,
+            "seed-active",
+            &ontology_payload(&active_ttl, ontology_metadata(active_iri, &[])),
+        )
+        .await;
+        // The entry stays registered with its triples, but is inactive: it
+        // must not satisfy an import.
+        project_ontology_as(
+            &store,
+            ns,
+            "seed-inactive",
+            &ontology_payload(&inactive_ttl, ontology_metadata(inactive_iri, &[])),
+            true,
+        )
+        .await;
+
+        // An active in-scope registered import still resolves: the filter
+        // must not reject the healthy case.
+        let live_iri = "http://example.org/onto/live-importer";
+        let live_ttl = format!(
+            "@prefix owl: <{OWL}> .\n<{live_iri}> a owl:Ontology ; owl:imports <{active_iri}> .\n"
+        );
+        store
+            .commit_action_batch(
+                ns,
+                action_batch(vec![(
+                    "onto-live-importer",
+                    ontology_payload(&live_ttl, ontology_metadata(live_iri, &[active_iri])),
+                )]),
+            )
+            .await
+            .expect("an active in-scope registered import resolves");
+
+        let stale_iri = "http://example.org/onto/stale-importer";
+        let stale_ttl = format!(
+            "@prefix owl: <{OWL}> .\n<{stale_iri}> a owl:Ontology ; owl:imports <{inactive_iri}> .\n"
+        );
+        let error = store
+            .commit_action_batch(
+                ns,
+                action_batch(vec![(
+                    "onto-stale-importer",
+                    ontology_payload(&stale_ttl, ontology_metadata(stale_iri, &[inactive_iri])),
+                )]),
+            )
+            .await
+            .expect_err("an inactive catalog entry must not satisfy an import");
+        assert!(error.to_string().contains("missing import"), "{error}");
+        assert!(
+            store
+                .get(ns, "onto-stale-importer")
+                .await
+                .expect("read stale importer")
+                .is_none(),
+            "the refused import writes nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_action_batch_refuses_import_satisfied_only_by_out_of_scope_graph() {
+        let (_dir, store) = test_store().await;
+        let ns = "batch-import-scope-ns";
+        let other = "batch-import-other-ns";
+        store.init(ns).await.expect("init");
+        let foreign_iri = "http://example.org/onto/foreign-entry";
+        let foreign_ttl = format!("@prefix owl: <{OWL}> .\n<{foreign_iri}> a owl:Ontology .\n");
+        // Registered and active, but in another namespace: out of this
+        // namespace's projection scope.
+        project_ontology(
+            &store,
+            other,
+            "seed-foreign",
+            &ontology_payload(&foreign_ttl, ontology_metadata(foreign_iri, &[])),
+        )
+        .await;
+
+        let importer_iri = "http://example.org/onto/foreign-importer";
+        let importer_ttl = format!(
+            "@prefix owl: <{OWL}> .\n<{importer_iri}> a owl:Ontology ; owl:imports <{foreign_iri}> .\n"
+        );
+        let error = store
+            .commit_action_batch(
+                ns,
+                action_batch(vec![(
+                    "onto-foreign-importer",
+                    ontology_payload(
+                        &importer_ttl,
+                        ontology_metadata(importer_iri, &[foreign_iri]),
+                    ),
+                )]),
+            )
+            .await
+            .expect_err("a graph registered in another namespace must not satisfy an import");
+        assert!(error.to_string().contains("missing import"), "{error}");
+        assert!(
+            store
+                .get(ns, "onto-foreign-importer")
+                .await
+                .expect("read foreign importer")
+                .is_none(),
+            "the refused import writes nothing"
+        );
+    }
+
+    fn ontology_row_metadata(valid_from: i64, schema_role: Option<&str>) -> Value {
+        let mut metadata = json!({
+            "ontology": {
+                "format": "turtle",
+                "ontology_iri": "https://example.org/onto/refresh",
+            },
+            "valid_from": valid_from,
+        });
+        if let Some(role) = schema_role {
+            metadata["ontology"]["schema_role"] = json!(role);
+        }
+        metadata
+    }
+
+    #[tokio::test]
+    async fn refresh_ontology_loads_active_ontology_rows_deterministically() {
+        let (_dir, store) = test_store().await;
+        let thing = "https://example.org/Thing";
+        let row_ttl = |target: &str, child: &str| {
+            format!(
+                "@prefix owl: <{OWL}> .\n\
+                 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+                 <{thing}> owl:equivalentClass <{target}> .\n\
+                 <https://example.org/{child}> rdfs:subClassOf <https://example.org/Parent> .\n"
+            )
+        };
+
+        let mut early = ontology_row_metadata(10, None);
+        early["ontology"]["ontology_iri"] = json!("https://example.org/onto/early");
+        seed_row(
+            &store,
+            "probe",
+            "onto-early",
+            &ontology_payload(&row_ttl("https://example.org/Early", "EarlyChild"), early),
+        )
+        .await;
+
+        // Same valid_from: the id breaks the tie, so onto-late-b is last.
+        for (id, target, child) in [
+            ("onto-late-a", "https://example.org/LateA", "LateAChild"),
+            ("onto-late-b", "https://example.org/LateB", "LateBChild"),
+        ] {
+            seed_row(
+                &store,
+                "probe",
+                id,
+                &ontology_payload(&row_ttl(target, child), ontology_row_metadata(20, None)),
+            )
+            .await;
+        }
+
+        let mut archived = ontology_row_metadata(30, None);
+        archived["archived"] = json!(true);
+        seed_row(
+            &store,
+            "probe",
+            "onto-archived",
+            &ontology_payload(
+                &row_ttl("https://example.org/Archived", "ArchivedChild"),
+                archived,
+            ),
+        )
+        .await;
+
+        let mut expired = ontology_row_metadata(40, None);
+        expired["valid_to"] = json!(1);
+        seed_row(
+            &store,
+            "probe",
+            "onto-expired",
+            &ontology_payload(
+                &row_ttl("https://example.org/Expired", "ExpiredChild"),
+                expired,
+            ),
+        )
+        .await;
+
+        let mut conflicting = ontology_row_metadata(50, None);
+        conflicting["mesh"] = json!({"conflict": true});
+        seed_row(
+            &store,
+            "probe",
+            "onto-conflicting",
+            &ontology_payload(
+                &row_ttl("https://example.org/Conflicting", "ConflictingChild"),
+                conflicting,
+            ),
+        )
+        .await;
+
+        store.refresh_ontology("probe").await;
+        let idx = store.get_ontology("probe");
+        assert_eq!(
+            idx.equivalent_of(thing),
+            Some("https://example.org/LateB".to_string()),
+            "rows apply in (valid_from, id) order: the last active row wins"
+        );
+        for child in ["EarlyChild", "LateAChild", "LateBChild"] {
+            assert!(
+                idx.super_classes(&format!("https://example.org/{child}"))
+                    .contains("https://example.org/Parent"),
+                "active ontology row '{child}' must contribute its subClassOf assertion"
+            );
+        }
+        for child in ["ArchivedChild", "ExpiredChild", "ConflictingChild"] {
+            assert!(
+                idx.super_classes(&format!("https://example.org/{child}"))
+                    .is_empty(),
+                "archived, expired, and conflicting row '{child}' must not load"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_ontology_registry_metadata_wins_over_ontology_rows() {
+        let (_dir, store) = test_store().await;
+        let thing = "https://example.org/Thing";
+        let row_only = "https://example.org/RowOnly";
+        let registry_target = "https://example.org/RegistryTarget";
+        let row_target = "https://example.org/RowTarget";
+        let row_only_target = "https://example.org/RowOnlyTarget";
+        let shape_iri = "https://example.org/PrecedenceShape";
+        let rule_class = "https://neurostrata.org/vocab#Rule";
+        let domain_path = "https://neurostrata.org/vocab#domain";
+
+        let registry_shape = format!(
+            "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
+             <{shape_iri}> a sh:NodeShape ;\n\
+                 sh:targetClass <{rule_class}> ;\n\
+                 sh:property [ sh:path <{domain_path}> ; sh:minCount 1 ; sh:message \"registry shape wins\" ] .\n"
+        );
+        let mut registry_metadata = crate::registry::registry_metadata(&[]);
+        registry_metadata["vocabulary"] = json!({
+            "equivalents": [[thing, registry_target]]
+        });
+        registry_metadata["shacl_shapes"] = json!(registry_shape);
+        let registry_id = crate::registry::registry_row_id("probe");
+        let registry_payload = MemoryPayload {
+            content: crate::registry::registry_content("probe"),
+            user_id: "owner".to_string(),
+            memory_type: "context".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: registry_metadata,
+        };
+        seed_row(&store, "probe", &registry_id, &registry_payload).await;
+
+        let row_shape = format!(
+            "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
+             <{shape_iri}> a sh:NodeShape ;\n\
+                 sh:targetClass <{rule_class}> ;\n\
+                 sh:property [ sh:path <{domain_path}> ; sh:minCount 2 ; sh:message \"row shape loses\" ] .\n"
+        );
+        let row_vocabulary_ttl = format!(
+            "@prefix owl: <{OWL}> .\n\
+             <{thing}> owl:equivalentClass <{row_target}> .\n\
+             <{row_only}> owl:equivalentClass <{row_only_target}> .\n"
+        );
+        seed_row(
+            &store,
+            "probe",
+            "onto-precedence-vocabulary",
+            &ontology_payload(
+                &row_vocabulary_ttl,
+                ontology_row_metadata(1, Some("ontology")),
+            ),
+        )
+        .await;
+        seed_row(
+            &store,
+            "probe",
+            "onto-precedence-shape",
+            &ontology_payload(&row_shape, ontology_row_metadata(2, Some("shacl"))),
+        )
+        .await;
+
+        store.refresh_ontology("probe").await;
+        let idx = store.get_ontology("probe");
+        assert_eq!(
+            idx.equivalent_of(thing),
+            Some(registry_target.to_string()),
+            "registry vocabulary outranks an ontology row for the same term"
+        );
+        assert_eq!(
+            idx.equivalent_of(row_only),
+            Some(row_only_target.to_string()),
+            "the ontology row still extends terms the registry does not define"
+        );
+
+        let payload = MemoryPayload {
+            content: "rule body".to_string(),
+            user_id: "u1".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"source": "owner", "enforcement": "ENFORCED"}),
+        };
+        let violations = idx.validate_strict_post_image(&payload);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.why.contains("registry shape wins")),
+            "the registry shape must be the active definition: {violations:?}"
+        );
+        assert!(
+            !violations.iter().any(|v| v.why.contains("row shape loses")),
+            "a lower-priority ontology row shape must not survive the registry shape: {violations:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_ontology_ignores_inactive_registry_metadata() {
+        let (_dir, store) = test_store().await;
+        let thing = "https://example.org/Thing";
+        let target = "https://example.org/RegistryTarget";
+        let mut metadata = crate::registry::registry_metadata(&["auth".to_string()]);
+        metadata["vocabulary"] = json!({"equivalents": [[thing, target]]});
+        let payload = MemoryPayload {
+            content: crate::registry::registry_content("probe"),
+            user_id: "registry-owner".to_string(),
+            memory_type: "context".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: metadata.clone(),
+        };
+        let registry_id = crate::registry::registry_row_id("probe");
+        seed_row(&store, "probe", &registry_id, &payload).await;
+
+        store.refresh_ontology("probe").await;
+        assert_eq!(
+            store.get_ontology("probe").equivalent_of(thing),
+            Some(target.to_string()),
+            "an active registry row contributes its vocabulary"
+        );
+
+        for (label, mark) in [
+            ("archived", json!({"archived": true})),
+            ("expired", json!({"valid_to": 1})),
+            ("conflicting", json!({"mesh": {"conflict": true}})),
+        ] {
+            let mut inactive = metadata.clone();
+            for (key, value) in mark.as_object().expect("inactive mark object") {
+                inactive[key.as_str()] = value.clone();
+            }
+            set_row_metadata(&store, "probe", &registry_id, &inactive).await;
+            store.refresh_ontology("probe").await;
+            assert_eq!(
+                store.get_ontology("probe").equivalent_of(thing),
+                None,
+                "inactive ({label}) registry metadata must not load"
+            );
+        }
+
+        set_row_metadata(&store, "probe", &registry_id, &metadata).await;
+        store.refresh_ontology("probe").await;
+        assert_eq!(
+            store.get_ontology("probe").equivalent_of(thing),
+            Some(target.to_string()),
+            "reactivating the registry row loads its metadata again"
+        );
+    }
+
+    #[tokio::test]
+    async fn ontology_row_shapes_affect_strict_post_image_validation() {
+        let (_dir, store) = test_store().await;
+        let rule_class = "https://neurostrata.org/vocab#Rule";
+        let payload = MemoryPayload {
+            content: "rule body".to_string(),
+            user_id: "u1".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"source": "owner", "enforcement": "ENFORCED"}),
+        };
+        let before = store
+            .get_ontology("probe")
+            .validate_strict_post_image(&payload);
+        assert!(
+            !before.iter().any(|v| v.why.contains("row domain required")),
+            "without a refresh no ontology-row shape is loaded: {before:?}"
+        );
+        assert!(
+            !before
+                .iter()
+                .any(|v| v.why.contains("row mentions required")),
+            "without a refresh no ontology-row shape is loaded: {before:?}"
+        );
+
+        for (id, vf, path, message) in [
+            (
+                "onto-shape-domain",
+                10,
+                "https://neurostrata.org/vocab#domain",
+                "row domain required",
+            ),
+            (
+                "onto-shape-mentions",
+                20,
+                "https://neurostrata.org/vocab#mentions",
+                "row mentions required",
+            ),
+        ] {
+            let ttl = format!(
+                "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
+                 <https://example.org/{id}> a sh:NodeShape ;\n\
+                     sh:targetClass <{rule_class}> ;\n\
+                     sh:property [ sh:path <{path}> ; sh:minCount 1 ; sh:message \"{message}\" ] .\n"
+            );
+            seed_row(
+                &store,
+                "probe",
+                id,
+                &ontology_payload(&ttl, ontology_row_metadata(vf, Some("shacl"))),
+            )
+            .await;
+        }
+
+        store.refresh_ontology("probe").await;
+        let after = store
+            .get_ontology("probe")
+            .validate_strict_post_image(&payload);
+        assert!(
+            after.iter().any(|v| v.why.contains("row domain required")),
+            "the refreshed SHACL row must gate strict post-image validation: {after:?}"
+        );
+        assert!(
+            after
+                .iter()
+                .any(|v| v.why.contains("row mentions required")),
+            "SHACL rows are additive in deterministic order: {after:?}"
+        );
+    }
+
+    fn rule_shape(shape_iri: &str, path: &str, message: &str) -> String {
+        format!(
+            "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
+             <{shape_iri}> a sh:NodeShape ;\n\
+                 sh:targetClass <https://neurostrata.org/vocab#Rule> ;\n\
+                 sh:property [ sh:path <{path}> ; sh:minCount 1 ; sh:message \"{message}\" ] .\n"
+        )
+    }
+
+    async fn seed_registry_row(store: &LadybugStore, shacl: &str, vocabulary: Value) {
+        let mut metadata = crate::registry::registry_metadata(&[]);
+        metadata["vocabulary"] = vocabulary;
+        metadata["shacl_shapes"] = json!(shacl);
+        let payload = MemoryPayload {
+            content: crate::registry::registry_content("probe"),
+            user_id: "owner".to_string(),
+            memory_type: "context".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        seed_row(
+            store,
+            "probe",
+            &crate::registry::registry_row_id("probe"),
+            &payload,
+        )
+        .await;
+    }
+
+    fn rule_payload() -> MemoryPayload {
+        MemoryPayload {
+            content: "rule body".to_string(),
+            user_id: "u1".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"source": "owner", "enforcement": "ENFORCED"}),
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_ontology_skips_oversize_registry_shacl_without_partial_mutation() {
+        let (_dir, store) = test_store().await;
+        let thing = "https://example.org/Thing";
+        let registry_target = "https://example.org/RegistryTarget";
+        let oversize = format!(
+            "{}\n# {}\n",
+            rule_shape(
+                "https://example.org/OversizeRegistryShape",
+                "https://neurostrata.org/vocab#domain",
+                "oversize registry shape must not load",
+            ),
+            "x".repeat(crate::store::ontology_catalog::MAX_ONTOLOGY_BYTES),
+        );
+        seed_registry_row(
+            &store,
+            &oversize,
+            json!({"equivalents": [[thing, registry_target]]}),
+        )
+        .await;
+        seed_row(
+            &store,
+            "probe",
+            "onto-oversize-registry",
+            &ontology_payload(
+                &rule_shape(
+                    "https://example.org/RowShape",
+                    "https://neurostrata.org/vocab#mentions",
+                    "row shape still loads",
+                ),
+                ontology_row_metadata(1, Some("shacl")),
+            ),
+        )
+        .await;
+
+        store.refresh_ontology("probe").await;
+        let idx = store.get_ontology("probe");
+        assert_eq!(
+            idx.equivalent_of(thing),
+            Some(registry_target.to_string()),
+            "registry vocabulary still applies when its SHACL document is skipped"
+        );
+        let violations = idx.validate_strict_post_image(&rule_payload());
+        assert!(
+            !violations
+                .iter()
+                .any(|v| v.why.contains("oversize registry shape must not load")),
+            "an oversize registry SHACL document must be skipped, not loaded: {violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.why.contains("row shape still loads")),
+            "skipping registry SHACL must not poison ontology row shapes: {violations:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_ontology_skips_malformed_registry_shacl_without_partial_mutation() {
+        let (_dir, store) = test_store().await;
+        let thing = "https://example.org/Thing";
+        let registry_target = "https://example.org/RegistryTarget";
+        seed_registry_row(
+            &store,
+            "<https://example.org/BrokenShape> a sh:NodeShape ;",
+            json!({"equivalents": [[thing, registry_target]]}),
+        )
+        .await;
+        seed_row(
+            &store,
+            "probe",
+            "onto-malformed-registry",
+            &ontology_payload(
+                &rule_shape(
+                    "https://example.org/RowShape",
+                    "https://neurostrata.org/vocab#mentions",
+                    "row shape still loads",
+                ),
+                ontology_row_metadata(1, Some("shacl")),
+            ),
+        )
+        .await;
+
+        store.refresh_ontology("probe").await;
+        let idx = store.get_ontology("probe");
+        assert_eq!(
+            idx.equivalent_of(thing),
+            Some(registry_target.to_string()),
+            "registry vocabulary still applies when its SHACL document is malformed"
+        );
+        let violations = idx.validate_strict_post_image(&rule_payload());
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.why.contains("row shape still loads")),
+            "a malformed registry SHACL document must be skipped without partial mutation: {violations:?}"
+        );
+    }
+
+    fn registry_payload(
+        owner: &str,
+        shacl: Option<&str>,
+        restricted_to: Option<&str>,
+    ) -> MemoryPayload {
+        let mut metadata = crate::registry::registry_metadata(&["auth".to_string()]);
+        if let Some(shacl) = shacl {
+            metadata["shacl_shapes"] = json!(shacl);
+        }
+        if let Some(restricted) = restricted_to {
+            metadata["visible_to"] = json!([{ "principal": restricted, "role": "owner" }]);
+        }
+        MemoryPayload {
+            content: crate::registry::registry_content("probe"),
+            user_id: owner.to_string(),
+            memory_type: "context".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        }
+    }
+
+    fn graph_entries(reply: &Value) -> Vec<(String, String, String)> {
+        reply["graphs"]
+            .as_array()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| {
+                        (
+                            entry["graph_iri"].as_str().unwrap_or_default().to_string(),
+                            entry["sourceKind"].as_str().unwrap_or_default().to_string(),
+                            entry["sourceId"].as_str().unwrap_or_default().to_string(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn drift_findings(reply: &Value) -> Vec<(String, String, String)> {
+        reply["drift"]
+            .as_array()
+            .map(|findings| {
+                findings
+                    .iter()
+                    .map(|finding| {
+                        (
+                            finding["graph_iri"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_string(),
+                            finding["sourceId"].as_str().unwrap_or_default().to_string(),
+                            finding["drift"].as_str().unwrap_or_default().to_string(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A principal who can read the namespace but not a graph's owning row must
+    /// not see that graph's metadata. Parsing a graph IRI cannot recover the
+    /// effective row id (a memory graph carries only a hash, a relocated
+    /// registry graph the namespace formula), so the read must authorize with
+    /// the stored `SchemaEntry.sourceId`.
+    #[tokio::test]
+    async fn catalog_read_hides_metadata_of_unreadable_source_rows() {
+        let (_dir, store) = test_store().await;
+        let namespace = "probe";
+        let canonical_registry = crate::registry::registry_row_id(namespace);
+        let legacy_registry = "legacy-registry-row";
+        let memory_id = "probe::onto-secret";
+        let shape = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/Shape> a sh:NodeShape .\n";
+        let ontology =
+            format!("@prefix owl: <{OWL}> .\n<http://example.org/onto/secret> a owl:Ontology .\n");
+
+        // The canonical registry row is unrestricted, so every principal can
+        // read the namespace through it.
+        store
+            .upsert(
+                namespace,
+                &canonical_registry,
+                vec![0.1, 0.2, 0.3, 0.4],
+                registry_payload("registry-owner", None, None),
+            )
+            .await
+            .expect("seed the canonical registry row");
+        // A relocated registry row owns the same registry graph under an
+        // effective id the IRI cannot recover. Only its owner may read it.
+        store
+            .upsert(
+                namespace,
+                legacy_registry,
+                vec![0.1, 0.2, 0.3, 0.4],
+                registry_payload("registry-owner", Some(shape), Some("registry-owner")),
+            )
+            .await
+            .expect("seed the relocated registry row");
+        // A projectable ontology memory row, private to onto-owner.
+        let mut memory_metadata = ontology_metadata("http://example.org/onto/secret", &[]);
+        memory_metadata["visible_to"] = json!([{ "principal": "onto-owner", "role": "owner" }]);
+        store
+            .upsert(
+                namespace,
+                memory_id,
+                vec![],
+                ontology_payload(&ontology, memory_metadata),
+            )
+            .await
+            .expect("seed the private ontology memory row");
+
+        // Project the shared embedded manifest so its public behavior is real.
+        store
+            .ontology_catalog_project(
+                namespace,
+                crate::store::ontology_catalog::CatalogProjectMode::Reconcile,
+                crate::store::ontology_catalog::CatalogProjectSource::Embedded,
+                "admin",
+            )
+            .await
+            .expect("project the embedded manifest");
+        let registry_iri = ManagedOntologyGraphId::registry(namespace)
+            .expect("registry graph")
+            .graph_iri()
+            .to_string();
+        let memory_iri = ManagedOntologyGraphId::memory(namespace, memory_id)
+            .expect("memory graph")
+            .graph_iri()
+            .to_string();
+        let read = |principal: &'static str| {
+            let store = &store;
+            async move {
+                store
+                    .ontology_catalog_read(
+                        namespace,
+                        crate::store::ontology_catalog::CatalogReadRequest::status(true, None),
+                        principal,
+                    )
+                    .await
+                    .expect("catalog status")
+            }
+        };
+
+        let outsider = graph_entries(&read("outsider").await);
+        assert!(
+            !outsider.iter().any(|(iri, _, _)| iri == &registry_iri),
+            "an unreadable relocated registry row hides its graph: {outsider:?}"
+        );
+        assert!(
+            !outsider.iter().any(|(iri, _, _)| iri == &memory_iri),
+            "an unreadable ontology row hides its graph: {outsider:?}"
+        );
+        assert!(
+            outsider.iter().any(|(_, kind, _)| kind == "embedded_shacl"),
+            "the shared embedded manifest stays readable by everyone: {outsider:?}"
+        );
+
+        let registry_reader = graph_entries(&read("registry-owner").await);
+        assert!(
+            registry_reader
+                .iter()
+                .any(|(iri, _, source)| iri == &registry_iri && source == legacy_registry),
+            "the owning row's reader sees the graph under its effective id: {registry_reader:?}"
+        );
+
+        let memory_reader = graph_entries(&read("onto-owner").await);
+        assert!(
+            memory_reader
+                .iter()
+                .any(|(iri, _, source)| iri == &memory_iri && source == memory_id),
+            "the owning row's reader sees the graph under its effective id: {memory_reader:?}"
+        );
+    }
+
+    /// `verify`'s `source_id` filter must match the stored effective id, not
+    /// the identity a graph IRI can be parsed back into.
+    #[tokio::test]
+    async fn catalog_verify_source_id_filter_matches_stored_effective_ids() {
+        let (_dir, store) = test_store().await;
+        let namespace = "probe";
+        let canonical_registry = crate::registry::registry_row_id(namespace);
+        let legacy_registry = "legacy-registry-row";
+        let memory_id = "probe::onto-orphan";
+        let shape = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/Shape> a sh:NodeShape .\n";
+        let ontology =
+            format!("@prefix owl: <{OWL}> .\n<http://example.org/onto/orphan> a owl:Ontology .\n");
+
+        // A readable canonical registry row keeps the namespace readable; it
+        // carries no shapes, so the registry graph below has no source.
+        store
+            .upsert(
+                namespace,
+                &canonical_registry,
+                vec![0.1, 0.2, 0.3, 0.4],
+                registry_payload("registry-owner", None, None),
+            )
+            .await
+            .expect("seed the canonical registry row");
+        store
+            .upsert(
+                namespace,
+                legacy_registry,
+                vec![0.1, 0.2, 0.3, 0.4],
+                registry_payload("registry-owner", Some(shape), None),
+            )
+            .await
+            .expect("seed the relocated registry row");
+        store
+            .upsert(
+                namespace,
+                memory_id,
+                vec![],
+                ontology_payload(
+                    &ontology,
+                    ontology_metadata("http://example.org/onto/orphan", &[]),
+                ),
+            )
+            .await
+            .expect("seed the ontology memory row");
+
+        // Simulate the rows vanishing after projection: the catalog keeps the
+        // registrations and their stored source ids, the sources are gone.
+        store
+            .with_conn(|conn| -> Result<()> {
+                conn.query(
+                    "MATCH (m:Memory) WHERE m.id = 'legacy-registry-row' AND m.namespace = 'probe' DETACH DELETE m",
+                )?;
+                conn.query(
+                    "MATCH (m:Memory) WHERE m.id = 'probe::onto-orphan' AND m.namespace = 'probe' DETACH DELETE m",
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("remove the source rows");
+
+        let verify = |source_id: &str| {
+            let store = &store;
+            let source_id = source_id.to_string();
+            async move {
+                store
+                    .ontology_catalog_read(
+                        namespace,
+                        crate::store::ontology_catalog::CatalogReadRequest::verify(
+                            None,
+                            Some(source_id),
+                        ),
+                        "admin",
+                    )
+                    .await
+                    .expect("catalog verify")
+            }
+        };
+
+        let memory_findings = drift_findings(&verify(memory_id).await);
+        assert!(
+            memory_findings
+                .iter()
+                .any(|(_, source, code)| source == memory_id && code == "missing_source"),
+            "the stored effective id selects the ontology entry: {memory_findings:?}"
+        );
+        let registry_findings = drift_findings(&verify(legacy_registry).await);
+        assert!(
+            registry_findings
+                .iter()
+                .any(|(_, source, code)| source == legacy_registry && code == "missing_source"),
+            "the stored effective id selects the registry entry: {registry_findings:?}"
+        );
+
+        // The parsed identities are not the effective ones: filtering by them
+        // must select nothing.
+        let parsed_memory = ManagedOntologyGraphId::memory(namespace, memory_id)
+            .expect("memory graph")
+            .graph_iri()
+            .to_string();
+        let parsed_memory = ManagedOntologyGraphId::parse(&parsed_memory)
+            .expect("parsed memory graph")
+            .source_id()
+            .to_string();
+        assert!(
+            drift_findings(&verify(&parsed_memory).await).is_empty(),
+            "the memory graph's parsed hash is not its stored source id"
+        );
+        let parsed_registry = ManagedOntologyGraphId::registry(namespace)
+            .expect("registry graph")
+            .source_id()
+            .to_string();
+        assert!(
+            drift_findings(&verify(&parsed_registry).await).is_empty(),
+            "the registry graph's namespace formula is not its stored source id"
+        );
+    }
+
+    /// Inactive ontology rows are not authoritative sources: verify reports no
+    /// drift after startup drops their graphs, and `project --mode reconcile`
+    /// must not restore their assertions.
+    #[tokio::test]
+    async fn catalog_inactive_ontology_rows_are_not_authoritative_sources() {
+        let (_dir, store) = test_store().await;
+        let namespace = "probe";
+        let mut inactive_graphs = Vec::new();
+        for (id, label, kind) in [
+            ("probe::onto-archived", "archived", 0u8),
+            ("probe::onto-expired", "expired", 1),
+            ("probe::onto-conflicting", "conflicting", 2),
+        ] {
+            let iri = format!("http://example.org/onto/{label}");
+            let ttl = format!("@prefix owl: <{OWL}> .\n<{iri}> a owl:Ontology .\n");
+            let metadata = ontology_metadata(&iri, &[]);
+            store
+                .upsert(
+                    namespace,
+                    id,
+                    vec![],
+                    ontology_payload(&ttl, metadata.clone()),
+                )
+                .await
+                .expect("upsert the active ontology row");
+            let graph = ManagedOntologyGraphId::memory(namespace, id).expect("memory graph");
+            assert!(
+                graph_state(&store, namespace, graph.graph_iri()).await.0,
+                "the active ontology row projects before it becomes inactive"
+            );
+            let mut inactive = metadata;
+            match kind {
+                0 => inactive["archived"] = json!(true),
+                1 => inactive["valid_to"] = json!(1),
+                _ => inactive["mesh"] = json!({"conflict": true}),
+            }
+            set_row_metadata(&store, namespace, id, &inactive).await;
+            inactive_graphs.push((id, graph));
+        }
+
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("startup reconcile");
+        for (id, graph) in &inactive_graphs {
+            assert_eq!(
+                graph_state(&store, namespace, graph.graph_iri()).await,
+                (false, 0),
+                "inactive ontology row '{id}' owns no projection"
+            );
+        }
+        let verify = store
+            .ontology_catalog_read(
+                namespace,
+                crate::store::ontology_catalog::CatalogReadRequest::verify(None, None),
+                "admin",
+            )
+            .await
+            .expect("verify after dropping inactive graphs");
+        assert!(
+            drift_findings(&verify).is_empty(),
+            "inactive ontology rows are not authoritative sources: {verify}"
+        );
+
+        let projected = store
+            .ontology_catalog_project(
+                namespace,
+                crate::store::ontology_catalog::CatalogProjectMode::Reconcile,
+                crate::store::ontology_catalog::CatalogProjectSource::All,
+                "admin",
+            )
+            .await
+            .expect("reconcile project");
+        assert_eq!(projected["ok"], json!(true), "{projected}");
+        for (id, graph) in &inactive_graphs {
+            assert_eq!(
+                graph_state(&store, namespace, graph.graph_iri()).await,
+                (false, 0),
+                "reconcile project must not restore inactive ontology row '{id}'"
+            );
+        }
+    }
+
+    /// A relocated registry row keeps its original id in a namespace whose
+    /// derived id is different. Catalog reconcile, verify, project auth,
+    /// concept_iri stamping and single/batch ontology refresh must all locate
+    /// the row by its metadata mark.
+    #[tokio::test]
+    async fn catalog_locates_relocated_registry_row_by_metadata() {
+        let (_dir, store) = test_store().await;
+        let source = "probe";
+        let destination = "other";
+        let original_id = crate::registry::registry_row_id(source);
+        assert_ne!(original_id, crate::registry::registry_row_id(destination));
+        let thing = "https://example.org/Thing";
+        let target = "https://example.org/Target";
+        let shape = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/Shape> a sh:NodeShape .\n";
+        let mut metadata = crate::registry::registry_metadata(&["auth".to_string()]);
+        metadata["domain_registry"] = json!({
+            "version": 2,
+            "domains": [{
+                "slug": "auth",
+                "parent": null,
+                "aliases": [],
+                "concept_iri": "https://example.org/auth"
+            }]
+        });
+        metadata["shacl_shapes"] = json!(shape);
+        metadata["vocabulary"] = json!({"equivalents": [[thing, target]]});
+        let payload = MemoryPayload {
+            content: crate::registry::registry_content(source),
+            user_id: "registry-owner".to_string(),
+            memory_type: "context".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        store
+            .upsert(source, &original_id, vec![], payload.clone())
+            .await
+            .expect("upsert the source registry row");
+        assert_eq!(
+            store
+                .relocate(&original_id, source, destination)
+                .await
+                .expect("relocate the registry row"),
+            RelocateOutcome::Moved
+        );
+        let graph = ManagedOntologyGraphId::registry(destination).expect("destination graph");
+        let (registered, triples) = graph_state(&store, destination, graph.graph_iri()).await;
+        assert!(
+            registered && triples > 0,
+            "relocation projects the destination registry graph"
+        );
+
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("startup reconcile");
+        let (registered, triples) = graph_state(&store, destination, graph.graph_iri()).await;
+        assert!(
+            registered && triples > 0,
+            "startup reconcile keeps the relocated row's destination graph"
+        );
+
+        store
+            .upsert(
+                destination,
+                "domain-row",
+                vec![],
+                MemoryPayload {
+                    content: "domain-typed row".to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: "src/domain.rs".to_string(),
+                    location_lines: "1".to_string(),
+                    metadata: json!({"domain": "auth"}),
+                },
+            )
+            .await
+            .expect("upsert a domain-typed row");
+        let (_, stamped) = store
+            .get(destination, "domain-row")
+            .await
+            .expect("read the domain-typed row")
+            .expect("domain row present");
+        assert_eq!(
+            stamped.metadata.get("concept_iri"),
+            Some(&json!("https://example.org/auth")),
+            "concept_iri stamping finds the relocated registry row"
+        );
+        let mut batch_enriched = MemoryPayload {
+            content: "batch domain-typed row".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: "src/domain.rs".to_string(),
+            location_lines: "1".to_string(),
+            metadata: json!({"domain": "auth"}),
+        };
+        store
+            .enrich_payload_for_batch(destination, "batch-domain-row", &mut batch_enriched)
+            .await;
+        assert_eq!(
+            batch_enriched.metadata.get("concept_iri"),
+            Some(&json!("https://example.org/auth")),
+            "batch enrichment finds the relocated registry row"
+        );
+
+        let verify = store
+            .ontology_catalog_read(
+                destination,
+                crate::store::ontology_catalog::CatalogReadRequest::verify(
+                    Some(graph.graph_iri().to_string()),
+                    None,
+                ),
+                "admin",
+            )
+            .await
+            .expect("verify the destination registry graph");
+        assert!(
+            drift_findings(&verify).is_empty(),
+            "the relocated registry row is still the graph's source: {verify}"
+        );
+
+        let status = store
+            .ontology_catalog_read(
+                destination,
+                crate::store::ontology_catalog::CatalogReadRequest::status(true, None),
+                "registry-owner",
+            )
+            .await
+            .expect("status in the destination namespace");
+        assert!(
+            graph_entries(&status)
+                .iter()
+                .any(|(iri, kind, source)| iri == graph.graph_iri()
+                    && kind == "registry_shacl"
+                    && source == &original_id),
+            "status keeps the relocated row's stored source id: {status}"
+        );
+
+        let projected = store
+            .ontology_catalog_project(
+                destination,
+                crate::store::ontology_catalog::CatalogProjectMode::Reconcile,
+                crate::store::ontology_catalog::CatalogProjectSource::All,
+                "registry-owner",
+            )
+            .await
+            .expect("the relocated row's owner may reconcile its namespace");
+        assert_eq!(projected["ok"], json!(true), "{projected}");
+        assert_eq!(
+            graph_state(&store, destination, graph.graph_iri()).await,
+            (registered, triples),
+            "reconcile keeps the destination registry projection intact"
+        );
+
+        store.refresh_ontology(destination).await;
+        let idx = store.get_ontology(destination);
+        assert_eq!(
+            idx.equivalent_of(thing),
+            Some(target.to_string()),
+            "ontology refresh loads the relocated registry metadata, not the derived id"
+        );
+
+        let updated_thing = "https://example.org/UpdatedThing";
+        let updated_target = "https://example.org/UpdatedTarget";
+        let mut updated = payload.clone();
+        updated.metadata["vocabulary"] = json!({
+            "equivalents": [[thing, target], [updated_thing, updated_target]]
+        });
+        store
+            .upsert(destination, &original_id, vec![], updated.clone())
+            .await
+            .expect("upsert the relocated registry row");
+        assert_eq!(
+            store.get_ontology(destination).equivalent_of(updated_thing),
+            Some(updated_target.to_string()),
+            "upserting a relocated registry row refreshes the ontology without the derived id"
+        );
+
+        let batch_thing = "https://example.org/BatchThing";
+        let batch_target = "https://example.org/BatchTarget";
+        let mut batch_payload = updated;
+        batch_payload.metadata["vocabulary"] = json!({
+            "equivalents": [
+                [thing, target],
+                [updated_thing, updated_target],
+                [batch_thing, batch_target]
+            ]
+        });
+        let batch = crate::rdf::action::ActionWriteSet {
+            expected_heads: Vec::new(),
+            writes: vec![crate::rdf::action::StagedMemoryWrite {
+                id: original_id.clone(),
+                vector: vec![0.0; 4],
+                payload: batch_payload,
+            }],
+            edge_deltas: Vec::new(),
+        };
+        store
+            .commit_action_batch(destination, batch)
+            .await
+            .expect("commit the relocated registry row in a batch");
+        assert_eq!(
+            store.get_ontology(destination).equivalent_of(batch_thing),
+            Some(batch_target.to_string()),
+            "a batched relocated registry write refreshes the ontology without the derived id"
+        );
+    }
+
+    /// `status` carries `graphs` exactly when `include_graphs` asks for it,
+    /// including the empty page an unreadable namespace produces.
+    #[tokio::test]
+    async fn catalog_status_reports_graphs_exactly_when_requested() {
+        let (_dir, store) = test_store().await;
+        let namespace = "probe";
+        let shape = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/Shape> a sh:NodeShape .\n";
+        store
+            .upsert(
+                namespace,
+                &crate::registry::registry_row_id(namespace),
+                vec![0.1, 0.2, 0.3, 0.4],
+                registry_payload("registry-owner", Some(shape), Some("registry-owner")),
+            )
+            .await
+            .expect("seed a private registry row");
+
+        let requested = store
+            .ontology_catalog_read(
+                namespace,
+                crate::store::ontology_catalog::CatalogReadRequest::status(true, None),
+                "outsider",
+            )
+            .await
+            .expect("status with graphs");
+        assert_eq!(requested["initialized"], json!(true));
+        assert_eq!(
+            requested["graphs"],
+            json!([]),
+            "include_graphs=true always carries the field: {requested}"
+        );
+
+        let omitted = store
+            .ontology_catalog_read(
+                namespace,
+                crate::store::ontology_catalog::CatalogReadRequest::status(false, None),
+                "outsider",
+            )
+            .await
+            .expect("status without graphs");
+        assert!(
+            omitted.get("graphs").is_none(),
+            "graphs is omitted unless requested: {omitted}"
+        );
+
+        // The uninitialized shape keeps its spec-mandated graphs: [].
+        let fresh_dir = tempfile::tempdir().expect("temp dir");
+        let fresh =
+            LadybugStore::for_testing(fresh_dir.path().join("db"), 4).expect("open fresh database");
+        let absent = fresh
+            .ontology_catalog_read(
+                namespace,
+                crate::store::ontology_catalog::CatalogReadRequest::status(true, None),
+                "admin",
+            )
+            .await
+            .expect("fresh status");
+        assert_eq!(absent["initialized"], json!(false));
+        assert_eq!(absent["graphs"], json!([]));
+    }
+
+    /// Every authoritative row's stored fields, ordered by id: reconcile may
+    /// rewrite derived catalog state, never a source row.
+    ///
+    /// The column list comes from `table_info('Memory')` rather than a fixed
+    /// list: every column is part of the row's bytes/state (embedding, and any
+    /// timestamp, revision or migration column added later), so a snapshot
+    /// that named only some of them could not see a mutation of the rest.
+    async fn authoritative_rows(store: &LadybugStore, namespace: &str) -> Vec<String> {
+        let namespace = namespace.to_string();
+        store
+            .with_conn(move |conn| {
+                let columns: Vec<String> = conn
+                    .query("CALL table_info('Memory') RETURN *")?
+                    .filter_map(|row| match row.row_result() {
+                        Ok(row) => match row.get(1) {
+                            Some(lbug::Value::String(name)) => Some(Ok(name.clone())),
+                            _ => None,
+                        },
+                        Err(error) => Some(Err(error)),
+                    })
+                    .collect::<Result<Vec<String>>>()?;
+                let projection = columns
+                    .iter()
+                    .map(|column| format!("m.{column}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let query = format!(
+                    "MATCH (m:Memory) WHERE m.namespace = '{}' RETURN {projection} ORDER BY m.id",
+                    escape_ladybug_string(&namespace)
+                );
+                let mut rows = Vec::new();
+                for row in conn.query(&query)? {
+                    let row = row.row_result()?;
+                    let fields: Vec<String> = columns
+                        .iter()
+                        .enumerate()
+                        .map(|(index, column)| {
+                            format!("{column}={}", catalog_column_value(&row, index))
+                        })
+                        .collect();
+                    rows.push(fields.join("\u{1f}"));
+                }
+                Ok(rows)
+            })
+            .await
+            .expect("read authoritative rows")
+    }
+
+    /// Delete one managed graph's derived registration, triples and content
+    /// projection, leaving every authoritative row untouched.
+    async fn drop_projection(
+        store: &LadybugStore,
+        namespace: &str,
+        graph: &ManagedOntologyGraphId,
+    ) {
+        let scope = namespace_projection_scope(namespace).expect("scope");
+        let graph_iri = graph.graph_iri().to_string();
+        let db = store.db.clone();
+        let path = store.local_path.clone();
+        store
+            .with_conn(move |conn| {
+                let catalog = ontobug::Catalog::from_database_uninitialized(db, &path);
+                let named = NamedNode::new(&graph_iri)?;
+                catalog.drop_graph_on(conn, GraphNameRef::NamedNode(named.as_ref()), &scope)?;
+                Ok(())
+            })
+            .await
+            .expect("drop the derived projection");
+    }
+
+    /// `(sha256, sourceKind, sourceId, projectorVersion)` of the one stored
+    /// entry for `graph_iri`.
+    async fn schema_entry_fields(
+        store: &LadybugStore,
+        graph_iri: &str,
+    ) -> Option<(String, String, String, String)> {
+        let graph_iri = graph_iri.to_string();
+        store
+            .with_conn(move |conn| {
+                if !table_exists_checked(conn, "SchemaEntry")? {
+                    return Ok(None);
+                }
+                let query = format!(
+                    "MATCH (e:SchemaEntry) WHERE e.graph = '{}' RETURN e.sha256, e.sourceKind, \
+                     e.sourceId, e.projectorVersion",
+                    escape_ladybug_string(&graph_iri)
+                );
+                let mut rows = conn.query(&query)?;
+                let Some(row) = rows.next().map(|row| row.row_result()).transpose()? else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    catalog_column_value(&row, 0),
+                    catalog_column_value(&row, 1),
+                    catalog_column_value(&row, 2),
+                    catalog_column_value(&row, 3),
+                )))
+            })
+            .await
+            .expect("read schema entry")
+    }
+
+    /// Stored `SchemaEntry` graphs starting with `prefix`, in graph order.
+    async fn registered_graphs_with_prefix(store: &LadybugStore, prefix: &str) -> Vec<String> {
+        let prefix = prefix.to_string();
+        store
+            .with_conn(move |conn| {
+                if !table_exists_checked(conn, "SchemaEntry")? {
+                    return Ok(Vec::new());
+                }
+                let query = format!(
+                    "MATCH (e:SchemaEntry) WHERE e.graph STARTS WITH '{}' RETURN e.graph ORDER BY e.graph",
+                    escape_ladybug_string(&prefix)
+                );
+                let mut graphs = Vec::new();
+                for row in conn.query(&query)? {
+                    let row = row.row_result()?;
+                    graphs.push(catalog_column_value(&row, 0));
+                }
+                Ok(graphs)
+            })
+            .await
+            .expect("read registered graphs")
+    }
+
+    /// The cached store-state classification as a comparable string.
+    fn store_state_fingerprint(store: &LadybugStore) -> String {
+        match store.cached_store_state() {
+            CachedStoreState::Recorded(recorded) => format!("recorded:{}", recorded.has_data),
+            CachedStoreState::LockedUnknown => "locked-unknown".to_string(),
+            CachedStoreState::FreshUnrecorded => "fresh-unrecorded".to_string(),
+            CachedStoreState::Unparseable(reason) => format!("unparseable:{reason}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn reopen_reconcile_repairs_missing_or_stale_projection_without_mutating_authoritative_rows(
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("db");
+        let namespace = "probe";
+        let store = LadybugStore::for_testing(path.clone(), 4).expect("open database");
+        store.init(namespace).await.expect("create schema");
+        let memory_id = "probe::onto-repair";
+        let ontology = format!(
+            "@prefix owl: <{OWL}> .\n<http://example.org/onto/repair> a owl:Ontology .\n<http://example.org/onto/repair#Class> a owl:Class .\n"
+        );
+        store
+            .upsert(
+                namespace,
+                memory_id,
+                vec![],
+                ontology_payload(
+                    &ontology,
+                    ontology_metadata("http://example.org/onto/repair", &[]),
+                ),
+            )
+            .await
+            .expect("seed the ontology row");
+        let shape = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/Shape> a sh:NodeShape .\n";
+        store
+            .upsert(
+                namespace,
+                &crate::registry::registry_row_id(namespace),
+                vec![0.1, 0.2, 0.3, 0.4],
+                registry_payload("registry-owner", Some(shape), None),
+            )
+            .await
+            .expect("seed the registry row");
+        let memory_graph = ManagedOntologyGraphId::memory(namespace, memory_id).expect("graph");
+        let registry_graph = ManagedOntologyGraphId::registry(namespace).expect("graph");
+
+        // Missing: the derived projection vanished under a live source.
+        drop_projection(&store, namespace, &memory_graph).await;
+        assert_eq!(
+            graph_state(&store, namespace, memory_graph.graph_iri()).await,
+            (false, 0),
+            "the projection was really deleted"
+        );
+
+        // Stale: the authoritative source changed without its projection.
+        let changed = format!(
+            "@prefix owl: <{OWL}> .\n<http://example.org/onto/repair> a owl:Ontology .\n<http://example.org/onto/repair#Class> a owl:Class .\n<http://example.org/onto/repair#Other> a owl:Class .\n"
+        );
+        let content = changed.clone();
+        store
+            .with_conn(move |conn| {
+                conn.query(&format!(
+                    "MATCH (m:Memory) WHERE m.id = '{}' SET m.content = '{}'",
+                    escape_ladybug_string(memory_id),
+                    escape_ladybug_string(&content)
+                ))?;
+                Ok(())
+            })
+            .await
+            .expect("change the source behind the projection's back");
+        let before = authoritative_rows(&store, namespace).await;
+
+        // Reopen: a new process over the same database.
+        drop(store);
+        let store = LadybugStore::for_testing(path, 4).expect("reopen database");
+        store.init(namespace).await.expect("re-init");
+        assert_eq!(
+            graph_state(&store, namespace, memory_graph.graph_iri()).await,
+            (false, 0),
+            "the reopen starts with the missing projection"
+        );
+
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("startup reconcile");
+
+        let (registered, triples) = graph_state(&store, namespace, memory_graph.graph_iri()).await;
+        assert!(
+            registered && triples > 0,
+            "the missing projection is rebuilt from its source"
+        );
+        let entry = schema_entry_fields(&store, memory_graph.graph_iri())
+            .await
+            .expect("memory entry");
+        assert_eq!(
+            entry.0,
+            crate::store::ontology_catalog::sha256_hex(changed.as_bytes()),
+            "the stale hash is replaced by the source's"
+        );
+        let (registered, triples) =
+            graph_state(&store, namespace, registry_graph.graph_iri()).await;
+        assert!(
+            registered && triples > 0,
+            "the matching registry projection stays healthy"
+        );
+        assert_eq!(
+            authoritative_rows(&store, namespace).await,
+            before,
+            "reconcile never mutates authoritative rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_reconcile_is_eager_for_existing_registry_and_ontology_namespaces() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("db");
+        let store = LadybugStore::for_testing(path.clone(), 4).expect("open database");
+        store.init("alpha").await.expect("create schema");
+        let shape = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/Shape> a sh:NodeShape .\n";
+        let ontology =
+            format!("@prefix owl: <{OWL}> .\n<http://example.org/onto/eager> a owl:Ontology .\n");
+        store
+            .upsert(
+                "alpha",
+                &crate::registry::registry_row_id("alpha"),
+                vec![0.1, 0.2, 0.3, 0.4],
+                registry_payload("registry-owner", Some(shape), None),
+            )
+            .await
+            .expect("seed alpha's registry row");
+        store
+            .upsert(
+                "beta",
+                "beta::onto",
+                vec![],
+                ontology_payload(
+                    &ontology,
+                    ontology_metadata("http://example.org/onto/eager", &[]),
+                ),
+            )
+            .await
+            .expect("seed beta's ontology row");
+        store
+            .upsert(
+                "gamma",
+                "gamma::onto",
+                vec![],
+                ontology_payload(
+                    &ontology,
+                    ontology_metadata("http://example.org/onto/eager", &[]),
+                ),
+            )
+            .await
+            .expect("seed gamma's ontology row");
+        let alpha_graph = ManagedOntologyGraphId::registry("alpha").expect("graph");
+        let beta_graph = ManagedOntologyGraphId::memory("beta", "beta::onto").expect("graph");
+        let gamma_graph = ManagedOntologyGraphId::memory("gamma", "gamma::onto").expect("graph");
+        // An unmanaged registration in the store: reconcile must never drop it.
+        store
+            .with_conn(|conn| {
+                conn.query(
+                    "CREATE (:SchemaEntry {id: 'https://example.org/unmanaged|shacl', graph: 'https://example.org/unmanaged', role: 'shacl', ontologyIri: '', version: '', sha256: 'unmanaged-sha', active: true, loadedAt: '', appliesTo: '[]', imports: '[]', sourceKind: 'unmanaged', sourceId: 'unmanaged', projectorVersion: 'v0'})",
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed an unmanaged graph");
+
+        // Remove gamma's source row: only its SchemaEntry can still name it.
+        store
+            .with_conn(|conn| {
+                conn.query("MATCH (m:Memory) WHERE m.namespace = 'gamma' DETACH DELETE m")?;
+                Ok(())
+            })
+            .await
+            .expect("remove gamma's source");
+        drop_projection(&store, "alpha", &alpha_graph).await;
+        drop_projection(&store, "beta", &beta_graph).await;
+
+        drop(store);
+        let store = LadybugStore::for_testing(path, 4).expect("reopen database");
+        store.init("alpha").await.expect("re-init");
+        // One eager pass repairs every discovered namespace before serving.
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("startup reconcile");
+
+        let (registered, triples) = graph_state(&store, "alpha", alpha_graph.graph_iri()).await;
+        assert!(
+            registered && triples > 0,
+            "alpha is discovered from its registry row and repaired"
+        );
+        let (registered, triples) = graph_state(&store, "beta", beta_graph.graph_iri()).await;
+        assert!(
+            registered && triples > 0,
+            "beta is discovered from its ontology row and repaired"
+        );
+        let (registered, _) = graph_state(&store, "gamma", gamma_graph.graph_iri()).await;
+        assert!(
+            !registered,
+            "gamma is discovered from its SchemaEntry alone, and its removed source's graph is dropped"
+        );
+        assert!(
+            schema_entry_fields(&store, "https://example.org/unmanaged")
+                .await
+                .is_some(),
+            "an unmanaged graph IRI is never dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_never_projects_quarantine_rows_and_respects_attestation_order() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = LadybugStore::for_testing(dir.path().join("db"), 4).expect("open database");
+
+        // Attestation order: before init the reconcile refuses and performs no
+        // DDL and no identity change.
+        let before_state = store_state_fingerprint(&store);
+        let before_marker = store
+            .read_store_identity_marker()
+            .await
+            .expect("read the marker before init");
+        let error = store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect_err("reconcile before init is refused");
+        assert!(
+            format!("{error}").contains("init"),
+            "the refusal names the missing attestation: {error}"
+        );
+        let catalog_table_created = store
+            .with_conn(|conn| table_exists_checked(conn, "SchemaEntry"))
+            .await
+            .expect("probe tables");
+        assert!(
+            !catalog_table_created,
+            "a refused reconcile must not run catalog DDL"
+        );
+        assert_eq!(store_state_fingerprint(&store), before_state);
+        assert_eq!(
+            store
+                .read_store_identity_marker()
+                .await
+                .expect("read the marker after the refusal"),
+            before_marker
+        );
+
+        store.init("probe").await.expect("create schema");
+        let after_init_state = store_state_fingerprint(&store);
+        let after_init_marker = store
+            .read_store_identity_marker()
+            .await
+            .expect("read the marker after init");
+
+        let shape = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/Shape> a sh:NodeShape .\n";
+        let ontology =
+            format!("@prefix owl: <{OWL}> .\n<http://example.org/onto/tenant> a owl:Ontology .\n");
+        seed_row(
+            &store,
+            QUARANTINE_NAMESPACE,
+            "quarantine-registry",
+            &registry_payload("owner", Some(shape), None),
+        )
+        .await;
+        seed_row(
+            &store,
+            QUARANTINE_NAMESPACE,
+            "quarantine-onto",
+            &ontology_payload(
+                &ontology,
+                ontology_metadata("http://example.org/onto/tenant", &[]),
+            ),
+        )
+        .await;
+        // A real tenant row proves the same pass did run.
+        seed_row(
+            &store,
+            "tenant",
+            "tenant::onto",
+            &ontology_payload(
+                &ontology,
+                ontology_metadata("http://example.org/onto/tenant", &[]),
+            ),
+        )
+        .await;
+
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("startup reconcile skips reserved namespaces");
+
+        let tenant_graph = ManagedOntologyGraphId::memory("tenant", "tenant::onto").expect("graph");
+        assert!(
+            graph_state(&store, "tenant", tenant_graph.graph_iri())
+                .await
+                .0,
+            "the tenant's managed graph is projected"
+        );
+        let graphs = registered_graphs_with_prefix(&store, "urn:neurostrata:ontology:").await;
+        assert!(
+            !graphs.iter().any(|graph| graph.contains("quarantine")),
+            "quarantine rows are never projected: {graphs:?}"
+        );
+        assert!(
+            graphs.iter().any(|graph| graph == tenant_graph.graph_iri()),
+            "the tenant graph is part of the same reconcile: {graphs:?}"
+        );
+        assert_eq!(
+            store_state_fingerprint(&store),
+            after_init_state,
+            "reconcile must not flip the first-write store state"
+        );
+        assert_eq!(
+            store
+                .read_store_identity_marker()
+                .await
+                .expect("read the marker after reconcile"),
+            after_init_marker,
+            "reconcile must not flip the store identity"
+        );
+    }
+
+    #[tokio::test]
+    async fn embedded_shacl_graphs_are_projected_once_and_shared_across_namespaces() {
+        let (_dir, store) = test_store().await;
+        let ontology =
+            format!("@prefix owl: <{OWL}> .\n<http://example.org/onto/shared> a owl:Ontology .\n");
+        seed_row(
+            &store,
+            "alpha",
+            "alpha::onto",
+            &ontology_payload(
+                &ontology,
+                ontology_metadata("http://example.org/onto/shared", &[]),
+            ),
+        )
+        .await;
+        seed_row(
+            &store,
+            "beta",
+            "beta::onto",
+            &ontology_payload(
+                &ontology,
+                ontology_metadata("http://example.org/onto/shared", &[]),
+            ),
+        )
+        .await;
+
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("startup reconcile");
+        let manifest = crate::store::ontology_catalog::embedded_manifest();
+        assert_eq!(
+            manifest.len(),
+            8,
+            "the shipped embedded manifest holds eight documents"
+        );
+        let registered = registered_graphs_with_prefix(
+            &store,
+            crate::store::ontology_catalog::EMBEDDED_GRAPH_PREFIX,
+        )
+        .await;
+        assert_eq!(
+            registered.len(),
+            manifest.len(),
+            "each embedded graph is registered exactly once: {registered:?}"
+        );
+        for (graph, _) in &manifest {
+            assert_eq!(
+                registered
+                    .iter()
+                    .filter(|iri| *iri == graph.graph_iri())
+                    .count(),
+                1,
+                "{} is stored once",
+                graph.graph_iri()
+            );
+            for namespace in ["alpha", "beta", "gamma"] {
+                let (visible, triples) = graph_state(&store, namespace, graph.graph_iri()).await;
+                assert!(
+                    visible && triples > 0,
+                    "{} must be visible from namespace scope {namespace}",
+                    graph.graph_iri()
+                );
+            }
+        }
+
+        // A second reconcile skips matching graphs instead of re-projecting:
+        // a sentinel loadedAt survives only if `add_on` never runs again, in
+        // the embedded pass or any namespace pass.
+        store
+            .with_conn(|conn| {
+                conn.query(
+                    "MATCH (e:SchemaEntry) WHERE e.graph STARTS WITH 'urn:neurostrata:ontology:_embedded:' SET e.loadedAt = 'sentinel'",
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("stamp the sentinel");
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("second reconcile");
+        let sentinels = store
+            .with_conn(|conn| {
+                let mut kept = 0i64;
+                for row in conn.query(
+                    "MATCH (e:SchemaEntry) WHERE e.graph STARTS WITH 'urn:neurostrata:ontology:_embedded:' AND e.loadedAt = 'sentinel' RETURN count(e)",
+                )? {
+                    let row = row.row_result()?;
+                    kept = catalog_column_value(&row, 0).parse().unwrap_or(0);
+                }
+                Ok(kept)
+            })
+            .await
+            .expect("count the sentinels");
+        assert_eq!(
+            sentinels,
+            manifest.len() as i64,
+            "matching embedded graphs are skipped on reopen"
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_reconcile_restamps_mismatched_source_identity() {
+        let (_dir, store) = test_store().await;
+        let namespace = "probe";
+        let shape = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/Shape> a sh:NodeShape .\n";
+        store
+            .upsert(
+                namespace,
+                &crate::registry::registry_row_id(namespace),
+                vec![0.1, 0.2, 0.3, 0.4],
+                registry_payload("registry-owner", Some(shape), None),
+            )
+            .await
+            .expect("seed the registry row");
+        let registry_graph = ManagedOntologyGraphId::registry(namespace).expect("graph");
+        // The helper registers without the store-owned provenance: same
+        // document, but no source identity and no projector version.
+        project_registry(&store, namespace, shape.as_bytes()).await;
+        let entry = schema_entry_fields(&store, registry_graph.graph_iri())
+            .await
+            .expect("registry entry");
+        assert_eq!((entry.1.as_str(), entry.3.as_str()), ("", ""));
+
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("startup reconcile");
+
+        let entry = schema_entry_fields(&store, registry_graph.graph_iri())
+            .await
+            .expect("registry entry");
+        assert_eq!(entry.1, "registry_shacl");
+        assert_eq!(entry.2, crate::registry::registry_row_id(namespace));
+        assert_eq!(entry.3, ontobug::ladybug::PROJECTOR_VERSION);
+    }
+
+    /// An invalid authoritative source fails the reconcile before any
+    /// mutation: no partial managed set survives in that namespace.
+    #[tokio::test]
+    async fn catalog_reconcile_fails_closed_on_invalid_source_without_partial_projection() {
+        let (_dir, store) = test_store().await;
+        let namespace = "probe";
+        let valid =
+            format!("@prefix owl: <{OWL}> .\n<http://example.org/onto/valid> a owl:Ontology .\n");
+        seed_row(
+            &store,
+            namespace,
+            "probe::valid",
+            &ontology_payload(
+                &valid,
+                ontology_metadata("http://example.org/onto/valid", &[]),
+            ),
+        )
+        .await;
+        seed_row(
+            &store,
+            namespace,
+            "probe::broken",
+            &ontology_payload(
+                "this is not turtle",
+                ontology_metadata("http://example.org/onto/broken", &[]),
+            ),
+        )
+        .await;
+
+        let error = store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect_err("an invalid source fails the reconcile");
+        assert!(
+            format!("{error}").contains("probe::broken"),
+            "the error names the invalid source: {error}"
+        );
+        let valid_graph = ManagedOntologyGraphId::memory(namespace, "probe::valid").expect("graph");
+        assert_eq!(
+            graph_state(&store, namespace, valid_graph.graph_iri()).await,
+            (false, 0),
+            "the namespace transaction rolled back instead of leaving a partial managed set"
+        );
+        let embedded = registered_graphs_with_prefix(
+            &store,
+            crate::store::ontology_catalog::EMBEDDED_GRAPH_PREFIX,
+        )
+        .await;
+        assert_eq!(
+            embedded.len(),
+            crate::store::ontology_catalog::embedded_manifest().len(),
+            "the committed shared embedded pass survives a later namespace failure"
+        );
+    }
+
+    /// Overwrite one stored row's metadata directly: the reconcile loader must
+    /// decide from the stored row, not from what a write path once accepted.
+    async fn set_row_metadata(store: &LadybugStore, namespace: &str, id: &str, metadata: &Value) {
+        let namespace = namespace.to_string();
+        let id = id.to_string();
+        let metadata = metadata.to_string();
+        store
+            .with_conn(move |conn| {
+                conn.query(&format!(
+                    "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{}' SET m.metadata = '{}'",
+                    escape_ladybug_string(&id),
+                    escape_ladybug_string(&namespace),
+                    escape_ladybug_string(&metadata)
+                ))?;
+                Ok(())
+            })
+            .await
+            .expect("update stored metadata");
+    }
+
+    /// F1: the reconcile loader applies the same archived/retired/mesh-conflict
+    /// filter as the ontology index to the registry row. An inactive registry
+    /// row is not authoritative, so its managed graph is a drop target; making
+    /// it active again must project it, or the test would pass on a loader that
+    /// simply never projects the registry.
+    #[tokio::test]
+    async fn task11_review_registry_inactive_row_is_not_authoritative() {
+        let (_dir, store) = test_store().await;
+        let namespace = "probe";
+        let shape = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://example.org/Shape> a sh:NodeShape .\n";
+        let registry_id = crate::registry::registry_row_id(namespace);
+        let active = registry_payload("registry-owner", Some(shape), None);
+        seed_row(&store, namespace, &registry_id, &active).await;
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("first reconcile");
+        let registry_graph = ManagedOntologyGraphId::registry(namespace).expect("graph");
+        let (registered, triples) =
+            graph_state(&store, namespace, registry_graph.graph_iri()).await;
+        assert!(
+            registered && triples > 0,
+            "the active registry row projects"
+        );
+
+        let mut archived = active.clone();
+        archived.metadata["archived"] = json!(true);
+        set_row_metadata(&store, namespace, &registry_id, &archived.metadata).await;
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("reconcile with an archived registry row");
+        assert_eq!(
+            graph_state(&store, namespace, registry_graph.graph_iri()).await,
+            (false, 0),
+            "an archived registry row owns no projection"
+        );
+
+        set_row_metadata(&store, namespace, &registry_id, &active.metadata).await;
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("reconcile with an active registry row");
+        let (registered, triples) =
+            graph_state(&store, namespace, registry_graph.graph_iri()).await;
+        assert!(
+            registered && triples > 0,
+            "reactivating the registry row projects it again"
+        );
+    }
+
+    /// F2: a registered graph with fewer Statement rows than its source
+    /// projects is drift and is repaired; a complete graph is left alone.
+    #[tokio::test]
+    async fn task11_review_partial_projection_is_repaired() {
+        let (_dir, store) = test_store().await;
+        let namespace = "probe-partial";
+        let id = "probe-partial::onto";
+        let ontology = format!(
+            "@prefix owl: <{OWL}> .\n@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+             <http://example.org/onto/partial> a owl:Ontology .\n\
+             <http://example.org/onto/partial#Class> a owl:Class .\n\
+             <http://example.org/onto/partial#label> rdfs:label \"partial\" .\n"
+        );
+        seed_row(
+            &store,
+            namespace,
+            id,
+            &ontology_payload(
+                &ontology,
+                ontology_metadata("http://example.org/onto/partial", &[]),
+            ),
+        )
+        .await;
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("first reconcile");
+        let graph = ManagedOntologyGraphId::memory(namespace, id).expect("graph");
+        let (registered, triples) = graph_state(&store, namespace, graph.graph_iri()).await;
+        assert!(registered, "the graph is registered");
+        assert_eq!(triples, 3, "all three statements are projected");
+
+        // Corrupt it: one statement row disappears under a live registration.
+        let graph_iri = graph.graph_iri().to_string();
+        store
+            .with_conn(move |conn| {
+                conn.query(&format!(
+                    "MATCH (a:RdfNode)-[s:Statement]->(b:RdfNode) WHERE s.graph = '<{}>' AND s.predicate = 'http://www.w3.org/2000/01/rdf-schema#label' DELETE s",
+                    escape_ladybug_string(&graph_iri)
+                ))?;
+                Ok(())
+            })
+            .await
+            .expect("remove one statement");
+        assert_eq!(
+            graph_state(&store, namespace, graph.graph_iri()).await.1,
+            2,
+            "the stored projection is really partial"
+        );
+
+        let verify = store
+            .ontology_catalog_read(
+                namespace,
+                crate::store::ontology_catalog::CatalogReadRequest::verify(
+                    Some(graph.graph_iri().to_string()),
+                    None,
+                ),
+                "owner",
+            )
+            .await
+            .expect("verify");
+        let drift = verify["drift"].as_array().expect("drift findings");
+        assert!(
+            drift
+                .iter()
+                .any(|finding| finding["graph_iri"] == json!(graph.graph_iri())
+                    && finding["drift"] == json!("missing_projection")),
+            "a partial projection is reported as drift: {verify}"
+        );
+
+        managed_projection_probe::reset(namespace);
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("repair reconcile");
+        assert_eq!(
+            managed_projection_probe::count_for_namespace(namespace),
+            1,
+            "the partial graph is re-projected once"
+        );
+        assert_eq!(
+            graph_state(&store, namespace, graph.graph_iri()).await.1,
+            3,
+            "the statement count is repaired"
+        );
+
+        // Healthy control: a second pass must skip the now-complete graph.
+        managed_projection_probe::reset(namespace);
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("healthy reconcile");
+        assert_eq!(
+            managed_projection_probe::count_for_namespace(namespace),
+            0,
+            "a complete projection is not re-projected"
+        );
+    }
+
+    /// F2: a legitimate zero-triple document stays registered and healthy; the
+    /// count comparison must not mistake "expected zero" for "missing".
+    #[tokio::test]
+    async fn task11_review_zero_triple_projection_stays_healthy() {
+        let (_dir, store) = test_store().await;
+        let namespace = "probe-empty";
+        let id = "probe-empty::onto";
+        let empty = format!("@prefix owl: <{OWL}> .\n# a valid document with no triples\n");
+        seed_row(
+            &store,
+            namespace,
+            id,
+            &ontology_payload(
+                &empty,
+                ontology_metadata("http://example.org/onto/empty", &[]),
+            ),
+        )
+        .await;
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("first reconcile");
+        let graph = ManagedOntologyGraphId::memory(namespace, id).expect("graph");
+        assert_eq!(
+            graph_state(&store, namespace, graph.graph_iri()).await,
+            (true, 0),
+            "the empty graph is registered with no statements"
+        );
+        managed_projection_probe::reset(namespace);
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("second reconcile");
+        assert_eq!(
+            managed_projection_probe::count_for_namespace(namespace),
+            0,
+            "a registered zero-triple projection is healthy"
+        );
+    }
+
+    /// F3: `_embedded` is the internal storage scope of the shared embedded
+    /// graphs, never a tenant. Projection identities refuse it, Memory writes
+    /// refuse it, and the shared graphs keep working from a real tenant.
+    #[tokio::test]
+    async fn task11_review_embedded_scope_is_not_a_tenant() {
+        let (_dir, store) = test_store().await;
+        let embedded = crate::store::ontology_catalog::EMBEDDED_NAMESPACE;
+        let error =
+            namespace_projection_scope(embedded).expect_err("the embedded scope is reserved");
+        assert_eq!(error.code, "QUARANTINE_NAMESPACE_REFUSED");
+        assert!(
+            ManagedOntologyGraphId::registry(embedded).is_err(),
+            "the shared scope has no registry graph"
+        );
+        assert!(
+            ManagedOntologyGraphId::memory(embedded, "row").is_err(),
+            "the shared scope has no memory graph"
+        );
+
+        let ontology =
+            format!("@prefix owl: <{OWL}> .\n<http://example.org/onto/t> a owl:Ontology .\n");
+        let error = store
+            .upsert(
+                embedded,
+                "row",
+                vec![],
+                ontology_payload(
+                    &ontology,
+                    ontology_metadata("http://example.org/onto/t", &[]),
+                ),
+            )
+            .await
+            .expect_err("a tenant upsert never lands in the shared embedded scope");
+        assert!(format!("{error}").contains("_embedded"), "{error}");
+        let error = store
+            .append_record(embedded, "row", vec![], ordinary_payload("fact"))
+            .await
+            .expect_err("ingest never lands in the shared embedded scope");
+        assert!(format!("{error}").contains("_embedded"), "{error}");
+
+        store
+            .reconcile_ontology_catalog_on_startup()
+            .await
+            .expect("embedded reconcile still runs");
+        let (graph, _) = crate::store::ontology_catalog::embedded_manifest()
+            .into_iter()
+            .next()
+            .expect("embedded manifest");
+        assert!(
+            graph_state(&store, "probe", graph.graph_iri()).await.0,
+            "shared embedded graphs stay projected and visible"
+        );
+    }
+
+    /// F5: the authoritative snapshot covers every Memory column, including
+    /// the embedding the old fixed list omitted, so a mutation of any stored
+    /// field is visible to the "reconcile never mutates sources" assertions.
+    #[tokio::test]
+    async fn task11_review_authoritative_snapshot_covers_all_columns() {
+        let (_dir, store) = test_store().await;
+        let namespace = "probe-columns";
+        store
+            .upsert(
+                namespace,
+                "probe-columns::row",
+                vec![0.1, 0.2, 0.3, 0.4],
+                ordinary_payload("fact"),
+            )
+            .await
+            .expect("seed an ordinary row");
+        let before = authoritative_rows(&store, namespace).await;
+        store
+            .with_conn(|conn| {
+                conn.query(
+                    "MATCH (m:Memory) WHERE m.namespace = 'probe-columns' SET m.embedding = [0.5, 0.5, 0.5, 0.5]",
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("mutate the embedding");
+        let after = authoritative_rows(&store, namespace).await;
+        assert_ne!(
+            before, after,
+            "the snapshot must cover the embedding column"
+        );
+    }
+
+    /// Discovery pages by namespace key in batches of 256 and has no total-row
+    /// cap: every namespace past the first page is still found.
+    #[tokio::test]
+    async fn catalog_discovery_pages_past_the_batch_size_without_a_total_cap() {
+        let (_dir, store) = test_store().await;
+        let total = 300;
+        let metadata = crate::registry::registry_metadata(&[]).to_string();
+        store
+            .with_conn(move |conn| {
+                for index in 0..total {
+                    conn.query(&format!(
+                        "CREATE (:Memory {{id: 'ns-{index:03}::registry', namespace: 'ns-{index:03}', content: '', user_id: 'owner', memory_type: 'context', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
+                        escape_ladybug_string(&metadata)
+                    ))?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("seed many registry namespaces");
+
+        let discovered = store
+            .discover_ontology_catalog_namespaces()
+            .await
+            .expect("discover namespaces");
+        let expected: Vec<String> = (0..total).map(|index| format!("ns-{index:03}")).collect();
+        for namespace in &expected {
+            assert!(
+                discovered.contains(namespace),
+                "{namespace} is discovered past the first page"
+            );
+        }
+    }
+
+    /// The daemon's pre-serving order, exercised through the real production
+    /// seam: init attests the store, the eager reconcile commits, and only
+    /// then does the serve callback run.
+    #[tokio::test]
+    async fn task11_review_startup_seam_reconciles_before_serving() {
+        let (_dir, store) = test_store().await;
+        let served = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&served);
+        let store_ref = &store;
+        crate::start_store_before_serving(&store, || async move {
+            let manifest = crate::store::ontology_catalog::embedded_manifest();
+            let registered = registered_graphs_with_prefix(
+                store_ref,
+                crate::store::ontology_catalog::EMBEDDED_GRAPH_PREFIX,
+            )
+            .await;
+            assert_eq!(
+                registered.len(),
+                manifest.len(),
+                "the embedded pass is committed before serve runs: {registered:?}"
+            );
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .expect("the startup seam serves after reconcile");
+        assert!(
+            served.load(std::sync::atomic::Ordering::SeqCst),
+            "the serve callback ran"
+        );
+    }
+
+    /// A reconcile error is a startup error: the serve callback (the listener)
+    /// must never run on a half-reconciled store.
+    #[tokio::test]
+    async fn task11_review_startup_seam_never_serves_on_reconcile_error() {
+        let (_dir, store) = test_store().await;
+        let registry_id = crate::registry::registry_row_id("probe");
+        seed_row(
+            &store,
+            "probe",
+            &registry_id,
+            &registry_payload("owner", Some("this is not turtle"), None),
+        )
+        .await;
+        let served = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&served);
+        let error = crate::start_store_before_serving(&store, || async move {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .expect_err("an invalid registry source fails startup");
+        assert!(
+            !served.load(std::sync::atomic::Ordering::SeqCst),
+            "no serve callback runs after a reconcile error"
+        );
+        assert!(
+            format!("{error}").contains("cannot reconcile"),
+            "the reconcile error is returned: {error}"
+        );
+    }
+
+    async fn stored_row_count(store: &LadybugStore, namespace: &str) -> i64 {
+        let namespace = namespace.to_string();
+        store
+            .with_conn(move |conn| {
+                let mut rows = conn.query(&format!(
+                    "MATCH (m:Memory) WHERE m.namespace = '{}' RETURN count(*)",
+                    escape_ladybug_string(&namespace)
+                ))?;
+                let row = rows
+                    .next()
+                    .expect("count query returns one row")
+                    .row_result()?;
+                Ok(catalog_column_value(&row, 0)
+                    .parse::<i64>()
+                    .expect("count is an integer"))
+            })
+            .await
+            .expect("count stored rows")
+    }
+
+    async fn stored_metadata(store: &LadybugStore, namespace: &str, id: &str) -> String {
+        let namespace = namespace.to_string();
+        let id = id.to_string();
+        store
+            .with_conn(move |conn| {
+                let mut rows = conn.query(&format!(
+                    "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{}' RETURN m.metadata",
+                    escape_ladybug_string(&id),
+                    escape_ladybug_string(&namespace)
+                ))?;
+                let row = rows.next().expect("the seeded row exists").row_result()?;
+                Ok(catalog_column_value(&row, 0))
+            })
+            .await
+            .expect("read stored metadata")
+    }
+
+    async fn generation_row_count(store: &LadybugStore, namespace: &str) -> i64 {
+        let namespace = namespace.to_string();
+        store
+            .with_conn(move |conn| {
+                let mut rows = conn.query(&format!(
+                    "MATCH (g:IngestGeneration) WHERE g.namespace = '{}' RETURN count(*)",
+                    escape_ladybug_string(&namespace)
+                ))?;
+                let row = rows
+                    .next()
+                    .expect("count query returns one row")
+                    .row_result()?;
+                Ok(catalog_column_value(&row, 0)
+                    .parse::<i64>()
+                    .expect("count is an integer"))
+            })
+            .await
+            .expect("count generation rows")
+    }
+
+    /// F1: a public batch write path must refuse the shared embedded scope
+    /// before it stages anything, while an ordinary namespace still commits.
+    #[tokio::test]
+    async fn task11_review2_commit_action_batch_refuses_embedded_namespace() {
+        let (_dir, store) = test_store().await;
+        let embedded = crate::store::ontology_catalog::EMBEDDED_NAMESPACE;
+        let error = store
+            .commit_action_batch(
+                embedded,
+                action_batch(vec![("batch-row", plain_payload("shared scope collision"))]),
+            )
+            .await
+            .expect_err("a kinetic batch never stages Memory rows into the shared scope");
+        assert!(
+            matches!(
+                error,
+                crate::rdf::action::ActionError::Storage(ref message)
+                    if message.contains("_embedded")
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            stored_row_count(&store, embedded).await,
+            0,
+            "the refused batch lands no row in the shared scope"
+        );
+
+        store
+            .commit_action_batch(
+                "probe",
+                action_batch(vec![("batch-row", plain_payload("ordinary row"))]),
+            )
+            .await
+            .expect("an ordinary namespace batch still commits");
+        assert_eq!(
+            stored_row_count(&store, "probe").await,
+            1,
+            "the positive control row lands"
+        );
+    }
+
+    #[tokio::test]
+    async fn task11_review2_delete_refuses_embedded_namespace() {
+        let (_dir, store) = test_store().await;
+        let embedded = crate::store::ontology_catalog::EMBEDDED_NAMESPACE;
+        seed_row(
+            &store,
+            embedded,
+            "embedded-row",
+            &plain_payload("shared scope row"),
+        )
+        .await;
+
+        let error = store
+            .delete(embedded, "embedded-row")
+            .await
+            .expect_err("a delete never removes a row from the shared scope");
+        assert!(format!("{error}").contains("_embedded"), "{error}");
+        assert_eq!(
+            stored_row_count(&store, embedded).await,
+            1,
+            "the refused delete changes nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn task11_review2_counter_writes_refuse_embedded_namespace() {
+        let (_dir, store) = test_store().await;
+        let embedded = crate::store::ontology_catalog::EMBEDDED_NAMESPACE;
+        let id = "embedded-row";
+        seed_row(&store, embedded, id, &plain_payload("shared scope row")).await;
+        let before = stored_metadata(&store, embedded, id).await;
+
+        let access = store
+            .increment_access_count(embedded, id)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let counter = store
+            .increment_metadata_counter(embedded, id, "hits")
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        for (name, result) in [("access-count", access), ("metadata-counter", counter)] {
+            let error = result.expect_err("a counter never rewrites a shared-scope row");
+            assert!(error.contains("_embedded"), "{name}: {error}");
+        }
+        assert_eq!(
+            stored_metadata(&store, embedded, id).await,
+            before,
+            "no counter changed the shared-scope row"
+        );
+    }
+
+    #[tokio::test]
+    async fn task11_review2_relocate_refuses_embedded_namespace() {
+        let (_dir, store) = test_store().await;
+        let embedded = crate::store::ontology_catalog::EMBEDDED_NAMESPACE;
+        seed_row(
+            &store,
+            embedded,
+            "embedded-row",
+            &plain_payload("shared scope row"),
+        )
+        .await;
+        seed_row(&store, "probe", "probe-row", &plain_payload("tenant row")).await;
+
+        let out = store
+            .relocate("embedded-row", embedded, "probe")
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let into = store
+            .relocate("probe-row", "probe", embedded)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        for (name, result) in [("out of", out), ("into", into)] {
+            let error = result.expect_err("a relocate never crosses the shared scope");
+            assert!(error.contains("_embedded"), "{name}: {error}");
+        }
+        assert_eq!(stored_row_count(&store, embedded).await, 1);
+        assert_eq!(stored_row_count(&store, "probe").await, 1);
+    }
+
+    #[tokio::test]
+    async fn task11_review2_maintenance_refuses_embedded_namespace() {
+        let (_dir, store) = test_store().await;
+        let embedded = crate::store::ontology_catalog::EMBEDDED_NAMESPACE;
+        let mut payload = plain_payload("ingested row");
+        payload.user_id = "auto-ingestor".to_string();
+        seed_row(&store, embedded, "ingested-row", &payload).await;
+
+        let clear = store
+            .clear_ingested(embedded)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let prune = store
+            .prune_generations(embedded, 2)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let repair = store
+            .repair_namespace_hygiene(embedded)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        for (name, result) in [("clear", clear), ("prune", prune), ("repair", repair)] {
+            let error = result.expect_err("maintenance never rewrites the shared scope");
+            assert!(error.contains("_embedded"), "{name}: {error}");
+        }
+        assert_eq!(stored_row_count(&store, embedded).await, 1);
+    }
+
+    #[tokio::test]
+    async fn task11_review2_generation_lifecycle_refuses_embedded_namespace() {
+        let (_dir, store) = test_store().await;
+        let embedded = crate::store::ontology_catalog::EMBEDDED_NAMESPACE;
+
+        let begin = store
+            .begin_generation(embedded, "src")
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let publish = store
+            .publish_generation(embedded, "src", 1)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let abort = store
+            .abort_generation(embedded, "src", 1)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let cas = store
+            .publish_generation_cas(embedded, "src", 0, 1, false)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let recover = store
+            .recover_pending_relink(embedded, "src")
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        for (name, result) in [
+            ("begin", begin),
+            ("publish", publish),
+            ("abort", abort),
+            ("cas", cas),
+            ("recover", recover),
+        ] {
+            let error = result.expect_err("a generation write never targets the shared scope");
+            assert!(error.contains("_embedded"), "{name}: {error}");
+        }
+        assert_eq!(generation_row_count(&store, embedded).await, 0);
+    }
+
+    #[tokio::test]
+    async fn task11_review2_declared_edge_paths_refuse_embedded_namespace() {
+        let (_dir, store) = test_store().await;
+        let embedded = crate::store::ontology_catalog::EMBEDDED_NAMESPACE;
+        seed_row(
+            &store,
+            embedded,
+            "edge-row",
+            &plain_payload("shared scope edge row"),
+        )
+        .await;
+        let before = stored_metadata(&store, embedded, "edge-row").await;
+
+        let reconcile = store
+            .reconcile_declared_edges(embedded, "edge-row", "GOVERNS", &[])
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let rebind = store
+            .rebind_declared_edges(embedded, "edge-row", "GOVERNS", &[], &[])
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let relink = store
+            .relink_edges(embedded, "src")
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        for (name, result) in [
+            ("reconcile", reconcile),
+            ("rebind", rebind),
+            ("relink", relink),
+        ] {
+            let error = result.expect_err("an edge path never rewrites the shared scope");
+            assert!(error.contains("_embedded"), "{name}: {error}");
+        }
+        assert_eq!(
+            stored_metadata(&store, embedded, "edge-row").await,
+            before,
+            "no edge path changed the shared-scope row"
+        );
+    }
+
+    /// F1: the pending-relink recovery reads generation state, so it must
+    /// refuse the recovery namespace before that read, like its siblings.
+    #[tokio::test]
+    async fn task11_review3_recover_pending_relink_refuses_quarantine() {
+        let (_dir, store) = test_store().await;
+        let error = store
+            .recover_pending_relink(QUARANTINE_NAMESPACE, "src")
+            .await
+            .expect_err("recovery never reads the quarantine namespace as a tenant");
+        assert!(
+            format!("{error}").contains("reserved for store migration"),
+            "{error}"
+        );
+        assert_eq!(
+            generation_row_count(&store, QUARANTINE_NAMESPACE).await,
+            0,
+            "the refused recovery creates no generation row"
+        );
+    }
+
+    /// F2: the CAS publish is a generation mutator like `publish_generation`,
+    /// so it refuses the recovery namespace before creating or flipping a
+    /// pointer there; a real namespace still publishes.
+    #[tokio::test]
+    async fn task11_review3_publish_generation_cas_refuses_quarantine() {
+        let (_dir, store) = test_store().await;
+        let error = store
+            .publish_generation_cas(QUARANTINE_NAMESPACE, "src", 0, 1, false)
+            .await
+            .expect_err("CAS publish never writes a pointer in the quarantine namespace");
+        assert!(
+            format!("{error}").contains("reserved for store migration"),
+            "{error}"
+        );
+        assert_eq!(
+            generation_row_count(&store, QUARANTINE_NAMESPACE).await,
+            0,
+            "the refused publish creates no pointer row"
+        );
+
+        let generation = store
+            .begin_generation("probe", "src")
+            .await
+            .expect("begin in a tenant namespace");
+        store
+            .publish_generation_cas("probe", "src", 0, generation, false)
+            .await
+            .expect("a tenant namespace still publishes");
+        assert_eq!(
+            store
+                .active_generation("probe", "src")
+                .await
+                .expect("active generation"),
+            generation
+        );
+    }
+
+    /// F3: the quarantine refusal precedes id validation, vault-provenance
+    /// reads and every other pre-turn step, so a malformed staged row cannot
+    /// change the refusal a quarantine batch gets.
+    #[tokio::test]
+    async fn task11_review3_commit_action_batch_refuses_quarantine_before_validation() {
+        let (_dir, store) = test_store().await;
+        let error = store
+            .commit_action_batch(
+                QUARANTINE_NAMESPACE,
+                action_batch(vec![("bad row id", plain_payload("never validated"))]),
+            )
+            .await
+            .expect_err("a batch never addresses the quarantine namespace");
+        assert!(
+            matches!(
+                error,
+                crate::rdf::action::ActionError::Storage(ref message)
+                    if message.contains("reserved for store migration")
+            ),
+            "the quarantine refusal wins over id validation: {error}"
+        );
+        assert_eq!(
+            stored_row_count(&store, QUARANTINE_NAMESPACE).await,
+            0,
+            "the refused batch lands no row"
+        );
+
+        store
+            .commit_action_batch(
+                "probe",
+                action_batch(vec![("batch-row", plain_payload("ordinary row"))]),
+            )
+            .await
+            .expect("a valid namespace batch still commits");
+        assert_eq!(stored_row_count(&store, "probe").await, 1);
     }
 }

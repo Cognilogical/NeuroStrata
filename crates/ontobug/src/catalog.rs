@@ -52,6 +52,18 @@ pub struct AddOptions {
     pub inactive: bool,
 }
 
+/// One schema document to load through [`Catalog::add_on`]: the graph, its
+/// bytes, and the projection scope the write is confined to. The connection
+/// stays a separate argument because it is the transaction, not the request.
+pub struct AddOnRequest<'a> {
+    pub role: SchemaRole,
+    pub graph: GraphNameRef<'a>,
+    pub document: &'a [u8],
+    pub format: RdfFormat,
+    pub options: &'a AddOptions,
+    pub scope: &'a crate::ladybug::NamespaceProjectionScope,
+}
+
 /// How [`Catalog::validate`] picks shapes and data.
 #[derive(Debug, Clone)]
 pub struct ValidateOptions {
@@ -220,6 +232,315 @@ impl Catalog {
         Ok(Self {
             registry: LadybugSchemaStore::from_database(db, path)?,
         })
+    }
+
+    /// Shares an existing database without creating tables or refreshing namespace metadata.
+    pub fn from_database_uninitialized(
+        db: std::sync::Arc<lbug::Database>,
+        path: impl AsRef<Path>,
+    ) -> Self {
+        Self {
+            registry: LadybugSchemaStore::from_database_uninitialized(db, path),
+        }
+    }
+
+    /// Creates missing registry tables and refreshes namespace metadata.
+    pub fn ensure_schema(&self) -> Result<()> {
+        self.registry.ensure_table()
+    }
+
+    pub fn connect(&self) -> Result<lbug::Connection<'_>> {
+        self.registry.connect()
+    }
+
+    pub fn ensure_table_on(&self, conn: &lbug::Connection<'_>) -> Result<()> {
+        self.registry.ensure_table_on(conn)
+    }
+
+    pub fn read_triples_on(
+        &self,
+        conn: &lbug::Connection<'_>,
+        graph: &str,
+        scope: &crate::ladybug::NamespaceProjectionScope,
+    ) -> Result<Vec<TripleRow>> {
+        self.registry.read_triples_on(conn, graph, scope)
+    }
+
+    fn graph_ntriples_on(
+        &self,
+        conn: &lbug::Connection<'_>,
+        graph: GraphNameRef<'_>,
+        scope: &crate::ladybug::NamespaceProjectionScope,
+    ) -> Result<String> {
+        let mut out = String::new();
+        for r in self
+            .registry
+            .read_triples_on(conn, &graph_token(graph), scope)?
+        {
+            out.push_str(&format!("{} {} {} .\n", r.subject, r.predicate, r.object));
+        }
+        Ok(out)
+    }
+
+    fn graph_triples_on(
+        &self,
+        conn: &lbug::Connection<'_>,
+        graph: GraphNameRef<'_>,
+        scope: &crate::ladybug::NamespaceProjectionScope,
+    ) -> Result<Vec<Triple>> {
+        parse_ntriples(&self.graph_ntriples_on(conn, graph, scope)?)
+    }
+
+    fn register_on(
+        &self,
+        conn: &lbug::Connection<'_>,
+        entry: &SchemaGraph,
+        scope: &crate::ladybug::NamespaceProjectionScope,
+    ) -> Result<()> {
+        reject_blank_graph(entry.graph.as_ref())?;
+        let mut e = entry.clone();
+        if e.loaded_at.is_none() {
+            e.loaded_at = Some(now());
+        }
+        e.applies_to.sort_by_key(|g| g.to_string());
+        e.imports.sort();
+        e.imports.dedup();
+        self.registry.upsert_on(conn, &e, scope)
+    }
+
+    fn entries_of_on(
+        &self,
+        conn: &lbug::Connection<'_>,
+        graph: GraphNameRef<'_>,
+    ) -> Result<Vec<SchemaGraph>> {
+        Ok(self
+            .registry
+            .load_entries_with_metadata_on(conn)?
+            .into_iter()
+            .map(|(e, _)| e)
+            .filter(|e| e.graph.as_ref() == graph)
+            .collect())
+    }
+
+    pub fn list_on(&self, conn: &lbug::Connection<'_>) -> Result<Vec<SchemaGraph>> {
+        Ok(self
+            .registry
+            .load_entries_with_metadata_on(conn)?
+            .into_iter()
+            .map(|(e, _)| e)
+            .collect())
+    }
+
+    pub fn add_on(
+        &self,
+        conn: &lbug::Connection<'_>,
+        request: AddOnRequest<'_>,
+    ) -> Result<SchemaGraph> {
+        let AddOnRequest {
+            role,
+            graph,
+            document,
+            format,
+            options,
+            scope,
+        } = request;
+        reject_blank_graph(graph)?;
+        // parse before mutating
+        let items: Vec<(String, Triple)> = parse_document(graph, document, format)?
+            .iter()
+            .map(ingest_item)
+            .collect();
+        let target = graph_token(graph);
+        self.registry
+            .delete_graph_triples_on(conn, &target, scope)?;
+        self.registry.ingest_quads_on(conn, &items, scope)?;
+        let mut e = SchemaGraph::new(graph.into_owned(), role);
+        e.applies_to = options.applies_to.clone();
+        e.imports = options.imports.clone();
+        e.active = !options.inactive;
+        e.sha256 = Some(sha256_hex(document));
+        e.version = options.version.clone();
+        if role == SchemaRole::Ontology {
+            // ontology_header via conn
+            let type_tok = tok(RDF_TYPE);
+            let onto_tok = tok(owl::ONTOLOGY);
+            let mut onts = BTreeSet::new();
+            let mut version_iri = None;
+            let mut version_info = None;
+            for r in self
+                .registry
+                .read_triples_on(conn, &graph_token(graph), scope)?
+            {
+                if r.predicate == type_tok && r.object == onto_tok && r.subject.starts_with('<') {
+                    onts.insert(r.subject[1..r.subject.len() - 1].to_owned());
+                } else if r.predicate == tok(owl::VERSION_IRI) && r.object.starts_with('<') {
+                    let v = r.object[1..r.object.len() - 1].to_owned();
+                    if version_iri.is_none() {
+                        version_iri = Some(v);
+                    }
+                } else if r.predicate == tok(owl::VERSION_INFO) && version_info.is_none() {
+                    version_info = Some(r.lex.clone());
+                }
+            }
+            if onts.len() == 1 {
+                let iri = NamedNode::new(onts.into_iter().next().expect("one"))?;
+                if e.iri.as_ref().is_none_or(|i| !e.is_named(i.as_str())) {
+                    e.iri = Some(iri);
+                }
+                e.version = e.version.or(version_iri.or(version_info));
+            }
+        }
+        self.register_on(conn, &e, scope)?;
+        if matches!(role, SchemaRole::Ontology | SchemaRole::Shacl) {
+            self.project_graph_content_on(conn, graph, scope)?;
+        }
+        Ok(self
+            .list_on(conn)?
+            .into_iter()
+            .find(|r| r.graph == e.graph && r.role == role)
+            .unwrap_or(e))
+    }
+
+    pub fn project_graph_content_on(
+        &self,
+        conn: &lbug::Connection<'_>,
+        graph: GraphNameRef<'_>,
+        scope: &crate::ladybug::NamespaceProjectionScope,
+    ) -> Result<Projected> {
+        let entries: Vec<SchemaGraph> = self
+            .list_on(conn)?
+            .into_iter()
+            .filter(|e| e.graph.as_ref() == graph)
+            .collect();
+        if entries.is_empty() {
+            return Err(Error::NotRegistered(graph.to_string()));
+        }
+        let owned = graph.into_owned();
+        let triples = self.graph_triples_on(conn, graph, scope)?;
+        self.registry
+            .clear_content_projection_on(conn, &owned, scope)?;
+        let mut projected = Projected::default();
+        for e in &entries {
+            match e.role {
+                SchemaRole::Ontology => {
+                    let (classes, properties, edges) = self
+                        .registry
+                        .project_ontology_on(conn, &owned, &triples, scope)?;
+                    projected.classes += classes;
+                    projected.properties += properties;
+                    projected.edges += edges;
+                }
+                SchemaRole::Shacl => {
+                    let (shapes, constraints) = self
+                        .registry
+                        .project_shapes_on(conn, &owned, &triples, scope)?;
+                    projected.shapes += shapes;
+                    projected.constraints += constraints;
+                }
+                SchemaRole::Shex => {}
+            }
+        }
+        // relink scoped
+        projected.links = self.registry.relink_shapes_on(conn, scope)?;
+        projected.namespaces = 0;
+        Ok(projected)
+    }
+
+    pub fn schemas_for_on(
+        &self,
+        conn: &lbug::Connection<'_>,
+        target: GraphNameRef<'_>,
+        role: SchemaRole,
+        scope: &crate::ladybug::NamespaceProjectionScope,
+    ) -> Result<Vec<SchemaGraph>> {
+        let active: Vec<SchemaGraph> = self
+            .list_on(conn)?
+            .into_iter()
+            .filter(|e| {
+                e.role == role
+                    && e.active
+                    && (crate::ladybug::graph_in_scope(scope, &graph_token(e.graph.as_ref())))
+            })
+            .collect();
+        let mut chosen: Vec<SchemaGraph> = active
+            .iter()
+            .filter(|e| e.applies(target))
+            .cloned()
+            .collect();
+        if role != SchemaRole::Ontology {
+            return Ok(chosen);
+        }
+        let mut todo = chosen.clone();
+        while let Some(e) = todo.pop() {
+            let mut imports: Vec<String> =
+                e.imports.iter().map(|i| i.as_str().to_owned()).collect();
+            let imports_tok = tok(owl::IMPORTS);
+            for r in self
+                .registry
+                .read_triples_on(conn, &graph_token(e.graph.as_ref()), scope)?
+            {
+                if r.predicate == imports_tok && r.object.starts_with('<') {
+                    imports.push(r.object[1..r.object.len() - 1].to_owned());
+                }
+            }
+            for i in imports {
+                for o in active.iter().filter(|o| o.is_named(&i)) {
+                    if !chosen.iter().any(|c| c.graph == o.graph) {
+                        chosen.push(o.clone());
+                        todo.push(o.clone());
+                    }
+                }
+            }
+        }
+        Ok(chosen)
+    }
+
+    pub fn verify_on(
+        &self,
+        conn: &lbug::Connection<'_>,
+        graph: GraphNameRef<'_>,
+        document: &[u8],
+    ) -> Result<Drift> {
+        let e = self
+            .list_on(conn)?
+            .into_iter()
+            .find(|e| e.graph.as_ref() == graph)
+            .ok_or_else(|| Error::NotRegistered(graph.to_string()))?;
+        let actual = sha256_hex(document);
+        Ok(match e.sha256 {
+            Some(r) if r == actual => Drift::Same,
+            Some(recorded) => Drift::Changed { recorded, actual },
+            None => Drift::Unrecorded { actual },
+        })
+    }
+
+    pub fn unregister_on(
+        &self,
+        conn: &lbug::Connection<'_>,
+        graph: GraphNameRef<'_>,
+    ) -> Result<()> {
+        let entries = self.entries_of_on(conn, graph)?;
+        if entries.is_empty() {
+            return Err(Error::NotRegistered(graph.to_string()));
+        }
+        let scope = crate::ladybug::NamespaceProjectionScope::for_graph(graph);
+        self.registry
+            .remove_graph_on(conn, &graph.into_owned(), &scope)
+    }
+
+    pub fn drop_graph_on(
+        &self,
+        conn: &lbug::Connection<'_>,
+        graph: GraphNameRef<'_>,
+        scope: &crate::ladybug::NamespaceProjectionScope,
+    ) -> Result<()> {
+        self.registry
+            .delete_graph_triples_on(conn, &graph_token(graph), scope)?;
+        self.registry
+            .clear_content_projection_on(conn, &graph.into_owned(), scope)?;
+        self.registry
+            .remove_graph_on(conn, &graph.into_owned(), scope)?;
+        Ok(())
     }
 
     /// Writes the RDF content as a TriG or N-Quads snapshot (by extension), replacing the

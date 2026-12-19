@@ -122,4 +122,47 @@ Required tools must be installed before the hook runs. The runner does not insta
 - Full suite: `TMPDIR=/var/tmp/ns-tmp cargo test --locked -- --test-threads=1`
 - Gate: `TMPDIR=/var/tmp/ns-tmp bash scripts/task-coverage-gate.sh`
 
+## 7. Capability Ledger (Release Claims)
+
+Product claims that ship in release notes are backed by the machine-checked
+capability ledger, so a claim cannot outlive the test that proves it.
+
+### What a capability change needs
+
+- **Release-note citation**: every changed feature bullet in `CHANGELOG.md` or
+  `docs/releases/changelog/*.md` must include `[capability:<id>]` naming a
+  capability in the ledger.
+- **Ledger entry**: add or update the capability in `docs/capabilities.json`
+  (normative schema: `docs/capabilities.schema.json`; overview:
+  `docs/capabilities/README.md`). Entries carry typed anchors (`entrypoints`,
+  `write_path`, `read_path`), a `witness`, a `persistence` probe, and a
+  `mutation`.
+- **Witness**: the command is derived from typed fields, never stored as a
+  string:
+  - `runner: rust-bin` → `cargo test --bin <target> <test> -- --exact --test-threads=1`
+  - `runner: node-test` → `npm --prefix <target> test -- --test-name-pattern <test>`
+- **Mutation**: the patch lives under `tests/capability-mutations/` and must
+  make the witness fail with the declared `expected_failure` marker; a mutated
+  witness that still passes is an error.
+
+### Run locally
+
+```bash
+node scripts/check-capability-ledger.mjs validate --root .
+node scripts/check-capability-ledger.mjs witness --root .
+node scripts/check-capability-ledger.mjs mutate --root .
+```
+
+`validate` checks the ledger, anchors, release-note citations, and mutation
+metadata against the base revision (`--base <sha> --head <ref>` to pin the
+range). CI runs all three (the `staged-quality` job also runs
+`node --test scripts/test-capability-ledger.mjs`).
+
+### Production-only Clippy
+
+`bash scripts/check-staged-quality.sh --production-only` runs Clippy over
+staged Rust/Cargo files with production targets only (`--lib --bins`). CI runs
+it on a pull request's changed Rust/Cargo files against the PR base, so a
+warning that only appears outside test/bench configuration fails the PR.
+
 [Contributing Guide (\`CONTRIBUTING.md\`)](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md)

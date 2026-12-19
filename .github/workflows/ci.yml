@@ -280,6 +280,67 @@ jobs:
         shell: bash
         run: cargo test -p neurostrata-wasm --locked -- --test-threads=1
 
+      # The production-only gate re-runs Clippy over the PR's changed Rust and
+      # Cargo files against the PR base, so a warning that only appears in
+      # production targets (lib + bins, no test/bench cfg) fails here even
+      # though the all-targets pass above cannot see it.
+      - name: Production-only staged check for changed Rust/Cargo files
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_sha="${{ github.event.pull_request.base.sha }}"
+          git fetch --no-tags --depth=1 origin "$base_sha"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          changed_file="$tmp/changed"
+          git diff --name-only --diff-filter=ACMRT -z "$base_sha" HEAD -- '*.rs' 'Cargo.toml' '*/Cargo.toml' 'Cargo.lock' '*/Cargo.lock' > "$changed_file"
+          if [ ! -s "$changed_file" ]; then
+            echo "no changed Rust/Cargo files"
+            exit 0
+          fi
+          orig="$PWD"
+          cleanup() {
+            cd "$orig"
+            git worktree remove --force "$tmp/wt" >/dev/null 2>&1 || true
+            rm -rf "$tmp"
+          }
+          trap cleanup EXIT
+          git worktree add --detach "$tmp/wt" "$base_sha"
+          while IFS= read -r -d '' file; do
+            [ -n "$file" ] || continue
+            [ -f "$file" ] || continue
+            mkdir -p "$tmp/wt/$(dirname "$file")"
+            cp -p "$file" "$tmp/wt/$file"
+          done < "$changed_file"
+          cp scripts/check-staged-quality.sh "$tmp/wt/scripts/check-staged-quality.sh"
+          cp scripts/clippy-staged-diagnostics.mjs "$tmp/wt/scripts/clippy-staged-diagnostics.mjs"
+          cd "$tmp/wt"
+          while IFS= read -r -d '' file; do
+            [ -n "$file" ] || continue
+            [ -f "$file" ] && git add -- "$file"
+          done < "$changed_file"
+          echo "production-only gate files:"
+          git diff --cached --name-only
+          bash scripts/check-staged-quality.sh --production-only
+
+      - name: Capability ledger validate
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            node scripts/check-capability-ledger.mjs validate --root . --base "${{ github.event.pull_request.base.sha }}" --head HEAD
+          else
+            node scripts/check-capability-ledger.mjs validate --root .
+          fi
+
+      - name: Capability witness
+        shell: bash
+        run: node scripts/check-capability-ledger.mjs witness --root .
+
+      - name: Capability mutation
+        shell: bash
+        run: node scripts/check-capability-ledger.mjs mutate --root .
+
       # The self-test runs the binary tests, so it belongs where the target is
       # already built rather than in a fresh job that would compile it again.
       - name: Remediation eval self-test
@@ -525,6 +586,14 @@ jobs:
       - name: Clippy filter tests
         shell: bash
         run: node scripts/test-clippy-staged-diagnostics.mjs
+
+      - name: Production reachability fixture
+        shell: bash
+        run: bash scripts/test-production-reachability.sh
+
+      - name: Capability ledger tests
+        shell: bash
+        run: node --test scripts/test-capability-ledger.mjs
 
       - name: Gate changed shell files
         if: github.event_name == 'pull_request'

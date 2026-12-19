@@ -7,9 +7,9 @@
 
 use crate::domain::domain_key;
 use crate::traits::{
-    DedupCandidateScope, DomainMatchMode, DomainSearchOutcome, Embedder, ExactContentCandidate,
-    MemoryPayload, RawDistanceCandidate, RawDistanceQuery, RelocateOutcome, SearchResult,
-    UpsertReport, VectorStore,
+    DedupCandidateScope, DomainMatchMode, DomainSearchOutcome, DomainSearchRequest, Embedder,
+    ExactContentCandidate, MemoryPayload, RawDistanceCandidate, RawDistanceQuery, RelocateOutcome,
+    SearchResult, UpsertReport, VectorStore,
 };
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
@@ -91,6 +91,10 @@ pub struct MockStore {
     /// Toggle to make `active_generation_snapshot` fail as an unsupported or
     /// corrupt store does.
     snapshot_fails: Mutex<bool>,
+    /// Optional override for `any_metadata_contains`. `Some(v)` returns `v`
+    /// without consulting rows; `None` computes from rows (the default). Used
+    /// to model a stale or unanswerable existence probe deterministically.
+    any_metadata_contains_result: Mutex<Option<Option<bool>>>,
 }
 
 impl MockStore {
@@ -113,6 +117,7 @@ impl MockStore {
             active_generation_snapshot_sequence: Mutex::new(std::collections::VecDeque::new()),
             publication_writes: AtomicU64::new(0),
             snapshot_fails: Mutex::new(false),
+            any_metadata_contains_result: Mutex::new(None),
         }
     }
 
@@ -168,6 +173,15 @@ impl MockStore {
     /// the row-pinned snapshot (or one with a corrupt stamp) does.
     pub fn set_active_generation_snapshot_fails(&self, fails: bool) {
         *self.snapshot_fails.lock().expect("mock store lock") = fails;
+    }
+
+    /// Override `any_metadata_contains` with a fixed answer. `Some(v)` returns
+    /// `v` without consulting rows; `None` restores the default row scan.
+    pub fn set_any_metadata_contains_result(&self, value: Option<Option<bool>>) {
+        *self
+            .any_metadata_contains_result
+            .lock()
+            .expect("mock store lock") = value;
     }
 
     /// Remaining scripted snapshot answers (0 means the full scripted ABA
@@ -334,15 +348,14 @@ impl VectorStore for MockStore {
 
     async fn search_with_domain(
         &self,
-        namespace: &str,
-        _vector: Vec<f32>,
-        limit: usize,
-        _include_tasks: bool,
-        _include_archived: bool,
-        domains: &[String],
-        _query_text: Option<&str>,
-        _exact: bool,
+        request: DomainSearchRequest<'_>,
     ) -> Result<DomainSearchOutcome> {
+        let DomainSearchRequest {
+            namespace,
+            domains,
+            limit,
+            ..
+        } = request;
         if *self.search_fails.lock().expect("mock store lock") {
             return Err(anyhow::anyhow!(
                 "MockStore search_with_domain configured to fail"
@@ -427,6 +440,31 @@ impl VectorStore for MockStore {
         })
     }
 
+    async fn list_marked_registry_rows(
+        &self,
+        namespace: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchResult>> {
+        let mut rows = self.rows.lock().expect("mock store lock");
+        let mut out: Vec<SearchResult> = rows
+            .iter()
+            .filter(|r| r.namespace == namespace)
+            .filter(|r| r.payload.metadata.get("domain_registry").is_some())
+            .map(|r| SearchResult {
+                id: r.id.clone(),
+                score: 0.0,
+                payload: r.payload.clone(),
+                evidence: None,
+            })
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        // Same headroom as the Ladybug query: the canonical row is part of the
+        // marked set, so `limit` alone can hide a second marked row and turn an
+        // ambiguity into a silent pick.
+        out.truncate(limit.saturating_add(1).max(2));
+        Ok(out)
+    }
+
     async fn nearest_by_raw_distance(
         &self,
         namespace: &str,
@@ -481,13 +519,21 @@ impl VectorStore for MockStore {
     }
 
     /// Answers like the real store: a substring test on the metadata's JSON
-    /// text, over every row of those namespaces and types.
+    /// text, over every row of those namespaces and types. A configured
+    /// override wins, so tests can model a stale/unanswerable probe.
     async fn any_metadata_contains(
         &self,
         namespaces: &[&str],
         memory_types: &[&str],
         needle: &str,
     ) -> Result<Option<bool>> {
+        if let Some(forced) = *self
+            .any_metadata_contains_result
+            .lock()
+            .expect("mock store lock")
+        {
+            return Ok(forced);
+        }
         let rows = self.rows.lock().expect("mock store lock");
         Ok(Some(rows.iter().any(|r| {
             namespaces.contains(&r.namespace.as_str())

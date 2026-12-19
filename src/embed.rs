@@ -796,7 +796,7 @@ impl RemoteEmbedder {
         }
         let response = self
             .client
-            .post(&format!("{}/embeddings", self.base_url))
+            .post(format!("{}/embeddings", self.base_url))
             .header("Authorization", format!("Bearer {}", self.api_key))
             .json(&serde_json::json!({
                 "input": texts,
@@ -878,14 +878,14 @@ impl RemoteEmbedder {
             }
             by_index[index] = Some(embedding);
         }
-        Ok(by_index
+        by_index
             .into_iter()
             .map(|opt| {
                 opt.ok_or_else(|| {
                     anyhow!("remote embedding batch was missing an entry for every text")
                 })
             })
-            .collect::<Result<Vec<Vec<f32>>>>()?)
+            .collect::<Result<Vec<Vec<f32>>>>()
     }
 
     async fn try_embed(&self, text: &str) -> Result<Vec<f32>> {
@@ -904,7 +904,7 @@ impl RemoteEmbedder {
         }
         let response = self
             .client
-            .post(&format!("{}/embeddings", self.base_url))
+            .post(format!("{}/embeddings", self.base_url))
             .header("Authorization", format!("Bearer {}", self.api_key))
             .json(&serde_json::json!({
                 "input": text,
@@ -1604,7 +1604,7 @@ mod tests {
         // non-default pick. Which file gets hashed is proven against
         // fixture bytes by verify_hashes_the_file_fastembed_loads; the
         // emitted pin's correctness is the table constant asserted here.
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock_blocking();
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::set_var("NEUROSTRATA_MODEL", "");
 
@@ -1799,8 +1799,6 @@ mod tests {
     enum EmbedScript {
         /// Answer every request with one vector per input.
         Accept,
-        /// Refuse every request with this status.
-        Refuse(u16),
         /// Refuse a request that carries the poison input with this status,
         /// and answer every other request.
         RefusePoison(u16),
@@ -1862,12 +1860,11 @@ mod tests {
 
                 let refused = match script {
                     EmbedScript::Accept => false,
-                    EmbedScript::Refuse(_) => true,
                     EmbedScript::RefusePoison(_) => inputs.iter().any(|t| t == POISON),
                 };
                 let (status, payload) = if refused {
                     let code = match script {
-                        EmbedScript::Refuse(code) | EmbedScript::RefusePoison(code) => code,
+                        EmbedScript::RefusePoison(code) => code,
                         EmbedScript::Accept => 400,
                     };
                     (

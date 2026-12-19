@@ -1,5 +1,5 @@
 {
-  "vocabulary_version": 11,
+  "vocabulary_version": 12,
   "relations": {
     "GOVERNS": {
       "direction": "directed",
@@ -50,18 +50,11 @@
       "fields": {
         "enforcement": {
           "type": "string",
-          "enum": [
-            "ENFORCED",
-            "PARTIAL",
-            "NOT_ENFORCED"
-          ],
+          "enum": ["ENFORCED", "PARTIAL", "NOT_ENFORCED"],
           "definition": "Whether any machine actually enforces this rule. A rule that no machine checks is a note, not a rule."
         },
         "source": {
-          "type": [
-            "string",
-            "object"
-          ],
+          "type": ["string", "object"],
           "definition": "Provenance of the claim: a dated string, or {kind: owner-quote|doc|transcript|commit|derived, ref: <locator>, captured_at: <date>}. Every rule carries one; task_validate fails rules without it."
         },
         "guard": {
@@ -113,12 +106,7 @@
             },
             "status": {
               "type": "string",
-              "enum": [
-                "proposed",
-                "accepted",
-                "superseded",
-                "withdrawn"
-              ]
+              "enum": ["proposed", "accepted", "superseded", "withdrawn"]
             },
             "authority": {
               "type": "string"
@@ -130,10 +118,7 @@
               "type": "string"
             },
             "superseded_by": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": ["string", "null"]
             }
           }
         },
@@ -215,24 +200,15 @@
           "definition": "When this procedure should fire. `every-n-sessions:N` and `every-n-days:N` carry a numeric parameter (parsed from the string). Distinct from wiring.rs `fires_on` (which is the code-level reminder enum) -- `procedure.trigger` is data-level, written by users; `fires_on` is code, in a closed registry."
         },
         "remaining_fires": {
-          "type": [
-            "integer",
-            "null"
-          ],
+          "type": ["integer", "null"],
           "definition": "Iteration budget. null = unbounded. Decremented on each `procedure_perform`; when 0 the procedure is spent (still surfacable, but `procedure_perform` returns `performed: false, reason: 'spent'`)."
         },
         "valid_to": {
-          "type": [
-            "integer",
-            "null"
-          ],
+          "type": ["integer", "null"],
           "definition": "Bi-temporal TTL. Reuses the existing `valid_to` semantics from server.rs:1375-1380,1418-1423 (supersede transfers future expiry to replacement). null = no expiry."
         },
         "last_performed_at": {
-          "type": [
-            "integer",
-            "null"
-          ],
+          "type": ["integer", "null"],
           "definition": "Epoch of the last `procedure_perform`. null = never performed."
         },
         "performance_count": {
@@ -240,10 +216,7 @@
           "definition": "Total times this procedure has been performed (lifetime)."
         },
         "last_episodic_pointer": {
-          "type": [
-            "string",
-            "null"
-          ],
+          "type": ["string", "null"],
           "definition": "Id of the most recent `append_log` entry produced by a `procedure_perform`. null = never performed."
         },
         "mentions": {
@@ -262,13 +235,39 @@
       "definition": "Project-level north star: purpose, domain summary, target outcomes, architectural tenets, and canonical concepts.",
       "structural": false,
       "fields": {
-        "project_purpose": { "type": "string", "definition": "Core problem the project solves and why it exists." },
-        "domain_summary": { "type": "string", "definition": "High-level subject-matter domain synthesis." },
-        "target_outcomes": { "type": "array", "items": "string", "definition": "Measurable strategic outcomes the project optimizes for." },
-        "architectural_tenets": { "type": "array", "items": "string", "definition": "Non-negotiable design principles." },
-        "canonical_concepts": { "type": "array", "items": "string", "definition": "Top-level SKOS concept slugs anchoring the project taxonomy." },
-        "external_references": { "type": "array", "items": "object", "definition": "Foundational papers, standards, and specs." },
-        "mentions": { "type": "array", "items": "string", "definition": "Symbol ids mentioned in content/location (auto-detected)." }
+        "project_purpose": {
+          "type": "string",
+          "definition": "Core problem the project solves and why it exists."
+        },
+        "domain_summary": {
+          "type": "string",
+          "definition": "High-level subject-matter domain synthesis."
+        },
+        "target_outcomes": {
+          "type": "array",
+          "items": "string",
+          "definition": "Measurable strategic outcomes the project optimizes for."
+        },
+        "architectural_tenets": {
+          "type": "array",
+          "items": "string",
+          "definition": "Non-negotiable design principles."
+        },
+        "canonical_concepts": {
+          "type": "array",
+          "items": "string",
+          "definition": "Top-level SKOS concept slugs anchoring the project taxonomy."
+        },
+        "external_references": {
+          "type": "array",
+          "items": "object",
+          "definition": "Foundational papers, standards, and specs."
+        },
+        "mentions": {
+          "type": "array",
+          "items": "string",
+          "definition": "Symbol ids mentioned in content/location (auto-detected)."
+        }
       }
     },
     "concept": {
@@ -279,7 +278,26 @@
           "type": "object",
           "definition": "Canonical SKOS concept envelope: slug, pref_label, alt_labels, definition, domain, concept_iri, broader, related, contrasts_with, realization_status, implemented_interfaces, linked_action_types, tradeoffs, chosen_approach, rationale, current_limitations, frontier_opportunities, comparable_implementations, references."
         },
-        "mentions": { "type": "array", "items": "string", "definition": "Symbol ids mentioned in content/location (auto-detected)." }
+        "mentions": {
+          "type": "array",
+          "items": "string",
+          "definition": "Symbol ids mentioned in content/location (auto-detected)."
+        }
+      }
+    },
+    "ontology": {
+      "definition": "A managed OWL/RDFS ontology or SHACL shapes document stored as a first-class memory row. Namespace-local semantic content: never shared over SynapticMesh, even when metadata claims eligibility shareable.",
+      "structural": false,
+      "fields": {
+        "ontology": {
+          "type": "object",
+          "definition": "Canonical metadata.ontology envelope: format (turtle|ttl; default turtle), schema_role (ontology|shacl; default ontology), ontology_iri (optional string), version (optional string), imports (string array), applies_to (string array). Unknown extra keys are ignored for forward compatibility."
+        },
+        "mentions": {
+          "type": "array",
+          "items": "string",
+          "definition": "Symbol ids mentioned in content/location (auto-detected)."
+        }
       }
     }
   },
@@ -289,12 +307,7 @@
   "extensions": {
     "custom_memory_types": "Any nonempty string is accepted unchanged.",
     "recommended_custom_type_form": "owner.name",
-    "existing_custom_types": [
-      "preference",
-      "bootstrap",
-      "persona",
-      "context"
-    ],
+    "existing_custom_types": ["preference", "bootstrap", "persona", "context"],
     "unknown_metadata_keys": "Accepted unchanged.",
     "custom_relations": "Not materialized; only the relations declared above are materialized.",
     "role_enforcement": "Descriptive only; no endpoint type rejection.",
@@ -304,6 +317,6 @@
     "add": "Vocabulary v11: rule/fact/task/thesis/concept (across general-purpose project knowledge bases, domain ontologies, documents, and codebases — file/document locations are optional); metadata governs, contained_by, related_to and extracted_from accept target-ID arrays; a fact may carry metadata.topology (component, target_system, channel, credential_boundary, reason), the access path the fact describes; a fact may also carry metadata.attempt (approach, outcome, failure_mode, context) with outcome \"failed\", evidence of one failed episode and not a rule; thesis captures project-level north-star purpose and architecture; concept captures W3C SKOS domain concept nodes; the namespace's registry row carries metadata.domain_registry.domains, the sorted list of the domain slugs the namespace uses; custom types remain valid.",
     "search": "Expanded matches add bounded, directed evidence paths; RELATES_TO is undirected; memory_type 'task' is excluded unless include_tasks is true.",
     "ingest": "Vocabulary v7: directory/file/markdown containers and symbols; code_ast remains the stored symbol type.",
-    "memory_type": "Use rule or fact; task for tracked work; procedure for a knowing-how routine that fires on a trigger or a repetition budget (perform it with neurostrata_procedure_perform); thesis and concept entries added in vocabulary v11; a fact may carry metadata.topology (component, target_system, channel, credential_boundary, reason); a fact may also carry metadata.attempt (approach, outcome, failure_mode, context) with outcome \"failed\", evidence of one failed episode and not a rule; the namespace's registry row carries metadata.domain_registry.domains, the sorted list of the domain slugs the namespace uses; structural types are directory/file/markdown/symbol; custom types remain valid; default context."
+    "memory_type": "Use rule or fact; task for tracked work; procedure for a knowing-how routine that fires on a trigger or a repetition budget (perform it with neurostrata_procedure_perform); thesis and concept entries added in vocabulary v11; ontology entries added in vocabulary v12; a fact may carry metadata.topology (component, target_system, channel, credential_boundary, reason); a fact may also carry metadata.attempt (approach, outcome, failure_mode, context) with outcome \"failed\", evidence of one failed episode and not a rule; the namespace's registry row carries metadata.domain_registry.domains, the sorted list of the domain slugs the namespace uses; structural types are directory/file/markdown/symbol; custom types remain valid; default context."
   }
 }

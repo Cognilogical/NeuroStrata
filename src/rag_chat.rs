@@ -76,33 +76,56 @@ impl std::fmt::Display for ChatError {
 
 impl std::error::Error for ChatError {}
 
+/// Search and snippet knobs shared by the retrieval entry points.
+#[derive(Debug, Clone, Copy)]
+pub struct RetrievalOptions {
+    pub limit: usize,
+    pub include_tasks: bool,
+    pub include_archived: bool,
+    pub snippet_max_chars: usize,
+}
+
+/// Prompt shaping, retrieval knobs, provider, and egress policy for [`ask`].
+pub struct AskOptions<'a> {
+    pub limit: usize,
+    pub include_tasks: bool,
+    pub include_archived: bool,
+    pub system: Option<&'a str>,
+    pub max_context_chars: usize,
+    pub provider: Arc<dyn LlmProvider>,
+    pub remote_egress_allowed: bool,
+}
+
 pub async fn retrieve_context_with_egress(
     store: Arc<dyn crate::traits::VectorStore>,
     emb: Arc<dyn crate::traits::Embedder>,
     namespace: &str,
     principal: &str,
     query: &str,
-    limit: usize,
-    include_tasks: bool,
-    include_archived: bool,
+    options: RetrievalOptions,
     require_shareable: bool,
-    snippet_max_chars: usize,
 ) -> Result<RagContext, ChatError> {
+    let RetrievalOptions {
+        limit,
+        include_tasks,
+        include_archived,
+        snippet_max_chars,
+    } = options;
     let vector = emb
         .embed(query)
         .await
         .map_err(|e| ChatError::Retrieval(format!("embed: {}", e)))?;
     let outcome = store
-        .search_with_domain(
+        .search_with_domain(crate::traits::DomainSearchRequest {
             namespace,
             vector,
             limit,
             include_tasks,
             include_archived,
-            &[],
-            Some(query),
-            false,
-        )
+            domains: &[],
+            query_text: Some(query),
+            exact: false,
+        })
         .await
         .map_err(|e| ChatError::Retrieval(format!("search: {}", e)))?;
     if outcome.incomplete {
@@ -124,15 +147,14 @@ pub async fn retrieve_context_with_egress(
         if !crate::rebac::allowed(principal, &owner, "viewer", &visible) {
             continue;
         }
-        if require_shareable {
-            if r.payload
+        if require_shareable
+            && r.payload
                 .metadata
                 .get("eligibility")
                 .and_then(|v| v.as_str())
                 != Some("shareable")
-            {
-                continue;
-            }
+        {
+            continue;
         }
         results.push(r);
     }
@@ -234,24 +256,9 @@ pub async fn retrieve_context(
     namespace: &str,
     principal: &str,
     query: &str,
-    limit: usize,
-    include_tasks: bool,
-    include_archived: bool,
-    snippet_max_chars: usize,
+    options: RetrievalOptions,
 ) -> Result<RagContext, ChatError> {
-    retrieve_context_with_egress(
-        store,
-        emb,
-        namespace,
-        principal,
-        query,
-        limit,
-        include_tasks,
-        include_archived,
-        false,
-        snippet_max_chars,
-    )
-    .await
+    retrieve_context_with_egress(store, emb, namespace, principal, query, options, false).await
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -442,7 +449,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
         let content = json
             .get("choices")
             .and_then(|c| c.as_array())
-            .and_then(|arr| arr.get(0))
+            .and_then(|arr| arr.first())
             .and_then(|c| c.get("message"))
             .and_then(|m| m.get("content"))
             .and_then(|v| v.as_str())
@@ -457,14 +464,17 @@ pub async fn ask(
     namespace: &str,
     principal: &str,
     question: &str,
-    limit: usize,
-    system: Option<&str>,
-    max_context_chars: usize,
-    provider: Arc<dyn LlmProvider>,
-    include_tasks: bool,
-    include_archived: bool,
-    remote_egress_allowed: bool,
+    options: AskOptions<'_>,
 ) -> Result<ChatResponse, ChatError> {
+    let AskOptions {
+        limit,
+        include_tasks,
+        include_archived,
+        system,
+        max_context_chars,
+        provider,
+        remote_egress_allowed,
+    } = options;
     // Kill-switch magic question: the disabled sentinel short-circuits before
     // any retrieval or provider call, so a wedge cannot be debugged by chat.
     if question.trim().eq_ignore_ascii_case("__disabled__") {
@@ -475,6 +485,14 @@ pub async fn ask(
             "remote LLM egress is disabled by configuration".into(),
         ));
     }
+    let retrieval = RetrievalOptions {
+        limit,
+        include_tasks,
+        include_archived,
+        // Snippets are the context budget's working unit: keep per-hit
+        // truncation proportional to the prompt ceiling.
+        snippet_max_chars: (max_context_chars / 4).clamp(120, 1000),
+    };
     let ctx = if !remote_egress_allowed {
         retrieve_context(
             store.clone(),
@@ -482,12 +500,7 @@ pub async fn ask(
             namespace,
             principal,
             question,
-            limit,
-            include_tasks,
-            include_archived,
-            // Snippets are the context budget's working unit: keep per-hit
-            // truncation proportional to the prompt ceiling.
-            (max_context_chars / 4).clamp(120, 1000),
+            retrieval,
         )
         .await?
     } else {
@@ -497,11 +510,8 @@ pub async fn ask(
             namespace,
             principal,
             question,
-            limit,
-            include_tasks,
-            include_archived,
+            retrieval,
             provider.is_remote(),
-            (max_context_chars / 4).clamp(120, 1000),
         )
         .await?
     };
@@ -717,13 +727,15 @@ mod tests {
             "ns",
             "local-user",
             "__disabled__",
-            5,
-            None,
-            4000,
-            provider,
-            false,
-            false,
-            false,
+            AskOptions {
+                limit: 5,
+                include_tasks: false,
+                include_archived: false,
+                system: None,
+                max_context_chars: 4000,
+                provider,
+                remote_egress_allowed: false,
+            },
         )
         .await
         .unwrap_err();
