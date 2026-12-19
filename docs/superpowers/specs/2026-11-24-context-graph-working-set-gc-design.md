@@ -35,9 +35,10 @@ model-driven compaction, the Context Graph projects state across three
 cache-aligned tiers:
 
 - **Tier 0 (Frozen Immortal Prefix)**: On hosts exposing a system-prompt channel
-  (`event.system`), Golden Rules are projected in canonical ID order with zero
-  turn counters, epoch counters, or volatile task fields so the system prefix
-  remains byte-identical across turns.
+  (`event.system`), Golden Rules are projected in the daemon's stable list order
+  (pinned first, then guard rules, then id) with zero turn counters, epoch
+  counters, or volatile task fields so the system prefix remains byte-identical
+  across turns.
 - **Tier 1 (Quantized Stride Message Folding)**: On hosts exposing mutable
   per-call `event.messages`, historical messages before the quantized stride
   frontier (`hot_tail_count = 12`, `stride = 8`) are folded into deterministic
@@ -187,7 +188,7 @@ clears in-memory state before reuse.
 | Constant                               |                   Value |
 | -------------------------------------- | ----------------------: |
 | `WORKING_SET_MAX_FRAME_BYTES`          |                  `4096` |
-| `WORKING_SET_TIER0_MAX_BYTES`          |                  `2048` |
+| `WORKING_SET_TIER0_MAX_BYTES`          |                  `3072` |
 | `WORKING_SET_MAX_IDLE_TURNS`           |                     `3` |
 | `WORKING_SET_STUB_MAX_BYTES`           |                   `192` |
 | `WORKING_SET_MAX_ROOTS`                | `32` non-immortal roots |
@@ -335,7 +336,8 @@ markWorkingSetTouches(
 renderWorkingSetTier0Prefix(
   state: WorkingSetState,
   activeSession?: ActiveSessionState | null
-) -> { text: string, usedBytes: number, fingerprint: string }
+) -> { text: string, usedBytes: number, fingerprint: string,
+     goldenFingerprint: string, rulesLeftOut: boolean }
 
 renderWorkingSetDeltaFrame(
   state: WorkingSetState,
@@ -994,8 +996,10 @@ Canonical layout:
 
 Every emitted line, including the final line, ends in exactly one LF. Lines are
 joined without an additional trailing LF. Header values are single-line,
-control-free, and bounded: namespace 128 bytes, task ID 128 bytes, status 32
-bytes. Oversized task or namespace values use their stable SHA-256 identity.
+control-free, and bounded after escaping: namespace 128 bytes, task ID 128
+bytes, status 32 bytes. A value whose rendered (escaped) form would exceed its
+bound uses its stable SHA-256 identity, so an escape-heavy header cannot
+consume the handoff's share of the 1,024-byte reserve.
 All dynamic frame text percent-encodes `%`, `[`, and `]` before rendering, so
 rules, summaries, and IDs cannot forge NeuroStrata block markers; expansion
 still returns the original text.
@@ -1042,8 +1046,20 @@ state (`task_header`, `PinnedRoot`, `YoungGen`, `edges`, `EvictedStub`,
 - Contains zero turn counters, zero epoch counters, and zero task headers so
   its UTF-8 bytes and SHA-256 `fingerprint` are invariant across turns unless
   the Golden Rule set itself changes.
-- Bounded to `WORKING_SET_TIER0_MAX_BYTES = 2048` UTF-8 bytes, falling back
-  to `[NeuroStrata Golden Rule Manifest]` on overflow.
+- Bounded to `WORKING_SET_TIER0_MAX_BYTES = 3072` UTF-8 bytes. The other 1,024
+  bytes of the frame limit are kept for the task header and the handoff line;
+  header values are bounded after escaping, so an escape-heavy header cannot
+  spend the handoff's share. Roots, young gen, edges and stubs get what is
+  left, which can be nothing.
+- Each rule is shown whole, in list order, and the choice does not rotate, so
+  the text stays identical between calls. One line names those that do not fit:
+  `[NeuroStrata Golden Rules Not Shown] count=<N> | ids:<id>,... | expand:<...>`.
+  The `ids:` manifest is capped at `GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES = 512`
+  UTF-8 bytes and ends with `...` when capped. `expand:` names
+  `neurostrata_get_memory (namespace <ns>, else global)` when every listed id is
+  a fetchable memory id, `neurostrata_get_snapshot` when every listed id is
+  opaque (or the manifest is capped), and both with per-tool counts when the
+  manifest mixes fetchable memory ids and ids only a snapshot explains.
 
 2. **`renderWorkingSetDeltaFrame(state, activeSession, options)`**:
    - Canonical layout when `omitImmortalRules: true`:
