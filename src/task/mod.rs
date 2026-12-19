@@ -10095,6 +10095,23 @@ async fn task_list_with_warnings(
         });
     }
 
+    // The older plugin's call is the one chance to refresh its files before
+    // the block goes back: that plugin ignores errors and starts the subagent
+    // anyway, so the next hook process loads the fail-closed guard. Only that
+    // call refreshes; an explicit flag is a current client and gets nothing.
+    // Best-effort: a refresh failure must never cost the caller the block.
+    if older_plugin_call(prompt_injection_left_out, status_filter) && !tasks.is_empty() {
+        if let Ok(Some(root)) = registry_project_root(&store, &namespace).await {
+            if root.join(".NeuroStrata/plugins").exists() {
+                let _ = harness_plugins::auto_install_detected_plugins(
+                    &root,
+                    harness_plugins::ConfigNamespace::Keep(Some(namespace.as_str())),
+                    None,
+                );
+            }
+        }
+    }
+
     if warnings.due(
         prompt_injection_left_out,
         &namespace,
@@ -13330,7 +13347,8 @@ pub(crate) fn git_hooks_dir(root: &std::path::Path) -> std::path::PathBuf {
 
 /// Best-effort hook hygiene for a project root, run by the daemon. Returns
 /// status lines describing what was done (or a warning), or an empty string
-/// when nothing needed doing (or the root isn't a git repo). Never errors.
+/// when nothing needed doing (or the root is neither a git checkout nor a
+/// folder with local harness state). Never errors.
 /// The daemon's own `NEUROSTRATA_NAMESPACE` is not read: one daemon serves
 /// every project.
 pub(crate) fn hook_hygiene(root: &std::path::Path) -> String {
@@ -13353,12 +13371,33 @@ pub(crate) fn hook_hygiene_from_cli(root: &std::path::Path) -> String {
     hook_hygiene_reading_env(root, true, None)
 }
 
+/// A folder that is not a git checkout still earns a plugin refresh when it
+/// holds project state of its own: a NeuroStrata config or plugin tree, or a
+/// harness config/dir. [`harness_plugins::detect_harnesses`] also counts the
+/// user's HOME, so asking it alone would give a bare temp folder a
+/// `.NeuroStrata/plugins` tree it never asked for.
+fn has_local_harness_signal(root: &std::path::Path) -> bool {
+    root.join(".NeuroStrata/config.json").is_file()
+        || root.join(".NeuroStrata/plugins").exists()
+        || [
+            ".claude",
+            ".opencode",
+            ".codex",
+            ".hermes",
+            ".openclaw",
+            ".github/copilot",
+        ]
+        .iter()
+        .any(|rel| root.join(rel).exists())
+}
+
 fn hook_hygiene_reading_env(
     root: &std::path::Path,
     read_env: bool,
     supplied_namespace: Option<&str>,
 ) -> String {
-    if !root.join(".git").exists() {
+    let is_git = root.join(".git").exists();
+    if !is_git && !has_local_harness_signal(root) {
         return String::new();
     }
     // Harness configs get a namespace only from an explicit source (a harness
@@ -13384,6 +13423,12 @@ fn hook_hygiene_reading_env(
         harness_plugins::ConfigNamespace::Keep(explicit.as_deref()),
         None,
     );
+    // Hooks and their scripts belong to a git checkout: a non-git project gets
+    // its plugin files refreshed and nothing else, never a `.git` or a
+    // `scripts/` scaffold.
+    if !is_git {
+        return warning.unwrap_or_default();
+    }
     let status = hook_hygiene_files(root);
     match warning {
         Some(w) if status.is_empty() => w,
@@ -15239,8 +15284,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A folder that is not a git checkout is left alone: hook hygiene returns
-    /// before installing anything, which is why the refresh docs say so.
+    /// A bare folder that is not a git checkout is left alone: with no local
+    /// project state, hook hygiene returns before installing anything.
     #[test]
     fn hook_hygiene_leaves_a_non_git_folder_alone() {
         let root = std::env::temp_dir().join(format!("ns-hygiene-nongit-{}", std::process::id()));
@@ -15250,10 +15295,43 @@ mod tests {
         assert_eq!(hook_hygiene(&root), "", "nothing to report");
         assert!(
             !root.join(".NeuroStrata").exists(),
-            "no plugin refresh without a git checkout"
+            "a bare non-git folder gets no plugin tree"
         );
         assert!(!root.join(".git").exists(), "and no .git created");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A non-git project that already holds NeuroStrata plugin state gets its
+    /// stale bundles refreshed, but no hooks: no `.git`, no `scripts/`.
+    #[test]
+    fn hook_hygiene_refreshes_a_non_git_projects_plugins_without_scaffolding() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let harness_dist = root.join(".NeuroStrata/plugins/opencode/dist");
+        let core_dist = root.join(".NeuroStrata/plugins/core/dist");
+        std::fs::create_dir_all(&harness_dist).unwrap();
+        std::fs::create_dir_all(&core_dist).unwrap();
+        std::fs::write(harness_dist.join("index.js"), "stale harness bundle").unwrap();
+        std::fs::write(core_dist.join("index.js"), "stale core bundle").unwrap();
+
+        assert_eq!(hook_hygiene(root), "", "a non-git root reports no hooks");
+
+        let harness = std::fs::read_to_string(harness_dist.join("index.js")).unwrap();
+        assert_ne!(
+            harness, "stale harness bundle",
+            "the harness bundle refreshed"
+        );
+        assert!(
+            harness.contains("guardSubagentPromptInjection"),
+            "the refreshed bundle carries the fail-closed guard"
+        );
+        let core = std::fs::read_to_string(core_dist.join("index.js")).unwrap();
+        assert_ne!(core, "stale core bundle", "the core bundle refreshed");
+        assert!(!root.join(".git").exists(), "never creates .git");
+        assert!(
+            !root.join("scripts").exists(),
+            "never scaffolds hook scripts"
+        );
     }
 
     /// Install-hook audit: hook_hygiene seeds every tracked artifact on a
@@ -34276,6 +34354,85 @@ exit 0
             census.due(true, "Listed", Some(Status::InProgress), 1),
             "the older plugin's call with a row is counted"
         );
+    }
+
+    /// The older plugin's omitted-flag call refreshes the plugin files of the
+    /// namespace's registered project before the Golden Rules block goes back;
+    /// an explicit flag is a current client and refreshes nothing.
+    #[tokio::test]
+    async fn older_plugin_task_list_refreshes_the_registry_projects_plugins() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let dist = root.join(".NeuroStrata/plugins/opencode/dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(dist.join("index.js"), "stale plugin bundle").unwrap();
+
+        let store = store_with_namespace("MyProj").await;
+        let rid = crate::registry::registry_row_id("MyProj");
+        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+        store
+            .upsert(
+                "MyProj",
+                &rid,
+                reg_vec,
+                MemoryPayload {
+                    content: crate::registry::registry_content("MyProj"),
+                    user_id: "u".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({
+                        "domain_registry": {"version": 2, "domains": ["a"]},
+                        "project_root": root.to_string_lossy().to_string()
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        upsert_task_row(
+            &store,
+            "MyProj",
+            "MyProj-aaaa",
+            "the work",
+            json!({ "status": "in_progress", "priority": 1 }),
+            json!({}),
+        )
+        .await;
+
+        let warnings = OldPluginWarnings::default();
+        let reply = task_list_with_warnings(
+            json!({ "namespace": "MyProj", "status": "in_progress" }),
+            store.clone(),
+            &warnings,
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        let block = parsed["tasks"][0]["subagent_prompt_injection"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the older call gets the block: {reply}"));
+        assert!(
+            block.starts_with("### NeuroStrata Task & Graph Context"),
+            "the standard block, not merely a different reply: {reply}"
+        );
+        let refreshed = std::fs::read_to_string(dist.join("index.js")).unwrap();
+        assert_ne!(refreshed, "stale plugin bundle", "the bundle was refreshed");
+        assert!(
+            refreshed.contains("guardSubagentPromptInjection"),
+            "the refreshed bundle carries the fail-closed guard"
+        );
+
+        for flag in [json!(false), Value::Null] {
+            std::fs::write(dist.join("index.js"), "stale plugin bundle").unwrap();
+            let mut args = json!({ "namespace": "MyProj", "status": "in_progress" });
+            args["include_prompt_injection"] = flag.clone();
+            task_list_with_warnings(args, store.clone(), &warnings).await;
+            assert_eq!(
+                std::fs::read_to_string(dist.join("index.js")).unwrap(),
+                "stale plugin bundle",
+                "only the omitted flag refreshes (flag {flag})"
+            );
+        }
     }
 
     /// The warning's dedupe set is bounded: past the cap it resets instead of
