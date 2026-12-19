@@ -15969,6 +15969,7 @@ mod tests {
         assert!(poisoned.is_err(), "the lock must actually be poisoned");
         crate::rebac::tests::current_authenticated_principal_trims_and_ignores_empty();
         crate::rebac::tests::default_principal_without_config_or_env_is_not_admin();
+        crate::rebac::tests::strict_mode_overrides_the_env_principal();
         resolve_request_principal_uses_env_principal();
         strict_mode_overrides_config_default_principal();
         // And the request-path resolver itself still answers.
@@ -17897,6 +17898,11 @@ mod tests {
                 cb_backoff_initial_seconds: 1,
                 cb_backoff_max_seconds: 60,
                 laya_bundle_path: "artifacts/laya-bundle".to_string(),
+                laya_model_sha256: None,
+                laya_calibration_sha256: None,
+                laya_temperature: None,
+                laya_model_version: None,
+                laya_calibration_tier: None,
             };
             let _ = &mut cfg;
             let checker = Arc::new(crate::judgment::DeduplicationChecker::new_with_provider(
@@ -17950,6 +17956,11 @@ mod tests {
                 cb_failure_threshold: 3,
                 cb_backoff_initial_seconds: 1,
                 laya_bundle_path: "artifacts/laya-bundle".to_string(),
+                laya_model_sha256: None,
+                laya_calibration_sha256: None,
+                laya_temperature: None,
+                laya_model_version: None,
+                laya_calibration_tier: None,
                 cb_backoff_max_seconds: 60,
             };
             let checker = Arc::new(crate::judgment::DeduplicationChecker::new_with_provider(
@@ -18015,6 +18026,11 @@ mod tests {
                 max_candidates: 5,
                 cb_failure_threshold: 3,
                 laya_bundle_path: "artifacts/laya-bundle".to_string(),
+                laya_model_sha256: None,
+                laya_calibration_sha256: None,
+                laya_temperature: None,
+                laya_model_version: None,
+                laya_calibration_tier: None,
                 cb_backoff_initial_seconds: 1,
                 cb_backoff_max_seconds: 60,
             };

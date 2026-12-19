@@ -3427,21 +3427,8 @@ mod tests {
 
         // Restores on drop, so a panicking assertion cannot leak a privileged
         // principal into every later test in this process.
-        struct EnvRestore(&'static str, Option<String>);
-        impl Drop for EnvRestore {
-            fn drop(&mut self) {
-                match &self.1 {
-                    Some(v) => std::env::set_var(self.0, v),
-                    None => std::env::remove_var(self.0),
-                }
-            }
-        }
-
-        let prev_principal = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
-        let prev_strict = std::env::var("NEUROSTRATA_STRICT_REBAC").ok();
-        let _principal_restore = EnvRestore("NEUROSTRATA_PRINCIPAL", prev_principal);
-        let _strict_restore = EnvRestore("NEUROSTRATA_STRICT_REBAC", prev_strict);
-        std::env::remove_var("NEUROSTRATA_STRICT_REBAC");
+        let mut principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
 
         fn headers(value: Option<&'static str>) -> HeaderMap {
             let mut headers = HeaderMap::new();
@@ -3451,7 +3438,6 @@ mod tests {
             headers
         }
 
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
         assert_eq!(
             super::request_authenticated_principal(&headers(Some("eve"))),
             "eve",
@@ -3467,7 +3453,7 @@ mod tests {
             "admin"
         );
 
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "alice");
+        principal.update("alice");
         assert_eq!(
             super::request_authenticated_principal(&headers(Some("admin"))),
             "alice",
@@ -3486,7 +3472,7 @@ mod tests {
         // admin-authenticated base may delegate it, and a non-admin base that
         // sends a session id stays itself. The event body's session_id never
         // participates in this decision.
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "anonymous");
+        principal.update("anonymous");
         assert_eq!(
             super::request_authenticated_principal(&headers(Some("ses-victim"))),
             "anonymous",
@@ -3494,13 +3480,13 @@ mod tests {
         );
         // A second non-admin base: delegation is admin-only, not
         // "everything except anonymous".
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "owner");
+        principal.update("owner");
         assert_eq!(
             super::request_authenticated_principal(&headers(Some("ses-victim"))),
             "owner",
             "a non-admin owner base cannot name a session principal via the header"
         );
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
+        principal.update("admin");
         assert_eq!(
             super::request_authenticated_principal(&headers(Some("ses-victim"))),
             "ses-victim",
@@ -4098,14 +4084,17 @@ mod tests {
     fn project_root_comes_from_the_env_and_falls_back_to_the_cwd() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let configured = scratch_root("root-env");
-        std::env::set_var(PROJECT_ROOT_ENV, &configured);
+        let mut root_env = crate::rebac::tests::EnvGuard::set(
+            PROJECT_ROOT_ENV,
+            configured.to_str().expect("utf-8 scratch root"),
+        );
         assert_eq!(
             resolve_project_root(),
             configured,
             "the env var names the served project even though the process sits elsewhere"
         );
 
-        std::env::remove_var(PROJECT_ROOT_ENV);
+        root_env.clear();
         assert_eq!(
             resolve_project_root(),
             std::env::current_dir().unwrap(),
@@ -4240,7 +4229,10 @@ mod tests {
 
         let store = Arc::new(RecordingStore::default());
         let root_a = scratch_root("anchor-a");
-        std::env::set_var(PROJECT_ROOT_ENV, &root_a);
+        let mut root_env = crate::rebac::tests::EnvGuard::set(
+            PROJECT_ROOT_ENV,
+            root_a.to_str().expect("utf-8 scratch root"),
+        );
 
         let bus = daemon_bus(store.clone(), DIMENSIONS);
         bus.emit(
@@ -4268,7 +4260,7 @@ mod tests {
         // Re-point the env var: a bus built afterwards follows, and the
         // root that stopped being configured sees nothing new.
         let root_b = scratch_root("anchor-b");
-        std::env::set_var(PROJECT_ROOT_ENV, &root_b);
+        root_env.update(root_b.to_str().expect("utf-8 scratch root"));
 
         let bus = daemon_bus(store.clone(), DIMENSIONS);
         bus.emit(
@@ -4290,7 +4282,7 @@ mod tests {
             !echoed(&root_a).unwrap().contains("c2-b"),
             "the old root never sees pulses emitted after it stopped being configured"
         );
-        std::env::remove_var(PROJECT_ROOT_ENV);
+        root_env.clear();
         assert!(
             std::env::var_os(PROJECT_ROOT_ENV).is_none(),
             "the var is restored to unset so no later test observes this root"
@@ -4307,13 +4299,16 @@ mod tests {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for tag in ["pass-one", "pass-two"] {
             let root = scratch_root(tag);
-            std::env::set_var(PROJECT_ROOT_ENV, &root);
+            let mut root_env = crate::rebac::tests::EnvGuard::set(
+                PROJECT_ROOT_ENV,
+                root.to_str().expect("utf-8 scratch root"),
+            );
             assert_eq!(
                 resolve_project_root(),
                 root,
                 "{tag}: the root resolved is the one this test just set, with no interference"
             );
-            std::env::remove_var(PROJECT_ROOT_ENV);
+            root_env.clear();
             assert!(
                 std::env::var_os(PROJECT_ROOT_ENV).is_none(),
                 "{tag}: the var is cleared at the end of every pass"
@@ -5064,7 +5059,10 @@ mod tests {
         std::sync::MutexGuard<'static, ()>,
     ) {
         let credential_guard = credential_file_test_lock();
-        std::env::set_var(PROJECT_ROOT_ENV, root);
+        let mut root_env = crate::rebac::tests::EnvGuard::set(
+            PROJECT_ROOT_ENV,
+            root.to_str().expect("utf-8 scratch root"),
+        );
         let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = probe.local_addr().unwrap().to_string();
         drop(probe);
@@ -5077,7 +5075,7 @@ mod tests {
         let base = format!("http://{addr}");
         let bare = reqwest::Client::new();
         wait_for_serving(&bare, &addr).await;
-        std::env::remove_var(PROJECT_ROOT_ENV);
+        root_env.clear();
         let token_dir = token_config_dir();
         let token = std::fs::read_to_string(token_dir.join("daemon.token"))
             .expect("the daemon created its token file before serving");
@@ -5921,17 +5919,7 @@ mod tests {
         use axum::response::IntoResponse;
 
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        struct EnvRestore(Option<String>);
-        impl Drop for EnvRestore {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
-                    None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
-                }
-            }
-        }
-        let _restore = EnvRestore(std::env::var("NEUROSTRATA_PRINCIPAL").ok());
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "anonymous");
+        let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "anonymous");
 
         let root = scratch_root("session-event-body-principal");
         std::fs::create_dir_all(&root).unwrap();
@@ -6170,7 +6158,10 @@ mod tests {
         let lb_store = Arc::new(
             crate::store::LadybugStore::for_testing(&db_dir, 8).expect("open LadybugStore"),
         );
-        std::env::set_var(PROJECT_ROOT_ENV, &root);
+        let mut root_env = crate::rebac::tests::EnvGuard::set(
+            PROJECT_ROOT_ENV,
+            root.to_str().expect("utf-8 scratch root"),
+        );
         let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = probe.local_addr().unwrap().to_string();
         drop(probe);
@@ -6183,7 +6174,7 @@ mod tests {
         let base = format!("http://{addr}");
         let bare = reqwest::Client::new();
         wait_for_serving(&bare, &addr).await;
-        std::env::remove_var(PROJECT_ROOT_ENV);
+        root_env.clear();
         let token_dir = token_config_dir();
         let token = std::fs::read_to_string(token_dir.join("daemon.token")).unwrap();
         let operator = std::fs::read_to_string(token_dir.join("operator.token")).unwrap();

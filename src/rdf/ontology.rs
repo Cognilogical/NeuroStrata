@@ -3770,4 +3770,56 @@ ns:CustomRuleDomainShape a sh:NodeShape ;
             "exact duplicate must be deduped: {domain_reasons:?}"
         );
     }
+
+    #[test]
+    fn shacl_validate_custom_shape_e2e_pins_and_merge_table() {
+        // #707 P1-3: through the production wiring path, same-field/different
+        // reason, same-reason/different-field, and exact duplicate all follow
+        // AND-merge semantics (one fixture per condition pair).
+        let mut idx = OntologyIndex::from_entries(Vec::new());
+        idx.load_shacl_shapes(
+            r#"
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ns: <https://neurostrata.org/vocab#> .
+ns:AndMergeShape a sh:NodeShape ;
+    sh:targetClass ns:Rule ;
+    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "shared msg" ] ;
+    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "shared msg" ] ;
+    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "distinct msg" ] ;
+    sh:property [ sh:path ns:trigger ; sh:minCount 1 ; sh:message "shared msg" ] .
+"#,
+        )
+        .expect("shapes load");
+        let payload = MemoryPayload {
+            content: "rule body".to_string(),
+            user_id: "u1".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: "".to_string(),
+            location_lines: "".to_string(),
+            metadata: serde_json::json!({"source": "owner", "enforcement": "ENFORCED"}),
+        };
+        let v = idx.validate_strict_post_image(&payload);
+        let domain: Vec<&str> = v
+            .iter()
+            .filter(|x| x.field == "metadata.domain")
+            .map(|x| x.why.as_str())
+            .collect();
+        assert_eq!(
+            domain.iter().filter(|w| **w == "shared msg").count(),
+            1,
+            "same field + same why collapses to one: {domain:?}"
+        );
+        assert!(domain.contains(&"distinct msg"), "{domain:?}");
+        assert!(
+            v.iter()
+                .any(|x| x.field == "metadata.trigger" && x.why == "shared msg"),
+            "same why + different field must remain: {v:?}"
+        );
+        assert_eq!(
+            v.iter().filter(|x| x.why == "shared msg").count(),
+            2,
+            "shared msg survives once per field: {v:?}"
+        );
+    }
 }

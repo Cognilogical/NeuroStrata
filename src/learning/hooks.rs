@@ -792,7 +792,9 @@ pub async fn on_task_completed(
         if path.as_os_str().is_empty() {
             return None;
         }
-        match LayaOnnxProvider::load(&path, Arc::new(Semaphore::new(4))) {
+        let loaded = crate::judgment::laya_onnx::LayaTrustAnchor::from_config(&d.config)
+            .and_then(|anchor| LayaOnnxProvider::load(&path, Arc::new(Semaphore::new(4)), &anchor));
+        match loaded {
             Ok(p) => Some(Arc::new(p) as Arc<dyn JudgmentProvider>),
             Err(e) => {
                 tracing::warn!(
