@@ -6693,6 +6693,23 @@ async fn handle_add_memory(
                         }
                         _ => RETIRE_ADVICE.to_string(),
                     };
+                    let exact_match = match (&decision, &linked_id) {
+                        (DedupDecision::BlockedExact, Some(id)) => {
+                            match matched_row(&store, namespace, id, principal).await {
+                                MatchedRow::Retirable => None,
+                                MatchedRow::Kept(why) => Some(format!(
+                                    "Nothing was stored, and that memory stays as it is: {why}."
+                                )),
+                                MatchedRow::Unnamed | MatchedRow::Unread => {
+                                    Some("Nothing was stored.".to_string())
+                                }
+                            }
+                        }
+                        _ => None,
+                    }
+                    .unwrap_or_else(|| {
+                        "Use neurostrata_supersede_memory to update the existing memory instead, or neurostrata_archive_memory to archive it.".to_string()
+                    });
                     return match decision {
                         DedupDecision::LinkedExisting => {
                             let id = existing_id.unwrap_or_default();
@@ -6702,7 +6719,7 @@ async fn handle_add_memory(
                             )
                         }
                         DedupDecision::BlockedExact => format!(
-                            "Potential duplicate detected: Memory is similar to an existing memory. Use neurostrata_supersede_memory to update the existing memory instead, or neurostrata_archive_memory to archive it."
+                            "Potential duplicate detected: Memory is similar to an existing memory. {exact_match}"
                         ),
                         DedupDecision::BlockedModel => format!(
                             "Blocked by promoted model.{}",
@@ -24109,6 +24126,49 @@ mod tests {
         }
     }
 
+    /// An exact copy is refused without a model, so its reply follows the same
+    /// rule: advice to supersede or archive only for an ordinary row.
+    #[tokio::test]
+    async fn add_memory_of_an_exact_copy_advises_retiring_only_an_ordinary_row() {
+        for (stored, expected) in [
+            (
+                serde_json::json!({}),
+                "Use neurostrata_supersede_memory to update the existing memory instead, or neurostrata_archive_memory to archive it.",
+            ),
+            (
+                serde_json::json!({ "mesh": { "lifecycle_state": "active" } }),
+                "Nothing was stored, and that memory stays as it is: another instance wrote it through the mesh.",
+            ),
+            (
+                serde_json::json!({ "visible_to": ["owner-team"] }),
+                "Nothing was stored.",
+            ),
+        ] {
+            let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+            let store: Arc<dyn VectorStore> = Arc::new(
+                crate::store::ladybug::LadybugStore::for_testing(&dir, 4)
+                    .expect("open temp database"),
+            );
+            store.init("probe").await.unwrap();
+            seed_rule(&store, "probe", "always use podman", stored).await;
+            let reply = with_authenticated_principal_for_test(
+                "stranger",
+                handle_add_memory(
+                    serde_json::json!({ "content": "always use podman", "namespace": "probe", "memory_type": "rule" }),
+                    Arc::new(StubEmbedder),
+                    store,
+                    None,
+                    quiet_bus(),
+                ),
+            )
+            .await;
+            assert_eq!(
+                reply,
+                format!("Potential duplicate detected: Memory is similar to an existing memory. {expected}")
+            );
+        }
+    }
+
     /// A failed attempt is evidence of one episode: saving one beside a live
     /// rule must not ask the agent to merge the two.
     #[tokio::test]
@@ -26023,6 +26083,28 @@ mod tests {
             Some(future_ts),
             "future expiry should transfer to replacement"
         );
+    }
+
+    /// Correcting a task lists nothing, even with a live rule beside it.
+    #[tokio::test]
+    async fn supersede_of_a_task_lists_no_rules() {
+        let (store, rule) = store_with_one_rule("probe").await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut task = payload("always use podman in ci");
+        task.memory_type = "task".to_string();
+        task.metadata = serde_json::json!({ "task": { "status": "open" } });
+        let v = StubEmbedder.embed("always use podman in ci").await.unwrap();
+        store.upsert("probe", &id, v, task).await.unwrap();
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": id, "namespace": "probe", "content": "always use podman!" }),
+            Arc::new(StubEmbedder),
+            store,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Superseded"), "got {}", reply);
+        assert!(similar_ids_from(&reply).is_empty(), "got {}", reply);
+        assert!(!reply.contains(&rule), "got {}", reply);
     }
 
     /// A correction to a claimed task keeps the claim: the work continues
