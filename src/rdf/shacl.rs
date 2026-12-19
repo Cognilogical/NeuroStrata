@@ -98,7 +98,10 @@ pub fn validate_rdf_with_ontobug(
 /// Validate RDF data against a ShExC schema using ontobug/rudof.
 ///
 /// `shape_map` is a compact shape-map string such as `<http://ex/a>@<http://ex/Shape>`.
-#[allow(dead_code)] // No in-tree caller: tests exercise ontobug::validate::shex directly.
+/// Compiled for tests only: production paths validate SHACL shapes, and the ShEx
+/// fixture pins in `tests/shex_fixtures_test.rs` cover `ontobug::validate::shex`
+/// through this mapping.
+#[cfg(test)]
 pub fn validate_shex_with_ontobug(
     data: &str,
     shexc: &str,
@@ -2407,6 +2410,36 @@ ns:task_node ns:status "bogus" .
         assert!(
             !vo.iter().any(|x| x.field == "metadataRaw"),
             "object metadata must not be flagged: {vo:?}"
+        );
+    }
+
+    #[test]
+    fn validate_shex_with_ontobug_maps_nonconformant_results() {
+        let schema = r#"PREFIX ex: <http://example.org/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+ex:S { ex:age xsd:integer }
+"#;
+        let shape_map = "<http://example.org/a>@<http://example.org/S>";
+        let base = "http://example.org/";
+        let conforming = r#"<http://example.org/a> <http://example.org/age> "30"^^<http://www.w3.org/2001/XMLSchema#integer> ."#;
+        let clean = validate_shex_with_ontobug(conforming, schema, base, shape_map)
+            .expect("conforming data validates");
+        assert!(
+            clean.is_empty(),
+            "conforming data yields no violations: {clean:?}"
+        );
+
+        let violating = r#"<http://example.org/a> <http://example.org/age> "30"^^<http://www.w3.org/2001/XMLSchema#string> ."#;
+        let bad = validate_shex_with_ontobug(violating, schema, base, shape_map)
+            .expect("non-conforming data still returns results");
+        assert_eq!(bad.len(), 1, "one node-shape result is mapped: {bad:?}");
+        assert!(
+            !bad[0].field.is_empty(),
+            "violation names its shape: {bad:?}"
+        );
+        assert!(
+            bad[0].why.contains("Datatype error"),
+            "the rudof reason is carried into why: {bad:?}"
         );
     }
 }

@@ -370,9 +370,9 @@ subsystems a poisoned lock (a thread panicked while holding it) never panics the
 adopts the half-mutated payload: `Result`-returning operations fail with `LockPoisoned`, and
 non-`Result` operations degrade that one operation (for example, a poisoned event-bus registry
 snapshot skips one pulse while the dispatcher keeps running). Every poison emits `tracing::error!`
-naming the site. This policy does not yet cover the daemon's other shared-state locks (for example
+naming the site. This policy does not cover the daemon's other shared-state locks (for example
 `src/buffer.rs`, the lexical index, and `TimeSeriesStore`), which still recover the guarded payload
-via `into_inner()`; converting them is follow-up work, not a guarantee this page makes today. (neurostrata-k02x).
+via `into_inner()`; converting them is outside this policy's scope, so this page makes no guarantee for those locks (neurostrata-k02x).
 
 ### `workflow`
 
