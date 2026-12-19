@@ -170,17 +170,26 @@ fn value_to_iri(v: &Value) -> Option<String> {
 /// Collect ontology warnings for a namespace (advisory, never blocks).
 pub async fn ontology_warnings(store: &LadybugStore, namespace: &str) -> Vec<Value> {
     let mut out = Vec::new();
-    let rid = registry::registry_row_id(namespace);
-    let meta = match crate::traits::VectorStore::get(store, namespace, &rid).await {
-        Ok(Some((_, payload))) => payload.metadata,
+    let now_ts = chrono::Utc::now().timestamp();
+    let meta = match registry::find_active_registry_row(store, namespace, now_ts).await {
+        Ok(Some((_, _, payload))) => payload.metadata,
         Ok(None) => Value::Null,
         Err(e) => {
-            tracing::warn!("ontology_warnings store.get failed for '{namespace}:{rid}': {e}");
+            let code = crate::registry::registry_error_code(&e);
+            let reason = if code == "AMBIGUOUS_REGISTRY_ROWS" {
+                "ambiguous registry rows"
+            } else {
+                "store read failed"
+            };
+            tracing::warn!(
+                "ontology_warnings registry read failed: {}",
+                crate::registry::registry_error_message(namespace, &e)
+            );
             out.push(Value::json_obj(
                 namespace,
                 "ontology_registry_read_failed",
                 None,
-                format!("ontology registry read failed: {e}"),
+                format!("ontology registry read failed: {reason}"),
             ));
             return out;
         }
@@ -330,6 +339,142 @@ mod tests {
         assert_eq!(
             format!("{}{annotate_msg}", strict_warn_prefix("strict")),
             format!("[strict] {annotate_msg}")
+        );
+    }
+
+    #[tokio::test]
+    async fn ontology_warnings_reads_canonical_unmarked_active_registry_row() {
+        use crate::traits::VectorStore;
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            crate::store::ladybug::LadybugStore::for_testing(tmp.path().join("db"), 4).unwrap();
+        let ns = "og-ns";
+        store.init(ns).await.unwrap();
+        let rid = crate::registry::registry_row_id(ns);
+        store
+            .upsert(
+                ns,
+                &rid,
+                vec![0.0; 4],
+                crate::traits::MemoryPayload {
+                    content: "registry".to_string(),
+                    user_id: "u".to_string(),
+                    memory_type: "structural".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({
+                        "domain_registry": {"version": 2, "domains": ["a"]},
+                        "ontology_config": {"path": "/tmp/nope-vocab.json", "mode":"annotate"}
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let warnings = ontology_warnings(&store, ns).await;
+        assert!(warnings.iter().any(|v| {
+            v.get("reason").and_then(|r| r.as_str()) == Some("unreadable")
+                && v.get("path").and_then(|p| p.as_str()) == Some("/tmp/nope-vocab.json")
+        }));
+    }
+
+    #[tokio::test]
+    async fn ontology_warnings_ignores_inactive_canonical_registry_row() {
+        use crate::traits::VectorStore;
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            crate::store::ladybug::LadybugStore::for_testing(tmp.path().join("db"), 4).unwrap();
+        let ns = "og-inactive";
+        store.init(ns).await.unwrap();
+        store
+            .upsert(
+                ns,
+                &crate::registry::registry_row_id(ns),
+                vec![0.0; 4],
+                crate::traits::MemoryPayload {
+                    content: "inactive canonical".to_string(),
+                    user_id: "u".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({
+                        "domain_registry": {"version": 2, "domains": ["a"]},
+                        "archived": true,
+                        "ontology_config": {"path": "/tmp/nope-vocab.json", "mode":"annotate"}
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let warnings = ontology_warnings(&store, ns).await;
+        // inactive canonical must not be selected as active registry authority
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[tokio::test]
+    async fn ontology_warnings_reads_relocated_marked_registry_row() {
+        use crate::traits::VectorStore;
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            crate::store::ladybug::LadybugStore::for_testing(tmp.path().join("db"), 4).unwrap();
+        let ns = "og-relocated";
+        store.init(ns).await.unwrap();
+        store
+            .upsert(
+                ns,
+                "relocated-reg",
+                vec![0.0; 4],
+                crate::traits::MemoryPayload {
+                    content: "relocated".to_string(),
+                    user_id: "u".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({
+                        "domain_registry": {"version": 2, "domains": ["a"]},
+                        "ontology_config": {"path": "/tmp/nope-vocab.json", "mode":"annotate"}
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let warnings = ontology_warnings(&store, ns).await;
+        assert!(warnings.iter().any(|v| {
+            v.get("reason").and_then(|r| r.as_str()) == Some("unreadable")
+                && v.get("path").and_then(|p| p.as_str()) == Some("/tmp/nope-vocab.json")
+        }));
+    }
+
+    #[tokio::test]
+    async fn ontology_warnings_warns_unambiguously_on_ambiguous_registry_rows() {
+        use crate::traits::VectorStore;
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            crate::store::ladybug::LadybugStore::for_testing(tmp.path().join("db"), 4).unwrap();
+        let ns = "og-ambig";
+        store.init(ns).await.unwrap();
+        let p = crate::traits::MemoryPayload {
+            content: "relocated".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        };
+        store
+            .upsert(ns, "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store.upsert(ns, "a-row", vec![0.0; 4], p).await.unwrap();
+        let warnings = ontology_warnings(&store, ns).await;
+        let text = serde_json::to_string(&warnings).unwrap();
+        assert!(text.contains("ambiguous registry rows"), "{text}");
+        assert!(
+            !text.contains("multiple candidates"),
+            "raw ambiguity detail leaked: {text}"
         );
     }
 }

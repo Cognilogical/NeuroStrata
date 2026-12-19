@@ -288,12 +288,14 @@ pub async fn project_sparql_dataset_with_meta_async(
             let extra = crate::rdf::projection::twin_schema_and_reducer_quads_for_row(
                 &m.id,
                 &payload,
-                namespace,
-                crate::rdf::types::Tier::Domain,
-                0,
-                &twin_schemas,
-                &kept_rows,
-                &edges,
+                &crate::rdf::projection::TwinProjectionContext {
+                    namespace,
+                    tier: crate::rdf::types::Tier::Domain,
+                    generation: 0,
+                    schemas: &twin_schemas,
+                    rows: &kept_rows,
+                    edges: &edges,
+                },
             );
             for eq in extra {
                 if !qs.contains(&eq) {
@@ -388,12 +390,14 @@ pub async fn project_scenario_sparql_dataset_async(
             let extra = crate::rdf::projection::twin_schema_and_reducer_quads_for_row(
                 id,
                 payload,
-                namespace,
-                crate::rdf::types::Tier::Domain,
-                0,
-                &twin_schemas,
-                &merged_rows,
-                &prov_edges,
+                &crate::rdf::projection::TwinProjectionContext {
+                    namespace,
+                    tier: crate::rdf::types::Tier::Domain,
+                    generation: 0,
+                    schemas: &twin_schemas,
+                    rows: &merged_rows,
+                    edges: &prov_edges,
+                },
             );
             for eq in extra {
                 if !qs.contains(&eq) {
@@ -482,7 +486,7 @@ fn custom_functions_on(
     .with_custom_function(NamedNode::new("urn:neurostrata:ns#validAt").unwrap(), {
         let meta_map = meta_map.clone();
         move |args: &[Term]| -> Option<Term> {
-            let mem_term = args.get(0)?;
+            let mem_term = args.first()?;
             let ts_term = args.get(1)?;
             let key_str = match mem_term {
                 Term::NamedNode(n) => n.as_str().to_string(),
