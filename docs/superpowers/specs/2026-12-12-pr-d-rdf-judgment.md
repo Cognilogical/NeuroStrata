@@ -196,3 +196,24 @@ manifest `calibration_sha256`. No wire schema changed; the failure is an
 `anyhow::Error` load error. A manifest that declares `calibration_sha256`
 while `calibration.json` is absent also fails closed rather than silently
 loading uncalibrated.
+
+## Addendum (issue #778, 2026-12-19): acknowledged load strictness and fetchable-set decision
+
+Two further loader scope changes are deliberate and no longer silent
+(`neurostrata-aezm`, PR #823):
+
+- `load()` is the single strict gate for malformed declarations: invalid
+  identity/version, temperature, model or calibration hashes, and embedder
+  identity are refused rather than degraded. Only an ORT session that cannot
+  be opened degrades to `Unavailable`/`Degraded`, because explicit linear
+  calibration may still score.
+- `validate_fetched_bundle` calls `load()` and requires a load-usable result
+  (`Ready`, or `Degraded` with calibration; non-stub models also need an
+  inference session). The fetchable set therefore equals the loadable set: a
+  bundle that passes the old lightweight identity/`embedder_id` check but
+  cannot actually load is refused before the swap. The owner decided on
+  2026-12-19 to keep this stricter load-equivalent fetch contract rather than
+  revert to the lightweight check. Tests
+  `fetch_validation_matches_loadable_set_for_embedder_identity` and
+  `fetch_validation_rejects_fake_nonstub_model_before_swap` pin that contract,
+  and `docs/features-api/cli-reference.md` documents it.
