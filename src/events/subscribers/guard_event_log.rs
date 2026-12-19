@@ -96,6 +96,27 @@ struct CountedDrops {
     order: std::collections::VecDeque<String>,
 }
 
+/// The pulse facts of one namespace-mismatch drop, recorded as durable evidence
+/// under the context namespace.
+struct MismatchDrop<'a> {
+    pulse_namespace: &'a str,
+    trace_id: &'a str,
+    action_type: &'a str,
+    payload_hash: u32,
+    verdict: &'a str,
+    rule_ids_triggered: &'a [String],
+}
+
+/// The call a committed audit row must record to be acked as a replay.
+struct ExpectedCall<'a> {
+    namespace: &'a str,
+    trace_id: &'a str,
+    action_type: &'a str,
+    payload_hash: u32,
+    verdict: &'a str,
+    rule_ids_triggered: &'a [String],
+}
+
 impl GuardEventLog {
     /// `dimensions` is the same width the daemon built the store with, so the
     /// audit row's zero vector is the width the engine will accept.
@@ -130,6 +151,7 @@ impl GuardEventLog {
     /// How many namespace-mismatch drops this instance recorded as durable
     /// evidence. A retry that finds the row an earlier attempt committed does
     /// not count twice.
+    #[cfg(test)]
     pub fn namespace_mismatch_drops(&self) -> u64 {
         self.namespace_mismatch_drops.load(Ordering::SeqCst)
     }
@@ -147,33 +169,28 @@ impl GuardEventLog {
     async fn record_namespace_mismatch_drop(
         &self,
         ctx: &SubscriberContext<'_>,
-        pulse_namespace: &str,
-        trace_id: &str,
-        action_type: &str,
-        payload_hash: u32,
-        verdict: &str,
-        rule_ids_triggered: &[String],
+        mismatch: &MismatchDrop<'_>,
     ) -> Result<(), SubscriberError> {
         let namespace = ctx.namespace;
         let delivery = crate::events::current_delivery();
         let id = drop_evidence_id(namespace, delivery);
         let payload = drop_evidence_payload(
             namespace,
-            pulse_namespace,
-            trace_id,
-            action_type,
-            payload_hash,
-            verdict,
-            rule_ids_triggered,
+            mismatch.pulse_namespace,
+            mismatch.trace_id,
+            mismatch.action_type,
+            mismatch.payload_hash,
+            mismatch.verdict,
+            mismatch.rule_ids_triggered,
             ctx.ts,
         );
         tracing::error!(
             namespace = namespace,
-            pulse_namespace = pulse_namespace,
+            pulse_namespace = mismatch.pulse_namespace,
             id = %id,
-            trace_id = trace_id,
-            action_type = action_type,
-            verdict = verdict,
+            trace_id = mismatch.trace_id,
+            action_type = mismatch.action_type,
+            verdict = mismatch.verdict,
             "guard_event_log: namespace mismatch; recording drop evidence under the context namespace"
         );
         match ctx
@@ -315,6 +332,7 @@ fn quarantine_payload(
 ///   two to one id, which would silently merge two real drops -- the exact
 ///   loss this trail must never have. A fresh v4 is injective across
 ///   observations, so the worst case is an extra row, never a missing one.
+///
 /// If lossy delivery ever gains a retry, it must mint a durable identity where
 /// the retry is created; hashing the content is not a substitute.
 fn drop_evidence_id(namespace: &str, delivery: Option<DurableDelivery>) -> String {
@@ -441,12 +459,14 @@ impl MemorySubscriber for GuardEventLog {
         if namespace.as_str() != ctx.namespace {
             self.record_namespace_mismatch_drop(
                 ctx,
-                namespace,
-                trace_id,
-                action_type,
-                *payload_hash,
-                verdict,
-                rule_ids_triggered,
+                &MismatchDrop {
+                    pulse_namespace: namespace,
+                    trace_id,
+                    action_type,
+                    payload_hash: *payload_hash,
+                    verdict,
+                    rule_ids_triggered,
+                },
             )
             .await?;
             return Ok(());
@@ -508,12 +528,14 @@ impl MemorySubscriber for GuardEventLog {
                     &row,
                     &stored_vector,
                     self.dimensions,
-                    namespace,
-                    trace_id,
-                    action_type,
-                    *payload_hash,
-                    verdict,
-                    rule_ids_triggered,
+                    &ExpectedCall {
+                        namespace,
+                        trace_id,
+                        action_type,
+                        payload_hash: *payload_hash,
+                        verdict,
+                        rule_ids_triggered,
+                    },
                 ) =>
             {
                 tracing::info!(
@@ -583,12 +605,7 @@ fn records_this_call(
     row: &MemoryPayload,
     stored_vector: &[f32],
     dimensions: usize,
-    namespace: &str,
-    trace_id: &str,
-    action_type: &str,
-    payload_hash: u32,
-    verdict: &str,
-    rule_ids_triggered: &[String],
+    expected: &ExpectedCall<'_>,
 ) -> bool {
     // A rule list that is not entirely strings is not this subscriber's row.
     let Some(stored_rules) = row
@@ -606,7 +623,11 @@ fn records_this_call(
     };
     let mut stored_sorted = stored_rules.clone();
     stored_sorted.sort_unstable();
-    let mut expected_sorted: Vec<&str> = rule_ids_triggered.iter().map(String::as_str).collect();
+    let mut expected_sorted: Vec<&str> = expected
+        .rule_ids_triggered
+        .iter()
+        .map(String::as_str)
+        .collect();
     expected_sorted.sort_unstable();
 
     let stored_rules_owned: Vec<String> =
@@ -621,13 +642,13 @@ fn records_this_call(
         return false;
     };
     let mut expected_metadata = json!({
-        "trace_id": trace_id,
-        "action_type": action_type,
-        "payload_hash": payload_hash,
-        "verdict": verdict,
+        "trace_id": expected.trace_id,
+        "action_type": expected.action_type,
+        "payload_hash": expected.payload_hash,
+        "verdict": expected.verdict,
         "rule_ids_triggered": stored_rules,
         "ts": stored_ts,
-        "namespace": namespace,
+        "namespace": expected.namespace,
         "source": "thalamic_bus:guard_event_log",
     });
     crate::domain::materialize_facets_bitemporal(
@@ -655,7 +676,14 @@ fn records_this_call(
         // against the row's own (original) order: a replay with a reordered
         // list is the same call, and its committed line is still canonical
         // (#632 P3 #8).
-        && row.content == audit_line(action_type, verdict, trace_id, &stored_rules_owned, payload_hash)
+        && row.content
+            == audit_line(
+                expected.action_type,
+                expected.verdict,
+                expected.trace_id,
+                &stored_rules_owned,
+                expected.payload_hash,
+            )
 }
 
 /// One row's id, owned by the namespace the call was made in.
@@ -1228,10 +1256,7 @@ mod tests {
             "the committed row is never overwritten"
         );
         let quarantine = store
-            .get(
-                "clashing",
-                &format!("clashing::guard_event_quarantine::77::13"),
-            )
+            .get("clashing", "clashing::guard_event_quarantine::77::13")
             .await
             .expect("read the quarantine row")
             .expect("the mismatch leaves an operator-findable row");
@@ -1300,7 +1325,7 @@ mod tests {
         );
         assert!(
             store
-                .get("ruled", &format!("ruled::guard_event_quarantine::77::14"))
+                .get("ruled", "ruled::guard_event_quarantine::77::14")
                 .await
                 .expect("read the quarantine row")
                 .is_some(),
@@ -1410,10 +1435,7 @@ mod tests {
         assert_eq!(rows[0].metadata["ts"], serde_json::json!(first_ts));
         assert!(
             store
-                .get(
-                    "ordered",
-                    &format!("ordered::guard_event_quarantine::77::16")
-                )
+                .get("ordered", "ordered::guard_event_quarantine::77::16")
                 .await
                 .expect("read")
                 .is_none(),
@@ -1553,7 +1575,7 @@ mod tests {
         );
         assert!(
             store
-                .get("mine", &format!("mine::guard_event_quarantine::77::17"))
+                .get("mine", "mine::guard_event_quarantine::77::17")
                 .await
                 .expect("read")
                 .is_none(),

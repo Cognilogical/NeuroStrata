@@ -1181,7 +1181,9 @@ mod tests {
                 .expect("the check answers")
         };
 
-        let mut states: Vec<(&str, Vec<(&str, &str, &str, serde_json::Value)>)> = vec![
+        type SeedRow<'a> = (&'a str, &'a str, &'a str, serde_json::Value);
+        type SeedState<'a> = (&'a str, Vec<SeedRow<'a>>);
+        let mut states: Vec<SeedState> = vec![
             ("empty", vec![]),
             (
                 "ordinary rows only",
