@@ -1,6 +1,11 @@
 {
   "schema_version": 1,
-  "allowed_root_files": ["README.md", "manifest.json"],
+  "allowed_root_files": [
+    "README.md",
+    "manifest.json",
+    "capabilities.json",
+    "capabilities.schema.json"
+  ],
   "tiers": {
     "vision": {
       "dir": "docs/vision",
@@ -46,7 +51,8 @@
     "docs/releases",
     "docs/assets",
     "docs/archive",
-    "docs/superpowers"
+    "docs/superpowers",
+    "docs/capabilities"
   ],
   "prohibited_filename_substrings": [
     "cognee",

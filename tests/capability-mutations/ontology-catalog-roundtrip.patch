@@ -1,0 +1,12 @@
+diff --git a/src/handlers/ontology_catalog.rs b/src/handlers/ontology_catalog.rs
+--- a/src/handlers/ontology_catalog.rs
++++ b/src/handlers/ontology_catalog.rs
+@@ -157,7 +157,7 @@
+                 Some(_) => return error_reply("source must be a string"),
+             };
+             let reply = match ladybug_store
+-                .ontology_catalog_project(&namespace, mode, source, &principal)
++                .ontology_catalog_project("__mutated__", mode, source, &principal)
+                 .await
+             {
+                 Ok(reply) => reply,

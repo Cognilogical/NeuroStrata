@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "capabilities": [
+    {
+      "id": "fixture-memory-roundtrip",
+      "claim": "Adding a memory through the production add-memory handler persists it across store reopen and is observable through the production search-memory handler.",
+      "entrypoints": [
+        {
+          "kind": "rust_fn",
+          "file": "src/server.rs",
+          "symbol": "handle_add_memory"
+        },
+        {
+          "kind": "rust_fn",
+          "file": "src/server.rs",
+          "symbol": "handle_search_memory"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/server.rs",
+          "symbol": "embed_dedup_and_upsert"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/server.rs",
+          "symbol": "handle_search_memory"
+        }
+      ],
+      "witness": {
+        "runner": "rust-bin",
+        "target": "neurostrata-mcp",
+        "test": "server::tests::capability_fixture_add_memory_survives_reopen"
+      },
+      "persistence": {
+        "probe_test": "server::tests::capability_fixture_add_memory_survives_reopen",
+        "reopen": true
+      },
+      "mutation": {
+        "patch": "tests/capability-mutations/fixture-memory-roundtrip.patch",
+        "expected_failure": "CAPABILITY_FIXTURE_SENTINEL"
+      },
+      "docs": ["CONTRIBUTING.md", "docs/capabilities/README.md"]
+    },
+    {
+      "id": "ontology-catalog-roundtrip",
+      "claim": "The production ontology-catalog project handler persists the namespace-scoped managed graph across store reopen, and the production status handler reports it.",
+      "entrypoints": [
+        {
+          "kind": "rust_fn",
+          "file": "src/handlers/ontology_catalog.rs",
+          "symbol": "handle_ontology_catalog_with_principal"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/handlers/ontology_catalog.rs",
+          "symbol": "handle_ontology_catalog_with_principal"
+        },
+        {
+          "kind": "rust_fn",
+          "file": "src/store/ladybug.rs",
+          "symbol": "ontology_catalog_project"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/handlers/ontology_catalog.rs",
+          "symbol": "handle_ontology_catalog_with_principal"
+        }
+      ],
+      "witness": {
+        "runner": "rust-bin",
+        "target": "neurostrata-mcp",
+        "test": "handlers::ontology_catalog::tests::capability_fixture_ontology_catalog_survives_reopen"
+      },
+      "persistence": {
+        "probe_test": "handlers::ontology_catalog::tests::capability_fixture_ontology_catalog_survives_reopen",
+        "reopen": true
+      },
+      "mutation": {
+        "patch": "tests/capability-mutations/ontology-catalog-roundtrip.patch",
+        "expected_failure": "ONTOLOGY_CATALOG_FIXTURE_MISSING"
+      },
+      "docs": ["CONTRIBUTING.md", "docs/capabilities/README.md"]
+    }
+  ]
+}
