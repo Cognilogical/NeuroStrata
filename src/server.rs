@@ -746,7 +746,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_task_update",
-                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, or blockers. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
+                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it; moving to blocked, or from in_progress to open, releases the claim, and an assignee supplied on the same call is set afterward on the unheld task), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, or blockers. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -1496,6 +1496,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "params": { "type": "object", "description": "Typed parameter map for 'validate' or 'apply'." },
                                 "receipt_id": { "type": "string", "description": "Receipt ID to revert (required when action is 'revert')." },
                                 "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." },
+                                "session_id": { "type": "string", "description": "Caller session id. A task status change is refused while another session holds a live claim on the task." },
                                 "force": { "type": "boolean", "default": false, "description": "Force revert across newer target versions (requires owner/admin)." },
                                 "limit": { "type": "integer", "description": "Maximum log entries to return for 'log' (default 100, max 1000)." }
                             },
@@ -1550,7 +1551,8 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "retract_triples": { "type": "array", "items": { "type": "string" }, "description": "Canonical N-Triple/N-Quad patterns retracted in the sandbox when action is 'plan_ontology_diff'." },
                                 "candidate_shacl_turtle": { "type": "string", "description": "Replacement SHACL shapes Turtle validated against the post-image when action is 'plan_ontology_diff'." },
                                 "enforce_shacl_on_commit": { "type": "boolean", "default": true, "description": "Reject commit if staged rows have SHACL violations (default true)." },
-                                "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." }
+                                "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." },
+                                "session_id": { "type": "string", "description": "Caller session id. A task status change is refused while another session holds a live claim on the task." }
                             },
                             "required": ["namespace", "action"]
                         }
@@ -10822,6 +10824,9 @@ pub(crate) async fn handle_action_with_auth(
     let resolved_principal =
         crate::rebac::resolve_principal(authenticated_principal, requested_principal.as_deref());
     let security = crate::rdf::action::ActionSecurityContext {
+        session_id: crate::task::caller_session_id(
+            arguments.get("session_id").and_then(|v| v.as_str()),
+        ),
         authenticated_principal: authenticated_principal.to_string(),
         requested_principal: Some(resolved_principal),
     };
@@ -11067,6 +11072,9 @@ pub(crate) async fn handle_scenario_with_auth(
     let resolved_principal =
         crate::rebac::resolve_principal(authenticated_principal, requested_principal.as_deref());
     let security = crate::rdf::action::ActionSecurityContext {
+        session_id: crate::task::caller_session_id(
+            arguments.get("session_id").and_then(|v| v.as_str()),
+        ),
         authenticated_principal: authenticated_principal.to_string(),
         requested_principal: Some(resolved_principal),
     };
