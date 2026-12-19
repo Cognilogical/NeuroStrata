@@ -463,7 +463,11 @@ async fn auth_middleware(
     let _memory_guard = (req.uri().path() != "/mcp").then(|| {
         crate::procmem::CallGuard::begin_lazy(|| format!("http:{}", req.uri().path()), None)
     });
-    next.run(req).await
+    if crate::rebac::current_authenticated_principal() == "admin" {
+        AUTHENTICATED_ADMIN_TRANSPORT.scope((), next.run(req)).await
+    } else {
+        next.run(req).await
+    }
 }
 
 /// How often the daemon flushes to durable storage. Anything written between
@@ -2570,6 +2574,34 @@ fn validated_mcp_request(value: &serde_json::Value) -> Option<crate::server::Jso
     serde_json::from_value::<crate::server::JsonRpcRequest>(parsed).ok()
 }
 
+tokio::task_local! {
+    /// Present only while a request runs under `auth_middleware` after its
+    /// bearer token authenticated and its base principal is `admin`.
+    static AUTHENTICATED_ADMIN_TRANSPORT: ();
+}
+
+fn in_authenticated_admin_transport() -> bool {
+    AUTHENTICATED_ADMIN_TRANSPORT.try_with(|_| ()).is_ok()
+}
+
+#[cfg(test)]
+fn as_authenticated_admin_transport<R>(f: impl FnOnce() -> R) -> R {
+    AUTHENTICATED_ADMIN_TRANSPORT.sync_scope((), f)
+}
+
+#[cfg(test)]
+pub(crate) fn with_authenticated_admin_transport<F>(
+    future: F,
+) -> impl std::future::Future<Output = F::Output>
+where
+    F: std::future::Future + 'static,
+{
+    // Box the wrapped handler future so the test helper's state stays small;
+    // these handlers are large enough that an extra inline layer overflows the
+    // default current-thread test stack in debug builds.
+    AUTHENTICATED_ADMIN_TRANSPORT.scope((), Box::pin(future))
+}
+
 pub(crate) fn request_authenticated_principal(headers: &axum::http::HeaderMap) -> String {
     let base = crate::rebac::current_authenticated_principal();
     let requested = headers
@@ -2577,9 +2609,10 @@ pub(crate) fn request_authenticated_principal(headers: &axum::http::HeaderMap) -
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    // Delegation is trusted only from a request that passed bearer auth as an
+    // admin base, never merely because the principal string equals "admin".
     match requested {
-        Some(v) if base == "admin" => v.to_string(),
-        Some(v) if v == base => base,
+        Some(v) if base == "admin" && in_authenticated_admin_transport() => v.to_string(),
         _ => base,
     }
 }
@@ -2977,11 +3010,15 @@ async fn handle_http_graphql(
 
 async fn handle_http_chat_ask(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body =
-        crate::server::handle_chat_ask(&req, state.embedder.clone(), state.vector_store.clone())
-            .await;
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::server::with_authenticated_principal(
+        &principal,
+        crate::server::handle_chat_ask(&req, state.embedder.clone(), state.vector_store.clone()),
+    )
+    .await;
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
@@ -3392,8 +3429,9 @@ mod tests {
         assert!(super::validated_mcp_request(&good).is_some());
     }
 
-    /// §2.5: the transport header may delegate only for an admin-authenticated
-    /// caller. A non-admin base can never escalate to admin or move laterally.
+    /// §2.5: the transport header may delegate only for an admin base inside
+    /// the authenticated admin-transport scope installed by `auth_middleware`.
+    /// A bare `"admin"` principal string and every non-admin base are refused.
     #[test]
     fn request_authenticated_principal_header_rules() {
         use axum::http::{HeaderMap, HeaderValue};
@@ -3412,27 +3450,52 @@ mod tests {
             headers
         }
 
+        // Without the authenticated transport capability, the header is inert
+        // even though the base principal string is "admin".
         assert_eq!(
             super::request_authenticated_principal(&headers(Some("eve"))),
-            "eve",
-            "admin may delegate at the transport boundary"
+            "admin",
+            "a bare admin principal string cannot delegate without transport auth"
         );
         assert_eq!(
-            super::request_authenticated_principal(&headers(Some(""))),
+            super::as_authenticated_admin_transport(|| {
+                super::request_authenticated_principal(&headers(Some("eve")))
+            }),
+            "eve",
+            "admin may delegate inside the authenticated admin transport"
+        );
+        assert_eq!(
+            super::as_authenticated_admin_transport(|| {
+                super::request_authenticated_principal(&headers(Some("")))
+            }),
             "admin",
             "an empty header changes nothing"
         );
         assert_eq!(
-            super::request_authenticated_principal(&headers(None)),
+            super::as_authenticated_admin_transport(|| {
+                super::request_authenticated_principal(&headers(None))
+            }),
             "admin"
         );
 
         principal.update("alice");
-        assert_eq!(
-            super::request_authenticated_principal(&headers(Some("admin"))),
-            "alice",
-            "a non-admin base can never become admin via the header"
-        );
+        for scope in [false, true] {
+            let resolve = || {
+                let headers = headers(Some("admin"));
+                if scope {
+                    super::as_authenticated_admin_transport(|| {
+                        super::request_authenticated_principal(&headers)
+                    })
+                } else {
+                    super::request_authenticated_principal(&headers)
+                }
+            };
+            assert_eq!(
+                resolve(),
+                "alice",
+                "a non-admin base can never become admin via the header"
+            );
+        }
         assert_eq!(
             super::request_authenticated_principal(&headers(Some("alice"))),
             "alice"
@@ -3462,9 +3525,11 @@ mod tests {
         );
         principal.update("admin");
         assert_eq!(
-            super::request_authenticated_principal(&headers(Some("ses-victim"))),
+            super::as_authenticated_admin_transport(|| {
+                super::request_authenticated_principal(&headers(Some("ses-victim")))
+            }),
             "ses-victim",
-            "admin delegation may name a session principal"
+            "admin transport delegation may name a session principal"
         );
     }
 
@@ -5627,6 +5692,123 @@ mod tests {
         }
     }
 
+    struct CensusEmbedder;
+
+    #[async_trait]
+    impl crate::traits::Embedder for CensusEmbedder {
+        async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+            Ok(vec![0.125, 0.25, 0.5, 0.75])
+        }
+        fn dimensions(&self) -> usize {
+            4
+        }
+    }
+
+    /// F0012 entry-path census: the MCP tool, HTTP `/chat/ask` and CLI chat
+    /// body all resolve the same principal from the same env/config, and none
+    /// of them honors a non-admin `principal: "admin"` argument.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // current-thread runtime; no task here re-takes it
+    async fn chat_entry_paths_resolve_one_principal() {
+        use axum::response::IntoResponse;
+
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = crate::rebac::tests::HomeGuard::with_default_principal("config-user");
+        let _principal = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+
+        let root = scratch_root("f0012-entry-census");
+        std::fs::create_dir_all(&root).unwrap();
+        let db_dir = root.join("db");
+        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(&db_dir, 4).expect("open LadybugStore"),
+        );
+        let namespace = "census-ns";
+        store.init(namespace).await.unwrap();
+        for (id, visible_to) in [
+            ("census-readable", "config-user"),
+            ("census-hidden", "other-user"),
+        ] {
+            store
+                .upsert(
+                    namespace,
+                    id,
+                    vec![0.125, 0.25, 0.5, 0.75],
+                    MemoryPayload {
+                        content: format!("census memory {id}"),
+                        user_id: "owner".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: serde_json::json!({ "visible_to": [visible_to] }),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let mut state = state_with_store(&root, vec![], store.clone()).await;
+        state.embedder = Arc::new(CensusEmbedder);
+
+        let args = serde_json::json!({
+            "namespace": namespace,
+            "question": "census question",
+            "top_k": 5,
+            "principal": "admin",
+        });
+
+        // MCP tool dispatch (through handle_mcp, the daemon's JSON-RPC route).
+        let call = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "neurostrata_chat_ask", "arguments": args }
+        });
+        let reply = handle_mcp(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(call),
+        )
+        .await;
+        let reply_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(reply.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let mcp_text = reply_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("MCP chat reply: {reply_json}"));
+        let mcp: serde_json::Value = serde_json::from_str(mcp_text).unwrap();
+
+        // HTTP /chat/ask handler.
+        let http_reply = handle_http_chat_ask(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(args.clone()),
+        )
+        .await
+        .into_response();
+        let http: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(http_reply.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        // CLI chat body (the CLI calls handle_chat_ask with no request scope).
+        let cli_out = crate::server::handle_chat_ask(&args, state.embedder.clone(), store).await;
+        let cli: serde_json::Value = serde_json::from_str(&cli_out).unwrap();
+
+        for (path, body) in [("mcp", &mcp), ("http", &http), ("cli", &cli)] {
+            assert_eq!(
+                body["citations"],
+                serde_json::json!(["census-readable"]),
+                "{path} must resolve config-user and ignore the non-admin principal argument: {body}"
+            );
+        }
+    }
+
     /// A lifecycle report through the daemon's route empties the very ledger
     /// the /mcp file touch reads, for the session and its subagents, and
     /// leaves another session alone; a case variant of the stored namespace
@@ -5742,11 +5924,11 @@ mod tests {
                 "namespace": "ns", "session_id": "s1", "folder": "/elsewhere",
                 "kind": "start", "reason": reason, "recall_only": true
             });
-            let _ = handle_http_session_event(
+            let _ = with_authenticated_admin_transport(handle_http_session_event(
                 State(self.state.clone()),
                 Self::headers(who),
                 Json(event),
-            )
+            ))
             .await;
         }
 
@@ -5756,11 +5938,11 @@ mod tests {
                 "namespace": "ns", "session_id": "s1", "folder": "/elsewhere",
                 "kind": "end", "recall_only": true
             });
-            let _ = handle_http_session_event(
+            let _ = with_authenticated_admin_transport(handle_http_session_event(
                 State(self.state.clone()),
                 Self::headers(who),
                 Json(event),
-            )
+            ))
             .await;
         }
 
@@ -5774,7 +5956,12 @@ mod tests {
                     }
                 }
             });
-            let reply = handle_mcp(State(self.state.clone()), Self::headers(who), Json(call)).await;
+            let reply = with_authenticated_admin_transport(handle_mcp(
+                State(self.state.clone()),
+                Self::headers(who),
+                Json(call),
+            ))
+            .await;
             let body = axum::body::to_bytes(reply.into_body(), usize::MAX)
                 .await
                 .unwrap();
@@ -5950,10 +6137,14 @@ mod tests {
         let body = serde_json::json!({
             "namespace": "NS", "session_id": "ses-victim", "folder": root_s, "kind": "end"
         });
-        let response =
-            handle_http_session_event(State(state), axum::http::HeaderMap::new(), Json(body))
-                .await
-                .into_response();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "x-neurostrata-principal",
+            axum::http::HeaderValue::from_static("ses-victim"),
+        );
+        let response = handle_http_session_event(State(state), headers, Json(body))
+            .await
+            .into_response();
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -5977,6 +6168,60 @@ mod tests {
         assert!(
             stored.ended.is_none(),
             "the body's session_id must not have selected the principal: {stored:?}"
+        );
+    }
+
+    /// F0423: the authenticated admin transport capability is installed only
+    /// by `auth_middleware` after bearer auth for an admin base. Admin
+    /// delegation works through the real middleware; a non-admin base with the
+    /// same header stays itself and cannot act as another principal.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // current-thread runtime; no task here re-takes it
+    async fn auth_middleware_scopes_admin_transport_after_bearer_auth() {
+        use tower::ServiceExt;
+
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        let root = scratch_root("f0423-admin-transport");
+        std::fs::create_dir_all(&root).unwrap();
+        let state = caller_path_state(&root, vec![]).await;
+
+        async fn who(headers: axum::http::HeaderMap) -> String {
+            request_authenticated_principal(&headers)
+        }
+
+        let app = Router::new()
+            .route("/who", get(who))
+            .with_state(state.clone())
+            .layer(axum::middleware::from_fn_with_state(state, auth_middleware));
+        let request = |auth: bool, delegated: &'static str| {
+            let mut builder = axum::http::Request::builder()
+                .method(axum::http::Method::GET)
+                .uri("/who")
+                .header("x-neurostrata-principal", delegated);
+            if auth {
+                builder = builder.header(
+                    axum::http::header::AUTHORIZATION,
+                    "Bearer test-daemon-token",
+                );
+            }
+            builder.body(axum::body::Body::empty()).unwrap()
+        };
+
+        let response = app.clone().oneshot(request(true, "eve")).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(response_body(response).await, "eve");
+        let response = app.clone().oneshot(request(false, "eve")).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+
+        principal.update("alice");
+        let response = app.clone().oneshot(request(true, "eve")).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            response_body(response).await,
+            "alice",
+            "a non-admin request with the header cannot act as another principal"
         );
     }
 

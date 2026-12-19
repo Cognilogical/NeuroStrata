@@ -19,7 +19,6 @@ pub struct RagChatConfig {
     pub timeout_secs: u64,
     pub allow_remote_base_url: bool,
     pub remote_egress_allowed: bool,
-    pub default_principal: String,
 }
 
 impl Default for RagChatConfig {
@@ -33,7 +32,6 @@ impl Default for RagChatConfig {
             timeout_secs: 30,
             allow_remote_base_url: false,
             remote_egress_allowed: false,
-            default_principal: "local-user".into(),
         }
     }
 }
@@ -76,6 +74,7 @@ impl std::fmt::Display for ChatError {
 
 impl std::error::Error for ChatError {}
 
+#[allow(clippy::too_many_arguments)]
 pub async fn retrieve_context_with_egress(
     store: Arc<dyn crate::traits::VectorStore>,
     emb: Arc<dyn crate::traits::Embedder>,
@@ -124,15 +123,14 @@ pub async fn retrieve_context_with_egress(
         if !crate::rebac::allowed(principal, &owner, "viewer", &visible) {
             continue;
         }
-        if require_shareable {
-            if r.payload
+        if require_shareable
+            && r.payload
                 .metadata
                 .get("eligibility")
                 .and_then(|v| v.as_str())
                 != Some("shareable")
-            {
-                continue;
-            }
+        {
+            continue;
         }
         results.push(r);
     }
@@ -228,6 +226,7 @@ pub fn build_prompt_with_citations(
     (prompt, citations)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn retrieve_context(
     store: Arc<dyn crate::traits::VectorStore>,
     emb: Arc<dyn crate::traits::Embedder>,
@@ -442,7 +441,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
         let content = json
             .get("choices")
             .and_then(|c| c.as_array())
-            .and_then(|arr| arr.get(0))
+            .and_then(|arr| arr.first())
             .and_then(|c| c.get("message"))
             .and_then(|m| m.get("content"))
             .and_then(|v| v.as_str())
@@ -451,6 +450,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn ask(
     store: Arc<dyn crate::traits::VectorStore>,
     emb: Arc<dyn crate::traits::Embedder>,

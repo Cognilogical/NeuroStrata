@@ -52,7 +52,7 @@ config path, or dependency is added.
   file); domain separation keeps the attestation key from being the bearer
   itself, and rotating the secret invalidates both by design.
 - Message: `b"ns.session_attestation.v2\0" || folded_namespace || "\0" ||
-  session_id || "\0" || canonical_root || "\0" || issued_at`, where
+session_id || "\0" || canonical_root || "\0" || issued_at`, where
   `folded_namespace` is the resolved namespace, `canonical_root` is the
   canonicalized reporting-root string, and `issued_at` is the Unix second the
   value was minted. The presented value is `issued_at.tag`; the verifier parses
@@ -154,10 +154,14 @@ at that point; do not add it in this PR.
     Compact (privilege bypasses only the file-evidence gate); the reply's
     `did` is empty, the session file is re-read byte-identical, and the
     successor's claim stays live in the store.
-13. `request_authenticated_principal_header_rules` (`src/daemon.rs`): the
-    session principal is a transport claim; only an admin-authenticated base
-    may delegate it via `x-neurostrata-principal`, and non-admin bases
-    (`anonymous`, `alice`, `owner`) sending a session id stay themselves.
+13. `request_authenticated_principal_header_rules` and
+    `auth_middleware_scopes_admin_transport_after_bearer_auth`
+    (`src/daemon.rs`): the session principal is a transport claim; a bare
+    `admin` principal string outside `auth_middleware`'s authenticated
+    admin-transport scope cannot delegate, only an admin base inside that
+    bearer-authenticated scope may delegate via `x-neurostrata-principal`,
+    and non-admin bases (`anonymous`, `alice`, `owner`) sending a session id
+    stay themselves.
 14. `event_path_never_falls_back_when_operator_token_unusable`
     (`src/task/session_events.rs`): with `operator.token` missing, empty, or
     unreadable (isolated token dir) and a readable `daemon.token`, anonymous

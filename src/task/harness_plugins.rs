@@ -1009,6 +1009,7 @@ fn strip_installer_env_prefix(mut command: &str) -> &str {
 /// quotes in `sh`, one in PowerShell), so every full reading is returned and
 /// the caller checks each. A command that runs anything after the runner is
 /// a user's own and is not claimed.
+#[allow(clippy::type_complexity)]
 fn hook_command_runners(command: &str) -> Vec<String> {
     let Some(quoted) = strip_installer_env_prefix(command).strip_prefix("node ") else {
         return Vec::new();
@@ -3136,7 +3137,7 @@ fn wire_harness_config(
                             let runs = |command: &str| {
                                 installer_hook_parts(command, abs_runner, project_root).is_some()
                             };
-                            widen_legacy_session_scope(h_obj, &runs);
+                            widen_legacy_session_scope(h_obj, runs);
                             if may_add {
                                 // Each event gets the runner unless an entry
                                 // already runs it, beside the user's own hooks.
@@ -6301,6 +6302,7 @@ export default {};
     /// `handleHookEvent`. A failed event replies in its own shape: Stop gets
     /// `{}` with exit code 2 (a block for Claude Code), PreToolUse a deny (an
     /// unnamed event counts as one), and every other event `{}`.
+    #[allow(clippy::type_complexity)]
     #[test]
     fn installed_runner_replies_in_the_shape_of_the_event() {
         let ran = json!({ "ran": "handleHookEvent" });
@@ -7365,19 +7367,15 @@ export default {};
     #[test]
     fn codex_detected_in_home_wires_a_fresh_clone() {
         let _env = no_namespace_env();
-        let old_home = std::env::var_os("HOME");
+        let _home = crate::rebac::tests::HomeGuard::empty();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let home = tmp.path().join("home");
-        std::fs::create_dir_all(home.join(".codex")).unwrap();
-        std::env::set_var("HOME", &home);
+        std::fs::create_dir_all(_home.home().join(".codex")).unwrap();
+        assert_eq!(home_dir().as_deref(), Some(_home.home()));
+        _home.assert_isolated();
         let project = tmp.path().join("fresh-clone");
         std::fs::create_dir_all(&project).unwrap();
         let report =
             auto_install_detected_plugins(&project, ConfigNamespace::Set("TestProj"), None);
-        match old_home {
-            Some(h) => std::env::set_var("HOME", h),
-            None => std::env::remove_var("HOME"),
-        }
         assert!(project.join(".codex/hooks.json").exists(), "{report}");
         let codex = report["installed_plugins"]
             .as_array()
