@@ -541,10 +541,10 @@ pub async fn apply_changed(
                 emb: emb.clone(),
                 import_trust,
                 head_signature,
+                signature_disposition: &signature_disposition,
             },
             record,
             concurrent,
-            &signature_disposition,
             false,
         )
         .await
@@ -618,10 +618,10 @@ pub async fn apply_changed(
                 emb: emb.clone(),
                 import_trust,
                 head_signature,
+                signature_disposition: &signature_disposition,
             },
             record,
             concurrent,
-            &signature_disposition,
             true,
         )
         .await
@@ -1656,9 +1656,8 @@ fn load_record_patch(record_path: &Path) -> Option<crate::streaming::Stream> {
 /// this record's signature; it keys the provenance stamp in
 /// `apply_effective`, so a signature that verified only over the RDF
 /// projection is never stamped as full-record verified.
-/// The apply context shared by the record-application funnel: paths, the
-/// mesh identity, the store/embedder handles and the import's trust inputs.
-#[derive(Clone)]
+/// Per-record apply context: the mesh location, the store/embedder pair,
+/// and the trust evidence the candidate was verified with.
 struct ApplyContext<'a> {
     root: &'a Path,
     mesh_id: &'a str,
@@ -1666,13 +1665,13 @@ struct ApplyContext<'a> {
     emb: std::sync::Arc<dyn Embedder>,
     import_trust: Trust,
     head_signature: &'a str,
+    signature_disposition: &'a SignatureDisposition,
 }
 
 async fn apply_one(
     ctx: ApplyContext<'_>,
     record: MeshRecord,
     concurrent: bool,
-    signature_disposition: &SignatureDisposition,
     // Route flag for the tracked-stale-bundle guard (issue #44): `true`
     // only for records that arrived through the bundle-only loop, never
     // for `.json` candidates.
@@ -1680,10 +1679,13 @@ async fn apply_one(
 ) -> Disposition {
     let ApplyContext {
         root,
+        mesh_id,
         store,
+        emb,
         import_trust,
-        ..
-    } = ctx.clone();
+        head_signature,
+        signature_disposition,
+    } = ctx;
     let id = record.id.to_string();
     let namespace = record.namespace.clone();
     if let Err(e) = store.init(&namespace).await {
@@ -1797,13 +1799,20 @@ async fn apply_one(
             }
             MergeDecision::SupersedeWinsPreserveEdit => {
                 return preserve_superseded_edit(
-                    ctx.clone(),
+                    ApplyContext {
+                        root,
+                        mesh_id,
+                        store: store.clone(),
+                        emb: emb.clone(),
+                        import_trust,
+                        head_signature,
+                        signature_disposition,
+                    },
                     &id,
                     &namespace,
                     local_state,
                     &payload,
                     &record,
-                    signature_disposition,
                 )
                 .await;
             }
@@ -1817,13 +1826,20 @@ async fn apply_one(
                     payload.content.clone()
                 };
                 return match apply_effective(
-                    ctx.clone(),
+                    ApplyContext {
+                        root,
+                        mesh_id,
+                        store: store.clone(),
+                        emb: emb.clone(),
+                        import_trust,
+                        head_signature,
+                        signature_disposition,
+                    },
                     &id,
                     &namespace,
                     &record,
                     ApplyShape::ArchivedCombination { edited },
                     Some(import_trust),
-                    signature_disposition,
                 )
                 .await
                 {
@@ -1836,13 +1852,20 @@ async fn apply_one(
     }
 
     apply_effective(
-        ctx,
+        ApplyContext {
+            root,
+            mesh_id,
+            store,
+            emb,
+            import_trust,
+            head_signature,
+            signature_disposition,
+        },
         &id,
         &namespace,
         &record,
         ApplyShape::AsCandidate,
         Some(import_trust),
-        signature_disposition,
     )
     .await
 }
@@ -1864,15 +1887,15 @@ async fn apply_effective(
     record: &MeshRecord,
     shape: ApplyShape,
     trust_stamp: Option<Trust>,
-    signature_disposition: &SignatureDisposition,
 ) -> Disposition {
     let ApplyContext {
         root,
         mesh_id,
         store,
         emb,
+        import_trust: _,
         head_signature,
-        ..
+        signature_disposition,
     } = ctx;
     // 54-B: only an as-candidate apply stores the record the candidate's
     // signature was verified over. An archived combination stores a
@@ -2049,15 +2072,16 @@ async fn apply_effective(
                     .collect(),
                 _ => vec![],
             };
-            let rid = crate::registry::registry_row_id(namespace);
-            let entries = match store.get(namespace, &rid).await {
-                Ok(Some((_, rp))) => crate::registry::registry_domain_entries(&rp.metadata),
-                Ok(None) => vec![],
-                Err(e) => {
-                    tracing::warn!("[neurostrata:mesh] registry row {rid} unreadable: {e}");
-                    vec![]
-                }
-            };
+            let entries =
+                match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
+                    Ok(Some((_, _, rp))) => crate::registry::registry_domain_entries(&rp.metadata),
+                    Ok(None) => vec![],
+                    Err(e) => {
+                        let msg = crate::registry::registry_error_message(namespace, &e);
+                        tracing::warn!("[neurostrata:mesh] registry row unreadable: {msg}");
+                        vec![]
+                    }
+                };
             let mut matched_slugs: Vec<String> = Vec::new();
             for iri in &iris {
                 let matches: Vec<String> = entries
@@ -2174,9 +2198,16 @@ async fn preserve_superseded_edit(
     local_state: LifecycleState,
     local_payload: &MemoryPayload,
     cand: &MeshRecord,
-    signature_disposition: &SignatureDisposition,
 ) -> Disposition {
-    let import_trust = ctx.import_trust;
+    let ApplyContext {
+        root,
+        mesh_id,
+        store,
+        emb,
+        import_trust,
+        head_signature,
+        signature_disposition,
+    } = ctx;
     // Which side holds the edit, and must the incoming supersession apply?
     // `source_metadata` is the metadata the new record inherits from the
     // losing edit's side (candidate metadata for direction A, the existing
@@ -2210,13 +2241,20 @@ async fn preserve_superseded_edit(
 
     if apply_supersession {
         match apply_effective(
-            ctx.clone(),
+            ApplyContext {
+                root,
+                mesh_id,
+                store: store.clone(),
+                emb: emb.clone(),
+                import_trust,
+                head_signature,
+                signature_disposition,
+            },
             id,
             namespace,
             cand,
             ApplyShape::AsCandidate,
             Some(import_trust),
-            signature_disposition,
         )
         .await
         {
@@ -2226,9 +2264,9 @@ async fn preserve_superseded_edit(
     }
 
     let new_record = preserved_edit_record(
+        namespace,
+        id,
         PreservedEditSource {
-            namespace,
-            original_id: id.to_string(),
             content,
             memory_type,
             created_by,
@@ -2246,13 +2284,20 @@ async fn preserve_superseded_edit(
     // The preserved record is built unsigned, so its signature
     // disposition is `Unsigned` and it earns no verification stamp.
     apply_effective(
-        ctx,
+        ApplyContext {
+            root,
+            mesh_id,
+            store,
+            emb,
+            import_trust,
+            head_signature,
+            signature_disposition: &SignatureDisposition::Unsigned,
+        },
         &new_id,
         namespace,
         &new_record,
         ApplyShape::AsCandidate,
         None,
-        &SignatureDisposition::Unsigned,
     )
     .await
 }
@@ -2328,10 +2373,8 @@ fn local_relationships(payload: &MemoryPayload) -> Vec<Relationship> {
 /// the edit carried survives. `import_trust` is the trust the stored row
 /// carries (defaulting to untrusted, honoring the manifest's
 /// `imported_procedures_trust` when it is configured differently).
-/// The source fields a preserved edit rebuilds its record from.
-struct PreservedEditSource<'a> {
-    namespace: &'a str,
-    original_id: String,
+/// The local row material a preserved edit rebuilds from.
+struct PreservedEditSource {
     content: Value,
     memory_type: String,
     created_by: String,
@@ -2340,20 +2383,19 @@ struct PreservedEditSource<'a> {
 }
 
 fn preserved_edit_record(
-    source: PreservedEditSource<'_>,
+    namespace: &str,
+    original_id: &str,
+    source: PreservedEditSource,
     import_trust: Trust,
     origin_mesh_epoch: u32,
 ) -> MeshRecord {
     let PreservedEditSource {
-        namespace,
-        original_id,
         content,
         memory_type,
         created_by,
         source_rels,
         source_metadata,
     } = source;
-    let original_id: &str = &original_id;
     let mut rels = source_rels;
     if let Ok(original_id) = Uuid::parse_str(original_id) {
         rels.push(Relationship {
@@ -3202,7 +3244,9 @@ mod tests {
         // Git-spawning fixtures must hold the crate-wide env lock: a
         // concurrent test may otherwise set a 1s git timeout or a git shim on
         // PATH for the whole process while this one runs.
-        let _env = crate::daemon::ENV_LOCK.lock().await;
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (_base, mesh) = mesh_with_commit("bundle-only");
         let id = Uuid::new_v4();
         let value = simple_rule(id, "shares via bundle only");
@@ -3333,7 +3377,7 @@ mod tests {
         );
         let store = fresh_store("ignored-stale-bundle").await;
         let served = ["probe".to_string()];
-        let first = apply_changed(&mesh, &served, store.clone(), emb())
+        let first = apply_changed(&mesh, served.as_ref(), store.clone(), emb())
             .await
             .expect("first pass applies the newer revision");
         assert_eq!(first.applied, 1, "report: {first:?}");
@@ -3367,7 +3411,7 @@ mod tests {
         );
 
         // Quiet pass: no new commits, cursor already at HEAD.
-        let second = apply_changed(&mesh, &served, store.clone(), emb())
+        let second = apply_changed(&mesh, served.as_ref(), store.clone(), emb())
             .await
             .expect("quiet pass completes");
         let (_, payload) = store
@@ -5580,7 +5624,7 @@ mod tests {
 
         let store = fresh_store("hostile").await;
         store.init("probe").await.unwrap();
-        let report = apply_changed(&mesh, &served, store.clone(), emb())
+        let report = apply_changed(&mesh, served.as_ref(), store.clone(), emb())
             .await
             .unwrap();
         assert_eq!(report.applied, 0, "hostile files never apply: {report:?}");
@@ -6110,7 +6154,7 @@ mod tests {
 
         let store = fresh_store("dirty-full").await;
         let served = ["probe".to_string()];
-        let err = apply_changed(&mesh, &served, store.clone(), emb())
+        let err = apply_changed(&mesh, served.as_ref(), store.clone(), emb())
             .await
             .expect_err("a dirty checkout must refuse the entire apply pass");
         let msg = format!("{err:#}");
@@ -6132,7 +6176,7 @@ mod tests {
 
         // Committed (clean again): the same pass applies normally.
         mesh.commit_all("clean local edits", "node-peer-1").unwrap();
-        let report = apply_changed(&mesh, &served, store.clone(), emb())
+        let report = apply_changed(&mesh, served.as_ref(), store.clone(), emb())
             .await
             .expect("clean checkout applies");
         assert_eq!(report.applied, 1, "the record applies normally");
@@ -6159,7 +6203,7 @@ mod tests {
         );
         let store = fresh_store("dirty-diff").await;
         let served = ["probe".to_string()];
-        let first = apply_changed(&mesh, &served, store.clone(), emb())
+        let first = apply_changed(&mesh, served.as_ref(), store.clone(), emb())
             .await
             .unwrap();
         assert_eq!(first.applied, 1);
@@ -6178,7 +6222,7 @@ mod tests {
         let junk_rel = format!("probe/memories/{junk_name}");
         std::fs::write(mesh.root().join(&junk_rel), "untracked junk").unwrap();
 
-        let err = apply_changed(&mesh, &served, store.clone(), emb())
+        let err = apply_changed(&mesh, served.as_ref(), store.clone(), emb())
             .await
             .expect_err("a dirty checkout must refuse even a diff pass");
         let msg = format!("{err:#}");
@@ -6198,7 +6242,7 @@ mod tests {
 
         // Clean again: the diff pass applies only the second commit.
         std::fs::remove_file(mesh.root().join(&junk_rel)).unwrap();
-        let second = apply_changed(&mesh, &served, store.clone(), emb())
+        let second = apply_changed(&mesh, served.as_ref(), store.clone(), emb())
             .await
             .unwrap();
         assert!(
@@ -6909,13 +6953,13 @@ mod tests {
                 emb: emb(),
                 import_trust: Trust::Untrusted,
                 head_signature: "unsigned",
+                signature_disposition: &SignatureDisposition::Unsigned,
             },
             &id.to_string(),
             &namespace,
             LifecycleState::Active,
             &local_payload,
             &cand,
-            &SignatureDisposition::Unsigned,
         )
         .await;
         assert!(
@@ -6955,9 +6999,9 @@ mod tests {
         // The typed relationships carry the row's own references link forward
         // AND append the spec's references -> original_id link.
         let rebuilt = preserved_edit_record(
+            &namespace,
+            &id.to_string(),
             PreservedEditSource {
-                namespace: &namespace,
-                original_id: id.to_string(),
                 content: local_content_value(&local_payload),
                 memory_type: local_payload.memory_type.clone(),
                 created_by: local_origin(&local_payload),
@@ -7054,13 +7098,13 @@ mod tests {
                 emb: emb(),
                 import_trust: Trust::Untrusted,
                 head_signature: "unsigned",
+                signature_disposition: &SignatureDisposition::Unsigned,
             },
             &id.to_string(),
             &namespace,
             LifecycleState::Active,
             &local_payload,
             &cand,
-            &SignatureDisposition::Unsigned,
         )
         .await;
         assert!(
@@ -7163,13 +7207,13 @@ mod tests {
                 emb: emb(),
                 import_trust: Trust::Trusted,
                 head_signature: "unsigned",
+                signature_disposition: &SignatureDisposition::Unsigned,
             },
             &id.to_string(),
             &namespace,
             LifecycleState::Active,
             &local_payload,
             &cand,
-            &SignatureDisposition::Unsigned,
         )
         .await;
         assert!(
@@ -7784,7 +7828,9 @@ mod tests {
         };
         use std::time::{Duration, Instant};
 
-        let _env = crate::daemon::ENV_LOCK.blocking_lock();
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!(
             "neurostrata-mesh-import-hang-{}-{}",
             std::process::id(),
@@ -7808,10 +7854,12 @@ mod tests {
         // both streams' EOF wait + rendezvous + probe-quiet). 7s leaves
         // scheduling margin under load (#4823145909).
         const INDEPENDENT_TIMEOUT_CEILING_MS: u64 = 8_000;
-        const _: () = assert!(
-            1_000 + GIT_WORST_CASE_OVERHEAD_MS + 2_000 <= INDEPENDENT_TIMEOUT_CEILING_MS,
-            "derived budget must remain within the independent ceiling (K17)"
-        );
+        const {
+            assert!(
+                1_000 + GIT_WORST_CASE_OVERHEAD_MS + 2_000 <= INDEPENDENT_TIMEOUT_CEILING_MS,
+                "derived budget must remain within the independent ceiling (K17)"
+            );
+        }
         assert!(
             elapsed < Duration::from_millis(INDEPENDENT_TIMEOUT_CEILING_MS),
             "the bound must fire fast, took {elapsed:?}"
@@ -7833,7 +7881,9 @@ mod tests {
     fn bundle_scan_propagates_ls_files_failure() {
         use crate::synaptic_mesh::storage::git_test_support::{EnvRestore, GitShim};
 
-        let _env = crate::daemon::ENV_LOCK.blocking_lock();
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!(
             "neurostrata-mesh-bundle-scan-hang-{}-{}",
             std::process::id(),
@@ -7860,6 +7910,129 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn concept_iri_import_registry_row_patterns_p2_5() {
+        fn reg_payload(meta: Value) -> MemoryPayload {
+            MemoryPayload {
+                content: "registry".into(),
+                user_id: "u".into(),
+                memory_type: "domain_registry".into(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: meta,
+            }
+        }
+        async fn run_case(
+            tag: &str,
+            reg_id: &str,
+            reg_payload_v: MemoryPayload,
+            maybe_second: Option<(String, MemoryPayload)>,
+        ) -> Vec<crate::traits::SearchResult> {
+            let (_base, mesh) = mesh_with_commit(tag);
+            let store = fresh_store(tag).await;
+            store.init("probe").await.unwrap();
+            store
+                .upsert("probe", reg_id, vec![0.0; 4], reg_payload_v)
+                .await
+                .unwrap();
+            if let Some((id2, p2)) = maybe_second {
+                store.upsert("probe", &id2, vec![0.0; 4], p2).await.unwrap();
+            }
+            let id = Uuid::new_v4();
+            let mut rec = simple_rule(id, "concept mapped");
+            rec["metadata"]["concept_iri"] = json!("https://example.org/concept/1");
+            commit_record_json(
+                &mesh,
+                "probe",
+                "memories",
+                &id.to_string(),
+                &serde_json::to_string(&rec).unwrap(),
+            );
+            let served = ["probe".to_string()];
+            let _ = apply_changed(&mesh, &served, store.clone(), emb())
+                .await
+                .unwrap();
+            store.list("probe", None, None).await.unwrap()
+        }
+        let concept_meta = json!({"domain_registry":{"version":2,"domains":[{"slug":"finance","concept_iri":"https://example.org/concept/1"}]}});
+
+        // canonical-unmarked active
+        let cid = crate::registry::registry_row_id("probe");
+        let rows = run_case("concept-canon", &cid, reg_payload(json!({"domain_registry":{"version":2,"domains":[{"slug":"finance","concept_iri":"https://example.org/concept/1"}]}})), None).await;
+        let imported = rows
+            .iter()
+            .find(|r| r.payload.content == "concept mapped")
+            .expect("imported");
+        assert_eq!(
+            imported
+                .payload
+                .metadata
+                .get("domain")
+                .cloned()
+                .unwrap_or(json!(null)),
+            json!("finance"),
+            "canonical-unmarked should map"
+        );
+
+        // relocated-marked active
+        let rows = run_case(
+            "concept-reloc",
+            "relocated-reg",
+            reg_payload(concept_meta.clone()),
+            None,
+        )
+        .await;
+        let imported = rows
+            .iter()
+            .find(|r| r.payload.content == "concept mapped")
+            .expect("imported");
+        assert_eq!(
+            imported
+                .payload
+                .metadata
+                .get("domain")
+                .cloned()
+                .unwrap_or(json!(null)),
+            json!("finance"),
+            "relocated-marked should map"
+        );
+
+        // inactive canonical (stored selector returns canonical row) => still maps
+        let cid = crate::registry::registry_row_id("probe");
+        let mut meta = concept_meta.clone();
+        meta["archived"] = json!(true);
+        let rows = run_case("concept-inactive", &cid, reg_payload(meta), None).await;
+        let imported = rows
+            .iter()
+            .find(|r| r.payload.content == "concept mapped")
+            .expect("imported");
+        assert_eq!(
+            imported
+                .payload
+                .metadata
+                .get("domain")
+                .cloned()
+                .unwrap_or(json!(null)),
+            json!("finance"),
+            "inactive canonical stored row is still selected by stored selector"
+        );
+
+        // ambiguous => classified no-leak warning path taken, no mapping
+        let p1 = reg_payload(concept_meta.clone());
+        let p2 = reg_payload(concept_meta.clone());
+        let rows = run_case("concept-ambig", "z-row", p1, Some(("a-row".into(), p2))).await;
+        let imported = rows
+            .iter()
+            .find(|r| r.payload.content == "concept mapped")
+            .expect("imported");
+        assert!(
+            imported.payload.metadata.get("domain").is_none(),
+            "ambiguous registry must not map domain: {:?}",
+            imported.payload.metadata.get("domain")
+        );
+    }
+
     /// #482 end-to-end: a failed ls-files listing must fail the apply pass and
     /// must NOT advance the accepted-head cursor (withhold-cursor alternative
     /// rejected: would skip bundle-only records permanently).
@@ -7869,7 +8042,9 @@ mod tests {
     async fn apply_changed_does_not_advance_cursor_when_bundle_ls_files_fails() {
         use crate::synaptic_mesh::storage::git_test_support::{EnvRestore, GitShim};
 
-        let _env = crate::daemon::ENV_LOCK.lock().await;
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (base, mesh) = mesh_with_commit("cursor-pin");
         let mesh_id = mesh.manifest().mesh_id.to_string();
         // Create an initial commit so HEAD exists, then pin cursor to it.

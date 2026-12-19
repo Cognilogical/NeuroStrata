@@ -35,6 +35,30 @@ pub struct DeduplicationConfig {
     pub max_candidates: usize,
     #[serde(default = "default_laya_bundle_path")]
     pub laya_bundle_path: String,
+    /// External SHA-256 pin for `model.onnx`; when absent, the compiled-in
+    /// shipped bundle hash is used. A bundle whose model bytes do not match
+    /// this anchor is refused.
+    #[serde(default)]
+    pub laya_model_sha256: Option<String>,
+    /// External SHA-256 pin for `calibration.json`. Required whenever a bundle
+    /// carries a calibration file; unanchored calibration is refused.
+    #[serde(default)]
+    pub laya_calibration_sha256: Option<String>,
+    /// External temperature pin; defaults to `1.0`. Manifest/calibration
+    /// temperatures must agree with this pin, never override it.
+    #[serde(default)]
+    pub laya_temperature: Option<f32>,
+    /// External pin for the manifest candidate identity (`model_version`).
+    /// Defaults to the compiled-in shipped version; a manifest declaring any
+    /// other identity is refused, so it cannot promote itself into the active
+    /// slot for write blocking.
+    #[serde(default)]
+    pub laya_model_version: Option<String>,
+    /// External pin for the manifest calibration tier that controls write
+    /// blocking. Defaults to the compiled-in shipped `proxy_internal` tier;
+    /// `gold` must be explicitly selected by the operator.
+    #[serde(default)]
+    pub laya_calibration_tier: Option<crate::judgment::CalibrationTier>,
     #[serde(default = "default_cb_failure_threshold")]
     pub cb_failure_threshold: u32,
     #[serde(default = "default_cb_backoff_initial")]
@@ -79,6 +103,11 @@ impl Default for DeduplicationConfig {
             confidence_threshold: default_confidence_threshold(),
             max_candidates: default_max_candidates(),
             laya_bundle_path: default_laya_bundle_path(),
+            laya_model_sha256: None,
+            laya_calibration_sha256: None,
+            laya_temperature: None,
+            laya_model_version: None,
+            laya_calibration_tier: None,
             cb_failure_threshold: default_cb_failure_threshold(),
             cb_backoff_initial_seconds: default_cb_backoff_initial(),
             cb_backoff_max_seconds: default_cb_backoff_max(),
@@ -1062,8 +1091,8 @@ mod tests {
     /// Explicit `jev` with an env var reference.
     #[test]
     fn dedup_provider_config_explicit_jev_with_env_key() {
-        let _env = crate::test_support::ENV_LOCK.blocking_lock();
-        std::env::set_var("TYPESAFE_API_KEY", "env-key-123");
+        let _env = crate::test_support::env_test_lock();
+        let _key = crate::rebac::tests::EnvGuard::set("TYPESAFE_API_KEY", "env-key-123");
         let config: Config = serde_json::from_str(
             r#"{"db_path":"test.db","deduplication":{"provider":"jev","judgment_api_key_env":"TYPESAFE_API_KEY"}}"#,
         )
@@ -1073,14 +1102,13 @@ mod tests {
             config.deduplication.judgment_api_key_env.as_deref(),
             Some("TYPESAFE_API_KEY")
         );
-        std::env::remove_var("TYPESAFE_API_KEY");
     }
 
     /// Explicit `jev` without a key must NOT auto-failover.
     #[test]
     fn dedup_provider_config_jev_without_key_does_not_failover() {
-        let _env = crate::test_support::ENV_LOCK.blocking_lock();
-        std::env::remove_var("TYPESAFE_API_KEY");
+        let _env = crate::test_support::env_test_lock();
+        let _key = crate::rebac::tests::EnvGuard::unset("TYPESAFE_API_KEY");
         let config: Config =
             serde_json::from_str(r#"{"db_path":"test.db","deduplication":{"provider":"jev"}}"#)
                 .unwrap();

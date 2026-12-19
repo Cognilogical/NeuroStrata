@@ -634,6 +634,13 @@ enum Commands {
         taxonomy: TaxonomyCommands,
     },
 
+    /// Inspect, verify or reconcile the persistent ontology catalog
+    #[command(name = "ontology-catalog")]
+    OntologyCatalog {
+        #[command(subcommand)]
+        catalog: OntologyCatalogCommands,
+    },
+
     /// Validate the 3-tier Documentation Manifest and surface-diff gate
     #[command(name = "doc-gate")]
     DocGate {
@@ -1732,6 +1739,149 @@ enum TaxonomyCommands {
     },
 }
 
+#[derive(Subcommand, Debug, Clone, PartialEq)]
+enum OntologyCatalogCommands {
+    /// Summarize the managed catalog for a namespace
+    Status {
+        /// Target namespace
+        namespace: String,
+        /// Include the managed graph entries
+        #[arg(long)]
+        include_graphs: bool,
+        /// Page size for included graphs (default 100, max 1000)
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Optional requested principal
+        #[arg(long)]
+        principal: Option<String>,
+    },
+    /// Report drift between authoritative sources and the catalog
+    Verify {
+        /// Target namespace
+        namespace: String,
+        /// Restrict to one managed graph IRI
+        #[arg(long)]
+        graph_iri: Option<String>,
+        /// Restrict to one authoritative source id
+        #[arg(long)]
+        source_id: Option<String>,
+        /// Optional requested principal
+        #[arg(long)]
+        principal: Option<String>,
+    },
+    /// Reconcile or rebuild the catalog from authoritative sources
+    Project {
+        /// Target namespace
+        namespace: String,
+        /// reconcile (repair drift) or rebuild (drop then project)
+        #[arg(long, default_value = "reconcile")]
+        mode: String,
+        /// all, embedded, registry or ontology_memory
+        #[arg(long, default_value = "all")]
+        source: String,
+        /// Optional requested principal
+        #[arg(long)]
+        principal: Option<String>,
+    },
+    /// List managed graph IRIs for a namespace
+    Graphs {
+        /// Target namespace
+        namespace: String,
+        /// Literal stored graph-IRI prefix filter
+        #[arg(long)]
+        prefix: Option<String>,
+        /// Page size (default 100, max 1000)
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Optional requested principal
+        #[arg(long)]
+        principal: Option<String>,
+    },
+}
+
+fn ontology_catalog_command_to_json(catalog: &OntologyCatalogCommands) -> serde_json::Value {
+    match catalog {
+        OntologyCatalogCommands::Status {
+            namespace,
+            include_graphs,
+            limit,
+            principal,
+        } => {
+            let mut body = serde_json::json!({
+                "namespace": namespace,
+                "action": "status",
+                "include_graphs": include_graphs,
+            });
+            if let Some(limit) = limit {
+                body["limit"] = serde_json::json!(limit);
+            }
+            if let Some(principal) = principal {
+                body["principal"] = serde_json::json!(principal);
+            }
+            body
+        }
+        OntologyCatalogCommands::Verify {
+            namespace,
+            graph_iri,
+            source_id,
+            principal,
+        } => {
+            let mut body = serde_json::json!({
+                "namespace": namespace,
+                "action": "verify",
+            });
+            if let Some(graph_iri) = graph_iri {
+                body["graph_iri"] = serde_json::json!(graph_iri);
+            }
+            if let Some(source_id) = source_id {
+                body["source_id"] = serde_json::json!(source_id);
+            }
+            if let Some(principal) = principal {
+                body["principal"] = serde_json::json!(principal);
+            }
+            body
+        }
+        OntologyCatalogCommands::Project {
+            namespace,
+            mode,
+            source,
+            principal,
+        } => {
+            let mut body = serde_json::json!({
+                "namespace": namespace,
+                "action": "project",
+                "mode": mode,
+                "source": source,
+            });
+            if let Some(principal) = principal {
+                body["principal"] = serde_json::json!(principal);
+            }
+            body
+        }
+        OntologyCatalogCommands::Graphs {
+            namespace,
+            prefix,
+            limit,
+            principal,
+        } => {
+            let mut body = serde_json::json!({
+                "namespace": namespace,
+                "action": "graphs",
+            });
+            if let Some(prefix) = prefix {
+                body["prefix"] = serde_json::json!(prefix);
+            }
+            if let Some(limit) = limit {
+                body["limit"] = serde_json::json!(limit);
+            }
+            if let Some(principal) = principal {
+                body["principal"] = serde_json::json!(principal);
+            }
+            body
+        }
+    }
+}
+
 fn parse_inline_or_file_json(raw: &str) -> anyhow::Result<serde_json::Value> {
     let trimmed = raw.trim();
     let content = if let Some(path) = trimmed.strip_prefix('@') {
@@ -2563,6 +2713,13 @@ fn store_path_present(db_path: &std::path::Path) -> bool {
     std::fs::symlink_metadata(db_path).is_ok()
 }
 
+/// The #390 no-open guard: a read-only fallback command with no store on
+/// disk is answered without constructing one, because construction would
+/// mint a bare `ladybug.db` that voids the pending setup-time model choice.
+fn answers_without_opening_store(db_path: &std::path::Path, cmd: &Commands) -> bool {
+    !store_path_present(db_path) && fallback_read_only_command(cmd)
+}
+
 /// Commands whose daemon-stopped fallback only reads the store.
 ///
 /// On a fresh install they have nothing to read. Constructing a store for
@@ -2585,6 +2742,11 @@ fn fallback_read_only_command(cmd: &Commands) -> bool {
             taxonomy,
             TaxonomyCommands::SetThesis { .. } | TaxonomyCommands::UpsertConcept { .. }
         ),
+        // The three catalog reads answer without opening a fresh store; the
+        // explicit project operator command must open (and may create) it.
+        Commands::OntologyCatalog { catalog } => {
+            !matches!(catalog, OntologyCatalogCommands::Project { .. })
+        }
         Commands::Chat { .. }
         | Commands::Metrics { .. }
         | Commands::Graphql { .. }
@@ -4323,6 +4485,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fallback_read_only_command_includes_ontology_catalog_reads_only() {
+        let parsed = |argv: &[&str]| -> Commands {
+            let cli = Cli::try_parse_from(argv).expect("valid CLI surface");
+            cli.command.expect("a command")
+        };
+        for argv in [
+            &["neurostrata-mcp", "ontology-catalog", "status", "ns"][..],
+            &["neurostrata-mcp", "ontology-catalog", "verify", "ns"][..],
+            &["neurostrata-mcp", "ontology-catalog", "graphs", "ns"][..],
+        ] {
+            let cmd = parsed(argv);
+            assert!(
+                fallback_read_only_command(&cmd),
+                "expected read-only fallback for {argv:?}"
+            );
+        }
+        // Explicit project is the one catalog action that mutates: it must
+        // open the store so the write is actually applied.
+        assert!(!fallback_read_only_command(&parsed(&[
+            "neurostrata-mcp",
+            "ontology-catalog",
+            "project",
+            "ns"
+        ])));
+    }
+
+    #[tokio::test]
+    async fn ontology_catalog_status_verify_graphs_do_not_mint_ladybug_db() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("ladybug.db");
+        let parsed = |argv: &[&str]| -> Commands {
+            let cli = Cli::try_parse_from(argv).expect("valid CLI surface");
+            cli.command.expect("a command")
+        };
+        for argv in [
+            &["neurostrata-mcp", "ontology-catalog", "status", "ns"][..],
+            &["neurostrata-mcp", "ontology-catalog", "verify", "ns"][..],
+            &["neurostrata-mcp", "ontology-catalog", "graphs", "ns"][..],
+        ] {
+            let cmd = parsed(argv);
+            assert!(
+                answers_without_opening_store(&db, &cmd),
+                "a fresh path must answer {argv:?} without opening the store"
+            );
+            assert!(
+                !store_path_present(&db),
+                "no catalog read may mint a bare ladybug.db"
+            );
+        }
+        assert!(
+            !db.exists(),
+            "the read fallback leaves the database path absent"
+        );
+        assert!(
+            !answers_without_opening_store(
+                &db,
+                &parsed(&["neurostrata-mcp", "ontology-catalog", "project", "ns"])
+            ),
+            "project is a mutation: it must open (and may create) the store"
+        );
+    }
+
     #[tokio::test]
     async fn direct_report_on_absent_store_creates_no_store_file() {
         let root = std::env::temp_dir().join(format!("ns-gate-absent-{}", uuid::Uuid::new_v4()));
@@ -4353,8 +4578,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn cli_root_registry_refuses_a_pristine_store_without_an_embedder() {
-        let _model_env = crate::model_choice::model_env_test_lock();
-        let _env = crate::daemon::project_root_env_test_lock().await;
+        let _model_env = crate::model_choice::model_env_test_lock().await;
+        let _env = crate::daemon::project_root_env_test_lock();
         let old_home = std::env::var_os("HOME");
         let old_model = std::env::var_os("NEUROSTRATA_MODEL");
         let old_key = std::env::var_os("NS_TEST_MISSING_KEY");
@@ -4830,13 +5055,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
         let dest = root.join("dest");
         std::fs::write(&dest, b"ours").unwrap();
         let meta = std::fs::symlink_metadata(&dest).unwrap();
-        remove_installed_member_if_ours(&dest, Some(&meta));
+        assert!(
+            remove_installed_member_if_ours(&dest, Some(&meta), None, &stage, 0),
+            "an unchanged installed member is ours to remove"
+        );
         assert!(
             !dest.exists(),
             "unchanged installed member must be removed on rollback"
+        );
+        assert!(
+            !stage.join("discard-0").exists(),
+            "a verified member must not be left in quarantine"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4854,6 +5088,8 @@ mod tests {
         std::fs::write(&installed, b"installed").unwrap();
         let meta = std::fs::symlink_metadata(&installed).unwrap();
 
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
         let dest = root.join("dest");
         std::fs::write(&dest, b"foreign").unwrap();
         // ensure dest is a different inode than the installed identity
@@ -4863,13 +5099,727 @@ mod tests {
             "test setup must produce a different inode for the foreign replacement"
         );
 
-        remove_installed_member_if_ours(&dest, Some(&meta));
+        assert!(
+            !remove_installed_member_if_ours(&dest, Some(&meta), None, &stage, 0),
+            "a foreign replacement is not ours to remove"
+        );
         assert_eq!(
             std::fs::read(&dest).unwrap(),
             b"foreign",
             "foreign replacement must be preserved byte-identical"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_helper_treats_an_absent_dest_as_removed() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-rollback-absent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let identity = root.join("identity");
+        std::fs::write(&identity, b"ours").unwrap();
+        let meta = std::fs::symlink_metadata(&identity).unwrap();
+        let missing = root.join("missing");
+        assert!(
+            remove_installed_member_if_ours(&missing, Some(&meta), None, &stage, 0),
+            "an absent destination is already not ours"
+        );
+        assert!(!stage.join("discard-0").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_helper_never_overwrites_an_earlier_quarantine() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-rollback-discard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let quarantined = stage.join("discard-0");
+        std::fs::write(&quarantined, b"first-foreign").unwrap();
+        let dest = root.join("dest");
+        std::fs::write(&dest, b"installed-ours").unwrap();
+        let meta = std::fs::symlink_metadata(&dest).unwrap();
+
+        assert!(
+            !remove_installed_member_if_ours(&dest, Some(&meta), None, &stage, 0),
+            "an occupied quarantine slot must refuse the removal"
+        );
+        assert_eq!(
+            std::fs::read(&quarantined).unwrap(),
+            b"first-foreign",
+            "the earlier quarantined foreign entry must never be overwritten"
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"installed-ours");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_hooks_reach_the_commit_loop() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-hooks-reach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+        std::fs::write(snapshot.join("ladybug.store.wal"), b"wal-bytes").unwrap();
+        let target = root.join("restored");
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = seen.clone();
+        restore_commit_hook::arm(&root, move |phase, index, _path| {
+            recorder
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((phase.to_string(), index));
+        });
+        copy_snapshot_into_place(&snapshot, &target).expect("the restore should succeed");
+        restore_commit_hook::disarm(&root);
+
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for index in 0..2 {
+            assert!(
+                seen.contains(&("before_install".to_string(), index)),
+                "the install hook must fire for member {index}: {seen:?}"
+            );
+            assert!(
+                seen.contains(&("installed".to_string(), index)),
+                "the installed hook must fire for member {index}: {seen:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_multi_stash_is_all_or_nothing() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-reclaim-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"zero-only-copy").unwrap();
+        std::fs::write(stage.join("stash-1"), b"one-only-copy").unwrap();
+
+        let wal0 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+        let wal1 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[1]);
+            std::path::PathBuf::from(os)
+        };
+        std::fs::write(&wal1, b"foreign").unwrap();
+
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        assert!(!reclaimed, "a blocked stash must refuse the whole reclaim");
+        assert_eq!(
+            std::fs::read(stage.join("stash-0")).unwrap(),
+            b"zero-only-copy",
+            "an earlier stash must stay in the stage when a later one is blocked"
+        );
+        assert_eq!(
+            std::fs::read(stage.join("stash-1")).unwrap(),
+            b"one-only-copy"
+        );
+        assert!(
+            !wal0.exists(),
+            "the undo of an earlier reservation must leave the dest empty"
+        );
+        assert_eq!(std::fs::read(&wal1).unwrap(), b"foreign");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_undo_pins_a_symlink_stash_without_following_it() {
+        // Codex P2: the undo opened the stash with `File::open`, following a
+        // symlink stash to its target. The reservation at the companion path
+        // is a hard link to the symlink itself, so comparing it against the
+        // target's inode rejected our own reservation and left the companion
+        // occupied. The identity must be pinned without following the link.
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-symlink-stash-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        let link_target = root.join("stash-target");
+        std::fs::write(&link_target, b"target-bytes").unwrap();
+        std::os::unix::fs::symlink(&link_target, stage.join("stash-0")).unwrap();
+        std::fs::write(stage.join("stash-1"), b"one-only-copy").unwrap();
+
+        let wal0 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+        let wal1 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[1]);
+            std::path::PathBuf::from(os)
+        };
+        // Block the second reservation so the first one is undone.
+        std::fs::write(&wal1, b"foreign").unwrap();
+
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        assert!(!reclaimed, "a blocked stash must refuse the whole reclaim");
+        assert!(
+            std::fs::symlink_metadata(&wal0).is_err(),
+            "the undo must remove the reservation it made for a symlink stash"
+        );
+        assert_eq!(
+            std::fs::read(&wal1).unwrap(),
+            b"foreign",
+            "a foreign companion is never overwritten"
+        );
+        assert!(
+            stage.join("stash-0").symlink_metadata().is_ok(),
+            "the stash keeps the only copy of the symlink"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_pinned_nofollow_pins_a_symlink_itself_on_windows() {
+        use std::os::windows::fs::MetadataExt;
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-nofollow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("target");
+        std::fs::write(&target, b"target-bytes").unwrap();
+        let link = root.join("link");
+        std::os::windows::fs::symlink_file(&target, &link)
+            .expect("the Windows fixture must create a symlink");
+        let pinned = open_pinned_nofollow(&link).expect("the link opens as itself");
+        let pinned_meta = pinned.metadata().unwrap();
+        let link_meta = std::fs::symlink_metadata(&link).unwrap();
+        assert_ne!(
+            pinned_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT,
+            0,
+            "the pinned handle must be the reparse point, not its target"
+        );
+        assert_eq!(
+            pinned_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT,
+            link_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT,
+            "the pinned identity must match symlink_metadata of the link"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_cleanup_sort_puts_stashes_last() {
+        let mut names: Vec<std::ffi::OsString> = vec![
+            "stash-0".into(),
+            "member-0".into(),
+            "creator-pid".into(),
+            "stash-1".into(),
+            "member-1".into(),
+        ];
+        names.sort_by_key(|n| stage_cleanup_sort_key(n.as_os_str()));
+        let names: Vec<String> = names
+            .into_iter()
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["member-0", "creator-pid", "member-1", "stash-0", "stash-1"]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_releases_reservations_when_cleanup_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-changed-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"only-copy").unwrap();
+        std::fs::write(stage.join("member-0"), b"staged").unwrap();
+        let wal0 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+
+        let swapped = stage.join("member-0");
+        restore_commit_hook::arm(&stage, move |phase, _, path| {
+            if phase == "reclaim_before_unlink" && path == swapped.as_path() {
+                // Same name, different inode: cleanup must notice and stop.
+                std::fs::remove_file(path).unwrap();
+                std::fs::write(path, b"swapped").unwrap();
+            }
+        });
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        restore_commit_hook::disarm(&stage);
+
+        assert!(!reclaimed, "a changed stage must not be reclaimed");
+        assert!(
+            !wal0.exists(),
+            "the reservation must be released when cleanup stops"
+        );
+        assert_eq!(std::fs::read(stage.join("stash-0")).unwrap(), b"only-copy");
+        assert_eq!(std::fs::read(stage.join("member-0")).unwrap(), b"swapped");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_self_heals_a_crashed_reservation() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-crash-reserved-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"only-copy").unwrap();
+
+        let wal0 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+        // Simulate crash after reservation hard_link but before cleanup.
+        std::fs::hard_link(stage.join("stash-0"), &wal0).unwrap();
+
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        assert!(reclaimed, "a crashed reservation should be self-healed");
+        assert_eq!(std::fs::read(&wal0).unwrap(), b"only-copy");
+        assert!(!stage.exists(), "stage should be removed after self-heal");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_preserves_sole_copy_when_stash_missing_before_undo() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-missing-stash-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"only-copy").unwrap();
+        std::fs::write(stage.join("member-0"), b"staged").unwrap();
+        let wal0 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+
+        let stash0 = stage.join("stash-0");
+        restore_commit_hook::arm(&stage, move |phase, _pos, path| {
+            if phase == "reclaim_before_unlink" && path == stash0.as_path() {
+                // Simulate crash window: stash already gone, then validation fails.
+                std::fs::remove_file(path).unwrap();
+            }
+        });
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        restore_commit_hook::disarm(&stage);
+
+        assert!(!reclaimed, "missing stash must fail closed");
+        assert_eq!(
+            std::fs::read(&wal0).unwrap(),
+            b"only-copy",
+            "destination hard link is the sole remaining copy and must be preserved"
+        );
+        assert!(
+            !stage.join("stash-0").exists(),
+            "stash was already gone in the simulated crash window"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_preserves_all_companions_when_multi_stash_missing_before_undo() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-multi-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"copy-0").unwrap();
+        std::fs::write(stage.join("stash-1"), b"copy-1").unwrap();
+        std::fs::write(stage.join("member-0"), b"staged").unwrap();
+        let wal0 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+        let wal1 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[1]);
+            std::path::PathBuf::from(os)
+        };
+
+        let stash_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        restore_commit_hook::arm(&stage, move |phase, _pos, path| {
+            if phase != "reclaim_before_unlink" {
+                return;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.starts_with("stash-") {
+                return;
+            }
+            let seen = stash_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if seen == 1 {
+                // First stash was already unlinked by normal cleanup; delete the
+                // second stash to force the missing-stash undo path with both gone.
+                let _ = std::fs::remove_file(path);
+            }
+        });
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        restore_commit_hook::disarm(&stage);
+
+        assert!(!reclaimed, "missing stash must fail closed");
+        assert_eq!(
+            std::fs::read(&wal0).unwrap(),
+            b"copy-0",
+            "stash-0 sole copy preserved"
+        );
+        assert_eq!(
+            std::fs::read(&wal1).unwrap(),
+            b"copy-1",
+            "stash-1 sole copy preserved"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_preserves_foreign_dest_when_stash_missing_before_undo() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-foreign-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"only-copy").unwrap();
+        std::fs::write(stage.join("member-0"), b"staged").unwrap();
+        let wal0 = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+
+        let stash0 = stage.join("stash-0");
+        let foreign = wal0.clone();
+        restore_commit_hook::arm(&stage, move |phase, _pos, path| {
+            if phase == "reclaim_before_unlink" && path == stash0.as_path() {
+                // Replace destination with foreign content, then remove stash so
+                // undo takes the missing-stash path.
+                std::fs::remove_file(&foreign).unwrap();
+                std::fs::write(&foreign, b"foreign").unwrap();
+                std::fs::remove_file(path).unwrap();
+            }
+        });
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        restore_commit_hook::disarm(&stage);
+
+        assert!(!reclaimed, "missing stash must fail closed");
+        assert_eq!(
+            std::fs::read(&wal0).unwrap(),
+            b"foreign",
+            "foreign destination must never be overwritten or deleted"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_never_deletes_an_entry_planted_after_scan() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-planted-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"only-copy").unwrap();
+
+        let planted_stage = stage.clone();
+        restore_commit_hook::arm(&stage, move |phase, _, _| {
+            if phase == "reclaim_scanned" {
+                std::fs::write(planted_stage.join("intruder"), b"planted after scan").unwrap();
+            }
+        });
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        restore_commit_hook::disarm(&stage);
+        assert!(!reclaimed, "a changed stage must not be reclaimed");
+        assert_eq!(
+            std::fs::read(stage.join("intruder")).unwrap(),
+            b"planted after scan",
+            "an entry that appeared after the scan must never be deleted"
+        );
+        assert_eq!(std::fs::read(stage.join("stash-0")).unwrap(), b"only-copy");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_reclaims_a_retained_same_process_stage() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-reclaim-self-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join(format!(".restored.restore-{}-deadbeef", std::process::id()));
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), std::process::id().to_string()).unwrap();
+
+        assert!(
+            reclaim_dead_stage_dir(&stage).expect("reclaim should not error"),
+            "a stage this process retained (not live) must be reclaimable"
+        );
+        assert!(!stage.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_refuses_a_live_same_process_stage() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-self-live-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join(format!(".restored.restore-{}-cafebabe", std::process::id()));
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), std::process::id().to_string()).unwrap();
+        register_live_stage(&stage);
+
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        forget_live_stage(&stage);
+        assert!(
+            !reclaimed,
+            "a live same-process stage must not be reclaimed"
+        );
+        assert!(stage.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retained_stage_warning_names_the_stage_dir() {
+        let stage = std::env::temp_dir().join("mcp-restore-warning-visible");
+        let warning = retained_stage_warning(&stage);
+        assert!(
+            warning.contains(&stage.display().to_string()),
+            "the warning must name the retained stage: {warning}"
+        );
+        assert!(warning.contains("manual recovery"));
+    }
+
+    #[test]
+    fn restore_commit_rollback_preserves_a_swapped_foreign_dest() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-commit-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+        std::fs::write(snapshot.join("ladybug.store.wal"), b"wal-bytes").unwrap();
+        let target = root.join("restored");
+
+        restore_commit_hook::arm(&root, move |phase, index, path| {
+            if phase == "installed" && index == 0 {
+                // A same-account actor swaps the just-installed member.
+                std::fs::remove_file(path).unwrap();
+                std::fs::write(path, b"foreign").unwrap();
+            }
+            if phase == "before_install" && index == 1 {
+                // Block the second install so the first one is rolled back.
+                std::fs::create_dir_all(path).unwrap();
+            }
+        });
+        let result = copy_snapshot_into_place(&snapshot, &target);
+        restore_commit_hook::disarm(&root);
+
+        assert!(result.is_err(), "the blocked second install must roll back");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"foreign",
+            "the foreign replacement must survive the real rollback path"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_commit_rejects_a_staged_rewrite_after_hashing() {
+        // Codex P2: the install check compared a fresh `handle.metadata()`
+        // against the installed path, so an in-place rewrite of the staged
+        // file after hashing (same inode, same length) still matched and the
+        // unverified bytes were installed. The metadata captured at hashing
+        // time must be what the install is validated against.
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-staged-rewrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"AAAA").unwrap();
+        std::fs::write(snapshot.join("ladybug.store.wal"), b"wal-bytes").unwrap();
+        let target = root.join("restored");
+
+        restore_commit_hook::arm(&root, move |phase, index, path| {
+            if phase == "before_install" && index == 0 {
+                // Rewrite the staged copy in place: same inode, same length,
+                // new bytes -- exactly what a fresh handle.metadata() cannot
+                // tell apart from the file that was hashed.
+                let parent = path.parent().unwrap();
+                for entry in std::fs::read_dir(parent).unwrap().flatten() {
+                    let member = entry.path().join("member-0");
+                    if member.is_file() {
+                        std::fs::write(&member, b"BBBB").unwrap();
+                    }
+                }
+            }
+        });
+        let result = copy_snapshot_into_place(&snapshot, &target);
+        restore_commit_hook::disarm(&root);
+
+        assert!(
+            result.is_err(),
+            "a staged member rewritten after hashing must not be installed: {result:?}"
+        );
+        assert!(
+            !target.exists() || std::fs::read(&target).unwrap() != b"BBBB",
+            "the unverified bytes must never be installed"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_stashing_unwind_restores_already_stashed_companions() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stash-unwind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+        std::fs::write(snapshot.join("ladybug.store.wal"), b"wal-bytes").unwrap();
+        let target = root.join("restored");
+        let first = {
+            let mut os = target.as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[0]);
+            std::path::PathBuf::from(os)
+        };
+        let second = {
+            let mut os = target.as_os_str().to_os_string();
+            os.push(RESTORE_COMPANION_SUFFIXES[1]);
+            std::path::PathBuf::from(os)
+        };
+        std::fs::write(&first, b"original-first").unwrap();
+        std::fs::write(&second, b"original-second").unwrap();
+
+        restore_commit_hook::arm(&root, move |phase, index, path| {
+            if phase == "before_stash" && index == 1 {
+                // Make the second stash rename fail after the first succeeded.
+                std::fs::create_dir_all(path).unwrap();
+            }
+        });
+        let result = copy_snapshot_into_place(&snapshot, &target);
+        restore_commit_hook::disarm(&root);
+
+        assert!(result.is_err(), "a failed stash must abort the restore");
+        assert_eq!(
+            std::fs::read(&first).unwrap(),
+            b"original-first",
+            "an already-stashed companion must be put back"
+        );
+        assert_eq!(std::fs::read(&second).unwrap(), b"original-second");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_identity_oracle_rejects_a_ctime_only_change() {
+        let base = StagedIdentity {
+            dev: 1,
+            ino: 2,
+            len: 3,
+            ctime: 10,
+            ctime_nsec: 20,
+        };
+        assert!(staged_identities_match(&base, &base));
+        assert!(
+            !staged_identities_match(&base, &StagedIdentity { ctime: 11, ..base }),
+            "a changed ctime must change the identity"
+        );
+        assert!(
+            !staged_identities_match(
+                &base,
+                &StagedIdentity {
+                    ctime_nsec: 21,
+                    ..base
+                }
+            ),
+            "a changed ctime nanosecond must change the identity"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_identity_oracle_rejects_a_file_type_change() {
+        let base = PinnedIdentity {
+            dev: 1,
+            ino: 2,
+            len: 3,
+            mode_kind: u64::from(libc::S_IFREG),
+        };
+        assert!(pinned_identities_match(&base, &base));
+        assert!(
+            !pinned_identities_match(
+                &base,
+                &PinnedIdentity {
+                    mode_kind: u64::from(libc::S_IFDIR),
+                    ..base
+                }
+            ),
+            "a file-type change must fail closed"
+        );
     }
 
     #[test]
@@ -7043,6 +7993,48 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn task_gate_request_waits_past_the_old_ten_second_bound() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let stub = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/tasks/gate",
+                axum::routing::post(|| async {
+                    tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+                    axum::Json(serde_json::json!({ "violations": [] }))
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let started = std::time::Instant::now();
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            request_task_gate(
+                &reqwest::Client::new(),
+                &addr,
+                "test",
+                true,
+                &crate::task::gate::GateScope::default(),
+            ),
+        )
+        .await
+        .expect("the gate request must finish within the test's outer bound");
+        assert!(
+            reply.is_ok(),
+            "a healthy daemon replying after eleven seconds must not time out: {:?}",
+            reply
+        );
+        assert!(started.elapsed() >= std::time::Duration::from_secs(11));
+        assert_eq!(
+            task_gate_timeout(),
+            std::time::Duration::from_secs(60),
+            "gate timeout must stay above observed busy-gate latency with margin"
+        );
+        stub.abort();
+    }
+
     /// An embedder serving GTEBaseENV15 at the fixture width: its descriptor
     /// is the shape `FastEmbedder::embedding_descriptor` produces for
     /// the GTEBaseENV15 entry, matching the descriptor the store synthesizes
@@ -7082,7 +8074,7 @@ mod tests {
     /// guard's restart guidance forever.
     #[tokio::test]
     async fn fallback_add_on_pristine_store_adopts_configured_model_and_writes() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
         let root =
@@ -7186,7 +8178,7 @@ mod tests {
     /// the pristine record is adopted.
     #[tokio::test]
     async fn fallback_edit_on_pristine_labelled_store_adopts_and_edits() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
         let root =
@@ -7314,7 +8306,7 @@ mod tests {
     /// as ingest performs it.
     #[tokio::test]
     async fn fallback_ingest_on_pristine_store_adopts_configured_model_and_writes() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
         let root =
@@ -7418,7 +8410,7 @@ mod tests {
     /// arms perform them.
     #[tokio::test]
     async fn fallback_write_arms_prepare_store_before_mutating() {
-        let _model_env = crate::model_choice::model_env_test_lock();
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         std::env::remove_var("NEUROSTRATA_MODEL");
         let root =
@@ -8362,7 +9354,7 @@ mod tests {
 
     #[tokio::test]
     async fn hooks_install_ask_namespace_still_installs_hooks() {
-        let _env = crate::daemon::project_root_env_test_lock().await;
+        let _env = crate::daemon::project_root_env_test_lock();
         std::env::remove_var("NEUROSTRATA_NAMESPACE");
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
@@ -8395,7 +9387,7 @@ mod tests {
 
     #[tokio::test]
     async fn hooks_install_after_hook_hygiene_on_a_fresh_clone_still_asks() {
-        let _env = crate::daemon::project_root_env_test_lock().await;
+        let _env = crate::daemon::project_root_env_test_lock();
         std::env::remove_var("NEUROSTRATA_NAMESPACE");
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
@@ -8481,7 +9473,7 @@ mod tests {
     /// marker for the folder name.
     #[tokio::test]
     async fn hooks_install_twice_without_a_namespace_still_asks() {
-        let _env = crate::daemon::project_root_env_test_lock().await;
+        let _env = crate::daemon::project_root_env_test_lock();
         std::env::remove_var("NEUROSTRATA_NAMESPACE");
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
@@ -8516,7 +9508,7 @@ mod tests {
     /// step could not run.
     #[tokio::test]
     async fn hooks_install_namespace_flag_reaches_the_harness_configs() {
-        let _env = crate::daemon::project_root_env_test_lock().await;
+        let _env = crate::daemon::project_root_env_test_lock();
         std::env::remove_var("NEUROSTRATA_NAMESPACE");
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
@@ -8563,7 +9555,7 @@ mod tests {
     /// suggests replacing a marker.
     #[tokio::test]
     async fn hooks_install_inside_another_namespace_split_refuses() {
-        let _env = crate::daemon::project_root_env_test_lock().await;
+        let _env = crate::daemon::project_root_env_test_lock();
         std::env::remove_var("NEUROSTRATA_NAMESPACE");
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
@@ -8666,12 +9658,12 @@ mod tests {
     /// process-global) and restores the caller's prior value on drop.
     struct RustLogRestore {
         prior: Option<std::ffi::OsString>,
-        _lock: tokio::sync::MutexGuard<'static, ()>,
+        _lock: std::sync::MutexGuard<'static, ()>,
     }
 
     impl RustLogRestore {
         fn set(value: Option<&str>) -> Self {
-            let lock = crate::daemon::ENV_LOCK.blocking_lock();
+            let lock = crate::daemon::project_root_env_test_lock_blocking();
             let prior = std::env::var_os("RUST_LOG");
             match value {
                 Some(v) => std::env::set_var("RUST_LOG", v),
@@ -8991,6 +9983,39 @@ fn daemon_operator_client() -> reqwest::Client {
 /// no output at all instead of reporting a daemon that is not there.
 const BUS_METRICS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// A gate scan reads the shared store and can exceed ten seconds under load.
+/// Keep the request bounded without treating a slow healthy daemon as absent.
+fn task_gate_timeout() -> std::time::Duration {
+    std::time::Duration::from_secs(60)
+}
+
+async fn request_task_gate(
+    client: &reqwest::Client,
+    daemon_addr: &str,
+    namespace: &str,
+    strict: bool,
+    scope: &crate::task::gate::GateScope,
+) -> Result<serde_json::Value, String> {
+    match client
+        .post(format!("http://{}/tasks/gate", daemon_addr))
+        .json(&task_gate_request(namespace, strict, scope))
+        .timeout(task_gate_timeout())
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.text().await {
+            Ok(body) => serde_json::from_str::<serde_json::Value>(&body)
+                .map_err(|e| format!("the daemon's gate reply could not be read: {}", e)),
+            Err(e) => Err(format!("the daemon's gate reply could not be read: {}", e)),
+        },
+        Ok(resp) => Err(format!(
+            "the daemon answered {} on /tasks/gate",
+            resp.status()
+        )),
+        Err(e) => Err(format!("the request to the daemon failed: {}", e)),
+    }
+}
+
 /// The exit code both refusal paths use. Non-zero so `bus-metrics | jq` and any
 /// `set -e` script see the failure rather than reading absence of data as
 /// "the bus is idle".
@@ -9291,78 +10316,205 @@ fn process_is_alive(pid: u32) -> bool {
     }
 }
 
-/// Reclaim a staging directory left behind by a crashed restore, only when it
-/// is provably one: a real directory (never a symlink), owned by this user,
-/// carrying our creator marker naming a pid that is no longer alive, and
-/// holding only entries this restore's scheme creates (the marker, staged
-/// `member-*` copies, `stash-*` companions). Anything else -- a live pid, a
-/// missing or malformed marker, another owner, a file or symlink, an unknown
-/// entry -- is left alone and reported as not reclaimable, so a planted
-/// directory cannot be destroyed while a crashed restore is still cleaned up
-/// (J-3, J-4, J-5).
-fn reclaim_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<bool> {
+/// Stage directories this process currently owns. A stage that this process
+/// retained after a failed restore is removed from the set, so a later sweep
+/// may reclaim it; a stage still held by an in-flight restore is not.
+fn live_stages() -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
+    static LIVE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+    > = std::sync::OnceLock::new();
+    LIVE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn register_live_stage(stage_dir: &std::path::Path) {
+    live_stages()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(stage_dir.to_path_buf());
+}
+
+fn forget_live_stage(stage_dir: &std::path::Path) {
+    live_stages()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(stage_dir);
+}
+
+fn live_stage_is_registered(stage_dir: &std::path::Path) -> bool {
+    live_stages()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(stage_dir)
+}
+
+/// A loud, testable sentence for a stage kept for manual recovery.
+fn retained_stage_warning(stage_dir: &std::path::Path) -> String {
+    let has_discard = std::fs::read_dir(stage_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("discard-"));
+    let cause = if has_discard {
+        "quarantined foreign entries and/or stashed companions"
+    } else {
+        "stashed companions"
+    };
+    format!(
+        "warning: could not fully restore {}; keeping {} for manual recovery",
+        cause,
+        stage_dir.display()
+    )
+}
+
+/// One validated entry of a dead stage, with the identity captured at scan
+/// time so cleanup can prove it unlinks the same entry it validated.
+struct StageEntry {
+    name: std::ffi::OsString,
+    file_type: std::fs::FileType,
+    meta: std::fs::Metadata,
+}
+
+struct StageScan {
+    entries: Vec<StageEntry>,
+    stash_indices: Vec<usize>,
+}
+
+/// Whether two metadata reads still name the same directory entry. The inode
+/// pair is the identity here; ctime is deliberately not compared because a
+/// hard-link reservation changes the stash's link count and ctime.
+fn same_stage_entry(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        before.dev() == after.dev() && before.ino() == after.ino() && before.len() == after.len()
+    }
+    #[cfg(not(unix))]
+    {
+        before.len() == after.len() && before.modified().ok() == after.modified().ok()
+    }
+}
+
+/// Validate a staging directory left behind by a crashed restore, returning
+/// its entries (with identities) or `None` when it is not provably ours: a
+/// real directory (never a symlink), owned by this user, carrying our creator
+/// marker naming a pid that is no longer alive, and holding only entries this
+/// restore's scheme creates (the marker, staged `member-*` copies, `stash-*`
+/// companions). Anything else -- a live pid, a missing or malformed marker,
+/// another owner, a file or symlink, an unknown entry -- is left alone and
+/// reported as not reclaimable, so a planted directory cannot be destroyed
+/// while a crashed restore is still cleaned up (J-3, J-4, J-5).
+fn scan_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<Option<StageScan>> {
     let meta = std::fs::symlink_metadata(stage_dir)?;
     if !meta.file_type().is_dir() {
-        return Ok(false);
+        return Ok(None);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         // SAFETY: geteuid is always safe to call.
         if meta.uid() != unsafe { libc::geteuid() } {
-            return Ok(false);
+            return Ok(None);
         }
     }
     let marker_path = stage_dir.join(RESTORE_STAGE_MARKER);
     match std::fs::symlink_metadata(&marker_path) {
         Ok(m) if m.file_type().is_file() => {}
-        _ => return Ok(false),
+        _ => return Ok(None),
     }
     let marker = match std::fs::read_to_string(&marker_path) {
         Ok(marker) => marker,
-        Err(_) => return Ok(false),
+        Err(_) => return Ok(None),
     };
     let Ok(pid) = marker.trim().parse::<u32>() else {
-        return Ok(false);
+        return Ok(None);
     };
-    if pid == std::process::id() || process_is_alive(pid) {
-        return Ok(false);
+    if pid == std::process::id() {
+        // A stage this process retained is dead; one still in flight is not.
+        if live_stage_is_registered(stage_dir) {
+            return Ok(None);
+        }
+    } else if process_is_alive(pid) {
+        return Ok(None);
     }
+
+    let mut entries: Vec<StageEntry> = Vec::new();
     let mut stash_indices: Vec<usize> = Vec::new();
     for entry in std::fs::read_dir(stage_dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let ftype = entry.file_type()?;
+        let entry_meta = std::fs::symlink_metadata(entry.path())?;
         if name == std::ffi::OsStr::new(RESTORE_STAGE_MARKER) {
             if !ftype.is_file() {
-                return Ok(false);
+                return Ok(None);
             }
+            entries.push(StageEntry {
+                name,
+                file_type: ftype,
+                meta: entry_meta,
+            });
             continue;
         }
         let name_lossy = name.to_string_lossy();
         if let Some(rest) = name_lossy.strip_prefix("member-") {
             if !ftype.is_file() || rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
-                return Ok(false);
+                return Ok(None);
             }
+            entries.push(StageEntry {
+                name,
+                file_type: ftype,
+                meta: entry_meta,
+            });
             continue;
         }
         if let Some(rest) = name_lossy.strip_prefix("stash-") {
             if !(ftype.is_file() || ftype.is_symlink()) {
-                return Ok(false);
+                return Ok(None);
             }
             let Ok(index) = rest.parse::<usize>() else {
-                return Ok(false);
+                return Ok(None);
             };
             if index >= RESTORE_COMPANION_SUFFIXES.len() || stash_indices.contains(&index) {
-                return Ok(false);
+                return Ok(None);
             }
             stash_indices.push(index);
+            entries.push(StageEntry {
+                name,
+                file_type: ftype,
+                meta: entry_meta,
+            });
             continue;
         }
-        return Ok(false);
+        return Ok(None);
     }
+    stash_indices.sort_unstable();
+    Ok(Some(StageScan {
+        entries,
+        stash_indices,
+    }))
+}
 
-    if !stash_indices.is_empty() {
+/// Reclaim a staging directory left behind by a crashed restore (see
+/// [`scan_dead_stage_dir`]). Stashes are first reserved at their companion
+/// paths with no-replace hard links, so a blocked destination cannot leave an
+/// earlier stash moved out of the stage: on any failure the reservations are
+/// undone and the stage keeps every stash. Cleanup then re-checks every entry
+/// against its scan identity, unlinks only those entries, and finishes with a
+/// non-recursive directory removal, so an entry planted after the scan is
+/// never deleted.
+fn reclaim_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<bool> {
+    let Some(scan) = scan_dead_stage_dir(stage_dir)? else {
+        return Ok(false);
+    };
+    #[cfg(test)]
+    restore_commit_hook::hit(stage_dir, "reclaim_scanned", 0, stage_dir);
+    reclaim_scanned_stage(stage_dir, &scan)
+}
+
+fn reclaim_scanned_stage(stage_dir: &std::path::Path, scan: &StageScan) -> std::io::Result<bool> {
+    let mut reserved: Vec<(std::path::PathBuf, std::path::PathBuf, usize)> = Vec::new();
+    if !scan.stash_indices.is_empty() {
         let Some(target_name) = restore_stage_target_name(stage_dir) else {
             return Ok(false);
         };
@@ -9370,23 +10522,200 @@ fn reclaim_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<bool> 
             return Ok(false);
         };
         let target = parent.join(&target_name);
-        stash_indices.sort_unstable();
-        for index in &stash_indices {
+        for index in &scan.stash_indices {
             let mut dest_os = target.as_os_str().to_os_string();
             dest_os.push(RESTORE_COMPANION_SUFFIXES[*index]);
             let dest = std::path::PathBuf::from(dest_os);
             let stash = stage_dir.join(format!("stash-{index}"));
-            // Atomic no-replace: closes TOCTOU between existence check and rename (#746).
-            match rename_noreplace(&stash, &dest) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
-                Err(_) => return Ok(false),
+            let Ok(stash_meta) = std::fs::symlink_metadata(&stash) else {
+                undo_reserved_stash_links(&reserved, stage_dir);
+                return Ok(false);
+            };
+            let stash_ftype = stash_meta.file_type();
+            // A hard link reserves the destination without moving the sole
+            // copy: a later refusal can undo every earlier reservation.
+            match std::fs::hard_link(&stash, &dest) {
+                Ok(()) => reserved.push((dest, stash, *index)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Self-heal a crash window: a previous attempt may have
+                    // reserved this dest (hard link to the same stash inode)
+                    // before dying. If the existing dest is already our
+                    // reservation, keep it and continue.
+                    let already_ours = std::fs::symlink_metadata(&dest)
+                        .ok()
+                        .map(|dm| {
+                            same_stage_entry(&stash_meta, &dm) && dm.file_type() == stash_ftype
+                        })
+                        .unwrap_or(false);
+                    if already_ours {
+                        reserved.push((dest, stash, *index));
+                    } else {
+                        undo_reserved_stash_links(&reserved, stage_dir);
+                        return Ok(false);
+                    }
+                }
+                Err(_) => {
+                    undo_reserved_stash_links(&reserved, stage_dir);
+                    return Ok(false);
+                }
             }
         }
     }
 
-    std::fs::remove_dir_all(stage_dir)?;
+    // Re-validate the exact entries the scan accepted before deleting anything.
+    let expected: std::collections::HashSet<&std::ffi::OsStr> =
+        scan.entries.iter().map(|e| e.name.as_os_str()).collect();
+    let rd = match std::fs::read_dir(stage_dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Err(e);
+        }
+    };
+    for entry in rd.flatten() {
+        if !expected.contains(entry.file_name().as_os_str()) {
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Ok(false);
+        }
+    }
+    for entry in &scan.entries {
+        let path = stage_dir.join(&entry.name);
+        let Ok(now) = std::fs::symlink_metadata(&path) else {
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Ok(false);
+        };
+        if now.file_type() != entry.file_type || !same_stage_entry(&entry.meta, &now) {
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Ok(false);
+        }
+    }
+
+    // Unlink non-stash entries first so every stash file still exists if a
+    // non-stash validation/unlink fails and reservations must be undone.
+    // Stash entries are unlinked last; if a stash is already gone during undo,
+    // undo_reserved_stash_links preserves the destination hard link in place
+    // and never touches foreign entries.
+    let mut order: Vec<usize> = (0..scan.entries.len()).collect();
+    order.sort_by_key(|i| stage_cleanup_sort_key(&scan.entries[*i].name));
+    for (pos, entry_idx) in order.iter().copied().enumerate() {
+        let entry = &scan.entries[entry_idx];
+        let path = stage_dir.join(&entry.name);
+        #[cfg(test)]
+        restore_commit_hook::hit(stage_dir, "reclaim_before_unlink", pos, &path);
+        #[cfg(not(test))]
+        let _ = pos;
+        let Ok(now) = std::fs::symlink_metadata(&path) else {
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Ok(false);
+        };
+        if now.file_type() != entry.file_type || !same_stage_entry(&entry.meta, &now) {
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Ok(false);
+        }
+        if let Err(e) = std::fs::remove_file(&path) {
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Err(e);
+        }
+    }
+    std::fs::remove_dir(stage_dir)?;
+    forget_live_stage(stage_dir);
     Ok(true)
+}
+
+/// Sort key for reclaim cleanup: non-stash entries first, stash entries last.
+fn stage_cleanup_sort_key(name: &std::ffi::OsStr) -> u8 {
+    if name.to_string_lossy().starts_with("stash-") {
+        1
+    } else {
+        0
+    }
+}
+
+/// Undo stash reservations: each destination is quarantined and inspected
+/// before it is unlinked, so a foreign entry swapped in is preserved.
+/// When the stash file is already gone, the destination hard link may be the
+/// sole remaining copy of the companion: preserve it in place (never
+/// quarantine/unlink it) and never touch a foreign entry.
+fn undo_reserved_stash_links(
+    reserved: &[(std::path::PathBuf, std::path::PathBuf, usize)],
+    stage_dir: &std::path::Path,
+) {
+    for (dest, stash, index) in reserved.iter().rev() {
+        let stash_meta = std::fs::symlink_metadata(stash).ok();
+        let (identity_meta, pinned): (&std::fs::Metadata, Option<std::fs::File>) = match &stash_meta
+        {
+            Some(m) => {
+                // Pin the stash's own identity without following a symlink
+                // stash to its target: the reservation at `dest` is a hard
+                // link to the entry itself, so a followed target can never
+                // match and would leave the companion occupied. Only open a
+                // pin for regular files (not FIFOs/symlinks/devices).
+                let pin = if m.file_type().is_file() {
+                    open_pinned_nofollow(stash)
+                } else {
+                    None
+                };
+                (m, pin)
+            }
+            None => {
+                // Stash already unlinked (e.g. partial cleanup/crash window):
+                // the destination may be the only remaining copy. Preserve it
+                // in place; do not quarantine or unlink.
+                continue;
+            }
+        };
+        let _ = remove_installed_member_if_ours(
+            dest,
+            Some(identity_meta),
+            pinned.as_ref(),
+            stage_dir,
+            1000 + index,
+        );
+    }
+}
+
+/// `FILE_FLAG_OPEN_REPARSE_POINT`: open the final component itself, never the
+/// target a symlink or junction points at.
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// `FILE_ATTRIBUTE_REPARSE_POINT`: the opened object is a link/junction.
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+/// Open `path` for identity pinning without following a final symlink.
+///
+/// Unix uses `O_NOFOLLOW`; Windows uses `FILE_FLAG_OPEN_REPARSE_POINT`, so the
+/// handle is the link itself and its metadata matches the `symlink_metadata`
+/// identity the caller captured. A platform with neither has no portable
+/// no-follow open: there only regular files are pinned, and the documented
+/// protection is weaker.
+fn open_pinned_nofollow(path: &std::path::Path) -> Option<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .ok()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|meta| meta.file_type().is_file())
+            .and_then(|_| std::fs::File::open(path).ok())
+    }
 }
 
 /// Remove every reclaimable dead-restore staging directory for a target.
@@ -9446,7 +10775,10 @@ fn create_restore_stage_dir(
         #[cfg(not(unix))]
         let created = std::fs::DirBuilder::new().create(&candidate);
         match created {
-            Ok(()) => return Ok(candidate),
+            Ok(()) => {
+                register_live_stage(&candidate);
+                return Ok(candidate);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
@@ -9504,15 +10836,46 @@ fn hash_staged_file(
     Ok((hex::encode(hasher.finalize()), file, after))
 }
 
+/// The identity fields compared across the hash step. ctime is the inode
+/// change time: userspace cannot set it, so a reused inode or a same-length
+/// in-place rewrite cannot spoof the identity (J-9, J-10).
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StagedIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+#[cfg(unix)]
+impl StagedIdentity {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn staged_identities_match(before: &StagedIdentity, after: &StagedIdentity) -> bool {
+    before == after
+}
+
 /// Whether two metadata reads describe the same staged file. Step A1 hashes a
 /// file and then installs it by rename, so the identity (device, inode,
-/// length) must be unchanged across the hash or the installed bytes are not
+/// length, ctime) must be unchanged across the hash or the installed bytes are not
 /// the verified ones (J-9, J-10).
 fn same_staged_identity(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        before.dev() == after.dev() && before.ino() == after.ino() && before.len() == after.len()
+        staged_identities_match(&StagedIdentity::of(before), &StagedIdentity::of(after))
     }
     #[cfg(not(unix))]
     {
@@ -9520,20 +10883,123 @@ fn same_staged_identity(before: &std::fs::Metadata, after: &std::fs::Metadata) -
     }
 }
 
+/// Whether two metadata reads name the same entry after a rename moved it.
+/// A rename updates ctime, so ctime cannot be compared across one; mtime and
+/// length survive, and dev/ino pin the inode.
+fn same_moved_identity(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        before.dev() == after.dev()
+            && before.ino() == after.ino()
+            && before.len() == after.len()
+            && before.mtime() == after.mtime()
+            && before.mtime_nsec() == after.mtime_nsec()
+    }
+    #[cfg(not(unix))]
+    {
+        before.len() == after.len() && before.modified().ok() == after.modified().ok()
+    }
+}
+
+/// The identity fields compared for a handle-pinned member.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PinnedIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mode_kind: u64,
+}
+
+#[cfg(unix)]
+impl PinnedIdentity {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mode_kind: u64::from(meta.mode()) & u64::from(libc::S_IFMT),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn pinned_identities_match(pinned: &PinnedIdentity, now: &PinnedIdentity) -> bool {
+    pinned == now
+}
+
+/// Whether path metadata still names the inode pinned by an open handle.
+/// While the handle is open its inode cannot be reused, so dev/ino is decisive
+/// even after a rename changed ctime. The file type must also match so a
+/// type-swap fails closed.
+fn same_pinned_identity(pinned: &std::fs::Metadata, now: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        pinned_identities_match(&PinnedIdentity::of(pinned), &PinnedIdentity::of(now))
+    }
+    #[cfg(not(unix))]
+    {
+        same_moved_identity(pinned, now)
+    }
+}
+
 /// Remove a committed member during rollback only when the dest still has the
-/// same inode identity as the staged file this restore installed. A foreign or
-/// replaced file is left untouched.
-fn remove_installed_member_if_ours(dest: &std::path::Path, identity: Option<&std::fs::Metadata>) {
-    let ours = identity
-        .map(|id| {
-            std::fs::symlink_metadata(dest)
-                .map(|now| same_staged_identity(id, &now))
-                .unwrap_or(false)
+/// same inode identity as the staged file this restore installed.
+///
+/// The entry at `dest` is first moved into this restore's private stage
+/// directory and only then inspected. A foreign or replaced file is never
+/// unlinked: it is put back with a no-replace rename (and, if that slot was
+/// re-occupied, kept in the stage for manual recovery). Returns true when the
+/// destination no longer holds an installed member of ours.
+fn remove_installed_member_if_ours(
+    dest: &std::path::Path,
+    identity: Option<&std::fs::Metadata>,
+    pinned: Option<&std::fs::File>,
+    stage_dir: &std::path::Path,
+    slot: usize,
+) -> bool {
+    let Some(identity) = identity else {
+        return true;
+    };
+    let quarantine = stage_dir.join(format!("discard-{slot}"));
+    // Never replace an earlier quarantined entry: a plain rename would.
+    if let Err(e) = rename_noreplace(dest, &quarantine) {
+        // An absent destination holds nothing of ours: already removed.
+        return e.kind() == std::io::ErrorKind::NotFound;
+    }
+    let ours = std::fs::symlink_metadata(&quarantine)
+        .map(|now| match pinned {
+            Some(pinned) => pinned
+                .metadata()
+                .map(|pinned| same_pinned_identity(&pinned, &now))
+                .unwrap_or(false),
+            None => same_moved_identity(identity, &now),
         })
         .unwrap_or(false);
     if ours {
-        let _ = std::fs::remove_file(dest);
+        let _ = std::fs::remove_file(&quarantine);
+        true
+    } else {
+        let _ = rename_noreplace(&quarantine, dest);
+        false
     }
+}
+
+/// Whether the stage directory can be dropped without deleting an entry the
+/// restore did not create. `discard-*` holds a foreign entry that could not be
+/// put back; it must survive for manual recovery.
+fn stage_is_safe_to_drop(stage_dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(stage_dir) else {
+        return true;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with("discard-") {
+            return false;
+        }
+    }
+    true
 }
 
 /// Rename `src` to `dest` without replacing an existing `dest`.
@@ -9601,10 +11067,42 @@ fn rename_noreplace(src: &std::path::Path, dest: &std::path::Path) -> std::io::R
         }
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        // Windows rename fails when the destination exists, which is the
-        // no-replace guarantee this call site needs.
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        fn to_wide(s: &std::path::Path) -> Vec<u16> {
+            s.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        }
+        let src_w = to_wide(src);
+        let dest_w = to_wide(dest);
+        // Flags 0: do not replace an existing destination (MOVEFILE_REPLACE_EXISTING not set).
+        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dest_w.as_ptr(), 0) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        // No atomic no-replace rename primitive is available here; refuse to
+        // clobber an existing destination.
+        if std::fs::symlink_metadata(dest).is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "destination exists",
+            ));
+        }
         std::fs::rename(src, dest)
     }
 }
@@ -9636,10 +11134,13 @@ fn restore_stashed_companions(
             all_restored = false;
         }
     }
-    if all_restored {
+    if all_restored && stage_is_safe_to_drop(stage_dir) {
         let _ = std::fs::remove_dir_all(stage_dir);
     }
-    all_restored
+    // Whether dropped or retained, this stage is no longer in flight: a later
+    // sweep in this process may reclaim it.
+    forget_live_stage(stage_dir);
+    all_restored && !stage_dir.exists()
 }
 
 /// Copy a snapshot's files into place for a restore: the store file, its
@@ -9835,6 +11336,7 @@ fn copy_snapshot_into_place_verified(
     // directory is indistinguishable from a planted one.
     if let Err(e) = std::fs::write(stage_dir.join(RESTORE_STAGE_MARKER), pid.to_string()) {
         let _ = std::fs::remove_dir_all(&stage_dir);
+        forget_live_stage(&stage_dir);
         return Err(e.into());
     }
 
@@ -9860,6 +11362,7 @@ fn copy_snapshot_into_place_verified(
             // Remove only our own directory. The member that was refused is
             // left untouched: nothing at a stage path is ever unlinked.
             let _ = std::fs::remove_dir_all(&stage_dir);
+            forget_live_stage(&stage_dir);
             return Err(e.into());
         }
         staged.push(StagedMember {
@@ -9913,6 +11416,7 @@ fn copy_snapshot_into_place_verified(
     })();
     if let Err(e) = staged_check {
         let _ = std::fs::remove_dir_all(&stage_dir);
+        forget_live_stage(&stage_dir);
         return Err(e);
     }
 
@@ -9931,8 +11435,12 @@ fn copy_snapshot_into_place_verified(
             continue;
         }
         let prev = stage_dir.join(format!("stash-{index}"));
+        #[cfg(test)]
+        restore_commit_hook::hit(stage_parent, "before_stash", index, &prev);
         if let Err(e) = std::fs::rename(&path, &prev) {
-            restore_stashed_companions(&stashed, &stage_dir);
+            if !restore_stashed_companions(&stashed, &stage_dir) {
+                eprintln!("{}", retained_stage_warning(&stage_dir));
+            }
             return Err(anyhow::anyhow!(
                 "could not move the existing {} out of the way: {}",
                 suffix,
@@ -9945,15 +11453,25 @@ fn copy_snapshot_into_place_verified(
     // Step B: commit the staged set with full rollback on error.
     let rollback = |committed: usize| {
         // Remove any target files created by a partial commit.
-        for member in staged.iter().take(committed) {
-            remove_installed_member_if_ours(&member.dest, member.verified.as_ref().map(|(_, m)| m));
+        for (index, member) in staged.iter().take(committed).enumerate() {
+            remove_installed_member_if_ours(
+                &member.dest,
+                member.verified.as_ref().map(|(_, m)| m),
+                member.verified.as_ref().map(|(h, _)| h),
+                &stage_dir,
+                index,
+            );
         }
         // Restore stashed companions, if any. A foreign replacement at a
         // companion path wins: keep its stash and the stage dir that holds it.
-        restore_stashed_companions(&stashed, &stage_dir);
+        if !restore_stashed_companions(&stashed, &stage_dir) {
+            eprintln!("{}", retained_stage_warning(&stage_dir));
+        }
     };
 
     for (index, member) in staged.iter().enumerate() {
+        #[cfg(test)]
+        restore_commit_hook::hit(stage_parent, "before_install", index, &member.dest);
         if let Err(e) = std::fs::rename(&member.stage, &member.dest) {
             rollback(index);
             return Err(anyhow::anyhow!(
@@ -9965,10 +11483,21 @@ fn copy_snapshot_into_place_verified(
         // The rename installs whatever the path named at that instant. Prove
         // it is the inode that was hashed (and checksum-verified) before
         // declaring it installed; a swap rolls the whole set back (J-1).
-        if let Some((_, identity)) = &member.verified {
+        if let Some((handle, identity)) = &member.verified {
+            // Validate the installed path against the metadata captured at
+            // hashing time, never a fresh handle.metadata(): an in-place
+            // rewrite after hashing keeps the same inode, so only the saved
+            // identity still describes the bytes that were hashed. The open
+            // handle then confirms the installed entry is the inode it pins.
             let installed_matches = std::fs::symlink_metadata(&member.dest)
-                .map(|installed| same_staged_identity(identity, &installed))
-                .unwrap_or(false);
+                .ok()
+                .map(|installed| same_moved_identity(identity, &installed))
+                .unwrap_or(false)
+                && handle
+                    .metadata()
+                    .ok()
+                    .map(|pinned| same_pinned_identity(identity, &pinned))
+                    .unwrap_or(false);
             if !installed_matches {
                 rollback(index + 1);
                 return Err(anyhow::anyhow!(
@@ -9977,6 +11506,8 @@ fn copy_snapshot_into_place_verified(
                 ));
             }
         }
+        #[cfg(test)]
+        restore_commit_hook::hit(stage_parent, "installed", index, &member.dest);
     }
 
     // Step B1: make the renames durable before reporting success (J-12). The
@@ -10001,6 +11532,7 @@ fn copy_snapshot_into_place_verified(
     }
     // The staging directory is empty once every member is renamed into place.
     let _ = std::fs::remove_dir_all(&stage_dir);
+    forget_live_stage(&stage_dir);
     Ok(())
 }
 
@@ -10153,6 +11685,45 @@ mod restore_test_barrier {
     }
 }
 
+/// A test-only side-effect hook inside the restore commit loop, armed per
+/// target root so concurrently running tests cannot interfere. `cfg(test)`
+/// keeps it out of production builds.
+#[cfg(test)]
+mod restore_commit_hook {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+
+    type Hook = Box<dyn FnMut(&str, usize, &Path) + Send>;
+
+    fn hooks() -> &'static Mutex<Vec<(PathBuf, Hook)>> {
+        static HOOKS: OnceLock<Mutex<Vec<(PathBuf, Hook)>>> = OnceLock::new();
+        HOOKS.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    pub(super) fn arm(root: &Path, hook: impl FnMut(&str, usize, &Path) + Send + 'static) {
+        hooks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((root.to_path_buf(), Box::new(hook)));
+    }
+
+    pub(super) fn disarm(root: &Path) {
+        hooks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(armed_root, _)| armed_root != root);
+    }
+
+    pub(super) fn hit(root: &Path, phase: &str, index: usize, path: &Path) {
+        let mut hooks = hooks().lock().unwrap_or_else(|e| e.into_inner());
+        for (armed_root, hook) in hooks.iter_mut() {
+            if root.starts_with(armed_root) {
+                hook(phase, index, path);
+            }
+        }
+    }
+}
+
 /// The format version and WAL role a snapshot recorded in its manifest
 /// (#209).
 ///
@@ -10247,6 +11818,25 @@ fn main() -> anyhow::Result<()> {
     config::reject_legacy_pool_env()?;
     let runtime = runtime()?;
     runtime.block_on(run())
+}
+
+/// The daemon's pre-serving startup order: attest the store with `init`,
+/// eagerly reconcile the ontology catalog, then run `serve`.
+///
+/// Any failure before `serve` returns it without starting a listener, so a
+/// daemon never serves a store whose schema or ontology projections are
+/// half-ready. Extracted so the order itself is testable over a real store.
+pub(crate) async fn start_store_before_serving<T, F, Fut>(
+    store: &LadybugStore,
+    serve: F,
+) -> anyhow::Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    store.init("global").await?;
+    store.reconcile_ontology_catalog_on_startup().await?;
+    serve().await
 }
 
 async fn run() -> anyhow::Result<()> {
@@ -10578,22 +12168,29 @@ async fn run() -> anyhow::Result<()> {
                     tracing::debug!("DAEMON_LOCK was already initialized");
                 }
                 let embedder = build_embedder()?;
-                let vector_store: Arc<dyn VectorStore> = Arc::new(
+                let store = Arc::new(
                     LadybugStore::new(
                         config.db_path.to_string_lossy().to_string(),
                         embedder.dimensions(),
                     )?
                     .with_serving_descriptor(Some(embedder.embedding_descriptor())),
                 );
-                vector_store.init("global").await?;
-                let outcome = daemon::start_daemon(
-                    embedder,
-                    vector_store,
-                    Some(config.deduplication.clone()),
-                )
-                .await;
-                record_final_checkpoint(&config.db_path, &outcome);
-                outcome?;
+                // Init attests the store, the eager reconcile repairs the
+                // ontology catalog, and only then does the daemon serve: a
+                // discovery or reconcile error fails startup with no listener.
+                start_store_before_serving(&store, || async {
+                    let store_handle: Arc<LadybugStore> = Arc::clone(&store);
+                    let vector_store: Arc<dyn VectorStore> = store_handle;
+                    let outcome = daemon::start_daemon(
+                        embedder,
+                        vector_store,
+                        Some(config.deduplication.clone()),
+                    )
+                    .await;
+                    record_final_checkpoint(&config.db_path, &outcome);
+                    outcome
+                })
+                .await?;
             }
             Commands::Laya { model, out_dir } => {
                 let model_id = model.unwrap_or_else(|| "v1.11.1".to_string());
@@ -11149,32 +12746,16 @@ async fn run() -> anyhow::Result<()> {
                             daemon::exe_fingerprint(),
                         ) {
                             Err(e) => Err(e),
-                            Ok(()) => match daemon_http_client()
-                                .post("http://127.0.0.1:34343/tasks/gate")
-                                .json(&task_gate_request(&namespace, strict, &scope))
-                                .timeout(std::time::Duration::from_secs(10))
-                                .send()
+                            Ok(()) => {
+                                request_task_gate(
+                                    &daemon_http_client(),
+                                    DAEMON_ADDR,
+                                    &namespace,
+                                    strict,
+                                    &scope,
+                                )
                                 .await
-                            {
-                                Ok(resp) if resp.status().is_success() => match resp.text().await {
-                                    Ok(body) => serde_json::from_str::<serde_json::Value>(&body)
-                                        .map_err(|e| {
-                                            format!(
-                                                "the daemon's gate reply could not be read: {}",
-                                                e
-                                            )
-                                        }),
-                                    Err(e) => Err(format!(
-                                        "the daemon's gate reply could not be read: {}",
-                                        e
-                                    )),
-                                },
-                                Ok(resp) => Err(format!(
-                                    "the daemon answered {} on /tasks/gate",
-                                    resp.status()
-                                )),
-                                Err(e) => Err(format!("the request to the daemon failed: {}", e)),
-                            },
+                            }
                         }
                     } else {
                         match Config::from_default_path() {
@@ -12146,6 +13727,25 @@ async fn run() -> anyhow::Result<()> {
                             }
                             std::process::exit(1);
                         }
+                        Commands::OntologyCatalog { catalog } => {
+                            let req_body = ontology_catalog_command_to_json(catalog);
+                            let res = daemon_http_client()
+                                .post(format!("http://{DAEMON_ADDR}/ontology-catalog"))
+                                .json(&req_body)
+                                .send()
+                                .await
+                                .map_err(|e| {
+                                    anyhow::anyhow!("ontology-catalog request failed: {e}")
+                                })?;
+                            let body = res.text().await.unwrap_or_default();
+                            println!("{}", body);
+                            let parsed: serde_json::Value =
+                                serde_json::from_str(&body).unwrap_or_default();
+                            if parsed.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                return Ok(());
+                            }
+                            std::process::exit(1);
+                        }
                         _ => {}
                     }
                     eprintln!("CRITICAL ERROR: The NeuroStrata daemon is currently running (likely via OpenCode) and holds the database lock.");
@@ -12166,7 +13766,7 @@ async fn run() -> anyhow::Result<()> {
                 // interactive command reads that bare file as "has data"
                 // and voids the pending setup-time model choice. Doctor is
                 // the one read arm with its own no-open diagnostics.
-                if !store_path_present(&config.db_path) && fallback_read_only_command(&other) {
+                if answers_without_opening_store(&config.db_path, &other) {
                     if matches!(&other, Commands::Doctor { .. }) {
                         let status = crate::storage::compute_storage_status(
                             &config.db_path,
@@ -12709,6 +14309,20 @@ async fn run() -> anyhow::Result<()> {
                         let out = crate::server::handle_taxonomy(
                             &args,
                             embedder.clone(),
+                            vector_store.clone(),
+                        )
+                        .await;
+                        println!("{}", out);
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(&out).unwrap_or_default();
+                        if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                            std::process::exit(1);
+                        }
+                    }
+                    Commands::OntologyCatalog { catalog } => {
+                        let args = ontology_catalog_command_to_json(&catalog);
+                        let out = crate::handlers::ontology_catalog::handle_ontology_catalog(
+                            &args,
                             vector_store.clone(),
                         )
                         .await;

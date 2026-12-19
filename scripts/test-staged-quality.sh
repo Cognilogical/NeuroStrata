@@ -8,6 +8,25 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT_PATH="$REPO_ROOT/scripts/check-staged-quality.sh"
 HOOK_SCRIPT_PATH="$REPO_ROOT/scripts/hooks/pre-commit"
 
+# Keep default fixture runs out of the real user cache. Tests that exercise
+# cache resolution set their own NEUROSTRATA_STAGED_QUALITY_CACHE_DIR or
+# XDG_CACHE_HOME (with the suite override cleared) for their invocation.
+SUITE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/staged-quality-tests.XXXXXX")
+trap 'rm -rf "$SUITE_TMP"' EXIT
+export NEUROSTRATA_STAGED_QUALITY_CACHE_DIR="$SUITE_TMP/staged-quality-cache"
+
+# Write a single-line source map (~500 KB, no trailing newline) to exercise
+# the routing loop's large-file fast path.
+write_large_source_map() {
+    local path="$1" size="${2:-500000}"
+    mkdir -p "$(dirname "$path")"
+    {
+        printf '{"version":3,"sources":["demo.ts"],"names":[],"mappings":"'
+        head -c "$size" /dev/zero | tr '\0' 'A'
+        printf '"}'
+    } > "$path"
+}
+
 # Create fake tool wrappers that log invocations to FAKE_TOOL_LOG
 setup_fake_tools() {
     local bindir="$1"
@@ -1132,6 +1151,8 @@ test_quality_suites_are_wired_into_ci() {
     for command in \
         "bash scripts/test-staged-quality.sh" \
         "node scripts/test-clippy-staged-diagnostics.mjs" \
+        "bash scripts/test-production-reachability.sh" \
+        "node --test scripts/test-capability-ledger.mjs" \
         "NEUROSTRATA_REQUIRE_KANI=1 bash scripts/kani-mutation-check.sh"
     do
         grep -Fq -- "run: $command" "$workflow" || {
@@ -1298,6 +1319,586 @@ CARGO_EOF
 }
 
 # Test: Outside a git repository the gate fails closed
+
+test_cache_reuses_stable_paths_and_exact_staged_content() {
+    local tmpdir repo bindir cache_root
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    cache_root="$tmpdir/cache"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+
+    setup_fake_tools "$bindir"
+    cat > "$bindir/cargo" <<'CARGO_EOF'
+#!/usr/bin/env bash
+echo "cargo $*" >> "$FAKE_TOOL_LOG"
+echo "PWD=$(pwd)" >> "$FAKE_TOOL_LOG"
+echo "TARGET=${CARGO_TARGET_DIR:-}" >> "$FAKE_TOOL_LOG"
+if [[ "$*" == *"clippy"* ]] && [[ "$*" == *"--message-format=json"* ]]; then
+    mkdir -p "$CARGO_TARGET_DIR/debug/deps"
+    echo "marker" > "$CARGO_TARGET_DIR/cache-marker.txt"
+    {
+        printf 'fake-target:'
+        while IFS= read -r -d '' file; do
+            file=${file#./}
+            escaped=${file// /\\ }
+            printf ' %s/%s' "$PWD" "$escaped"
+        done < <(find . -type f -name '*.rs' -print0)
+        printf '\n'
+    } > "$CARGO_TARGET_DIR/debug/deps/fake.d"
+fi
+exit 0
+CARGO_EOF
+    chmod +x "$bindir/cargo"
+
+    mkdir -p "$repo/src"
+    printf 'fn main() { let x = 1; }\n' > "$repo/src/main.rs"
+    printf 'fn gone() {}\n' > "$repo/src/gone.rs"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add src/main.rs src/gone.rs
+    git commit -q -m init
+
+    # First run: stage a change to main.rs.
+    printf 'fn main() { let staged_v1 = 1; }\n' > "$repo/src/main.rs"
+    git add src/main.rs
+
+    PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR='' XDG_CACHE_HOME="$cache_root" bash "$SCRIPT_PATH" > "$tmpdir/out1.log" 2>&1 || {
+        echo "first run failed" >&2; cat "$tmpdir/out1.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+
+    local first_pwd first_target
+    first_pwd=$(grep '^PWD=' "$FAKE_TOOL_LOG" | tail -1 | cut -d= -f2-)
+    first_target=$(grep '^TARGET=' "$FAKE_TOOL_LOG" | tail -1 | cut -d= -f2-)
+    [ -n "$first_pwd" ] || { echo "missing pwd" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    [ -n "$first_target" ] || { echo "missing target" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    [ -f "$first_target/cache-marker.txt" ] || { echo "cache marker missing" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    case "$first_pwd" in "$cache_root"/*) ;; *) echo "CHECK_ROOT not under cache: $first_pwd" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1 ;; esac
+    case "$first_target" in "$cache_root"/*) ;; *) echo "target not under cache: $first_target" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1 ;; esac
+
+    # Commit v1 so the next run has a clean staged delta.
+    git commit -q -m v1
+
+    # Partial stage: stage v2 but leave worktree v3; stage deletion of gone.rs.
+    printf 'fn main() { let staged = 2; }\n' > "$repo/src/main.rs"
+    git add src/main.rs
+    printf 'fn main() { let worktree = 3; }\n' > "$repo/src/main.rs"
+    git rm -q src/gone.rs
+    printf 'fn gone() { let worktree_only = 1; }\n' > "$repo/src/gone.rs"
+
+    : > "$FAKE_TOOL_LOG"
+    cat > "$bindir/rustfmt" <<'RUSTFMT_EOF'
+#!/usr/bin/env bash
+echo "rustfmt $*" >> "$FAKE_TOOL_LOG"
+for arg in "$@"; do
+    case "$arg" in --edition|2021|--config|skip_children=true|--check) ;; *)
+        echo "FILE:$arg" >> "$FAKE_TOOL_LOG"
+        echo "CONTENT:$(cat "$arg")" >> "$FAKE_TOOL_LOG"
+        ;;
+    esac
+done
+exit 0
+RUSTFMT_EOF
+    chmod +x "$bindir/rustfmt"
+
+    PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR='' XDG_CACHE_HOME="$cache_root" bash "$SCRIPT_PATH" > "$tmpdir/out2.log" 2>&1 || {
+        echo "second run failed" >&2; cat "$tmpdir/out2.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+
+    local second_pwd second_target
+    second_pwd=$(grep '^PWD=' "$FAKE_TOOL_LOG" | tail -1 | cut -d= -f2-)
+    second_target=$(grep '^TARGET=' "$FAKE_TOOL_LOG" | tail -1 | cut -d= -f2-)
+    [ "$first_pwd" = "$second_pwd" ] || { echo "CHECK_ROOT changed: $first_pwd vs $second_pwd" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    [ "$first_target" = "$second_target" ] || { echo "target changed: $first_target vs $second_target" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    [ -f "$second_target/cache-marker.txt" ] || { echo "cache marker lost" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    grep -q 'CONTENT:fn main() { let staged = 2; }' "$FAKE_TOOL_LOG" || { echo "staged content not checked" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    ! grep -q 'worktree = 3' "$FAKE_TOOL_LOG" || { echo "worktree content leaked" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    ! grep -q 'FILE:src/gone.rs' "$FAKE_TOOL_LOG" || { echo "deleted staged file checked" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+
+    git diff --cached --name-only | grep -qx 'src/main.rs' || { echo "index changed unexpectedly" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    git diff --cached --name-status -- src/gone.rs | grep -q '^D' || { echo "staged deletion missing from index" >&2; git diff --cached --name-status -- src/gone.rs >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    grep -q 'let worktree = 3' "$repo/src/main.rs" || { echo "worktree overwritten" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    grep -q 'worktree_only' "$repo/src/gone.rs" || { echo "worktree deleted file overwritten" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+
+    cd - >/dev/null
+    rm -rf "$tmpdir"
+    return 0
+}
+
+test_cache_disabled_by_env_uses_ephemeral() {
+    local tmpdir repo bindir cache_root
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    cache_root="$tmpdir/cache"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    cat > "$bindir/cargo" <<'CARGO_EOF'
+#!/usr/bin/env bash
+echo "TARGET=${CARGO_TARGET_DIR:-}" >> "$FAKE_TOOL_LOG"
+if [[ "$*" == *"clippy"* ]] && [[ "$*" == *"--message-format=json"* ]]; then
+    mkdir -p "$CARGO_TARGET_DIR/debug/deps"
+    {
+        printf 'fake-target:'
+        while IFS= read -r -d '' file; do
+            file=${file#./}
+            escaped=${file// /\\ }
+            printf ' %s/%s' "$PWD" "$escaped"
+        done < <(find . -type f -name '*.rs' -print0)
+        printf '\n'
+    } > "$CARGO_TARGET_DIR/debug/deps/fake.d"
+fi
+exit 0
+CARGO_EOF
+    chmod +x "$bindir/cargo"
+    mkdir -p "$repo/src"
+    printf 'fn main() {}\n' > "$repo/src/main.rs"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add src/main.rs
+    PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR='' XDG_CACHE_HOME="$cache_root" NEUROSTRATA_STAGED_QUALITY_NO_CACHE=1 bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1 || {
+        echo "run failed" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    local target
+    target=$(grep '^TARGET=' "$FAKE_TOOL_LOG" | tail -1 | cut -d= -f2-)
+    [ -n "$target" ] || { echo "missing target" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    case "$target" in "$cache_root"/*) echo "target used cache despite no-cache: $target" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1 ;; esac
+    [ ! -d "$cache_root/neurostrata/staged-quality" ] || { echo "cache dir created despite no-cache" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    cd - >/dev/null
+    rm -rf "$tmpdir"
+    return 0
+}
+
+test_cache_inside_repo_falls_back() {
+    local tmpdir repo bindir cache_root
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    cat > "$bindir/cargo" <<'CARGO_EOF'
+#!/usr/bin/env bash
+echo "TARGET=${CARGO_TARGET_DIR:-}" >> "$FAKE_TOOL_LOG"
+if [[ "$*" == *"clippy"* ]] && [[ "$*" == *"--message-format=json"* ]]; then
+    mkdir -p "$CARGO_TARGET_DIR/debug/deps"
+    {
+        printf 'fake-target:'
+        while IFS= read -r -d '' file; do
+            file=${file#./}
+            escaped=${file// /\\ }
+            printf ' %s/%s' "$PWD" "$escaped"
+        done < <(find . -type f -name '*.rs' -print0)
+        printf '\n'
+    } > "$CARGO_TARGET_DIR/debug/deps/fake.d"
+fi
+exit 0
+CARGO_EOF
+    chmod +x "$bindir/cargo"
+    mkdir -p "$repo/src"
+    printf 'fn main() {}\n' > "$repo/src/main.rs"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add src/main.rs
+    cache_root="$repo/.cache-staged-quality"
+    PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR="$cache_root" bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1 || {
+        echo "run failed" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    grep -qi "inside repository" "$tmpdir/out.log" || { echo "missing inside-repo warning" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    grep -qi "falling back to ephemeral" "$tmpdir/out.log" || { echo "missing fallback warning" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    local target
+    target=$(grep '^TARGET=' "$FAKE_TOOL_LOG" | tail -1 | cut -d= -f2-)
+    case "$target" in "$cache_root"/*) echo "target used rejected cache: $target" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1 ;; esac
+    [ ! -e "$cache_root" ] || { echo "rejected cache dir was created inside repo" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    cd - >/dev/null
+    rm -rf "$tmpdir"
+    return 0
+}
+
+test_cache_unwritable_falls_back() {
+    local tmpdir repo bindir cache_root
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    cache_root="$tmpdir/cache-file"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    cat > "$bindir/cargo" <<'CARGO_EOF'
+#!/usr/bin/env bash
+echo "TARGET=${CARGO_TARGET_DIR:-}" >> "$FAKE_TOOL_LOG"
+if [[ "$*" == *"clippy"* ]] && [[ "$*" == *"--message-format=json"* ]]; then
+    mkdir -p "$CARGO_TARGET_DIR/debug/deps"
+    {
+        printf 'fake-target:'
+        while IFS= read -r -d '' file; do
+            file=${file#./}
+            escaped=${file// /\\ }
+            printf ' %s/%s' "$PWD" "$escaped"
+        done < <(find . -type f -name '*.rs' -print0)
+        printf '\n'
+    } > "$CARGO_TARGET_DIR/debug/deps/fake.d"
+fi
+exit 0
+CARGO_EOF
+    chmod +x "$bindir/cargo"
+    mkdir -p "$repo/src"
+    printf 'fn main() {}\n' > "$repo/src/main.rs"
+    : > "$cache_root"
+    chmod 444 "$cache_root"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add src/main.rs
+    PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR="$cache_root" bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1 || {
+        echo "run failed" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    grep -qi "falling back to ephemeral" "$tmpdir/out.log" || { echo "missing fallback warning" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    grep -qi "cannot create staged-quality cache root" "$tmpdir/out.log" || { echo "missing mkdir error context in warning" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    local target
+    target=$(grep '^TARGET=' "$FAKE_TOOL_LOG" | tail -1 | cut -d= -f2-)
+    case "$target" in "$cache_root"/*) echo "target used unusable cache: $target" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1 ;; esac
+    cd - >/dev/null
+    chmod 644 "$cache_root" 2>/dev/null || true
+    rm -rf "$tmpdir"
+    return 0
+}
+
+test_cache_concurrent_same_worktree_serializes() {
+    local tmpdir repo bindir cache_root conc_log
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    cache_root="$tmpdir/cache"
+    conc_log="$tmpdir/conc.log"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    export CONC_LOG="$conc_log"
+    setup_fake_tools "$bindir"
+    cat > "$bindir/cargo" <<'CARGO_EOF'
+#!/usr/bin/env bash
+echo "TARGET=${CARGO_TARGET_DIR:-}" >> "$FAKE_TOOL_LOG.$$"
+if [[ "$*" == *"clippy"* ]] && [[ "$*" == *"--message-format=json"* ]]; then
+    mkdir -p "$CARGO_TARGET_DIR/debug/deps"
+    {
+        printf 'fake-target:'
+        while IFS= read -r -d '' file; do
+            file=${file#./}
+            escaped=${file// /\\ }
+            printf ' %s/%s' "$PWD" "$escaped"
+        done < <(find . -type f -name '*.rs' -print0)
+        printf '\n'
+    } > "$CARGO_TARGET_DIR/debug/deps/fake.d"
+    echo "$$ START" >> "$CONC_LOG"
+    sleep 0.5
+    echo "$$ END" >> "$CONC_LOG"
+fi
+exit 0
+CARGO_EOF
+    chmod +x "$bindir/cargo"
+    mkdir -p "$repo/src"
+    printf 'fn main() {}\n' > "$repo/src/main.rs"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add src/main.rs
+
+    PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR='' XDG_CACHE_HOME="$cache_root" bash "$SCRIPT_PATH" > "$tmpdir/out1.log" 2>&1 & local pid1=$!
+    PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR='' XDG_CACHE_HOME="$cache_root" bash "$SCRIPT_PATH" > "$tmpdir/out2.log" 2>&1 & local pid2=$!
+    wait "$pid1" || { echo "run1 failed" >&2; cat "$tmpdir/out1.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    wait "$pid2" || { echo "run2 failed" >&2; cat "$tmpdir/out2.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+
+    local max_active current line t1 t2
+    max_active=0; current=0
+    while IFS= read -r line; do
+        if [[ "$line" == *" START" ]]; then current=$((current + 1)); [ "$current" -gt "$max_active" ] && max_active=$current
+        elif [[ "$line" == *" END" ]]; then current=$((current - 1)); fi
+    done < "$conc_log"
+    [ "$max_active" -eq 1 ] || { echo "Expected max active 1, got $max_active" >&2; cat "$conc_log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    local targets
+    targets=$(grep -h '^TARGET=' "$tmpdir"/tool.log.* 2>/dev/null | cut -d= -f2- | sort -u || true)
+    local target_count
+    target_count=$(printf '%s\n' "$targets" | sed '/^$/d' | wc -l | tr -d ' ')
+    [ "$target_count" -eq 1 ] || { echo "concurrent runs did not share one target: $targets" >&2; ls "$tmpdir"/tool.log.* >&2 || true; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    cd - >/dev/null
+    rm -rf "$tmpdir"
+    return 0
+}
+
+
+test_staged_list_err_file_cleaned() {
+    local tmpdir repo bindir mytmp
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    mytmp="$tmpdir/mytmp"
+    mkdir -p "$mytmp"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    mkdir -p "$repo/src"
+    printf 'fn main() {}\n' > "$repo/src/main.rs"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add src/main.rs
+    PATH="$bindir:$PATH" TMPDIR="$mytmp" NEUROSTRATA_STAGED_QUALITY_NO_CACHE=1 bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1 || {
+        echo "run failed" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    local leaks
+    leaks=$(find "$mytmp" -name 'staged-quality-list.*.err' -o -name 'staged-quality-list.*.err' 2>/dev/null || true)
+    [ -z "$leaks" ] || { echo "leaked staged list err file: $leaks" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    cd - >/dev/null
+    rm -rf "$tmpdir"
+    return 0
+}
+
+test_cache_per_worktree_key_differs() {
+    local tmpdir repo1 repo2 bindir cache_root
+    tmpdir=$(mktemp -d)
+    repo1="$tmpdir/repo1"
+    repo2="$tmpdir/repo2"
+    bindir="$tmpdir/bin"
+    cache_root="$tmpdir/cache"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    cat > "$bindir/cargo" <<'CARGO_EOF'
+#!/usr/bin/env bash
+echo "TARGET=${CARGO_TARGET_DIR:-}" >> "$FAKE_TOOL_LOG"
+if [[ "$*" == *"clippy"* ]] && [[ "$*" == *"--message-format=json"* ]]; then
+    mkdir -p "$CARGO_TARGET_DIR/debug/deps"
+    {
+        printf 'fake-target:'
+        while IFS= read -r -d '' file; do
+            file=${file#./}
+            escaped=${file// /\\ }
+            printf ' %s/%s' "$PWD" "$escaped"
+        done < <(find . -type f -name '*.rs' -print0)
+        printf '\n'
+    } > "$CARGO_TARGET_DIR/debug/deps/fake.d"
+fi
+exit 0
+CARGO_EOF
+    chmod +x "$bindir/cargo"
+
+    mkdir -p "$repo1/src" "$repo2/src"
+    printf 'fn main() { let a = 1; }\n' > "$repo1/src/main.rs"
+    printf 'fn main() { let b = 1; }\n' > "$repo2/src/main.rs"
+    for repo in "$repo1" "$repo2"; do
+        cd "$repo"
+        git init -q
+        git config user.email "test@test.com"
+        git config user.name "Test"
+        git add src/main.rs
+    done
+
+    cd "$repo1"
+    : > "$FAKE_TOOL_LOG"
+    PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR='' XDG_CACHE_HOME="$cache_root" bash "$SCRIPT_PATH" > "$tmpdir/out1.log" 2>&1 || {
+        echo "run1 failed" >&2; cat "$tmpdir/out1.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    local t1
+    t1=$(grep '^TARGET=' "$FAKE_TOOL_LOG" | tail -1 | cut -d= -f2-)
+
+    cd "$repo2"
+    : > "$FAKE_TOOL_LOG"
+    PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR='' XDG_CACHE_HOME="$cache_root" bash "$SCRIPT_PATH" > "$tmpdir/out2.log" 2>&1 || {
+        echo "run2 failed" >&2; cat "$tmpdir/out2.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    local t2
+    t2=$(grep '^TARGET=' "$FAKE_TOOL_LOG" | tail -1 | cut -d= -f2-)
+
+    [ -n "$t1" ] && [ -n "$t2" ] || { echo "missing targets" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    [ "$t1" != "$t2" ] || { echo "different worktrees shared cache target: $t1" >&2; cd / >/dev/null; rm -rf "$tmpdir"; return 1; }
+    cd / >/dev/null
+    rm -rf "$tmpdir"
+    return 0
+}
+
+
+
+test_cache_dotdot_nonexistent_inside_repo_rejected() {
+    local tmpdir repo bindir
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    cat > "$bindir/cargo" <<'CARGO_EOF'
+#!/usr/bin/env bash
+echo "TARGET=${CARGO_TARGET_DIR:-}" >> "$FAKE_TOOL_LOG"
+if [[ "$*" == *"clippy"* ]] && [[ "$*" == *"--message-format=json"* ]]; then
+    mkdir -p "$CARGO_TARGET_DIR/debug/deps"
+    {
+        printf 'fake-target:'
+        while IFS= read -r -d '' file; do
+            file=${file#./}
+            escaped=${file// /\\ }
+            printf ' %s/%s' "$PWD" "$escaped"
+        done < <(find . -type f -name '*.rs' -print0)
+        printf '\n'
+    } > "$CARGO_TARGET_DIR/debug/deps/fake.d"
+fi
+exit 0
+CARGO_EOF
+    chmod +x "$bindir/cargo"
+
+    mkdir -p "$repo/src"
+    printf 'fn main() {}\n' > "$repo/src/main.rs"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add src/main.rs
+
+    # Existing ancestor is $repo (exists). Suffix contains nonexistent/../evil
+    # which lexically normalizes to $repo/evil-inside-repo.
+    local tricky="$repo/nonexistent/../evil-inside-repo"
+    PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR="$tricky" bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1 || {
+        echo "run failed" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+
+    grep -qi "inside repository" "$tmpdir/out.log" || { echo "missing inside-repo warning" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    grep -qi "falling back to ephemeral" "$tmpdir/out.log" || { echo "missing fallback warning" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    [ ! -e "$repo/evil-inside-repo" ] || { echo "cache dir created inside repo" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    [ ! -e "$repo/nonexistent" ] || { echo "nonexistent component created inside repo" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    local target
+    target=$(grep '^TARGET=' "$FAKE_TOOL_LOG" | tail -1 | cut -d= -f2-)
+    case "$target" in "$repo"/evil-inside-repo/*) echo "target used rejected cache: $target" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1 ;; esac
+
+    cd - >/dev/null
+    rm -rf "$tmpdir"
+    return 0
+}
+
+test_cache_dotdot_normalization_accepts_outside_repo() {
+    local tmpdir repo bindir cache_root
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    cache_root="$tmpdir/cache-base"
+    mkdir -p "$cache_root"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    cat > "$bindir/cargo" <<'CARGO_EOF'
+#!/usr/bin/env bash
+echo "cargo $*" >> "$FAKE_TOOL_LOG"
+echo "PWD=$(pwd)" >> "$FAKE_TOOL_LOG"
+echo "TARGET=${CARGO_TARGET_DIR:-}" >> "$FAKE_TOOL_LOG"
+if [[ "$*" == *"clippy"* ]] && [[ "$*" == *"--message-format=json"* ]]; then
+    mkdir -p "$CARGO_TARGET_DIR/debug/deps"
+    echo "marker" > "$CARGO_TARGET_DIR/cache-marker.txt"
+    {
+        printf 'fake-target:'
+        while IFS= read -r -d '' file; do
+            file=${file#./}
+            escaped=${file// /\\ }
+            printf ' %s/%s' "$PWD" "$escaped"
+        done < <(find . -type f -name '*.rs' -print0)
+        printf '\n'
+    } > "$CARGO_TARGET_DIR/debug/deps/fake.d"
+fi
+exit 0
+CARGO_EOF
+    chmod +x "$bindir/cargo"
+
+    mkdir -p "$repo/src"
+    printf 'fn main() {}\n' > "$repo/src/main.rs"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add src/main.rs
+
+    # Path contains nonexistent component and .. but normalizes to valid outside-repo path.
+    local tricky="$cache_root/nonexistent/../staged-cache"
+    PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR="$tricky" bash "$SCRIPT_PATH" > "$tmpdir/out1.log" 2>&1 || {
+        echo "run failed" >&2; cat "$tmpdir/out1.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+
+    local target
+    target=$(grep '^TARGET=' "$FAKE_TOOL_LOG" | tail -1 | cut -d= -f2-)
+    case "$target" in "$cache_root"/staged-cache/*) ;; *) echo "target not under normalized cache: $target" >&2; cat "$tmpdir/out1.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1 ;; esac
+    [ -f "$target/cache-marker.txt" ] || { echo "cache marker missing" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    [ ! -e "$cache_root/nonexistent" ] || { echo "nonexistent component created" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+
+    cd - >/dev/null
+    rm -rf "$tmpdir"
+    return 0
+}
+
+test_ci_caches_are_pinned_and_scoped() {
+    local workflow="$REPO_ROOT/.github/workflows/ci.yml"
+    [ -f "$workflow" ] || { echo "missing $workflow" >&2; return 1; }
+
+    local rust_cache_pin='Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
+    local actions_cache_pin='actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
+    local rust_cache_count actions_cache_count
+    rust_cache_count=$(grep -c "$rust_cache_pin" "$workflow" || true)
+    actions_cache_count=$(grep -c "$actions_cache_pin" "$workflow" || true)
+
+    [ "$rust_cache_count" -eq 3 ] || { echo "expected 3 rust-cache pins, got $rust_cache_count" >&2; return 1; }
+    [ "$actions_cache_count" -eq 3 ] || { echo "expected 3 actions/cache pins, got $actions_cache_count" >&2; return 1; }
+
+    grep -q "Cache Rust dependencies" "$workflow" || { echo "missing Rust cache step name" >&2; return 1; }
+    grep -q "Cache Lean toolchain" "$workflow" || { echo "missing Lean toolchain cache step" >&2; return 1; }
+    grep -q "Cache Lean build outputs" "$workflow" || { echo "missing Lean build outputs cache step" >&2; return 1; }
+    grep -q "Cache Kani" "$workflow" || { echo "missing Kani cache step" >&2; return 1; }
+
+    grep -q 'path: ~/.elan' "$workflow" || { echo "missing ~/.elan cache path" >&2; return 1; }
+    grep -q "hashFiles('proofs/lean-toolchain')" "$workflow" || { echo "missing lean-toolchain hash key" >&2; return 1; }
+    grep -q 'path: proofs/.lake' "$workflow" || { echo "missing proofs/.lake cache path" >&2; return 1; }
+    grep -q "proofs/lakefile.lean" "$workflow" || { echo "missing lakefile.lean in cache key" >&2; return 1; }
+    grep -q 'kani-0.68.0-' "$workflow" || { echo "missing kani version in cache key" >&2; return 1; }
+    # shellcheck disable=SC2088
+    grep -q '~/.cargo/bin/kani' "$workflow" || { echo "missing kani binary cache path" >&2; return 1; }
+
+    # No continue-on-error added (only the existing report-only step has it).
+    local coe_count
+    coe_count=$(grep -c 'continue-on-error: true' "$workflow" || true)
+    [ "$coe_count" -eq 1 ] || { echo "expected exactly 1 continue-on-error: true (report-only), got $coe_count" >&2; return 1; }
+    grep -B5 -A2 'continue-on-error: true' "$workflow" | grep -q 'id: platform_tests' || { echo "continue-on-error not on platform_tests step" >&2; return 1; }
+
+    # Kani install reuses valid cached artifacts and only downloads on miss/invalid cache.
+    # shellcheck disable=SC2016
+    grep -q 'reuse_cache=0' "$workflow" || { echo "missing Kani reuse_cache guard" >&2; return 1; }
+    # shellcheck disable=SC2016
+    grep -q 'Reusing cached Kani ${KANI_VER} artifacts' "$workflow" || { echo "missing Kani reuse message" >&2; return 1; }
+    # shellcheck disable=SC2016
+    grep -q 'Installing Kani ${KANI_VER} (no valid cache)' "$workflow" || { echo "missing Kani fresh-install message" >&2; return 1; }
+    # shellcheck disable=SC2016
+    grep -q 'KANI_DRIVER="$KANI_HOME/bin/kani-driver"' "$workflow" || { echo "missing Kani driver validation path" >&2; return 1; }
+    # shellcheck disable=SC2016
+    grep -q 'KANI_TC_FILE="$KANI_HOME/rust-toolchain-version"' "$workflow" || { echo "missing Kani toolchain-version validation path" >&2; return 1; }
+    # shellcheck disable=SC2016
+    grep -q 'grep -Fq "$KANI_HOME/bin/kani-driver" "$KANI_WRAPPER"' "$workflow" || { echo "missing Kani wrapper validation" >&2; return 1; }
+    # download/rm must be inside the fresh-install branch, after reuse validation.
+    local kani_block
+    kani_block=$(awk '/name: Install and run Kani Rust Verifier/{found=1} found{print} found && /name: Kani mutation checks/{exit}' "$workflow")
+    # shellcheck disable=SC2016
+    printf '%s\n' "$kani_block" | grep -q 'if \[ "$reuse_cache" -ne 1 \]; then' || { echo "Kani fresh-install gate missing" >&2; return 1; }
+    # shellcheck disable=SC2016
+    printf '%s\n' "$kani_block" | grep -q 'rm -rf "$KANI_HOME"' || { echo "Kani rm -rf missing" >&2; return 1; }
+    # shellcheck disable=SC2016
+    printf '%s\n' "$kani_block" | grep -q 'curl -sSL "https://github.com/model-checking/kani/releases/download/kani-${KANI_VER}/kani-${KANI_VER}-x86_64-unknown-linux-gnu.tar.gz"' || { echo "Kani download missing" >&2; return 1; }
+    # Ensure rm/curl appear only after the fresh-install gate.
+    local gate_line rm_line curl_line
+    gate_line=$(printf '%s\n' "$kani_block" | grep -n 'reuse_cache" -ne 1' | head -1 | cut -d: -f1)
+    # shellcheck disable=SC2016
+    rm_line=$(printf '%s\n' "$kani_block" | grep -n 'rm -rf "$KANI_HOME"' | head -1 | cut -d: -f1)
+    curl_line=$(printf '%s\n' "$kani_block" | grep -n 'curl -sSL .*kani-' | head -1 | cut -d: -f1)
+    [ -n "$gate_line" ] && [ -n "$rm_line" ] && [ -n "$curl_line" ] || { echo "Kani gate/rm/curl lines missing" >&2; return 1; }
+    [ "$rm_line" -gt "$gate_line" ] || { echo "Kani rm -rf appears before fresh-install gate" >&2; return 1; }
+    [ "$curl_line" -gt "$gate_line" ] || { echo "Kani download appears before fresh-install gate" >&2; return 1; }
+
+    # Cache steps must not add continue-on-error.
+    ! awk '/name: Cache (Rust dependencies|Lean toolchain|Lean build outputs|Kani)/{found=1} found && /continue-on-error/{bad=1} found && /^      - name:/{found=0} END{exit bad?0:1}' "$workflow" || {
+        echo "cache step contains continue-on-error" >&2; return 1; }
+
+    # Rust cache present in build/test/test-report jobs by checking job+step proximity.
+    grep -q 'name: build (' "$workflow" || { echo "build job missing" >&2; return 1; }
+    grep -q 'name: test (ubuntu)' "$workflow" || { echo "test job missing" >&2; return 1; }
+    # shellcheck disable=SC2016
+    grep -q 'name: test (${{ matrix.os }}, report-only)' "$workflow" || { echo "test-report job missing" >&2; return 1; }
+
+    return 0
+}
+
 test_outside_repo_fails_closed() {
     local tmpdir
     tmpdir=$(mktemp -d)
@@ -1321,6 +1922,338 @@ test_outside_repo_fails_closed() {
 
     rm -rf "$tmpdir"
     return 0
+}
+
+# The suite exports an isolated cache dir, so a default fixture run must not
+# create anything under the user's XDG cache.
+test_suite_cache_isolation() {
+    local tmpdir repo bindir sentinel
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    sentinel="$tmpdir/user-cache"
+    mkdir -p "$sentinel"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    mkdir -p "$repo/src"
+    printf 'fn main() {}\n' > "$repo/src/main.rs"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add src/main.rs
+
+    PATH="$bindir:$PATH" XDG_CACHE_HOME="$sentinel" bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1 || {
+        echo "run failed" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+
+    [ -n "${NEUROSTRATA_STAGED_QUALITY_CACHE_DIR:-}" ] || { echo "suite does not export an isolated cache dir" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    [ ! -e "$sentinel/neurostrata" ] || { echo "run polluted the user XDG cache: $sentinel/neurostrata" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    find "$NEUROSTRATA_STAGED_QUALITY_CACHE_DIR" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | grep -q . || {
+        echo "isolated suite cache was not used" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+
+    cd - >/dev/null
+    rm -rf "$tmpdir"
+    return 0
+}
+
+# Large single-line artifacts (source maps) must be skipped before the shebang
+# probe, and the probe itself reads a bounded 128-byte header.
+test_large_map_and_extensionless_fast_path() {
+    local tmpdir repo bindir start_ns end_ns elapsed_ms exit_code i
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    mkdir -p "$repo/plugins/demo/dist" "$repo/plugins/demo/maps" "$repo/hooks"
+    for i in $(seq 0 9); do
+        write_large_source_map "$repo/plugins/demo/dist/bundle-$i.js.map"
+    done
+    # A shebang-prefixed .map proves the skip arm wins over the shebang probe.
+    { printf '#!/usr/bin/env bash # '; head -c 1000 /dev/zero | tr '\0' 'x'; } > "$repo/plugins/demo/maps/shebang.map"
+    # A huge single-line extensionless blob bounds the header read.
+    { printf '{"blob":"'; head -c 500000 /dev/zero | tr '\0' 'B'; printf '"}'; } > "$repo/plugins/demo/blob"
+    printf '#!/usr/bin/env bash\necho hi\n' > "$repo/hooks/deploy"
+    chmod +x "$repo/hooks/deploy"
+    printf '[package]\nname = "fixture"\nversion = "0.1.0"\n' > "$repo/Cargo.toml"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add plugins hooks Cargo.toml
+
+    start_ns=$(date +%s%N)
+    PATH="$bindir:$PATH" bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1
+    exit_code=$?
+    end_ns=$(date +%s%N)
+    elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
+
+    if [ $exit_code -ne 0 ]; then
+        echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1
+    fi
+    if [ "$elapsed_ms" -ge 3000 ]; then
+        echo "large single-line artifacts took ${elapsed_ms}ms (limit 3000ms)" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1
+    fi
+    grep -q 'shellcheck .*hooks/deploy' "$FAKE_TOOL_LOG" || {
+        echo "extensionless shebang script was not shellchecked" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    if grep -q '\.map' "$FAKE_TOOL_LOG"; then
+        echo "a linter was invoked on a .map file" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1
+    fi
+    grep -q 'cargo clippy --workspace' "$FAKE_TOOL_LOG" || {
+        echo "staged Cargo.toml did not trigger clippy" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+
+    cd - >/dev/null
+    rm -rf "$tmpdir"
+    return 0
+}
+
+# Ephemeral fallback workspaces default to a disk-backed temp base when TMPDIR
+# is unset, and still honor an explicit TMPDIR.
+test_ephemeral_temp_base_prefers_disk() {
+    local tmpdir repo bindir cache_file target expected_base
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    cat > "$bindir/cargo" <<'CARGO_EOF'
+#!/usr/bin/env bash
+echo "TARGET=${CARGO_TARGET_DIR:-}" >> "$FAKE_TOOL_LOG"
+if [[ "$*" == *"clippy"* ]] && [[ "$*" == *"--message-format=json"* ]]; then
+    mkdir -p "$CARGO_TARGET_DIR/debug/deps"
+    {
+        printf 'fake-target:'
+        while IFS= read -r -d '' file; do
+            file=${file#./}
+            escaped=${file// /\\ }
+            printf ' %s/%s' "$PWD" "$escaped"
+        done < <(find . -type f -name '*.rs' -print0)
+        printf '\n'
+    } > "$CARGO_TARGET_DIR/debug/deps/fake.d"
+fi
+exit 0
+CARGO_EOF
+    chmod +x "$bindir/cargo"
+    mkdir -p "$repo/src"
+    printf 'fn main() {}\n' > "$repo/src/main.rs"
+    cache_file="$tmpdir/cache-file"
+    : > "$cache_file"
+    chmod 444 "$cache_file"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add src/main.rs
+
+    : > "$FAKE_TOOL_LOG"
+    env -u TMPDIR PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR="$cache_file" bash "$SCRIPT_PATH" > "$tmpdir/out1.log" 2>&1 || {
+        echo "run failed" >&2; cat "$tmpdir/out1.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    target=$(grep '^TARGET=' "$FAKE_TOOL_LOG" | tail -1 | cut -d= -f2-)
+    if [ -d /var/tmp ] && [ -w /var/tmp ]; then expected_base=/var/tmp; else expected_base=/tmp; fi
+    case "$target" in
+        "$expected_base"/*) ;;
+        *) echo "ephemeral workspace used '$target', expected base $expected_base" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1 ;;
+    esac
+
+    mkdir -p "$tmpdir/explicit-tmp"
+    : > "$FAKE_TOOL_LOG"
+    env TMPDIR="$tmpdir/explicit-tmp" PATH="$bindir:$PATH" NEUROSTRATA_STAGED_QUALITY_CACHE_DIR="$cache_file" bash "$SCRIPT_PATH" > "$tmpdir/out2.log" 2>&1 || {
+        echo "run failed with explicit TMPDIR" >&2; cat "$tmpdir/out2.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    target=$(grep '^TARGET=' "$FAKE_TOOL_LOG" | tail -1 | cut -d= -f2-)
+    case "$target" in
+        "$tmpdir/explicit-tmp"/*) ;;
+        *) echo "explicit TMPDIR ignored: $target" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1 ;;
+    esac
+
+    cd - >/dev/null
+    chmod 644 "$cache_file" 2>/dev/null || true
+    rm -rf "$tmpdir"
+    return 0
+}
+
+run_test "Suite cache isolation" test_suite_cache_isolation
+run_test "Large map and extensionless fast path" test_large_map_and_extensionless_fast_path
+run_test "Ephemeral temp base prefers disk" test_ephemeral_temp_base_prefers_disk
+test_production_only_clippy_pass_runs_additive_command() {
+    local tmpdir repo bindir exit_code
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    mkdir -p "$repo/src"
+    printf 'pub fn demo() {}\n' > "$repo/src/lib.rs"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add src/lib.rs
+
+    PATH="$bindir:$PATH" bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1
+    exit_code=$?
+
+    [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    grep -Fq "cargo clippy --workspace --all-targets --locked --message-format=json" "$FAKE_TOOL_LOG" || { echo "existing all-targets pass missing" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    grep -Fq "cargo clippy --workspace --lib --bins --locked --message-format=json" "$FAKE_TOOL_LOG" || { echo "production-only pass missing" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    cd - >/dev/null
+    rm -rf "$tmpdir"
+}
+
+test_production_only_mode_skips_non_rust_checks() {
+    local tmpdir repo bindir exit_code
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    mkdir -p "$repo/src"
+    printf 'pub fn demo() {}\n' > "$repo/src/lib.rs"
+    printf '{"k":"v"}\n' > "$repo/config.json"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add src/lib.rs config.json
+
+    PATH="$bindir:$PATH" bash "$SCRIPT_PATH" --production-only > "$tmpdir/out.log" 2>&1
+    exit_code=$?
+
+    [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    grep -Fq "cargo clippy --workspace --lib --bins --locked --message-format=json" "$FAKE_TOOL_LOG" || { echo "production-only pass missing" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    if grep -Fq "cargo clippy --workspace --all-targets --locked --message-format=json" "$FAKE_TOOL_LOG"; then
+        echo "all-targets pass must not run in --production-only mode" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1;
+    fi
+    if grep -Fq "prettier --check" "$FAKE_TOOL_LOG"; then
+        echo "prettier must not run in --production-only mode" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1;
+    fi
+    cd - >/dev/null
+    rm -rf "$tmpdir"
+}
+
+test_production_only_mode_fails_staged_warning() {
+    local tmpdir repo bindir exit_code
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    cat > "$bindir/cargo" <<'CARGO_EOF'
+#!/usr/bin/env bash
+echo "cargo $*" >> "$FAKE_TOOL_LOG"
+if [[ "$*" == *"clippy"* ]] && [[ "$*" == *"--message-format=json"* ]]; then
+    mkdir -p "$CARGO_TARGET_DIR/debug/deps"
+    {
+        printf 'fake-target:'
+        while IFS= read -r -d '' file; do
+            file=${file#./}
+            escaped=${file// /\\ }
+            printf ' %s/%s' "$PWD" "$escaped"
+        done < <(find . -type f -name '*.rs' -print0)
+        printf '\n'
+    } > "$CARGO_TARGET_DIR/debug/deps/fake.d"
+    if [[ "$*" == *"--lib --bins"* ]]; then
+        echo '{"reason":"compiler-message","message":{"spans":[{"file_name":"src/lib.rs","is_primary":true}],"message":"warning: function `dead` is never used","code":{"code":"dead_code"},"level":"warning","rendered":"warning: function `dead` is never used\n --> src/lib.rs:1:8\n"}}'
+    fi
+    exit 0
+fi
+exit 1
+CARGO_EOF
+    chmod +x "$bindir/cargo"
+    mkdir -p "$repo/src"
+    printf 'pub fn dead() {}\n' > "$repo/src/lib.rs"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add src/lib.rs
+
+    PATH="$bindir:$PATH" bash "$SCRIPT_PATH" --production-only > "$tmpdir/out.log" 2>&1
+    exit_code=$?
+
+    [ $exit_code -ne 0 ] || { echo "Expected nonzero exit for staged production warning" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    grep -q "is never used" "$tmpdir/out.log" || { echo "Expected dead_code diagnostic" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    cd - >/dev/null
+    rm -rf "$tmpdir"
+}
+
+test_production_pass_accepts_test_only_staged_file() {
+    local tmpdir repo bindir exit_code
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    cat > "$bindir/cargo" <<'CARGO_EOF'
+#!/usr/bin/env bash
+echo "cargo $*" >> "$FAKE_TOOL_LOG"
+if [[ "$*" == *"clippy"* ]] && [[ "$*" == *"--message-format=json"* ]]; then
+    mkdir -p "$CARGO_TARGET_DIR/debug/deps"
+    if [[ "$*" == *"--lib --bins"* ]]; then
+        printf 'fake-target: %s/src/lib.rs\n' "$PWD" > "$CARGO_TARGET_DIR/debug/deps/production.d"
+    else
+        printf 'fake-target: %s/src/lib.rs %s/src/test_support.rs\n' "$PWD" "$PWD" > "$CARGO_TARGET_DIR/debug/deps/tests.d"
+    fi
+    exit 0
+fi
+exit 1
+CARGO_EOF
+    chmod +x "$bindir/cargo"
+    mkdir -p "$repo/src"
+    printf 'pub fn demo() {}\n' > "$repo/src/lib.rs"
+    printf '#[cfg(test)]\nfn helper() {}\n' > "$repo/src/test_support.rs"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add src/lib.rs src/test_support.rs
+
+    PATH="$bindir:$PATH" bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1
+    exit_code=$?
+
+    [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    grep -Fq "cargo clippy --workspace --all-targets --locked --message-format=json" "$FAKE_TOOL_LOG" || { echo "existing all-targets pass missing" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    grep -Fq "cargo clippy --workspace --lib --bins --locked --message-format=json" "$FAKE_TOOL_LOG" || { echo "production-only pass missing" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    cd - >/dev/null
+    rm -rf "$tmpdir"
+}
+
+test_production_only_mode_accepts_test_only_staged_file() {
+    local tmpdir repo bindir exit_code
+    tmpdir=$(mktemp -d)
+    repo="$tmpdir/repo"
+    bindir="$tmpdir/bin"
+    export FAKE_TOOL_LOG="$tmpdir/tool.log"
+    setup_fake_tools "$bindir"
+    cat > "$bindir/cargo" <<'CARGO_EOF'
+#!/usr/bin/env bash
+echo "cargo $*" >> "$FAKE_TOOL_LOG"
+if [[ "$*" == *"clippy"* ]] && [[ "$*" == *"--message-format=json"* ]]; then
+    mkdir -p "$CARGO_TARGET_DIR/debug/deps"
+    printf 'fake-target: %s/src/lib.rs\n' "$PWD" > "$CARGO_TARGET_DIR/debug/deps/production.d"
+    exit 0
+fi
+exit 1
+CARGO_EOF
+    chmod +x "$bindir/cargo"
+    mkdir -p "$repo/src"
+    printf 'pub fn demo() {}\n' > "$repo/src/lib.rs"
+    printf '#[cfg(test)]\nfn helper() {}\n' > "$repo/src/test_support.rs"
+    cd "$repo"
+    git init -q
+    git config user.email "test@test.com"
+    git config user.name "Test"
+    git add src/lib.rs src/test_support.rs
+
+    PATH="$bindir:$PATH" bash "$SCRIPT_PATH" --production-only > "$tmpdir/out.log" 2>&1
+    exit_code=$?
+
+    [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    grep -Fq "cargo clippy --workspace --lib --bins --locked --message-format=json" "$FAKE_TOOL_LOG" || { echo "production-only pass missing" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    if grep -Fq "cargo clippy --workspace --all-targets --locked --message-format=json" "$FAKE_TOOL_LOG"; then
+        echo "all-targets pass must not run in --production-only mode" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1;
+    fi
+    cd - >/dev/null
+    rm -rf "$tmpdir"
 }
 
 run_test "Staged routing table" test_staged_routing
@@ -1351,6 +2284,21 @@ run_test "Local Rustfmt survives snapshot cwd" test_local_rustfmt_survives_snaps
 run_test "Type-change is checked" test_type_change_is_checked
 run_test "Edition comes from staged snapshot" test_edition_comes_from_staged_snapshot
 run_test "Edition uses staged manifest" test_edition_uses_staged_manifest
+run_test "Production-only Clippy pass runs additive command" test_production_only_clippy_pass_runs_additive_command
+run_test "Production-only mode skips non-rust checks" test_production_only_mode_skips_non_rust_checks
+run_test "Production-only mode fails staged warning" test_production_only_mode_fails_staged_warning
+run_test "Production pass accepts test-only staged file" test_production_pass_accepts_test_only_staged_file
+run_test "Production-only mode accepts test-only staged file" test_production_only_mode_accepts_test_only_staged_file
+run_test "Staged clippy cache reuses stable paths and exact content" test_cache_reuses_stable_paths_and_exact_staged_content
+run_test "Staged clippy cache disabled by env uses ephemeral" test_cache_disabled_by_env_uses_ephemeral
+run_test "Staged clippy cache inside repo falls back" test_cache_inside_repo_falls_back
+run_test "Staged clippy cache unwritable falls back" test_cache_unwritable_falls_back
+run_test "Staged clippy cache concurrent same worktree serializes" test_cache_concurrent_same_worktree_serializes
+run_test "Staged clippy cache per-worktree key differs" test_cache_per_worktree_key_differs
+run_test "Staged list err file cleaned" test_staged_list_err_file_cleaned
+run_test "Cache dotdot nonexistent inside repo rejected" test_cache_dotdot_nonexistent_inside_repo_rejected
+run_test "Cache dotdot normalization accepts outside repo" test_cache_dotdot_normalization_accepts_outside_repo
+run_test "CI caches are pinned and scoped" test_ci_caches_are_pinned_and_scoped
 run_test "Outside a repo fails closed" test_outside_repo_fails_closed
 
 echo ""

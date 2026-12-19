@@ -896,7 +896,6 @@ test('working-set GC bundled API and default export remain available', async () 
     'isFileTouchTool',
     'sweepWorkingSet',
     'advanceWorkingSetTurn',
-    'dehydrateToolOutput',
     'renderWorkingSetFrame',
     'upsertWorkingSetFrame',
     'runWorkingSetTurnBoundary',

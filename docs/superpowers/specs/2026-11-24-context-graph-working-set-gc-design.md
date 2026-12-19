@@ -157,7 +157,7 @@ harness event
   -> canonicalize project, namespace, session, epoch, and event identity
   -> load and validate active_session.working_set
   -> mark touched roots and resolve page faults through ReBAC-filtered reads
-  -> dehydrate eligible inspection output
+  -> record eligible inspection output (the result itself stays whole)
   -> run deterministic mark-sweep
   -> render one frame <= 4096 UTF-8 bytes
   -> atomically merge working_set into active_session.json
@@ -299,10 +299,8 @@ runWorkingSetToolCycle(input: {
   isError: boolean,
   advanceTurn: boolean
 }) -> Promise<{
-  replacementText: string | null,
   frame: string,
-  fingerprint: string,
-  dehydrated: boolean
+  fingerprint: string
 }>
 
 runWorkingSetPromptCycle(input: {
@@ -363,9 +361,9 @@ upsertWorkingSetFrame(sink: unknown, frame: string) -> boolean
 `ToolOutputDigest` mirror the exact JSON shapes in §8. A null expansion result
 means denied, unavailable, or unchanged; the stub remains resident.
 
-`runWorkingSetToolCycle` returns replacement text only for eligible text output.
-The adapter decides whether its host can apply that replacement. GC decisions,
-digest creation, sweeping, rendering, and persistence remain in core.
+`runWorkingSetToolCycle` records read metadata and returns the current frame. It
+never returns replacement text. GC decisions, digest creation, sweeping,
+rendering, and persistence remain in core.
 
 ## 7. Formal Kernel Decision Domain
 
@@ -730,9 +728,8 @@ Pointer form:
 
 Pointer tokens use §8.2 escaping. If encoding all governing IDs exceeds 512
 bytes, the pointer uses `governing_ids=[]`; the structured stub retains the
-sorted IDs. If the pointer still exceeds 512 bytes, dehydration is rejected and
-the original output is preserved. Raw tool output is never persisted in
-`working_set`.
+sorted IDs. If the pointer still exceeds 512 bytes, the read is not recorded.
+Raw tool output is never persisted in `working_set`.
 
 ### 8.4 ToolOutputDigest
 
@@ -922,54 +919,38 @@ GC never treats a successful in-memory transition as proof of persistence.
 temporary file. Concurrent writers use last-complete-write-wins semantics; the
 next reader validates scope and reconstructs on mismatch.
 
-## 10. Tool Output and Recall Dehydration
+## 10. Read Record and Recall Dehydration
 
-### 10.1 `dehydrateToolOutput`
+### 10.1 Read Results Stay Whole
 
-Signature:
+No harness replaces a tool result. Every read, grep, glob, view or cat result
+reaches the agent whole, whatever its size, and so does an exact repeat.
 
-```text
-dehydrateToolOutput(rawText, toolName, filePath, governingIds)
-  -> { text, dehydrated, digest? }
-```
+### 10.2 `recordReadOutput`
 
-Dehydrate only read-only inspection output from the existing `READ_FILE_TOOLS`
-classification. Mutating results, guard verdicts, errors, unknown shapes, and
-output containing non-text content parts remain intact.
-
-Dehydration triggers when either condition holds:
-
-- normalized raw UTF-8 output is greater than `3072` bytes; or
-- the same normalized path was already read in the same project, namespace,
-  session, and epoch.
-
-A dehydrated result contains:
-
-```text
-[NeuroStrata GC Summary — head]
-<first 512 UTF-8 bytes>
-[NeuroStrata GC Summary — tail]
-<last 512 UTF-8 bytes>
-[NeuroStrata GC Stub -> path=<relPath> | sha256=<12hex> | bytes=<N> | governing_ids=[...]]
-```
-
-Head and tail are cut only at UTF-8 and code-point boundaries. CRLF is normalized
-to LF. Output of at most 1024 bytes uses the complete normalized text as head
-and an empty tail. Aggregate search output uses `path=-`.
-
-### 10.2 `dehydrateRepeatedReadOutput`
-
-This helper owns same-epoch duplicate detection, digest persistence, and tool
-stub creation. It uses `path_key` and `tool_output_digests`. Every eligible
-inspection read creates or updates a digest and tool stub, including reads whose
-output stays inline; `dehydrated` controls replacement only. A changed file
-receives a new digest but remains a repeated read and is dehydrated.
+The frame's `[ToolStub]` lines name the reads of the session. This helper
+records a digest and a tool stub for each successful text result of a read-only
+tool in `READ_FILE_TOOLS`. Mutating results, errors, unknown shapes, and output
+containing non-text content parts are not recorded. Search output uses `path=-`.
+Hashing and pointer construction happen before the session-file lock. The
+load-record-sweep-validate-write sequence then runs in one locked mutation so
+parallel reads retain both records. `persistWorkingSet` also preserves the
+file's current read records when an older snapshot is persisted.
 
 A digest is committed only with a valid tool stub. `read_count` increments on an
-identical retained digest and saturates at `u32::MAX`. If no valid stub fits, the
-output stays unchanged and no duplicate-history digest is committed.
+identical retained digest and saturates at `u32::MAX`. `read_count` is frame
+metadata only and never authorizes shortening output.
 
-### 10.3 Recall Blocks
+### 10.3 One-release compatibility surface
+
+`dehydrateToolOutput`, `dehydrateRepeatedReadOutput`, `TOOL_GC_HEAD_BYTES`,
+`TOOL_GC_TAIL_BYTES`, and `TOOL_GC_INLINE_THRESHOLD_BYTES` remain exported for
+one deprecation release. The first returns its input unchanged with
+`dehydrated: false`; the second records metadata and returns the input unchanged.
+The tool-cycle result retains `replacementText: null` and `dehydrated: false` for
+existing consumers. None of these compatibility fields may shorten output.
+
+### 10.4 Recall Blocks
 
 A pending recall or file-context block is never cut for size: the daemon sends
 each memory whole or as a pointer (`memories_for_file` `max_chars`). The block is
@@ -1182,17 +1163,17 @@ native events, invokes the shared cycle, and maps the result to a native sink.
 
 ### 12.1 Capability Matrix
 
-| Harness      | Touch/cycle source                                     | Result dehydration                        | Frame sink                                                                                     |
-| ------------ | ------------------------------------------------------ | ----------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `opencode`   | `prompt` hook; `execute.after`; `context`/`compaction` | Replaces text result fields               | Tier 0 `event.system` + Tier 1/2 `event.messages` (`event.result = { summary }` on compaction) |
-| `claude`     | `UserPromptSubmit`; `PostToolUse`; `Stop` boundary     | `updatedToolOutput`                       | Hook `additionalContext`                                                                       |
-| `codex`      | `UserPromptSubmit`; `PostToolUse`; `Stop` boundary     | Observe and stub only; raw result remains | Hook `additionalContext` on start, prompt, and result events                                   |
-| `github-cli` | `postToolUse`; `agentStop` boundary                    | `modifiedResult.textResultForLlm`         | Hook `additionalContext`                                                                       |
-| `openclaw`   | `beforeFileOp`; `onTurnEnd` boundary                   | No result payload; marks path only        | Mutable turn `content` when exposed                                                            |
-| `hermes`     | `beforeToolCall`; `onTurnEnd` boundary                 | No result payload; marks path only        | Mutable turn `content` when exposed                                                            |
+| Harness      | Touch/cycle source                                     | Frame sink                                                                                     |
+| ------------ | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| `opencode`   | `prompt` hook; `execute.after`; `context`/`compaction` | Tier 0 `event.system` + Tier 1/2 `event.messages` (`event.result = { summary }` on compaction) |
+| `claude`     | `UserPromptSubmit`; `PostToolUse`; `Stop` boundary     | Hook `additionalContext`                                                                       |
+| `codex`      | `UserPromptSubmit`; `PostToolUse`; `Stop` boundary     | Hook `additionalContext` on start, prompt, and result events                                   |
+| `github-cli` | `postToolUse`; `agentStop` boundary                    | Hook `additionalContext`                                                                       |
+| `openclaw`   | `beforeFileOp`; `onTurnEnd` boundary                   | Mutable turn `content` when exposed                                                            |
+| `hermes`     | `beforeToolCall`; `onTurnEnd` boundary                 | Mutable turn `content` when exposed                                                            |
 
-OpenClaw's typed `FileOperation` covers write/edit/delete/mkdir, not read-result
-dehydration. Hermes exposes no post-tool result in the registered hook. Neither
+OpenClaw's typed `FileOperation` covers write/edit/delete/mkdir, not read
+results. Hermes exposes no post-tool result in the registered hook. Neither
 shim claims raw-output collection.
 
 ### 12.2 Native Event Mappings
@@ -1201,8 +1182,8 @@ shim claims raw-output collection.
 
 `executeAfterHandler` extracts text from `result.content` string or all-text
 content array, then from `result.output`, `output`, `result`, `response`, or
-`content`. Any non-text part disables dehydration. Eligible text is replaced in
-every existing string result field; non-text parts remain unchanged. The prompt
+`content`. It records the text and may add recalled memories around it; it never
+shortens it, and non-text parts remain unchanged. The prompt
 hook (`ctx.session.hook("prompt")`) calls `runWorkingSetPromptCycle` to activate
 prompt anchors and 1-hop/2-hop neighbors before the model request. The context
 hook (`ctx.session.hook("context")`) projects Tier 0 into `event.system`, folds
@@ -1407,7 +1388,7 @@ Runner catches are event-aware:
 | `plugins/core/test.mjs`           | GC, page-fault, immortality, cap, privacy, hook, and fail-soft tests                                   |
 | `plugins/core/bundle-adapter.mjs` | Fresh four-artifact bundles and compiled-adapter mode                                                  |
 | `src/task/harness_plugins.rs`     | Claude/Codex/GitHub native event installation and installer tests                                      |
-| `plugins/opencode/test.mjs`       | Result dehydration and mutable frame replacement tests                                                 |
+| `plugins/opencode/test.mjs`       | Whole read results and mutable frame replacement tests                                                 |
 | `plugins/claude/cli-hook.mjs`     | Native result-event mapping and event-aware catch                                                      |
 | `plugins/claude/test.mjs`         | `PostToolUse`, start, stop, and fail-soft tests                                                        |
 | `plugins/codex/cli-hook.mjs`      | Native result-event mapping without unsupported output fields                                          |
@@ -1503,10 +1484,9 @@ The core suite verifies:
 - rendered UTF-8 frame length never exceeds `4096`;
 - unchanged fingerprints cause no event mutation or hook context;
 - changed fingerprints replace exactly one mutable prior frame;
-- a small first read records duplicate history while staying inline; its next
-  read produces a deterministic stub;
-- output over `3072` bytes and duplicate reads produce deterministic stubs;
-- mutating output, errors, unknown shapes, and non-text parts remain unchanged;
+- every read result stays whole, repeats included;
+- two processes recording reads while touching files retain every read record;
+- mutating output, errors, unknown shapes, and non-text parts are not recorded;
 - corrupt state, scope mismatch, missing session ID, and write failure never
   block tool execution;
 - restricted IDs and raw output never enter persisted state;
@@ -1517,11 +1497,11 @@ The core suite verifies:
 
 Adapter suites verify:
 
-- OpenCode replaces eligible result text and mutable context exactly once.
+- OpenCode preserves eligible result text and replaces mutable context exactly once.
 - Claude emits shape-correct `PostToolUse` output and event-aware no-op catches.
 - Codex emits additional context but never `updatedMCPToolOutput` or
   `suppressOutput`; raw `tool_response` remains acknowledged.
-- GitHub CLI emits `modifiedResult` only for successful text replacement.
+- GitHub CLI preserves raw tool results; no adapter requests a replacement.
 - OpenClaw and Hermes retain host-specific registration and intent behavior.
 - Every generated JS and declaration map is valid JSON, names exactly the core
   and adapter sources in §12.4, embeds exact source text, and contains non-empty

@@ -391,11 +391,9 @@ fn working_tree_marker(dir: &Path) -> Option<MarkerRead> {
     }
 }
 
-/// The committed marker in one folder of one commit: its namespace, or why it
-/// cannot be read.
-type CommittedMarker = Option<Result<String, String>>;
-/// A commit sha and a marker folder.
-type MarkerFolderKey = (String, Vec<u8>);
+/// (sha, folder) -> the committed marker in that folder of that commit:
+/// its namespace, or why it cannot be read.
+type CommittedMarkers = HashMap<(String, Vec<u8>), Option<Result<String, String>>>;
 
 /// Reads markers for one push: each pushed commit's tree and each
 /// checkout's `HEAD` tree is listed once, and each (commit, folder) and each
@@ -407,9 +405,7 @@ struct Resolver<'a> {
     /// is a linked worktree.
     own_top: PathBuf,
     main_top: Option<PathBuf>,
-    /// (sha, folder) -> the committed marker in that folder of that commit:
-    /// its namespace, or why it cannot be read.
-    committed: HashMap<MarkerFolderKey, CommittedMarker>,
+    committed: CommittedMarkers,
     /// sha -> the marker entries of that commit's tree.
     marker_folders: HashMap<String, HashMap<Vec<u8>, bool>>,
     /// checkout top -> the marker folders its `HEAD` tracks, or the failure.
@@ -866,7 +862,7 @@ mod tests {
     /// Set `NEUROSTRATA_NAMESPACE` for one test under the crate's env lock,
     /// restoring the previous value on drop.
     struct NamespaceEnvGuard {
-        _lock: tokio::sync::MutexGuard<'static, ()>,
+        _lock: std::sync::MutexGuard<'static, ()>,
         previous: Option<std::ffi::OsString>,
     }
 
@@ -880,7 +876,7 @@ mod tests {
     }
 
     fn namespace_env(value: Option<&str>) -> NamespaceEnvGuard {
-        let lock = crate::daemon::ENV_LOCK.blocking_lock();
+        let lock = crate::daemon::project_root_env_test_lock_blocking();
         let previous = std::env::var_os("NEUROSTRATA_NAMESPACE");
         match value {
             Some(value) => std::env::set_var("NEUROSTRATA_NAMESPACE", value),

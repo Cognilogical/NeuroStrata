@@ -61,6 +61,13 @@ pub struct MemoryPayload {
 
 /// One row of the task ledger as the executive port sees it: the task's id and
 /// its stored payload, without the surrounding vector or evidence paths.
+///
+/// Part of the documented executive-port surface (spec §3.2.2,
+/// `docs/features-api/agent-kernel-and-data-connectors.md`). Its only in-crate
+/// consumers today are the task-store round-trip tests, so the production bin
+/// sees it as unused; the port is kept because it is the kernel's task ledger
+/// contract, not test scaffolding.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskSummaryRow {
     pub id: String,
@@ -70,6 +77,13 @@ pub struct TaskSummaryRow {
 /// Read-side task ledger surface (spec §3.1). Separate from `VectorStore` so
 /// the central kernel's executive port can read tasks and count extractions
 /// without reaching into the concrete `LadybugStore`.
+///
+/// Part of the documented executive-port surface (spec §3.2.2,
+/// `docs/features-api/agent-kernel-and-data-connectors.md`). The bin has no
+/// production caller yet (the daemon exposes tasks through its task tools), and
+/// the task-store round-trip tests are the only consumers; the port stays
+/// because it is the kernel's task ledger contract, not test scaffolding.
+#[allow(dead_code)]
 #[async_trait]
 pub trait TaskStore: Send + Sync {
     /// Load one task row's payload by id, or `None` when it does not exist.
@@ -224,9 +238,9 @@ pub struct SearchEvidence {
 /// handler's access-count bump (server.rs). One definition, two callers,
 /// so they cannot drift.
 pub fn is_direct_match(evidence: &Option<Vec<SearchEvidence>>) -> bool {
-    evidence.as_ref().map_or(false, |evs| {
-        evs.iter().any(|e| e.kind == EvidenceKind::DirectMatch)
-    })
+    evidence
+        .as_ref()
+        .is_some_and(|evs| evs.iter().any(|e| e.kind == EvidenceKind::DirectMatch))
 }
 
 /// How the domain filter affected the search results.
@@ -254,6 +268,21 @@ pub struct DomainSearchOutcome {
     /// Set true when the FETCH_MULTIPLIER budget was exhausted and more
     /// candidates remain — callers must paginate to avoid losing matches.
     pub incomplete: bool,
+}
+
+/// The request one domain-filtered search carries. Borrowed so a caller keeps
+/// ownership of the vector and the domain keys, and grouped so the store port
+/// stays readable as it grows.
+#[derive(Debug)]
+pub struct DomainSearchRequest<'a> {
+    pub namespace: &'a str,
+    pub vector: Vec<f32>,
+    pub limit: usize,
+    pub include_tasks: bool,
+    pub include_archived: bool,
+    pub domains: &'a [String],
+    pub query_text: Option<&'a str>,
+    pub exact: bool,
 }
 
 /// The outcome of an in-house lexical search.
@@ -293,6 +322,20 @@ impl LexicalSearchOutcome {
             next_offset: 0,
         }
     }
+}
+
+/// The request one in-house lexical search carries. Borrowed so the caller
+/// keeps ownership of the query, the domain keys and the principal.
+#[derive(Debug)]
+pub struct LexicalSearchRequest<'a> {
+    pub namespace: &'a str,
+    pub query: &'a str,
+    pub limit: usize,
+    pub include_tasks: bool,
+    pub include_archived: bool,
+    pub domains: &'a [String],
+    pub principal: &'a str,
+    pub fuzzy_max_distance: usize,
 }
 
 /// What an attempt to move a memory between namespaces found.
@@ -487,6 +530,14 @@ pub trait VectorStore: Send + Sync + AsAny {
     /// Access store-specific intake capabilities without downcasting to a
     /// concrete type. Returns `None` for stores that do not support intake.
     fn as_intake_store(&self) -> Option<&dyn IntakeStore> {
+        None
+    }
+
+    /// The task-ledger port when this store implements one. Callers that need
+    /// task rows read them through this port instead of listing a namespace
+    /// and filtering by memory type themselves; `None` keeps a store without
+    /// a task ledger on its ordinary `list` path.
+    fn task_store(&self) -> Option<&dyn TaskStore> {
         None
     }
 
@@ -738,15 +789,6 @@ pub trait VectorStore: Send + Sync + AsAny {
         )
     }
 
-    /// Monotonic publication stamp of the pointer, `0` for a store without
-    /// versioning. Ingest reads the stamp returned by its own publication and
-    /// requires it again in rollback: a generation number can be restored by a
-    /// later publisher, so the number alone cannot distinguish that ABA replay
-    /// from the publication the rollback belongs to.
-    async fn publication_version(&self, _namespace: &str, _source_key: &str) -> Result<u64> {
-        Ok(0)
-    }
-
     /// Compare-and-swap on both the active generation and its publication
     /// version. `expected_version` of `0` means "no version constraint" for
     /// callers that only know the generation. Returns the displaced generation
@@ -925,6 +967,19 @@ pub trait VectorStore: Send + Sync + AsAny {
         self.list(namespace, None, None).await
     }
 
+    /// Bounded, deterministic candidate lookup for relocated/marked registry rows.
+    /// Production stores MUST override with a scoped bounded query; default errors
+    /// (no silent full-namespace fallback, no silent empty mask).
+    async fn list_marked_registry_rows(
+        &self,
+        _namespace: &str,
+        _limit: usize,
+    ) -> Result<Vec<SearchResult>> {
+        Err(anyhow::anyhow!(
+            "list_marked_registry_rows is not supported by this store"
+        ))
+    }
+
     /// Whether any row in one of `namespaces`, with one of `memory_types`, has
     /// stored metadata text that contains `needle`.
     ///
@@ -935,6 +990,7 @@ pub trait VectorStore: Send + Sync + AsAny {
     /// answer, never a promise that a listing returns the row. `None` means
     /// the store cannot answer without listing, and the caller must list; that
     /// is the default.
+    #[cfg(test)]
     async fn any_metadata_contains(
         &self,
         _namespaces: &[&str],
@@ -1036,19 +1092,23 @@ pub trait VectorStore: Send + Sync + AsAny {
 
     /// Search with an optional domain key set. The default implementation ignores
     /// the key set and reports `Vector`, so a store that cannot filter stays honest.
+    ///
+    /// The knobs are orthogonal and every caller names them; the concrete store
+    /// funnels them into one request struct. Same rationale as the documented
+    /// allow on `LadybugStore::search_tantivy_lexical_paged`.
+    #[allow(clippy::too_many_arguments)]
     async fn search_with_domain(
         &self,
-        namespace: &str,
-        vector: Vec<f32>,
-        limit: usize,
-        include_tasks: bool,
-        include_archived: bool,
-        _domains: &[String],
-        _query_text: Option<&str>,
-        _exact: bool,
+        request: DomainSearchRequest<'_>,
     ) -> Result<DomainSearchOutcome> {
         let results = self
-            .search(namespace, vector, limit, include_tasks, include_archived)
+            .search(
+                request.namespace,
+                request.vector,
+                request.limit,
+                request.include_tasks,
+                request.include_archived,
+            )
             .await?;
         Ok(DomainSearchOutcome {
             results,
@@ -1062,16 +1122,14 @@ pub trait VectorStore: Send + Sync + AsAny {
     /// The default implementation refuses instead of returning an empty list:
     /// a backend that cannot do lexical search must not look like a namespace
     /// with no matching memories.
+    ///
+    /// The knobs are orthogonal and every caller names them; the concrete store
+    /// funnels them into one request struct. Same rationale as the documented
+    /// allow on `LadybugStore::search_tantivy_lexical_paged`.
+    #[allow(clippy::too_many_arguments)]
     async fn search_lexical(
         &self,
-        _namespace: &str,
-        _query: &str,
-        _limit: usize,
-        _include_tasks: bool,
-        _include_archived: bool,
-        _domains: &[String],
-        _principal: &str,
-        _fuzzy_max_distance: usize,
+        _request: LexicalSearchRequest<'_>,
     ) -> Result<LexicalSearchOutcome> {
         anyhow::bail!("lexical-inhouse search is not supported by this store")
     }
@@ -1120,6 +1178,35 @@ pub trait VectorStore: Send + Sync + AsAny {
     }
 }
 
+/// The request one file-scoped graph read carries: which node to resolve and
+/// which rows to drop before the limit is applied.
+#[derive(Debug)]
+pub struct MemoriesForFileRequest<'a> {
+    pub namespace: &'a str,
+    pub source: Option<&'a str>,
+    pub path: &'a str,
+    pub symbol: Option<&'a str>,
+    pub include_ancestors: bool,
+    pub memory_types: &'a [String],
+    pub exclude_ids: &'a [String],
+    pub limit: usize,
+}
+
+/// The request one bounded graph traversal carries: seed, relation and type
+/// filters, page controls, and the cross-namespace boundary policy.
+#[derive(Debug)]
+pub struct RelatedRequest<'a> {
+    pub namespace: &'a str,
+    pub seed: &'a str,
+    pub relations: &'a [String],
+    pub direction: RelatedDirection,
+    pub max_hops: usize,
+    pub memory_types: &'a [String],
+    pub limit: usize,
+    pub cursor: Option<&'a RelatedCursor>,
+    pub cross_namespace: &'a crate::graph_read::traversal::CrossNamespacePolicy,
+}
+
 /// Graph-read capability, exposed beside `VectorStore` rather than folded into
 /// it (spec §4.6): file nodes carry a zero vector, so any backend that only
 /// knows vector search cannot answer these and must say so. A backend that
@@ -1138,16 +1225,14 @@ pub trait GraphRead: Send + Sync {
     /// `MAX_LIMIT` by the implementation. `exclude_ids` names memory ids to
     /// drop, and is applied *before* `limit` so an excluded hit never crowds
     /// out a live one.
+    ///
+    /// The knobs are orthogonal and every caller names them; the concrete store
+    /// funnels them into one request struct. Same rationale as the documented
+    /// allow on `LadybugStore::search_tantivy_lexical_paged`.
+    #[allow(clippy::too_many_arguments)]
     async fn memories_for_file(
         &self,
-        namespace: &str,
-        source: Option<&str>,
-        path: &str,
-        symbol: Option<&str>,
-        include_ancestors: bool,
-        memory_types: &[String],
-        exclude_ids: &[String],
-        limit: usize,
+        request: MemoriesForFileRequest<'_>,
     ) -> Result<Vec<MemoryHit>>;
 
     /// Bounded 1–2 hop traversal from a seed node (spec §4.2). `relations`
@@ -1159,18 +1244,7 @@ pub trait GraphRead: Send + Sync {
     /// the boundary policy: same-namespace hops are always allowed, and a
     /// cross-namespace hop requires an explicit opt-in (plus an optional
     /// target allowlist).
-    async fn related(
-        &self,
-        namespace: &str,
-        seed: &str,
-        relations: &[String],
-        direction: RelatedDirection,
-        max_hops: usize,
-        memory_types: &[String],
-        limit: usize,
-        cursor: Option<&RelatedCursor>,
-        cross_namespace: &crate::graph_read::traversal::CrossNamespacePolicy,
-    ) -> Result<RelatedResult>;
+    async fn related(&self, request: RelatedRequest<'_>) -> Result<RelatedResult>;
 }
 
 /// Trait for durable task intake ledger operations (PQTH).
@@ -1435,7 +1509,7 @@ mod tests {
     #[test]
     fn memory_vocabulary_v7_parses_and_has_exact_relations() {
         let v = memory_vocabulary();
-        assert_eq!(v["vocabulary_version"], 11);
+        assert_eq!(v["vocabulary_version"], 12);
         let rels = v["relations"].as_object().unwrap();
         assert!(rels.contains_key("GOVERNS"));
         assert!(rels.contains_key("CONTAINS"));

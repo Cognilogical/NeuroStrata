@@ -1009,11 +1009,12 @@ fn strip_installer_env_prefix(mut command: &str) -> &str {
 /// quotes in `sh`, one in PowerShell), so every full reading is returned and
 /// the caller checks each. A command that runs anything after the runner is
 /// a user's own and is not claimed.
+type LiteralParser = fn(&str) -> Option<(String, &str)>;
+
 fn hook_command_runners(command: &str) -> Vec<String> {
     let Some(quoted) = strip_installer_env_prefix(command).strip_prefix("node ") else {
         return Vec::new();
     };
-    type LiteralParser = fn(&str) -> Option<(String, &str)>;
     let parsers: [LiteralParser; 2] = [posix_literal_value, powershell_literal_value];
     let mut paths: Vec<String> = Vec::new();
     for parse in parsers {
@@ -3369,8 +3370,8 @@ mod tests {
     /// Holds the crate's env lock with `NEUROSTRATA_NAMESPACE` unset, so a
     /// test asserting a config, ledger or folder-name answer cannot see
     /// another test's value.
-    fn no_namespace_env() -> tokio::sync::MutexGuard<'static, ()> {
-        let guard = crate::daemon::ENV_LOCK.blocking_lock();
+    fn no_namespace_env() -> std::sync::MutexGuard<'static, ()> {
+        let guard = crate::daemon::project_root_env_test_lock_blocking();
         std::env::remove_var("NEUROSTRATA_NAMESPACE");
         guard
     }
@@ -6305,14 +6306,15 @@ export default {};
     fn installed_runner_replies_in_the_shape_of_the_event() {
         let ran = json!({ "ran": "handleHookEvent" });
         let empty = json!({});
-        type RunnerCase<'a> = (
+        type HookCase<'a> = (
             Option<&'a str>,
             Option<&'a str>,
             &'a [&'a str],
             &'a Value,
             i32,
         );
-        let cases: [RunnerCase; 16] = [
+        type DenyCase<'a> = (Option<&'a str>, Option<&'a str>, &'a [&'a str], Value);
+        let cases: [HookCase<'_>; 16] = [
             (None, Some("postToolUse"), &[], &empty, 0),
             (None, Some("postToolUse"), &["HANDLERS"], &ran, 0),
             (None, Some("postToolUse"), &["HANDLERS", "THROW"], &empty, 0),
@@ -6373,8 +6375,7 @@ export default {};
             "permissionDecision": "deny",
             "permissionDecisionReason": "Error: boom"
         }});
-        type DenyCase<'a> = (Option<&'a str>, Option<&'a str>, &'a [&'a str], Value);
-        let denies: [DenyCase; 4] = [
+        let denies: [DenyCase<'_>; 4] = [
             (
                 None,
                 Some("preToolUse"),

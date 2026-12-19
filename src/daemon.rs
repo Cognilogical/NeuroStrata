@@ -272,8 +272,17 @@ pub(crate) fn credential_file_test_lock() -> std::sync::MutexGuard<'static, ()> 
 pub(crate) use crate::rebac::ENV_LOCK;
 
 #[cfg(test)]
-pub(crate) async fn project_root_env_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
-    ENV_LOCK.lock().await
+pub(crate) fn project_root_env_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn project_root_env_test_lock_blocking() -> std::sync::MutexGuard<'static, ()> {
+    ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Constant-time equality for credential comparison: a wrong token must
@@ -449,7 +458,7 @@ async fn auth_middleware(
                 return forbidden(
                     "forbidden -- this route also requires the operator token \
                      (X-NeuroStrata-Operator; see operator.token in the config directory)",
-                )
+                );
             }
         }
     }
@@ -851,7 +860,7 @@ fn event_outbox_dir() -> Result<PathBuf, String> {
                     return Err(format!(
                         "cannot inspect outbox directory {}: {err}",
                         dir.display()
-                    ))
+                    ));
                 }
             }
             Ok(dir)
@@ -1063,7 +1072,7 @@ fn resolve_caller_path(raw: &Path) -> Result<PathBuf, String> {
                      on this machine, or its non-existent remainder is not plain \
                      relative components",
                     raw.display()
-                ))
+                ));
             }
         }
     }
@@ -1606,6 +1615,7 @@ pub(crate) async fn start_daemon_on(
         .route("/diff-tour", post(handle_http_diff_tour))
         .route("/insights", post(handle_http_insights))
         .route("/taxonomy", post(handle_http_taxonomy))
+        .route("/ontology-catalog", post(handle_http_ontology_catalog))
         .route("/data-connector", post(handle_http_data_connector))
         .route("/vault-sync", post(handle_http_vault_sync))
         .route("/shutdown", post(handle_shutdown))
@@ -1704,9 +1714,15 @@ pub(crate) async fn start_daemon_on(
                     // refuse the quiet moment for a while, and a warning per
                     // attempt would bury the log without adding anything.
                     if failures == 1 {
-                        eprintln!("WARNING: checkpoint failed, so recent writes stay in the log until one succeeds. Retrying: {}", e);
+                        eprintln!(
+                            "WARNING: checkpoint failed, so recent writes stay in the log until one succeeds. Retrying: {}",
+                            e
+                        );
                     } else if failures % 10 == 0 {
-                        eprintln!("WARNING: {} checkpoints in a row have failed -- everything written since the last success would be lost to a hard kill: {}", failures, e);
+                        eprintln!(
+                            "WARNING: {} checkpoints in a row have failed -- everything written since the last success would be lost to a hard kill: {}",
+                            failures, e
+                        );
                     }
                     wait = checkpoint_backoff(failures);
                 }
@@ -1744,7 +1760,9 @@ pub(crate) async fn start_daemon_on(
     // had rebuilt or relinked it. The periodic checkpoint keeps running
     // meanwhile, and is stopped only once the walk is done.
     if !ingests.wait_idle(ingest_wait_budget(cause)).await {
-        eprintln!("WARNING: an ingest was still running when the daemon had to stop, so its namespace may be only partly rebuilt. Ingest it again.");
+        eprintln!(
+            "WARNING: an ingest was still running when the daemon had to stop, so its namespace may be only partly rebuilt. Ingest it again."
+        );
     }
 
     let _ = stop_periodic.send(true);
@@ -2169,7 +2187,7 @@ async fn handle_cli_read(
                     "unknown read op '{}': expected 'namespaces', 'list' or 'project_root'",
                     other
                 ),
-            ))
+            ));
         }
     };
     Ok(value.to_string())
@@ -2230,7 +2248,7 @@ async fn cli_root_value(
                             "{} holds no project marker for '{ns}'; write the marker first (`neurostrata-mcp root set` or `hooks install`)",
                             marked.display()
                         ),
-                    ))
+                    ));
                 }
             }
             let ok = crate::registry::set_project_root(store, Some(emb), &ns, root).await;
@@ -2591,15 +2609,13 @@ async fn handle_mcp(
         let principal = request_authenticated_principal(&headers);
         let response = crate::server::process_mcp_request_with_watch_and_principal(
             rpc_req,
-            crate::server::McpRequestDeps {
-                emb: state.embedder.clone(),
-                store: state.vector_store.clone(),
-                ingests: state.ingests.clone(),
-                deduplication_checker: state.deduplication_checker.clone(),
-                bus: state.bus.clone(),
-                watch: Some(state.watch.clone()),
-                delivered: state.delivered.clone(),
-            },
+            state.embedder.clone(),
+            state.vector_store.clone(),
+            state.ingests.clone(),
+            state.deduplication_checker.clone(),
+            state.bus.clone(),
+            Some(state.watch.clone()),
+            state.delivered.clone(),
             principal,
         )
         .await;
@@ -3213,7 +3229,10 @@ async fn handle_http_session_event(
         .as_deref()
         .filter(|ns| crate::server::check_namespace_arg(ns).is_ok())
     {
-        crate::task::session_events::begin_recall_epoch(&event, namespace, &state.delivered);
+        // As the caller, like a tool call: both must reach the same scope.
+        crate::server::as_principal(&principal, || {
+            crate::task::session_events::begin_recall_epoch(&event, namespace, &state.delivered)
+        });
     }
     // A session the plugin does not report on (a child, another folder):
     // its recall epoch starts over and nothing else is applied.
@@ -3246,6 +3265,24 @@ async fn handle_http_taxonomy(
         state.embedder.clone(),
         state.vector_store.clone(),
         Some(state.bus.clone()),
+    )
+    .await;
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+}
+
+async fn handle_http_ontology_catalog(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<serde_json::Value>,
+) -> impl axum::response::IntoResponse {
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::handlers::ontology_catalog::handle_ontology_catalog_with_principal(
+        &req,
+        &principal,
+        state.vector_store.clone(),
     )
     .await;
     (
@@ -3386,25 +3423,12 @@ mod tests {
     #[test]
     fn request_authenticated_principal_header_rules() {
         use axum::http::{HeaderMap, HeaderValue};
-        let _guard = ENV_LOCK.blocking_lock();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         // Restores on drop, so a panicking assertion cannot leak a privileged
         // principal into every later test in this process.
-        struct EnvRestore(&'static str, Option<String>);
-        impl Drop for EnvRestore {
-            fn drop(&mut self) {
-                match &self.1 {
-                    Some(v) => std::env::set_var(self.0, v),
-                    None => std::env::remove_var(self.0),
-                }
-            }
-        }
-
-        let prev_principal = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
-        let prev_strict = std::env::var("NEUROSTRATA_STRICT_REBAC").ok();
-        let _principal_restore = EnvRestore("NEUROSTRATA_PRINCIPAL", prev_principal);
-        let _strict_restore = EnvRestore("NEUROSTRATA_STRICT_REBAC", prev_strict);
-        std::env::remove_var("NEUROSTRATA_STRICT_REBAC");
+        let mut principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
 
         fn headers(value: Option<&'static str>) -> HeaderMap {
             let mut headers = HeaderMap::new();
@@ -3414,7 +3438,6 @@ mod tests {
             headers
         }
 
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
         assert_eq!(
             super::request_authenticated_principal(&headers(Some("eve"))),
             "eve",
@@ -3430,7 +3453,7 @@ mod tests {
             "admin"
         );
 
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "alice");
+        principal.update("alice");
         assert_eq!(
             super::request_authenticated_principal(&headers(Some("admin"))),
             "alice",
@@ -3449,7 +3472,7 @@ mod tests {
         // admin-authenticated base may delegate it, and a non-admin base that
         // sends a session id stays itself. The event body's session_id never
         // participates in this decision.
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "anonymous");
+        principal.update("anonymous");
         assert_eq!(
             super::request_authenticated_principal(&headers(Some("ses-victim"))),
             "anonymous",
@@ -3457,13 +3480,13 @@ mod tests {
         );
         // A second non-admin base: delegation is admin-only, not
         // "everything except anonymous".
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "owner");
+        principal.update("owner");
         assert_eq!(
             super::request_authenticated_principal(&headers(Some("ses-victim"))),
             "owner",
             "a non-admin owner base cannot name a session principal via the header"
         );
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
+        principal.update("admin");
         assert_eq!(
             super::request_authenticated_principal(&headers(Some("ses-victim"))),
             "ses-victim",
@@ -4059,16 +4082,19 @@ mod tests {
     /// branches are contract: env wins, and only an unset env falls back.
     #[test]
     fn project_root_comes_from_the_env_and_falls_back_to_the_cwd() {
-        let _guard = ENV_LOCK.blocking_lock();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let configured = scratch_root("root-env");
-        std::env::set_var(PROJECT_ROOT_ENV, &configured);
+        let mut root_env = crate::rebac::tests::EnvGuard::set(
+            PROJECT_ROOT_ENV,
+            configured.to_str().expect("utf-8 scratch root"),
+        );
         assert_eq!(
             resolve_project_root(),
             configured,
             "the env var names the served project even though the process sits elsewhere"
         );
 
-        std::env::remove_var(PROJECT_ROOT_ENV);
+        root_env.clear();
         assert_eq!(
             resolve_project_root(),
             std::env::current_dir().unwrap(),
@@ -4180,7 +4206,7 @@ mod tests {
     #[tokio::test]
     async fn the_daemon_anchors_its_pointer_echo_at_the_env_project_root() {
         const DIMENSIONS: usize = 8;
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fn echoed(root: &std::path::Path) -> Option<String> {
             std::fs::read_to_string(
                 root.join(".NeuroStrata")
@@ -4203,7 +4229,10 @@ mod tests {
 
         let store = Arc::new(RecordingStore::default());
         let root_a = scratch_root("anchor-a");
-        std::env::set_var(PROJECT_ROOT_ENV, &root_a);
+        let mut root_env = crate::rebac::tests::EnvGuard::set(
+            PROJECT_ROOT_ENV,
+            root_a.to_str().expect("utf-8 scratch root"),
+        );
 
         let bus = daemon_bus(store.clone(), DIMENSIONS);
         bus.emit(
@@ -4231,7 +4260,7 @@ mod tests {
         // Re-point the env var: a bus built afterwards follows, and the
         // root that stopped being configured sees nothing new.
         let root_b = scratch_root("anchor-b");
-        std::env::set_var(PROJECT_ROOT_ENV, &root_b);
+        root_env.update(root_b.to_str().expect("utf-8 scratch root"));
 
         let bus = daemon_bus(store.clone(), DIMENSIONS);
         bus.emit(
@@ -4253,7 +4282,7 @@ mod tests {
             !echoed(&root_a).unwrap().contains("c2-b"),
             "the old root never sees pulses emitted after it stopped being configured"
         );
-        std::env::remove_var(PROJECT_ROOT_ENV);
+        root_env.clear();
         assert!(
             std::env::var_os(PROJECT_ROOT_ENV).is_none(),
             "the var is restored to unset so no later test observes this root"
@@ -4267,16 +4296,19 @@ mod tests {
     /// leaked value would trip the last.
     #[test]
     fn the_env_lock_makes_repeated_mutation_deterministic() {
-        let _guard = ENV_LOCK.blocking_lock();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for tag in ["pass-one", "pass-two"] {
             let root = scratch_root(tag);
-            std::env::set_var(PROJECT_ROOT_ENV, &root);
+            let mut root_env = crate::rebac::tests::EnvGuard::set(
+                PROJECT_ROOT_ENV,
+                root.to_str().expect("utf-8 scratch root"),
+            );
             assert_eq!(
                 resolve_project_root(),
                 root,
                 "{tag}: the root resolved is the one this test just set, with no interference"
             );
-            std::env::remove_var(PROJECT_ROOT_ENV);
+            root_env.clear();
             assert!(
                 std::env::var_os(PROJECT_ROOT_ENV).is_none(),
                 "{tag}: the var is cleared at the end of every pass"
@@ -5027,7 +5059,10 @@ mod tests {
         std::sync::MutexGuard<'static, ()>,
     ) {
         let credential_guard = credential_file_test_lock();
-        std::env::set_var(PROJECT_ROOT_ENV, root);
+        let mut root_env = crate::rebac::tests::EnvGuard::set(
+            PROJECT_ROOT_ENV,
+            root.to_str().expect("utf-8 scratch root"),
+        );
         let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = probe.local_addr().unwrap().to_string();
         drop(probe);
@@ -5040,7 +5075,7 @@ mod tests {
         let base = format!("http://{addr}");
         let bare = reqwest::Client::new();
         wait_for_serving(&bare, &addr).await;
-        std::env::remove_var(PROJECT_ROOT_ENV);
+        root_env.clear();
         let token_dir = token_config_dir();
         let token = std::fs::read_to_string(token_dir.join("daemon.token"))
             .expect("the daemon created its token file before serving");
@@ -5092,7 +5127,7 @@ mod tests {
     /// detected without any environment variable.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_daemon_does_not_install_plugins_into_its_root() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = scratch_root("no-plugin-install");
         std::fs::create_dir_all(root.join(".claude")).unwrap();
         let (base, client, daemon, _credential_guard) = spawn_daemon_serving(&root).await;
@@ -5116,7 +5151,7 @@ mod tests {
     /// handler consumes `req.dir` verbatim.)
     #[tokio::test(flavor = "multi_thread")]
     async fn backup_to_path_outside_root_is_refused() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = scratch_root("t2r-backup-root");
         std::fs::create_dir_all(&root).unwrap();
         let outside = scratch_root("t2r-backup-outside");
@@ -5151,7 +5186,7 @@ mod tests {
     /// the answer names the resolved destination, not the caller's spelling.
     #[tokio::test(flavor = "multi_thread")]
     async fn backup_inside_root_succeeds() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = scratch_root("t2r-backup-inside-root");
         std::fs::create_dir_all(&root).unwrap();
         let (base, client, daemon, _credential_guard) = spawn_daemon_serving(&root).await;
@@ -5187,7 +5222,7 @@ mod tests {
     /// canonicalized path, never the spelling.
     #[tokio::test(flavor = "multi_thread")]
     async fn backup_destination_spelled_with_dotdot_is_refused() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = scratch_root("t2r-dotdot-root");
         std::fs::create_dir_all(&root).unwrap();
         let outside = scratch_root("t2r-dotdot-outside");
@@ -5226,7 +5261,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn symlinked_backup_destination_is_refused() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = scratch_root("t2r-backup-link-root");
         std::fs::create_dir_all(&root).unwrap();
         let outside = scratch_root("t2r-backup-link-target");
@@ -5253,7 +5288,7 @@ mod tests {
     /// it at all.
     #[tokio::test(flavor = "multi_thread")]
     async fn ingest_outside_root_is_refused() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = scratch_root("t2r-ingest-root");
         std::fs::create_dir_all(&root).unwrap();
         let outside = scratch_tree("t2r-ingest-outside");
@@ -5289,7 +5324,7 @@ mod tests {
     /// exactly as before the policy existed.
     #[tokio::test(flavor = "multi_thread")]
     async fn ingest_inside_root_succeeds() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = scratch_root("t2r-ingest-inside-root");
         let tree = root.join("tree");
         std::fs::create_dir_all(&tree).unwrap();
@@ -5320,7 +5355,7 @@ mod tests {
     /// is refused before any write, and no file appears.
     #[tokio::test(flavor = "multi_thread")]
     async fn export_graph_outside_target_is_refused_and_writes_nothing() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = scratch_root("t2r-export-root");
         std::fs::create_dir_all(&root).unwrap();
         let outside = scratch_root("t2r-export-outside");
@@ -5357,7 +5392,7 @@ mod tests {
     /// answer names the resolved target, not the caller's spelling.
     #[tokio::test(flavor = "multi_thread")]
     async fn export_graph_inside_root_succeeds() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = scratch_root("t2r-export-inside-root");
         std::fs::create_dir_all(&root).unwrap();
         let target = dunce::canonicalize(&root).unwrap().join("graph.json");
@@ -5394,7 +5429,7 @@ mod tests {
     /// refused before the import reads a byte of it.
     #[tokio::test(flavor = "multi_thread")]
     async fn tasks_import_outside_root_is_refused() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = scratch_root("t2r-import-root");
         std::fs::create_dir_all(&root).unwrap();
         let outside = scratch_root("t2r-import-outside");
@@ -5623,14 +5658,20 @@ mod tests {
     /// leaves another session alone; a case variant of the stored namespace
     /// reaches the same scope.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // current-thread runtime; no task here re-takes it
     async fn a_session_event_resets_the_ledger_file_touch_reads() {
         use crate::context::delivered::{EpochStart, SessionScope};
         use axum::response::IntoResponse;
         let root = scratch_root("session-event-ledger");
         std::fs::create_dir_all(&root).unwrap();
         let state = caller_path_state(&root, vec![]).await;
-        // As file_touch_plan builds it for memories stored under "NS".
-        let scope = |session: &str, agent: Option<&str>| SessionScope::new("NS", session, agent);
+        // As file_touch_plan builds it for memories stored under "NS", in a
+        // request without a principal header.
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let caller = request_authenticated_principal(&axum::http::HeaderMap::new());
+        let scope = |session: &str, agent: Option<&str>| {
+            crate::server::as_principal(&caller, || SessionScope::new("NS", session, agent))
+        };
         let key = vec!["m1#abc".to_string()];
         for s in [
             scope("s1", None),
@@ -5673,6 +5714,201 @@ mod tests {
         assert!(!state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
     }
 
+    /// One client's two routes into the ledger, over a real store with one
+    /// rule on `src/a.rs`, in a daemon whose base principal is `admin`, which
+    /// accepts the principal the header names. `who: None` sends no header.
+    struct LedgerRoutes {
+        state: AppState,
+        _base: crate::test_support::BasePrincipal,
+    }
+
+    impl LedgerRoutes {
+        async fn new(tag: &str) -> Self {
+            let root = scratch_root(tag);
+            std::fs::create_dir_all(&root).unwrap();
+            let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+                crate::store::LadybugStore::for_testing(root.join("db"), 8)
+                    .expect("open the store"),
+            );
+            store.init("ns").await.expect("init the namespace");
+            let rule = crate::traits::MemoryPayload {
+                content: "rule a".to_string(),
+                user_id: "test".to_string(),
+                memory_type: "rule".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: serde_json::json!({"governs": ["src/a.rs"]}),
+            };
+            store
+                .upsert("ns", "rule:a", vec![0.1; 8], rule)
+                .await
+                .expect("seed the rule");
+            let state = state_with_store(&root, vec![], store).await;
+            Self {
+                state,
+                _base: crate::test_support::base_principal("admin"),
+            }
+        }
+
+        fn headers(who: Option<&'static str>) -> axum::http::HeaderMap {
+            let mut headers = axum::http::HeaderMap::new();
+            if let Some(who) = who {
+                headers.insert(
+                    "x-neurostrata-principal",
+                    axum::http::HeaderValue::from_static(who),
+                );
+            }
+            headers
+        }
+
+        /// A start of session `s1` for `reason`, over POST /session/event.
+        async fn report(&self, who: Option<&'static str>, reason: &str) {
+            let event = serde_json::json!({
+                "namespace": "ns", "session_id": "s1", "folder": "/elsewhere",
+                "kind": "start", "reason": reason, "recall_only": true
+            });
+            let _ = handle_http_session_event(
+                State(self.state.clone()),
+                Self::headers(who),
+                Json(event),
+            )
+            .await;
+        }
+
+        /// An end of session `s1`, over POST /session/event.
+        async fn end(&self, who: Option<&'static str>) {
+            let event = serde_json::json!({
+                "namespace": "ns", "session_id": "s1", "folder": "/elsewhere",
+                "kind": "end", "recall_only": true
+            });
+            let _ = handle_http_session_event(
+                State(self.state.clone()),
+                Self::headers(who),
+                Json(event),
+            )
+            .await;
+        }
+
+        /// The ids one file touch of session `s1` sends, over POST /mcp.
+        async fn touch(&self, who: Option<&'static str>) -> Vec<String> {
+            let call = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": "neurostrata_context_plan", "arguments": {
+                        "namespace": "ns", "trigger": "file_touch",
+                        "files": ["src/a.rs"], "session_id": "s1"
+                    }
+                }
+            });
+            let reply = handle_mcp(State(self.state.clone()), Self::headers(who), Json(call)).await;
+            let body = axum::body::to_bytes(reply.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let text = reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("a tool reply: {reply}"));
+            let plan: serde_json::Value = serde_json::from_str(text).unwrap();
+            plan["files"][0]["memories"]
+                .as_array()
+                .unwrap_or_else(|| panic!("the file's memories: {plan}"))
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().to_string())
+                .collect()
+        }
+    }
+
+    /// One principal's calls and reports share what a session received, and
+    /// another named principal's calls with the same session id neither use
+    /// it nor change it.
+    #[tokio::test]
+    async fn a_session_id_is_shared_by_both_routes_of_one_principal_only() {
+        let routes = LedgerRoutes::new("ledger-per-principal").await;
+        let (alice, bob) = (Some("alice"), Some("bob"));
+        routes.report(alice, "startup").await;
+        assert_eq!(routes.touch(alice).await, ["rule:a"], "first touch");
+        assert!(routes.touch(alice).await.is_empty(), "alice has it");
+        assert_eq!(routes.touch(bob).await, ["rule:a"], "bob never got it");
+        assert!(routes.touch(bob).await.is_empty(), "bob has it");
+
+        routes.report(bob, "clear").await;
+        assert!(routes.touch(alice).await.is_empty(), "alice did not clear");
+        assert_eq!(routes.touch(bob).await, ["rule:a"], "bob's clear was used");
+
+        routes.report(alice, "clear").await;
+        assert_eq!(
+            routes.touch(alice).await,
+            ["rule:a"],
+            "alice's clear was used"
+        );
+    }
+
+    /// A client that sends the principal header on only one of its two
+    /// routes still gets its memories again after a clear; a resume keeps
+    /// them.
+    #[tokio::test]
+    async fn a_clear_reaches_file_touch_when_only_one_route_names_a_principal() {
+        let alice = Some("alice");
+        for (tag, calls, reports) in [
+            ("ledger-header-on-calls", alice, None),
+            ("ledger-header-on-reports", None, alice),
+        ] {
+            let routes = LedgerRoutes::new(tag).await;
+            routes.report(reports, "startup").await;
+            assert_eq!(routes.touch(calls).await, ["rule:a"], "{tag}: first touch");
+            routes.report(reports, "resume").await;
+            assert!(routes.touch(calls).await.is_empty(), "{tag}: a resume");
+            routes.report(reports, "clear").await;
+            assert_eq!(routes.touch(calls).await, ["rule:a"], "{tag}: a clear");
+        }
+    }
+
+    /// Ending through either route stops suppression on the other. Resume
+    /// revives only its reporting route, so a mixed-header client safely gets
+    /// the memories again until it reports Resume on the other route too.
+    #[tokio::test]
+    async fn a_resume_revives_only_its_reporting_route_after_an_end() {
+        let alice = Some("alice");
+        for (tag, calls, reports) in [
+            ("ledger-end-header-on-calls", alice, None),
+            ("ledger-end-header-on-reports", None, alice),
+            ("ledger-resume-same-route", alice, alice),
+        ] {
+            let routes = LedgerRoutes::new(tag).await;
+            routes.report(reports, "startup").await;
+            assert_eq!(routes.touch(calls).await, ["rule:a"], "{tag}: first touch");
+            routes.end(reports).await;
+            assert_eq!(routes.touch(calls).await, ["rule:a"], "{tag}: after end");
+            routes.report(reports, "resume").await;
+            if calls == reports {
+                assert!(routes.touch(calls).await.is_empty(), "{tag}: resumed set");
+            } else {
+                assert_eq!(
+                    routes.touch(calls).await,
+                    ["rule:a"],
+                    "{tag}: the unreported route stayed ended"
+                );
+                routes.report(calls, "resume").await;
+                assert!(
+                    routes.touch(calls).await.is_empty(),
+                    "{tag}: both routes resumed"
+                );
+            }
+        }
+
+        let routes = LedgerRoutes::new("ledger-end-named-isolation").await;
+        let bob = Some("bob");
+        routes.report(alice, "startup").await;
+        routes.report(bob, "startup").await;
+        assert_eq!(routes.touch(alice).await, ["rule:a"], "alice's first touch");
+        assert_eq!(routes.touch(bob).await, ["rule:a"], "bob's first touch");
+        assert!(routes.touch(alice).await.is_empty(), "alice has it");
+        assert!(routes.touch(bob).await.is_empty(), "bob has it");
+        routes.end(alice).await;
+        assert_eq!(routes.touch(alice).await, ["rule:a"], "alice ended");
+        assert!(routes.touch(bob).await.is_empty(), "bob stays live");
+    }
+
     /// #766 P2-2: the route derives the principal from the transport only.
     /// The body names a session that holds a live claim, but the caller is
     /// anonymous with no session-file evidence: if the handler read the
@@ -5682,18 +5918,8 @@ mod tests {
     async fn session_event_route_ignores_body_session_id_for_the_principal() {
         use axum::response::IntoResponse;
 
-        let _guard = ENV_LOCK.lock().await;
-        struct EnvRestore(Option<String>);
-        impl Drop for EnvRestore {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
-                    None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
-                }
-            }
-        }
-        let _restore = EnvRestore(std::env::var("NEUROSTRATA_PRINCIPAL").ok());
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "anonymous");
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "anonymous");
 
         let root = scratch_root("session-event-body-principal");
         std::fs::create_dir_all(&root).unwrap();
@@ -5924,7 +6150,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn daemon_action_route_matches_mcp_and_cli_parses_every_subcommand() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _credential_guard = credential_file_test_lock();
         let root = scratch_root("daemon-action-parity");
         std::fs::create_dir_all(&root).unwrap();
@@ -5932,7 +6158,10 @@ mod tests {
         let lb_store = Arc::new(
             crate::store::LadybugStore::for_testing(&db_dir, 8).expect("open LadybugStore"),
         );
-        std::env::set_var(PROJECT_ROOT_ENV, &root);
+        let mut root_env = crate::rebac::tests::EnvGuard::set(
+            PROJECT_ROOT_ENV,
+            root.to_str().expect("utf-8 scratch root"),
+        );
         let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = probe.local_addr().unwrap().to_string();
         drop(probe);
@@ -5945,7 +6174,7 @@ mod tests {
         let base = format!("http://{addr}");
         let bare = reqwest::Client::new();
         wait_for_serving(&bare, &addr).await;
-        std::env::remove_var(PROJECT_ROOT_ENV);
+        root_env.clear();
         let token_dir = token_config_dir();
         let token = std::fs::read_to_string(token_dir.join("daemon.token")).unwrap();
         let operator = std::fs::read_to_string(token_dir.join("operator.token")).unwrap();

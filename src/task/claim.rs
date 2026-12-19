@@ -153,7 +153,7 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
                             || task.get("status").and_then(Value::as_str)
                                 != Some("in_progress")) =>
                 {
-                    return Some(claim)
+                    return Some(claim);
                 }
                 // Another session (or the same one, as above) claimed through
                 // the fields: it holds the task by main's rules, and the

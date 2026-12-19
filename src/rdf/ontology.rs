@@ -34,6 +34,9 @@ pub struct DomainEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ShaclShapeDef {
     pub shape_iri: String,
+    /// The ontology source that defined this shape. Kept on the definition so
+    /// a later source can warn with both ids when it takes precedence.
+    pub source_id: String,
     pub target_class: Option<String>,
     pub property_constraints: Vec<(String, Option<String>)>,
     pub min_counts: BTreeMap<String, u32>,
@@ -1439,63 +1442,247 @@ impl OntologyIndex {
         result
     }
 
+    #[cfg(test)]
     pub fn load_shacl_shapes(&mut self, ttl: &str) -> anyhow::Result<usize> {
         self.shapes_ttl = Some(ttl.to_string());
         let extracted =
             extract_shacl_shapes(ttl).map_err(|e| anyhow::anyhow!("load_shacl_shapes: {}", e))?;
-        let mut total = 0usize;
-
+        let total = extracted.len();
         for shape in extracted {
-            let mut min_counts = BTreeMap::new();
-            let mut max_counts = BTreeMap::new();
-            let mut datatypes = BTreeMap::new();
-            let mut node_kinds = BTreeMap::new();
-            let mut in_values = BTreeMap::new();
-            let mut messages = BTreeMap::new();
-            let mut property_constraints = Vec::new();
-
-            for prop in &shape.property_constraints {
-                let path = prop.path.clone();
-                property_constraints.push((path.clone(), None));
-                min_counts.insert(path.clone(), prop.min_count.unwrap_or(0).max(0) as u32);
-                max_counts.insert(
-                    path.clone(),
-                    prop.max_count.unwrap_or(u32::MAX as i64).max(0) as u32,
-                );
-                if let Some(dt) = &prop.datatype {
-                    datatypes.insert(path.clone(), dt.clone());
-                }
-                if let Some(nk) = &prop.node_kind {
-                    node_kinds.insert(path.clone(), nk.clone());
-                }
-                if !prop.in_values.is_empty() {
-                    in_values.insert(path.clone(), prop.in_values.clone());
-                }
-                if let Some(msg) = &prop.message {
-                    messages.insert(path.clone(), msg.clone());
-                }
-            }
-
-            self.shacl_shapes.push(ShaclShapeDef {
-                shape_iri: shape.shape_iri,
-                target_class: shape.target_class,
-                property_constraints,
-                min_counts,
-                max_counts,
-                datatypes,
-                in_values,
-                node_kinds,
-                messages,
-            });
-            total += 1;
+            self.shacl_shapes
+                .push(shacl_def_from_extracted(shape, "direct"));
         }
-
         Ok(total)
+    }
+
+    /// Merge one SHACL source into the shape set with source precedence: a
+    /// shape IRI already present is replaced by this source, and the RDF graph
+    /// behind `shapes_ttl` drops the superseded shape's triples (including its
+    /// blank-node property shapes) before the new triples are added.
+    pub fn merge_shacl_document(&mut self, ttl: &str, source_id: &str) -> anyhow::Result<usize> {
+        let extracted =
+            extract_shacl_shapes(ttl).map_err(|e| anyhow::anyhow!("merge_shacl_document: {e}"))?;
+        let incoming_defs: Vec<ShaclShapeDef> = extracted
+            .into_iter()
+            .map(|shape| shacl_def_from_extracted(shape, source_id))
+            .collect();
+        let loaded = incoming_defs.len();
+
+        let incoming_triples = parse_turtle_triples(ttl)
+            .map_err(|e| anyhow::anyhow!("merge_shacl_document: turtle parse: {e}"))?;
+        let mut graph = match &self.shapes_ttl {
+            Some(existing) => parse_turtle_triples(existing)
+                .map_err(|e| anyhow::anyhow!("merge_shacl_document: existing shapes: {e}"))?,
+            None => Vec::new(),
+        };
+        let roots: BTreeSet<String> = incoming_defs
+            .iter()
+            .map(|shape| shape.shape_iri.clone())
+            .collect();
+        let superseded = shape_subject_closure(&graph, &roots);
+        graph.retain(|triple| !superseded.contains(&subject_key(&triple.subject)));
+        graph.extend(incoming_triples);
+        self.shapes_ttl = Some(
+            triples_to_turtle(&graph)
+                .map_err(|e| anyhow::anyhow!("merge_shacl_document: serialize: {e}"))?,
+        );
+
+        for shape in incoming_defs {
+            if let Some(pos) = self
+                .shacl_shapes
+                .iter()
+                .position(|existing| existing.shape_iri == shape.shape_iri)
+            {
+                let previous_source = self.shacl_shapes[pos].source_id.clone();
+                tracing::warn!(
+                    "ontology shape '{}' from source '{}' overrides the shape from source '{}'",
+                    shape.shape_iri,
+                    source_id,
+                    previous_source
+                );
+                self.shacl_shapes[pos] = shape;
+            } else {
+                self.shacl_shapes.push(shape);
+            }
+        }
+        Ok(loaded)
+    }
+
+    /// Load OWL/RDFS/SKOS assertions from one ontology source into the
+    /// relation maps the closure and validation paths already read.
+    pub fn load_ontology_assertions(
+        &mut self,
+        triples: &[oxrdf::Triple],
+        source_id: &str,
+    ) -> usize {
+        const RDFS_SUBCLASS: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
+        const RDFS_SUBPROPERTY: &str = "http://www.w3.org/2000/01/rdf-schema#subPropertyOf";
+        const OWL_EQUIVALENT_CLASS: &str = "http://www.w3.org/2002/07/owl#equivalentClass";
+        const OWL_EQUIVALENT_PROPERTY: &str = "http://www.w3.org/2002/07/owl#equivalentProperty";
+        const OWL_INVERSE_OF: &str = "http://www.w3.org/2002/07/owl#inverseOf";
+        const OWL_TRANSITIVE: &str = "http://www.w3.org/2002/07/owl#TransitiveProperty";
+        const OWL_SYMMETRIC: &str = "http://www.w3.org/2002/07/owl#SymmetricProperty";
+        const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+        const SKOS_BROADER: &str = "http://www.w3.org/2004/02/skos/core#broader";
+        const SKOS_NARROWER: &str = "http://www.w3.org/2004/02/skos/core#narrower";
+        const SKOS_ALT_LABEL: &str = "http://www.w3.org/2004/02/skos/core#altLabel";
+        const SKOS_EXACT_MATCH: &str = "http://www.w3.org/2004/02/skos/core#exactMatch";
+
+        let mut applied = 0usize;
+        for triple in triples {
+            let subject = subject_index_key(&triple.subject);
+            let object = term_index_key(&triple.object);
+            match triple.predicate.as_str() {
+                RDFS_SUBCLASS => {
+                    if let (Some(s), Some(o)) = (&subject, &object) {
+                        self.add_sub_class(s, o);
+                        applied += 1;
+                    }
+                }
+                RDFS_SUBPROPERTY => {
+                    if let (Some(s), Some(o)) = (&subject, &object) {
+                        self.add_sub_property(s, o);
+                        applied += 1;
+                    }
+                }
+                OWL_EQUIVALENT_CLASS => {
+                    if let (Some(s), Some(o)) = (&subject, &object) {
+                        if let Some(previous) = self.equivalent_of(s) {
+                            if &previous != o {
+                                tracing::warn!(
+                                    "ontology source '{}' overrides equivalence for '{}' (was '{}')",
+                                    source_id,
+                                    s,
+                                    previous
+                                );
+                            }
+                        }
+                        self.add_equivalent(s, o);
+                        self.add_equivalent_class(s, o);
+                        applied += 1;
+                    }
+                }
+                OWL_EQUIVALENT_PROPERTY => {
+                    if let (Some(s), Some(o)) = (&subject, &object) {
+                        self.add_equivalent_property(s, o);
+                        applied += 1;
+                    }
+                }
+                OWL_INVERSE_OF => {
+                    if let (Some(s), Some(o)) = (&subject, &object) {
+                        self.add_inverse_of(s, o);
+                        applied += 1;
+                    }
+                }
+                SKOS_BROADER => {
+                    if let (Some(s), Some(o)) = (&subject, &object) {
+                        self.add_broader(s, o);
+                        applied += 1;
+                    }
+                }
+                SKOS_NARROWER => {
+                    if let (Some(s), Some(o)) = (&subject, &object) {
+                        self.add_broader(o, s);
+                        applied += 1;
+                    }
+                }
+                SKOS_ALT_LABEL => {
+                    if let (Some(s), Some(o)) = (&subject, &object) {
+                        self.add_alt_label(s, o);
+                        applied += 1;
+                    }
+                }
+                SKOS_EXACT_MATCH => {
+                    if let (Some(s), Some(o)) = (&subject, &object) {
+                        self.add_exact_match(s, o);
+                        applied += 1;
+                    }
+                }
+                RDF_TYPE => {
+                    if let Some(s) = &subject {
+                        match object.as_deref() {
+                            Some(OWL_TRANSITIVE) => {
+                                self.add_transitive_property(s);
+                                applied += 1;
+                            }
+                            Some(OWL_SYMMETRIC) => {
+                                self.add_symmetric_property(s);
+                                applied += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        applied
+    }
+
+    /// Overlay a higher-priority source's vocabulary relations onto this
+    /// index. Keys the higher source defines replace the lower value; set-like
+    /// property flags are unioned. Conflicting values warn with the source id.
+    pub fn overlay_higher_priority(&mut self, higher: &OntologyIndex, source_id: &str) {
+        overlay_index_map(
+            &mut self.sub_classes,
+            &higher.sub_classes,
+            source_id,
+            "sub-class",
+        );
+        overlay_index_map(
+            &mut self.equivalent,
+            &higher.equivalent,
+            source_id,
+            "equivalent",
+        );
+        overlay_index_map(
+            &mut self.equivalent_class,
+            &higher.equivalent_class,
+            source_id,
+            "equivalent class",
+        );
+        overlay_index_map(
+            &mut self.sub_properties,
+            &higher.sub_properties,
+            source_id,
+            "sub-property",
+        );
+        overlay_index_map(
+            &mut self.equivalent_property,
+            &higher.equivalent_property,
+            source_id,
+            "equivalent property",
+        );
+        overlay_index_map(
+            &mut self.inverse_of,
+            &higher.inverse_of,
+            source_id,
+            "inverse property",
+        );
+        overlay_index_map(&mut self.broader, &higher.broader, source_id, "broader");
+        overlay_index_map(&mut self.narrower, &higher.narrower, source_id, "narrower");
+        overlay_index_map(
+            &mut self.exact_match,
+            &higher.exact_match,
+            source_id,
+            "exact match",
+        );
+        overlay_index_map(
+            &mut self.alt_labels,
+            &higher.alt_labels,
+            source_id,
+            "alt label",
+        );
+        self.transitive_properties
+            .extend(higher.transitive_properties.iter().cloned());
+        self.symmetric_properties
+            .extend(higher.symmetric_properties.iter().cloned());
     }
 
     /// Drop loaded SHACL shapes (used when a registry row stops shipping shapes).
     /// Both the parsed shapes and the raw TTL must go: `validate_rdf_graph` reads
     /// `shapes_ttl`, so leaving it behind keeps validating against stale shapes.
+    #[cfg(test)]
     pub fn clear_shacl_shapes(&mut self) {
         self.shacl_shapes.clear();
         self.shapes_ttl = None;
@@ -1806,6 +1993,124 @@ impl std::fmt::Display for OntologyPlanError {
 }
 impl std::error::Error for OntologyPlanError {}
 
+fn shacl_def_from_extracted(
+    shape: ontobug::validate::ExtractedShaclShape,
+    source_id: &str,
+) -> ShaclShapeDef {
+    let mut min_counts = BTreeMap::new();
+    let mut max_counts = BTreeMap::new();
+    let mut datatypes = BTreeMap::new();
+    let mut node_kinds = BTreeMap::new();
+    let mut in_values = BTreeMap::new();
+    let mut messages = BTreeMap::new();
+    let mut property_constraints = Vec::new();
+
+    for prop in &shape.property_constraints {
+        let path = prop.path.clone();
+        property_constraints.push((path.clone(), None));
+        min_counts.insert(path.clone(), prop.min_count.unwrap_or(0).max(0) as u32);
+        max_counts.insert(
+            path.clone(),
+            prop.max_count.unwrap_or(u32::MAX as i64).max(0) as u32,
+        );
+        if let Some(dt) = &prop.datatype {
+            datatypes.insert(path.clone(), dt.clone());
+        }
+        if let Some(nk) = &prop.node_kind {
+            node_kinds.insert(path.clone(), nk.clone());
+        }
+        if !prop.in_values.is_empty() {
+            in_values.insert(path.clone(), prop.in_values.clone());
+        }
+        if let Some(msg) = &prop.message {
+            messages.insert(path.clone(), msg.clone());
+        }
+    }
+
+    ShaclShapeDef {
+        shape_iri: shape.shape_iri,
+        source_id: source_id.to_string(),
+        target_class: shape.target_class,
+        property_constraints,
+        min_counts,
+        max_counts,
+        datatypes,
+        in_values,
+        node_kinds,
+        messages,
+    }
+}
+
+fn subject_index_key(subject: &oxrdf::NamedOrBlankNode) -> Option<String> {
+    match subject {
+        oxrdf::NamedOrBlankNode::NamedNode(node) => Some(node.as_str().to_string()),
+        oxrdf::NamedOrBlankNode::BlankNode(_) => None,
+    }
+}
+
+fn term_index_key(term: &oxrdf::Term) -> Option<String> {
+    match term {
+        oxrdf::Term::NamedNode(node) => Some(node.as_str().to_string()),
+        oxrdf::Term::Literal(literal) => Some(literal.value().to_string()),
+        _ => None,
+    }
+}
+
+fn subject_key(subject: &oxrdf::NamedOrBlankNode) -> String {
+    match subject {
+        oxrdf::NamedOrBlankNode::NamedNode(node) => node.as_str().to_string(),
+        oxrdf::NamedOrBlankNode::BlankNode(node) => format!("_:{}", node.as_str()),
+    }
+}
+
+/// Subjects to drop when a shape IRI is redefined: the shape itself plus every
+/// blank node reachable from it.
+fn shape_subject_closure(triples: &[oxrdf::Triple], roots: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut remove = roots.clone();
+    loop {
+        let mut changed = false;
+        for triple in triples {
+            if !remove.contains(&subject_key(&triple.subject)) {
+                continue;
+            }
+            if let oxrdf::Term::BlankNode(node) = &triple.object {
+                if remove.insert(format!("_:{}", node.as_str())) {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return remove;
+        }
+    }
+}
+
+fn overlay_index_map<K, V>(
+    lower: &mut BTreeMap<K, V>,
+    higher: &BTreeMap<K, V>,
+    source_id: &str,
+    label: &str,
+) where
+    K: Ord + Clone + std::fmt::Debug,
+    V: PartialEq + Clone + std::fmt::Debug,
+{
+    for (key, value) in higher {
+        if let Some(previous) = lower.get(key) {
+            if previous != value {
+                tracing::warn!(
+                    "ontology source '{}' overrides {} {:?} from an earlier source: {:?} -> {:?}",
+                    source_id,
+                    label,
+                    key,
+                    previous,
+                    value
+                );
+            }
+        }
+        lower.insert(key.clone(), value.clone());
+    }
+}
+
 fn parse_turtle_triples(ttl: &str) -> Result<Vec<oxrdf::Triple>, OntologyPlanError> {
     let mut out = Vec::new();
     for parsed in oxttl::TurtleParser::new().for_slice(ttl.as_bytes()) {
@@ -1913,13 +2218,6 @@ fn triples_to_dataset(triples: &[oxrdf::Triple]) -> oxrdf::Dataset {
         ));
     }
     ds
-}
-
-fn certified_closure(
-    triples: &[oxrdf::Triple],
-    namespace: &str,
-) -> Result<MaterializationCertificate, OntologyPlanError> {
-    certified_closure_with_limit(triples, namespace, 50_000)
 }
 
 fn certified_closure_with_limit(
@@ -2184,6 +2482,15 @@ impl OntologyIndex {
         request: &OntologyPlanRequest,
         input: &OntologyPlanInput,
     ) -> Result<OntologyPlanReport, OntologyPlanError> {
+        self.plan_mutation_diff_with_closure_limit(request, input, 50_000)
+    }
+
+    fn plan_mutation_diff_with_closure_limit(
+        &self,
+        request: &OntologyPlanRequest,
+        input: &OntologyPlanInput,
+        max_inferred_triples: usize,
+    ) -> Result<OntologyPlanReport, OntologyPlanError> {
         let base = parse_turtle_triples(&input.base_turtle)?;
         let adds = parse_add_triples(request.add_turtle.as_deref())?;
         let rets = parse_retract_triples(&request.retract_triples)?;
@@ -2196,8 +2503,10 @@ impl OntologyIndex {
         let pre_turtle = triples_to_turtle(&base)?;
         let post_turtle = triples_to_turtle(&post)?;
 
-        let pre_closure = certified_closure(&base, &request.namespace)?;
-        let post_closure = certified_closure(&post, &request.namespace)?;
+        let pre_closure =
+            certified_closure_with_limit(&base, &request.namespace, max_inferred_triples)?;
+        let post_closure =
+            certified_closure_with_limit(&post, &request.namespace, max_inferred_triples)?;
 
         let pre_conclusions: HashSet<String> = pre_closure
             .certificate
@@ -2377,9 +2686,10 @@ mod tests {
 
     #[test]
     fn certified_closure_rejects_truncated_materialization() {
-        // A functional-property group of 5,000 values would drive ~12.5M
-        // prp-fp sameAs pairs inside the upstream reasoner. certified_closure
-        // must reject the cross product before that materialization runs.
+        // A functional-property group of 5,000 values would drive 25,000,000
+        // prp-fp sameAs pairs (n^2, reflexive pairs included) inside the
+        // upstream reasoner. certified_closure must reject the cross product
+        // before that materialization runs.
         let mut base: Vec<oxrdf::Triple> = Vec::new();
         base.push(oxrdf::Triple::new(
             oxrdf::NamedNode::new_unchecked("http://ex.org/p"),
@@ -2422,6 +2732,45 @@ mod tests {
             ));
         }
         let err = certified_closure_with_limit(&base, "test/consumer-truncation", 32)
+            .expect_err("a flag-truncated certificate must never escape as success");
+        match err {
+            OntologyPlanError::Reasoning(msg) => {
+                assert_eq!(msg, "OWL-RL materialization truncated: closure incomplete")
+            }
+            other => panic!("expected exact truncation rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_mutation_diff_rejects_truncated_closure() {
+        // F-P2-3: the fail-closed truncation rejection must be reachable from
+        // the real consumer, not only from a direct certificate call. The same
+        // symmetric-property fixture that flag-truncates at a cap of 32 must
+        // make the plan fail instead of returning a partial report.
+        let mut base = String::from(
+            "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+             @prefix ex: <http://ex.org/> .\n\
+             ex:p a owl:SymmetricProperty .\n",
+        );
+        for i in 0..120usize {
+            base.push_str(&format!("ex:s{i} ex:p ex:o{i} .\n"));
+        }
+        let request = OntologyPlanRequest {
+            namespace: "test/ns".to_string(),
+            scenario_id: None,
+            add_turtle: None,
+            retract_triples: Vec::new(),
+            candidate_shacl_turtle: None,
+        };
+        let plan_input = OntologyPlanInput {
+            base_turtle: base,
+            shapes_turtle: None,
+            visible_memory_ids: Vec::new(),
+            visible_file_paths: Vec::new(),
+            visible_action_asks: Vec::new(),
+        };
+        let err = OntologyIndex::empty()
+            .plan_mutation_diff_with_closure_limit(&request, &plan_input, 32)
             .expect_err("a flag-truncated certificate must never escape as success");
         match err {
             OntologyPlanError::Reasoning(msg) => {
@@ -3379,7 +3728,8 @@ ns:CustomRuleDomainShape a sh:NodeShape ;
 ns:CustomRuleDomainShape a sh:NodeShape ;
     sh:targetClass ns:Rule ;
     sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "custom domain required" ] ;
-    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "custom domain required (second)" ] .
+    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "custom domain required (second)" ] ;
+    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "custom domain required" ] .
 "#,
         )
         .expect("shapes load");
@@ -3409,10 +3759,67 @@ ns:CustomRuleDomainShape a sh:NodeShape ;
             domain_reasons.contains(&"custom domain required (second)"),
             "second distinct reason missing: {domain_reasons:?}"
         );
-        // no exact duplicate (same field+same why) doubled
-        let mut seen = std::collections::BTreeSet::new();
-        for r in &domain_reasons {
-            assert!(seen.insert((*r).to_string()), "duplicate field+why: {r}");
-        }
+        // exact duplicate (same field+same why) is collapsed to one, while the
+        // distinct reason survives: the third constraint repeats the first.
+        assert_eq!(
+            domain_reasons
+                .iter()
+                .filter(|r| **r == "custom domain required")
+                .count(),
+            1,
+            "exact duplicate must be deduped: {domain_reasons:?}"
+        );
+    }
+
+    #[test]
+    fn shacl_validate_custom_shape_e2e_pins_and_merge_table() {
+        // #707 P1-3: through the production wiring path, same-field/different
+        // reason, same-reason/different-field, and exact duplicate all follow
+        // AND-merge semantics (one fixture per condition pair).
+        let mut idx = OntologyIndex::from_entries(Vec::new());
+        idx.load_shacl_shapes(
+            r#"
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ns: <https://neurostrata.org/vocab#> .
+ns:AndMergeShape a sh:NodeShape ;
+    sh:targetClass ns:Rule ;
+    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "shared msg" ] ;
+    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "shared msg" ] ;
+    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "distinct msg" ] ;
+    sh:property [ sh:path ns:trigger ; sh:minCount 1 ; sh:message "shared msg" ] .
+"#,
+        )
+        .expect("shapes load");
+        let payload = MemoryPayload {
+            content: "rule body".to_string(),
+            user_id: "u1".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: "".to_string(),
+            location_lines: "".to_string(),
+            metadata: serde_json::json!({"source": "owner", "enforcement": "ENFORCED"}),
+        };
+        let v = idx.validate_strict_post_image(&payload);
+        let domain: Vec<&str> = v
+            .iter()
+            .filter(|x| x.field == "metadata.domain")
+            .map(|x| x.why.as_str())
+            .collect();
+        assert_eq!(
+            domain.iter().filter(|w| **w == "shared msg").count(),
+            1,
+            "same field + same why collapses to one: {domain:?}"
+        );
+        assert!(domain.contains(&"distinct msg"), "{domain:?}");
+        assert!(
+            v.iter()
+                .any(|x| x.field == "metadata.trigger" && x.why == "shared msg"),
+            "same why + different field must remain: {v:?}"
+        );
+        assert_eq!(
+            v.iter().filter(|x| x.why == "shared msg").count(),
+            2,
+            "shared msg survives once per field: {v:?}"
+        );
     }
 }

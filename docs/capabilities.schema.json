@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://neurostrata.local/schemas/capabilities.schema.json",
+  "title": "NeuroStrata Capability Ledger",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "capabilities"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "capabilities": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/capability" }
+    }
+  },
+  "$defs": {
+    "anchor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "file", "symbol"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["rust_fn", "ts_fn", "cli_command", "mcp_tool", "http_route"]
+        },
+        "file": { "type": "string", "minLength": 1 },
+        "symbol": { "type": "string", "minLength": 1 }
+      }
+    },
+    "witness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runner", "target", "test"],
+      "properties": {
+        "runner": { "type": "string", "enum": ["rust-bin", "node-test"] },
+        "target": { "type": "string", "minLength": 1 },
+        "test": { "type": "string", "minLength": 1 }
+      }
+    },
+    "persistence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["probe_test", "reopen"],
+      "properties": {
+        "probe_test": { "type": "string", "minLength": 1 },
+        "reopen": { "const": true }
+      }
+    },
+    "mutation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["patch", "expected_failure"],
+      "properties": {
+        "patch": { "type": "string", "minLength": 1 },
+        "expected_failure": { "type": "string", "minLength": 1 }
+      }
+    },
+    "capability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "claim",
+        "entrypoints",
+        "write_path",
+        "read_path",
+        "witness",
+        "persistence",
+        "mutation",
+        "docs"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+        },
+        "claim": { "type": "string", "minLength": 1 },
+        "entrypoints": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/anchor" }
+        },
+        "write_path": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/anchor" }
+        },
+        "read_path": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/anchor" }
+        },
+        "witness": { "$ref": "#/$defs/witness" },
+        "persistence": {
+          "anyOf": [{ "$ref": "#/$defs/persistence" }, { "type": "null" }]
+        },
+        "mutation": { "$ref": "#/$defs/mutation" },
+        "docs": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}

@@ -192,9 +192,6 @@ async function postToolUseReply(projectDir, event) {
     advanceTurn: false,
     subagent: isSubagent(event)
   })
-  if (cycle.replacementText !== null) {
-    output.hookSpecificOutput.updatedToolOutput = cycle.replacementText
-  }
   const text = await mod.workingSetInjection(scope, cycle, {
     subagent: isSubagent(event)
   })
