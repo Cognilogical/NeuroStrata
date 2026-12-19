@@ -1882,6 +1882,8 @@ pub struct LadybugStore {
     /// them after it, or it would resurrect the superseded generation and
     /// mark the namespace loaded.
     lexical_epoch: std::sync::atomic::AtomicU64,
+    /// The loads of `lexical` that are running, with the writes they may miss.
+    lexical_loads: Arc<std::sync::Mutex<LexicalLoads>>,
     /// Serialises Tantivy snapshot installation with pointer-change refresh,
     /// so a rebuild that fetched the pre-publish rows cannot replace the
     /// post-publish namespace after the refresh has installed it.
@@ -2042,6 +2044,45 @@ impl FormScanCounts {
             self.directory.swap(0, Relaxed),
             self.metadata.swap(0, Relaxed),
         )
+    }
+}
+
+/// Per namespace, how many loads of the in-house index are running and what
+/// was written meanwhile, oldest first. A write to a namespace that is not
+/// loaded skips the index, and a running load may have read the rows already.
+type LexicalLoads = HashMap<String, (usize, Vec<LexicalWrite>)>;
+
+enum LexicalWrite {
+    Upsert(crate::fts::LexicalDoc),
+    Remove(String),
+}
+
+fn apply_lexical_write(index: &mut crate::fts::LexicalIndex, namespace: &str, write: LexicalWrite) {
+    match write {
+        LexicalWrite::Upsert(doc) => {
+            index.upsert(doc);
+        }
+        LexicalWrite::Remove(id) => {
+            index.remove(namespace, &id);
+        }
+    }
+}
+
+/// Keeps a load listed in [`LexicalLoads`] while it runs.
+struct LexicalLoadMark {
+    loads: Arc<std::sync::Mutex<LexicalLoads>>,
+    namespace: String,
+}
+
+impl Drop for LexicalLoadMark {
+    fn drop(&mut self) {
+        let mut loads = self.loads.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((running, _)) = loads.get_mut(&self.namespace) {
+            *running -= 1;
+            if *running == 0 {
+                loads.remove(&self.namespace);
+            }
+        }
     }
 }
 
@@ -7417,6 +7458,7 @@ impl LadybugStore {
             lexical: Arc::new(std::sync::RwLock::new(crate::fts::LexicalIndex::new())),
             lexical_loaded: Arc::new(std::sync::RwLock::new(std::collections::BTreeSet::new())),
             lexical_epoch: std::sync::atomic::AtomicU64::new(0),
+            lexical_loads: Arc::default(),
             lexical_refresh_lock: tokio::sync::Mutex::new(()),
             metrics: Arc::new(
                 crate::time_series::TimeSeriesStore::new(
@@ -13066,15 +13108,36 @@ impl LadybugStore {
             self.invalidate_inhouse_lexical(&doc.namespace);
             return;
         }
-        let loaded = self.lexical_loaded.read().expect("lexical loaded lock");
-        if !loaded.contains(&doc.namespace) {
-            return;
+        let namespace = doc.namespace.clone();
+        self.lexical_write(&namespace, LexicalWrite::Upsert(doc));
+    }
+
+    /// Applies a write to the in-house index. While the namespace is not
+    /// loaded, the write is kept for the loads that are running, if any.
+    fn lexical_write(&self, namespace: &str, write: LexicalWrite) {
+        {
+            let mut loads = self.lexical_loads.lock().unwrap_or_else(|e| e.into_inner());
+            let loaded = self.lexical_loaded.read().expect("lexical loaded lock");
+            if !loaded.contains(namespace) {
+                if let Some((_, missed)) = loads.get_mut(namespace) {
+                    missed.push(write);
+                }
+                return;
+            }
         }
-        drop(loaded);
-        self.lexical
-            .write()
-            .expect("lexical index lock")
-            .upsert(doc);
+        let mut index = self.lexical.write().expect("lexical index lock");
+        apply_lexical_write(&mut index, namespace, write);
+    }
+
+    /// Lists a load of `namespace` until the mark is dropped. Taken before the
+    /// load reads, so that no write can fall between the two.
+    fn mark_lexical_load(&self, namespace: &str) -> LexicalLoadMark {
+        let mut loads = self.lexical_loads.lock().unwrap_or_else(|e| e.into_inner());
+        loads.entry(namespace.to_string()).or_default().0 += 1;
+        LexicalLoadMark {
+            loads: self.lexical_loads.clone(),
+            namespace: namespace.to_string(),
+        }
     }
 
     fn lexical_remove_doc(&self, namespace: &str, id: &str) {
@@ -13087,15 +13150,7 @@ impl LadybugStore {
                 tracing::warn!("tantivy delete_memory failed for {namespace}:{id}: {e}");
             }
         }
-        let loaded = self.lexical_loaded.read().expect("lexical loaded lock");
-        if !loaded.contains(namespace) {
-            return;
-        }
-        drop(loaded);
-        self.lexical
-            .write()
-            .expect("lexical index lock")
-            .remove(namespace, id);
+        self.lexical_write(namespace, LexicalWrite::Remove(id.to_string()));
     }
 
     fn lexical_remove_where<F>(&self, namespace: &str, predicate: F)
@@ -13104,6 +13159,9 @@ impl LadybugStore {
     {
         let loaded = self.lexical_loaded.read().expect("lexical loaded lock");
         if !loaded.contains(namespace) {
+            drop(loaded);
+            // A running load may have read the rows this removes: read again.
+            self.invalidate_inhouse_lexical(namespace);
             return;
         }
         drop(loaded);
@@ -13230,6 +13288,14 @@ impl LadybugStore {
             for doc in docs {
                 index.add(doc);
             }
+            // Held until the namespace is loaded: a write is either in this
+            // list or goes to the index itself.
+            let mut loads = self.lexical_loads.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, missed)) = loads.get_mut(namespace) {
+                for write in missed.drain(..) {
+                    apply_lexical_write(&mut index, namespace, write);
+                }
+            }
             // Last, so that a load cut short is not taken for a whole one.
             self.lexical_loaded
                 .write()
@@ -13254,6 +13320,7 @@ impl LadybugStore {
             return Ok(());
         }
 
+        let _mark = self.mark_lexical_load(namespace);
         // A publish/abort can land while the fetch is in flight. The epoch is
         // bumped before the cache is cleared, and re-checked under the index
         // lock, so a load that raced an invalidation cannot install the
@@ -21706,13 +21773,8 @@ impl VectorStore for LadybugStore {
             None => self.list_namespaces().await?,
         };
 
-        {
-            let mut index = self.lexical.write().unwrap_or_else(|e| e.into_inner());
-            let mut loaded = self.lexical_loaded.write().expect("lexical loaded lock");
-            for namespace in &namespaces {
-                index.clear_namespace(namespace);
-                loaded.remove(namespace);
-            }
+        for namespace in &namespaces {
+            self.invalidate_inhouse_lexical(namespace);
         }
 
         let mut total = 0;
@@ -35433,6 +35495,7 @@ eurostrata\src\daemon.rs",
         let is_loaded = || store.lexical_loaded.read().unwrap().contains("probe");
         assert!(!is_loaded());
 
+        let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
         let held = store.hold_turn_for_tests().await;
         let refused = store.ensure_lexical_loaded("probe").await;
         assert!(is_store_busy(&refused.expect_err("the turn is held")));
@@ -35480,6 +35543,58 @@ eurostrata\src\daemon.rs",
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         assert!(!store.install_lexical_docs("other", epoch, docs("stale")));
         assert!(!store.lexical_loaded.read().unwrap().contains("other"));
+    }
+
+    /// Rows saved, changed or deleted while a load runs skip the index. The
+    /// load that installs brings them, also when a later load is dropped.
+    #[tokio::test]
+    async fn writes_during_a_load_reach_the_index() {
+        let dir = std::env::temp_dir().join(format!("ns-missed-{}", uuid::Uuid::new_v4()));
+        let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        store.init("probe").await.expect("create the schema");
+        let doc = |id: &str, content: &str| {
+            let mut payload = retired_test_payload("fact", "owner", json!({}));
+            payload.content = content.to_string();
+            LadybugStore::lexical_doc("probe", id, &payload)
+        };
+        let epoch = || {
+            store
+                .lexical_epoch
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let contents = || {
+            let mut found = Vec::new();
+            let mut index = store.lexical.write().unwrap();
+            index.remove_where("probe", |doc| {
+                found.push(doc.content.clone());
+                false
+            });
+            found.sort();
+            found
+        };
+
+        let first = store.mark_lexical_load("probe");
+        let first_read = vec![doc("changed", "old"), doc("deleted", "gone")];
+        store.lexical_apply_doc(doc("changed", "new"));
+        store.lexical_apply_doc(doc("saved", "fresh"));
+        store.lexical_remove_doc("probe", "deleted");
+        let second = store.mark_lexical_load("probe");
+        let second_read = vec![doc("changed", "new"), doc("saved", "fresh")];
+        assert!(store.install_lexical_docs("probe", epoch(), first_read));
+        assert!(store.install_lexical_docs("probe", epoch(), second_read));
+        assert_eq!(contents(), ["fresh", "new"]);
+        drop((first, second));
+        assert!(store.lexical_loads.lock().unwrap().is_empty());
+
+        // Without a load there is nothing to keep a write for.
+        store.invalidate_inhouse_lexical("probe");
+        store.lexical_apply_doc(doc("saved", "unread"));
+        assert!(store.lexical_loads.lock().unwrap().is_empty());
+
+        // A rebuild turns away a load that read before it.
+        let before = epoch();
+        store.rebuild_lexical_index(Some("probe")).await.unwrap();
+        assert!(!store.install_lexical_docs("probe", before, vec![doc("old", "old")]));
     }
 
     /// Superseded-generation targets left behind after re-ingestion do not
