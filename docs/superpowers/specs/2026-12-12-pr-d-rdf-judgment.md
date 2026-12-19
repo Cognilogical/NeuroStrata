@@ -24,11 +24,12 @@ commit arm.
 ## Requirements (per finding)
 
 ### #647 P1-2 — Laya calibration trust boundary (`src/judgment/laya_onnx.rs`)
+
 - **Bound magnitude:** reject any calibration weight/bias/temperature that is
   non-finite or out of bound. Add explicit constants:
   `MAX_CALIBRATION_ABS: f32 = 1_000.0` (each weight and bias, absolute value)
   and `MAX_CALIBRATION_TEMPERATURE: f32 = 100.0` upper bound (existing `> 0.0`
-  finite check remains). Enforce in `load_calibration`.
+  finite check remains). Enforce in `parse_calibration` (via `load_calibration_from_bytes`).
 - **Hash covers calibration data:** when `calibration.json` exists, read raw
   bytes and verify SHA-256 against manifest key `calibration_sha256` (hex,
   case-insensitive, same comparison as model hash). Missing `calibration_sha256`
@@ -47,6 +48,7 @@ commit arm.
   resolved value; remove the post-load calibration override block.
 
 ### #707 P1-2 — sameAs dedup scan work (`src/rdf/reasoning.rs`)
+
 - `same_as_post_pass` dedup membership scans (`entry.1.iter().any(|v| v == &y)`
   around line 2615 and subject scan around 2673) are linear per insert and
   uncharged. Fix: charge one work unit per dedup comparison by calling
@@ -56,6 +58,7 @@ commit arm.
   unchanged.
 
 ### #707 P1-3 — custom-shape e2e + AND-merge dedup (`src/rdf/shacl.rs`, `src/rdf/ontology.rs`)
+
 - `merge_w3c_violations` keeps AND-merge dedup (field AND why) at
   `shacl.rs:360-367`; existing unit test
   `merge_w3c_violations_keeps_distinct_reasons_same_field` stays green.
@@ -69,6 +72,7 @@ commit arm.
   `shacl_validate_custom_shape_e2e_dedups_same_field_different_reason`.
 
 ### #711 J1 — tokenizer record/score skew (`src/judgment/mod.rs`)
+
 - `pair_feature_tokenizer()` (~366-377) falls back to shadow provider tokenizer
   when active has none. Fix: return only the active provider's tokenizer
   (`self.provider_set.active.as_ref().and_then(|p| p.pair_feature_tokenizer())`),
@@ -79,6 +83,7 @@ commit arm.
   absent or has no tokenizer (no shadow fallback; avoids record/score skew)."
 
 ### #718 P1-1 — truncated closure propagation (`src/rdf/ontology.rs`)
+
 - `MaterializationCertificate.truncated` is set by reasoning but callers ignore
   it. Fix (fail closed): in `certified_closure` (~1911-1918), after
   materialization return error when `cert.truncated` is true:
@@ -87,6 +92,7 @@ commit arm.
   single helper. No new error variant.
 
 ### #718 P1-2 — exhaustion e2e (`src/rdf/reasoning.rs`)
+
 - Strengthen `same_as_global_work_budget_fails_closed_across_fixpoint_rounds`
   (currently calls `same_as_post_pass` directly, discards outputs) to an e2e
   materialize path: invoke `ReasoningAdapter::new().materialize_owl2_rl_with_proofs(&base, "test/ns", 500_000, ReasoningProfile::OwlRl)`
@@ -96,6 +102,7 @@ commit arm.
   Keep `same_as_global_work_budget_allows_in_budget_graph` green.
 
 ### #732 A1 — canonical-id strictness in commit arm (`src/rdf/taxonomy.rs`)
+
 - Planning side already filters real owners (`existing_real_row_ids`, ~4104-4111:
   thesis/concept + active + not foreign/restricted). Commit arm (~4721+) omits
   memory_type and foreign/restricted guard on existing canonical payload.
@@ -166,3 +173,47 @@ commit arm.
 - PRD: commits `--no-verify` + `Refs #746`; push `NEUROSTRATA_SKIP_GATE=1`;
   PR off `d3513cc5` targeting official `main`, no forks, owner merges;
   checker-free PASS, CI green, zero unresolved threads, gate-receipt at head.
+
+## Addendum (issue #778): acknowledged breaking loader surfaces
+
+Two loader surfaces changed shape rather than only tightening validation. This
+is the deliberate acknowledgment the post-merge review asked for; both changes
+are intended fail-closed posture, not accidents.
+
+- `load_calibration_from_bytes` (over `parse_calibration`) now returns `Result<Option<CalibrationLoad>>`: every
+  malformation (bad JSON, wrong-typed field, zero/negative temperature, wrong
+  weight width, schema mismatch) is a hard error, never a silently
+  uncalibrated bundle. A calibration file that was absent at the verified read
+  is not re-read from disk afterwards; the bytes parsed are exactly the bytes
+  whose hash was checked.
+- Manifest `temperature` is validated: a non-numeric, non-finite or
+  out-of-range value is an error instead of being coerced to `1.0`.
+
+Blast radius: bundles that previously loaded uncalibrated (or at temperature
+`1.0`) because of a malformed or mismatched calibration now refuse to load.
+Operators must fix the bundle or remove the calibration file together with the
+manifest `calibration_sha256`. No wire schema changed; the failure is an
+`anyhow::Error` load error. A manifest that declares `calibration_sha256`
+while `calibration.json` is absent also fails closed rather than silently
+loading uncalibrated.
+
+## Addendum (issue #778, 2026-12-19): acknowledged load strictness and fetchable-set decision
+
+Two further loader scope changes are deliberate and no longer silent
+(`neurostrata-aezm`, PR #823):
+
+- `load()` is the single strict gate for malformed declarations: invalid
+  identity/version, temperature, model or calibration hashes, and embedder
+  identity are refused rather than degraded. Only an ORT session that cannot
+  be opened degrades to `Unavailable`/`Degraded`, because explicit linear
+  calibration may still score.
+- `validate_fetched_bundle` calls `load()` and requires a load-usable result
+  (`Ready`, or `Degraded` with calibration; non-stub models also need an
+  inference session). The fetchable set therefore equals the loadable set: a
+  bundle that passes the old lightweight identity/`embedder_id` check but
+  cannot actually load is refused before the swap. The owner decided on
+  2026-12-19 to keep this stricter load-equivalent fetch contract rather than
+  revert to the lightweight check. Tests
+  `fetch_validation_matches_loadable_set_for_embedder_identity` and
+  `fetch_validation_rejects_fake_nonstub_model_before_swap` pin that contract,
+  and `docs/features-api/cli-reference.md` documents it.

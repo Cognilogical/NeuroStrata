@@ -163,21 +163,23 @@ function createMockDaemonServer(port = 0) {
                       type: 'text',
                       text: JSON.stringify({
                         files: (params.arguments?.files ?? []).map((path) => ({
-                        path,
-                        memories: [
-                          {
-                            id: 'mem-rule-1',
-                            valid_from: '2026-01-01T00:00:00Z',
-                            memory_type: 'rule',
-                            content: 'Always claim a task before editing files.'
-                          },
-                          {
-                            id: 'mem-fact-2',
-                            valid_from: '2026-01-02T00:00:00Z',
-                            memory_type: 'fact',
-                            content: 'The daemon serves MCP on 127.0.0.1:34343.'
-                          }
-                        ]
+                          path,
+                          memories: [
+                            {
+                              id: 'mem-rule-1',
+                              valid_from: '2026-01-01T00:00:00Z',
+                              memory_type: 'rule',
+                              content:
+                                'Always claim a task before editing files.'
+                            },
+                            {
+                              id: 'mem-fact-2',
+                              valid_from: '2026-01-02T00:00:00Z',
+                              memory_type: 'fact',
+                              content:
+                                'The daemon serves MCP on 127.0.0.1:34343.'
+                            }
+                          ]
                         }))
                       })
                     }
@@ -811,7 +813,7 @@ function runClaudeReply(event, root) {
   return JSON.parse(run.stdout)
 }
 
-test('working-set GC PostToolUse maps updatedToolOutput and additionalContext', () => {
+test('working-set GC PostToolUse adds context and leaves the result whole', () => {
   const root = canonicalTempDir('ns-claude-ws-result-')
   try {
     writeClaudeWorkingSetParent(root)
@@ -831,15 +833,9 @@ test('working-set GC PostToolUse maps updatedToolOutput and additionalContext', 
     assert.deepEqual(Object.keys(out), ['hookSpecificOutput'])
     assert.deepEqual(Object.keys(out.hookSpecificOutput).sort(), [
       'additionalContext',
-      'hookEventName',
-      'updatedToolOutput'
+      'hookEventName'
     ])
     assert.equal(out.hookSpecificOutput.hookEventName, 'PostToolUse')
-    assert.match(
-      out.hookSpecificOutput.updatedToolOutput,
-      /\[NeuroStrata GC Stub ->/
-    )
-    assert.ok(!out.hookSpecificOutput.updatedToolOutput.includes(raw))
     // Claude Code rejects the whole reply unless additionalContext is a string.
     assert.equal(typeof out.hookSpecificOutput.additionalContext, 'string')
     assert.match(
@@ -966,6 +962,15 @@ test('a subagent PostToolUse gets a changed rule but the main agent still does t
     })
     assert.match(
       sub.hookSpecificOutput.additionalContext,
+      /subagent-visible rule/
+    )
+    // A host that names the parent call but no agent id is still a subagent:
+    // if it were classified as main, the assertion below would lose the rule.
+    const subByParent = touch('s2', 'src/s2.ts', {
+      parent_tool_use_id: 'call-9'
+    })
+    assert.match(
+      subByParent.hookSpecificOutput.additionalContext,
       /subagent-visible rule/
     )
     const main = touch('m1', 'src/m.ts')
@@ -1239,7 +1244,10 @@ test('Stop strips hookSpecificOutput.additionalContext when a frame is pending (
     )
     // Stop must not feed additionalContext back to Claude (would wake model).
     assert.deepEqual(stop, { continue: true })
-    assert.equal(Object.prototype.hasOwnProperty.call(stop, 'hookSpecificOutput'), false)
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(stop, 'hookSpecificOutput'),
+      false
+    )
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })

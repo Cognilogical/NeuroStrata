@@ -34,6 +34,7 @@ use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use uuid::Uuid;
 
 use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
+use crate::graph_read::memories_for_file::{not_shown_entry, split_whole_within};
 use crate::guard::{BehavioralRule, GuardValidator, ValidateResponse};
 use crate::task::intake::{
     undisposed_high_confidence_obligations, CreateReceiptRequest, Disposition,
@@ -135,6 +136,17 @@ pub(crate) fn current_authenticated_principal() -> String {
         .unwrap_or_else(|_| crate::rebac::current_authenticated_principal())
 }
 
+/// The principal the current request runs as, `None` outside a request.
+pub(crate) fn request_principal() -> Option<String> {
+    REQUEST_AUTHENTICATED_PRINCIPAL.try_with(Clone::clone).ok()
+}
+
+/// Runs `f` as `principal`: for a route that does not go through
+/// [`process_mcp_request_with_watch_and_principal`].
+pub(crate) fn as_principal<R>(principal: &str, f: impl FnOnce() -> R) -> R {
+    REQUEST_AUTHENTICATED_PRINCIPAL.sync_scope(principal.to_string(), f)
+}
+
 /// Production MCP/HTTP request-path principal resolver.
 ///
 /// Uses the request-scoped authenticated principal (`current_authenticated_principal`)
@@ -169,29 +181,24 @@ pub(crate) fn resolve_request_principal(client_requested_principal: Option<&str>
     )
 }
 
-pub async fn process_mcp_request_with_watch(
-    request: JsonRpcRequest,
-    emb: Arc<dyn Embedder>,
-    store: Arc<dyn VectorStore>,
-    ingests: Arc<crate::ingest_jobs::IngestJobs>,
-    deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
-    bus: Arc<crate::events::ThalamicBus>,
-    watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
-    delivered: crate::context::delivered::DeliveredLedger,
-) -> Value {
-    _with_watch(
-        request,
-        emb,
-        store,
-        ingests,
-        deduplication_checker,
-        bus,
-        watch,
-        delivered,
-    )
-    .await
+/// One MCP request and the services it runs against, so the entry points pass
+/// a single value instead of a long positional list.
+pub struct McpCall {
+    pub(crate) request: JsonRpcRequest,
+    pub(crate) emb: Arc<dyn Embedder>,
+    pub(crate) store: Arc<dyn VectorStore>,
+    pub(crate) ingests: Arc<crate::ingest_jobs::IngestJobs>,
+    pub(crate) deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
+    pub(crate) bus: Arc<crate::events::ThalamicBus>,
+    pub(crate) watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
+    pub(crate) delivered: crate::context::delivered::DeliveredLedger,
 }
 
+// The public entry-point signature is consumed by the daemon and external
+// callers; grouping its handles would break that API, so it stays positional.
+// It stays origin/main-compatible for daemon/CLI callers; the `McpCall`
+// grouping is internal to the dispatch.
+#[allow(clippy::too_many_arguments)]
 pub async fn process_mcp_request_with_watch_and_principal(
     request: JsonRpcRequest,
     emb: Arc<dyn Embedder>,
@@ -203,25 +210,28 @@ pub async fn process_mcp_request_with_watch_and_principal(
     delivered: crate::context::delivered::DeliveredLedger,
     authenticated_principal: String,
 ) -> Value {
+    let call = McpCall {
+        request,
+        emb,
+        store,
+        ingests,
+        deduplication_checker,
+        bus,
+        watch,
+        delivered,
+    };
     REQUEST_AUTHENTICATED_PRINCIPAL
-        .scope(authenticated_principal, async move {
-            _with_watch(
-                request,
-                emb,
-                store,
-                ingests,
-                deduplication_checker,
-                bus,
-                watch,
-                delivered,
-            )
-            .await
-        })
+        .scope(
+            authenticated_principal,
+            async move { _with_watch(call).await },
+        )
         .await
 }
 
-// Compatibility wrapper retained for existing callers and tests; the daemon
-// uses `process_mcp_request_with_watch` to pass its watch service.
+// Compatibility wrapper retained for existing callers and tests; callers that
+// carry a watch service go through `process_mcp_request_with_watch_and_principal`,
+// which the daemon calls to pass its watch service and the authenticated
+// principal.
 #[allow(dead_code)]
 pub async fn process_mcp_request(
     request: JsonRpcRequest,
@@ -231,30 +241,95 @@ pub async fn process_mcp_request(
     deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
     bus: Arc<crate::events::ThalamicBus>,
 ) -> Value {
-    _with_watch(
+    _with_watch(McpCall {
         request,
         emb,
         store,
         ingests,
         deduplication_checker,
         bus,
-        None,
+        watch: None,
         // No daemon behind this wrapper, so nothing outlives the call.
-        crate::context::delivered::DeliveredLedger::default(),
-    )
+        delivered: crate::context::delivered::DeliveredLedger::default(),
+    })
     .await
 }
 
-async fn _with_watch(
-    request: JsonRpcRequest,
-    emb: Arc<dyn Embedder>,
-    store: Arc<dyn VectorStore>,
-    ingests: Arc<crate::ingest_jobs::IngestJobs>,
-    deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
-    bus: Arc<crate::events::ThalamicBus>,
-    watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
-    delivered: crate::context::delivered::DeliveredLedger,
-) -> Value {
+/// Names the store caller for a held turn or a busy error: the MCP method,
+/// and for tools/call the tool name, plus the namespace argument if any.
+fn mcp_store_caller(request: &JsonRpcRequest) -> (String, Option<String>) {
+    if request.method != "tools/call" {
+        return (format!("mcp:{}", request.method), None);
+    }
+    let params = request.params.as_ref();
+    let tool = params
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("?");
+    let namespace = params
+        .and_then(|p| p.get("arguments"))
+        .and_then(|a| a.get("namespace"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    (format!("mcp:{tool}"), namespace)
+}
+
+#[cfg(test)]
+mod store_caller_tests {
+    use super::*;
+
+    fn caller_of(request: Value) -> (String, Option<String>) {
+        let request: JsonRpcRequest = serde_json::from_value(request).expect("a request");
+        mcp_store_caller(&request)
+    }
+
+    #[test]
+    fn a_tool_call_is_tagged_with_its_tool_and_namespace_argument() {
+        let (label, namespace) = caller_of(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "neurostrata_search_memory",
+                        "arguments": { "namespace": "alpha", "query": "x" } }
+        }));
+        assert_eq!(label, "mcp:neurostrata_search_memory");
+        assert_eq!(namespace.as_deref(), Some("alpha"));
+    }
+
+    #[test]
+    fn a_tool_call_without_a_namespace_argument_has_none() {
+        let (label, namespace) = caller_of(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "neurostrata_get_snapshot", "arguments": {} }
+        }));
+        assert_eq!(label, "mcp:neurostrata_get_snapshot");
+        assert_eq!(namespace, None);
+    }
+
+    #[test]
+    fn another_method_is_tagged_with_the_method() {
+        let (label, namespace) = caller_of(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list"
+        }));
+        assert_eq!(label, "mcp:tools/list");
+        assert_eq!(namespace, None);
+    }
+}
+
+async fn _with_watch(call: McpCall) -> Value {
+    let (label, namespace) = mcp_store_caller(&call.request);
+    crate::store::ladybug::with_store_caller(label, namespace, _with_watch_inner(call)).await
+}
+
+async fn _with_watch_inner(call: McpCall) -> Value {
+    let McpCall {
+        request,
+        emb,
+        store,
+        ingests,
+        deduplication_checker,
+        bus,
+        watch,
+        delivered,
+    } = call;
     let id = request.id.clone();
     // Echo the negotiated JSON-RPC version so a malformed envelope is visible
     // at the seam rather than silently accepted.
@@ -614,7 +689,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_create",
-                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered.",
+                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -631,6 +706,10 @@ async fn _with_watch(
                                 "session_id": { "type": "string", "description": "Optional caller session id: memories this session's context already holds are left out. Without it, everything is sent." },
                                 "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets the full reply." },
                                 "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered." },
+                                "request_id": { "type": "string", "description": "Optional caller-chosen request id for this reply. Pair with pending:true to hold delivery keys until settled; resend/give back after a lost reply with forget_request. Omit for default once-per-context delivery." },
+                                "pending": { "type": "boolean", "description": "When true, record delivery keys as pending for request_id so a lost reply can be given back with forget_request or finalized with settled. Requires non-blank request_id." },
+                                "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
+                                "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] },
                                 "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way." },
                             },
                             "required": ["namespace", "title"]
@@ -638,14 +717,14 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_claim",
-                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason and holder_session_id (the holding session, as the refusal names it) takes a live claim at once: use it only when the owner says the holding session is gone. A subagent of the holding session counts as the holder. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does.",
+                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason and holder_session_id (the holding session, as the refusal names it) takes a live claim at once: use it only when the owner says the holding session is gone. A subagent of the holding session counts as the holder. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does; with session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered, and a ruling tied to the task after the first claim is new to the context and still sent.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "id": { "type": "string", "description": "The task id, e.g. 'myproj-x7q2'." },
                                 "namespace": { "type": "string", "description": "The exact project name." },
                                 "assignee": { "type": "string", "description": "Who is doing the work (the agent or operator name)." },
-                                "session_id": { "type": "string", "description": "Unique id of this session; the exclusivity check compares it against the holder's." },
+                                "session_id": { "type": "string", "description": "Unique id of this session; the exclusivity check compares it against the holder's. With it, memories and related rulings this session's context already holds are left out of the reply." },
                                 "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the subagent claims a task no one holds." },
                                 "takeover": { "type": "boolean", "description": "Take another session's live claim at once. Only on the owner's word, when the holding session is gone; needs reason. Defaults to false." },
                                 "reason": { "type": "string", "description": "Why the claim is taken over; recorded in the claim's history. Required with takeover." },
@@ -654,7 +733,11 @@ async fn _with_watch(
                                 "branch": { "type": "string", "description": "Optional caller git branch for strict push-gate scoping." },
                                 "project_root": { "type": "string", "description": "Optional caller project root path used to capture worktree and branch scope." },
                                 "event_id": { "type": "string", "description": "Optional idempotency event ID for the claim receipt." },
-                                "stateless": { "type": "boolean", "description": "Leave nothing out of auto_retrieved_context and record nothing as delivered." },
+                                "stateless": { "type": "boolean", "description": "Leave nothing out (auto_retrieved_context or related_rulings) and record nothing as delivered." },
+                                "request_id": { "type": "string", "description": "Optional caller-chosen request id for this reply. Pair with pending:true to hold delivery keys until settled; resend/give back after a lost reply with forget_request. Omit for default once-per-context delivery." },
+                                "pending": { "type": "boolean", "description": "When true, record delivery keys as pending for request_id so a lost reply can be given back with forget_request or finalized with settled. Requires non-blank request_id." },
+                                "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
+                                "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] },
                                 "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way. A repeat claim by the session that already holds the task returns no context." },
                             },
                             "required": ["id", "namespace", "assignee", "session_id"]
@@ -693,7 +776,11 @@ async fn _with_watch(
                                 "include_history": { "type": "boolean", "description": "Return every note in the task's history instead of the latest five." },
                                 "session_id": { "type": "string", "description": "Optional caller session id: related rulings this session's context already holds are left out. Without it, everything is sent." },
                                 "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets the full reply." },
-                                "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered." }
+                                "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered." },
+                                "request_id": { "type": "string", "description": "Optional caller-chosen request id for this reply. Pair with pending:true to hold delivery keys until settled; resend/give back after a lost reply with forget_request. Omit for default once-per-context delivery." },
+                                "pending": { "type": "boolean", "description": "When true, record delivery keys as pending for request_id so a lost reply can be given back with forget_request or finalized with settled. Requires non-blank request_id." },
+                                "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
+                                "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] }
                             },
                             "required": ["id", "namespace"]
                         }
@@ -3240,9 +3327,7 @@ async fn file_touch_plan(
     delivered: &crate::context::delivered::DeliveredLedger,
 ) -> String {
     use crate::context::delivered::{delivery_key, EpochStart, SessionScope};
-    use crate::graph_read::memories_for_file::{
-        not_shown_entry, split_whole_within, DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES,
-    };
+    use crate::graph_read::memories_for_file::{DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES};
     let refuse = |error: String| serde_json::json!({"ok": false, "error": error}).to_string();
     let namespace = arguments
         .get("namespace")
@@ -3343,6 +3428,9 @@ async fn file_touch_plan(
     // Per file, its memories the session does not hold yet, in rank order.
     let mut per_file: Vec<Vec<Value>> = Vec::with_capacity(paths.len());
     let mut already_delivered: Vec<String> = Vec::new();
+    // Keys the decision above suppressed: kept out of the reply only while the
+    // ledger still holds them (see the render/record step below).
+    let mut suppressed_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     for path in paths {
         let mut entry = serde_json::json!({"path": path, "memories": [], "not_shown": []});
         let mut rows = Vec::new();
@@ -3396,12 +3484,12 @@ async fn file_touch_plan(
                         delivery_key(&hit.id, row["content"].as_str().unwrap_or(&hit.content));
                     if scope
                         .as_ref()
-                        .is_some_and(|scope| delivered.is_delivered(scope, &key))
+                        .is_some_and(|scope| delivered.suppresses_delivery(scope, &key))
                     {
                         if !already_delivered.contains(&hit.id) {
                             already_delivered.push(hit.id.clone());
                         }
-                        continue;
+                        suppressed_keys.insert(key.clone());
                     }
                     row["delivery_key"] = serde_json::json!(key);
                     rows.push(row);
@@ -3413,33 +3501,75 @@ async fn file_touch_plan(
         files.push(entry);
         per_file.push(rows);
     }
-    // Every file's first memory, then every file's second; a memory that
-    // governs two touched files is dealt once, for the first.
-    let mut owner: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut dealt: Vec<Value> = Vec::new();
-    let depth = per_file.iter().map(Vec::len).max().unwrap_or(0);
-    for turn in 0..depth {
-        for (n, rows) in per_file.iter().enumerate() {
-            if let Some(row) = rows.get(turn) {
-                let id = row["id"].as_str().unwrap_or_default().to_string();
-                if !owner.contains_key(&id) {
-                    owner.insert(id, n);
-                    dealt.push(row.clone());
-                }
-            }
-        }
-    }
     let max_chars = arguments
         .get("max_bytes")
         .and_then(Value::as_u64)
         .map_or(FILE_TOUCH_MAX_CHARS, |n| n as usize);
+    let (mut reply, sent) = file_touch_render(
+        &files,
+        &per_file,
+        &not_looked_up,
+        &suppressed_keys,
+        max_chars,
+        true,
+    );
+    if let (Some(scope), Some(epoch)) = (&scope, epoch) {
+        // A caller that gives up waiting names this request in
+        // forget_request, so a reply that never arrived is not recorded.
+        // A call the guard may still deny (pending) holds its keys back
+        // from suppressing other calls until it is settled; it always has
+        // a request id (checked above).
+        if delivered.record(scope, Some(epoch), request, pending, &sent) {
+            reply["already_delivered"] = serde_json::json!(already_delivered);
+        } else {
+            // The context was cleared or compacted after the lookup: nothing
+            // in it is held, so render every row again and record nothing.
+            reply = file_touch_render(
+                &files,
+                &per_file,
+                &not_looked_up,
+                &suppressed_keys,
+                max_chars,
+                false,
+            )
+            .0;
+        }
+    }
+    reply.to_string()
+}
+
+/// Renders the `file_touch` reply for `per_file` and returns the delivery keys
+/// sent whole. Rows the session already holds (`suppressed_keys`) are left out
+/// only while `suppress` holds: a refused record renders again without them,
+/// because the new context holds none of them.
+fn file_touch_render(
+    files: &[Value],
+    per_file: &[Vec<Value>],
+    not_looked_up: &[&str],
+    suppressed_keys: &std::collections::HashSet<String>,
+    max_chars: usize,
+    suppress: bool,
+) -> (Value, Vec<String>) {
+    let rows_per_file: Vec<Vec<Value>> = per_file
+        .iter()
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| {
+                    !suppress
+                        || !suppressed_keys
+                            .contains(row["delivery_key"].as_str().unwrap_or_default())
+                })
+                .cloned()
+                .collect()
+        })
+        .collect();
     // The budget covers what the plugin shows: a heading per file, the
     // whole lines, the pointer lines and, when something is left out, one
     // bounded overflow line.
     let units = |s: &str| s.encode_utf16().count();
     let headings: usize = files
         .iter()
-        .zip(&per_file)
+        .zip(&rows_per_file)
         .filter(|(_, rows)| !rows.is_empty())
         .map(|(entry, _)| {
             let label = entry
@@ -3447,10 +3577,7 @@ async fn file_touch_plan(
                 .or_else(|| entry.get("path"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            "[NeuroStrata Governing Memories for ]
-"
-            .len()
-                + units(label)
+            "[NeuroStrata Governing Memories for ]\n".len() + units(label)
         })
         .sum();
     // The overflow line gets what is left of the budget, up to its cap.
@@ -3462,6 +3589,22 @@ async fn file_touch_plan(
     let budget = max_chars
         .saturating_sub(headings)
         .saturating_sub(overflow_chars);
+    // Every file's first memory, then every file's second; a memory that
+    // governs two touched files is dealt once, for the first.
+    let mut owner: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut dealt: Vec<Value> = Vec::new();
+    let depth = rows_per_file.iter().map(Vec::len).max().unwrap_or(0);
+    for turn in 0..depth {
+        for (n, rows) in rows_per_file.iter().enumerate() {
+            if let Some(row) = rows.get(turn) {
+                let id = row["id"].as_str().unwrap_or_default().to_string();
+                if let std::collections::hash_map::Entry::Vacant(entry) = owner.entry(id) {
+                    entry.insert(n);
+                    dealt.push(row.clone());
+                }
+            }
+        }
+    }
     // A memory goes whole only with room left for the pointer of every
     // memory after it, so the lines stay within the budget; every memory
     // left out keeps its pointer, past the budget only when the pointers
@@ -3469,6 +3612,7 @@ async fn file_touch_plan(
     let (whole, pointers) = split_whole_within(dealt, budget);
     let file_of = |row: &Value| owner[row["id"].as_str().unwrap_or_default()];
     let mut sent: Vec<String> = Vec::new();
+    let mut files = files.to_vec();
     for row in whole {
         sent.extend(row["delivery_key"].as_str().map(String::from));
         let entry = &mut files[file_of(&row)];
@@ -3501,16 +3645,7 @@ async fn file_touch_plan(
             reply["overflow"] = serde_json::json!(cut);
         }
     }
-    if let (Some(scope), Some(epoch)) = (&scope, epoch) {
-        // A caller that gives up waiting names this request in
-        // forget_request, so a reply that never arrived is not recorded.
-        // A call the guard may still deny (pending) holds its keys back
-        // from suppressing other calls until it is settled; it always has
-        // a request id (checked above).
-        delivered.record(scope, Some(epoch), request, pending, &sent);
-        reply["already_delivered"] = serde_json::json!(already_delivered);
-    }
-    reply.to_string()
+    (reply, sent)
 }
 
 /// A memory row as recall tools send it: the hit with the deprecation and
@@ -7179,9 +7314,28 @@ fn select_domain_strap<'a>(
     mode: &str,
     requested_slugs: &[String],
 ) -> Vec<&'a SearchResult> {
+    select_domain_strap_from(rows.iter(), top5_ids, mode, requested_slugs)
+}
+
+/// The strap over any row iterator: the snapshot feeds it the body rows plus
+/// the community summaries the body read removed, so the strap sees the same
+/// candidates it did before send-once moved that removal earlier.
+fn select_domain_strap_from<'a, I>(
+    rows: I,
+    top5_ids: &[String],
+    mode: &str,
+    requested_slugs: &[String],
+) -> Vec<&'a SearchResult>
+where
+    I: IntoIterator<Item = &'a SearchResult>,
+{
+    // Excluded ids are only ever asked "is this one of them?", and the list
+    // grows with every delivered id, so a set keeps that a lookup instead of a
+    // scan while the reply turn is held.
+    let excluded: std::collections::HashSet<&str> = top5_ids.iter().map(String::as_str).collect();
     let mut candidates: Vec<&SearchResult> = rows
-        .iter()
-        .filter(|r| !top5_ids.contains(&r.id))
+        .into_iter()
+        .filter(|r| !excluded.contains(r.id.as_str()))
         .filter(|r| {
             !matches!(
                 r.payload.memory_type.as_str(),
@@ -7230,6 +7384,59 @@ fn select_domain_strap<'a>(
         selected_domains.push(slug);
     }
     selected
+}
+
+/// Lazy delivery source over snapshot rows: content is decorated only for
+/// the rows the planner examines, and nothing is cloned into a parallel list.
+struct SnapshotDeliveryItems<'a> {
+    rows: &'a [SearchResult],
+}
+
+impl crate::context::delivered::DeliveryItems for SnapshotDeliveryItems<'_> {
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn item(&self, index: usize) -> crate::context::delivered::DeliveryItem {
+        let row = &self.rows[index];
+        crate::context::delivered::DeliveryItem {
+            id: row.id.clone(),
+            content: crate::rdf::provenance::decorate_content(
+                &row.payload.content,
+                &row.payload.metadata,
+            ),
+        }
+    }
+}
+
+/// The `Already delivered` line is a recovery hint, not a second copy of the
+/// epoch: cap it so a long context cannot recreate the repeat-token problem.
+const ALREADY_DELIVERED_MAX_IDS: usize = 50;
+const ALREADY_DELIVERED_MAX_BYTES: usize = 2000;
+
+fn already_delivered_line(ids: &[String]) -> String {
+    let mut shown: Vec<&str> = Vec::new();
+    let mut bytes = 0usize;
+    for id in ids {
+        let added = id.len() + 2;
+        if shown.len() == ALREADY_DELIVERED_MAX_IDS || bytes + added > ALREADY_DELIVERED_MAX_BYTES {
+            break;
+        }
+        bytes += added;
+        shown.push(id.as_str());
+    }
+    let mut line = format!(
+        "### Already delivered ({}): {}",
+        ids.len(),
+        shown.join(", ")
+    );
+    if shown.len() < ids.len() {
+        line.push_str(&format!(
+            " … (+{} more; neurostrata_get_memory <id> reads one whole)",
+            ids.len() - shown.len()
+        ));
+    }
+    line
 }
 
 /// Whether rows read with `SNAPSHOT_BULK_TYPES` left out (apart from rows
@@ -7325,6 +7532,8 @@ async fn snapshot_migration_notice(
     }
 }
 
+// Retained for its unit tests; the live path reads through the delivery seam.
+#[cfg(test)]
 async fn handle_get_snapshot(
     arguments: Value,
     store: Arc<dyn VectorStore>,
@@ -7345,6 +7554,8 @@ async fn get_snapshot_with_delivery(
     get_snapshot_reading_with_delivery(arguments, store, SnapshotRead::Narrow, delivered).await
 }
 
+// Retained for its unit tests; the live path reads through the delivery seam.
+#[cfg(test)]
 async fn get_snapshot_reading(
     arguments: Value,
     store: Arc<dyn VectorStore>,
@@ -7369,12 +7580,10 @@ async fn get_snapshot_reading_with_delivery(
         .get("namespace")
         .and_then(|n| n.as_str())
         .ok_or_else(|| "Missing 'namespace' parameter.".to_string())?;
-    if let Err(e) = check_namespace_arg(namespace) {
-        return Err(e);
-    }
+    check_namespace_arg(namespace)?;
     // Before the first store read, so a clear or compact during any of them
     // ends this epoch. A scope folds case, so the raw name finds it.
-    let reply_scope = delivered.open_reply(&arguments, namespace);
+    let reply_lease = delivered.open_reply(&arguments, namespace)?;
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
     let session_id =
@@ -7696,92 +7905,6 @@ async fn get_snapshot_reading_with_delivery(
     // Remove community summaries from all_memories so they don't compete for top-5.
     all_memories.retain(|r| r.payload.memory_type != "community_summary");
 
-    let delivery_items: Vec<crate::context::delivered::DeliveryItem> = all_memories
-        .iter()
-        .map(|r| crate::context::delivered::DeliveryItem {
-            id: r.id.clone(),
-            // As the body shows it: a new deprecation or boundary banner
-            // makes it a different text, so the row is sent again.
-            content: crate::rdf::provenance::decorate_content(
-                &r.payload.content,
-                &r.payload.metadata,
-            ),
-        })
-        .collect();
-    let delivery_plan = crate::context::delivered::plan_once(
-        &delivered,
-        reply_scope.as_ref().map(|(scope, _)| scope),
-        &delivery_items,
-        5,
-    );
-
-    // Exclude both shown and already-delivered omitted rows from the strap so
-    // a once-per-context row never reappears in the strap (spec §3.2 step 3).
-    let mut strap_exclude_ids: Vec<String> = delivery_plan
-        .show
-        .iter()
-        .map(|item| item.id.clone())
-        .collect();
-    strap_exclude_ids.extend(delivery_plan.omitted.iter().map(|item| item.id.clone()));
-
-    // Build strap candidates off the pre-truncation list.
-    let selected = select_domain_strap(&all_memories, &strap_exclude_ids, mode, &requested_slugs);
-
-    let strap_entries: Vec<Value> = selected
-        .iter()
-        .map(|r| {
-            let slug = crate::domain::domain_keys(&r.payload.metadata)
-                .into_iter()
-                .next()
-                .unwrap_or_default();
-            let prefix = if crate::attempt::is_failed_attempt(&r.payload.metadata) {
-                crate::attempt::FAILED_ATTEMPT_PREFIX
-            } else {
-                ""
-            };
-            let budget = 120usize.saturating_sub(prefix.chars().count());
-            let snippet = format!(
-                "{}{}",
-                prefix,
-                r.payload.content.chars().take(budget).collect::<String>()
-            );
-            let valid_from = r
-                .payload
-                .metadata
-                .get("valid_from")
-                .cloned()
-                .unwrap_or(Value::Null);
-            let access_count = r
-                .payload
-                .metadata
-                .get("access_count")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            serde_json::json!({
-                "id": r.id,
-                "memory_type": r.payload.memory_type,
-                "domain": slug,
-                "valid_from": valid_from,
-                "access_count": access_count,
-                "snippet": snippet,
-            })
-        })
-        .collect();
-
-    let domain_strap = if strap_entries.is_empty() {
-        format!("Domain strap [mode: {}] (0): []", mode)
-    } else {
-        match serde_json::to_string_pretty(&strap_entries) {
-            Ok(body) => format!(
-                "Domain strap [mode: {}] ({}):\n{}",
-                mode,
-                strap_entries.len(),
-                body
-            ),
-            Err(e) => format!("Domain strap [mode: {}]: unreadable ({}).", mode, e),
-        }
-    };
-
     let registered_domains_line = if registered_domains.is_empty() {
         "Registered domains (0): none".to_string()
     } else {
@@ -7845,124 +7968,102 @@ async fn get_snapshot_reading_with_delivery(
     let mut doctor_rows_vec: Option<Vec<SearchResult>> = None;
     let mut doctor_active_generations: Option<std::collections::HashSet<u64>> = None;
     if trigger {
-        // Bracket rows with active_generations before/after list() and retry on
-        // pointer flip, same as AC4 precheck, so classification never pairs a
-        // row snapshot with a mismatched generation set.
-        const MAX_DOCTOR_GEN_ATTEMPTS: usize = 8;
-        let mut last_err: Option<String> = None;
-        if full_read {
-            // The snapshot already loaded the whole namespace; bracket the
-            // active_generations around those rows without an extra full list.
-            let mut stable_gens: Option<std::collections::HashSet<u64>> = None;
-            for _ in 0..MAX_DOCTOR_GEN_ATTEMPTS {
-                let gen_before = match store.active_generations(namespace).await {
-                    Ok(g) => g,
-                    Err(e) => {
-                        last_err = Some(e.to_string());
-                        break;
+        // Bracket rows with a row-pinned active-generation snapshot
+        // (source_key, active_generation, publication_version) before/after the
+        // row read. The publication version detects an A→B→A flip that restores
+        // the same active generation number, which a plain generation-number
+        // set would miss.
+        // Set when the bracket never settled, so the report says the target
+        // section was skipped instead of omitting it silently.
+        let mut bracket_skip: Option<String> = None;
+        {
+            // Always reload rows inside a before/after snapshot bracket. Even in
+            // full_read mode the snapshot rows were loaded earlier, so a single
+            // post-read snapshot cannot prove those rows match the generation
+            // state (an ingest can publish between row read and snapshot).
+            let read_store = Arc::clone(&store);
+            let bracket = crate::diagnostic::bracket::bracket_generation_rows(
+                store.as_ref(),
+                namespace,
+                crate::diagnostic::bracket::DEFAULT_MAX_ATTEMPTS,
+                crate::diagnostic::bracket::RowReadRetry::Retry,
+                "doctor",
+                || {
+                    let store = Arc::clone(&read_store);
+                    async move {
+                        snapshot_full_rows(&store, namespace, include_archived)
+                            .await
+                            .map(|(mut rows, _)| {
+                                rows.retain(|r| snapshot_row_live(r, now));
+                                rows
+                            })
                     }
-                };
-                let gen_after = match store.active_generations(namespace).await {
-                    Ok(g) => g,
-                    Err(e) => {
-                        last_err = Some(e.to_string());
-                        break;
-                    }
-                };
-                if gen_before == gen_after {
-                    stable_gens = Some(gen_after);
-                    break;
-                }
-            }
-            match stable_gens {
-                Some(gens) => {
-                    doctor_active_generations = Some(gens);
-                    doctor_ran = true;
-                    doctor_read_failed = false;
-                }
-                None => {
-                    tracing::warn!(
-                        "doctor pass skipped for '{namespace}': {}",
-                        last_err.unwrap_or_else(|| {
-                            format!(
-                                "generation set unstable after {MAX_DOCTOR_GEN_ATTEMPTS} attempts"
-                            )
-                        })
-                    );
-                    doctor_ran = false;
-                    doctor_read_failed = true;
-                }
-            }
-        } else {
-            let mut bracketed: Option<(Vec<SearchResult>, std::collections::HashSet<u64>)> = None;
-            for _ in 0..MAX_DOCTOR_GEN_ATTEMPTS {
-                let gen_before = match store.active_generations(namespace).await {
-                    Ok(g) => g,
-                    Err(e) => {
-                        last_err = Some(e.to_string());
-                        break;
-                    }
-                };
-                // Always read a full row set inside the generation bracket so the
-                // rows and active_generations are consistent (same as precheck).
-                let rows_res = snapshot_full_rows(&store, namespace, include_archived)
-                    .await
-                    .map(|(mut rows, _)| {
-                        rows.retain(|r| snapshot_row_live(r, now));
-                        rows
-                    });
-                let mut rows = match rows_res {
-                    Ok(r) => r,
-                    Err(e) => {
-                        last_err = Some(e.to_string());
-                        break;
-                    }
-                };
-                let gen_after = match store.active_generations(namespace).await {
-                    Ok(g) => g,
-                    Err(e) => {
-                        last_err = Some(e.to_string());
-                        break;
-                    }
-                };
-                if gen_before == gen_after {
+                },
+            )
+            .await;
+            match bracket {
+                Ok(bracketed) => {
+                    let mut rows = bracketed.rows;
                     rows.sort_by(|a, b| a.id.cmp(&b.id));
-                    bracketed = Some((rows, gen_after));
-                    break;
-                }
-            }
-            match bracketed {
-                Some((rows, gens)) => {
                     doctor_rows_vec = Some(rows);
-                    doctor_active_generations = Some(gens);
+                    doctor_active_generations = Some(bracketed.active_generations);
                     doctor_ran = true;
                     doctor_read_failed = false;
                 }
-                None => {
-                    tracing::warn!(
-                        "doctor pass skipped for '{namespace}': {}",
-                        last_err.unwrap_or_else(|| {
-                            format!(
-                                "generation set unstable after {MAX_DOCTOR_GEN_ATTEMPTS} attempts"
-                            )
-                        })
-                    );
+                Err(failure) => {
+                    use crate::diagnostic::bracket::BracketFailure;
+                    match &failure {
+                        BracketFailure::Snapshot {
+                            error,
+                            attempts,
+                            row_reads,
+                        } => {
+                            // A store that cannot answer the snapshot is a
+                            // contract failure, not a transient read: the
+                            // target section is gone until it is fixed.
+                            tracing::warn!("doctor pass skipped for '{namespace}': {error}");
+                            bracket_skip = Some(format!(
+                                "active-generation snapshot failed ({error}) after {attempts} attempt(s) and {row_reads} row read(s); doctor state not advanced"
+                            ));
+                        }
+                        BracketFailure::RowRead {
+                            error, attempts, ..
+                        } => {
+                            // A row read that never recovered inside the
+                            // bracket: name it too, so a persistent failure is
+                            // not a silent loss of the target section.
+                            tracing::warn!("doctor pass skipped for '{namespace}': {error}");
+                            bracket_skip = Some(format!(
+                                "row read failed ({error}) after {attempts} attempt(s); doctor state not advanced"
+                            ));
+                        }
+                        BracketFailure::Unstable {
+                            attempts,
+                            row_reads,
+                            max_attempts,
+                        } => {
+                            let reason =
+                                format!("generation set unstable after {max_attempts} attempts");
+                            tracing::warn!("doctor pass skipped for '{namespace}': {reason}");
+                            bracket_skip = Some(format!(
+                                "active-generation bracket did not settle ({reason}) after {attempts} attempt(s) and {row_reads} row read(s); doctor state not advanced"
+                            ));
+                        }
+                    }
                     doctor_ran = false;
                     doctor_read_failed = true;
                 }
             }
         }
-    }
-    // Only the target section needs the generation-bracketed rows. The rest
-    // of the doctor (hygiene upgrade, ontology/enrichment warnings, lifecycle
-    // delta) does not depend on generation classification, so an unstable
-    // bracket must skip its own section rather than the whole report (#714).
-    if trigger {
-        let rows: Option<&[SearchResult]> = if full_read {
-            Some(all_memories.as_slice())
-        } else {
-            doctor_rows_vec.as_deref()
-        };
+        // The target section needs the generation-bracketed rows. The rest of
+        // the doctor (hygiene upgrade, ontology/enrichment warnings, lifecycle
+        // delta) does not depend on generation classification, so an unstable
+        // bracket must skip its own section rather than the whole report (#714).
+        // Only a bracketed row set may drive classification: after an exhausted
+        // bracket the preloaded rows are stale relative to the generation state,
+        // and classifying them would advance doctor state from an inconsistent
+        // pair. There is deliberately no preloaded-row fallback.
+        let rows: Option<&[SearchResult]> = doctor_rows_vec.as_deref();
         let targets = match (rows, doctor_active_generations.as_ref()) {
             (Some(rows), Some(active_generations)) => {
                 crate::diagnostic::classify::classify_namespace_targets(
@@ -7989,6 +8090,9 @@ async fn get_snapshot_reading_with_delivery(
         // declared spellings are graph-internal spellings and stay out of
         // caller-facing output (the local `doctor` CLI names them).
         let mut findings: Vec<String> = Vec::new();
+        if let Some(reason) = bracket_skip {
+            findings.push(format!("  target section skipped: {reason}"));
+        }
         // If version changed, auto-upgrade namespace hygiene.
         if !last_run_version.is_empty() && last_run_version != current_version {
             if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
@@ -8136,34 +8240,6 @@ async fn get_snapshot_reading_with_delivery(
             tracing::warn!("community_summary list failed for '{namespace}': {e}");
             Vec::new()
         }
-    };
-    let show_ids: std::collections::HashSet<String> = delivery_plan
-        .show
-        .iter()
-        .map(|item| item.id.clone())
-        .collect();
-    all_memories.retain(|r| show_ids.contains(&r.id));
-
-    let body = if all_memories.is_empty() {
-        format!("No active memories found for namespace: {}", namespace)
-    } else {
-        // Capability C: snapshot rows carry the same structured presentation
-        // and prepended banner as search/file/related rows.
-        let mut rows: Vec<serde_json::Value> = all_memories
-            .iter()
-            .filter_map(|r| serde_json::to_value(r).ok())
-            .collect();
-        for (row, source) in rows.iter_mut().zip(all_memories.iter()) {
-            if let Some(payload) = row.get_mut("payload") {
-                crate::rdf::provenance::attach_presentation(
-                    payload,
-                    &source.payload.metadata,
-                    "content",
-                );
-            }
-        }
-        serde_json::to_string_pretty(&rows)
-            .map_err(|e| format!("Internal serialization error: {}", e))?
     };
     // Communities (N) section (§5.6): render when communities exist.
     let communities_section = if communities_rows.is_empty() {
@@ -8373,6 +8449,179 @@ async fn get_snapshot_reading_with_delivery(
     let readiness_section =
         crate::task::snapshot_readiness::render_readiness_section(&readiness_input);
 
+    // Plan/record under one reply turn with epoch recheck (no awaits between
+    // plan and record) so concurrent replies cannot show+record the same keys.
+    let mut stale_epoch = reply_lease
+        .as_ref()
+        .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
+    let _turn = delivered.reply_turn();
+    let delivery_source = SnapshotDeliveryItems {
+        rows: &all_memories,
+    };
+    let delivery_plan = crate::context::delivered::plan_once_indexed(
+        &delivered,
+        reply_lease.as_ref().map(|c| &c.scope),
+        &delivery_source,
+        5,
+    );
+    #[cfg(test)]
+    if let Some(hook) = crate::task::TASK_DELIVERY_AFTER_PLAN_HOOK
+        .lock()
+        .unwrap()
+        .take()
+    {
+        hook();
+    }
+    stale_epoch = stale_epoch
+        || reply_lease
+            .as_ref()
+            .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
+    let mut delivery_plan = if stale_epoch {
+        crate::context::delivered::plan_once_indexed(&delivered, None, &delivery_source, 5)
+    } else {
+        delivery_plan
+    };
+    // Record here, before the reply is assembled: a clear or compaction that
+    // landed after the last check refuses the record, and the reply must then
+    // show everything rather than name rows the new context never got.
+    if !stale_epoch {
+        if let Some(lease) = &reply_lease {
+            let recorded = delivered.record(
+                &lease.scope,
+                Some(lease.epoch),
+                lease.request.as_deref(),
+                lease.pending,
+                &delivery_plan.keys,
+            );
+            if !recorded {
+                delivery_plan = crate::context::delivered::plan_once_indexed(
+                    &delivered,
+                    None,
+                    &delivery_source,
+                    5,
+                );
+            }
+        }
+    }
+
+    // Exclude both shown and already-delivered omitted rows from the strap so
+    // a once-per-context row never reappears in the strap (spec §3.2 step 3).
+    let mut strap_exclude_ids: Vec<String> = delivery_plan
+        .show
+        .iter()
+        .map(|&i| all_memories[i].id.clone())
+        .collect();
+    strap_exclude_ids.extend(
+        delivery_plan
+            .omitted
+            .iter()
+            .map(|&i| all_memories[i].id.clone()),
+    );
+    // Community summaries were removed from `all_memories` above for the
+    // body; the strap saw them before send-once moved that removal earlier,
+    // so put them back for this one selection -- but only the ones the body's
+    // own filtering would keep. A summary that is archived (unless asked
+    // for), mesh-conflicting or retired must not reappear in the strap after
+    // the body hid it.
+    let mut strap_communities = communities_rows.clone();
+    let _ = snapshot_visible_rows(&mut strap_communities, include_archived);
+    strap_communities.retain(|r| snapshot_row_live(r, now));
+    let selected = select_domain_strap_from(
+        all_memories.iter().chain(strap_communities.iter()),
+        &strap_exclude_ids,
+        mode,
+        &requested_slugs,
+    );
+    let strap_entries: Vec<Value> = selected
+        .iter()
+        .map(|r| {
+            let slug = crate::domain::domain_keys(&r.payload.metadata)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let prefix = if crate::attempt::is_failed_attempt(&r.payload.metadata) {
+                crate::attempt::FAILED_ATTEMPT_PREFIX
+            } else {
+                ""
+            };
+            let budget = 120usize.saturating_sub(prefix.chars().count());
+            let snippet = format!(
+                "{}{}",
+                prefix,
+                r.payload.content.chars().take(budget).collect::<String>()
+            );
+            let valid_from = r
+                .payload
+                .metadata
+                .get("valid_from")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let access_count = r
+                .payload
+                .metadata
+                .get("access_count")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            serde_json::json!({
+                "id": r.id,
+                "memory_type": r.payload.memory_type,
+                "domain": slug,
+                "valid_from": valid_from,
+                "access_count": access_count,
+                "snippet": snippet,
+            })
+        })
+        .collect();
+    let domain_strap = if strap_entries.is_empty() {
+        format!("Domain strap [mode: {}] (0): []", mode)
+    } else {
+        match serde_json::to_string_pretty(&strap_entries) {
+            Ok(s) => format!(
+                "Domain strap [mode: {}] ({}):\n{}",
+                mode,
+                strap_entries.len(),
+                s
+            ),
+            Err(e) => format!("Domain strap [mode: {}]: unreadable ({}).", mode, e),
+        }
+    };
+
+    // Positional, not by id: two store rows sharing an id must not both
+    // render just because the planner showed one of them.
+    let shown_memories: Vec<_> = delivery_plan
+        .show
+        .iter()
+        .map(|&i| all_memories[i].clone())
+        .collect();
+    let body = if shown_memories.is_empty() {
+        if delivery_plan.omitted.is_empty() {
+            format!("No active memories found for namespace: {}", namespace)
+        } else {
+            format!(
+                "All active memories are already delivered in this context ({}); neurostrata_get_memory with an id returns one whole.",
+                delivery_plan.omitted.len()
+            )
+        }
+    } else {
+        // Capability C: snapshot rows carry the same structured presentation
+        // and prepended banner as search/file/related rows.
+        let mut rows: Vec<serde_json::Value> = shown_memories
+            .iter()
+            .filter_map(|r| serde_json::to_value(r).ok())
+            .collect();
+        for (row, source) in rows.iter_mut().zip(shown_memories.iter()) {
+            if let Some(payload) = row.get_mut("payload") {
+                crate::rdf::provenance::attach_presentation(
+                    payload,
+                    &source.payload.metadata,
+                    "content",
+                );
+            }
+        }
+        serde_json::to_string_pretty(&rows)
+            .map_err(|e| format!("Internal serialization error: {}", e))?
+    };
+
     let mut parts: Vec<String> = vec![task_head.to_string()];
     if !handoffs_line.is_empty() {
         parts.push(handoffs_line);
@@ -8409,13 +8658,9 @@ async fn get_snapshot_reading_with_delivery(
         let ids: Vec<String> = delivery_plan
             .omitted
             .iter()
-            .map(|item| item.id.clone())
+            .map(|&i| all_memories[i].id.clone())
             .collect();
-        parts.push(format!(
-            "### Already delivered ({}): {}",
-            ids.len(),
-            ids.join(", ")
-        ));
+        parts.push(already_delivered_line(&ids));
     }
     parts.push(body.to_string());
     let snapshot = parts.join("\n");
@@ -8431,9 +8676,6 @@ async fn get_snapshot_reading_with_delivery(
         Some(hint) => format!("{snapshot}\n{hint}"),
         None => snapshot,
     };
-    if let Some((scope, epoch)) = &reply_scope {
-        delivered.record(scope, Some(*epoch), None, false, &delivery_plan.keys);
-    }
     Ok(out)
 }
 
@@ -13876,6 +14118,11 @@ async fn handle_search_memory(
                     );
                 }
             };
+            tracing::debug!(
+                next_offset = outcome.next_offset,
+                incomplete = outcome.incomplete,
+                "lexical page scanned"
+            );
             let mut rows = outcome.results;
             rows.truncate(LEXICAL_SNAPSHOT_ROWS);
             if let Some(q_ts) = crate::graph_read::temporal::extract_query_timestamp(&query) {
@@ -14010,7 +14257,7 @@ async fn handle_search_memory(
                 let store_clone = store.clone();
                 let ns_clone = namespace.to_string();
                 let id_clone = res.id.clone();
-                tokio::spawn(async move {
+                tokio::spawn(crate::store::ladybug::as_current_caller(async move {
                     if let Err(e) = store_clone
                         .increment_access_count(&ns_clone, &id_clone)
                         .await
@@ -14019,7 +14266,7 @@ async fn handle_search_memory(
                             "increment_access_count failed for '{ns_clone}:{id_clone}': {e}"
                         );
                     }
-                });
+                }));
             }
         }
 
@@ -14119,18 +14366,18 @@ async fn handle_search_memory(
         } else {
             crate::traits::SearchMode::Default
         };
-        ls.search_hybrid_with_domain(
+        ls.search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
             namespace,
-            vec,
-            FETCH_LIMIT,
+            vector: vec,
+            limit: FETCH_LIMIT,
             include_tasks,
             include_archived,
-            search_filters.include_code_ast,
-            &slugs,
-            Some(query),
+            include_code_ast: search_filters.include_code_ast,
+            domains: &slugs,
+            query_text: Some(query),
             exact,
-            store_mode,
-        )
+            search_mode: store_mode,
+        })
         .await
     } else {
         store
@@ -14353,7 +14600,7 @@ async fn handle_search_memory(
                     let store_clone = store.clone();
                     let ns_clone = namespace.to_string();
                     let id_clone = res.id.clone();
-                    tokio::spawn(async move {
+                    tokio::spawn(crate::store::ladybug::as_current_caller(async move {
                         if let Err(e) = store_clone
                             .increment_access_count(&ns_clone, &id_clone)
                             .await
@@ -14362,7 +14609,7 @@ async fn handle_search_memory(
                                 "increment_access_count failed for '{ns_clone}:{id_clone}': {e}"
                             );
                         }
-                    });
+                    }));
                 }
             }
 
@@ -15025,6 +15272,19 @@ async fn handle_guard_validate(
     embedder: Arc<dyn Embedder>,
     bus: Arc<ThalamicBus>,
 ) -> String {
+    let retry = crate::store::ladybug::BusyRetry::start();
+    handle_guard_validate_within(arguments, store, embedder, bus, retry).await
+}
+
+/// [`handle_guard_validate`] with `retry` as the one window for every busy
+/// read of the call, the task list and the rules.
+async fn handle_guard_validate_within(
+    arguments: Value,
+    store: Arc<dyn VectorStore>,
+    embedder: Arc<dyn Embedder>,
+    bus: Arc<ThalamicBus>,
+    retry: crate::store::ladybug::BusyRetry,
+) -> String {
     let action_type = match arguments.get("action_type").and_then(|v| v.as_str()) {
         Some(s) if !s.is_empty() => s,
         _ => return "ERROR: 'action_type' is required for guard_validate.".to_string(),
@@ -15069,12 +15329,19 @@ async fn handle_guard_validate(
         // matter here, so the type filter goes into the query: listing the
         // whole namespace (every AST symbol and doc section, with vectors)
         // on each mutating call grew the daemon by hundreds of MB and made
-        // the pre-edit hook time out.
-        let memories = match store.list(&namespace, None, Some("task")).await {
+        // the pre-edit hook time out. A busy turn that dispatched nothing is
+        // retried a few times first, so a short wait is not a refusal.
+        let listed = retry
+            .read("guard task list", || {
+                store.list(&namespace, None, Some("task"))
+            })
+            .await;
+        let memories = match listed {
             Ok(memories) => memories,
             Err(e) => {
                 // Fail closed: a store read error must never silently
-                // bypass Zero-Action Start for a mutating action.
+                // bypass Zero-Action Start for a mutating action. That
+                // includes a store still busy after the retries.
                 let trace_id = format!(
                     "guard-validate-{}-{}",
                     std::process::id(),
@@ -15267,7 +15534,7 @@ async fn handle_guard_validate(
         chrono::Utc::now().timestamp_millis()
     );
     let (verdict, rule_ids_triggered) = validator
-        .validate(action_type, payload, cwd, use_sandbox)
+        .validate_within(action_type, payload, cwd, use_sandbox, retry)
         .await;
 
     let response = ValidateResponse {
@@ -15624,6 +15891,7 @@ mod tests {
         assert!(poisoned.is_err(), "the lock must actually be poisoned");
         crate::rebac::tests::current_authenticated_principal_trims_and_ignores_empty();
         crate::rebac::tests::default_principal_without_config_or_env_is_not_admin();
+        crate::rebac::tests::strict_mode_overrides_the_env_principal();
         resolve_request_principal_uses_env_principal();
         strict_mode_overrides_config_default_principal();
         // And the request-path resolver itself still answers.
@@ -15926,16 +16194,16 @@ mod tests {
                     "arguments": args,
                 })),
             };
-            process_mcp_request_with_watch(
+            _with_watch(McpCall {
                 request,
-                Arc::new(StubEmbedder),
+                emb: Arc::new(StubEmbedder),
                 store,
                 ingests,
-                None,
+                deduplication_checker: None,
                 bus,
                 watch,
-                crate::context::delivered::DeliveredLedger::default(),
-            )
+                delivered: crate::context::delivered::DeliveredLedger::default(),
+            })
             .await
         }
 
@@ -15956,16 +16224,16 @@ mod tests {
                 method: "tools/list".to_string(),
                 params: Some(serde_json::json!({})),
             };
-            let response = process_mcp_request_with_watch(
+            let response = _with_watch(McpCall {
                 request,
-                Arc::new(StubEmbedder),
+                emb: Arc::new(StubEmbedder),
                 store,
                 ingests,
-                None,
+                deduplication_checker: None,
                 bus,
-                None,
-                crate::context::delivered::DeliveredLedger::default(),
-            )
+                watch: None,
+                delivered: crate::context::delivered::DeliveredLedger::default(),
+            })
             .await;
             let tools = response["result"]["tools"]
                 .as_array()
@@ -16455,6 +16723,155 @@ mod tests {
         );
     }
 
+    /// A store with one rule and one in_progress task for `ses_A` in `/wt/a`,
+    /// plus guard arguments for a write from that session.
+    async fn guard_store_with_claimed_task() -> (
+        Arc<crate::store::ladybug::LadybugStore>,
+        serde_json::Value,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(dir.path().join("db"), 4)
+                .expect("open temp database"),
+        );
+        store.init("probe").await.expect("create the schema");
+        let vector = StubEmbedder.embed("always use podman").await.unwrap();
+        store
+            .upsert(
+                "probe",
+                "rule-1",
+                vector.clone(),
+                payload("always use podman"),
+            )
+            .await
+            .expect("seed the rule");
+        let mut task = payload("task-A");
+        task.memory_type = "task".to_string();
+        task.metadata = serde_json::json!({
+            "task": { "status": "in_progress", "session_id": "ses_A", "worktree": "/wt/a" }
+        });
+        store
+            .upsert("probe", "task-A", vector, task)
+            .await
+            .expect("seed the task");
+        let args = serde_json::json!({
+            "namespace": "probe",
+            "action_type": "write",
+            "payload": "/tmp/scratch.txt",
+            "cwd": "/wt/a",
+            "session_id": "ses_A",
+            "worktree": "/wt/a",
+            "mutations_since_note": 0
+        });
+        (store, args, dir)
+    }
+
+    fn guard_bucket(reply: &str) -> String {
+        let body: Value = serde_json::from_str(reply.splitn(3, '\n').nth(2).expect("json body"))
+            .expect("the body is json");
+        body["verdict"]["bucket"]
+            .as_str()
+            .expect("a verdict bucket")
+            .to_string()
+    }
+
+    /// Another caller holds the store turn past the 250 ms read wait. The
+    /// guard retries the busy read and gives the verdict it gives on an idle
+    /// store, instead of refusing the tool call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn guard_validate_waits_out_a_briefly_busy_store() {
+        let (store, args, _dir) = guard_store_with_claimed_task().await;
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let idle = handle_guard_validate(
+            args.clone(),
+            dyn_store.clone(),
+            Arc::new(StubEmbedder),
+            recording_bus().0,
+        )
+        .await;
+
+        let held = store.hold_turn_for_tests().await;
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            drop(held);
+        });
+        let reply =
+            handle_guard_validate(args, dyn_store, Arc::new(StubEmbedder), recording_bus().0).await;
+        release.await.expect("release task");
+
+        // The idle call is allowed, so matching it means the busy call was
+        // allowed too, not that both rejected for some other reason.
+        let idle_bucket = guard_bucket(&idle);
+        assert!(
+            !matches!(
+                idle_bucket.as_str(),
+                "DeterministicReject" | "SandboxReject"
+            ),
+            "the idle call must be allowed: {idle}"
+        );
+        assert!(!reply.contains("busy"), "{reply}");
+        assert_eq!(guard_bucket(&reply), idle_bucket, "{reply}");
+    }
+
+    /// The rule reads use the call's window, not one of their own: with the
+    /// window over, a rule listing that is busy once rejects, and with time
+    /// left the same listing is retried and the call is allowed.
+    #[tokio::test]
+    async fn guard_validate_gives_its_retry_window_to_the_rule_reads() {
+        use crate::guard::testkit::{ListFailure, MockStore};
+        for (window_secs, rejected) in [(0, true), (3600, false)] {
+            let mock = Arc::new(MockStore::new());
+            let mut rule = payload("never use docker");
+            rule.memory_type = "guard_rule".to_string();
+            rule.metadata = serde_json::json!({
+                "id": "rule-1", "version": 1, "rule_class": "blocking",
+                "trigger_pattern": "docker", "hit_count": 0, "status": "active"
+            });
+            mock.upsert("probe", "rule-1", vec![0.0; 4], rule)
+                .await
+                .expect("seed the rule");
+            mock.fail_list("global", "guard_rule", ListFailure::Busy, 1);
+            let args = serde_json::json!({
+                "namespace": "probe", "action_type": "read", "payload": "/tmp/scratch.txt"
+            });
+            let window = std::time::Duration::from_secs(window_secs);
+            let reply = handle_guard_validate_within(
+                args,
+                mock,
+                Arc::new(StubEmbedder),
+                recording_bus().0,
+                crate::store::ladybug::BusyRetry::with_window(window),
+            )
+            .await;
+            assert_eq!(
+                guard_bucket(&reply) == "DeterministicReject",
+                rejected,
+                "{window:?}: {reply}"
+            );
+            assert_eq!(reply.contains("busy"), rejected, "{window:?}: {reply}");
+        }
+    }
+
+    /// A store that stays busy past the retries still rejects the mutating
+    /// call: a store read error never bypasses Zero-Action Start.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn guard_validate_fails_closed_when_the_store_stays_busy() {
+        let (store, args, _dir) = guard_store_with_claimed_task().await;
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+
+        let held = store.hold_turn_for_tests().await;
+        let reply =
+            handle_guard_validate(args, dyn_store, Arc::new(StubEmbedder), recording_bus().0).await;
+        drop(held);
+
+        assert_eq!(guard_bucket(&reply), "DeterministicReject", "{reply}");
+        assert!(
+            reply.contains("Zero-Action Start check failed") && reply.contains("busy"),
+            "{reply}"
+        );
+    }
+
     #[test]
     fn ast_neighborhood_union_preserves_truncation_and_recomputes_blast_radius() {
         let form_a = Ok((
@@ -16536,6 +16953,12 @@ mod tests {
         impl VectorStore for ErrRegistryStore {
             async fn init(&self, ns: &str) -> anyhow::Result<()> {
                 self.inner.init(ns).await
+            }
+            async fn active_generation_snapshot(
+                &self,
+                ns: &str,
+            ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+                self.inner.active_generation_snapshot(ns).await
             }
             async fn upsert(
                 &self,
@@ -17395,6 +17818,11 @@ mod tests {
                 cb_backoff_initial_seconds: 1,
                 cb_backoff_max_seconds: 60,
                 laya_bundle_path: "artifacts/laya-bundle".to_string(),
+                laya_model_sha256: None,
+                laya_calibration_sha256: None,
+                laya_temperature: None,
+                laya_model_version: None,
+                laya_calibration_tier: None,
             };
             let _ = &mut cfg;
             let checker = Arc::new(crate::judgment::DeduplicationChecker::new_with_provider(
@@ -17448,6 +17876,11 @@ mod tests {
                 cb_failure_threshold: 3,
                 cb_backoff_initial_seconds: 1,
                 laya_bundle_path: "artifacts/laya-bundle".to_string(),
+                laya_model_sha256: None,
+                laya_calibration_sha256: None,
+                laya_temperature: None,
+                laya_model_version: None,
+                laya_calibration_tier: None,
                 cb_backoff_max_seconds: 60,
             };
             let checker = Arc::new(crate::judgment::DeduplicationChecker::new_with_provider(
@@ -17513,6 +17946,11 @@ mod tests {
                 max_candidates: 5,
                 cb_failure_threshold: 3,
                 laya_bundle_path: "artifacts/laya-bundle".to_string(),
+                laya_model_sha256: None,
+                laya_calibration_sha256: None,
+                laya_temperature: None,
+                laya_model_version: None,
+                laya_calibration_tier: None,
                 cb_backoff_initial_seconds: 1,
                 cb_backoff_max_seconds: 60,
             };
@@ -25473,6 +25911,170 @@ mod tests {
         assert!(!line.contains("\"id\": \"6\""), "id 6 not omitted: {line}");
     }
 
+    // Three workers: the first snapshot parks inside the reply turn, the second
+    // parks on that turn, and the test itself must still be able to run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn snapshot_concurrent_same_scope_does_not_duplicate_delivery() {
+        let (store, ids) = store_with_six_ranked_rows("probe", false).await;
+        let delivered = reported_ledger();
+        let args = serde_json::json!({"namespace": "probe", "session_id": "sess-a"});
+
+        // Deterministic handshake instead of sleeps. The hook runs only after
+        // the first snapshot has planned under the reply turn, so `entered`
+        // proves the turn is held; the hook then parks until `release`, so the
+        // first snapshot stays inside the turn while the second is observed.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        crate::task::set_task_delivery_after_plan_hook(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        // Release the parked snapshot even when an assertion panics, or the
+        // blocked worker would keep the test runtime from shutting down.
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let mut release = ReleaseOnDrop(Some(release_tx));
+
+        let store_a = store.clone();
+        let delivered_a = delivered.clone();
+        let args_a = args.clone();
+        let mut first =
+            tokio::spawn(
+                async move { get_snapshot_with_delivery(args_a, store_a, delivered_a).await },
+            );
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered_rx)
+            .await
+            .expect("first snapshot must reach the held reply turn")
+            .expect("held-turn signal");
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let store_b = store.clone();
+        let delivered_b = delivered.clone();
+        let args_b = args.clone();
+        let mut second = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            get_snapshot_with_delivery(args_b, store_b, delivered_b).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), started_rx)
+            .await
+            .expect("second snapshot must be polled")
+            .expect("second-started signal");
+
+        // Bounded cooperative yields while the first holds the turn: the
+        // second may progress up to (never past) the turn. If the turn did
+        // not serialize replies it would finish here. No sleeps.
+        for _ in 0..256 {
+            tokio::task::yield_now().await;
+            assert!(
+                !second.is_finished(),
+                "second snapshot must wait while reply_turn is held across planning"
+            );
+        }
+        release
+            .0
+            .take()
+            .expect("release handle")
+            .send(())
+            .expect("release reply turn");
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), &mut first)
+            .await
+            .expect("first snapshot should finish")
+            .expect("join")
+            .expect("first");
+        let second = tokio::time::timeout(std::time::Duration::from_secs(10), &mut second)
+            .await
+            .expect("second snapshot should finish")
+            .expect("join")
+            .expect("second");
+        let shown = |text: &str| {
+            ids[..5]
+                .iter()
+                .filter(|id| text.contains(&format!("\"id\": \"{}\"", id)))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let first_shown = shown(&first);
+        let second_shown = shown(&second);
+        assert_eq!(
+            first_shown,
+            ids[..5].to_vec(),
+            "first snapshot should show top-5: {first}"
+        );
+        assert!(
+            second_shown.is_empty(),
+            "second same-scope snapshot must not duplicate delivered keys; second showed {second_shown:?}\nFIRST:\n{first}\nSECOND:\n{second}"
+        );
+        assert!(
+            second.contains("### Already delivered (5):"),
+            "second should report delivered keys: {second}"
+        );
+    }
+
+    /// A snapshot that planned before End->Resume is stale: it re-sends
+    /// instead of recording into the resumed context, while file-touch
+    /// suppression still reflects only the sets the resumed context holds.
+    #[tokio::test]
+    async fn snapshot_lease_from_before_end_resume_stays_stateless_and_unrecorded() {
+        let (store, ids) = store_with_six_ranked_rows("probe", false).await;
+        let delivered = reported_ledger();
+        let args = serde_json::json!({"namespace": "probe", "session_id": "sess-a"});
+        let first = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
+            .await
+            .expect("first snapshot");
+        for id in &ids[..5] {
+            assert!(first.contains(&format!("\"id\": \"{id}\"")), "{first}");
+        }
+
+        let scope = crate::context::delivered::SessionScope::new("probe", "sess-a", None);
+        let hook_ledger = delivered.clone();
+        let hook_scope = scope.clone();
+        crate::task::set_task_delivery_after_plan_hook(move || {
+            hook_ledger.end_session(&hook_scope);
+            hook_ledger
+                .begin_session_epoch(&hook_scope, crate::context::delivered::EpochStart::Resume);
+        });
+        let second = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
+            .await
+            .expect("stale snapshot");
+        for id in &ids[..5] {
+            assert!(
+                second.contains(&format!("\"id\": \"{id}\"")),
+                "stale snapshot re-sends {id}: {second}"
+            );
+        }
+        assert!(!second.contains("### Already delivered"), "{second}");
+        let body = second
+            .rsplit_once("\n[\n")
+            .map(|(_, body)| body)
+            .unwrap_or(&second);
+        assert!(!body.contains("\"id\": \"6\""), "{second}");
+
+        for id in &ids[..5] {
+            let key = crate::context::delivered::delivery_key(id, &format!("row-{id}"));
+            assert!(
+                delivered.suppresses_delivery(&scope, &key),
+                "resumed file touch still suppresses delivered {id}"
+            );
+        }
+        let sixth = crate::context::delivered::delivery_key("6", "row-6");
+        assert!(
+            !delivered.suppresses_delivery(&scope, &sixth),
+            "stale snapshot must not record id 6"
+        );
+
+        let third = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("fresh snapshot");
+        assert!(third.contains("\"id\": \"6\""), "{third}");
+        assert!(third.contains("### Already delivered (5):"), "{third}");
+    }
+
     #[tokio::test]
     async fn snapshot_once_is_independent_per_session_agent_and_epoch() {
         let (store, ids) = store_with_six_ranked_rows("probe", false).await;
@@ -25549,13 +26151,15 @@ mod tests {
             !body.contains(&format!("\"id\": \"1\"")),
             "golden row not in top body: {second}"
         );
-        assert!(
-            second.contains("### Golden Rules"),
-            "golden rules section present: {second}"
+        assert_eq!(
+            second.matches("### Golden Rules").count(),
+            1,
+            "one golden rules section: {second}"
         );
-        assert!(
-            second.contains("row-1"),
-            "golden rule content still present: {second}"
+        assert_eq!(
+            second.matches("row-1").count(),
+            1,
+            "the golden rule is delivered exactly once, in its own section: {second}"
         );
     }
 
@@ -25620,6 +26224,187 @@ mod tests {
             0,
             "delivered row 1 must be absent from body and strap: {second}"
         );
+    }
+
+    #[tokio::test]
+    async fn snapshot_excludes_a_delivered_row_past_the_fill_point_from_the_strap() {
+        let (store, _ids) = store_with_six_ranked_rows("probe", false).await;
+        let delivered = reported_ledger();
+        let scope = crate::context::delivered::SessionScope::new("probe", "sess-a", None);
+        let (_, row6) = store.get("probe", "6").await.unwrap().unwrap();
+        let key = crate::context::delivered::delivery_key(
+            "6",
+            &crate::rdf::provenance::decorate_content(&row6.content, &row6.metadata),
+        );
+        delivered.mark_delivered(&scope, &[key]);
+        let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        let text = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("snapshot");
+        let (_, strap) = text.split_once("Domain strap").expect("strap");
+        assert!(
+            !strap.contains("\"id\": \"6\""),
+            "a delivered row past the fill point stays out of the strap: {text}"
+        );
+        assert!(
+            text.contains("### Already delivered (1): 6"),
+            "it is still named: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_all_delivered_body_says_so_instead_of_no_memories() {
+        let (store, _ids) = store_with_six_ranked_rows("probe", false).await;
+        let delivered = reported_ledger();
+        let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        for _ in 0..2 {
+            get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
+                .await
+                .expect("snapshot");
+        }
+        let third = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("third snapshot");
+        assert!(
+            !third.contains("No active memories found"),
+            "delivered is not empty: {third}"
+        );
+        assert!(
+            third.contains("All active memories are already delivered in this context (6)"),
+            "{third}"
+        );
+        assert!(third.contains("### Already delivered (6):"), "{third}");
+    }
+
+    #[tokio::test]
+    async fn snapshot_strap_still_considers_community_summaries() {
+        let (store, _ids) = store_with_six_ranked_rows("probe", false).await;
+        let mut p = payload("community-row");
+        p.memory_type = "community_summary".to_string();
+        p.metadata = serde_json::json!({ "access_count": 100, "domain": "demo", "valid_from": 9_999_999_999i64 });
+        let vector = StubEmbedder.embed(&p.content).await.unwrap();
+        store
+            .upsert("probe", "community-1", vector, p)
+            .await
+            .expect("seed community row");
+
+        let delivered = reported_ledger();
+        let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        let text = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("snapshot");
+        let (_, strap) = text.split_once("Domain strap").expect("strap");
+        assert!(
+            strap.contains("\"id\": \"community-1\""),
+            "a community summary stays a strap candidate: {text}"
+        );
+    }
+
+    /// A community summary reaches the strap only when it would survive the
+    /// body's own filtering: an archived or superseded one must not reappear
+    /// there after the body hid it.
+    #[tokio::test]
+    async fn snapshot_strap_leaves_out_archived_and_superseded_community_summaries() {
+        let (store, _ids) = store_with_six_ranked_rows("probe", false).await;
+        // All three outrank the body in the strap; only the live one may show.
+        for (id, meta) in [
+            (
+                "community-archived",
+                serde_json::json!({ "access_count": 300, "domain": "demo", "valid_from": 9_999_999_997i64, "archived": true }),
+            ),
+            (
+                "community-superseded",
+                serde_json::json!({ "access_count": 200, "domain": "demo", "valid_from": 9_999_999_998i64, "superseded_by": "community-live" }),
+            ),
+            (
+                "community-live",
+                serde_json::json!({ "access_count": 100, "domain": "demo", "valid_from": 9_999_999_999i64 }),
+            ),
+        ] {
+            let mut p = payload(id);
+            p.memory_type = "community_summary".to_string();
+            p.metadata = meta;
+            let vector = StubEmbedder.embed(&p.content).await.unwrap();
+            store
+                .upsert("probe", id, vector, p)
+                .await
+                .expect("seed community row");
+        }
+
+        let delivered = reported_ledger();
+        let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        let text = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("snapshot");
+        let (_, strap) = text.split_once("Domain strap").expect("strap");
+        assert!(
+            strap.contains("\"id\": \"community-live\""),
+            "a live summary stays a strap candidate: {text}"
+        );
+        assert!(
+            !strap.contains("community-archived"),
+            "an archived summary cannot reach the strap: {text}"
+        );
+        assert!(
+            !strap.contains("community-superseded"),
+            "a superseded summary cannot reach the strap: {text}"
+        );
+    }
+
+    #[test]
+    fn already_delivered_line_is_bounded_and_says_how_many_more() {
+        let ids: Vec<String> = (0..200).map(|i| format!("memory-{i:04}")).collect();
+        let line = already_delivered_line(&ids);
+        assert!(
+            line.starts_with("### Already delivered (200): memory-0000"),
+            "{line}"
+        );
+        assert!(
+            line.len() <= ALREADY_DELIVERED_MAX_BYTES + 128,
+            "line is {} bytes",
+            line.len()
+        );
+        assert!(
+            line.contains(&format!(
+                "… (+{} more; neurostrata_get_memory <id> reads one whole)",
+                200 - ALREADY_DELIVERED_MAX_IDS
+            )),
+            "{line}"
+        );
+        assert_eq!(
+            already_delivered_line(&ids[..3]),
+            "### Already delivered (3): memory-0000, memory-0001, memory-0002"
+        );
+
+        // Long ids: the 2,000-byte cap binds before the id cap, so the named
+        // list is shorter than 50 and the closing count says what was left out.
+        let long_ids: Vec<String> = (0..200)
+            .map(|i| format!("memory-{i:04}-{}", "x".repeat(40)))
+            .collect();
+        let added = long_ids[0].len() + 2;
+        let expected_shown = ALREADY_DELIVERED_MAX_BYTES / added;
+        assert!(expected_shown < ALREADY_DELIVERED_MAX_IDS);
+        let line = already_delivered_line(&long_ids);
+        assert!(
+            line.starts_with(&format!("### Already delivered (200): {}", long_ids[0])),
+            "{line}"
+        );
+        let named = line.split(" … (").next().expect("named part");
+        assert_eq!(
+            named.matches(", ").count() + 1,
+            expected_shown,
+            "the byte cap names {expected_shown} ids: {line}"
+        );
+        assert!(
+            line.contains(&format!(
+                "… (+{} more; neurostrata_get_memory <id> reads one whole)",
+                200 - expected_shown
+            )),
+            "{line}"
+        );
+        // The named part fits the cap, and one more id would not.
+        assert!(expected_shown * added <= ALREADY_DELIVERED_MAX_BYTES);
+        assert!((expected_shown + 1) * added > ALREADY_DELIVERED_MAX_BYTES);
     }
 
     #[tokio::test]
@@ -33599,13 +34384,14 @@ mod context_plan_tests {
                 corrupt_downgraded: false,
             };
             if *ended {
-                crate::task::claim::end_claim(
+                let outcome = crate::task::claim::end_claim(
                     &mut c,
                     crate::task::claim::EndReason::SessionEnded,
                     &now,
                     None,
                     None,
                 );
+                assert_eq!(outcome, crate::task::claim::EndOutcome::Recorded);
             }
             crate::task::claim::write_claim(&mut task, &c, Some("agent"));
             store
@@ -34916,6 +35702,15 @@ mod snapshot_narrow_read_tests {
     /// reply without the whole-namespace read. Each mode reads its own,
     /// identically seeded store, so neither call changes the other's doctor
     /// state.
+    ///
+    /// Whole-namespace list counts: a fresh registry does not trigger the
+    /// doctor, so Full does its one initial list and Narrow does its fallback
+    /// list (or none). A stale registry triggers it, and the doctor reads rows
+    /// inside a before/after generation bracket: Full does its initial list
+    /// plus the bracketed reload (2). Narrow adds the bracketed reload to
+    /// whatever it read first: at zero accessed rows it falls back (2), while
+    /// six accessed rows already decide the top five and the strap, so its
+    /// single whole-namespace list IS the bracketed reload (1).
     #[tokio::test]
     async fn every_fallback_gives_the_whole_namespace_reply() {
         for (accessed, fresh_registry, args, narrow_full_lists) in [
@@ -34930,6 +35725,7 @@ mod snapshot_narrow_read_tests {
             ),
             (6, true, json!({ "namespace": NS, "domain": "" }), 0),
             (6, false, json!({ "namespace": NS }), 1),
+            (0, false, json!({ "namespace": NS }), 2),
         ] {
             let mut replies = Vec::new();
             for read in [SnapshotRead::Full, SnapshotRead::Narrow] {
@@ -34940,7 +35736,11 @@ mod snapshot_narrow_read_tests {
                     .unwrap_or_else(|e| panic!("{read:?} snapshot, args {args}: {e}"));
                 let lists = store.full_lists.load(Ordering::SeqCst);
                 let expected = if read == SnapshotRead::Full {
-                    1
+                    if fresh_registry {
+                        1
+                    } else {
+                        2
+                    }
                 } else {
                     narrow_full_lists
                 };
@@ -34952,6 +35752,14 @@ mod snapshot_narrow_read_tests {
                     assert!(
                         reply.contains("DOCTOR REPORT:"),
                         "the doctor ran in the {read:?} call: {reply}"
+                    );
+                    // The generation bracket reads rows BETWEEN its two
+                    // snapshots, so a publish racing the row read cannot pair
+                    // stale rows with a newer snapshot.
+                    let events = store.bracket_events.lock().expect("bracket events");
+                    assert!(
+                        events.windows(3).any(|w| w == ["snap", "row", "snap"]),
+                        "the {read:?} call reads rows inside the bracket: {events:?}"
                     );
                 }
                 replies.push(reply);
@@ -34989,11 +35797,22 @@ mod snapshot_narrow_read_tests {
         inner: LadybugStore,
         full_lists: AtomicUsize,
         fail_full_lists: std::sync::atomic::AtomicBool,
+        /// The next N whole-namespace listings fail, then succeed. Lets a test
+        /// script a transient row-read failure followed by recovery.
+        fail_full_lists_remaining: AtomicUsize,
         fail_unqualified: std::sync::atomic::AtomicBool,
         /// When set, every `active_generations` read alternates between two
         /// sets, so the doctor's generation bracket never settles.
         flip_generations: std::sync::atomic::AtomicBool,
+        /// When set, `active_generation_snapshot` fails as a broken snapshot
+        /// contract would (corrupt stamp, unsupported store).
+        fail_snapshots: std::sync::atomic::AtomicBool,
         generation_reads: AtomicUsize,
+        /// Optional scripted row-pinned snapshot answers (consumed in order).
+        snapshot_script: std::sync::Mutex<std::collections::VecDeque<Vec<(String, u64, u64)>>>,
+        /// The bracket's calls in order: `"snap"` for a snapshot read,
+        /// `"row"` for the whole-namespace row read between them.
+        bracket_events: std::sync::Mutex<Vec<&'static str>>,
         /// Clears this session's context at the next namespace listing.
         clear_on_namespaces: std::sync::Mutex<
             Option<(
@@ -35048,8 +35867,28 @@ mod snapshot_narrow_read_tests {
         ) -> anyhow::Result<Vec<SearchResult>> {
             if ns == NS && u.is_none() && mt.is_none() {
                 self.full_lists.fetch_add(1, Ordering::SeqCst);
+                self.bracket_events
+                    .lock()
+                    .expect("counting store events")
+                    .push("row");
                 if self.fail_full_lists.load(Ordering::SeqCst) {
                     anyhow::bail!("injected whole-namespace list failure");
+                }
+                // Decrement only when > 0 so a scripted transient failure
+                // does not wrap the counter into a permanent failure.
+                let mut remaining = self.fail_full_lists_remaining.load(Ordering::SeqCst);
+                while remaining > 0 {
+                    match self.fail_full_lists_remaining.compare_exchange(
+                        remaining,
+                        remaining - 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => {
+                            anyhow::bail!("injected transient whole-namespace list failure");
+                        }
+                        Err(observed) => remaining = observed,
+                    }
                 }
             }
             self.inner.list(ns, u, mt).await
@@ -35080,6 +35919,36 @@ mod snapshot_narrow_read_tests {
                 return Ok(std::iter::once((read % 2) as u64).collect());
             }
             self.inner.active_generations(ns).await
+        }
+        async fn active_generation_snapshot(
+            &self,
+            ns: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.generation_reads.fetch_add(1, Ordering::SeqCst);
+            self.bracket_events
+                .lock()
+                .expect("counting store events")
+                .push("snap");
+            if self.fail_snapshots.load(Ordering::SeqCst) {
+                anyhow::bail!("injected snapshot contract failure: unreadable publication_version");
+            }
+            if let Some(scripted) = self
+                .snapshot_script
+                .lock()
+                .expect("counting store script lock")
+                .pop_front()
+            {
+                return Ok(scripted);
+            }
+            if self.flip_generations.load(Ordering::SeqCst) {
+                let read = self.generation_reads.load(Ordering::SeqCst);
+                return Ok(vec![(
+                    String::new(),
+                    (read % 2) as u64 + 1,
+                    read as u64 + 1,
+                )]);
+            }
+            self.inner.active_generation_snapshot(ns).await
         }
         async fn get(
             &self,
@@ -35138,9 +36007,13 @@ mod snapshot_narrow_read_tests {
             inner,
             full_lists: AtomicUsize::new(0),
             fail_full_lists: std::sync::atomic::AtomicBool::new(false),
+            fail_full_lists_remaining: AtomicUsize::new(0),
             fail_unqualified: std::sync::atomic::AtomicBool::new(false),
             flip_generations: std::sync::atomic::AtomicBool::new(false),
+            fail_snapshots: std::sync::atomic::AtomicBool::new(false),
             generation_reads: AtomicUsize::new(0),
+            snapshot_script: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            bracket_events: std::sync::Mutex::new(Vec::new()),
             clear_on_namespaces: std::sync::Mutex::new(None),
         })
     }
@@ -35154,8 +36027,8 @@ mod snapshot_narrow_read_tests {
         wrap_counting(inner)
     }
 
-    /// When the doctor's whole-namespace read fails after a narrow read, the
-    /// snapshot still answers, without a doctor report, and writes no doctor
+    /// When the doctor's whole-namespace read keeps failing, the snapshot
+    /// still answers, names the skipped target section, and writes no doctor
     /// state: the stored state stays as it was (so it cannot overwrite a run
     /// another snapshot recorded). The next snapshot, reads working again,
     /// meets the same 20th-session trigger and runs the doctor.
@@ -35169,15 +36042,43 @@ mod snapshot_narrow_read_tests {
         let store = wrap_counting(inner);
         store.fail_full_lists.store(true, Ordering::SeqCst);
         let dyn_store: Arc<dyn VectorStore> = store.clone();
+        // Only attempts followed by another retry sleep: 1..=7 (the 8th fails
+        // and returns immediately). Sum = 25+50+100+200+200+200+200 = 975ms.
+        let min_backoff_ms: u64 = (1..=7)
+            .map(|attempt| {
+                crate::diagnostic::bracket::row_read_retry_delay(attempt).as_millis() as u64
+            })
+            .sum();
+        // Lower bound only: proves the production retry path actually waited.
+        // Removing the sleep makes this complete in ~0ms.
+        let min_backoff = std::time::Duration::from_millis(min_backoff_ms.saturating_sub(100));
+        let started = std::time::Instant::now();
         let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
             .await
             .expect("the snapshot answers although the doctor read failed");
+        let elapsed = started.elapsed();
         assert_eq!(
             store.full_lists.load(Ordering::SeqCst),
-            1,
-            "the doctor tried"
+            8,
+            "the doctor retried the whole-namespace read inside the bounded bracket"
         );
-        assert!(!reply.contains("DOCTOR REPORT:"), "{reply}");
+        assert!(
+            elapsed >= min_backoff,
+            "persistent row-read retries must back off (elapsed {elapsed:?}, expected >= {min_backoff:?}); removing the production sleep would hot-loop"
+        );
+        assert!(reply.contains("DOCTOR REPORT:"), "{reply}");
+        assert!(
+            reply.contains("target section skipped: row read failed"),
+            "a persistent row-read failure is visible, not a silent skip: {reply}"
+        );
+        assert!(
+            reply.contains("after 8 attempt(s)"),
+            "the report names the bounded attempts: {reply}"
+        );
+        assert!(
+            reply.contains("doctor state not advanced"),
+            "and that the state did not advance: {reply}"
+        );
         assert!(
             reply.contains("probe::src/hot.rs#functions:hot@cc"),
             "{reply}"
@@ -35209,7 +36110,7 @@ mod snapshot_narrow_read_tests {
         );
         assert_eq!(
             store.full_lists.load(Ordering::SeqCst),
-            2,
+            9,
             "the next snapshot meets the same trigger and the doctor reads again"
         );
         let (_, registry) = dyn_store
@@ -35262,6 +36163,14 @@ mod snapshot_narrow_read_tests {
             !reply.contains("declared targets matching nothing"),
             "only the generation-dependent target section is skipped: {reply}"
         );
+        assert!(
+            reply.contains("target section skipped: active-generation bracket did not settle"),
+            "the skip is visible in the report, not silent: {reply}"
+        );
+        assert!(
+            reply.contains("after 8 attempt(s) and 8 row read(s); doctor state not advanced"),
+            "the report names the bounded attempts and that state did not advance: {reply}"
+        );
         assert_eq!(
             store.generation_reads.load(Ordering::SeqCst),
             16,
@@ -35289,6 +36198,289 @@ mod snapshot_narrow_read_tests {
             json!("0.0.1"),
             "the version is not advanced either"
         );
+    }
+
+    /// A transient row-read failure followed by generation churn must report
+    /// the terminal cause (the bracket never settled), not the earlier row-read
+    /// error that recovered. The safety outcome is the same either way; the
+    /// diagnosis is not.
+    #[tokio::test]
+    async fn a_recovered_row_read_then_unstable_bracket_reports_instability_not_row_read() {
+        let inner = test_store().await;
+        let last_run_ts = chrono::Utc::now().timestamp() - 3_600;
+        put_registry(&inner, 19, last_run_ts).await; // 20th session triggers doctor
+        let rid = crate::registry::registry_row_id(NS);
+        let (_, mut registry) = inner.get(NS, &rid).await.unwrap().expect("the registry");
+        registry.metadata["doctor_state"]["last_run_version"] = json!("0.0.1");
+        put(&inner, &rid, registry).await;
+        seed_mixed(&inner, 6).await;
+
+        let store = wrap_counting(inner);
+        // First attempt: row read fails (transient). Later attempts: row reads
+        // succeed but the generation set keeps moving, so the bracket never
+        // settles. The terminal cause is instability, not the recovered read.
+        store.fail_full_lists_remaining.store(1, Ordering::SeqCst);
+        store.flip_generations.store(true, Ordering::SeqCst);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
+            .await
+            .expect("the snapshot answers although the bracket never settled");
+
+        assert!(reply.contains("DOCTOR REPORT:"), "{reply}");
+        assert!(
+            reply.contains("target section skipped: active-generation bracket did not settle"),
+            "the terminal cause is instability: {reply}"
+        );
+        assert!(
+            !reply.contains("target section skipped: row read failed"),
+            "a recovered row-read error must not be reported as the terminal cause: {reply}"
+        );
+        assert!(
+            reply.contains("after 8 attempt(s) and 8 row read(s); doctor state not advanced"),
+            "the report names the bounded attempts and that state did not advance: {reply}"
+        );
+
+        let (_, registry) = dyn_store
+            .get(NS, &rid)
+            .await
+            .unwrap()
+            .expect("the registry row");
+        let state = &registry.metadata["doctor_state"];
+        assert_eq!(state["session_counter"], json!(19), "state unadvanced");
+        assert_eq!(
+            state["last_run_ts"],
+            json!(last_run_ts),
+            "not recorded as run"
+        );
+    }
+
+    /// A transient row-read failure recovers inside the bounded bracket: the
+    /// next attempt reads successfully, the generation pair is stable, and the
+    /// doctor runs instead of skipping the target section.
+    #[tokio::test]
+    async fn a_transient_row_read_failure_recovers_inside_the_doctor_bracket() {
+        let inner = test_store().await;
+        let last_run_ts = chrono::Utc::now().timestamp() - 3_600;
+        put_registry(&inner, 19, last_run_ts).await; // 20th session triggers doctor
+        let rid = crate::registry::registry_row_id(NS);
+        let (_, mut registry) = inner.get(NS, &rid).await.unwrap().expect("the registry");
+        registry.metadata["doctor_state"]["last_run_version"] = json!("0.0.1");
+        put(&inner, &rid, registry).await;
+        seed_mixed(&inner, 6).await;
+
+        let store = wrap_counting(inner);
+        store.fail_full_lists_remaining.store(1, Ordering::SeqCst);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
+            .await
+            .expect("the snapshot answers after a transient row-read failure");
+
+        assert!(reply.contains("DOCTOR REPORT:"), "{reply}");
+        assert!(
+            !reply.contains("target section skipped"),
+            "a recovered transient row-read failure must not skip the target section: {reply}"
+        );
+        assert!(
+            reply.contains("probe::src/hot.rs#functions:hot@cc"),
+            "the doctor classified the rows after recovery: {reply}"
+        );
+        assert_eq!(
+            store.full_lists.load(Ordering::SeqCst),
+            2,
+            "one failed read, then one successful bracketed read"
+        );
+
+        let (_, registry) = dyn_store
+            .get(NS, &rid)
+            .await
+            .unwrap()
+            .expect("the registry row");
+        let state = &registry.metadata["doctor_state"];
+        assert_eq!(state["session_counter"], json!(20), "doctor ran");
+        assert_ne!(state["last_run_ts"], json!(last_run_ts), "recorded as run");
+    }
+
+    /// A publish between the full-read row load and the post-read generation
+    /// snapshot must not be accepted: the doctor retries the bracketed row read
+    /// and only advances state after a stable before/after snapshot pair.
+    #[tokio::test]
+    async fn full_read_doctor_retries_when_generation_changes_after_row_read() {
+        let inner = test_store().await;
+        let last_run_ts = chrono::Utc::now().timestamp() - 3_600;
+        put_registry(&inner, 19, last_run_ts).await; // 20th session triggers doctor
+        let rid = crate::registry::registry_row_id(NS);
+        let (_, mut registry) = inner.get(NS, &rid).await.unwrap().expect("the registry");
+        registry.metadata["doctor_state"]["last_run_version"] = json!("0.0.1");
+        put(&inner, &rid, registry).await;
+        seed_mixed(&inner, 6).await;
+
+        let store = wrap_counting(inner);
+        // First attempt: snapshot before, row read, snapshot after with the
+        // SAME generation number but a bumped publication version (a publish
+        // that raced the row read). Second attempt: a stable pair. A one-shot
+        // post-read snapshot, or a version-blind bracket, would accept the
+        // first pair and never retry.
+        *store.snapshot_script.lock().unwrap() = std::collections::VecDeque::from([
+            vec![("src".to_string(), 1_u64, 1_u64)],
+            vec![("src".to_string(), 1_u64, 3_u64)],
+            vec![("src".to_string(), 1_u64, 3_u64)],
+            vec![("src".to_string(), 1_u64, 3_u64)],
+        ]);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let reply = handle_get_snapshot(
+            json!({ "namespace": NS, "read": "full" }),
+            dyn_store.clone(),
+        )
+        .await
+        .expect("snapshot answers");
+
+        assert!(reply.contains("DOCTOR REPORT:"), "{reply}");
+        assert!(
+            !reply.contains("generation set unstable"),
+            "mismatch must be retried, not reported as unstable: {reply}"
+        );
+        assert_eq!(
+            store.generation_reads.load(Ordering::SeqCst),
+            4,
+            "unstable first pair must be rejected and bracket retried"
+        );
+        // The rows are read BETWEEN the two snapshots of each attempt, so a
+        // publish racing the row read can never pair stale rows with a newer
+        // snapshot.
+        assert_eq!(
+            &store.bracket_events.lock().unwrap()[..6],
+            ["snap", "row", "snap", "snap", "row", "snap"],
+            "each attempt reads rows inside its own before/after snapshots"
+        );
+
+        let (_, registry) = dyn_store
+            .get(NS, &crate::registry::registry_row_id(NS))
+            .await
+            .unwrap()
+            .expect("the registry row");
+        let state = &registry.metadata["doctor_state"];
+        assert_ne!(
+            state["last_run_ts"],
+            json!(last_run_ts),
+            "doctor advanced only after stable bracket"
+        );
+        assert_eq!(state["session_counter"], json!(20));
+    }
+
+    /// A broken snapshot contract (a corrupt stamp, or a store that cannot
+    /// report the snapshot) must not lose the target section silently the way
+    /// a transient row-read error does: the report names it, the rest of the
+    /// doctor still runs, and the state does not advance.
+    #[tokio::test]
+    async fn a_snapshot_contract_error_is_visible_in_the_doctor_report() {
+        let inner = test_store().await;
+        let last_run_ts = chrono::Utc::now().timestamp() - 3_600;
+        put_registry(&inner, 19, last_run_ts).await;
+        let rid = crate::registry::registry_row_id(NS);
+        let (_, mut registry) = inner.get(NS, &rid).await.unwrap().expect("the registry");
+        registry.metadata["doctor_state"]["last_run_version"] = json!("0.0.1");
+        registry.metadata["enrichment_state"] = json!({ "state": "failed" });
+        put(&inner, &rid, registry).await;
+        seed_mixed(&inner, 6).await;
+
+        let store = wrap_counting(inner);
+        store.fail_snapshots.store(true, Ordering::SeqCst);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
+            .await
+            .expect("the snapshot answers although the snapshot contract is broken");
+
+        assert!(reply.contains("DOCTOR REPORT:"), "{reply}");
+        assert!(
+            reply.contains("target section skipped: active-generation snapshot failed"),
+            "the contract error is visible, not a silent skip: {reply}"
+        );
+        assert!(
+            reply.contains("injected snapshot contract failure"),
+            "the report names the cause: {reply}"
+        );
+        assert!(
+            reply.contains("doctor state not advanced"),
+            "and that the state did not advance: {reply}"
+        );
+        assert!(
+            reply.contains("enrichment state: failed"),
+            "the generation-independent diagnostics still report: {reply}"
+        );
+
+        let (_, registry) = dyn_store
+            .get(NS, &rid)
+            .await
+            .unwrap()
+            .expect("the registry row");
+        let state = &registry.metadata["doctor_state"];
+        assert_eq!(
+            state["session_counter"],
+            json!(19),
+            "the state is unadvanced"
+        );
+        assert_eq!(
+            state["last_run_ts"],
+            json!(last_run_ts),
+            "not recorded as run"
+        );
+    }
+
+    /// A pointer move is visible to the bracket in every shape it takes, not
+    /// only a generation-number change: a source swap keeps the generation
+    /// number and changes the source, and a rollback restore keeps both and
+    /// bumps the publication version. A set-only or version-blind bracket
+    /// would accept the first pair and never retry.
+    #[tokio::test]
+    async fn full_read_doctor_retries_on_a_source_swap_and_on_a_rollback_restore() {
+        for (label, before, after) in [
+            (
+                "source swap",
+                vec![("src-a".to_string(), 1_u64, 1_u64)],
+                vec![("src-b".to_string(), 1_u64, 1_u64)],
+            ),
+            (
+                "rollback restore",
+                vec![("src-a".to_string(), 1_u64, 2_u64)],
+                vec![("src-a".to_string(), 1_u64, 5_u64)],
+            ),
+        ] {
+            let inner = test_store().await;
+            let last_run_ts = chrono::Utc::now().timestamp() - 3_600;
+            put_registry(&inner, 19, last_run_ts).await; // 20th session triggers the doctor
+            seed_mixed(&inner, 6).await;
+            let store = wrap_counting(inner);
+            *store.snapshot_script.lock().unwrap() = std::collections::VecDeque::from([
+                before.clone(),
+                after.clone(),
+                after.clone(),
+                after.clone(),
+            ]);
+            let dyn_store: Arc<dyn VectorStore> = store.clone();
+            let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
+                .await
+                .expect("snapshot answers");
+            assert!(reply.contains("DOCTOR REPORT:"), "{label}: {reply}");
+            assert!(
+                !reply.contains("generation set unstable"),
+                "{label}: the mismatch is retried, not reported as unstable: {reply}"
+            );
+            assert_eq!(
+                store.generation_reads.load(Ordering::SeqCst),
+                4,
+                "{label}: the unstable first pair is rejected and the bracket retried"
+            );
+            let (_, registry) = dyn_store
+                .get(NS, &crate::registry::registry_row_id(NS))
+                .await
+                .unwrap()
+                .expect("the registry row");
+            assert_eq!(
+                registry.metadata["doctor_state"]["session_counter"],
+                json!(20),
+                "{label}: the doctor advances only after a stable bracket"
+            );
+        }
     }
 
     /// Two worktrees keep one active generation each and share a bare id; the

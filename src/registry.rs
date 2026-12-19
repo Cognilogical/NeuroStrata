@@ -1030,883 +1030,6 @@ pub async fn cached_project_root(
     )
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-
-    fn write_marker(dir: &std::path::Path, ns: &str) {
-        std::fs::create_dir_all(dir.join(".NeuroStrata")).unwrap();
-        std::fs::write(
-            dir.join(".NeuroStrata").join("config.json"),
-            format!(r#"{{"version":1,"namespace":"{ns}"}}"#),
-        )
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn marked_namespace_cache_ignores_a_caller_root() {
-        use crate::guard::testkit::{MockStore, StubEmbedder};
-        let tmp = tempfile::tempdir().unwrap();
-        let base = dunce::canonicalize(tmp.path()).unwrap();
-        let repo = base.join("repo");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::create_dir_all(repo.join("sub")).unwrap();
-        write_marker(&repo, "example-project");
-        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
-        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
-        let root = repo.to_string_lossy().into_owned();
-        cache_project_root(&store, Some(&emb), "example-project", &root).await;
-
-        let sub = repo.join("sub").to_string_lossy().into_owned();
-        // The marker names the namespace in any case spelling.
-        for ns in ["example-project", "Example-Project"] {
-            cache_project_root_unless_marked(&store, Some(&emb), ns, &sub).await;
-            assert_eq!(
-                cached_project_root(&store, "example-project")
-                    .await
-                    .unwrap(),
-                Some(root.clone())
-            );
-        }
-
-        // A broken marker is no reason to overwrite either.
-        write_marker(&repo.join("sub"), "x");
-        std::fs::write(
-            repo.join("sub").join(".NeuroStrata").join("config.json"),
-            b"{ no",
-        )
-        .unwrap();
-        cache_project_root_unless_marked(&store, Some(&emb), "example-project", &sub).await;
-        assert_eq!(
-            cached_project_root(&store, "example-project")
-                .await
-                .unwrap(),
-            Some(root.clone())
-        );
-
-        // A caller folder outside the marked checkout (no marker of its own)
-        // does not move the cached root either.
-        let elsewhere = base.join("scratch");
-        std::fs::create_dir_all(&elsewhere).unwrap();
-        let elsewhere = elsewhere.to_string_lossy().into_owned();
-        cache_project_root_unless_marked(&store, Some(&emb), "example-project", &elsewhere).await;
-        assert_eq!(
-            cached_project_root(&store, "example-project")
-                .await
-                .unwrap(),
-            Some(root)
-        );
-    }
-
-    /// The cached checkout's marker is unreadable: an unmarked second clone
-    /// must not relocate the pinned root, just as a caller's own unreadable
-    /// marker is a warning-and-no-op.
-    #[tokio::test]
-    async fn unmarked_caller_keeps_a_cached_root_with_an_unreadable_marker() {
-        use crate::guard::testkit::{MockStore, StubEmbedder};
-        let tmp = tempfile::tempdir().unwrap();
-        let base = dunce::canonicalize(tmp.path()).unwrap();
-        let pinned = base.join("pinned");
-        let caller = base.join("caller");
-        for dir in [&pinned, &caller] {
-            std::fs::create_dir_all(dir).unwrap();
-        }
-        std::fs::create_dir_all(pinned.join(".git")).unwrap();
-        write_marker(&pinned, "example-project");
-        std::fs::write(pinned.join(".NeuroStrata").join("config.json"), b"{ no").unwrap();
-        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
-        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
-        cache_project_root(
-            &store,
-            Some(&emb),
-            "example-project",
-            &pinned.to_string_lossy(),
-        )
-        .await;
-        cache_project_root_unless_marked(
-            &store,
-            Some(&emb),
-            "example-project",
-            &caller.to_string_lossy(),
-        )
-        .await;
-        assert_eq!(
-            cached_project_root(&store, "example-project")
-                .await
-                .unwrap(),
-            Some(pinned.to_string_lossy().into_owned())
-        );
-    }
-
-    /// A caller that started before a marker writer pinned the root sees the
-    /// pin: its checks run under the row lock, not before it.
-    #[tokio::test]
-    async fn unmarked_caller_waiting_on_the_lock_keeps_a_root_pinned_meanwhile() {
-        use crate::guard::testkit::{MockStore, StubEmbedder};
-        let tmp = tempfile::tempdir().unwrap();
-        let base = dunce::canonicalize(tmp.path()).unwrap();
-        let old = base.join("old");
-        let pinned = base.join("pinned");
-        let caller = base.join("caller");
-        for dir in [&old, &pinned, &caller] {
-            std::fs::create_dir_all(dir).unwrap();
-        }
-        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
-        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
-        cache_project_root(
-            &store,
-            Some(&emb),
-            "example-project",
-            &old.to_string_lossy(),
-        )
-        .await;
-
-        let held = REGISTRY_ROW_LOCK.lock().await;
-        let task = {
-            let (store, emb) = (store.clone(), emb.clone());
-            let caller = caller.to_string_lossy().into_owned();
-            tokio::spawn(async move {
-                cache_project_root_unless_marked(&store, Some(&emb), "example-project", &caller)
-                    .await
-            })
-        };
-        // Let the caller run up to the lock.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        // A marker writer pins the root while the caller waits.
-        write_marker(&pinned, "example-project");
-        assert!(
-            cache_project_root_locked(
-                &store,
-                Some(&emb),
-                "example-project",
-                &pinned.to_string_lossy()
-            )
-            .await
-        );
-        drop(held);
-        task.await.unwrap();
-        assert_eq!(
-            cached_project_root(&store, "example-project")
-                .await
-                .unwrap(),
-            Some(pinned.to_string_lossy().into_owned())
-        );
-    }
-
-    #[tokio::test]
-    async fn unmarked_namespace_cache_still_follows_callers() {
-        use crate::guard::testkit::{MockStore, StubEmbedder};
-        let tmp = tempfile::tempdir().unwrap();
-        let base = dunce::canonicalize(tmp.path()).unwrap();
-        let repo = base.join("repo");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        // A marker that names another namespace does not pin this one.
-        write_marker(&repo, "other-project");
-        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
-        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
-        let first = repo.to_string_lossy().into_owned();
-        cache_project_root_unless_marked(&store, Some(&emb), "example-project", &first).await;
-        assert_eq!(
-            cached_project_root(&store, "example-project")
-                .await
-                .unwrap(),
-            Some(first)
-        );
-        let plain = base.join("plain");
-        std::fs::create_dir_all(&plain).unwrap();
-        let second = plain.to_string_lossy().into_owned();
-        cache_project_root_unless_marked(&store, Some(&emb), "example-project", &second).await;
-        assert_eq!(
-            cached_project_root(&store, "example-project")
-                .await
-                .unwrap(),
-            Some(second)
-        );
-    }
-
-    #[tokio::test]
-    async fn set_project_root_stores_the_given_root() {
-        use crate::guard::testkit::{MockStore, StubEmbedder};
-        let tmp = tempfile::tempdir().unwrap();
-        let base = dunce::canonicalize(tmp.path()).unwrap();
-        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
-        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
-        set_project_root(&store, Some(&emb), "example-project", &base).await;
-        assert_eq!(
-            cached_project_root(&store, "example-project")
-                .await
-                .unwrap(),
-            Some(base.to_string_lossy().into_owned())
-        );
-    }
-
-    /// A store whose `get` yields after reading, so two read-modify-write
-    /// sequences on one row interleave unless something serializes them.
-    struct YieldStore {
-        inner: crate::guard::testkit::MockStore,
-    }
-    impl crate::traits::AsAny for YieldStore {
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-    }
-    #[async_trait::async_trait]
-    impl VectorStore for YieldStore {
-        async fn init(&self, ns: &str) -> anyhow::Result<()> {
-            self.inner.init(ns).await
-        }
-        async fn upsert(
-            &self,
-            ns: &str,
-            id: &str,
-            v: Vec<f32>,
-            p: MemoryPayload,
-        ) -> anyhow::Result<crate::traits::UpsertReport> {
-            self.inner.upsert(ns, id, v, p).await
-        }
-        async fn search(
-            &self,
-            ns: &str,
-            v: Vec<f32>,
-            l: usize,
-            it: bool,
-            ia: bool,
-        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
-            self.inner.search(ns, v, l, it, ia).await
-        }
-        async fn delete(&self, ns: &str, id: &str) -> anyhow::Result<()> {
-            self.inner.delete(ns, id).await
-        }
-        async fn clear_ingested(&self, ns: &str) -> anyhow::Result<()> {
-            self.inner.clear_ingested(ns).await
-        }
-        async fn relink_edges(&self, ns: &str, sk: &str) -> anyhow::Result<usize> {
-            self.inner.relink_edges(ns, sk).await
-        }
-        async fn list(
-            &self,
-            ns: &str,
-            u: Option<&str>,
-            mt: Option<&str>,
-        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
-            self.inner.list(ns, u, mt).await
-        }
-        async fn get(
-            &self,
-            ns: &str,
-            id: &str,
-        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
-            let found = self.inner.get(ns, id).await;
-            tokio::task::yield_now().await;
-            found
-        }
-        async fn relocate(
-            &self,
-            id: &str,
-            from: &str,
-            to: &str,
-        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
-            self.inner.relocate(id, from, to).await
-        }
-        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
-            self.inner.list_namespaces().await
-        }
-        async fn export_graph(
-            &self,
-            ir: bool,
-            ia: bool,
-            pc: &std::collections::HashMap<String, std::path::PathBuf>,
-            ao: Option<&crate::source_context::ScopedAnchorOverride>,
-        ) -> anyhow::Result<serde_json::Value> {
-            self.inner.export_graph(ir, ia, pc, ao).await
-        }
-        async fn increment_access_count(&self, ns: &str, id: &str) -> anyhow::Result<()> {
-            self.inner.increment_access_count(ns, id).await
-        }
-        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
-            self.inner.export_database(dir).await
-        }
-        async fn checkpoint(&self) -> anyhow::Result<()> {
-            self.inner.checkpoint().await
-        }
-    }
-
-    pub(crate) fn yield_store() -> Arc<dyn VectorStore> {
-        Arc::new(YieldStore {
-            inner: crate::guard::testkit::MockStore::new(),
-        })
-    }
-
-    #[tokio::test]
-    async fn cache_write_and_domain_registry_write_both_survive() {
-        use crate::guard::testkit::StubEmbedder;
-        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
-        for i in 0..50 {
-            let store = yield_store();
-            let root = format!("/example/root-{i}");
-            let domains = vec!["auth".to_string()];
-            let (_, warning) = tokio::join!(
-                cache_project_root(&store, Some(&emb), "example-project", &root),
-                write_registry(&store, &emb, "example-project", &domains),
-            );
-            assert_eq!(warning, None, "round {i}");
-            assert_eq!(
-                cached_project_root(&store, "example-project")
-                    .await
-                    .unwrap(),
-                Some(root),
-                "round {i}: the cached root"
-            );
-            assert_eq!(
-                read_domains(&store, "example-project").await.unwrap(),
-                domains,
-                "round {i}: the domain registry"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn doctor_state_write_keeps_concurrent_project_root() {
-        use crate::guard::testkit::StubEmbedder;
-        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
-        for i in 0..20 {
-            let store = yield_store();
-            cache_project_root(&store, Some(&emb), "example-project", "/example/old").await;
-            let root = std::path::PathBuf::from(format!("/example/new-{i}"));
-            let state = serde_json::json!({ "session_counter": i });
-            tokio::join!(
-                write_doctor_state(&store, "example-project", state),
-                set_project_root(&store, Some(&emb), "example-project", &root),
-            );
-            assert_eq!(
-                cached_project_root(&store, "example-project")
-                    .await
-                    .unwrap(),
-                Some(root.to_string_lossy().into_owned()),
-                "round {i}: the root"
-            );
-            let (_, payload) = store
-                .get("example-project", &registry_row_id("example-project"))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                payload.metadata["doctor_state"]["session_counter"],
-                serde_json::json!(i),
-                "round {i}: the doctor state"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn set_project_root_maps_linked_worktree_to_main_checkout() {
-        use crate::guard::testkit::{MockStore, StubEmbedder};
-        let tmp = tempfile::tempdir().unwrap();
-        let base = dunce::canonicalize(tmp.path()).unwrap();
-        let main = base.join("main");
-        let linked = base.join("linked");
-        std::fs::create_dir_all(&main).unwrap();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-                .args(args)
-                .current_dir(&main)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{args:?}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        git(&["init", "-b", "main"]);
-        git(&["commit", "--allow-empty", "-m", "init"]);
-        git(&[
-            "worktree",
-            "add",
-            "-b",
-            "feature/linked",
-            linked.to_str().unwrap(),
-        ]);
-        std::fs::create_dir_all(linked.join("pkg")).unwrap();
-        // A main checkout holding only `.git` is not taken as one (it may be
-        // a separate git dir); a real checkout holds files.
-        std::fs::create_dir_all(main.join("pkg")).unwrap();
-
-        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
-        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
-        set_project_root(&store, Some(&emb), "example-project", &linked.join("pkg")).await;
-        assert_eq!(
-            cached_project_root(&store, "example-project")
-                .await
-                .unwrap(),
-            Some(main.join("pkg").to_string_lossy().into_owned())
-        );
-    }
-
-    #[test]
-    fn a_registry_row_id_is_stable_and_namespaced() {
-        let id = registry_row_id("NeuroStrata");
-        assert_eq!(id, registry_row_id("NeuroStrata"), "stable for a namespace");
-        assert_ne!(id, registry_row_id("Other"), "distinct per namespace");
-        let parsed = uuid::Uuid::parse_str(&id).expect("the mesh skips a non-UUID id");
-        assert_eq!(parsed.get_version_num(), 5);
-    }
-
-    #[test]
-    fn registry_domains_sorts_and_deduplicates_and_registry_metadata_round_trips() {
-        let metadata = serde_json::json!({
-            "domain_registry": { "domains": ["database-access", "auth", "auth"] }
-        });
-
-        let domains = registry_domains(&metadata);
-        assert_eq!(domains, vec!["auth", "database-access"]);
-
-        let round_tripped = registry_metadata(&domains);
-        assert_eq!(registry_domains(&round_tripped), domains);
-        assert_eq!(round_tripped["eligibility"], serde_json::json!("private"));
-    }
-
-    #[test]
-    fn registry_domains_of_an_absent_or_malformed_shape_is_empty() {
-        assert!(registry_domains(&serde_json::json!({})).is_empty());
-        assert!(registry_domains(&serde_json::json!({ "domain_registry": "x" })).is_empty());
-    }
-
-    #[test]
-    fn only_a_row_carrying_domain_registry_is_the_registry_row() {
-        assert!(is_registry_row(&serde_json::json!({
-            "domain_registry": { "domains": [] }
-        })));
-        assert!(!is_registry_row(&serde_json::json!({ "domain": "auth" })));
-        assert!(!is_registry_row(&serde_json::json!({})));
-    }
-
-    #[tokio::test]
-    async fn cached_project_root_treats_missing_or_invalid_metadata_as_none() {
-        use crate::guard::testkit::MockStore;
-        use crate::traits::VectorStore;
-        use std::sync::Arc;
-
-        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
-
-        // No registry row at all -> Ok(None).
-        assert_eq!(
-            cached_project_root(&store, "ns")
-                .await
-                .expect("missing row ok"),
-            None
-        );
-
-        // A registry row whose `project_root` is blank -> Ok(None).
-        store
-            .upsert(
-                "ns",
-                &registry_row_id("ns"),
-                vec![0.0; 4],
-                MemoryPayload {
-                    content: "registry".to_string(),
-                    user_id: "system".to_string(),
-                    memory_type: "fact".to_string(),
-                    agent_name: None,
-                    location: String::new(),
-                    location_lines: String::new(),
-                    metadata: serde_json::json!({
-                        "domain_registry": { "domains": [] },
-                        "project_root": "   ",
-                    }),
-                },
-            )
-            .await
-            .expect("upsert registry row");
-        assert_eq!(
-            cached_project_root(&store, "ns")
-                .await
-                .expect("blank root ok"),
-            None
-        );
-
-        // A valid, non-blank root is trimmed and returned.
-        store
-            .upsert(
-                "ns",
-                &registry_row_id("ns"),
-                vec![0.0; 4],
-                MemoryPayload {
-                    content: "registry".to_string(),
-                    user_id: "system".to_string(),
-                    memory_type: "fact".to_string(),
-                    agent_name: None,
-                    location: String::new(),
-                    location_lines: String::new(),
-                    metadata: serde_json::json!({
-                        "domain_registry": { "domains": [] },
-                        "project_root": "  /work/project  ",
-                    }),
-                },
-            )
-            .await
-            .expect("upsert registry row with root");
-        assert_eq!(
-            cached_project_root(&store, "ns")
-                .await
-                .expect("valid root ok"),
-            Some("/work/project".to_string())
-        );
-    }
-
-    #[tokio::test]
-    async fn cached_project_root_propagates_store_read_error() {
-        use crate::guard::testkit::MockStore;
-        use crate::traits::{AsAny, UpsertReport, VectorStore};
-        use std::sync::Arc;
-
-        struct ErrStore {
-            inner: Arc<MockStore>,
-        }
-        impl AsAny for ErrStore {
-            fn as_any(&self) -> &dyn std::any::Any {
-                self
-            }
-        }
-        #[async_trait::async_trait]
-        impl VectorStore for ErrStore {
-            async fn init(&self, ns: &str) -> anyhow::Result<()> {
-                self.inner.init(ns).await
-            }
-            async fn upsert(
-                &self,
-                ns: &str,
-                id: &str,
-                v: Vec<f32>,
-                p: MemoryPayload,
-            ) -> anyhow::Result<UpsertReport> {
-                self.inner.upsert(ns, id, v, p).await
-            }
-            async fn search(
-                &self,
-                ns: &str,
-                v: Vec<f32>,
-                l: usize,
-                it: bool,
-                ia: bool,
-            ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
-                self.inner.search(ns, v, l, it, ia).await
-            }
-            async fn delete(&self, ns: &str, id: &str) -> anyhow::Result<()> {
-                self.inner.delete(ns, id).await
-            }
-            async fn clear_ingested(&self, ns: &str) -> anyhow::Result<()> {
-                self.inner.clear_ingested(ns).await
-            }
-            async fn relink_edges(&self, ns: &str, sk: &str) -> anyhow::Result<usize> {
-                self.inner.relink_edges(ns, sk).await
-            }
-            async fn list(
-                &self,
-                ns: &str,
-                u: Option<&str>,
-                mt: Option<&str>,
-            ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
-                self.inner.list(ns, u, mt).await
-            }
-            async fn get(
-                &self,
-                ns: &str,
-                id: &str,
-            ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
-                if id == registry_row_id(ns) {
-                    Err(anyhow::anyhow!("boom-read"))
-                } else {
-                    self.inner.get(ns, id).await
-                }
-            }
-            async fn relocate(
-                &self,
-                id: &str,
-                from: &str,
-                to: &str,
-            ) -> anyhow::Result<crate::traits::RelocateOutcome> {
-                self.inner.relocate(id, from, to).await
-            }
-            async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
-                self.inner.list_namespaces().await
-            }
-            async fn export_graph(
-                &self,
-                ir: bool,
-                ia: bool,
-                pc: &std::collections::HashMap<String, std::path::PathBuf>,
-                ao: Option<&crate::source_context::ScopedAnchorOverride>,
-            ) -> anyhow::Result<serde_json::Value> {
-                self.inner.export_graph(ir, ia, pc, ao).await
-            }
-            async fn increment_access_count(&self, ns: &str, id: &str) -> anyhow::Result<()> {
-                self.inner.increment_access_count(ns, id).await
-            }
-            async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
-                self.inner.export_database(dir).await
-            }
-            async fn checkpoint(&self) -> anyhow::Result<()> {
-                self.inner.checkpoint().await
-            }
-        }
-
-        let store: Arc<dyn VectorStore> = Arc::new(ErrStore {
-            inner: Arc::new(MockStore::new()),
-        });
-        let err = cached_project_root(&store, "ns")
-            .await
-            .expect_err("store read must fail closed");
-        assert!(err.to_string().contains("boom-read"));
-    }
-
-    // --- F15 (neurostrata-hs23) Domain DAG and aliases ---
-    #[test]
-    fn test_f15_domain_dag_parent_aliases_and_cycle_rejection() {
-        // Valid parent/child DAG with normalized aliases
-        let valid = serde_json::json!([
-            {"slug":"parent","parent":null,"aliases":["par","parent-alias"],"concept_iri":null},
-            {"slug":"child","parent":"parent","aliases":["kid"],"concept_iri":null}
-        ]);
-        assert!(validate_domain_entries(&valid.as_array().unwrap()).is_ok());
-
-        // Alias dedup: duplicate alias within same entry -> collision
-        let dup_alias = serde_json::json!([
-            {"slug":"a","parent":null,"aliases":["z","z"],"concept_iri":null}
-        ]);
-        let err = validate_domain_entries(&dup_alias.as_array().unwrap()).unwrap_err();
-        assert!(err.contains("collides"), "duplicate alias: {}", err);
-
-        // Parent cycle a -> b -> a
-        let cycle = serde_json::json!([
-            {"slug":"a","parent":"b","aliases":[],"concept_iri":null},
-            {"slug":"b","parent":"a","aliases":[],"concept_iri":null}
-        ]);
-        let err = validate_domain_entries(&cycle.as_array().unwrap()).unwrap_err();
-        assert!(err.contains("cycle"), "expected cycle error, got: {}", err);
-
-        // Case-folded alias collision with slug across entries
-        let case_collision = serde_json::json!([
-            {"slug":"auth","parent":null,"aliases":["AUTH"],"concept_iri":null}
-        ]);
-        let err = validate_domain_entries(&case_collision.as_array().unwrap()).unwrap_err();
-        assert!(
-            err.contains("collides"),
-            "expected alias collision, got: {}",
-            err
-        );
-
-        // registry_metadata_v2 sorts and preserves v2 shape; write_registry preserves unrelated keys
-        let entries = serde_json::json!([
-            {"slug":"auth","parent":null,"aliases":["authentication"],"concept_iri":"http://example/auth"}
-        ]).as_array().unwrap().to_vec();
-        let v2_meta = registry_metadata_v2(&entries);
-        assert!(
-            v2_meta
-                .get("domain_registry")
-                .unwrap()
-                .get("version")
-                .unwrap()
-                .as_u64()
-                == Some(2)
-        );
-        let slugs: Vec<String> = v2_meta.get("domain_registry").unwrap()["domains"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.get("slug").unwrap().as_str().unwrap().to_string())
-            .collect();
-        assert_eq!(slugs, vec!["auth"]);
-    }
-
-    // F12 (neurostrata-o2m6) Watermarks
-    #[tokio::test]
-    async fn test_f12_enrichment_watermark_persistence_and_normalization() {
-        use crate::guard::testkit::{MockStore, StubEmbedder};
-        use crate::traits::VectorStore;
-        use std::sync::Arc;
-        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
-        let emb_trait: Arc<dyn crate::traits::Embedder> = Arc::new(StubEmbedder);
-        let _emb = Arc::new(StubEmbedder);
-        let namespace = "test-f12";
-        // Pre-populate registry row so enrichment_commit needs no emb
-        let payload = MemoryPayload {
-            content: registry_content(namespace),
-            user_id: "system".to_string(),
-            memory_type: "fact".to_string(),
-            agent_name: None,
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: serde_json::json!({
-                "domain_registry": {"version":2,"domains":[{"slug":"x","parent":null,"aliases":[],"concept_iri":null}]},
-                "eligibility":"private"
-            }),
-        };
-        let _ = store
-            .upsert(
-                namespace,
-                &registry_row_id(namespace),
-                vec![0.0; 4],
-                payload,
-            )
-            .await;
-
-        let wm = serde_json::json!({
-            "last_enriched_at":"2026-01-01T00:00:00Z",
-            "enriched_count":42,
-            "extractor_fingerprint":"fp-1",
-            "source_digest":"digest-abc"
-        });
-        enrichment_commit(
-            &store,
-            Some(&emb_trait),
-            namespace,
-            wm.clone(),
-            serde_json::json!({"stages":[]}),
-        )
-        .await
-        .unwrap();
-
-        let meta = store
-            .get(namespace, &registry_row_id(namespace))
-            .await
-            .unwrap()
-            .unwrap()
-            .1
-            .metadata;
-        let state = enrichment_state(&meta);
-        let stored_wm = state.get("watermark").cloned().unwrap();
-        assert_eq!(stored_wm["enriched_count"], 42);
-        assert_eq!(stored_wm["extractor_fingerprint"], "fp-1");
-        assert_eq!(stored_wm["source_digest"], "digest-abc");
-
-        // Normalization: number -> structured object, null -> zeroed
-        let norm = normalize_watermark(serde_json::json!(99));
-        assert_eq!(norm["enriched_count"], 99);
-        assert!(norm["last_enriched_at"].is_null());
-        assert_eq!(norm["extractor_fingerprint"], "");
-
-        // Read back via enrichment_state on payload metadata
-        assert_eq!(enrichment_state(&meta).get("state").unwrap(), "done");
-    }
-
-    // F14 (neurostrata-u6yl / neurostrata-bgik) Enrichment telemetry
-    #[test]
-    fn test_f14_enrichment_telemetry_shape_and_failure_recording() {
-        // normalize_telemetry sorting + totals
-        let telemetry = serde_json::json!({
-            "stages": [
-                {"name":"load","count":4,"failures":1,"latency_ms":200,"fingerprint":"f2","last_error":null},
-                {"name":"extract","count":1,"failures":0,"latency_ms":50,"fingerprint":"f1","last_error":null}
-            ]
-        });
-        let norm = normalize_telemetry(telemetry);
-        let stages = norm.get("stages").unwrap().as_array().unwrap();
-        assert_eq!(stages.len(), 2);
-        assert_eq!(stages[0]["name"], "extract");
-        assert_eq!(stages[1]["name"], "load");
-        let totals = norm.get("totals").unwrap();
-        assert_eq!(totals["count"], 5);
-        assert_eq!(totals["failures"], 1);
-        assert_eq!(totals["latency_ms"], 250);
-
-        // enrichment_fail recording (simulated using direct metadata mutation + state construction)
-        let meta = serde_json::json!({
-            "enrichment_state": {
-                "state":"running",
-                "watermark":null,
-                "lock_holder":"worker-3",
-                "lock_acquired_at":"2026-01-01T00:00:00Z",
-                "rerun_passes":[],
-                "telemetry":{"stages":[{"name":"ingest","count":2,"failures":0,"latency_ms":30,"fingerprint":"","last_error":null}],"totals":{"count":2,"failures":0,"latency_ms":30}}
-            }
-        });
-        // Verify failure path sets state, increments failures, last_error, clears lock
-        let state_before = enrichment_state(&meta);
-        assert_eq!(state_before.get("state").unwrap(), "running");
-        assert_eq!(state_before.get("lock_holder").unwrap(), "worker-3");
-        // Direct construction of failed record (mirrors enrichment_fail)
-        let failed_state = enrichment_state_record(
-            "failed",
-            serde_json::json!(null),
-            None,
-            None,
-            vec![],
-            serde_json::json!({
-                "stages":[{"name":"ingest","count":2,"failures":1,"latency_ms":30,"fingerprint":"","last_error":"bad file"}]
-            }),
-        );
-        assert_eq!(failed_state["state"], "failed");
-        assert!(failed_state.get("lock_holder").unwrap().is_null());
-        let t = failed_state.get("telemetry").unwrap();
-        let stage = t.get("stages").unwrap().as_array().unwrap()[0].clone();
-        assert_eq!(stage["failures"], 1);
-        assert_eq!(stage["last_error"], "bad file");
-    }
-
-    // F24 (neurostrata-mlle / neurostrata-cjb3) Enrichment locking
-    #[tokio::test]
-    async fn test_f24_enrichment_lock_acquire_conflict_and_release() {
-        use crate::guard::testkit::{MockStore, StubEmbedder};
-        use crate::traits::VectorStore;
-        use std::sync::Arc;
-        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
-        let emb_trait: Arc<dyn crate::traits::Embedder> = Arc::new(StubEmbedder);
-        let _emb = Arc::new(StubEmbedder);
-        let namespace = "test-f24";
-        let payload = MemoryPayload {
-            content: registry_content(namespace),
-            user_id: "system".to_string(),
-            memory_type: "fact".to_string(),
-            agent_name: None,
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: serde_json::json!({
-                "domain_registry":{"version":2,"domains":[]},
-                "eligibility":"private"
-            }),
-        };
-        let _ = store
-            .upsert(
-                namespace,
-                &registry_row_id(namespace),
-                vec![0.0; 4],
-                payload,
-            )
-            .await;
-
-        // Acquire for worker-1
-        let res = enrichment_start(&store, Some(&emb_trait), namespace, "worker-1")
-            .await
-            .unwrap();
-        assert_eq!(res["acquired"], true);
-
-        // Conflict while locked
-        let res2 = enrichment_start(&store, Some(&emb_trait), namespace, "worker-2")
-            .await
-            .unwrap();
-        assert_eq!(res2["acquired"], false);
-        assert_eq!(res2["lock_held"], true);
-        assert_eq!(res2["holder"], "worker-1");
-
-        // Commit clears lock; subsequent acquire succeeds
-        enrichment_commit(
-            &store,
-            Some(&emb_trait),
-            namespace,
-            serde_json::json!({}),
-            serde_json::json!({}),
-        )
-        .await
-        .unwrap();
-        let res3 = enrichment_start(&store, Some(&emb_trait), namespace, "worker-2")
-            .await
-            .unwrap();
-        assert_eq!(res3["acquired"], true);
-    }
-}
-
 static ENRICHMENT_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Start an enrichment run: acquire the per-namespace lock. Returns Err if already locked.
@@ -2280,4 +1403,893 @@ pub fn enrichment_state_record(
         "rerun_passes": rerun_passes,
         "telemetry": normalize_telemetry(telemetry),
     })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    fn write_marker(dir: &std::path::Path, ns: &str) {
+        std::fs::create_dir_all(dir.join(".NeuroStrata")).unwrap();
+        std::fs::write(
+            dir.join(".NeuroStrata").join("config.json"),
+            format!(r#"{{"version":1,"namespace":"{ns}"}}"#),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn marked_namespace_cache_ignores_a_caller_root() {
+        use crate::guard::testkit::{MockStore, StubEmbedder};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        write_marker(&repo, "example-project");
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let root = repo.to_string_lossy().into_owned();
+        cache_project_root(&store, Some(&emb), "example-project", &root).await;
+
+        let sub = repo.join("sub").to_string_lossy().into_owned();
+        // The marker names the namespace in any case spelling.
+        for ns in ["example-project", "Example-Project"] {
+            cache_project_root_unless_marked(&store, Some(&emb), ns, &sub).await;
+            assert_eq!(
+                cached_project_root(&store, "example-project")
+                    .await
+                    .unwrap(),
+                Some(root.clone())
+            );
+        }
+
+        // A broken marker is no reason to overwrite either.
+        write_marker(&repo.join("sub"), "x");
+        std::fs::write(
+            repo.join("sub").join(".NeuroStrata").join("config.json"),
+            b"{ no",
+        )
+        .unwrap();
+        cache_project_root_unless_marked(&store, Some(&emb), "example-project", &sub).await;
+        assert_eq!(
+            cached_project_root(&store, "example-project")
+                .await
+                .unwrap(),
+            Some(root.clone())
+        );
+
+        // A caller folder outside the marked checkout (no marker of its own)
+        // does not move the cached root either.
+        let elsewhere = base.join("scratch");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let elsewhere = elsewhere.to_string_lossy().into_owned();
+        cache_project_root_unless_marked(&store, Some(&emb), "example-project", &elsewhere).await;
+        assert_eq!(
+            cached_project_root(&store, "example-project")
+                .await
+                .unwrap(),
+            Some(root)
+        );
+    }
+
+    /// The cached checkout's marker is unreadable: an unmarked second clone
+    /// must not relocate the pinned root, just as a caller's own unreadable
+    /// marker is a warning-and-no-op.
+    #[tokio::test]
+    async fn unmarked_caller_keeps_a_cached_root_with_an_unreadable_marker() {
+        use crate::guard::testkit::{MockStore, StubEmbedder};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let pinned = base.join("pinned");
+        let caller = base.join("caller");
+        for dir in [&pinned, &caller] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::create_dir_all(pinned.join(".git")).unwrap();
+        write_marker(&pinned, "example-project");
+        std::fs::write(pinned.join(".NeuroStrata").join("config.json"), b"{ no").unwrap();
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        cache_project_root(
+            &store,
+            Some(&emb),
+            "example-project",
+            &pinned.to_string_lossy(),
+        )
+        .await;
+        cache_project_root_unless_marked(
+            &store,
+            Some(&emb),
+            "example-project",
+            &caller.to_string_lossy(),
+        )
+        .await;
+        assert_eq!(
+            cached_project_root(&store, "example-project")
+                .await
+                .unwrap(),
+            Some(pinned.to_string_lossy().into_owned())
+        );
+    }
+
+    /// A caller that started before a marker writer pinned the root sees the
+    /// pin: its checks run under the row lock, not before it.
+    #[tokio::test]
+    async fn unmarked_caller_waiting_on_the_lock_keeps_a_root_pinned_meanwhile() {
+        use crate::guard::testkit::{MockStore, StubEmbedder};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let old = base.join("old");
+        let pinned = base.join("pinned");
+        let caller = base.join("caller");
+        for dir in [&old, &pinned, &caller] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        cache_project_root(
+            &store,
+            Some(&emb),
+            "example-project",
+            &old.to_string_lossy(),
+        )
+        .await;
+
+        let held = REGISTRY_ROW_LOCK.lock().await;
+        let task = {
+            let (store, emb) = (store.clone(), emb.clone());
+            let caller = caller.to_string_lossy().into_owned();
+            tokio::spawn(async move {
+                cache_project_root_unless_marked(&store, Some(&emb), "example-project", &caller)
+                    .await
+            })
+        };
+        // Let the caller run up to the lock.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // A marker writer pins the root while the caller waits.
+        write_marker(&pinned, "example-project");
+        assert!(
+            cache_project_root_locked(
+                &store,
+                Some(&emb),
+                "example-project",
+                &pinned.to_string_lossy()
+            )
+            .await
+        );
+        drop(held);
+        task.await.unwrap();
+        assert_eq!(
+            cached_project_root(&store, "example-project")
+                .await
+                .unwrap(),
+            Some(pinned.to_string_lossy().into_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn unmarked_namespace_cache_still_follows_callers() {
+        use crate::guard::testkit::{MockStore, StubEmbedder};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        // A marker that names another namespace does not pin this one.
+        write_marker(&repo, "other-project");
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let first = repo.to_string_lossy().into_owned();
+        cache_project_root_unless_marked(&store, Some(&emb), "example-project", &first).await;
+        assert_eq!(
+            cached_project_root(&store, "example-project")
+                .await
+                .unwrap(),
+            Some(first)
+        );
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let second = plain.to_string_lossy().into_owned();
+        cache_project_root_unless_marked(&store, Some(&emb), "example-project", &second).await;
+        assert_eq!(
+            cached_project_root(&store, "example-project")
+                .await
+                .unwrap(),
+            Some(second)
+        );
+    }
+
+    #[tokio::test]
+    async fn set_project_root_stores_the_given_root() {
+        use crate::guard::testkit::{MockStore, StubEmbedder};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        set_project_root(&store, Some(&emb), "example-project", &base).await;
+        assert_eq!(
+            cached_project_root(&store, "example-project")
+                .await
+                .unwrap(),
+            Some(base.to_string_lossy().into_owned())
+        );
+    }
+
+    /// A store whose `get` yields after reading, so two read-modify-write
+    /// sequences on one row interleave unless something serializes them.
+    struct YieldStore {
+        inner: crate::guard::testkit::MockStore,
+    }
+    impl crate::traits::AsAny for YieldStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+    #[async_trait::async_trait]
+    impl VectorStore for YieldStore {
+        async fn init(&self, ns: &str) -> anyhow::Result<()> {
+            self.inner.init(ns).await
+        }
+        async fn active_generation_snapshot(
+            &self,
+            ns: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.inner.active_generation_snapshot(ns).await
+        }
+        async fn upsert(
+            &self,
+            ns: &str,
+            id: &str,
+            v: Vec<f32>,
+            p: MemoryPayload,
+        ) -> anyhow::Result<crate::traits::UpsertReport> {
+            self.inner.upsert(ns, id, v, p).await
+        }
+        async fn search(
+            &self,
+            ns: &str,
+            v: Vec<f32>,
+            l: usize,
+            it: bool,
+            ia: bool,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            self.inner.search(ns, v, l, it, ia).await
+        }
+        async fn delete(&self, ns: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.delete(ns, id).await
+        }
+        async fn clear_ingested(&self, ns: &str) -> anyhow::Result<()> {
+            self.inner.clear_ingested(ns).await
+        }
+        async fn relink_edges(&self, ns: &str, sk: &str) -> anyhow::Result<usize> {
+            self.inner.relink_edges(ns, sk).await
+        }
+        async fn list(
+            &self,
+            ns: &str,
+            u: Option<&str>,
+            mt: Option<&str>,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            self.inner.list(ns, u, mt).await
+        }
+        async fn get(
+            &self,
+            ns: &str,
+            id: &str,
+        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+            let found = self.inner.get(ns, id).await;
+            tokio::task::yield_now().await;
+            found
+        }
+        async fn relocate(
+            &self,
+            id: &str,
+            from: &str,
+            to: &str,
+        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+            self.inner.relocate(id, from, to).await
+        }
+        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            self.inner.list_namespaces().await
+        }
+        async fn export_graph(
+            &self,
+            ir: bool,
+            ia: bool,
+            pc: &std::collections::HashMap<String, std::path::PathBuf>,
+            ao: Option<&crate::source_context::ScopedAnchorOverride>,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.inner.export_graph(ir, ia, pc, ao).await
+        }
+        async fn increment_access_count(&self, ns: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.increment_access_count(ns, id).await
+        }
+        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+            self.inner.export_database(dir).await
+        }
+        async fn checkpoint(&self) -> anyhow::Result<()> {
+            self.inner.checkpoint().await
+        }
+    }
+
+    pub(crate) fn yield_store() -> Arc<dyn VectorStore> {
+        Arc::new(YieldStore {
+            inner: crate::guard::testkit::MockStore::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn cache_write_and_domain_registry_write_both_survive() {
+        use crate::guard::testkit::StubEmbedder;
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        for i in 0..50 {
+            let store = yield_store();
+            let root = format!("/example/root-{i}");
+            let domains = vec!["auth".to_string()];
+            let (_, warning) = tokio::join!(
+                cache_project_root(&store, Some(&emb), "example-project", &root),
+                write_registry(&store, &emb, "example-project", &domains),
+            );
+            assert_eq!(warning, None, "round {i}");
+            assert_eq!(
+                cached_project_root(&store, "example-project")
+                    .await
+                    .unwrap(),
+                Some(root),
+                "round {i}: the cached root"
+            );
+            assert_eq!(
+                read_domains(&store, "example-project").await.unwrap(),
+                domains,
+                "round {i}: the domain registry"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn doctor_state_write_keeps_concurrent_project_root() {
+        use crate::guard::testkit::StubEmbedder;
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        for i in 0..20 {
+            let store = yield_store();
+            cache_project_root(&store, Some(&emb), "example-project", "/example/old").await;
+            let root = std::path::PathBuf::from(format!("/example/new-{i}"));
+            let state = serde_json::json!({ "session_counter": i });
+            tokio::join!(
+                write_doctor_state(&store, "example-project", state),
+                set_project_root(&store, Some(&emb), "example-project", &root),
+            );
+            assert_eq!(
+                cached_project_root(&store, "example-project")
+                    .await
+                    .unwrap(),
+                Some(root.to_string_lossy().into_owned()),
+                "round {i}: the root"
+            );
+            let (_, payload) = store
+                .get("example-project", &registry_row_id("example-project"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                payload.metadata["doctor_state"]["session_counter"],
+                serde_json::json!(i),
+                "round {i}: the doctor state"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn set_project_root_maps_linked_worktree_to_main_checkout() {
+        use crate::guard::testkit::{MockStore, StubEmbedder};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let main = base.join("main");
+        let linked = base.join("linked");
+        std::fs::create_dir_all(&main).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(&main)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-b", "main"]);
+        git(&["commit", "--allow-empty", "-m", "init"]);
+        git(&[
+            "worktree",
+            "add",
+            "-b",
+            "feature/linked",
+            linked.to_str().unwrap(),
+        ]);
+        std::fs::create_dir_all(linked.join("pkg")).unwrap();
+        // A main checkout holding only `.git` is not taken as one (it may be
+        // a separate git dir); a real checkout holds files.
+        std::fs::create_dir_all(main.join("pkg")).unwrap();
+
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        set_project_root(&store, Some(&emb), "example-project", &linked.join("pkg")).await;
+        assert_eq!(
+            cached_project_root(&store, "example-project")
+                .await
+                .unwrap(),
+            Some(main.join("pkg").to_string_lossy().into_owned())
+        );
+    }
+
+    #[test]
+    fn a_registry_row_id_is_stable_and_namespaced() {
+        let id = registry_row_id("NeuroStrata");
+        assert_eq!(id, registry_row_id("NeuroStrata"), "stable for a namespace");
+        assert_ne!(id, registry_row_id("Other"), "distinct per namespace");
+        let parsed = uuid::Uuid::parse_str(&id).expect("the mesh skips a non-UUID id");
+        assert_eq!(parsed.get_version_num(), 5);
+    }
+
+    #[test]
+    fn registry_domains_sorts_and_deduplicates_and_registry_metadata_round_trips() {
+        let metadata = serde_json::json!({
+            "domain_registry": { "domains": ["database-access", "auth", "auth"] }
+        });
+
+        let domains = registry_domains(&metadata);
+        assert_eq!(domains, vec!["auth", "database-access"]);
+
+        let round_tripped = registry_metadata(&domains);
+        assert_eq!(registry_domains(&round_tripped), domains);
+        assert_eq!(round_tripped["eligibility"], serde_json::json!("private"));
+    }
+
+    #[test]
+    fn registry_domains_of_an_absent_or_malformed_shape_is_empty() {
+        assert!(registry_domains(&serde_json::json!({})).is_empty());
+        assert!(registry_domains(&serde_json::json!({ "domain_registry": "x" })).is_empty());
+    }
+
+    #[test]
+    fn only_a_row_carrying_domain_registry_is_the_registry_row() {
+        assert!(is_registry_row(&serde_json::json!({
+            "domain_registry": { "domains": [] }
+        })));
+        assert!(!is_registry_row(&serde_json::json!({ "domain": "auth" })));
+        assert!(!is_registry_row(&serde_json::json!({})));
+    }
+
+    #[tokio::test]
+    async fn cached_project_root_treats_missing_or_invalid_metadata_as_none() {
+        use crate::guard::testkit::MockStore;
+        use crate::traits::VectorStore;
+        use std::sync::Arc;
+
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+
+        // No registry row at all -> Ok(None).
+        assert_eq!(
+            cached_project_root(&store, "ns")
+                .await
+                .expect("missing row ok"),
+            None
+        );
+
+        // A registry row whose `project_root` is blank -> Ok(None).
+        store
+            .upsert(
+                "ns",
+                &registry_row_id("ns"),
+                vec![0.0; 4],
+                MemoryPayload {
+                    content: "registry".to_string(),
+                    user_id: "system".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({
+                        "domain_registry": { "domains": [] },
+                        "project_root": "   ",
+                    }),
+                },
+            )
+            .await
+            .expect("upsert registry row");
+        assert_eq!(
+            cached_project_root(&store, "ns")
+                .await
+                .expect("blank root ok"),
+            None
+        );
+
+        // A valid, non-blank root is trimmed and returned.
+        store
+            .upsert(
+                "ns",
+                &registry_row_id("ns"),
+                vec![0.0; 4],
+                MemoryPayload {
+                    content: "registry".to_string(),
+                    user_id: "system".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({
+                        "domain_registry": { "domains": [] },
+                        "project_root": "  /work/project  ",
+                    }),
+                },
+            )
+            .await
+            .expect("upsert registry row with root");
+        assert_eq!(
+            cached_project_root(&store, "ns")
+                .await
+                .expect("valid root ok"),
+            Some("/work/project".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_project_root_propagates_store_read_error() {
+        use crate::guard::testkit::MockStore;
+        use crate::traits::{AsAny, UpsertReport, VectorStore};
+        use std::sync::Arc;
+
+        struct ErrStore {
+            inner: Arc<MockStore>,
+        }
+        impl AsAny for ErrStore {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        #[async_trait::async_trait]
+        impl VectorStore for ErrStore {
+            async fn init(&self, ns: &str) -> anyhow::Result<()> {
+                self.inner.init(ns).await
+            }
+            async fn active_generation_snapshot(
+                &self,
+                ns: &str,
+            ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+                self.inner.active_generation_snapshot(ns).await
+            }
+            async fn upsert(
+                &self,
+                ns: &str,
+                id: &str,
+                v: Vec<f32>,
+                p: MemoryPayload,
+            ) -> anyhow::Result<UpsertReport> {
+                self.inner.upsert(ns, id, v, p).await
+            }
+            async fn search(
+                &self,
+                ns: &str,
+                v: Vec<f32>,
+                l: usize,
+                it: bool,
+                ia: bool,
+            ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+                self.inner.search(ns, v, l, it, ia).await
+            }
+            async fn delete(&self, ns: &str, id: &str) -> anyhow::Result<()> {
+                self.inner.delete(ns, id).await
+            }
+            async fn clear_ingested(&self, ns: &str) -> anyhow::Result<()> {
+                self.inner.clear_ingested(ns).await
+            }
+            async fn relink_edges(&self, ns: &str, sk: &str) -> anyhow::Result<usize> {
+                self.inner.relink_edges(ns, sk).await
+            }
+            async fn list(
+                &self,
+                ns: &str,
+                u: Option<&str>,
+                mt: Option<&str>,
+            ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+                self.inner.list(ns, u, mt).await
+            }
+            async fn get(
+                &self,
+                ns: &str,
+                id: &str,
+            ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+                if id == registry_row_id(ns) {
+                    Err(anyhow::anyhow!("boom-read"))
+                } else {
+                    self.inner.get(ns, id).await
+                }
+            }
+            async fn relocate(
+                &self,
+                id: &str,
+                from: &str,
+                to: &str,
+            ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+                self.inner.relocate(id, from, to).await
+            }
+            async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+                self.inner.list_namespaces().await
+            }
+            async fn export_graph(
+                &self,
+                ir: bool,
+                ia: bool,
+                pc: &std::collections::HashMap<String, std::path::PathBuf>,
+                ao: Option<&crate::source_context::ScopedAnchorOverride>,
+            ) -> anyhow::Result<serde_json::Value> {
+                self.inner.export_graph(ir, ia, pc, ao).await
+            }
+            async fn increment_access_count(&self, ns: &str, id: &str) -> anyhow::Result<()> {
+                self.inner.increment_access_count(ns, id).await
+            }
+            async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+                self.inner.export_database(dir).await
+            }
+            async fn checkpoint(&self) -> anyhow::Result<()> {
+                self.inner.checkpoint().await
+            }
+        }
+
+        let store: Arc<dyn VectorStore> = Arc::new(ErrStore {
+            inner: Arc::new(MockStore::new()),
+        });
+        let err = cached_project_root(&store, "ns")
+            .await
+            .expect_err("store read must fail closed");
+        assert!(err.to_string().contains("boom-read"));
+    }
+
+    // --- F15 (neurostrata-hs23) Domain DAG and aliases ---
+    #[test]
+    fn test_f15_domain_dag_parent_aliases_and_cycle_rejection() {
+        // Valid parent/child DAG with normalized aliases
+        let valid = serde_json::json!([
+            {"slug":"parent","parent":null,"aliases":["par","parent-alias"],"concept_iri":null},
+            {"slug":"child","parent":"parent","aliases":["kid"],"concept_iri":null}
+        ]);
+        assert!(validate_domain_entries(valid.as_array().unwrap()).is_ok());
+
+        // Alias dedup: duplicate alias within same entry -> collision
+        let dup_alias = serde_json::json!([
+            {"slug":"a","parent":null,"aliases":["z","z"],"concept_iri":null}
+        ]);
+        let err = validate_domain_entries(dup_alias.as_array().unwrap()).unwrap_err();
+        assert!(err.contains("collides"), "duplicate alias: {}", err);
+
+        // Parent cycle a -> b -> a
+        let cycle = serde_json::json!([
+            {"slug":"a","parent":"b","aliases":[],"concept_iri":null},
+            {"slug":"b","parent":"a","aliases":[],"concept_iri":null}
+        ]);
+        let err = validate_domain_entries(cycle.as_array().unwrap()).unwrap_err();
+        assert!(err.contains("cycle"), "expected cycle error, got: {}", err);
+
+        // Case-folded alias collision with slug across entries
+        let case_collision = serde_json::json!([
+            {"slug":"auth","parent":null,"aliases":["AUTH"],"concept_iri":null}
+        ]);
+        let err = validate_domain_entries(case_collision.as_array().unwrap()).unwrap_err();
+        assert!(
+            err.contains("collides"),
+            "expected alias collision, got: {}",
+            err
+        );
+
+        // registry_metadata_v2 sorts and preserves v2 shape; write_registry preserves unrelated keys
+        let entries = serde_json::json!([
+            {"slug":"auth","parent":null,"aliases":["authentication"],"concept_iri":"http://example/auth"}
+        ]).as_array().unwrap().to_vec();
+        let v2_meta = registry_metadata_v2(&entries);
+        assert!(
+            v2_meta
+                .get("domain_registry")
+                .unwrap()
+                .get("version")
+                .unwrap()
+                .as_u64()
+                == Some(2)
+        );
+        let slugs: Vec<String> = v2_meta.get("domain_registry").unwrap()["domains"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.get("slug").unwrap().as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(slugs, vec!["auth"]);
+    }
+
+    // F12 (neurostrata-o2m6) Watermarks
+    #[tokio::test]
+    async fn test_f12_enrichment_watermark_persistence_and_normalization() {
+        use crate::guard::testkit::{MockStore, StubEmbedder};
+        use crate::traits::VectorStore;
+        use std::sync::Arc;
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let emb_trait: Arc<dyn crate::traits::Embedder> = Arc::new(StubEmbedder);
+        let _emb = Arc::new(StubEmbedder);
+        let namespace = "test-f12";
+        // Pre-populate registry row so enrichment_commit needs no emb
+        let payload = MemoryPayload {
+            content: registry_content(namespace),
+            user_id: "system".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({
+                "domain_registry": {"version":2,"domains":[{"slug":"x","parent":null,"aliases":[],"concept_iri":null}]},
+                "eligibility":"private"
+            }),
+        };
+        let _ = store
+            .upsert(
+                namespace,
+                &registry_row_id(namespace),
+                vec![0.0; 4],
+                payload,
+            )
+            .await;
+
+        let wm = serde_json::json!({
+            "last_enriched_at":"2026-01-01T00:00:00Z",
+            "enriched_count":42,
+            "extractor_fingerprint":"fp-1",
+            "source_digest":"digest-abc"
+        });
+        enrichment_commit(
+            &store,
+            Some(&emb_trait),
+            namespace,
+            wm.clone(),
+            serde_json::json!({"stages":[]}),
+        )
+        .await
+        .unwrap();
+
+        let meta = store
+            .get(namespace, &registry_row_id(namespace))
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .metadata;
+        let state = enrichment_state(&meta);
+        let stored_wm = state.get("watermark").cloned().unwrap();
+        assert_eq!(stored_wm["enriched_count"], 42);
+        assert_eq!(stored_wm["extractor_fingerprint"], "fp-1");
+        assert_eq!(stored_wm["source_digest"], "digest-abc");
+
+        // Normalization: number -> structured object, null -> zeroed
+        let norm = normalize_watermark(serde_json::json!(99));
+        assert_eq!(norm["enriched_count"], 99);
+        assert!(norm["last_enriched_at"].is_null());
+        assert_eq!(norm["extractor_fingerprint"], "");
+
+        // Read back via enrichment_state on payload metadata
+        assert_eq!(enrichment_state(&meta).get("state").unwrap(), "done");
+    }
+
+    // F14 (neurostrata-u6yl / neurostrata-bgik) Enrichment telemetry
+    #[test]
+    fn test_f14_enrichment_telemetry_shape_and_failure_recording() {
+        // normalize_telemetry sorting + totals
+        let telemetry = serde_json::json!({
+            "stages": [
+                {"name":"load","count":4,"failures":1,"latency_ms":200,"fingerprint":"f2","last_error":null},
+                {"name":"extract","count":1,"failures":0,"latency_ms":50,"fingerprint":"f1","last_error":null}
+            ]
+        });
+        let norm = normalize_telemetry(telemetry);
+        let stages = norm.get("stages").unwrap().as_array().unwrap();
+        assert_eq!(stages.len(), 2);
+        assert_eq!(stages[0]["name"], "extract");
+        assert_eq!(stages[1]["name"], "load");
+        let totals = norm.get("totals").unwrap();
+        assert_eq!(totals["count"], 5);
+        assert_eq!(totals["failures"], 1);
+        assert_eq!(totals["latency_ms"], 250);
+
+        // enrichment_fail recording (simulated using direct metadata mutation + state construction)
+        let meta = serde_json::json!({
+            "enrichment_state": {
+                "state":"running",
+                "watermark":null,
+                "lock_holder":"worker-3",
+                "lock_acquired_at":"2026-01-01T00:00:00Z",
+                "rerun_passes":[],
+                "telemetry":{"stages":[{"name":"ingest","count":2,"failures":0,"latency_ms":30,"fingerprint":"","last_error":null}],"totals":{"count":2,"failures":0,"latency_ms":30}}
+            }
+        });
+        // Verify failure path sets state, increments failures, last_error, clears lock
+        let state_before = enrichment_state(&meta);
+        assert_eq!(state_before.get("state").unwrap(), "running");
+        assert_eq!(state_before.get("lock_holder").unwrap(), "worker-3");
+        // Direct construction of failed record (mirrors enrichment_fail)
+        let failed_state = enrichment_state_record(
+            "failed",
+            serde_json::json!(null),
+            None,
+            None,
+            vec![],
+            serde_json::json!({
+                "stages":[{"name":"ingest","count":2,"failures":1,"latency_ms":30,"fingerprint":"","last_error":"bad file"}]
+            }),
+        );
+        assert_eq!(failed_state["state"], "failed");
+        assert!(failed_state.get("lock_holder").unwrap().is_null());
+        let t = failed_state.get("telemetry").unwrap();
+        let stage = t.get("stages").unwrap().as_array().unwrap()[0].clone();
+        assert_eq!(stage["failures"], 1);
+        assert_eq!(stage["last_error"], "bad file");
+    }
+
+    // F24 (neurostrata-mlle / neurostrata-cjb3) Enrichment locking
+    #[tokio::test]
+    async fn test_f24_enrichment_lock_acquire_conflict_and_release() {
+        use crate::guard::testkit::{MockStore, StubEmbedder};
+        use crate::traits::VectorStore;
+        use std::sync::Arc;
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let emb_trait: Arc<dyn crate::traits::Embedder> = Arc::new(StubEmbedder);
+        let _emb = Arc::new(StubEmbedder);
+        let namespace = "test-f24";
+        let payload = MemoryPayload {
+            content: registry_content(namespace),
+            user_id: "system".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({
+                "domain_registry":{"version":2,"domains":[]},
+                "eligibility":"private"
+            }),
+        };
+        let _ = store
+            .upsert(
+                namespace,
+                &registry_row_id(namespace),
+                vec![0.0; 4],
+                payload,
+            )
+            .await;
+
+        // Acquire for worker-1
+        let res = enrichment_start(&store, Some(&emb_trait), namespace, "worker-1")
+            .await
+            .unwrap();
+        assert_eq!(res["acquired"], true);
+
+        // Conflict while locked
+        let res2 = enrichment_start(&store, Some(&emb_trait), namespace, "worker-2")
+            .await
+            .unwrap();
+        assert_eq!(res2["acquired"], false);
+        assert_eq!(res2["lock_held"], true);
+        assert_eq!(res2["holder"], "worker-1");
+
+        // Commit clears lock; subsequent acquire succeeds
+        enrichment_commit(
+            &store,
+            Some(&emb_trait),
+            namespace,
+            serde_json::json!({}),
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        let res3 = enrichment_start(&store, Some(&emb_trait), namespace, "worker-2")
+            .await
+            .unwrap();
+        assert_eq!(res3["acquired"], true);
+    }
 }

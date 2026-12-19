@@ -6,6 +6,7 @@ import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import plugin, {
   initialize,
+  isSubagentEvent,
   readHarnessConfig,
   resolveHookProjectDir,
   usableNamespace
@@ -41,9 +42,10 @@ function asString(value) {
 }
 
 // Subagent hooks share the parent's session id; core keeps them from taking
-// the only copy of a changed Golden Rule.
+// the only copy of a changed Golden Rule. Classification lives in core so all
+// adapters read the same host signals.
 function isSubagent(event) {
-  return !!(asString(event?.agent_id) ?? asString(event?.agentId))
+  return isSubagentEvent(event)
 }
 
 // The whole ancestor walk shares one deadline (#672 PR #631 P3-12/P3-19):
@@ -225,7 +227,8 @@ async function postToolUseReply(projectDir, event) {
       event.isError === true ||
       event.tool_response?.is_error === true ||
       event.tool_response?.isError === true,
-    advanceTurn: false
+    advanceTurn: false,
+    subagent: isSubagent(event)
   })
   const text = await mod.workingSetInjection(scope, cycle, {
     subagent: isSubagent(event)

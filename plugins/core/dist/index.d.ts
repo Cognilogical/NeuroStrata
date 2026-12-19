@@ -487,8 +487,11 @@ export declare const WORKING_SET_MAX_TOOL_DIGESTS = 128;
 export declare const WORKING_SET_MAX_EVENT_IDS = 128;
 export declare const WORKING_SET_MAX_INJECTION_KEYS = 128;
 export declare const WORKING_SET_MAX_ACTIVE_SESSION_BYTES = 1048576;
+/** @deprecated Whole read results are never shortened; retained for compatibility. */
 export declare const TOOL_GC_INLINE_THRESHOLD_BYTES = 3072;
+/** @deprecated Whole read results are never shortened; retained for compatibility. */
 export declare const TOOL_GC_HEAD_BYTES = 512;
+/** @deprecated Whole read results are never shortened; retained for compatibility. */
 export declare const TOOL_GC_TAIL_BYTES = 512;
 export declare const TOOL_GC_STUB_MAX_BYTES = 512;
 export declare const WORKING_SET_SUMMARY_MAX_BYTES = 512;
@@ -677,18 +680,26 @@ export declare function sweepWorkingSet(stateInput: WorkingSetState): WorkingSet
 export declare function recordWorkingSetEdges(stateInput: WorkingSetState, edges: Array<Partial<WorkingSetEdge> & Pick<WorkingSetEdge, 'from' | 'to' | 'kind'>>): WorkingSetState;
 /** Advance one deterministic turn, mark touches, and retry fitting page faults. */
 export declare function advanceWorkingSetTurn(stateInput: WorkingSetState, namespace: string, sessionId: string, projectRoot: string, touched: WorkingSetTouch[], expand: WorkingSetExpansion): Promise<WorkingSetState>;
-/** Pure size-based dehydration; duplicate history belongs to the scoped helper. */
-export declare function dehydrateToolOutput(rawText: string, toolName: string, filePath: string | null, governingIds: string[]): {
+/**
+ * @deprecated Read results always reach the agent whole. Retained for one
+ * compatibility release; callers should use runWorkingSetToolCycle.
+ */
+export declare function dehydrateToolOutput(rawText: string, _toolName: string, _filePath: string | null, _governingIds: string[]): {
     text: string;
     dehydrated: boolean;
     digest?: ToolOutputDigest;
 };
-/** Scoped duplicate-aware read dehydration with digest/stub pair persistence. */
+/** @deprecated Use recordReadOutput; this compatibility wrapper never cuts text. */
 export declare function dehydrateRepeatedReadOutput(scopeInput: WorkingSetScope, rawText: string, toolName: string, filePath: string | null, governingIds: string[]): Promise<{
     text: string;
     dehydrated: boolean;
     digest?: ToolOutputDigest;
 }>;
+/**
+ * Record a read result's digest and stub for the working-set frame. The
+ * result itself always reaches the agent whole.
+ */
+export declare function recordReadOutput(scopeInput: WorkingSetScope, rawText: string, toolName: string, filePath: string | null, governingIds: string[]): Promise<void>;
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
 export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>, options?: {
     omitGoldenRules?: boolean;
@@ -703,6 +714,8 @@ export declare function renderWorkingSetTier0Prefix(state: WorkingSetState, acti
     text: string;
     usedBytes: number;
     fingerprint: string;
+    goldenFingerprint: string;
+    manifestOnly: boolean;
 };
 /** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0. */
 export declare function renderWorkingSetDeltaFrame(state: WorkingSetState, activeSession?: ActiveSessionState | null, options?: {
@@ -771,7 +784,7 @@ export declare function runWorkingSetPromptCycle(input: {
 }>;
 /** Mark deterministic file/symbol/memory touches without advancing the turn. */
 export declare function markWorkingSetTouches(scopeInput: WorkingSetScope, touched: WorkingSetTouch[], eventId?: string): Promise<void>;
-/** Shared tool cycle: observe touches, dehydrate text, and return one frame. */
+/** Shared tool cycle: observe touches, record the read, and return one frame. */
 export declare function runWorkingSetToolCycle(input: {
     scope: WorkingSetScope;
     turnId?: string;
@@ -782,13 +795,16 @@ export declare function runWorkingSetToolCycle(input: {
     outputIsText: boolean;
     isError: boolean;
     advanceTurn: boolean;
+    subagent?: boolean;
 }): Promise<{
-    replacementText: string | null;
     frame: string;
     fingerprint: string;
     goldenFingerprint?: string;
-    dehydrated: boolean;
     changed: boolean;
+    /** @deprecated Results are never replaced; always null. */
+    replacementText: null;
+    /** @deprecated Results are never shortened; always false. */
+    dehydrated: false;
 }>;
 /**
  * Decide what a hook appends for the working-set frame. Golden Rule text is
@@ -813,8 +829,21 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
     sessionStart?: boolean;
     subagent?: boolean;
 }): Promise<string>;
+/**
+ * Write only the injection fingerprints inside the session file lock, so a
+ * parallel hook's roots and touches survive.
+ */
+export declare function persistInjectionMarks(scope: WorkingSetScope, golden: string, last: string | null, fallback: WorkingSetState): Promise<void>;
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;
+/**
+ * Whether a hook event comes from a subagent. A subagent shares its parent's
+ * session id, so a missed signal lets it take the only copy of a changed rule
+ * and the main agent never sees it. Every field the hosts are known to send is
+ * consulted; a false positive only costs the main agent one resend, while a
+ * false negative loses a rule.
+ */
+export declare function isSubagentEvent(event: any): boolean;
 export declare function isCodeExecTool(name: string): boolean;
 /**
  * True only for shell tools whose payload is provably read-only/verification.
@@ -981,6 +1010,18 @@ export declare function getTrackingState(worktree?: string | null): {
 export declare const DAEMON_MEMORY_ADVICE_MARKER = "NEUROSTRATA_ADVICE[daemon_memory]";
 /** Undelivered file-touch entries the plugin still holds. */
 export declare function pendingPrefetchCountForTesting(): number;
+/** Undelivered entries held for one session (symbol bucket for sessionless). */
+export declare function pendingPrefetchCountForSessionForTesting(sessionId: string | null): number;
+/** New touches refused because every session held only its last entry. */
+export declare function pendingPrefetchRefusalCountForTesting(): number;
+/** The pool's bounds, so tests derive from them instead of hardcoding. */
+export declare function pendingPrefetchLimitsForTesting(): {
+    perSession: number;
+    total: number;
+};
+/** Test-only: seeds an oversize prestate through the same index the live
+ *  pool uses, so the next insert must restore the invariant. */
+export declare function seedOversizePendingPrefetchForTesting(sessionId: string, count: number): void;
 export declare function resetAdvisoryStateForTesting(): void;
 /** Drain the live client's pending advisory (if any). Returns-and-clears. */
 export declare function flushPendingDaemonAdvisory(): string | null;

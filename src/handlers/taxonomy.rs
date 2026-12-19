@@ -312,11 +312,27 @@ pub async fn handle_taxonomy_with_auth_and_bus(
             serde_json::to_string_pretty(&val)
                 .unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()}).to_string())
         }
-        Err(err) => json!({
-            "ok": false,
-            "error": err,
-        })
-        .to_string(),
+        Err(err) => {
+            // A committed write whose reply could not be hydrated must be
+            // machine-distinguishable from a failure that wrote nothing, or a
+            // retry layer would write a second version.
+            if err.is_committed() {
+                json!({
+                    "ok": false,
+                    "code": "committed_write",
+                    "committed": true,
+                    "row_id": err.committed_row_id(),
+                    "error": err.to_string(),
+                })
+                .to_string()
+            } else {
+                json!({
+                    "ok": false,
+                    "error": err.to_string(),
+                })
+                .to_string()
+            }
+        }
     }
 }
 

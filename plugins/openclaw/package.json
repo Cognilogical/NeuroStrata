@@ -1,6 +1,6 @@
 {
   "name": "@neurostrata/openclaw-plugin",
-  "version": "1.14.3",
+  "version": "1.14.4",
   "description": "NeuroStrata client shim for OpenClaw — Zero-Action Start guard + task-intent nudge",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

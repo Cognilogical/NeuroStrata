@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tracing::warn;
 
 use crate::rebac;
@@ -244,7 +243,7 @@ pub fn note_to_turtle(note: &VaultNote) -> Result<String, String> {
     turtle.push_str("@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n");
     turtle.push_str("@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n");
     turtle.push_str(&format!("@prefix yaml: <{}> .\n", YAML_LD_CONTEXT));
-    turtle.push_str("\n");
+    turtle.push('\n');
 
     // Memory ids are UUIDs/bare slugs or qualified `ns::path` names, not
     // absolute IRIs. A colon in the first path segment of a relative IRI is
@@ -286,7 +285,7 @@ pub fn note_to_turtle(note: &VaultNote) -> Result<String, String> {
             if i < last {
                 turtle.push_str(" ;\n");
             } else {
-                turtle.push_str("\n");
+                turtle.push('\n');
             }
         }
         turtle.push_str("  ] ;\n");
@@ -1738,6 +1737,7 @@ pub async fn handle_vault_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     struct TestEmbedder;
 
@@ -1837,7 +1837,7 @@ mod tests {
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         let ns = "vault_test";
@@ -1953,7 +1953,7 @@ mod tests {
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         let ns = "vault_rel";
@@ -2013,7 +2013,7 @@ mod tests {
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         let ns = "vault_mesh";
@@ -2071,7 +2071,7 @@ mod tests {
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         let ns = "vault_priv";
@@ -2122,7 +2122,7 @@ mod tests {
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         store.init("vault_out").await.expect("init");
@@ -2161,7 +2161,7 @@ mod tests {
         let outside = std::env::temp_dir().join(format!("ns-outside-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&outside).expect("create outside");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         store.init("vault_escape").await.expect("init");
@@ -2209,7 +2209,7 @@ mod tests {
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         let ns = "vault_emb";
@@ -2262,7 +2262,7 @@ mod tests {
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         let ns = "vault_conc";
@@ -2318,7 +2318,7 @@ mod tests {
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         let ns = "vault_ws";
@@ -2389,7 +2389,7 @@ mod tests {
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         let ns = "vault_prot";
@@ -2441,7 +2441,7 @@ mod tests {
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         let ns = "vault_prot2";
@@ -2488,7 +2488,7 @@ mod tests {
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         let ns = "vault_secret";
@@ -2637,7 +2637,7 @@ mod tests {
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         let ns = "vault_shacl";
@@ -2733,7 +2733,7 @@ mod tests {
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         let ns = "vault_cap_broken";
@@ -2773,7 +2773,7 @@ mod tests {
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         let ns = "vault_cap_files";
@@ -2820,7 +2820,7 @@ mod tests {
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         let ns = "vault_cap_total";
@@ -2867,7 +2867,7 @@ mod tests {
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         let ns = "vault_cap_size";
@@ -2911,7 +2911,7 @@ mod tests {
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         let ns = "vault_cap_export";
@@ -3135,7 +3135,7 @@ mod tests {
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         let ns = "vault_custom_type";
@@ -3173,7 +3173,7 @@ mod tests {
 
         let import_ns = "vault_custom_type_imported";
         let fresh_store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db2"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db2"), 4)
                 .expect("fresh temp store"),
         );
         fresh_store.init(import_ns).await.expect("init import ns");
@@ -3212,7 +3212,7 @@ mod tests {
         let vault = root.join("vault");
         std::fs::create_dir_all(&vault).expect("create vault");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         let ns = "vault_visible";
@@ -3299,7 +3299,7 @@ mod tests {
         let outside = std::env::temp_dir().join(format!("ns-outsym-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&outside).expect("create outside");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         let ns = "vault_export_sym";
@@ -3390,7 +3390,7 @@ mod tests {
         let outside = std::env::temp_dir().join(format!("ns-outsym-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&outside).expect("create outside");
         let store: std::sync::Arc<dyn VectorStore> = std::sync::Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&root.join("db"), 4)
+            crate::store::ladybug::LadybugStore::for_testing(root.join("db"), 4)
                 .expect("temp store"),
         );
         let ns = "vault_export_sym_partial";
@@ -5854,6 +5854,13 @@ mod tests {
     impl VectorStore for FailingHeadUpsertStore {
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
+        }
+
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.inner.active_generation_snapshot(namespace).await
         }
 
         async fn upsert(

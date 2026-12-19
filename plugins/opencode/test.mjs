@@ -163,21 +163,23 @@ function createMockDaemonServer(port = 0) {
                       type: 'text',
                       text: JSON.stringify({
                         files: (params.arguments?.files ?? []).map((path) => ({
-                        path,
-                        memories: [
-                          {
-                            id: 'mem-rule-1',
-                            valid_from: '2026-01-01T00:00:00Z',
-                            memory_type: 'rule',
-                            content: 'Always claim a task before editing files.'
-                          },
-                          {
-                            id: 'mem-fact-2',
-                            valid_from: '2026-01-02T00:00:00Z',
-                            memory_type: 'fact',
-                            content: 'The daemon serves MCP on 127.0.0.1:34343.'
-                          }
-                        ]
+                          path,
+                          memories: [
+                            {
+                              id: 'mem-rule-1',
+                              valid_from: '2026-01-01T00:00:00Z',
+                              memory_type: 'rule',
+                              content:
+                                'Always claim a task before editing files.'
+                            },
+                            {
+                              id: 'mem-fact-2',
+                              valid_from: '2026-01-02T00:00:00Z',
+                              memory_type: 'fact',
+                              content:
+                                'The daemon serves MCP on 127.0.0.1:34343.'
+                            }
+                          ]
                         }))
                       })
                     }
@@ -774,11 +776,11 @@ function writeOpenCodeWorkingSetParent(
   )
 }
 
-test('working-set GC replaces eligible execute.after text exactly once', async () => {
+test('working-set GC leaves execute.after text whole, repeats included', async () => {
   const root = canonicalTempDir('ns-opencode-ws-after-')
   try {
     writeOpenCodeWorkingSetParent(root)
-    const { toolHooks } = await registerWorkingSetHooks(root)
+    const { sessionHooks, toolHooks } = await registerWorkingSetHooks(root)
     const after = toolHooks.get('execute.after')
     const raw = `HEAD${'x'.repeat(4000)}TAIL`
     const event = {
@@ -789,9 +791,8 @@ test('working-set GC replaces eligible execute.after text exactly once', async (
       result: { content: raw, output: raw }
     }
     await after(event)
-    assert.match(event.result.content, /\[NeuroStrata GC Stub ->/)
-    assert.equal(event.result.output, event.result.content)
-    assert.ok(!event.result.content.includes(raw))
+    assert.equal(event.result.content, raw)
+    assert.equal(event.result.output, raw)
 
     const duplicate = {
       ...event,
@@ -820,6 +821,22 @@ test('working-set GC replaces eligible execute.after text exactly once', async (
     ).working_set
     assert.equal(state.tool_output_digests.length, 1)
     assert.equal(state.tool_output_digests[0].read_count, 1)
+
+    let call = 0
+    const readsWhole = async (args, text, sessionID = 'ses-gc') => {
+      const result = { content: text, output: text }
+      const callID = `call-again-${++call}`
+      await after({ name: 'read', callID, sessionID, args, result })
+      assert.deepEqual(result, { content: text, output: text }, callID)
+    }
+    const file = { path: 'src/a.ts' }
+    await readsWhole(file, raw)
+    await readsWhole(file, raw)
+    await readsWhole({ ...file, offset: 100, limit: 41 }, 'lines 100-140')
+    await readsWhole(file, `${raw} changed`)
+    await readsWhole(file, raw, 'ses-child')
+    await sessionHooks.get('compaction')({ sessionID: 'ses-gc' })
+    await readsWhole(file, raw)
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
@@ -1011,6 +1028,52 @@ test('hook runner sends Golden Rules once per session start, not on every tool c
     assert.match(start(), /claim before editing/)
     writeOpenCodeWorkingSetParent(root, 'changed opencode rule')
     assert.match(touch('t3', 'src/c.ts'), /changed opencode rule/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a subagent PostToolUse does not consume the parent working-set frame', async () => {
+  const { spawnSync } = await import('node:child_process')
+  const { fileURLToPath } = await import('node:url')
+  const runner = fileURLToPath(new URL('./cli-hook.mjs', import.meta.url))
+  const root = canonicalTempDir('ns-oc-subagent-mark-')
+  try {
+    writeOpenCodeWorkingSetParent(root, 'claim before editing')
+    const env = { ...process.env }
+    delete env.NEUROSTRATA_NAMESPACE
+    delete env.NEUROSTRATA_HOOK_EVENT
+    const run = (event) => {
+      const r = spawnSync(process.execPath, [runner], {
+        input: JSON.stringify({ session_id: 'ses-gc', cwd: root, ...event }),
+        cwd: root,
+        env,
+        encoding: 'utf8',
+        timeout: 30000
+      })
+      assert.equal(r.status, 0, r.stderr)
+      return JSON.parse(r.stdout).hookSpecificOutput?.additionalContext ?? ''
+    }
+    run({ hook_event_name: 'SessionStart' })
+    // A subagent shares the parent's session file. Its tool cycle must forward
+    // the subagent flag, or it records the frame as injected and the parent's
+    // next call is silenced although only the child ever saw the frame.
+    run({
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Read',
+      tool_use_id: 'sub-1',
+      tool_input: { file_path: 'src/sub.ts' },
+      tool_response: 'ok',
+      agent_id: 'agent-1'
+    })
+    const parent = run({
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_use_id: 'parent-1',
+      tool_input: { command: 'true' },
+      tool_response: 'ok'
+    })
+    assert.match(parent, /src\/sub\.ts/)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

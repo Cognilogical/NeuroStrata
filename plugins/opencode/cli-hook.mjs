@@ -5,6 +5,7 @@ import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import plugin, {
   initialize,
+  isSubagentEvent,
   onTurnEnd,
   readHarnessConfig,
   resolveHookProjectDir,
@@ -54,7 +55,7 @@ function asString(value) {
 // Subagent hooks share the parent's session id; core keeps them from taking
 // the only copy of a changed Golden Rule.
 function isSubagent(event) {
-  return !!(asString(event?.agent_id) ?? asString(event?.agentId))
+  return isSubagentEvent(event)
 }
 
 function workingSetScope(projectDir, event) {
@@ -104,7 +105,9 @@ function canonicalEventId(name, nativeId) {
 
 // J-20: deterministic fallback when no aliased id field is present.
 function fallbackEventId(name, event, toolName) {
-  const session = asString(event?.session_id ?? event?.sessionId ?? event?.sessionID) ?? 'nosession'
+  const session =
+    asString(event?.session_id ?? event?.sessionId ?? event?.sessionID) ??
+    'nosession'
   const turn = asString(event?.turn_id ?? event?.turnId) ?? 'noturn'
   const ts = asString(event?.timestamp ?? event?.time ?? event?.ts) ?? 'nots'
   const basis = JSON.stringify({
@@ -115,7 +118,10 @@ function fallbackEventId(name, event, toolName) {
     ts,
     input: event?.tool_input ?? event?.toolInput ?? null
   })
-  const hash = createHash('sha256').update(basis, 'utf8').digest('hex').slice(0, 16)
+  const hash = createHash('sha256')
+    .update(basis, 'utf8')
+    .digest('hex')
+    .slice(0, 16)
   return `opencode:${name}:fallback:${hash}`
 }
 
@@ -149,7 +155,9 @@ function textResult(value) {
     value.content.some((part) => part.text !== '')
   ) {
     return {
-      rawText: truncateHookOutput(value.content.map((part) => part.text).join('\n')),
+      rawText: truncateHookOutput(
+        value.content.map((part) => part.text).join('\n')
+      ),
       outputIsText: true
     }
   }
@@ -195,11 +203,9 @@ async function postToolUseReply(projectDir, event) {
       event.isError === true ||
       event.tool_response?.is_error === true ||
       event.tool_response?.isError === true,
-    advanceTurn: false
+    advanceTurn: false,
+    subagent: isSubagent(event)
   })
-  if (cycle.replacementText !== null) {
-    output.hookSpecificOutput.updatedToolOutput = cycle.replacementText
-  }
   const text = await mod.workingSetInjection(scope, cycle, {
     subagent: isSubagent(event)
   })

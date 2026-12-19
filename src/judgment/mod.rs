@@ -94,6 +94,8 @@ pub struct ProviderSet {
     pub shadow: Option<Arc<dyn JudgmentProvider>>,
 }
 
+type ProviderSlot = Option<Arc<dyn JudgmentProvider>>;
+
 /// Select judgment providers based on config mode and provided Laya/Jev candidates.
 /// When config.provider is None or explicit Jev without a key, no provider is selected
 /// and the baseline write path is allowed (per Step 6: no automatic Jev failover).
@@ -102,10 +104,7 @@ pub fn select_dedup_providers(
     laya: Option<Arc<dyn JudgmentProvider>>,
     jev: Option<Arc<dyn JudgmentProvider>>,
 ) -> Result<ProviderSet> {
-    let (active, shadow): (
-        Option<Arc<dyn JudgmentProvider>>,
-        Option<Arc<dyn JudgmentProvider>>,
-    ) = match config.provider {
+    let (active, shadow): (ProviderSlot, ProviderSlot) = match config.provider {
         DedupProviderMode::Auto => {
             // Auto: local heuristic as active, Laya local as shadow if available
             let active = Some(
@@ -162,10 +161,15 @@ impl DeduplicationChecker {
         } else {
             std::path::PathBuf::from(&config.laya_bundle_path)
         };
-        let laya_provider = match crate::judgment::laya_onnx::LayaOnnxProvider::load(
-            &laya_bundle_path,
-            Arc::new(Semaphore::new(4)),
-        ) {
+        let laya_load =
+            crate::judgment::laya_onnx::LayaTrustAnchor::from_config(&config).and_then(|anchor| {
+                crate::judgment::laya_onnx::LayaOnnxProvider::load(
+                    &laya_bundle_path,
+                    Arc::new(Semaphore::new(4)),
+                    &anchor,
+                )
+            });
+        let laya_provider = match laya_load {
             Ok(p) => Some(Arc::new(p) as Arc<dyn JudgmentProvider>),
             Err(e) => {
                 tracing::warn!(
@@ -224,9 +228,7 @@ impl DeduplicationChecker {
         new_memory: &MemoryPayload,
         candidates: &[SearchResult],
     ) -> Option<Vec<DuplicateJudgment>> {
-        let Some(active) = self.provider_set.active.as_ref() else {
-            return None;
-        };
+        let active = self.provider_set.active.as_ref()?;
         if !self.circuit_breaker.allow_request() {
             tracing::debug!(
                 provider = active.name(),
