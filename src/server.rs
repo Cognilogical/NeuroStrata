@@ -24051,6 +24051,10 @@ mod tests {
         fn name(&self) -> &str {
             "first-is-duplicate"
         }
+
+        fn pair_feature_tokenizer(&self) -> Option<Arc<tokenizers::Tokenizer>> {
+            None
+        }
     }
 
     /// When an active judgment model matches a stored row, the write goes
