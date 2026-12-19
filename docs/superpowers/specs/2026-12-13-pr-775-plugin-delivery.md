@@ -21,8 +21,8 @@ touched files from patches only when the patch structure is real.
   - V2: reload state, reload the active parent, render tier-0/delta from the
     reloaded parent, persist `tier0.goldenFingerprint`, remember
     `renderWorkingSetFrame(reloadedState, reloadedParent).fingerprint`.
-  - V2 over-cap: a manifest-only tier-0 (renderer-supplied `manifestOnly`)
-    must not persist a full golden mark.
+  - V2 over-cap: a tier-0 that only names some rules (renderer-supplied
+    `rulesLeftOut`) must not persist a full golden mark.
   - V2 no-op: an unchanged tier-0 insertion must not persist a mark or set
     in-memory delivery marks.
   - Non-V2: deliver `cycle.frame` and persist its `cycle.goldenFingerprint`;
@@ -79,8 +79,8 @@ recorded here as tracked work only; this PR does not claim them fixed.
 pre-reload cycle values for delivery records. On V2 it reloads state and the
 active parent, renders tier-0/delta from the reloaded parent, and binds both the
 persisted golden mark and the in-memory frame mark to that render. On non-V2 it
-delivers `cycle.frame` and persists that cycle's golden fingerprint. Manifest
-detection is a renderer-supplied `manifestOnly` flag returned by
+delivers `cycle.frame` and persists that cycle's golden fingerprint. Whether
+rules were left out is a renderer-supplied `rulesLeftOut` flag returned by
 `renderWorkingSetTier0Prefix`, not a substring sniff.
 
 ### Patch path extraction

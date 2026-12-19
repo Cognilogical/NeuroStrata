@@ -978,6 +978,9 @@ mod tests {
         fn name(&self) -> &str {
             "no-dup"
         }
+        fn pair_feature_tokenizer(&self) -> Option<std::sync::Arc<tokenizers::Tokenizer>> {
+            None
+        }
     }
 
     fn memory(id: &str, mt: &str, metadata: Value) -> SearchResult {
@@ -1512,6 +1515,9 @@ mod tests {
         }
         fn name(&self) -> &str {
             "dup-judge"
+        }
+        fn pair_feature_tokenizer(&self) -> Option<std::sync::Arc<tokenizers::Tokenizer>> {
+            None
         }
     }
 
