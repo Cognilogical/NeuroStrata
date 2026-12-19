@@ -23231,11 +23231,10 @@ exit 0
     // dropping it at an await would let parallel tests race the environment.
     #[allow(clippy::await_holding_lock)]
     async fn delegated_principal_cannot_take_over_a_live_claim() {
-        let _env = crate::rebac::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
+        let _env = crate::test_support::env_test_lock();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_as(&store, &id, "ses_a").await;
@@ -23251,11 +23250,6 @@ exit 0
         )
         .await;
 
-        match oldp {
-            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
-            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
-        }
-        drop(_env);
         assert!(refused.starts_with("ERROR"), "{refused}");
         assert!(refused.contains("admin/owner authority"), "{refused}");
         assert!(

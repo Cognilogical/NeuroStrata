@@ -188,3 +188,11 @@ Daemon-side tests that override the process-wide `NEUROSTRATA_MODEL` variable ac
 The `src/server.rs` changes carried in from the working-set GC work are test-only. They pin that claiming a task records `task_id`, `status`, and `session_id` in the session file, that ending a task clears those fields together with `subagent_prompt_injection`, and that a stale session file still restores golden rules. No MCP method name, JSON-RPC error code, or HTTP route signature changed in that range; the endpoint table above remains authoritative.
 
 Follow-up: request-principal resolution comments clarified in `src/server.rs`; no MCP method or HTTP route behavior changed.
+
+## Verification Note — P1 Residual Tests and Local Laya Pins
+
+The `src/server.rs` and `src/daemon.rs` changes in the #746 P1 residual pass are test-only: environment-mutating tests take the shared poison-tolerant lock with RAII guards that restore prior values on drop, and local Laya deduplication config literals set the new external trust-anchor fields to their defaults. No MCP tool, JSON-RPC error code, or HTTP route behavior changed.
+
+## Verification Note — External Laya Policy Pins
+
+The `src/server.rs` change in the Laya trust-anchor follow-up is test-only: local deduplication config literals set the new `laya_model_version` and `laya_calibration_tier` anchor pins to their defaults. Manifest policy metadata (`model_version`, `calibration_tier`) is now validated against those external pins; no MCP tool, JSON-RPC error code, or HTTP route behavior changed. Tracked by `neurostrata-892p`.
