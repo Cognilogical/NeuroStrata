@@ -11,8 +11,8 @@
 Issue #778 consolidated the post-merge panel findings that were still present on
 main for a batch of merged PRs. This lane handles the task/docs hygiene rows from
 #742, #745, #754 and #763: documentation that no longer matches the shipped
-graph or the shipped reply shapes, one under-asserting test, and the one
-remaining "once per context" gap for related rulings.
+graph or the shipped reply shapes, one under-asserting test, and the
+"once per context" delivery gap for related rulings.
 
 No unintended production behaviour drift. The one intended behaviour change is
 R5: related rulings are sent once per context on claim and task_get. Every
@@ -65,7 +65,7 @@ row that is already fixed on main is dispositioned as fixed, not re-fixed.
 - Targeted tests only; never the full-workspace `cargo test`.
 - No merges and no fork writes.
 
-## Scenario staging API note (#799 follow-up)
+## Scenario staging API note (Refs #799)
 
 - Internal Rust API refactor (not MCP/HTTP wire): `stage_scenario_memory` and
   `stage_scenario_twin` now take typed stage structs (`ScenarioMemoryStage`,
