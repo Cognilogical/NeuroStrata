@@ -366,11 +366,9 @@ pub fn validate_laya_onnx_graph_structure(bytes: &[u8]) -> Result<()> {
     let graph =
         scan_proto_fields(graph_bytes).map_err(|e| anyhow!("invalid ONNX graph protobuf: {e}"))?;
 
-    let graph_name = utf8_field(&graph, 2, "ONNX graph name")?
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| anyhow!("ONNX graph missing name"))?;
-    let _ = graph_name;
+    // GraphProto.name is optional in the ONNX schema; validate UTF-8 only
+    // when present.
+    let _ = utf8_field(&graph, 2, "ONNX graph name")?;
 
     let node_count = graph.count_len_field(1);
     let input_count = graph.count_len_field(11);
@@ -454,4 +452,40 @@ pub fn validate_laya_onnx_graph_structure(bytes: &[u8]) -> Result<()> {
 /// (stub, malformed, truncated, random, or missing the graph contract).
 pub fn is_stub_onnx_bytes(bytes: &[u8]) -> bool {
     validate_laya_onnx_graph_structure(bytes).is_err()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model_without_graph_name() -> Vec<u8> {
+        let model = build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        let top = scan_proto_fields(&model).expect("valid model");
+        let mut out = Vec::new();
+        for (field, value) in &top.varint_fields {
+            pb_int(&mut out, *field, *value as i64);
+        }
+        for (field, bytes) in &top.len_fields {
+            if *field == 7 {
+                let graph = scan_proto_fields(bytes).expect("valid graph");
+                let mut graph_without_name = Vec::new();
+                for (graph_field, graph_bytes) in &graph.len_fields {
+                    if *graph_field == 2 {
+                        continue;
+                    }
+                    pb_bytes(&mut graph_without_name, *graph_field, graph_bytes);
+                }
+                pb_msg(&mut out, 7, &graph_without_name);
+            } else {
+                pb_bytes(&mut out, *field, bytes);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn validate_accepts_graph_without_optional_name() {
+        let bytes = model_without_graph_name();
+        validate_laya_onnx_graph_structure(&bytes).expect("GraphProto.name is optional in ONNX");
+    }
 }
