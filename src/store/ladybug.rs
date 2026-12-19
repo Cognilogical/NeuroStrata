@@ -161,7 +161,9 @@ pub fn exact_dot_scores(query: &[f32], rows: &[(String, Vec<f32>)]) -> Vec<(Stri
 /// final top-k: a pruned row has at least `k` better rows ahead of it and can
 /// never re-enter.
 fn push_bounded_score(best: &mut Vec<(String, f32)>, item: (String, f32), k: usize) {
-    let k = k.max(1);
+    if k == 0 {
+        return;
+    }
     best.push(item);
     if best.len() > k.saturating_mul(4) {
         best.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -178,12 +180,35 @@ fn finalize_prefilter(
     unit_contract: bool,
     k: usize,
 ) -> Option<HashMap<String, f32>> {
-    if !unit_contract || scored.is_empty() {
+    if !unit_contract {
+        return None;
+    }
+    if k == 0 {
+        // Zero k is an explicit empty selection, never promoted to top-1.
+        return Some(HashMap::new());
+    }
+    if scored.is_empty() {
         return None;
     }
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    scored.truncate(k.max(1));
+    scored.truncate(k);
     Some(scored.into_iter().collect())
+}
+
+/// Maximum number of namespace rows the optional exact prefilter may read.
+/// One extra row is fetched to detect an oversized namespace, in which case
+/// the prefilter declines and the normal exact scan answers.
+const PREFILTER_SCAN_CAP: usize = 1024;
+
+/// Bounded prefilter query: `LIMIT cap + 1` detects overflow so the caller can
+/// fall back to the exact SQL scan instead of scanning an unbounded namespace.
+fn prefilter_query(safe_ns: &str, excluded_types_str: &str, scan_cap: usize) -> String {
+    format!(
+        "MATCH (m:Memory) WHERE m.namespace = '{}' AND NOT m.memory_type IN [{}] RETURN m.id, m.embedding LIMIT {}",
+        safe_ns,
+        excluded_types_str,
+        scan_cap.saturating_add(1)
+    )
 }
 
 /// Arguments for [`search_inner`], grouped so the shared routine stays within
@@ -225,6 +250,17 @@ pub struct SearchPage {
 async fn search_inner(
     store: &LadybugStore,
     request: SearchInnerRequest<'_>,
+) -> Result<DomainSearchOutcome> {
+    let prefilter_requested = std::env::var("NEUROSTRATA_VECTOR_PREFILTER")
+        .map(|v| v.trim().eq_ignore_ascii_case("exact_dot"))
+        .unwrap_or(false);
+    search_inner_with_prefilter(store, request, prefilter_requested).await
+}
+
+async fn search_inner_with_prefilter(
+    store: &LadybugStore,
+    request: SearchInnerRequest<'_>,
+    prefilter_requested: bool,
 ) -> Result<DomainSearchOutcome> {
     let SearchInnerRequest {
         namespace,
@@ -558,25 +594,28 @@ async fn search_inner(
             // the highest-dot ids. It never approximates: non-unit vectors,
             // width mismatches or query errors fall back to the full scan.
             let mut prefilter_scores: Option<HashMap<String, f32>> = None;
-            if std::env::var("NEUROSTRATA_VECTOR_PREFILTER")
-                .map(|v| v.trim().eq_ignore_ascii_case("exact_dot"))
-                .unwrap_or(false)
-            {
-                let prefilter_query = format!(
-                    "MATCH (m:Memory) WHERE m.namespace = '{}' AND NOT m.memory_type IN [{}] RETURN m.id, m.embedding",
-                    safe_ns, excluded_types_str
-                );
-                // The query reads every embedding in the namespace on purpose:
-                // any SQL LIMIT would make the prefilter approximate, and it
-                // must never change which rows the exact scan can return. The
-                // cost is bounded where it matters -- memory -- by pruning to
-                // the best few-k rows while streaming (push_bounded_score).
+            if prefilter_requested && fetch_limit > 0 {
+                let prefilter_query =
+                    prefilter_query(&safe_ns, &excluded_types_str, PREFILTER_SCAN_CAP);
+                // The scan is bounded to PREFILTER_SCAN_CAP rows. On overflow
+                // the prefilter declines rather than approximate: the caller
+                // falls back to the exact SQL scan. Scores are pruned to the
+                // best few-k rows while streaming (push_bounded_score).
                 let mut scored: Vec<(String, f32)> = Vec::new();
                 let mut unit_contract = is_unit_vector(&vector);
+                let mut rows_read = 0usize;
                 if unit_contract {
                     match conn.query(&prefilter_query) {
                         Ok(result) => {
                             for row in result {
+                                rows_read += 1;
+                                if rows_read > PREFILTER_SCAN_CAP {
+                                    // Namespace has more rows than the bounded
+                                    // prefilter may read: decline and let the
+                                    // exact scan answer.
+                                    unit_contract = false;
+                                    break;
+                                }
                                 let row = match row.row_result() {
                                     Ok(r) => r,
                                     Err(_) => {
@@ -29575,7 +29614,7 @@ mod tests {
     /// of four; cover it against a dot product computed independently.
     #[test]
     fn exact_dot_scores_remainder_lanes_match_independent_dot() {
-        for width in [5usize, 6, 7] {
+        for width in [1usize, 2, 3, 5, 6, 7, 13] {
             let q: Vec<f32> = (0..width).map(|i| (i as f32 + 1.0) * 0.1).collect();
             let rows = vec![
                 (
@@ -29631,6 +29670,272 @@ mod tests {
         assert!(finalize_prefilter(Vec::new(), true, k).is_none());
         // A broken unit contract also falls back.
         assert!(finalize_prefilter(vec![("a".into(), 1.0)], false, k).is_none());
+    }
+
+    /// Zero `k` is never promoted to a top-1 selection: nothing is retained
+    /// and finalization returns an explicit empty selection.
+    #[test]
+    fn zero_prefilter_k_never_promotes_to_top_one() {
+        let mut best = Vec::new();
+        for i in 0..10 {
+            push_bounded_score(&mut best, (format!("id{i}"), i as f32), 0);
+        }
+        assert!(best.is_empty(), "k=0 must not retain a top-1 row");
+        let selected =
+            finalize_prefilter(vec![("a".into(), 1.0)], true, 0).expect("explicit empty selection");
+        assert!(selected.is_empty(), "k=0 must produce an empty selection");
+    }
+
+    /// Bounded prefilter pruning must preserve the exact full-scan top-k under
+    /// descending, shuffled and all-equal score orders, including tie-breaks.
+    #[test]
+    fn bounded_prefilter_pins_tie_break_across_input_orders() {
+        let q = [1.0f32, 0.0, 0.0, 0.0];
+        // All-equal score fixture (all rows identical unit vector) in ascending,
+        // reversed, and deterministic shuffled orders.
+        let all_equal: Vec<(String, Vec<f32>)> = (0..97)
+            .map(|i| (format!("id{i:03}"), vec![1.0, 0.0, 0.0, 0.0]))
+            .collect();
+        let mut orders: Vec<Vec<(String, Vec<f32>)>> =
+            vec![all_equal.clone(), all_equal.iter().rev().cloned().collect()];
+        let shuffled: Vec<_> = (0..all_equal.len())
+            .map(|step| all_equal[(31 + step * 7) % all_equal.len()].clone())
+            .collect();
+        orders.push(shuffled);
+        let k = 7;
+        for rows in orders {
+            let mut best = Vec::new();
+            for (id, emb) in &rows {
+                let score = dot_product(&q, emb).expect("unit row scored");
+                push_bounded_score(&mut best, (id.clone(), score), k);
+            }
+            let mut expected: Vec<(String, f32)> = exact_dot_scores(&q, &rows);
+            expected.truncate(k);
+            let selected = finalize_prefilter(best, true, k).expect("selection");
+            let expected_map: HashMap<String, f32> = expected.into_iter().collect();
+            assert_eq!(
+                selected, expected_map,
+                "tied prefilter must match full-scan top-k"
+            );
+        }
+        // Distinct scores with repeated values (ties) fed descending and
+        // shuffled; tie-break by id must match the full scan.
+        let mut varied: Vec<(String, f32)> = (0..97)
+            .map(|i| (format!("tie{:03}", i % 17), (i / 17) as f32))
+            .collect();
+        varied.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut shuffled = varied.clone();
+        shuffled.rotate_left(23);
+        shuffled.reverse();
+        let mut best = Vec::new();
+        for (id, score) in &shuffled {
+            push_bounded_score(&mut best, (id.clone(), *score), k);
+        }
+        let mut expected = varied;
+        expected.truncate(k);
+        let selected = finalize_prefilter(best, true, k).expect("selection");
+        let expected_map: HashMap<String, f32> = expected.into_iter().collect();
+        assert_eq!(selected, expected_map);
+    }
+
+    #[test]
+    fn prefilter_query_is_bounded_by_scan_cap() {
+        let q = prefilter_query("probe", "'task'", PREFILTER_SCAN_CAP);
+        assert!(
+            q.ends_with(&format!("LIMIT {}", PREFILTER_SCAN_CAP + 1)),
+            "prefilter query must push a bounded LIMIT: {q}"
+        );
+    }
+
+    async fn search_with_prefilter_override(
+        store: &LadybugStore,
+        vector: Vec<f32>,
+        limit: usize,
+        prefilter_requested: bool,
+    ) -> Result<DomainSearchOutcome> {
+        search_inner_with_prefilter(
+            store,
+            SearchInnerRequest {
+                namespace: "probe",
+                vector,
+                limit,
+                include_tasks: false,
+                include_archived: false,
+                include_code_ast: true,
+                domain_keys: HashSet::new(),
+                query_text: None,
+                exact: true,
+                search_mode: crate::traits::SearchMode::Default,
+            },
+            prefilter_requested,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn zero_limit_prefilter_search_returns_empty_without_top_one() {
+        let store = retired_test_store().await;
+        store
+            .upsert(
+                "probe",
+                "only-row",
+                vec![1.0, 0.0, 0.0, 0.0],
+                retired_test_payload("fact", "agent", json!({})),
+            )
+            .await
+            .unwrap();
+        let outcome = search_with_prefilter_override(&store, vec![1.0, 0.0, 0.0, 0.0], 0, true)
+            .await
+            .expect("search with limit 0");
+        assert!(
+            outcome.results.is_empty(),
+            "limit 0 must return no rows: {:?}",
+            outcome.results.iter().map(|r| &r.id).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_prefilter_matches_full_scan_and_falls_back_over_cap() {
+        let store = retired_test_store().await;
+        // Small fixture: prefilter participates and matches the full scan.
+        for (id, emb) in [
+            ("a", vec![1.0, 0.0, 0.0, 0.0]),
+            ("b", vec![0.707_106_77, 0.707_106_77, 0.0, 0.0]),
+            ("c", vec![0.0, 1.0, 0.0, 0.0]),
+            ("d", vec![-1.0, 0.0, 0.0, 0.0]),
+        ] {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    emb,
+                    retired_test_payload("fact", "agent", json!({})),
+                )
+                .await
+                .unwrap();
+        }
+        let query = vec![1.0, 0.0, 0.0, 0.0];
+        let baseline = search_with_prefilter_override(&store, query.clone(), 3, false)
+            .await
+            .unwrap();
+        let filtered = search_with_prefilter_override(&store, query.clone(), 3, true)
+            .await
+            .unwrap();
+        let ids = |outcome: &DomainSearchOutcome| -> Vec<String> {
+            outcome.results.iter().map(|r| r.id.clone()).collect()
+        };
+        assert_eq!(ids(&filtered), ids(&baseline));
+        assert!(filtered
+            .results
+            .iter()
+            .any(
+                |r| r.evidence.as_ref().is_some_and(|evs| evs.iter().any(|e| e
+                    .derivation
+                    .iter()
+                    .any(|d| d.contains("exact_dot_prefilter"))))
+            ));
+
+        // Large fixture above the cap: the prefilter query is bounded to
+        // cap + 1 rows, declines, and the exact scan returns the same top-k.
+        store
+            .with_conn(|conn| {
+                conn.query(&format!(
+                    "UNWIND range(1, {}) AS n CREATE (:Memory {{id: 'over-' + string(n), namespace: 'probe', content: 'row', user_id: 'agent', memory_type: 'fact', agent_name: 'agent', location: '', location_lines: '', metadata: '{{}}', embedding: [1.0, 0.0, 0.0, 0.0]}})",
+                    PREFILTER_SCAN_CAP + 1
+                ))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let bounded_rows = store
+            .with_conn(|conn| {
+                let count = conn
+                    .query(&prefilter_query("probe", "", PREFILTER_SCAN_CAP))?
+                    .get_num_tuples() as usize;
+                Ok(count)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            bounded_rows,
+            PREFILTER_SCAN_CAP + 1,
+            "prefilter query must read at most cap + 1 rows"
+        );
+        let baseline = search_with_prefilter_override(&store, query.clone(), 5, false)
+            .await
+            .unwrap();
+        let filtered = search_with_prefilter_override(&store, query, 5, true)
+            .await
+            .unwrap();
+        assert_eq!(ids(&filtered), ids(&baseline));
+        assert!(filtered
+            .results
+            .iter()
+            .all(
+                |r| r.evidence.as_ref().is_some_and(|evs| evs.iter().any(|e| e
+                    .derivation
+                    .iter()
+                    .any(|d| d.contains("ladybug_array_distance_scan"))))
+            ));
+    }
+
+    #[tokio::test]
+    async fn prefilter_accepts_exactly_at_scan_cap() {
+        let store = retired_test_store().await;
+        // One upsert seeds the store's embedding marker; the bulk raw rows
+        // bring the namespace to exactly PREFILTER_SCAN_CAP rows.
+        store
+            .upsert(
+                "probe",
+                "cap-seed",
+                vec![1.0, 0.0, 0.0, 0.0],
+                retired_test_payload("fact", "agent", json!({})),
+            )
+            .await
+            .unwrap();
+        store
+            .with_conn(|conn| {
+                conn.query(&format!(
+                    "UNWIND range(1, {}) AS n CREATE (:Memory {{id: 'cap-' + string(n), namespace: 'probe', content: 'row', user_id: 'agent', memory_type: 'fact', agent_name: 'agent', location: '', location_lines: '', metadata: '{{}}', embedding: [1.0, 0.0, 0.0, 0.0]}})",
+                    PREFILTER_SCAN_CAP - 1
+                ))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let at_cap_rows = store
+            .with_conn(|conn| {
+                let count = conn
+                    .query(&prefilter_query("probe", "", PREFILTER_SCAN_CAP))?
+                    .get_num_tuples() as usize;
+                Ok(count)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            at_cap_rows, PREFILTER_SCAN_CAP,
+            "fixture must sit exactly at the > cap boundary"
+        );
+        let query = vec![1.0, 0.0, 0.0, 0.0];
+        let baseline = search_with_prefilter_override(&store, query.clone(), 5, false)
+            .await
+            .unwrap();
+        let filtered = search_with_prefilter_override(&store, query, 5, true)
+            .await
+            .unwrap();
+        let ids = |outcome: &DomainSearchOutcome| -> Vec<String> {
+            outcome.results.iter().map(|r| r.id.clone()).collect()
+        };
+        assert_eq!(ids(&filtered), ids(&baseline));
+        assert!(filtered
+            .results
+            .iter()
+            .all(
+                |r| r.evidence.as_ref().is_some_and(|evs| evs.iter().any(|e| e
+                    .derivation
+                    .iter()
+                    .any(|d| d.contains("exact_dot_prefilter"))))
+            ));
     }
 
     #[tokio::test]

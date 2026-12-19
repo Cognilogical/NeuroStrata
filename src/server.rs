@@ -17848,6 +17848,9 @@ mod tests {
         fn name(&self) -> &str {
             "recording"
         }
+        fn pair_feature_tokenizer(&self) -> Option<std::sync::Arc<tokenizers::Tokenizer>> {
+            None
+        }
     }
 
     #[tokio::test]

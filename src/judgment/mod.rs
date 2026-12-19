@@ -47,10 +47,9 @@ pub trait JudgmentProvider: Send + Sync {
 
     /// Tokenizer this provider uses to compute pair features, when it has
     /// one. The recording path calls the same accessor as scoring so the two
-    /// cannot drift; providers without a tokenizer keep the default.
-    fn pair_feature_tokenizer(&self) -> Option<Arc<tokenizers::Tokenizer>> {
-        None
-    }
+    /// cannot drift. Required so a new provider states its tokenizer choice
+    /// explicitly instead of silently falling back to whitespace tokenization.
+    fn pair_feature_tokenizer(&self) -> Option<Arc<tokenizers::Tokenizer>>;
 }
 
 use crate::config::{DedupProviderMode, DeduplicationConfig};
