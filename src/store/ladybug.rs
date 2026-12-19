@@ -322,6 +322,13 @@ fn recheck_rows<const N: usize>(
     Ok(kept)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Tests only: a search run in this scope reports when its keyword part is
+    /// done, then waits before it takes its first turn for the vector part.
+    static SEARCH_PAUSE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
 /// Arguments for [`search_inner`], grouped so the shared routine stays within
 /// the argument-count lint without changing any caller's knobs.
 struct SearchInnerRequest<'a> {
@@ -546,6 +553,12 @@ async fn search_inner(
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    if let Ok((reached, go_on)) = SEARCH_PAUSE.try_with(Clone::clone) {
+        reached.notify_one();
+        go_on.notified().await;
     }
 
     let metric_ns = namespace.clone();
@@ -1016,7 +1029,16 @@ async fn search_inner(
                         r.id == lp.id
                             || (lp_bare.is_some() && bare_id_of(&r.id) == lp_bare)
                     });
-                    if !already_present {
+                    // Read in an earlier turn, so judged again here: the next
+                    // turn only looks for reasons that are new since this one.
+                    let stale = row_filter.excludes(&lp.payload, now)
+                        || !active.reaches(
+                            &lp.id,
+                            &namespace,
+                            &lp.payload.memory_type,
+                            &lp.payload.metadata,
+                        );
+                    if !already_present && !stale {
                         all_primaries_with_exact.push(lp);
                     }
                 }
@@ -1107,10 +1129,16 @@ async fn search_inner(
                     !active.reaches(&row.id, &namespace, memory_type, metadata),
                 ]
             };
-            let picked_count = all_primaries_with_exact.len();
+            let mut lost_ids: HashSet<String> = all_primaries_with_exact
+                .iter()
+                .map(|r| r.id.clone())
+                .collect();
             let all_primaries_with_exact =
                 recheck_rows(conn, &namespace, all_primaries_with_exact, rejections)?;
-            let mut lost_a_row = all_primaries_with_exact.len() < picked_count;
+            for row in &all_primaries_with_exact {
+                lost_ids.remove(&row.id);
+            }
+            let mut lost_a_row = !lost_ids.is_empty();
             // Stubs name no stored row, so there is nothing to look up.
             inferred_results.retain(|row| !row.payload.content.is_empty());
             let inferred_count = inferred_results.len();
@@ -1256,7 +1284,17 @@ async fn search_inner(
                 let mut candidate_rows =
                     rows_by_id(conn, Some(&namespace), result_ids.iter().map(String::as_str))?;
                 candidate_rows.retain(|id, payload| {
-                    !primary_set.contains(id.as_str()) && !row_filter.excludes(payload, now)
+                    !primary_set.contains(id.as_str())
+                        && !row_filter.excludes(payload, now)
+                        // A row dropped above for its generation does not come
+                        // back through a link.
+                        && (!lost_ids.contains(id)
+                            || active.reaches(
+                                id,
+                                &namespace,
+                                &payload.memory_type,
+                                &payload.metadata,
+                            ))
                 });
                 // A retired node in the middle of a path invalidates only that path.
                 let live_via: std::collections::HashSet<String> =
@@ -55112,26 +55150,34 @@ eurostrata\src\daemon.rs",
             limit: usize,
             write: impl Fn(&Connection) -> Result<()> + Clone + Send + 'static,
         ) -> (Result<DomainSearchOutcome>, Vec<&'static str>) {
+            request_with_a_write_behind_it(store, probe_search(limit), write).await
+        }
+
+        fn probe_search(limit: usize) -> SearchInnerRequest<'static> {
+            SearchInnerRequest {
+                namespace: "probe",
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                limit,
+                include_tasks: false,
+                include_archived: false,
+                include_code_ast: true,
+                domain_keys: HashSet::new(),
+                query_text: None,
+                exact: true,
+                search_mode: crate::traits::SearchMode::Default,
+            }
+        }
+
+        async fn request_with_a_write_behind_it(
+            store: &LadybugStore,
+            request: SearchInnerRequest<'_>,
+            write: impl Fn(&Connection) -> Result<()> + Clone + Send + 'static,
+        ) -> (Result<DomainSearchOutcome>, Vec<&'static str>) {
             let held = store.hold_turn_for_tests().await;
             let finished = std::sync::Mutex::new(Vec::new());
             let (found, (), ()) = tokio::join!(
                 async {
-                    let found = search_inner(
-                        store,
-                        SearchInnerRequest {
-                            namespace: "probe",
-                            vector: vec![1.0, 0.0, 0.0, 0.0],
-                            limit,
-                            include_tasks: false,
-                            include_archived: false,
-                            include_code_ast: true,
-                            domain_keys: HashSet::new(),
-                            query_text: None,
-                            exact: true,
-                            search_mode: crate::traits::SearchMode::Default,
-                        },
-                    )
-                    .await;
+                    let found = search_inner(store, request).await;
                     finished.lock().unwrap().push("search");
                     found
                 },
@@ -55148,6 +55194,123 @@ eurostrata\src\daemon.rs",
                 }
             );
             (found, finished.into_inner().unwrap())
+        }
+
+        /// A code row of generation 1, the active one.
+        async fn seed_generation_row(store: &LadybugStore, vector: &'static str) {
+            store
+                .write_with_deadline("seeding", move |conn| {
+                    conn.query(&format!("CREATE (:Memory {{id: 'probe::1::src/a.rs', namespace: 'probe', content: 'needle row', user_id: 'owner', memory_type: 'code_ast', agent_name: '', location: '', location_lines: '', metadata: '{{\"source_key\": \"src\"}}', embedding: CAST({vector} AS FLOAT[4])}})"))?;
+                    conn.query("CREATE (:IngestGeneration {id: 'probe:src', namespace: 'probe', source_key: 'src', active_generation: 1})")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+
+        fn supersede_generation(conn: &Connection) -> Result<()> {
+            conn.query("MATCH (g:IngestGeneration) SET g.active_generation = 2")?;
+            Ok(())
+        }
+
+        /// The surviving row links to the dropped one, which must not return
+        /// that way.
+        #[tokio::test]
+        async fn a_superseded_row_does_not_come_back_through_a_link() {
+            let (_dir, store) = store_with_a_linked_row().await;
+            seed_generation_row(&store, "[1.0, 0.0, 0.0, 0.0]").await;
+            store
+                .write_with_deadline("linking", |conn| {
+                    conn.query("MATCH (a:Memory {id: 'seed'}), (b:Memory {id: 'probe::1::src/a.rs'}) CREATE (a)-[:RELATES_TO]->(b)")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let (found, _) = search_with_a_write_behind_it(&store, 2, |_| Ok(())).await;
+            assert!(found_ids(&found.unwrap().results).contains(&"probe::1::src/a.rs"));
+            let (found, _) = search_with_a_write_behind_it(&store, 2, supersede_generation).await;
+            let found = found.unwrap();
+            assert_eq!(found_ids(&found.results), ["seed", "linked"]);
+            assert!(found.incomplete);
+        }
+
+        /// A keyword hit is picked before the first turn of the vector part. A
+        /// generation published in between must drop it all the same.
+        #[tokio::test]
+        async fn a_keyword_hit_superseded_before_the_first_turn_is_dropped() {
+            for supersede in [false, true] {
+                let (_dir, store) = searchable_store().await;
+                seed_generation_row(&store, "[-1.0, 0.0, 0.0, 0.0]").await;
+                let (reached, go_on) = (
+                    Arc::new(tokio::sync::Notify::new()),
+                    Arc::new(tokio::sync::Notify::new()),
+                );
+                let mut request = probe_search(2);
+                request.query_text = Some("needle".to_string());
+                request.search_mode = crate::traits::SearchMode::Hybrid;
+                let (found, ()) = tokio::join!(
+                    SEARCH_PAUSE.scope(
+                        (reached.clone(), go_on.clone()),
+                        search_inner(&store, request)
+                    ),
+                    async {
+                        reached.notified().await;
+                        if supersede {
+                            store
+                                .write_with_deadline("publishing", supersede_generation)
+                                .await
+                                .unwrap();
+                        }
+                        go_on.notify_one();
+                    }
+                );
+                let found = found.unwrap().results;
+                let expected: &[&str] = if supersede {
+                    &[]
+                } else {
+                    &["probe::1::src/a.rs"]
+                };
+                assert_eq!(found_ids(&found), expected);
+            }
+        }
+
+        /// The domain filter is judged again, and a search that fell back to
+        /// other domains still drops a row for any other reason.
+        #[tokio::test]
+        async fn a_domain_search_judges_its_rows_again() {
+            let (_dir, store) = searchable_store().await;
+            for (id, vector, domain) in [
+                ("near", vec![1.0, 0.0, 0.0, 0.0], "auth"),
+                ("far", vec![0.0, 1.0, 0.0, 0.0], "auth"),
+            ] {
+                let row = search_row("fact", id, json!({"domain": domain}));
+                store.upsert("probe", id, vector, row).await.unwrap();
+            }
+            let in_domain = |domain: &str| {
+                let mut request = probe_search(2);
+                request.domain_keys = crate::domain::domain_keys(&json!({"domain": domain}))
+                    .into_iter()
+                    .collect();
+                request
+            };
+            let set = |metadata: &'static str| {
+                move |conn: &Connection| {
+                    conn.query(&format!(
+                        "MATCH (m:Memory {{id: 'near'}}) SET m.metadata = '{metadata}'"
+                    ))?;
+                    Ok(())
+                }
+            };
+            let (found, _) =
+                request_with_a_write_behind_it(&store, in_domain("auth"), |_| Ok(())).await;
+            assert_eq!(found_ids(&found.unwrap().results), ["near", "far"]);
+            let moved = set(r#"{"domain": "billing"}"#);
+            let (found, _) = request_with_a_write_behind_it(&store, in_domain("auth"), moved).await;
+            assert_eq!(found_ids(&found.unwrap().results), ["far"]);
+            let archived = set(r#"{"domain": "billing", "archived": true}"#);
+            let (found, _) =
+                request_with_a_write_behind_it(&store, in_domain("nowhere"), archived).await;
+            assert_eq!(found_ids(&found.unwrap().results), ["far"]);
         }
 
         fn found_ids(found: &[SearchResult]) -> Vec<&str> {
@@ -55188,6 +55351,11 @@ eurostrata\src\daemon.rs",
                         .to_string(),
                 ),
                 (
+                    "in conflict",
+                    "MATCH (m:Memory {id: 'seed'}) SET m.metadata = '{\"mesh\": {\"conflict\": true}}'"
+                        .to_string(),
+                ),
+                (
                     "moved to another namespace",
                     "MATCH (m:Memory {id: 'seed'}) SET m.namespace = 'elsewhere'".to_string(),
                 ),
@@ -55218,8 +55386,9 @@ eurostrata\src\daemon.rs",
         #[tokio::test]
         async fn a_row_retired_after_the_first_turn_read_the_clock_is_not_returned() {
             let (_dir, store) = store_with_a_linked_row().await;
-            let into_second = || u64::from(chrono::Utc::now().timestamp_subsec_millis());
-            tokio::time::sleep(Duration::from_millis((1850 - into_second()) % 1000)).await;
+            let into_second = u64::from(chrono::Utc::now().timestamp_subsec_millis());
+            tokio::time::sleep(Duration::from_millis((1850 - into_second) % 1000)).await;
+            let started = chrono::Utc::now().timestamp();
             let (found, _) = search_with_a_write_behind_it(&store, 2, move |conn| {
                 // Capped below the read budget, for a machine so slow that the
                 // second already rolled over.
@@ -55232,25 +55401,18 @@ eurostrata\src\daemon.rs",
                 Ok(())
             })
             .await;
+            assert!(
+                chrono::Utc::now().timestamp() > started,
+                "the clock must move on during the search"
+            );
             assert_eq!(found_ids(&found.unwrap().results), ["other"]);
         }
 
         #[tokio::test]
         async fn a_search_drops_rows_of_a_generation_superseded_between_its_turns() {
             let (_dir, store) = searchable_store().await;
-            store
-                .write_with_deadline("seeding", |conn| {
-                    conn.query("CREATE (:Memory {id: 'probe::1::src/a.rs', namespace: 'probe', content: 'old', user_id: 'owner', memory_type: 'code_ast', agent_name: '', location: '', location_lines: '', metadata: '{\"source_key\": \"src\"}', embedding: CAST([1.0, 0.0, 0.0, 0.0] AS FLOAT[4])})")?;
-                    conn.query("CREATE (:IngestGeneration {id: 'probe:src', namespace: 'probe', source_key: 'src', active_generation: 1})")?;
-                    Ok(())
-                })
-                .await
-                .unwrap();
-            let (found, _) = search_with_a_write_behind_it(&store, 2, |conn| {
-                conn.query("MATCH (g:IngestGeneration) SET g.active_generation = 2")?;
-                Ok(())
-            })
-            .await;
+            seed_generation_row(&store, "[1.0, 0.0, 0.0, 0.0]").await;
+            let (found, _) = search_with_a_write_behind_it(&store, 2, supersede_generation).await;
             assert!(found.unwrap().results.is_empty());
             // The same row is found while its generation is the active one.
             store
@@ -55314,6 +55476,7 @@ eurostrata\src\daemon.rs",
 
         #[tokio::test]
         async fn a_search_whose_second_turn_is_refused_reports_busy_not_a_partial_result() {
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
             let (_dir, store) = store_with_a_linked_row().await;
             let (found, _) = search_with_a_write_behind_it(&store, 1, |_| {
                 std::thread::sleep(READ_TURN_BUDGET * 3);
