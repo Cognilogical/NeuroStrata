@@ -153,30 +153,34 @@ fn load_calibration_from_bytes(bytes: Option<&[u8]>) -> Result<Option<Calibratio
 fn validate_calibration_declaration(
     manifest: &serde_json::Value,
     calibration_bytes: Option<&[u8]>,
-) -> Result<Option<CalibrationLoad>> {
+) -> Result<()> {
     let declared_calibration_sha = manifest.get("calibration_sha256");
-    if calibration_bytes.is_none() {
-        if declared_calibration_sha.is_some() {
-            return Err(anyhow!(
-                "Manifest declares calibration_sha256 but calibration.json is missing"
-            ));
+    match calibration_bytes {
+        None => {
+            if declared_calibration_sha.is_some() {
+                return Err(anyhow!(
+                    "Manifest declares calibration_sha256 but calibration.json is missing"
+                ));
+            }
         }
-        return Ok(None);
+        Some(bytes) => {
+            let expected_sha = declared_calibration_sha
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "Manifest missing or non-string calibration_sha256 for calibration.json"
+                    )
+                })?;
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(bytes);
+            let actual = hex::encode(hasher.finalize());
+            if !actual.eq_ignore_ascii_case(expected_sha) {
+                return Err(anyhow!("Manifest SHA-256 mismatch for calibration.json"));
+            }
+        }
     }
-    let bytes = calibration_bytes.expect("calibration bytes present");
-    let expected_sha = declared_calibration_sha
-        .and_then(|x| x.as_str())
-        .ok_or_else(|| {
-            anyhow!("Manifest missing or non-string calibration_sha256 for calibration.json")
-        })?;
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let actual = hex::encode(hasher.finalize());
-    if !actual.eq_ignore_ascii_case(expected_sha) {
-        return Err(anyhow!("Manifest SHA-256 mismatch for calibration.json"));
-    }
-    load_calibration_from_bytes(Some(bytes))
+    Ok(())
 }
 
 fn parse_calibration(bytes: &[u8]) -> Result<CalibrationLoad> {
@@ -344,6 +348,15 @@ impl LayaOnnxProvider {
     /// Load an ONNX bundle from `bundle_dir`, attaching it to the inference
     /// semaphore. Validates the bundle layout (manifest, checkpoint paths,
     /// embedder identity) before attaching.
+    ///
+    /// This is the single strict gate for both serving and fetch validation:
+    /// malformed declarations (version, temperature, model/calibration hashes,
+    /// embedder identity) are refused rather than degraded, while an ORT
+    /// session that cannot be opened only degrades the state to
+    /// `Unavailable`/`Degraded` because explicit linear calibration may still
+    /// score. `validate_fetched_bundle` is load-equivalent by calling this
+    /// same function and then rejecting any non-usable result, so the set of
+    /// fetchable bundles equals the set of loadable ones.
     pub fn load(bundle_dir: &Path, semaphore: Arc<Semaphore>) -> Result<Self> {
         // A process may have stopped between set-aside and re-link of a legacy
         // bundle; serve the recovered artifact instead of a missing target.
@@ -431,29 +444,7 @@ impl LayaOnnxProvider {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(anyhow!("Cannot read calibration.json: {e}")),
         };
-        let declared_calibration_sha = manifest.get("calibration_sha256");
-        if calibration_bytes.is_none() {
-            if declared_calibration_sha.is_some() {
-                return Err(anyhow!(
-                    "Manifest declares calibration_sha256 but calibration.json is missing"
-                ));
-            }
-        } else if let Some(bytes) = calibration_bytes.as_ref() {
-            let expected_sha = declared_calibration_sha
-                .and_then(|x| x.as_str())
-                .ok_or_else(|| {
-                    anyhow!(
-                        "Manifest missing or non-string calibration_sha256 for calibration.json"
-                    )
-                })?;
-            use sha2::{Digest, Sha256};
-            let mut hasher = Sha256::new();
-            hasher.update(bytes);
-            let actual = hex::encode(hasher.finalize());
-            if !actual.eq_ignore_ascii_case(expected_sha) {
-                return Err(anyhow!("Manifest SHA-256 mismatch for calibration.json"));
-            }
-        }
+        validate_calibration_declaration(&manifest, calibration_bytes.as_deref())?;
         // Test seam: the verified bytes are now in hand; a swap or deletion of
         // the on-disk file from here on must not change what is parsed.
         #[cfg(test)]
@@ -728,8 +719,14 @@ impl LayaOnnxProvider {
             Ok(t) => match serde_json::from_str(&t) {
                 Ok(v) => v,
                 Err(e) => {
-                    tracing::warn!(error = %e, path = %path.display(), "corrupt Laya orphan sidecar; preserving for manual inspection");
-                    return;
+                    tracing::warn!(error = %e, path = %path.display(), "corrupt Laya orphan sidecar");
+                    // Never drop the new orphan because the old list is
+                    // unreadable: quarantine the corrupt bytes (kept for
+                    // inspection) and start a fresh list with this entry.
+                    if !Self::quarantine_cleanup_state(&path, name) {
+                        return;
+                    }
+                    Vec::new()
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -744,6 +741,32 @@ impl LayaOnnxProvider {
         }
     }
 
+    /// Move unreadable cleanup state aside under a fresh name so it stops
+    /// blocking every later fetch while its bytes stay available for manual
+    /// inspection. Returns false when the file could not be moved.
+    fn quarantine_cleanup_state(path: &Path, name: &str) -> bool {
+        let quarantined =
+            path.with_file_name(format!(".{name}.corrupt-{}.json", uuid::Uuid::new_v4()));
+        match std::fs::rename(path, &quarantined) {
+            Ok(()) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    quarantined = %quarantined.display(),
+                    "quarantined corrupt Laya cleanup state for manual inspection"
+                );
+                true
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    path = %path.display(),
+                    "failed to quarantine corrupt Laya cleanup state"
+                );
+                false
+            }
+        }
+    }
+
     fn drain_orphans(parent: &Path, name: &str) {
         let path = Self::orphan_list_path(parent, name);
         let orphans: Vec<String> = match std::fs::read_to_string(&path) {
@@ -751,6 +774,7 @@ impl LayaOnnxProvider {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::warn!(error = %e, path = %path.display(), "corrupt Laya orphan sidecar; refusing to delete unknown entries");
+                    let _ = Self::quarantine_cleanup_state(&path, name);
                     return;
                 }
             },
@@ -765,8 +789,16 @@ impl LayaOnnxProvider {
             return;
         }
         let target = parent.join(name);
+        // Resolve the parent once: a deletion is only safe when every orphan
+        // resolves inside it. Failing to resolve is not evidence of safety.
+        let parent_real = match std::fs::canonicalize(parent) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(error = %e, parent = %parent.display(), "cannot resolve Laya bundle parent; keeping orphan sidecar");
+                return;
+            }
+        };
         let target_real = std::fs::canonicalize(&target).ok();
-        let parent_real = std::fs::canonicalize(parent).ok();
         let mut remaining = Vec::new();
         for orphan in orphans {
             if !Self::is_recorded_orphan_name(&orphan, name) {
@@ -774,22 +806,38 @@ impl LayaOnnxProvider {
                 continue;
             }
             let dir = parent.join(&orphan);
-            let dir_real = std::fs::canonicalize(&dir).ok();
             if dir == target || dir == parent {
                 tracing::warn!(orphan = %orphan, "refusing to delete live/parent bundle path from orphan sidecar");
                 continue;
             }
-            if let (Some(dr), Some(tr)) = (&dir_real, &target_real) {
-                if dr == tr {
-                    tracing::warn!(orphan = %orphan, "refusing to delete target alias from orphan sidecar");
+            match std::fs::symlink_metadata(&dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    tracing::warn!(error = %e, orphan = %dir.display(), "cannot inspect orphaned Laya bundle directory; will retry");
+                    remaining.push(orphan);
                     continue;
                 }
+                Ok(_) => {}
             }
-            if let (Some(dr), Some(pr)) = (&dir_real, &parent_real) {
-                if dr == pr {
-                    tracing::warn!(orphan = %orphan, "refusing to delete bundle parent alias from orphan sidecar");
+            let dir_real = match std::fs::canonicalize(&dir) {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::warn!(error = %e, orphan = %dir.display(), "cannot resolve orphaned Laya bundle directory; will retry");
+                    remaining.push(orphan);
                     continue;
                 }
+            };
+            if dir_real.strip_prefix(&parent_real).is_err() {
+                tracing::warn!(orphan = %orphan, "refusing to delete orphan outside the bundle parent");
+                continue;
+            }
+            if target_real.as_ref().is_some_and(|tr| dir_real == *tr) {
+                tracing::warn!(orphan = %orphan, "refusing to delete target alias from orphan sidecar");
+                continue;
+            }
+            if dir_real == parent_real {
+                tracing::warn!(orphan = %orphan, "refusing to delete bundle parent alias from orphan sidecar");
+                continue;
             }
             match std::fs::remove_dir_all(&dir) {
                 Ok(()) => {}
@@ -899,6 +947,15 @@ impl LayaOnnxProvider {
                         "ignoring unsafe Laya swap journal old_content"
                     );
                     cleanup_ok = false;
+                } else if !Self::is_recorded_orphan_name(old, name) {
+                    // A safe name is not enough: the journal may only name
+                    // content this bundle itself created, never a sibling.
+                    tracing::warn!(
+                        old_content = %old,
+                        bundle = %name,
+                        "ignoring Laya swap journal old_content not owned by this bundle"
+                    );
+                    cleanup_ok = false;
                 } else {
                     let old_dir = parent.join(old);
                     // A malformed journal must never delete the live target (or
@@ -907,8 +964,12 @@ impl LayaOnnxProvider {
                     let target_real = std::fs::canonicalize(&target).ok();
                     let old_real = std::fs::canonicalize(&old_dir).ok();
                     let parent_real = std::fs::canonicalize(parent).ok();
+                    let old_present = std::fs::symlink_metadata(&old_dir).is_ok();
                     let escapes_parent = match (&old_real, &parent_real) {
                         (Some(or), Some(pr)) => or.strip_prefix(pr).is_err(),
+                        // An existing path that cannot be resolved is not
+                        // evidence of containment: refuse instead of deleting.
+                        (None, Some(_)) if old_present => true,
                         _ => false,
                     };
                     if old_dir != target
@@ -1087,10 +1148,9 @@ impl LayaOnnxProvider {
         let journal: SwapJournal = match serde_json::from_str::<SwapJournal>(&text) {
             Ok(j) if j.version == 1 => j,
             _ => {
-                tracing::warn!(
-                    journal = %journal_path.display(),
-                    "ignoring corrupt or unsupported Laya swap journal; preserving for manual inspection"
-                );
+                // Quarantine instead of leaving it in place: an unreadable
+                // journal would otherwise block every later fetch forever.
+                Self::quarantine_cleanup_state(&journal_path, &name);
                 return Ok(());
             }
         };
@@ -1896,6 +1956,37 @@ mod tests {
     }
 
     #[test]
+    fn fetch_validation_matches_loadable_set_for_embedder_identity() {
+        // validate_fetched_bundle is load-equivalent: a bundle load() refuses
+        // must not be fetchable, and the same bundle with the missing identity
+        // restored must be. This pins the fetchable set to the loadable set.
+        let dir = std::env::temp_dir().join(format!("ns-laya-fetch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("model.onnx"),
+            crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0),
+        )
+        .unwrap();
+        std::fs::write(dir.join("manifest.json"), r#"{"version":"v1"}"#).unwrap();
+        let err = LayaOnnxProvider::validate_fetched_bundle(&dir)
+            .expect_err("bundle without embedder identity must not be fetchable");
+        assert!(
+            format!("{err}").contains("embedder_id"),
+            "unexpected error: {err}"
+        );
+        std::fs::write(
+            dir.join("manifest.json"),
+            r#"{"embedder_id":"laya","version":"v1"}"#,
+        )
+        .unwrap();
+        assert!(
+            LayaOnnxProvider::validate_fetched_bundle(&dir).is_ok(),
+            "bundle load() accepts must be fetchable"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn fetch_validation_rejects_fake_nonstub_model_before_swap() {
         // A model that is not stub-sized but is not a loadable ONNX graph must
         // be rejected by load-equivalent validation (S4): parsing/constructing
@@ -1913,12 +2004,7 @@ mod tests {
             .expect_err("non-loadable model must be rejected before swap");
         let msg = format!("{err}");
         assert!(
-            msg.contains("not load-usable")
-                || msg.contains("inference session")
-                || msg.contains("ONNX")
-                || msg.contains("load")
-                || msg.contains("Unsupported")
-                || msg.contains("model"),
+            msg.contains("not load-usable") && msg.contains("Unavailable"),
             "unexpected error: {msg}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1951,7 +2037,10 @@ mod tests {
         std::fs::write(staging.join("model.onnx"), vec![b'Y'; 512]).unwrap();
         let err = LayaOnnxProvider::install_validated_bundle(&staging, &target)
             .expect_err("broken staged model must not swap in");
-        let _ = err;
+        assert!(
+            format!("{err}").contains("not load-usable"),
+            "unexpected error: {err}"
+        );
         // Target must remain intact; no destructive swap/cleanup happened.
         assert_eq!(std::fs::read(target.join("sentinel.txt")).unwrap(), b"keep");
         assert_eq!(
@@ -2051,21 +2140,20 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn finish_swap_cleanup_preserves_journal_and_records_orphan_on_remove_failure() {
-        use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("ns-laya-s8-{}", uuid::Uuid::new_v4()));
         let parent = root.join("bundles");
         let name = "bundle";
         let target = parent.join(name);
         let old = ".bundle.content-old";
         let old_dir = parent.join(old);
-        std::fs::create_dir_all(&old_dir).unwrap();
         std::fs::create_dir_all(&target).unwrap();
         // Make target look complete so cleanup is eligible.
         std::fs::write(target.join("manifest.json"), "{}").unwrap();
         std::fs::write(target.join("model.onnx"), "ok").unwrap();
-        // Make old dir unremovable: read-only dir containing a file.
-        std::fs::write(old_dir.join("stuck.txt"), "stuck").unwrap();
-        std::fs::set_permissions(&old_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // A regular file at the old content path makes remove_dir_all fail
+        // with NotADirectory for every uid; chmod-based injection does not
+        // stop a privileged process.
+        std::fs::write(&old_dir, "stuck").unwrap();
         let journal = SwapJournal {
             version: 1,
             target_name: name.to_string(),
@@ -2094,9 +2182,9 @@ mod tests {
             orphans.iter().any(|o| o == old),
             "old content must be recorded as orphan"
         );
+        // The undeletable content itself is left for the retry.
+        assert!(old_dir.exists());
 
-        // restore permissions so temp dir cleanup succeeds
-        std::fs::set_permissions(&old_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2130,10 +2218,111 @@ mod tests {
             sibling.join("keep.txt").exists(),
             "sibling dir must survive"
         );
-        // Corrupt sidecar must not cause deletion either.
+        // Corrupt sidecar must not cause deletion either, and is quarantined
+        // so it cannot block cleanup forever.
         std::fs::write(parent.join(".bundle.orphans.json"), "{not json").unwrap();
         LayaOnnxProvider::drain_orphans(&parent, "bundle");
         assert!(target.join("manifest.json").exists());
+        assert!(
+            !parent.join(".bundle.orphans.json").exists(),
+            "corrupt sidecar must be moved aside"
+        );
+        let quarantined = quarantined_cleanup_files(&parent, "bundle");
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&quarantined[0]).unwrap(),
+            "{not json"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drain_orphans_refuses_entries_escaping_the_bundle_parent() {
+        let root = std::env::temp_dir().join(format!("ns-laya-orphan-{}", uuid::Uuid::new_v4()));
+        let parent = root.join("bundles");
+        let target = parent.join("bundle");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), "keep").unwrap();
+        std::fs::write(target.join("manifest.json"), "{}").unwrap();
+        std::fs::write(target.join("model.onnx"), "ok").unwrap();
+        // An owned-looking name that is a symlink out of the parent must not
+        // be followed and deleted.
+        let escape = parent.join(".bundle.content-escape");
+        std::os::unix::fs::symlink(&outside, &escape).unwrap();
+        std::fs::write(
+            parent.join(".bundle.orphans.json"),
+            serde_json::json!([".bundle.content-escape"]).to_string(),
+        )
+        .unwrap();
+        LayaOnnxProvider::drain_orphans(&parent, "bundle");
+        assert!(
+            outside.join("keep.txt").exists(),
+            "orphan escaping the bundle parent must survive"
+        );
+        assert!(escape.exists(), "the symlink itself must be left in place");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn record_orphan_quarantines_corrupt_sidecar_and_keeps_new_entry() {
+        let root = std::env::temp_dir().join(format!("ns-laya-orphan-{}", uuid::Uuid::new_v4()));
+        let parent = root.join("bundles");
+        std::fs::create_dir_all(&parent).unwrap();
+        let sidecar = LayaOnnxProvider::orphan_list_path(&parent, "bundle");
+        std::fs::write(&sidecar, "{not json").unwrap();
+        LayaOnnxProvider::record_orphan(&parent, "bundle", ".bundle.content-new");
+        let orphans: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+        assert_eq!(orphans, vec![".bundle.content-new".to_string()]);
+        let quarantined = quarantined_cleanup_files(&parent, "bundle");
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&quarantined[0]).unwrap(),
+            "{not json"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finish_swap_cleanup_refuses_old_content_it_does_not_own() {
+        let root = std::env::temp_dir().join(format!("ns-laya-s8-{}", uuid::Uuid::new_v4()));
+        let parent = root.join("bundles");
+        let name = "bundle";
+        let target = parent.join(name);
+        let sibling = parent.join("sibling");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(target.join("manifest.json"), "{}").unwrap();
+        std::fs::write(target.join("model.onnx"), "ok").unwrap();
+        std::fs::write(sibling.join("keep.txt"), "keep").unwrap();
+        // Journal names a safe single component that this bundle never made.
+        std::fs::write(
+            LayaOnnxProvider::swap_journal_path(&parent, name),
+            serde_json::json!({
+                "version": 1,
+                "target_name": name,
+                "new_content": ".bundle.content-new",
+                "old_content": "sibling"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        LayaOnnxProvider::finish_swap_cleanup(&parent, name, Some("sibling"));
+        assert!(
+            sibling.join("keep.txt").exists(),
+            "unowned sibling must never be deleted"
+        );
+        assert!(
+            LayaOnnxProvider::swap_journal_path(&parent, name).exists(),
+            "journal must be kept when its content is not owned"
+        );
+        assert!(
+            !LayaOnnxProvider::orphan_list_path(&parent, name).exists(),
+            "unowned content must not be recorded as an orphan"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2296,7 +2485,7 @@ mod tests {
     }
 
     #[test]
-    fn recover_interrupted_swap_preserves_corrupt_journal() {
+    fn recover_interrupted_swap_quarantines_corrupt_journal() {
         let root =
             std::env::temp_dir().join(format!("ns-laya-corrupt-journal-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::remove_dir_all(&root);
@@ -2309,8 +2498,19 @@ mod tests {
         std::fs::write(&journal, "{not json").unwrap();
         LayaOnnxProvider::recover_interrupted_swap(&target).unwrap();
         assert!(
-            journal.exists(),
-            "corrupt journal must be preserved for inspection, not deleted"
+            !journal.exists(),
+            "corrupt journal must stop blocking later fetches"
+        );
+        let quarantined = quarantined_cleanup_files(&root, "bundle");
+        assert_eq!(
+            quarantined.len(),
+            1,
+            "corrupt journal must be preserved once"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&quarantined[0]).unwrap(),
+            "{not json",
+            "quarantine must keep the original bytes for inspection"
         );
         assert!(
             target.join("manifest.json").exists(),
@@ -2492,6 +2692,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// chmod-based failure injection is a no-op for a privileged process
+    /// (root or CAP_DAC_OVERRIDE). Probe on a throwaway tree so a test asserts
+    /// the behavior actually reachable here instead of assuming enforcement.
+    #[cfg(unix)]
+    fn chmod_injection_is_enforced() -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let probe =
+            std::env::temp_dir().join(format!("ns-laya-perm-probe-{}", uuid::Uuid::new_v4()));
+        let inner = probe.join("inner");
+        let enforced = std::fs::create_dir_all(&inner).is_ok()
+            && std::fs::write(inner.join("stuck.txt"), b"stuck").is_ok()
+            && std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o555)).is_ok()
+            && std::fs::remove_dir_all(&probe).is_err();
+        let _ = std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&probe);
+        enforced
+    }
+
     #[cfg(unix)]
     #[test]
     fn legacy_swap_bundle_dirs_records_actual_uuid_backup_on_cleanup_failure() {
@@ -2499,6 +2717,7 @@ mod tests {
         // Regression (S9): swap_bundle_dirs must record the actual UUID backup
         // name before rename; on cleanup failure the journal/orphan must point at
         // that real backup, not a fixed ".bundle.legacy" name.
+        let enforced = chmod_injection_is_enforced();
         let root =
             std::env::temp_dir().join(format!("ns-swap-legacy-uuid-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::remove_dir_all(&root);
@@ -2536,8 +2755,24 @@ mod tests {
             std::fs::read(target.join("model.onnx")).unwrap(),
             b"new-model"
         );
-        // Cleanup failed, so journal/orphan must be preserved.
         let journal_path = root.join(".bundle.swap.json");
+        let orphan_path = root.join(".bundle.orphans.json");
+        if !enforced {
+            // A privileged process ignores the permission bits, so cleanup
+            // cannot be made to fail; assert the success path instead of
+            // pretending to cover the failure path.
+            assert!(
+                !journal_path.exists(),
+                "journal must be dropped after successful cleanup"
+            );
+            assert!(
+                !orphan_path.exists(),
+                "no orphan must be recorded after successful cleanup"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        // Cleanup failed, so journal/orphan must be preserved.
         assert!(
             journal_path.exists(),
             "journal must be preserved when legacy backup cleanup fails"
@@ -2556,7 +2791,6 @@ mod tests {
             old_content, ".bundle.legacy",
             "must not use fixed legacy name"
         );
-        let orphan_path = root.join(".bundle.orphans.json");
         assert!(
             orphan_path.exists(),
             "orphan sidecar must be recorded on cleanup failure"
@@ -2670,6 +2904,24 @@ mod tests {
     fn sha256_hex(bytes: &[u8]) -> String {
         use sha2::{Digest, Sha256};
         hex::encode(Sha256::digest(bytes))
+    }
+
+    /// Files the cleanup code moved aside as unreadable, newest naming scheme.
+    fn quarantined_cleanup_files(parent: &Path, name: &str) -> Vec<PathBuf> {
+        let prefix = format!(".{name}.corrupt-");
+        std::fs::read_dir(parent)
+            .map(|entries| {
+                entries
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".json"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Attach an explicit calibration hash to a fixture manifest. Nothing

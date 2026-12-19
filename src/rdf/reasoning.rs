@@ -724,6 +724,11 @@ pub enum ReasoningMaterializeError {
     /// Preflight subPropertyOf/equivalentProperty closure index exceeded the
     /// hard cap tied to the base pre-allocation contract.
     ClosureLimitExceeded { max: usize, actual: usize },
+    /// A property chain feeding a functional/inverse-functional join cannot be
+    /// bounded from the base graph alone: its RDF list is ambiguous or
+    /// incomplete, or one of its steps is supplied by another chain's
+    /// fixpoint-derived triples.
+    UnboundedChain { chain: String, reason: String },
     /// An inferred triple's derivation could not be reconstructed by audit.
     /// Carries the offending triple and the reason; the whole call fails closed.
     ProofUnavailable { triple: String, reason: String },
@@ -745,6 +750,10 @@ impl std::fmt::Display for ReasoningMaterializeError {
             Self::ClosureLimitExceeded { max, actual } => write!(
                 f,
                 "preflight subproperty closure entries {actual} exceed maximum {max}"
+            ),
+            Self::UnboundedChain { chain, reason } => write!(
+                f,
+                "cannot bound property chain {chain} feeding a functional property: {reason}"
             ),
             Self::ProofUnavailable { triple, reason } => write!(
                 f,
@@ -3478,11 +3487,13 @@ pub const MAX_PRP_SPO2_CHAIN_DEPTH: usize = 256;
 /// Scope of this bound: it counts functional/inverse-functional axioms declared
 /// literally in the base, and gathers each group from explicit base triples whose
 /// predicate entails that property through the base `rdfs:subPropertyOf` /
-/// `owl:equivalentProperty` closure. Not counted here: functional typing the
-/// reasoner derives from other axioms, chain-derived triples
-/// (`prp-spo2`/`prp-trp`/`prp-symp` entailments), and `owl:sameAs`-merged
-/// values; the post-materialization inferred cap remains the backstop for
-/// those. `n^2` is
+/// `owl:equivalentProperty` closure. Chain bodies that feed such a target are
+/// composed one level deep over base triples; a step supplied by another
+/// chain's fixpoint-derived triples (nested or recursive chains) is refused
+/// with `UnboundedChain` rather than under-counted (P1). Not counted here:
+/// functional typing the reasoner derives from other axioms, `prp-trp` /
+/// `prp-symp` entailments, and `owl:sameAs`-merged values; the
+/// post-materialization inferred cap remains the backstop for those. `n^2` is
 /// exact for the join above, so the boundary check rejects only groups the
 /// reasoner would actually overrun the cap with.
 #[cfg(test)]
@@ -3541,13 +3552,25 @@ fn insert_functional_group(
     Ok(())
 }
 
+/// Outcome of interpreting one `owl:propertyChainAxiom` RDF list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChainBodyParse {
+    /// The list terminated at `rdf:nil` and every cell carried exactly one
+    /// distinct `rdf:first` and one distinct `rdf:rest` value.
+    Complete,
+    /// The list is unterminated, cyclic, over-deep, or names a non-IRI member.
+    Incomplete,
+    /// A cell carries more than one distinct `rdf:first` or `rdf:rest` value.
+    Ambiguous,
+}
+
 /// Parse a propertyChainAxiom RDF list into named-property IRIs.
-/// Returns (predicates, complete). `complete` is false when the list is
-/// malformed/unterminated/ambiguous; callers must remain sound (no undercount).
+/// Duplicate identical triples collapse; two different values for one list
+/// cell are ambiguous and are refused instead of silently selecting one.
 fn parse_property_chain_body(
     head: &oxrdf::Term,
     base_triples: &[oxrdf::Triple],
-) -> (Vec<String>, bool) {
+) -> (Vec<String>, ChainBodyParse) {
     let mut first: BTreeMap<String, Vec<oxrdf::Term>> = BTreeMap::new();
     let mut rest: BTreeMap<String, Vec<oxrdf::Term>> = BTreeMap::new();
     for t in base_triples {
@@ -3558,44 +3581,117 @@ fn parse_property_chain_body(
             _ => {}
         }
     }
+    // `None` for an empty cell, `Some(None)` for an ambiguous one, and
+    // `Some(Some(term))` for exactly one distinct value.
+    fn unique(terms: &[oxrdf::Term]) -> Option<Option<&oxrdf::Term>> {
+        let distinct: BTreeSet<String> = terms.iter().map(nt_term).collect();
+        match distinct.len() {
+            0 => None,
+            1 => Some(terms.first()),
+            _ => Some(None),
+        }
+    }
     let mut out = Vec::new();
     let mut cur = head.clone();
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut complete = false;
     for _ in 0..MAX_PRP_SPO2_CHAIN_DEPTH {
-        let cur_key = nt_term(&cur);
         if cur == named_term(RDF_NIL) {
-            complete = true;
-            break;
+            return (out, ChainBodyParse::Complete);
         }
+        let cur_key = nt_term(&cur);
         if !seen.insert(cur_key.clone()) {
-            break; // cycle/malformed
+            return (out, ChainBodyParse::Incomplete); // cycle
         }
         let Some(fs) = first.get(&cur_key) else {
-            break;
+            return (out, ChainBodyParse::Incomplete);
         };
-        let Some(f) = fs.first() else {
-            break;
+        let Some(f) = unique(fs) else {
+            return (out, ChainBodyParse::Incomplete);
         };
-        if let Some(n) = term_named(f) {
-            out.push(n.as_str().to_owned());
-        } else {
+        let Some(f) = f else {
+            return (out, ChainBodyParse::Ambiguous);
+        };
+        let Some(n) = term_named(f) else {
             // Non-IRI member cannot name a property; incomplete for soundness.
-            return (out, false);
-        }
-        let Some(rs) = rest.get(&cur_key) else {
-            break;
+            return (out, ChainBodyParse::Incomplete);
         };
-        let Some(r) = rs.first() else {
-            break;
+        out.push(n.as_str().to_owned());
+        let Some(rs) = rest.get(&cur_key) else {
+            return (out, ChainBodyParse::Incomplete);
+        };
+        let Some(r) = unique(rs) else {
+            return (out, ChainBodyParse::Incomplete);
+        };
+        let Some(r) = r else {
+            return (out, ChainBodyParse::Ambiguous);
         };
         cur = r.clone();
     }
     if cur == named_term(RDF_NIL) {
-        complete = true;
+        (out, ChainBodyParse::Complete)
+    } else {
+        (out, ChainBodyParse::Incomplete)
     }
-    (out, complete)
 }
+
+/// Compose one chain body over the indexed base relations, aggregating end
+/// values per start subject (the fan-in the reasoner joins). Every stored end
+/// and every carried frontier entry is charged against `max_inferred_triples`
+/// while it is produced, so neither one huge start set nor many starts can
+/// materialize an unbounded frontier before the cap applies (P2-2): a
+/// per-start cap alone still allows `starts * cap` entries.
+fn compose_chain_ends(
+    pred_so: &BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+    body: &[String],
+    max_inferred_triples: usize,
+) -> Result<BTreeMap<String, BTreeSet<String>>, ReasoningMaterializeError> {
+    let cap_err = |actual: usize| ReasoningMaterializeError::InferredLimitExceeded {
+        max: max_inferred_triples,
+        actual,
+    };
+    let Some(first_map) = body.first().and_then(|p| pred_so.get(p)) else {
+        return Ok(BTreeMap::new());
+    };
+    let mut frontier: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut frontier_entries: usize = 0;
+    for (start, ends) in first_map {
+        frontier_entries = frontier_entries.saturating_add(ends.len());
+        if frontier_entries > max_inferred_triples {
+            return Err(cap_err(frontier_entries));
+        }
+        frontier.insert(start.clone(), ends.clone());
+    }
+    for pred in body.iter().skip(1) {
+        let Some(next_map) = pred_so.get(pred) else {
+            return Ok(BTreeMap::new());
+        };
+        let mut next_frontier: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut total: usize = 0;
+        for (start, mids) in &frontier {
+            let mut ends: BTreeSet<String> = BTreeSet::new();
+            'mids: for mid in mids {
+                if let Some(nends) = next_map.get(mid) {
+                    for end in nends {
+                        ends.insert(end.clone());
+                        if ends.len() > max_inferred_triples {
+                            break 'mids;
+                        }
+                    }
+                }
+            }
+            if !ends.is_empty() {
+                total = total.saturating_add(ends.len());
+                if total > max_inferred_triples {
+                    return Err(cap_err(total));
+                }
+                next_frontier.insert(start.clone(), ends);
+            }
+        }
+        frontier = next_frontier;
+    }
+    Ok(frontier)
+}
+
 fn preflight_functional_cross_product(
     base_triples: &[oxrdf::Triple],
     max_inferred_triples: usize,
@@ -3635,7 +3731,9 @@ fn preflight_functional_cross_product(
         let mut functional_classes = BTreeSet::from([OWL_FUNCTIONAL_PROPERTY.to_owned()]);
         let mut inverse_functional_classes =
             BTreeSet::from([OWL_INVERSE_FUNCTIONAL_PROPERTY.to_owned()]);
-        // Monotonic closure bounded by graph size (terminates in <= n iters).
+        // Monotonic propagation over at most n subclass edges: after k rounds
+        // every class within k edges of a functional class is marked, so n
+        // rounds reach the fixpoint and round n+1 observes no change.
         let max_iters = sub_class_of.len().saturating_add(1);
         for _ in 0..max_iters {
             let mut changed = false;
@@ -3781,7 +3879,8 @@ fn preflight_functional_cross_product(
     // reflects the actual quadratic join the reasoner materializes (P1/S3),
     // without charging unrelated base triples (P2).
     if !chain_fed_functional_targets.is_empty() || !chain_fed_inverse_targets.is_empty() {
-        let mut chain_bodies: BTreeMap<String, Vec<(Vec<String>, bool)>> = BTreeMap::new();
+        let mut chain_bodies: BTreeMap<String, Vec<(Vec<String>, ChainBodyParse)>> =
+            BTreeMap::new();
         for t in base_triples {
             if t.predicate.as_str() != OWL_CHAIN_AXIOM {
                 continue;
@@ -3790,15 +3889,18 @@ fn preflight_functional_cross_product(
             if head.is_empty() {
                 continue;
             }
-            let (body, complete) = parse_property_chain_body(&t.object, base_triples);
+            let (body, parse) = parse_property_chain_body(&t.object, base_triples);
             chain_bodies
                 .entry(head.to_owned())
                 .or_default()
-                .push((body, complete));
+                .push((body, parse));
         }
 
+        // Only complete, non-empty bodies are accountable from base triples.
+        // An ambiguous or unterminated list cannot be interpreted soundly, so
+        // it is refused instead of falling back to a base-only charge.
+        let mut feeding_chains: Vec<(String, Vec<String>)> = Vec::new();
         let mut feeding_body_preds: BTreeSet<String> = BTreeSet::new();
-        let mut has_incomplete_feeding_chain = false;
         for (head, bodies) in &chain_bodies {
             let feeds_functional = chain_fed_functional_targets.contains(head)
                 || entails_functional
@@ -3811,13 +3913,23 @@ fn preflight_functional_cross_product(
             if !feeds_functional && !feeds_inverse {
                 continue;
             }
-            for (body, complete) in bodies {
-                if body.is_empty() || !*complete {
-                    has_incomplete_feeding_chain = true;
-                }
-                for p in body {
-                    feeding_body_preds.insert(p.clone());
-                }
+            for (body, parse) in bodies {
+                let reason = match parse {
+                    ChainBodyParse::Complete if !body.is_empty() => {
+                        feeding_body_preds.extend(body.iter().cloned());
+                        feeding_chains.push((head.clone(), body.clone()));
+                        continue;
+                    }
+                    ChainBodyParse::Complete => "empty chain body",
+                    ChainBodyParse::Incomplete => "unterminated, cyclic or over-deep chain list",
+                    ChainBodyParse::Ambiguous => {
+                        "ambiguous chain list (multiple rdf:first/rdf:rest values)"
+                    }
+                };
+                return Err(ReasoningMaterializeError::UnboundedChain {
+                    chain: head.clone(),
+                    reason: reason.to_string(),
+                });
             }
         }
         // Subproperties of a body predicate also feed that chain step.
@@ -3838,83 +3950,43 @@ fn preflight_functional_cross_product(
             }
             feeders_of_body_pred.insert(p.clone(), feeders);
         }
-        let mut expanded_body_preds: BTreeSet<String> = BTreeSet::new();
-        for feeders in feeders_of_body_pred.values() {
-            expanded_body_preds.extend(feeders.iter().cloned());
+        // A body step supplied by another chain's derived triples would need
+        // the reasoner's fixpoint to compose. Refuse instead of charging only
+        // the base triples: nested and recursive chains bypass that charge.
+        for (head, body) in &feeding_chains {
+            for p in body {
+                if feeders_of_body_pred
+                    .get(p)
+                    .is_some_and(|feeders| feeders.iter().any(|f| chain_bodies.contains_key(f)))
+                {
+                    return Err(ReasoningMaterializeError::UnboundedChain {
+                        chain: head.clone(),
+                        reason: format!(
+                            "chain step {p} is supplied by another property chain's derived triples"
+                        ),
+                    });
+                }
+            }
         }
 
         let mut pred_so: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
-        if !expanded_body_preds.is_empty() || has_incomplete_feeding_chain {
-            for t in base_triples {
-                let p = t.predicate.as_str();
-                if !has_incomplete_feeding_chain && !expanded_body_preds.contains(p) {
-                    continue;
-                }
-                let s = nt_subject(&t.subject);
-                let o = nt_term(&t.object);
-                // Index under the actual predicate (used by incomplete-chain fallback).
-                pred_so
-                    .entry(p.to_owned())
-                    .or_default()
-                    .entry(s.clone())
-                    .or_default()
-                    .insert(o.clone());
-                // Also index under body predicate names so derived_end_objects
-                // sees subproperty assertions that feed the chain step.
-                for (body_pred, feeders) in &feeders_of_body_pred {
-                    if feeders.contains(p) {
-                        pred_so
-                            .entry(body_pred.clone())
-                            .or_default()
-                            .entry(s.clone())
-                            .or_default()
-                            .insert(o.clone());
-                    }
+        for t in base_triples {
+            let p = t.predicate.as_str();
+            let s = nt_subject(&t.subject);
+            let o = nt_term(&t.object);
+            for (body_pred, feeders) in &feeders_of_body_pred {
+                if feeders.contains(p) {
+                    pred_so
+                        .entry(body_pred.clone())
+                        .or_default()
+                        .entry(s.clone())
+                        .or_default()
+                        .insert(o.clone());
                 }
             }
         }
 
-        let derived_end_objects = |body: &[String]| -> BTreeMap<String, BTreeSet<String>> {
-            let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-            if body.is_empty() {
-                return out;
-            }
-            let Some(first_map) = pred_so.get(&body[0]) else {
-                return out;
-            };
-            let mut frontier: BTreeMap<String, BTreeSet<String>> = first_map.clone();
-            for pred in body.iter().skip(1) {
-                let Some(next_map) = pred_so.get(pred) else {
-                    frontier.clear();
-                    return out;
-                };
-                let mut next_frontier: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-                for (start, mids) in &frontier {
-                    let mut ends: BTreeSet<String> = BTreeSet::new();
-                    for mid in mids {
-                        if let Some(nends) = next_map.get(mid) {
-                            for e in nends {
-                                ends.insert(e.clone());
-                                if ends.len() > max_inferred_triples {
-                                    // Enough to force cap hit; keep bounded.
-                                    break;
-                                }
-                            }
-                            if ends.len() > max_inferred_triples {
-                                break;
-                            }
-                        }
-                    }
-                    if !ends.is_empty() {
-                        next_frontier.insert(start.clone(), ends);
-                    }
-                }
-                frontier = next_frontier;
-            }
-            frontier
-        };
-
-        for (head, bodies) in &chain_bodies {
+        for (head, body) in &feeding_chains {
             let mut func_targets: BTreeSet<String> = BTreeSet::new();
             let mut inv_targets: BTreeSet<String> = BTreeSet::new();
             if chain_fed_functional_targets.contains(head) {
@@ -3941,71 +4013,35 @@ fn preflight_functional_cross_product(
                 continue;
             }
 
-            for (body, complete) in bodies {
-                if body.is_empty() {
-                    continue;
-                }
-                if !*complete {
-                    // Sound fallback for an unparseable chain body: cannot prove
-                    // which predicates feed it, so charge all base triples for
-                    // the affected targets (conservative, no under-count).
-                    for t in base_triples {
-                        let s = nt_subject(&t.subject);
-                        let o = nt_term(&t.object);
-                        for q in &func_targets {
-                            insert_functional_group(
-                                &mut values_by_subject,
-                                (q.clone(), s.clone()),
-                                o.clone(),
-                                &mut pair_keys,
-                                &mut group_entries,
-                                max_inferred_triples,
-                            )?;
-                        }
-                        for q in &inv_targets {
-                            insert_functional_group(
-                                &mut subjects_by_value,
-                                (q.clone(), o.clone()),
-                                s.clone(),
-                                &mut pair_keys,
-                                &mut group_entries,
-                                max_inferred_triples,
-                            )?;
-                        }
-                    }
-                    continue;
-                }
-
-                let derived = derived_end_objects(body);
-                if derived.is_empty() {
-                    continue;
-                }
-                for q in &func_targets {
-                    for (s, ends) in &derived {
-                        for o in ends {
-                            insert_functional_group(
-                                &mut values_by_subject,
-                                (q.clone(), s.clone()),
-                                o.clone(),
-                                &mut pair_keys,
-                                &mut group_entries,
-                                max_inferred_triples,
-                            )?;
-                        }
+            let derived = compose_chain_ends(&pred_so, body, max_inferred_triples)?;
+            if derived.is_empty() {
+                continue;
+            }
+            for q in &func_targets {
+                for (s, ends) in &derived {
+                    for o in ends {
+                        insert_functional_group(
+                            &mut values_by_subject,
+                            (q.clone(), s.clone()),
+                            o.clone(),
+                            &mut pair_keys,
+                            &mut group_entries,
+                            max_inferred_triples,
+                        )?;
                     }
                 }
-                for q in &inv_targets {
-                    for (s, ends) in &derived {
-                        for o in ends {
-                            insert_functional_group(
-                                &mut subjects_by_value,
-                                (q.clone(), o.clone()),
-                                s.clone(),
-                                &mut pair_keys,
-                                &mut group_entries,
-                                max_inferred_triples,
-                            )?;
-                        }
+            }
+            for q in &inv_targets {
+                for (s, ends) in &derived {
+                    for o in ends {
+                        insert_functional_group(
+                            &mut subjects_by_value,
+                            (q.clone(), o.clone()),
+                            s.clone(),
+                            &mut pair_keys,
+                            &mut group_entries,
+                            max_inferred_triples,
+                        )?;
                     }
                 }
             }
@@ -5067,6 +5103,171 @@ mod tests {
         no_chain
             .retain(|t| t.predicate.as_str() != "http://www.w3.org/2002/07/owl#propertyChainAxiom");
         assert!(preflight_functional_cross_product(&no_chain, cap).is_ok());
+    }
+
+    #[test]
+    fn preflight_refuses_ambiguous_chain_list_for_functional_target() {
+        // p is functional, chain p = [q]. A list cell with two different
+        // rdf:first values cannot be interpreted soundly: silently taking the
+        // first would under-count the derived p values.
+        let base = vec![
+            ex_tb(
+                "http://ex.org/p",
+                RDF_TYPE,
+                "http://www.w3.org/2002/07/owl#FunctionalProperty",
+            ),
+            ex_tb("http://ex.org/p", EX_CHAIN, "http://ex.org/list1"),
+            ex_tb("http://ex.org/list1", EX_FIRST, "http://ex.org/q"),
+            ex_tb("http://ex.org/list1", EX_FIRST, "http://ex.org/r"),
+            ex_tb("http://ex.org/list1", EX_REST, EX_NIL),
+            ex_tb("http://ex.org/x", "http://ex.org/q", "http://ex.org/a"),
+            ex_tb("http://ex.org/x", "http://ex.org/r", "http://ex.org/b"),
+        ];
+        match preflight_functional_cross_product(&base, 50_000) {
+            Err(ReasoningMaterializeError::UnboundedChain { chain, reason }) => {
+                assert_eq!(chain, "http://ex.org/p");
+                assert!(reason.contains("ambiguous"), "reason: {reason}");
+            }
+            other => panic!("expected UnboundedChain, got {other:?}"),
+        }
+
+        // Identical duplicate rdf:first/rdf:rest triples collapse and stay
+        // interpretable: the chain is [q] and the group has two values.
+        let mut duplicated = base.clone();
+        duplicated.retain(|t| nt_term(&t.object) != "<http://ex.org/r>");
+        duplicated.push(ex_tb("http://ex.org/list1", EX_FIRST, "http://ex.org/q"));
+        duplicated.push(ex_tb("http://ex.org/list1", EX_REST, EX_NIL));
+        duplicated.push(ex_tb(
+            "http://ex.org/x",
+            "http://ex.org/q",
+            "http://ex.org/c",
+        ));
+        let err = preflight_functional_cross_product(&duplicated, 2)
+            .expect_err("duplicate identical list triples must still count the group");
+        assert_eq!(
+            err.to_string(),
+            "inferred triple count 3 exceeds max_inferred_triples 2"
+        );
+    }
+
+    #[test]
+    fn preflight_refuses_nested_chain_supplying_outer_chain_step() {
+        // p is functional, outer chain p = [q, r]; inner chain q = [a, b].
+        // The 900 q ends come from the inner chain's fixpoint, not from base q
+        // triples, so composing the outer chain over base triples alone would
+        // see zero ends. 900 outer values would be 810,000 ordered pairs,
+        // far above the cap; the preflight must refuse instead of under-count.
+        let mut base = vec![
+            ex_tb(
+                "http://ex.org/p",
+                RDF_TYPE,
+                "http://www.w3.org/2002/07/owl#FunctionalProperty",
+            ),
+            ex_tb("http://ex.org/p", EX_CHAIN, "http://ex.org/outer1"),
+            ex_tb("http://ex.org/outer1", EX_FIRST, "http://ex.org/q"),
+            ex_tb("http://ex.org/outer1", EX_REST, "http://ex.org/outer2"),
+            ex_tb("http://ex.org/outer2", EX_FIRST, "http://ex.org/r"),
+            ex_tb("http://ex.org/outer2", EX_REST, EX_NIL),
+            ex_tb("http://ex.org/q", EX_CHAIN, "http://ex.org/inner1"),
+            ex_tb("http://ex.org/inner1", EX_FIRST, "http://ex.org/a"),
+            ex_tb("http://ex.org/inner1", EX_REST, "http://ex.org/inner2"),
+            ex_tb("http://ex.org/inner2", EX_FIRST, "http://ex.org/b"),
+            ex_tb("http://ex.org/inner2", EX_REST, EX_NIL),
+        ];
+        for i in 0..30 {
+            let mid = format!("http://ex.org/m{i}");
+            base.push(ex_tb("http://ex.org/x", "http://ex.org/a", &mid));
+            for j in 0..30 {
+                let leaf = format!("http://ex.org/l{i}_{j}");
+                base.push(ex_tb(&mid, "http://ex.org/b", &leaf));
+                base.push(ex_tb(&leaf, "http://ex.org/r", &leaf));
+            }
+        }
+        match preflight_functional_cross_product(&base, 50_000) {
+            Err(ReasoningMaterializeError::UnboundedChain { chain, reason }) => {
+                assert_eq!(chain, "http://ex.org/p");
+                assert!(
+                    reason.contains("another property chain"),
+                    "reason: {reason}"
+                );
+            }
+            other => panic!("expected UnboundedChain, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn preflight_refuses_self_recursive_chain() {
+        // p is functional and chain p = [p, r]: the p step is itself derived
+        // by the chain's fixpoint, so base p triples do not bound the join.
+        let base = vec![
+            ex_tb(
+                "http://ex.org/p",
+                RDF_TYPE,
+                "http://www.w3.org/2002/07/owl#FunctionalProperty",
+            ),
+            ex_tb("http://ex.org/p", EX_CHAIN, "http://ex.org/list1"),
+            ex_tb("http://ex.org/list1", EX_FIRST, "http://ex.org/p"),
+            ex_tb("http://ex.org/list1", EX_REST, "http://ex.org/list2"),
+            ex_tb("http://ex.org/list2", EX_FIRST, "http://ex.org/r"),
+            ex_tb("http://ex.org/list2", EX_REST, EX_NIL),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/m"),
+            ex_tb("http://ex.org/m", "http://ex.org/r", "http://ex.org/a"),
+            ex_tb("http://ex.org/a", "http://ex.org/r", "http://ex.org/b"),
+        ];
+        match preflight_functional_cross_product(&base, 50_000) {
+            Err(ReasoningMaterializeError::UnboundedChain { chain, reason }) => {
+                assert_eq!(chain, "http://ex.org/p");
+                assert!(
+                    reason.contains("another property chain"),
+                    "reason: {reason}"
+                );
+            }
+            other => panic!("expected UnboundedChain, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn preflight_charges_chain_frontier_globally_across_starts() {
+        // p is functional, chain p = [q, r, s]. Two starts each reach 40
+        // intermediates (80 first-step entries) and then 80 distinct leaves
+        // (160 second-step entries). Each start stays under the per-start cap
+        // and the final group has one value per start, so a per-start-only
+        // bound accepts; the global frontier bound refuses at 160 > 100.
+        let cap = 100usize;
+        let mut base = vec![
+            ex_tb(
+                "http://ex.org/p",
+                RDF_TYPE,
+                "http://www.w3.org/2002/07/owl#FunctionalProperty",
+            ),
+            ex_tb("http://ex.org/p", EX_CHAIN, "http://ex.org/list1"),
+            ex_tb("http://ex.org/list1", EX_FIRST, "http://ex.org/q"),
+            ex_tb("http://ex.org/list1", EX_REST, "http://ex.org/list2"),
+            ex_tb("http://ex.org/list2", EX_FIRST, "http://ex.org/r"),
+            ex_tb("http://ex.org/list2", EX_REST, "http://ex.org/list3"),
+            ex_tb("http://ex.org/list3", EX_FIRST, "http://ex.org/s"),
+            ex_tb("http://ex.org/list3", EX_REST, EX_NIL),
+        ];
+        for start in 0..2 {
+            let s = format!("http://ex.org/s{start}");
+            let end = format!("http://ex.org/end{start}");
+            for i in 0..40 {
+                let mid = format!("http://ex.org/m{start}_{i}");
+                base.push(ex_tb(&s, "http://ex.org/q", &mid));
+                for j in 0..2 {
+                    let leaf = format!("http://ex.org/l{start}_{i}_{j}");
+                    base.push(ex_tb(&mid, "http://ex.org/r", &leaf));
+                    base.push(ex_tb(&leaf, "http://ex.org/s", &end));
+                }
+            }
+        }
+        match preflight_functional_cross_product(&base, cap) {
+            Err(ReasoningMaterializeError::InferredLimitExceeded { max, actual }) => {
+                assert_eq!(max, cap);
+                assert!(actual > cap, "actual: {actual}");
+            }
+            other => panic!("expected InferredLimitExceeded, got {other:?}"),
+        }
     }
 
     #[test]
