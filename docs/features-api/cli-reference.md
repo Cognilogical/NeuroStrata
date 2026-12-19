@@ -524,3 +524,7 @@ Export writes one YAML-LD Markdown note per memory readable by `principal` (ReBA
 ## Test-Only Model Environment Serialization
 
 Tests in the CLI binary that override the process-wide `NEUROSTRATA_MODEL` variable acquire one shared `MODEL_ENV_TEST_LOCK` for the whole test. This keeps parallel tests from observing another test's override or restoring a stale value. No CLI command or runtime behavior changes.
+
+## Test-Only Environment Lock Recovery
+
+Tests in the CLI binary that mutate process environment variables share a poison-tolerant lock guard and restore prior values on drop, so a panicking test cannot poison later tests or leak overrides into parallel tests. No CLI command or runtime behavior changes.

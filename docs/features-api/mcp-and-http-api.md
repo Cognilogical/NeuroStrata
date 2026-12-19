@@ -194,3 +194,7 @@ Daemon-side tests that override the process-wide `NEUROSTRATA_MODEL` variable ac
 The `src/server.rs` changes carried in from the working-set GC work are test-only. They pin that claiming a task records `task_id`, `status`, and `session_id` in the session file, that ending a task clears those fields together with `subagent_prompt_injection`, and that a stale session file still restores golden rules. No MCP method name, JSON-RPC error code, or HTTP route signature changed in that range; the endpoint table above remains authoritative.
 
 Note: request-principal resolution comments were clarified in `src/server.rs`; no MCP method or HTTP route behavior changed.
+
+## Verification Note — Test Environment Lock Recovery
+
+The `src/server.rs` and `src/daemon.rs` changes are test-only: tests that mutate process environment variables take a poison-tolerant shared lock and restore prior values on drop, so a panicking test cannot poison later tests or leak overrides into parallel tests. No MCP tool, JSON-RPC error code, or HTTP route behavior changed.
