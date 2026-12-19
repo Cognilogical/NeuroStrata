@@ -285,7 +285,22 @@ pub fn normalize_ontobug_field(raw_field: &str) -> String {
 
 fn field_local_name(raw: &str) -> &str {
     let trimmed = raw.trim().trim_start_matches('<').trim_end_matches('>');
-    trimmed.rsplit(['#', '/', ':']).next().unwrap_or(trimmed)
+    // Full IRI: the fragment starts at the first '#', and everything after it
+    // is the local name, including any '/' or '#' characters it contains.
+    if let Some((_, fragment)) = trimmed.split_once('#') {
+        if !fragment.is_empty() {
+            return fragment;
+        }
+    }
+    // Prefixed name (prefix:local) or non-hierarchical IRI (urn:...): the
+    // local segment follows the final ':'. Hierarchical IRIs without a
+    // fragment take the final path segment.
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        if !rest.starts_with("//") && !prefix.contains('/') {
+            return rest.rsplit(':').next().unwrap_or(rest);
+        }
+    }
+    trimmed.rsplit('/').next().unwrap_or(trimmed)
 }
 
 /// Context-aware form of [`normalize_ontobug_field`]. `focus` is the SHACL
@@ -357,11 +372,14 @@ pub fn normalize_ontobug_field_for_focus(raw_field: &str, focus: Option<&str>) -
 /// Field OR message matching would suppress a distinct violation that merely
 /// shares one axis (see #672 P2-3 / #687 N2-A); field OR why dedup would drop
 /// distinct violations that share only one axis, and ontology custom-shape
-/// merges use the same AND rule.
-fn merge_w3c_violations(out: &mut Vec<ShaclViolation>, violations: Vec<ShaclViolation>) {
+/// merges share this helper so both paths apply the identical AND rule.
+pub(crate) fn merge_w3c_violations(out: &mut Vec<ShaclViolation>, violations: Vec<ShaclViolation>) {
     for v in violations {
         let field = normalize_ontobug_field(&v.field);
-        if !out.iter().any(|e| e.field == field && e.why == v.why) {
+        if !out
+            .iter()
+            .any(|e| normalize_ontobug_field(&e.field) == field && e.why == v.why)
+        {
             out.push(ShaclViolation { field, why: v.why });
         }
     }
@@ -2049,6 +2067,53 @@ ns:CriticalityShape a sh:NodeShape ;
     }
 
     #[test]
+    fn merge_w3c_violations_keeps_same_message_on_different_fields() {
+        let mut out = vec![ShaclViolation {
+            field: "metadata.domain".to_string(),
+            why: "shared msg".to_string(),
+        }];
+        let incoming = ShaclViolation {
+            field: "metadata.trigger".to_string(),
+            why: "shared msg".to_string(),
+        };
+        merge_w3c_violations(&mut out, vec![incoming.clone()]);
+        assert_eq!(
+            out,
+            vec![
+                ShaclViolation {
+                    field: "metadata.domain".to_string(),
+                    why: "shared msg".to_string(),
+                },
+                incoming
+            ],
+            "same message on different fields must both survive dedup"
+        );
+    }
+
+    #[test]
+    fn merge_w3c_violations_normalizes_stored_and_incoming_fields() {
+        let mut out = vec![ShaclViolation {
+            field: "ns:source".to_string(),
+            why: "reason A".to_string(),
+        }];
+        merge_w3c_violations(
+            &mut out,
+            vec![ShaclViolation {
+                field: "metadata.source".to_string(),
+                why: "reason A".to_string(),
+            }],
+        );
+        assert_eq!(
+            out,
+            vec![ShaclViolation {
+                field: "ns:source".to_string(),
+                why: "reason A".to_string(),
+            }],
+            "stored unnormalized field must dedup against normalized incoming"
+        );
+    }
+
+    #[test]
     fn validate_memory_w3c_catches_shape_violation_missing_rule_source() {
         // #685 F5: W3C-only catch. Legacy accepts trigger strings that merely
         // start with the recognized prefix; W3C ProcedureShape enforces \d+1
@@ -2058,11 +2123,14 @@ ns:CriticalityShape a sh:NodeShape ;
         payload.memory_type = "procedure".to_string();
         let v = validate_memory(&payload);
         assert!(
-            v.iter().any(|x| x.field == "metadata.trigger"
-                && (x.why
-                    == "trigger must be a valid enum or every-n-sessions:N / every-n-days:N"
-                    || x.why == "OR not satisfied")),
-            "W3C-only: malformed every-n-sessions suffix must be reported, got {v:?}"
+            !v.iter().any(|x| x.field == "metadata.trigger"
+                && x.why == "trigger must be a valid enum or every-n-sessions:N / every-n-days:N"),
+            "legacy prefix check must accept the malformed suffix, got {v:?}"
+        );
+        assert!(
+            v.iter()
+                .any(|x| x.field == "metadata.trigger" && x.why == "OR not satisfied"),
+            "W3C ProcedureShape OR violation must be reported exactly, got {v:?}"
         );
         assert!(
             !v.iter()
@@ -2182,6 +2250,20 @@ ns:CriticalityShape a sh:NodeShape ;
             "customThing"
         );
         assert_eq!(normalize_ontobug_field("plainKey"), "plainKey");
+    }
+
+    #[test]
+    fn normalize_ontobug_field_preserves_iri_local_name_with_path_or_hash() {
+        assert_eq!(
+            normalize_ontobug_field("<https://example.com/vocab#group/customThing>"),
+            "group/customThing",
+            "local name containing '/' must not be truncated at the last slash"
+        );
+        assert_eq!(
+            normalize_ontobug_field("https://example.com/vocab#group#customThing"),
+            "group#customThing",
+            "local name containing '#' must not be truncated at the last hash"
+        );
     }
 
     #[test]
