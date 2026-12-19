@@ -192,3 +192,7 @@ Follow-up: request-principal resolution comments clarified in `src/server.rs`; n
 ## Verification Note — P1 Residual Tests and Local Laya Pins
 
 The `src/server.rs` and `src/daemon.rs` changes in the #746 P1 residual pass are test-only: environment-mutating tests take the shared poison-tolerant lock with RAII guards that restore prior values on drop, and local Laya deduplication config literals set the new external trust-anchor fields to their defaults. No MCP tool, JSON-RPC error code, or HTTP route behavior changed.
+
+## Verification Note — External Laya Policy Pins
+
+The `src/server.rs` change in the Laya trust-anchor follow-up is test-only: local deduplication config literals set the new `laya_model_version` and `laya_calibration_tier` anchor pins to their defaults. Manifest policy metadata (`model_version`, `calibration_tier`) is now validated against those external pins; no MCP tool, JSON-RPC error code, or HTTP route behavior changed. Tracked by `neurostrata-892p`.
