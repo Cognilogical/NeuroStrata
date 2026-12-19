@@ -929,7 +929,7 @@ git commit -m "feat(kernel): quantize message folding so the KV-cache stops payi
 - Produces in `plugins/core/index.ts`:
 
   - Constants:
-    - `WORKING_SET_TIER0_MAX_BYTES = 2048`
+    - `WORKING_SET_TIER0_MAX_BYTES = 3072`
     - `WORKING_SET_MAX_EDGES = 128`
     - `WORKING_SET_STRIDE_MESSAGES = 8`
     - `WORKING_SET_HOT_TAIL_MESSAGES = 12`
