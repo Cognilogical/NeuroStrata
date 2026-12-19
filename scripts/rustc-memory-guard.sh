@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# Caps concurrent rustc compilations at two. Cargo's default parallel build
+# Caps concurrent rustc compilations. Cargo's default parallel build
 # launches enough rustc processes at once to exhaust the box's memory and trip
 # the OOM killer; two live compilations is the measured sweet spot on CI.
+# The cap is configurable (NEUROSTRATA_RUSTC_SLOTS, default 2) for larger hosts.
 set -euo pipefail
 
 NEUROSTRATA_RUSTC_LOCK_DIR="${NEUROSTRATA_RUSTC_LOCK_DIR:-/var/tmp/neurostrata-rustc-$UID}"
-SLOT1="$NEUROSTRATA_RUSTC_LOCK_DIR/slot-1"
-SLOT2="$NEUROSTRATA_RUSTC_LOCK_DIR/slot-2"
 
 SLOT_FD=""
 CHILD_PID=""
@@ -16,6 +15,28 @@ die() {
     echo "ERROR: $msg" >&2
     exit "$code"
 }
+
+# Validate slot count before touching the lock directory or invoking the compiler.
+if [ "${NEUROSTRATA_RUSTC_SLOTS+x}" = "x" ]; then
+    _slots_raw="$NEUROSTRATA_RUSTC_SLOTS"
+    if [ -z "$_slots_raw" ]; then
+        die "NEUROSTRATA_RUSTC_SLOTS='' is invalid (empty); expected integer 1..=16" 1
+    fi
+    if ! [[ "$_slots_raw" =~ ^[0-9]+$ ]]; then
+        die "NEUROSTRATA_RUSTC_SLOTS='$_slots_raw' is invalid; expected integer 1..=16" 1
+    fi
+    _slots_norm=$(printf '%s
+' "$_slots_raw" | sed 's/^0*//')
+    if [ -z "$_slots_norm" ]; then
+        _slots_norm="0"
+    fi
+    if [ "${#_slots_norm}" -gt 2 ] || [ "$_slots_norm" -lt 1 ] || [ "$_slots_norm" -gt 16 ]; then
+        die "NEUROSTRATA_RUSTC_SLOTS='$_slots_raw' is out of range; expected integer 1..=16" 1
+    fi
+    SLOTS="$_slots_norm"
+else
+    SLOTS=2
+fi
 
 release_slot() {
     if [ -n "$SLOT_FD" ]; then
@@ -49,15 +70,19 @@ fi
 mkdir -p "$NEUROSTRATA_RUSTC_LOCK_DIR" || die "cannot create lock directory: $NEUROSTRATA_RUSTC_LOCK_DIR" 1
 chmod 700 "$NEUROSTRATA_RUSTC_LOCK_DIR" || die "cannot set lock directory mode 0700: $NEUROSTRATA_RUSTC_LOCK_DIR" 1
 
-if ! ( : >"$SLOT1" ) 2>/dev/null; then
-    die "cannot write to slot file $SLOT1; failing closed" 1
-fi
-if ! ( : >"$SLOT2" ) 2>/dev/null; then
-    die "cannot write to slot file $SLOT2; failing closed" 1
-fi
+i=1
+while [ "$i" -le "$SLOTS" ]; do
+    slot="$NEUROSTRATA_RUSTC_LOCK_DIR/slot-$i"
+    if ! ( : >"$slot" ) 2>/dev/null; then
+        die "cannot write to slot file $slot; failing closed" 1
+    fi
+    i=$((i + 1))
+done
 
 while true; do
-    for slot in "$SLOT1" "$SLOT2"; do
+    i=1
+    while [ "$i" -le "$SLOTS" ]; do
+        slot="$NEUROSTRATA_RUSTC_LOCK_DIR/slot-$i"
         if exec {fd}>"$slot"; then
             flock -n "$fd" && { SLOT_FD=$fd; break 2; }
             rc=$?
@@ -68,6 +93,7 @@ while true; do
         else
             die "cannot open slot file $slot; failing closed" 1
         fi
+        i=$((i + 1))
     done
     sleep 0.1
 done

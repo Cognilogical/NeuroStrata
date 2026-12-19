@@ -581,7 +581,7 @@ test('buildSubagentContextHeader includes required fields', () => {
   )
 })
 
-test('working-set GC postToolUse normalizes camelCase and replaces textResultForLlm', () => {
+test('working-set GC postToolUse normalizes camelCase and leaves the result whole', () => {
   const root = canonicalTempDir('ns-github-ws-result-')
   try {
     writeGithubWorkingSetParent(root)
@@ -597,19 +597,7 @@ test('working-set GC postToolUse normalizes camelCase and replaces textResultFor
       'postToolUse',
       root
     )
-    assert.deepEqual(Object.keys(reply).sort(), [
-      'additionalContext',
-      'modifiedResult'
-    ])
-    assert.deepEqual(Object.keys(reply.modifiedResult).sort(), [
-      'resultType',
-      'textResultForLlm'
-    ])
-    assert.equal(reply.modifiedResult.resultType, 'success')
-    assert.match(
-      reply.modifiedResult.textResultForLlm,
-      /\[NeuroStrata GC Stub ->/
-    )
+    assert.deepEqual(Object.keys(reply), ['additionalContext'])
     assert.ok(!stdout.includes(raw))
     assert.match(reply.additionalContext, /task:task-github-gc/)
     const state = JSON.parse(

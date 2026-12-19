@@ -751,6 +751,12 @@ mod tests {
             self.bump();
             self.inner.init(ns).await
         }
+        async fn active_generation_snapshot(
+            &self,
+            ns: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.inner.active_generation_snapshot(ns).await
+        }
         async fn upsert(
             &self,
             ns: &str,

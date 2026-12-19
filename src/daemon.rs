@@ -336,6 +336,48 @@ fn unauthorized() -> axum::response::Response {
         .unwrap()
 }
 
+/// Tags store work done by an HTTP route with the route's pattern, so a held
+/// store turn names the route that holds it. The raw path stays out: the tag
+/// is shown to other callers, and a path may carry ids. /mcp re-tags per tool.
+async fn store_caller_middleware(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let route = req.extensions().get::<axum::extract::MatchedPath>();
+    let tag = format!("http:{}", route.map_or("(no route)", |r| r.as_str()));
+    crate::store::ladybug::with_store_caller(tag, None, next.run(req)).await
+}
+
+#[cfg(test)]
+mod store_caller_middleware_tests {
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn a_routed_request_is_tagged_with_its_route_pattern() {
+        let app = axum::Router::new()
+            .route(
+                "/probe/{id}",
+                axum::routing::get(|| async {
+                    crate::store::ladybug::current_store_caller()
+                        .map_or_else(|| "untagged".to_string(), |c| c.full())
+                }),
+            )
+            .layer(axum::middleware::from_fn(super::store_caller_middleware));
+        let response = app
+            .oneshot(
+                axum::http::Request::get("/probe/7")
+                    .body(axum::body::Body::empty())
+                    .expect("a request"),
+            )
+            .await
+            .expect("a response");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("a body");
+        assert_eq!(String::from_utf8_lossy(&body), "http:/probe/{id}");
+    }
+}
+
 /// Axum middleware that decides whether a caller may use the daemon at
 /// all -- the one place caller trust is decided (Task 1). Rules, in
 /// order:
@@ -665,7 +707,7 @@ fn register_default_subscribers(
     let replay_store = vector_store.clone();
     let replay_bus = Arc::clone(bus);
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(async move {
+        handle.spawn(crate::store::ladybug::in_background("completion-replay", async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -698,7 +740,7 @@ fn register_default_subscribers(
                     activation.pending
                 );
             }
-        });
+        }));
     } else {
         tracing::warn!(
             "no current tokio runtime; skipping startup recovery loop (pending completion events will not be replayed in this process)"
@@ -1134,30 +1176,25 @@ fn wire_mesh_publish(
         }
     }
     let store_for_drain = vector_store.clone();
-    tokio::spawn(mesh_drain_loop(
-        project_root.clone(),
-        wake,
-        store_for_drain,
-        bus.clone(),
+    tokio::spawn(crate::store::ladybug::in_background(
+        "mesh-drain",
+        mesh_drain_loop(project_root.clone(), wake, store_for_drain, bus.clone()),
     ));
 
     // Session start (spec §Triggers): ONE best-effort pull + validation,
     // never blocking startup beyond a 5s timeout and never crashing it.
-    tokio::spawn(session_start_mesh_pull(
-        project_root.clone(),
-        vector_store.clone(),
-        embedder.clone(),
+    tokio::spawn(crate::store::ladybug::in_background(
+        "mesh-pull",
+        session_start_mesh_pull(project_root.clone(), vector_store.clone(), embedder.clone()),
     ));
 
     // Consented periodic fetch (spec §Triggers: "optionally consented
     // periodic fetch"): only runs when the mesh manifest's policy opts in
     // (`policy.auto_pull_interval_secs`), never on a bare timer otherwise.
     if let Some(interval) = auto_pull_interval(&mesh_dir) {
-        tokio::spawn(periodic_mesh_pull(
-            project_root,
-            interval,
-            vector_store,
-            embedder,
+        tokio::spawn(crate::store::ladybug::in_background(
+            "mesh-pull",
+            periodic_mesh_pull(project_root, interval, vector_store, embedder),
         ));
     } else {
         tracing::debug!("mesh policy has no auto_pull_interval_secs — no periodic pull scheduled");
@@ -1530,7 +1567,10 @@ pub(crate) async fn start_daemon_on(
 
     // Spawn the watch event loop with its own shutdown channel
     let (watch_shutdown_tx, watch_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let watch_handle = tokio::spawn(watch_service.run(watch_shutdown_rx));
+    let watch_handle = tokio::spawn(crate::store::ladybug::in_background(
+        "watch",
+        watch_service.run(watch_shutdown_rx),
+    ));
 
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
@@ -1574,7 +1614,8 @@ pub(crate) async fn start_daemon_on(
         .route("/ingest/watch/status", get(handle_ingest_watch_status))
         .route("/ingest/watch/unwatch", post(handle_ingest_watch_unwatch))
         .with_state(state.clone())
-        .layer(axum::middleware::from_fn_with_state(state, auth_middleware));
+        .layer(axum::middleware::from_fn_with_state(state, auth_middleware))
+        .layer(axum::middleware::from_fn(store_caller_middleware));
 
     // Bound the loss window for anything that kills us without warning.
     //
@@ -1603,7 +1644,14 @@ pub(crate) async fn start_daemon_on(
     // The memory time series stops on the same signal (see procmem).
     crate::procmem::mark_daemon_process();
     let memory_sampler = crate::procmem::spawn_sampler(periodic_stopped.clone());
-    let periodic = tokio::spawn(async move {
+    // Dropped, and so stopped, when the daemon returns.
+    let mut turn_watch = tokio::task::JoinSet::new();
+    if let Some(store) = crate::traits::VectorStore::as_any(vector_store.as_ref())
+        .downcast_ref::<crate::store::LadybugStore>()
+    {
+        turn_watch.spawn(store.watch_held_turn());
+    }
+    let periodic = async move {
         let mut wait = CHECKPOINT_INTERVAL;
         let mut failures: u32 = 0;
         let mut wal_warned = false;
@@ -1666,7 +1714,8 @@ pub(crate) async fn start_daemon_on(
                 }
             }
         }
-    });
+    };
+    let periodic = tokio::spawn(crate::store::ladybug::in_background("checkpoint", periodic));
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     eprintln!("NeuroStrata Daemon listening on {bind_addr}");
@@ -3164,7 +3213,10 @@ async fn handle_http_session_event(
         .as_deref()
         .filter(|ns| crate::server::check_namespace_arg(ns).is_ok())
     {
-        crate::task::session_events::begin_recall_epoch(&event, namespace, &state.delivered);
+        // As the caller, like a tool call: both must reach the same scope.
+        crate::server::as_principal(&principal, || {
+            crate::task::session_events::begin_recall_epoch(&event, namespace, &state.delivered)
+        });
     }
     // A session the plugin does not report on (a child, another folder):
     // its recall epoch starts over and nothing else is applied.
@@ -3712,6 +3764,15 @@ mod tests {
     impl crate::traits::VectorStore for RecordingStore {
         async fn init(&self, _namespace: &str) -> anyhow::Result<()> {
             Ok(())
+        }
+        async fn active_generation_snapshot(
+            &self,
+            _namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            // This double models no ingestion generations at all, so the
+            // applicable answer is an explicit empty snapshot ("checked,
+            // none") -- not a synthesized version-0 row.
+            Ok(Vec::new())
         }
         async fn upsert(
             &self,
@@ -5565,14 +5626,20 @@ mod tests {
     /// leaves another session alone; a case variant of the stored namespace
     /// reaches the same scope.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // current-thread runtime; no task here re-takes it
     async fn a_session_event_resets_the_ledger_file_touch_reads() {
         use crate::context::delivered::{EpochStart, SessionScope};
         use axum::response::IntoResponse;
         let root = scratch_root("session-event-ledger");
         std::fs::create_dir_all(&root).unwrap();
         let state = caller_path_state(&root, vec![]).await;
-        // As file_touch_plan builds it for memories stored under "NS".
-        let scope = |session: &str, agent: Option<&str>| SessionScope::new("NS", session, agent);
+        // As file_touch_plan builds it for memories stored under "NS", in a
+        // request without a principal header.
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let caller = request_authenticated_principal(&axum::http::HeaderMap::new());
+        let scope = |session: &str, agent: Option<&str>| {
+            crate::server::as_principal(&caller, || SessionScope::new("NS", session, agent))
+        };
         let key = vec!["m1#abc".to_string()];
         for s in [
             scope("s1", None),
@@ -5613,6 +5680,201 @@ mod tests {
         .into_response();
         assert_eq!(reply.status(), axum::http::StatusCode::OK);
         assert!(!state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
+    }
+
+    /// One client's two routes into the ledger, over a real store with one
+    /// rule on `src/a.rs`, in a daemon whose base principal is `admin`, which
+    /// accepts the principal the header names. `who: None` sends no header.
+    struct LedgerRoutes {
+        state: AppState,
+        _base: crate::test_support::BasePrincipal,
+    }
+
+    impl LedgerRoutes {
+        async fn new(tag: &str) -> Self {
+            let root = scratch_root(tag);
+            std::fs::create_dir_all(&root).unwrap();
+            let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+                crate::store::LadybugStore::for_testing(root.join("db"), 8)
+                    .expect("open the store"),
+            );
+            store.init("ns").await.expect("init the namespace");
+            let rule = crate::traits::MemoryPayload {
+                content: "rule a".to_string(),
+                user_id: "test".to_string(),
+                memory_type: "rule".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: serde_json::json!({"governs": ["src/a.rs"]}),
+            };
+            store
+                .upsert("ns", "rule:a", vec![0.1; 8], rule)
+                .await
+                .expect("seed the rule");
+            let state = state_with_store(&root, vec![], store).await;
+            Self {
+                state,
+                _base: crate::test_support::base_principal("admin"),
+            }
+        }
+
+        fn headers(who: Option<&'static str>) -> axum::http::HeaderMap {
+            let mut headers = axum::http::HeaderMap::new();
+            if let Some(who) = who {
+                headers.insert(
+                    "x-neurostrata-principal",
+                    axum::http::HeaderValue::from_static(who),
+                );
+            }
+            headers
+        }
+
+        /// A start of session `s1` for `reason`, over POST /session/event.
+        async fn report(&self, who: Option<&'static str>, reason: &str) {
+            let event = serde_json::json!({
+                "namespace": "ns", "session_id": "s1", "folder": "/elsewhere",
+                "kind": "start", "reason": reason, "recall_only": true
+            });
+            let _ = handle_http_session_event(
+                State(self.state.clone()),
+                Self::headers(who),
+                Json(event),
+            )
+            .await;
+        }
+
+        /// An end of session `s1`, over POST /session/event.
+        async fn end(&self, who: Option<&'static str>) {
+            let event = serde_json::json!({
+                "namespace": "ns", "session_id": "s1", "folder": "/elsewhere",
+                "kind": "end", "recall_only": true
+            });
+            let _ = handle_http_session_event(
+                State(self.state.clone()),
+                Self::headers(who),
+                Json(event),
+            )
+            .await;
+        }
+
+        /// The ids one file touch of session `s1` sends, over POST /mcp.
+        async fn touch(&self, who: Option<&'static str>) -> Vec<String> {
+            let call = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": "neurostrata_context_plan", "arguments": {
+                        "namespace": "ns", "trigger": "file_touch",
+                        "files": ["src/a.rs"], "session_id": "s1"
+                    }
+                }
+            });
+            let reply = handle_mcp(State(self.state.clone()), Self::headers(who), Json(call)).await;
+            let body = axum::body::to_bytes(reply.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let text = reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("a tool reply: {reply}"));
+            let plan: serde_json::Value = serde_json::from_str(text).unwrap();
+            plan["files"][0]["memories"]
+                .as_array()
+                .unwrap_or_else(|| panic!("the file's memories: {plan}"))
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().to_string())
+                .collect()
+        }
+    }
+
+    /// One principal's calls and reports share what a session received, and
+    /// another named principal's calls with the same session id neither use
+    /// it nor change it.
+    #[tokio::test]
+    async fn a_session_id_is_shared_by_both_routes_of_one_principal_only() {
+        let routes = LedgerRoutes::new("ledger-per-principal").await;
+        let (alice, bob) = (Some("alice"), Some("bob"));
+        routes.report(alice, "startup").await;
+        assert_eq!(routes.touch(alice).await, ["rule:a"], "first touch");
+        assert!(routes.touch(alice).await.is_empty(), "alice has it");
+        assert_eq!(routes.touch(bob).await, ["rule:a"], "bob never got it");
+        assert!(routes.touch(bob).await.is_empty(), "bob has it");
+
+        routes.report(bob, "clear").await;
+        assert!(routes.touch(alice).await.is_empty(), "alice did not clear");
+        assert_eq!(routes.touch(bob).await, ["rule:a"], "bob's clear was used");
+
+        routes.report(alice, "clear").await;
+        assert_eq!(
+            routes.touch(alice).await,
+            ["rule:a"],
+            "alice's clear was used"
+        );
+    }
+
+    /// A client that sends the principal header on only one of its two
+    /// routes still gets its memories again after a clear; a resume keeps
+    /// them.
+    #[tokio::test]
+    async fn a_clear_reaches_file_touch_when_only_one_route_names_a_principal() {
+        let alice = Some("alice");
+        for (tag, calls, reports) in [
+            ("ledger-header-on-calls", alice, None),
+            ("ledger-header-on-reports", None, alice),
+        ] {
+            let routes = LedgerRoutes::new(tag).await;
+            routes.report(reports, "startup").await;
+            assert_eq!(routes.touch(calls).await, ["rule:a"], "{tag}: first touch");
+            routes.report(reports, "resume").await;
+            assert!(routes.touch(calls).await.is_empty(), "{tag}: a resume");
+            routes.report(reports, "clear").await;
+            assert_eq!(routes.touch(calls).await, ["rule:a"], "{tag}: a clear");
+        }
+    }
+
+    /// Ending through either route stops suppression on the other. Resume
+    /// revives only its reporting route, so a mixed-header client safely gets
+    /// the memories again until it reports Resume on the other route too.
+    #[tokio::test]
+    async fn a_resume_revives_only_its_reporting_route_after_an_end() {
+        let alice = Some("alice");
+        for (tag, calls, reports) in [
+            ("ledger-end-header-on-calls", alice, None),
+            ("ledger-end-header-on-reports", None, alice),
+            ("ledger-resume-same-route", alice, alice),
+        ] {
+            let routes = LedgerRoutes::new(tag).await;
+            routes.report(reports, "startup").await;
+            assert_eq!(routes.touch(calls).await, ["rule:a"], "{tag}: first touch");
+            routes.end(reports).await;
+            assert_eq!(routes.touch(calls).await, ["rule:a"], "{tag}: after end");
+            routes.report(reports, "resume").await;
+            if calls == reports {
+                assert!(routes.touch(calls).await.is_empty(), "{tag}: resumed set");
+            } else {
+                assert_eq!(
+                    routes.touch(calls).await,
+                    ["rule:a"],
+                    "{tag}: the unreported route stayed ended"
+                );
+                routes.report(calls, "resume").await;
+                assert!(
+                    routes.touch(calls).await.is_empty(),
+                    "{tag}: both routes resumed"
+                );
+            }
+        }
+
+        let routes = LedgerRoutes::new("ledger-end-named-isolation").await;
+        let bob = Some("bob");
+        routes.report(alice, "startup").await;
+        routes.report(bob, "startup").await;
+        assert_eq!(routes.touch(alice).await, ["rule:a"], "alice's first touch");
+        assert_eq!(routes.touch(bob).await, ["rule:a"], "bob's first touch");
+        assert!(routes.touch(alice).await.is_empty(), "alice has it");
+        assert!(routes.touch(bob).await.is_empty(), "bob has it");
+        routes.end(alice).await;
+        assert_eq!(routes.touch(alice).await, ["rule:a"], "alice ended");
+        assert!(routes.touch(bob).await.is_empty(), "bob stays live");
     }
 
     /// #766 P2-2: the route derives the principal from the transport only.

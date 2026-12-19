@@ -68,20 +68,46 @@ Formatting and lint enforcement is staged and non-destructive: the pre-commit ho
 
 ### Repair workflow
 
-There is no automated auto-fix or auto-restage in the hook path. Run the checks locally, fix the staged files, and `git add` the results yourself:
+The hook remains read-only. To apply safe fixes before committing, stage the
+files you want repaired, then run:
+
+```bash
+npm run fix:staged
+```
+
+The opt-in fixer materializes the full staged index in a temporary checkout,
+runs rustfmt, Clippy `--fix`, Prettier `--write`, and web-ui ESLint `--fix`,
+then copies back and restages only paths you already staged. It reruns the
+read-only quality gate afterward. Non-auto-fixable diagnostics leave the
+applied fixes staged and exit nonzero (`neurostrata-f5bz`); repair them manually,
+run `git add -- <repaired paths>`, and verify with
+`bash scripts/check-staged-quality.sh`.
+
+Partial staging is refused before any fixer runs. Staged symlinks are also
+refused because dereferencing them could rewrite their targets. Copy-back
+atomically replaces staged destinations, preserving any unstaged hard-link
+siblings, and rolls back if a file cannot be copied. Unstaged files are never
+imported from the temporary checkout. The command does not install dependencies.
+
+For manual diagnosis, use the same local tools as the gate:
 
 - `bash -n scripts/*.sh` and `shellcheck scripts/*.sh`
+- `./node_modules/.bin/prettier --check <paths>` and
+  `./node_modules/.bin/eslint <paths>`
+- `rustfmt --edition <crate edition> --config skip_children=true --check <paths>`
 - `node scripts/clippy-staged-diagnostics.mjs --root "$PWD" --staged src/task/mod.rs`
-- `npx prettier` is out of scope — use `./node_modules/.bin/prettier --check <paths>` and `./node_modules/.bin/eslint <paths>` instead
-- `rustfmt --edition "$(sed -n 's/^edition *= *"\([0-9]*\)"/\1/p' Cargo.toml)" --config skip_children=true --check src/task/mod.rs`
 
 ### Incremental staged-file policy
 
 The gate runs incrementally: only files that are staged in the commit are checked. Unchanged files, generated bundles, and `.NeuroStrata/` internal files are excluded to keep local commits fast and deterministic (CI runs the gate for changed shell files).
 
-### No auto rewrite / no auto restage
+### Hook stays read-only; auto-fix is explicit
 
-Formatting is strictly manual. Neither the checked-in hook nor any `npm` script rewrites staged files or modifies the index. If `shellcheck`, `rustfmt`, or `prettier` finds issues, fix them in the working tree, then `git add` again before committing.
+Neither the checked-in hook nor the quality gate rewrites files or modifies
+the index. Only the explicit `npm run fix:staged` command applies fixes and
+restages them. If `shellcheck`, `rustfmt`, `prettier`, or Clippy still reports
+issues after that command, repair them manually and run `git add` again before
+committing.
 
 ### Fail-closed, no auto-install
 
@@ -91,6 +117,7 @@ Required tools must be installed before the hook runs. The runner does not insta
 
 - Hook sources byte-identity: `TMPDIR=/var/tmp/ns-tmp cargo test --bin neurostrata-mcp pre_commit_hook_sources_stay_byte_identical -- --nocapture`
 - Propagation fixtures: `bash scripts/test-staged-quality.sh`
+- Auto-fix safety fixtures: `bash scripts/test-fix-staged-quality.sh`
 - Installed hook read-back: `cmp scripts/hooks/pre-commit .git/hooks/pre-commit`
 - Full suite: `TMPDIR=/var/tmp/ns-tmp cargo test --locked -- --test-threads=1`
 - Gate: `TMPDIR=/var/tmp/ns-tmp bash scripts/task-coverage-gate.sh`

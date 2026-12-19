@@ -3,7 +3,7 @@
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
-  "version": "1.14.3",
+  "version": "1.14.4",
   "scripts": {
     "build": "tsc --project ../core/tsconfig.json && tsc --project tsconfig.json --outDir dist/.compiled && node ../core/bundle-adapter.mjs --compiled-adapter",
     "typecheck": "tsc --noEmit",

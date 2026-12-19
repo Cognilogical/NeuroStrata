@@ -26,3 +26,22 @@
 /// Re-exported from [`crate::daemon::ENV_LOCK`] so `crate::test_support` and
 /// `crate::daemon` name the same object.
 pub(crate) use crate::daemon::ENV_LOCK;
+
+/// Holds [`ENV_LOCK`] while a request without a principal header runs as
+/// `base`. Fields drop in order: the variables are restored, then the lock
+/// is released.
+pub(crate) struct BasePrincipal {
+    _strict: crate::rebac::tests::EnvGuard,
+    _principal: crate::rebac::tests::EnvGuard,
+    _env: std::sync::MutexGuard<'static, ()>,
+}
+
+pub(crate) fn base_principal(base: &str) -> BasePrincipal {
+    use crate::rebac::tests::EnvGuard;
+    let env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    BasePrincipal {
+        _strict: EnvGuard::unset("NEUROSTRATA_STRICT_REBAC"),
+        _principal: EnvGuard::set("NEUROSTRATA_PRINCIPAL", base),
+        _env: env,
+    }
+}
