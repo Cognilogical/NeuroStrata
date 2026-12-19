@@ -135,17 +135,20 @@ mod tests {
         // A manifest declaring two different non-empty identities must yield
         // ONE value from both loaders, otherwise promotion and serving diverge
         // and the model stays shadow-only.
-        let dir = temp_bundle_with_manifest(
-            "one-identity",
-            Some(
-                r#"{"bundle_version":"0.4.14-bridge","model_version":"candidate-7","embedder_id":"laya","calibration_tier":"GoldShipped"}"#,
-            ),
+        use sha2::{Digest, Sha256};
+        let model = b"fake";
+        let manifest = format!(
+            r#"{{"bundle_version":"0.4.14-bridge","model_version":"candidate-7","embedder_id":"laya","calibration_tier":"GoldShipped","model_sha256":"{}"}}"#,
+            hex::encode(Sha256::digest(model))
         );
-        fs::write(dir.join("model.onnx"), b"fake").unwrap();
+        let dir = temp_bundle_with_manifest("one-identity", Some(&manifest));
+        fs::write(dir.join("model.onnx"), model).unwrap();
         let bundle = ModelBundle::load(&dir, "laya").unwrap();
+        let anchor = crate::judgment::laya_onnx::fixture_anchor(&dir);
         let provider = crate::judgment::laya_onnx::LayaOnnxProvider::load(
             &dir,
             std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            &anchor,
         )
         .unwrap();
         assert_eq!(bundle.version, provider.model_version());

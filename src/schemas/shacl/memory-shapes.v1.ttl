@@ -168,6 +168,48 @@ ns:TaskShape a sh:NodeShape ;
         ] ;
     ] .
 
+# Ontology memory type specific constraints (metadata.ontology contract)
+ns:OntologyShape a sh:NodeShape ;
+    sh:targetClass ns:Ontology ;
+    sh:property [
+        sh:path ns:ontology_format ;
+        sh:minCount 0 ;
+        sh:maxCount 1 ;
+        sh:in ( "turtle" "ttl" ) ;
+        sh:message "ontology format must be turtle or ttl" ;
+    ] ;
+    sh:property [
+        sh:path ns:ontology_schema_role ;
+        sh:minCount 0 ;
+        sh:maxCount 1 ;
+        sh:in ( "ontology" "shacl" ) ;
+        sh:message "schema_role must be ontology or shacl" ;
+    ] ;
+    sh:property [
+        sh:path ns:ontology_iri ;
+        sh:minCount 0 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:message "ontology_iri must be a string" ;
+    ] ;
+    sh:property [
+        sh:path ns:ontology_version ;
+        sh:minCount 0 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:message "version must be a string" ;
+    ] ;
+    sh:property [
+        sh:path ns:ontology_imports ;
+        sh:datatype xsd:string ;
+        sh:message "imports must be strings" ;
+    ] ;
+    sh:property [
+        sh:path ns:ontology_applies_to ;
+        sh:datatype xsd:string ;
+        sh:message "applies_to must be strings" ;
+    ] .
+
 # Capability C: epistemic-tier provenance property shapes (SHACL Core only).
 # Datatype/cardinality constraints for the five metadata keys. Cross-field
 # invariants (verified_by presence, self-verification, evidence) stay in
@@ -202,6 +244,11 @@ ns:StaleAfterPropertyShape a sh:PropertyShape ;
         [ sh:datatype xsd:integer ]
     ) ;
     sh:message "stale_after must be an RFC3339 timestamp string or integer epoch seconds" .
+
+# Documentation-only: no node shape references this property shape, so the
+# engine never evaluates it. The provenance validator (src/rdf/provenance.rs)
+# owns stale_after semantics; this only records the literal types the
+# projection can emit. Do not read it as an active gate.
 
 ns:NotDefinitionPropertyShape a sh:PropertyShape ;
     sh:path ns:not_definition ;

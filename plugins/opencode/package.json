@@ -1,11 +1,16 @@
 {
   "name": "@neurostrata/opencode-plugin",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "NeuroStrata client shim for OpenCode — Zero-Action Start guard + task-intent nudge",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
-  "files": ["index.ts", "dist", "cli-hook.mjs", "README.md"],
+  "files": [
+    "index.ts",
+    "dist",
+    "cli-hook.mjs",
+    "README.md"
+  ],
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc --project ../core/tsconfig.json && node ../core/bundle-adapter.mjs",
@@ -13,7 +18,13 @@
     "test": "node --test test.mjs",
     "lint": "eslint src --ext .ts"
   },
-  "keywords": ["neurostrata", "opencode", "plugin", "task-tracking", "guard"],
+  "keywords": [
+    "neurostrata",
+    "opencode",
+    "plugin",
+    "task-tracking",
+    "guard"
+  ],
   "license": "MIT",
   "peerDependencies": {
     "@opencode/plugin": "^2.3.0"

@@ -68,20 +68,46 @@ Formatting and lint enforcement is staged and non-destructive: the pre-commit ho
 
 ### Repair workflow
 
-There is no automated auto-fix or auto-restage in the hook path. Run the checks locally, fix the staged files, and `git add` the results yourself:
+The hook remains read-only. To apply safe fixes before committing, stage the
+files you want repaired, then run:
+
+```bash
+npm run fix:staged
+```
+
+The opt-in fixer materializes the full staged index in a temporary checkout,
+runs rustfmt, Clippy `--fix`, Prettier `--write`, and web-ui ESLint `--fix`,
+then copies back and restages only paths you already staged. It reruns the
+read-only quality gate afterward. Non-auto-fixable diagnostics leave the
+applied fixes staged and exit nonzero (`neurostrata-f5bz`); repair them manually,
+run `git add -- <repaired paths>`, and verify with
+`bash scripts/check-staged-quality.sh`.
+
+Partial staging is refused before any fixer runs. Staged symlinks are also
+refused because dereferencing them could rewrite their targets. Copy-back
+atomically replaces staged destinations, preserving any unstaged hard-link
+siblings, and rolls back if a file cannot be copied. Unstaged files are never
+imported from the temporary checkout. The command does not install dependencies.
+
+For manual diagnosis, use the same local tools as the gate:
 
 - `bash -n scripts/*.sh` and `shellcheck scripts/*.sh`
+- `./node_modules/.bin/prettier --check <paths>` and
+  `./node_modules/.bin/eslint <paths>`
+- `rustfmt --edition <crate edition> --config skip_children=true --check <paths>`
 - `node scripts/clippy-staged-diagnostics.mjs --root "$PWD" --staged src/task/mod.rs`
-- `npx prettier` is out of scope — use `./node_modules/.bin/prettier --check <paths>` and `./node_modules/.bin/eslint <paths>` instead
-- `rustfmt --edition "$(sed -n 's/^edition *= *"\([0-9]*\)"/\1/p' Cargo.toml)" --config skip_children=true --check src/task/mod.rs`
 
 ### Incremental staged-file policy
 
 The gate runs incrementally: only files that are staged in the commit are checked. Unchanged files, generated bundles, and `.NeuroStrata/` internal files are excluded to keep local commits fast and deterministic (CI runs the gate for changed shell files).
 
-### No auto rewrite / no auto restage
+### Hook stays read-only; auto-fix is explicit
 
-Formatting is strictly manual. Neither the checked-in hook nor any `npm` script rewrites staged files or modifies the index. If `shellcheck`, `rustfmt`, or `prettier` finds issues, fix them in the working tree, then `git add` again before committing.
+Neither the checked-in hook nor the quality gate rewrites files or modifies
+the index. Only the explicit `npm run fix:staged` command applies fixes and
+restages them. If `shellcheck`, `rustfmt`, `prettier`, or Clippy still reports
+issues after that command, repair them manually and run `git add` again before
+committing.
 
 ### Fail-closed, no auto-install
 
@@ -91,8 +117,52 @@ Required tools must be installed before the hook runs. The runner does not insta
 
 - Hook sources byte-identity: `TMPDIR=/var/tmp/ns-tmp cargo test --bin neurostrata-mcp pre_commit_hook_sources_stay_byte_identical -- --nocapture`
 - Propagation fixtures: `bash scripts/test-staged-quality.sh`
+- Auto-fix safety fixtures: `bash scripts/test-fix-staged-quality.sh`
 - Installed hook read-back: `cmp scripts/hooks/pre-commit .git/hooks/pre-commit`
 - Full suite: `TMPDIR=/var/tmp/ns-tmp cargo test --locked -- --test-threads=1`
 - Gate: `TMPDIR=/var/tmp/ns-tmp bash scripts/task-coverage-gate.sh`
+
+## 7. Capability Ledger (Release Claims)
+
+Product claims that ship in release notes are backed by the machine-checked
+capability ledger, so a claim cannot outlive the test that proves it.
+
+### What a capability change needs
+
+- **Release-note citation**: every changed feature bullet in `CHANGELOG.md` or
+  `docs/releases/changelog/*.md` must include `[capability:<id>]` naming a
+  capability in the ledger.
+- **Ledger entry**: add or update the capability in `docs/capabilities.json`
+  (normative schema: `docs/capabilities.schema.json`; overview:
+  `docs/capabilities/README.md`). Entries carry typed anchors (`entrypoints`,
+  `write_path`, `read_path`), a `witness`, a `persistence` probe, and a
+  `mutation`.
+- **Witness**: the command is derived from typed fields, never stored as a
+  string:
+  - `runner: rust-bin` → `cargo test --bin <target> <test> -- --exact --test-threads=1`
+  - `runner: node-test` → `npm --prefix <target> test -- --test-name-pattern <test>`
+- **Mutation**: the patch lives under `tests/capability-mutations/` and must
+  make the witness fail with the declared `expected_failure` marker; a mutated
+  witness that still passes is an error.
+
+### Run locally
+
+```bash
+node scripts/check-capability-ledger.mjs validate --root .
+node scripts/check-capability-ledger.mjs witness --root .
+node scripts/check-capability-ledger.mjs mutate --root .
+```
+
+`validate` checks the ledger, anchors, release-note citations, and mutation
+metadata against the base revision (`--base <sha> --head <ref>` to pin the
+range). CI runs all three (the `staged-quality` job also runs
+`node --test scripts/test-capability-ledger.mjs`).
+
+### Production-only Clippy
+
+`bash scripts/check-staged-quality.sh --production-only` runs Clippy over
+staged Rust/Cargo files with production targets only (`--lib --bins`). CI runs
+it on a pull request's changed Rust/Cargo files against the PR base, so a
+warning that only appears outside test/bench configuration fails the PR.
 
 [Contributing Guide (\`CONTRIBUTING.md\`)](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md)

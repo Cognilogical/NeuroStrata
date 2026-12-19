@@ -6,6 +6,14 @@
 # the Git index.
 set -euo pipefail
 
+PRODUCTION_ONLY=0
+for arg in "$@"; do
+    case "$arg" in
+        --production-only) PRODUCTION_ONLY=1 ;;
+        *) echo "error: unknown argument: $arg" >&2; exit 1 ;;
+    esac
+done
+
 if ! ROOT="$(git rev-parse --show-toplevel 2>/dev/null)"; then
     echo "error: not inside a git repository" >&2
     exit 1
@@ -36,10 +44,181 @@ classify_shebang() {
     printf ''
 }
 
+warn_staged_quality() {
+    echo "warning: $*" >&2
+}
+
+# Prefer disk-backed /var/tmp over RAM-backed /tmp for transient workspaces
+# when TMPDIR is unset; an explicit TMPDIR always wins.
+staged_tmp_base() {
+    if [ -n "${TMPDIR:-}" ]; then
+        printf '%s' "$TMPDIR"
+    elif [ -d /var/tmp ] && [ -w /var/tmp ]; then
+        printf '/var/tmp'
+    else
+        printf '/tmp'
+    fi
+}
+
+sha256_hex() {
+    local input="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s' "$input" | sha256sum | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        printf '%s' "$input" | shasum -a 256 | awk '{print $1}'
+    else
+        printf '%s' "$input" | cksum | awk '{print $1}'
+    fi
+}
+
+normalize_path_lexical() {
+    local path="$1"
+    case "$path" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+
+    local remainder="${path#/}"
+    local -a out=()
+    local part
+    local IFS='/'
+    for part in $remainder; do
+        case "$part" in
+            ''|.) ;;
+            ..)
+                if [ ${#out[@]} -gt 0 ]; then
+                    unset 'out[${#out[@]}-1]'
+                fi
+                ;;
+            *) out+=("$part") ;;
+        esac
+    done
+
+    local normalized="/"
+    if [ ${#out[@]} -gt 0 ]; then
+        local joined=""
+        for part in "${out[@]}"; do
+            joined+="/$part"
+        done
+        normalized="$joined"
+    fi
+    printf '%s\n' "$normalized"
+}
+
+canonicalize_path_lexical() {
+    local path="$1"
+    if [ -d "$path" ]; then
+        (cd "$path" && pwd -P)
+        return 0
+    fi
+    local cur="$path"
+    local suffix=""
+    while :; do
+        if [ -d "$cur" ]; then
+            local canon
+            canon=$(cd "$cur" && pwd -P)
+            local resolved
+            if [ -n "$suffix" ]; then
+                resolved="${canon%/}/$suffix"
+            else
+                resolved="$canon"
+            fi
+            normalize_path_lexical "$resolved"
+            return 0
+        fi
+        if [ "$cur" = "/" ] || [ "$cur" = "." ]; then
+            break
+        fi
+        local base parent
+        base=$(basename "$cur")
+        parent=$(dirname "$cur")
+        if [ "$parent" = "$cur" ]; then
+            break
+        fi
+        if [ -n "$suffix" ]; then
+            suffix="$base/$suffix"
+        else
+            suffix="$base"
+        fi
+        cur="$parent"
+    done
+    return 1
+}
+
+resolve_staged_quality_cache() {
+    STAGED_CACHE_MODE="ephemeral"
+    STAGED_CACHE_DIR=""
+    STAGED_CACHE_KEY=""
+
+    if [ "${NEUROSTRATA_STAGED_QUALITY_NO_CACHE:-}" = "1" ]; then
+        return 0
+    fi
+    if ! command -v flock >/dev/null 2>&1; then
+        warn_staged_quality "flock unavailable; staged-quality persistent cache disabled for this run, using ephemeral workspace"
+        return 0
+    fi
+
+    local raw="${NEUROSTRATA_STAGED_QUALITY_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/neurostrata/staged-quality}"
+    case "$raw" in
+        /*) ;;
+        *) raw="$ROOT/$raw" ;;
+    esac
+
+    local repo_real cache_real
+    repo_real=$(cd "$ROOT" && pwd -P)
+    if ! cache_real=$(canonicalize_path_lexical "$raw"); then
+        warn_staged_quality "cannot resolve staged-quality cache root '$raw'; falling back to ephemeral staged-quality workspace"
+        return 0
+    fi
+    case "$cache_real" in
+        "$repo_real"|"$repo_real"/*)
+            warn_staged_quality "staged-quality cache root '$cache_real' is inside repository '$repo_real'; falling back to ephemeral staged-quality workspace"
+            return 0
+            ;;
+    esac
+
+    local mkdir_err
+    if ! mkdir_err=$(mkdir -p "$cache_real" 2>&1); then
+        warn_staged_quality "cannot create staged-quality cache root '$cache_real': ${mkdir_err:-unknown error}; falling back to ephemeral staged-quality workspace"
+        return 0
+    fi
+    if [ ! -w "$cache_real" ]; then
+        local ls_err
+        ls_err=$(ls -ld "$cache_real" 2>&1 || true)
+        warn_staged_quality "staged-quality cache root '$cache_real' is not writable (ls -ld: ${ls_err:-unavailable}); falling back to ephemeral staged-quality workspace"
+        return 0
+    fi
+
+    local git_dir
+    if ! git_dir=$(git rev-parse --absolute-git-dir 2>/dev/null); then
+        if ! git_dir=$(git rev-parse --git-dir 2>/dev/null); then
+            warn_staged_quality "cannot resolve git dir for staged-quality cache key; falling back to ephemeral staged-quality workspace"
+            return 0
+        fi
+    fi
+    case "$git_dir" in
+        /*) ;;
+        *) git_dir="$ROOT/$git_dir" ;;
+    esac
+    if [ -d "$git_dir" ]; then
+        git_dir=$(cd "$git_dir" && pwd -P)
+    else
+        if ! git_dir=$(canonicalize_path_lexical "$git_dir"); then
+            warn_staged_quality "cannot canonicalize git dir for staged-quality cache key; falling back to ephemeral staged-quality workspace"
+            return 0
+        fi
+    fi
+
+    STAGED_CACHE_MODE="cached"
+    STAGED_CACHE_DIR="$cache_real"
+    STAGED_CACHE_KEY=$(sha256_hex "$git_dir")
+}
+
 # ── Staged paths (NUL-delimited; exclude .NeuroStrata/, deleted, unstaged-only) ─
-STAGED_LIST="$(mktemp "${TMPDIR:-/tmp}/staged-quality-list.XXXXXX")"
+STAGED_TMP_BASE="$(staged_tmp_base)"
+STAGED_LIST="$(mktemp "$STAGED_TMP_BASE/staged-quality-list.XXXXXX")"
 # shellcheck disable=SC2154  # rc is assigned by the trap trigger ($?)
-trap 'rc=$?; rm -f "$STAGED_LIST"; exit "$rc"' EXIT
+trap 'rc=$?; rm -f "$STAGED_LIST" "$STAGED_LIST.err"; exit "$rc"' EXIT
 if ! git diff --cached --name-only --diff-filter=ACMRT -z >"$STAGED_LIST" 2>"$STAGED_LIST.err"; then
     echo "error: could not enumerate staged files" >&2
     cat "$STAGED_LIST.err" >&2 || true
@@ -56,12 +235,63 @@ while IFS= read -r -d '' file; do
 done < "$STAGED_LIST"
 
 CHECK_ROOT="$ROOT"
+STAGED_TMPDIR=""
+STAGED_CACHE_MODE="ephemeral"
+STAGED_CACHE_DIR=""
+STAGED_CACHE_KEY=""
+STAGED_CACHE_LOCK_FD=""
+CLIPPY_TARGET_DIR=""
 if [ ${#StagedFiles[@]} -gt 0 ]; then
-    tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/staged-quality.XXXXXX")
+    STAGED_TMPDIR=$(mktemp -d "$STAGED_TMP_BASE/staged-quality.XXXXXX")
     # shellcheck disable=SC2154  # rc is assigned inside the trap itself
-    trap 'rc=$?; trap - EXIT; rm -f "$STAGED_LIST"; rm -rf "$tmpdir"; exit "$rc"' EXIT
-    CHECK_ROOT="$tmpdir/tree"
-    mkdir -p "$CHECK_ROOT"
+    trap 'rc=$?; trap - EXIT; rm -f "$STAGED_LIST" "$STAGED_LIST.err"; rm -rf "$STAGED_TMPDIR"; exit "$rc"' EXIT
+
+    resolve_staged_quality_cache
+    if [ "$STAGED_CACHE_MODE" = "cached" ]; then
+        STAGED_CACHE_WORKDIR="$STAGED_CACHE_DIR/$STAGED_CACHE_KEY"
+        if ! mkdir -p "$STAGED_CACHE_WORKDIR" 2>/dev/null; then
+            warn_staged_quality "cannot create staged-quality cache dir '$STAGED_CACHE_WORKDIR'; falling back to ephemeral staged-quality workspace"
+            STAGED_CACHE_MODE="ephemeral"
+        else
+            if exec {STAGED_CACHE_LOCK_FD}>"$STAGED_CACHE_WORKDIR/lock"; then
+                if ! flock -x "$STAGED_CACHE_LOCK_FD"; then
+                    warn_staged_quality "cannot lock staged-quality cache '$STAGED_CACHE_WORKDIR/lock'; falling back to ephemeral staged-quality workspace"
+                    exec {STAGED_CACHE_LOCK_FD}>&- 2>/dev/null || true
+                    STAGED_CACHE_LOCK_FD=""
+                    STAGED_CACHE_MODE="ephemeral"
+                fi
+            else
+                warn_staged_quality "cannot open staged-quality cache lock '$STAGED_CACHE_WORKDIR/lock'; falling back to ephemeral staged-quality workspace"
+                if [ -n "${STAGED_CACHE_LOCK_FD:-}" ]; then
+                    exec {STAGED_CACHE_LOCK_FD}>&- 2>/dev/null || true
+                    STAGED_CACHE_LOCK_FD=""
+                fi
+                STAGED_CACHE_MODE="ephemeral"
+            fi
+        fi
+    fi
+
+    if [ "$STAGED_CACHE_MODE" = "cached" ]; then
+        CHECK_ROOT="$STAGED_CACHE_WORKDIR/tree"
+        CLIPPY_TARGET_DIR="$STAGED_CACHE_WORKDIR/target"
+        rm -rf "$CHECK_ROOT"
+        if ! mkdir -p "$CHECK_ROOT" "$CLIPPY_TARGET_DIR"; then
+            warn_staged_quality "cannot prepare staged-quality cache workspace '$STAGED_CACHE_WORKDIR'; falling back to ephemeral staged-quality workspace"
+            if [ -n "${STAGED_CACHE_LOCK_FD:-}" ]; then
+                exec {STAGED_CACHE_LOCK_FD}>&- 2>/dev/null || true
+                STAGED_CACHE_LOCK_FD=""
+            fi
+            CHECK_ROOT="$STAGED_TMPDIR/tree"
+            CLIPPY_TARGET_DIR="$STAGED_TMPDIR/clippy-target"
+            mkdir -p "$CHECK_ROOT" "$CLIPPY_TARGET_DIR"
+            STAGED_CACHE_MODE="ephemeral"
+        fi
+    else
+        CHECK_ROOT="$STAGED_TMPDIR/tree"
+        CLIPPY_TARGET_DIR="$STAGED_TMPDIR/clippy-target"
+        mkdir -p "$CHECK_ROOT" "$CLIPPY_TARGET_DIR"
+    fi
+
     if ! git checkout-index --all --prefix="$CHECK_ROOT/"; then
         echo "error: could not materialize staged content" >&2
         exit 1
@@ -84,9 +314,17 @@ for file in ${StagedFiles[@]+"${StagedFiles[@]}"}; do
         *.js|*.jsx|*.ts|*.tsx|*.mjs|*.cjs) JsTsFiles+=("$file") ;;
         *.json|*.css|*.scss|*.html|*.md|*.yml|*.yaml) OtherFiles+=("$file") ;;
         */Cargo.toml|Cargo.toml) ClippyStaged+=("$file") ;;
+        # Data/artifact formats with no dedicated linter here: never probe a
+        # (possibly multi-megabyte, single-line) file for a shebang. This arm
+        # sits below every explicit linter extension so their routing is intact.
+        *.map|*.lock|*.toml|*.png|*.jpg|*.jpeg|*.gif|*.webp|*.ico|*.woff|*.woff2|*.ttf|*.wasm|*.rlib|*.rmeta|*.d|dist/*|*/dist/*) ;;
         *)
             if [ -f "$CHECK_ROOT/$file" ] && [ ! -L "$CHECK_ROOT/$file" ]; then
-                IFS= read -r first_line < "$CHECK_ROOT/$file" || true
+                # Bound the header read: the shebang lives in the first line,
+                # and unbounded reads of huge single-line files are slow.
+                first_line=""
+                IFS= read -r -n 128 first_line < "$CHECK_ROOT/$file" || true
+                first_line="${first_line%%$'\n'*}"
                 shebang_kind="$(classify_shebang "$first_line")"
                 case "$shebang_kind" in
                     bash) ShellFiles+=("$file"); BashFiles+=("$file") ;;
@@ -136,6 +374,70 @@ missing_tool() {
     exit 1
 }
 
+# Only the all-targets pass requires every staged `.rs` file to appear in a
+# Cargo dep-info set. Production targets omit test-only modules such as
+# `#[cfg(test)]` helpers, so the production pass still filters diagnostics to
+# staged files without rejecting staged files absent from production dep-info.
+run_clippy_pass() {
+    local label="$1"; shift
+    local require_dep_info=0
+    # Options must precede cargo args.
+    while [ "${1:-}" = "--require-dep-info" ]; do
+        require_dep_info=1
+        shift
+    done
+    if [ "${#ClippyStaged[@]}" -eq 0 ]; then
+        echo "error: run_clippy_pass requires at least one staged Rust or Cargo manifest file" >&2
+        exit 1
+    fi
+    local -a cargo_args=("$@")
+    local clippy_stderr="$STAGED_TMPDIR/${label}-stderr.log"
+    local filter_stderr="$STAGED_TMPDIR/${label}-filter-stderr.log"
+    local clippy_target_dir="$CLIPPY_TARGET_DIR"
+    local -a filter_args=(--root "$CHECK_ROOT")
+    mkdir -p "$clippy_target_dir"
+    if [ "$require_dep_info" -eq 1 ]; then
+        filter_args+=(--dep-info-root "$clippy_target_dir")
+    fi
+    filter_args+=(--staged "${ClippyStaged[@]}")
+    local NODE
+    NODE=$(resolve_tool node node_modules/.bin/node || true)
+    if [ -z "$NODE" ]; then
+        missing_tool node "install Node.js (https://nodejs.org)"
+    fi
+    set +e
+    (cd "$CHECK_ROOT" && CARGO_TARGET_DIR="$clippy_target_dir" "$CARGO" clippy ${cargo_args[@]+"${cargo_args[@]}"}) 2>"$clippy_stderr" \
+        | "$NODE" "$CLIPPY_FILTER" ${filter_args[@]+"${filter_args[@]}"} 2>"$filter_stderr"
+    local statuses=("${PIPESTATUS[@]}")
+    set -e
+    local cargo_status=${statuses[0]:-0}
+    local node_status=${statuses[1]:-0}
+    if [ "$cargo_status" -ne 0 ]; then
+        echo "error: cargo clippy failed (exit $cargo_status) [${cargo_args[*]}]" >&2
+        cat "$clippy_stderr" >&2 || true
+        exit 1
+    fi
+    if [ "$node_status" -eq 2 ]; then
+        echo "error: malformed Clippy NDJSON input" >&2
+        cat "$filter_stderr" >&2 || true
+        exit 1
+    elif [ "$node_status" -ne 0 ]; then
+        cat "$filter_stderr" >&2 || true
+        exit 1
+    fi
+}
+
+if [ "$PRODUCTION_ONLY" -eq 1 ]; then
+    if [ ${#ClippyStaged[@]} -gt 0 ]; then
+        CARGO=$(resolve_tool cargo node_modules/.bin/cargo || true)
+        if [ -z "$CARGO" ]; then
+            missing_tool cargo "install the Rust toolchain via https://rustup.rs"
+        fi
+        run_clippy_pass production --workspace --lib --bins --locked --message-format=json
+    fi
+    exit 0
+fi
+
 # ── Check 1: Rust formatting ────────────────────────────────────────────────
 # Read the crate edition from the staged snapshot (CHECK_ROOT), not the working
 # tree, so rustfmt matches the staged content it actually checks.
@@ -164,48 +466,8 @@ if [ ${#ClippyStaged[@]} -gt 0 ]; then
     if [ -z "$CARGO" ]; then
         missing_tool cargo "install the Rust toolchain via https://rustup.rs"
     fi
-
-    clippy_stderr="$tmpdir/clippy-stderr.log"
-    filter_stderr="$tmpdir/filter-stderr.log"
-    clippy_target_dir="$tmpdir/clippy-target"
-    mkdir -p "$clippy_target_dir"
-
-    # node must be available for the filter step — this produces a setup
-    # diagnostic before cargo+node pipeline runs.
-    NODE=$(resolve_tool node node_modules/.bin/node || true)
-    if [ -z "$NODE" ]; then
-        missing_tool node "install Node.js (https://nodejs.org)"
-    fi
-
-    set +e
-    # Pipeline: cargo writes JSON stdout, stderr goes to log;
-    # node filter receives the JSON stream on stdin and outputs matched
-    # diagnostics to stdout.  Any nonzero cargo exit or node exit is fatal
-    # (including cargo exit 1 with no diagnostics — it's captured via PIPESTATUS).
-    (cd "$CHECK_ROOT" && CARGO_TARGET_DIR="$clippy_target_dir" "$CARGO" clippy --workspace --all-targets --locked --message-format=json) 2>"$clippy_stderr" \
-        | "$NODE" "$CLIPPY_FILTER" --root "$CHECK_ROOT" --dep-info-root "$clippy_target_dir" --staged "${ClippyStaged[@]}" 2>"$filter_stderr"
-    statuses=("${PIPESTATUS[@]}")
-    set -e
-    cargo_status=${statuses[0]:-0}
-    node_status=${statuses[1]:-0}
-
-    # ANY nonzero cargo exit is fatal, including 1 with no diagnostics output
-    if [ "$cargo_status" -ne 0 ]; then
-        echo "error: cargo clippy failed (exit $cargo_status)" >&2
-        cat "$clippy_stderr" >&2 || true
-        exit 1
-    fi
-
-    # Node exited — any nonzero status is fatal.
-    if [ "$node_status" -eq 2 ]; then
-        echo "error: malformed Clippy NDJSON input" >&2
-        cat "$filter_stderr" >&2 || true
-        exit 1
-    elif [ "$node_status" -ne 0 ]; then
-        # exit 1 = staged diagnostics or Rust files absent from Cargo dep-info.
-        cat "$filter_stderr" >&2 || true
-        exit 1
-    fi
+    run_clippy_pass all-targets --require-dep-info --workspace --all-targets --locked --message-format=json
+    run_clippy_pass production --workspace --lib --bins --locked --message-format=json
 fi
 
 # ── Check 3: JavaScript/TypeScript formatting (Prettier) ─────────────────────

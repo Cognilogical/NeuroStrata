@@ -155,7 +155,7 @@ neurostrata-mcp export-graph [output_json_path] [--source-id <id>] [--exclude-su
 
 ### `task gate`
 
-Runs the Central Executive enforcement check over a namespace. Executed automatically by `.git/hooks/pre-push`; a missing checker or non-zero gate result now blocks the push.
+Runs the Central Executive enforcement check over a namespace. Executed automatically by `.git/hooks/pre-push`; a missing checker or non-zero gate result now blocks the push. The CLI's daemon request has a 60-second timeout so a healthy but busy shared store can finish; a timeout remains an infrastructure error and blocks under `--strict`.
 
 ```bash
 neurostrata-mcp task gate <namespace> [--strict] [--self-test]
@@ -266,7 +266,7 @@ successful promotion, the active bundle is copied into the serving location so
 
 ### `laya`
 
-Fetches a pinned, checksum-verified Laya ONNX duplicate-judgment bundle into `artifacts/laya-bundle` by default. Downloads are staged in an isolated directory and validated there (declared identity and non-empty string `embedder_id`) before the target symlink is atomically re-pointed at the new content directory; readers never see a missing bundle, a failed or invalid fetch leaves any usable installed bundle untouched, concurrent fetches cannot interleave their files, and an interrupted legacy conversion is journaled for recovery on the next fetch or load.
+Fetches a pinned, checksum-verified Laya ONNX duplicate-judgment bundle into `artifacts/laya-bundle` by default. Downloads are staged in an isolated directory and validated there load-equivalently: the staged bundle must pass the same strict `load()` checks as a served bundle (declared identity, non-empty string `embedder_id`, manifest/calibration declarations and hashes, model shape, an external trust anchor pin, and a usable ONNX inference session for non-stub models) before the target symlink is atomically re-pointed at the new content directory. The external trust anchor comes from operator config (`laya_model_sha256` defaults to the compiled shipped-model pin, `laya_calibration_sha256` is required whenever a bundle carries calibration data, `laya_temperature` defaults to `1.0`, `laya_model_version` defaults to the compiled shipped version, and `laya_calibration_tier` defaults to `proxy_internal` with `gold` opt-in) or the fetch path's compiled-in shipped pin; manifest-declared hashes, temperature, model identity, and calibration tier must agree with it and never self-authenticate, and a Gold-tier manifest must declare `model_sha256` matching the anchor. A manifest that passes a weaker identity/`embedder_id` check but cannot actually load is rejected rather than swapped in; the fetchable set equals the loadable set. `load()` is the single strict gate for malformed declarations, while an ORT session that cannot be opened degrades to `Unavailable`/`Degraded`. Readers never see a missing bundle, a failed or invalid fetch leaves any usable installed bundle untouched, concurrent fetches cannot interleave their files, and an interrupted legacy conversion is journaled for recovery on the next fetch or load.
 
 ```bash
 neurostrata-mcp laya [MODEL] [--out-dir <dir>]
@@ -321,9 +321,9 @@ neurostrata-mcp restore <backup_dir> --into <new_db_path>
 
 `restore` likewise **takes the target's store lock before it re-checks the destination and holds it until the database, every companion (`.wal`, `.wal.checkpoint`, `.shadow`, `.pinned.tmp`, `.store-state.json`), the post-install verification open, and the namespace listing have all completed**. A concurrent daemon or CLI command therefore cannot observe a half-restored store; the lock is released only after the restored set is complete or the failed copy has been rolled back.
 
-Each member is staged **inside a private `<parent>/.<target>.restore-<pid>-<nonce>` directory (mode 0700), created exclusively with no symlink followed** (`#212a`, `#594`). On Linux, dead leftovers bearing a `creator-pid` marker from a process that is no longer alive and containing only restore-created member/stash entries are reclaimed automatically; on non-Linux platforms liveness is not probed (a pid is treated as live), so such leftovers are not reclaimed automatically. Any pre-existing foreign entry is left untouched as the restore selects a fresh random nonce. Each staged file is hashed through a held open descriptor against the verified `SnapshotChecksums` map accepted during verification, and the installed inode is re-checked after rename before syncing the parent directory.
+Each member is staged **inside a private `<parent>/.<target>.restore-<pid>-<nonce>` directory (mode 0700), created exclusively with no symlink followed** (`#212a`, `#594`). On Linux, dead leftovers bearing a `creator-pid` marker from a process that is no longer alive and containing only restore-created member/stash entries are reclaimed automatically; on non-Linux platforms another process's liveness is not probed (its pid is treated as live), so its leftovers are not reclaimed automatically, while a stage retained by this process is still reclaimed by a later sweep once it leaves the in-process live set. Any pre-existing foreign entry is left untouched as the restore selects a fresh random nonce. Each staged file is hashed through a held open descriptor against the verified `SnapshotChecksums` map accepted during verification; the identity compared across hashing includes the inode change time on Unix, and the installed path is re-checked after rename against the metadata captured at hash time (and the inode pinned by that descriptor, opened without following a final symlink) before syncing the parent directory.
 
-When a dead stage holds `stash-*` entries, those are the only copy of companions moved aside before the commit: reclaim moves them back to their companion paths before deleting the stage. If a companion destination already exists, a stash index is malformed or duplicated, or a move fails, the stage and all its stashes are left intact for manual recovery. Rollback removes only a destination whose inode still matches the staged member this restore installed, so a foreign file swapped in after installation is preserved (#746). A stashed companion is likewise restored only into an empty slot: an occupied companion destination keeps the foreign file, and its stash plus the stage directory remain for manual recovery rather than being overwritten or deleted. The same rule governs the stashing error unwind, so a companion moved aside before a later stash move fails is neither overwritten by a foreign file nor lost with the stage directory.
+When a dead stage holds `stash-*` entries, those are the only copy of companions moved aside before the commit: reclaim first reserves every companion destination with a no-replace hard link and only then unlinks the stash entries. If a companion destination already exists, a stash index is malformed or duplicated, or a reservation fails, every earlier reservation is undone and the stage keeps all its stashes for manual recovery. Cleanup re-validates each scanned entry by identity immediately before unlinking it and finishes with a non-recursive directory removal; any read/validation mismatch or unlink error undoes every earlier reservation. Cleanup unlinks non-stash entries before stash entries so a failing non-stash cannot strand a still-present stash reservation, and if a stash file is already gone the destination hard link is preserved in place as the sole remaining companion copy (never quarantined/deleted, never touching foreign entries, neurostrata-vun4). An entry planted after the scan is never deleted and the stage is retained instead. A stage this process retained is reclaimable by a later sweep once it is no longer live, and the restore reports the retained stage path on stderr. Rollback moves a destination into a private quarantine inside the stage and deletes it only when it still matches the installed member (compared against the inode pinned by the held descriptor, using cross-platform file-type identity), so a foreign file swapped in after installation is renamed back and preserved (#746). A stashed companion is likewise restored only into an empty slot: an occupied companion destination keeps the foreign file, and its stash plus the stage directory remain for manual recovery rather than being overwritten or deleted. The same rule governs the stashing error unwind, so a companion moved aside before a later stash move fails is neither overwritten by a foreign file nor lost with the stage directory.
 
 ### `semantic-eval`
 
@@ -370,9 +370,9 @@ subsystems a poisoned lock (a thread panicked while holding it) never panics the
 adopts the half-mutated payload: `Result`-returning operations fail with `LockPoisoned`, and
 non-`Result` operations degrade that one operation (for example, a poisoned event-bus registry
 snapshot skips one pulse while the dispatcher keeps running). Every poison emits `tracing::error!`
-naming the site. This policy does not yet cover the daemon's other shared-state locks (for example
+naming the site. This policy does not cover the daemon's other shared-state locks (for example
 `src/buffer.rs`, the lexical index, and `TimeSeriesStore`), which still recover the guarded payload
-via `into_inner()`; converting them is follow-up work, not a guarantee this page makes today. (neurostrata-k02x).
+via `into_inner()`; converting them is outside this policy's scope, so this page makes no guarantee for those locks (neurostrata-k02x).
 
 ### `workflow`
 
@@ -418,6 +418,19 @@ neurostrata-mcp taxonomy gaps
 neurostrata-mcp taxonomy advise [--top-k 5]
 neurostrata-mcp taxonomy validate-dag
 ```
+
+### `ontology-catalog`
+
+Inspects, verifies and reconciles the persistent ontology catalog (MCP `neurostrata_ontology_catalog`, daemon `POST /ontology-catalog`).
+
+```bash
+neurostrata-mcp ontology-catalog status <namespace> [--include-graphs] [--limit <n>] [--principal <p>]
+neurostrata-mcp ontology-catalog verify <namespace> [--graph-iri <iri>] [--source-id <id>] [--principal <p>]
+neurostrata-mcp ontology-catalog project <namespace> [--mode reconcile|rebuild] [--source all|embedded|registry|ontology_memory] [--principal <p>]
+neurostrata-mcp ontology-catalog graphs <namespace> [--prefix <iri-prefix>] [--limit <n>] [--principal <p>]
+```
+
+Prints the JSON reply and exits nonzero unless `ok` is true, so a `verify` that reports drift exits 1. `status`, `verify` and `graphs` are read-only and offline-capable: they never mint a database. When a daemon holds the database lock the CLI forwards the same JSON body to `POST /ontology-catalog`.
 
 ### `migrate-taxonomy-ids`
 
@@ -511,3 +524,7 @@ Export writes one YAML-LD Markdown note per memory readable by `principal` (ReBA
 ## Test-Only Model Environment Serialization
 
 Tests in the CLI binary that override the process-wide `NEUROSTRATA_MODEL` variable acquire one shared `MODEL_ENV_TEST_LOCK` for the whole test. This keeps parallel tests from observing another test's override or restoring a stale value. No CLI command or runtime behavior changes.
+
+## Test-Only Environment Lock Recovery
+
+Tests in the CLI binary that mutate process environment variables share a poison-tolerant lock guard, so a panicking test cannot poison later tests. Sites using an `EnvRestore` guard or explicit restore code restore prior values; sites without one can still leak an override after a panic. No CLI command or runtime behavior changes.
