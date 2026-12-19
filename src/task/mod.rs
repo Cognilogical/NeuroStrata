@@ -40234,13 +40234,7 @@ exit 0
     };
 
     /// One pinned rule row for [`golden_rules_among`].
-    fn access_row(
-        id: &str,
-        text: &str,
-        owner: &str,
-        visible_to: &[&str],
-        access_count: i64,
-    ) -> SearchResult {
+    fn access_row(id: &str, text: &str, owner: &str, visible_to: &[&str]) -> SearchResult {
         SearchResult {
             id: id.to_string(),
             score: 0.0,
@@ -40251,9 +40245,7 @@ exit 0
                 agent_name: None,
                 location: String::new(),
                 location_lines: String::new(),
-                metadata: json!({
-                    "pinned": true, "visible_to": visible_to, "access_count": access_count,
-                }),
+                metadata: json!({ "pinned": true, "visible_to": visible_to }),
             },
             evidence: None,
         }
@@ -40261,10 +40253,10 @@ exit 0
 
     #[test]
     fn a_hidden_rule_does_not_shadow_a_readable_one() {
-        // The hidden rule ranks first, so it would win the text dedup.
+        // The hidden rule sorts first by id, so it would win the text dedup.
         let rows = [
-            access_row("hidden", "the same text", "alice", &["bob"], 9),
-            access_row("readable", "the same text", "alice", &[], 1),
+            access_row("hidden", "the same text", "alice", &["bob"]),
+            access_row("readable", "the same text", "alice", &[]),
         ];
         for (access, expected) in [
             (RuleAccess::Caller("mallory"), "readable"),
@@ -40279,8 +40271,8 @@ exit 0
 
     #[test]
     fn a_hidden_global_rule_does_not_shadow_a_project_rule_with_its_id() {
-        let global = [access_row("same-id", "global text", "alice", &["bob"], 9)];
-        let project = [access_row("same-id", "project text", "alice", &[], 1)];
+        let global = [access_row("same-id", "global text", "alice", &["bob"])];
+        let project = [access_row("same-id", "project text", "alice", &[])];
         let rules = golden_rules_among(&global, &project, RuleAccess::Caller("mallory"));
         let texts: Vec<&str> = rules.iter().map(|r| r.payload.content.as_str()).collect();
         assert_eq!(texts, ["project text"]);
@@ -40289,12 +40281,12 @@ exit 0
     #[test]
     fn an_anonymous_owned_restricted_rule_is_not_public() {
         let rows = [
-            access_row("restricted", "restricted text", "anonymous", &["bob"], 9),
-            access_row("open", "open text", "anonymous", &[], 1),
+            access_row("restricted", "restricted text", "anonymous", &["bob"]),
+            access_row("open", "open text", "anonymous", &[]),
         ];
         for (access, expected) in [
             (RuleAccess::Public, vec!["open"]),
-            (RuleAccess::Caller("anonymous"), vec!["restricted", "open"]),
+            (RuleAccess::Caller("anonymous"), vec!["open", "restricted"]),
         ] {
             let rules = golden_rules_among(&rows, &[], access);
             let ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
