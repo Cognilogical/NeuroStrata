@@ -2083,10 +2083,10 @@ struct LexicalLoad {
     /// Goes up when the namespace is invalidated: rows read before that are
     /// not installed.
     epoch: u64,
-    /// The last write to each row since the loads began, `None` for a removal.
+    /// Every write since the loads began, oldest first, `None` for a removal.
     /// A write to a namespace that is not loaded skips the index, and a load
     /// may have read the rows already.
-    kept: HashMap<String, Option<crate::fts::LexicalDoc>>,
+    kept: Vec<(String, Option<crate::fts::LexicalDoc>)>,
 }
 
 /// Puts the latest form of a row in the index. The old form goes first: a doc
@@ -2125,6 +2125,20 @@ impl LexicalLoadMark {
     fn epoch(&self) -> u64 {
         let loads = self.loads.lock().unwrap_or_else(|e| e.into_inner());
         loads.get(&self.namespace).map_or(0, |load| load.epoch)
+    }
+
+    /// The last write to each row after the first `seen`, and how many writes
+    /// are kept now.
+    fn writes_after(
+        &self,
+        seen: usize,
+    ) -> (HashMap<String, Option<crate::fts::LexicalDoc>>, usize) {
+        let loads = self.loads.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = loads
+            .get(&self.namespace)
+            .map_or(&[][..], |load| load.kept.as_slice());
+        let new = kept.iter().skip(seen).cloned().collect();
+        (new, kept.len())
     }
 }
 
@@ -13235,7 +13249,7 @@ impl LadybugStore {
             let loaded = self.lexical_loaded.read().expect("lexical loaded lock");
             if !loaded.contains(namespace) {
                 if let Some(load) = loads.get_mut(namespace) {
-                    load.kept.insert(id.to_string(), doc);
+                    load.kept.push((id.to_string(), doc));
                 }
                 return;
             }
@@ -13376,61 +13390,63 @@ impl LadybugStore {
         Ok(outcome)
     }
 
-    /// Puts the rows a load read at `epoch` into the in-house index, unless
-    /// another call loaded the namespace meanwhile. `false` when the namespace
-    /// was invalidated since the read.
-    ///
-    /// Adding a row that is there already takes the old one out first, which
-    /// walks the index: for a whole project that kept one worker thread busy
-    /// for most of a minute, and every call waiting on that thread with it.
-    fn install_lexical_docs(
+    /// The partition for the rows a load read, with the writes kept so far, and
+    /// how many of those it holds. Takes no index lock: for a whole project
+    /// this runs for seconds, and every save would wait.
+    fn build_lexical_partition(
+        mark: &LexicalLoadMark,
+        docs: Vec<crate::fts::LexicalDoc>,
+    ) -> (crate::fts::LexicalIndex, usize) {
+        let mut partition = crate::fts::LexicalIndex::new();
+        // Replacing a row walks the whole partition, so a row written since
+        // the read goes in once, in its latest form.
+        let (written, seen) = mark.writes_after(0);
+        for doc in docs {
+            if !written.contains_key(&doc.id) {
+                partition.add(doc);
+            }
+        }
+        // What was written meanwhile goes in here too, so that next to nothing
+        // is left for `install_lexical_partition`, which holds the locks.
+        let (newer, seen) = mark.writes_after(seen);
+        for (id, doc) in written.into_iter().chain(newer) {
+            apply_lexical_write(&mut partition, &mark.namespace, &id, doc);
+        }
+        (partition, seen)
+    }
+
+    /// Makes `partition`, built from rows read at `epoch` and the first `seen`
+    /// kept writes, the namespace's partition, unless another call loaded the
+    /// namespace meanwhile. `false` when the namespace was invalidated since
+    /// the read.
+    fn install_lexical_partition(
         &self,
         mark: &LexicalLoadMark,
         epoch: u64,
-        docs: Vec<crate::fts::LexicalDoc>,
+        mut partition: crate::fts::LexicalIndex,
+        seen: usize,
     ) -> bool {
         let namespace = mark.namespace.as_str();
-        let take_kept = |loads: &mut LexicalLoads| {
-            loads
-                .get_mut(namespace)
-                .map(|load| std::mem::take(&mut load.kept))
-                .unwrap_or_default()
-        };
-        // The epoch and the loaded mark only change under this lock, so both
-        // answers hold until the end.
         let mut index = self.lexical.write().unwrap_or_else(|e| e.into_inner());
-        if mark.epoch() != epoch {
+        // Held until the namespace is loaded: a write is either kept by now or
+        // finds it loaded and goes to the index itself.
+        let loads = self.lexical_loads.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(load) = loads.get(namespace).filter(|load| load.epoch == epoch) else {
             return false;
-        }
-        let loaded = self.lexical_loaded.read().expect("lexical loaded lock");
+        };
+        let mut loaded = self.lexical_loaded.write().expect("lexical loaded lock");
         if loaded.contains(namespace) {
             return true;
         }
-        drop(loaded);
-        let mut kept = take_kept(&mut self.lexical_loads.lock().unwrap_or_else(|e| e.into_inner()));
-        for doc in docs {
-            if !kept.contains_key(&doc.id) {
-                index.add(doc);
-            }
+        for (id, doc) in load.kept.iter().skip(seen).cloned() {
+            apply_lexical_write(&mut partition, namespace, &id, doc);
         }
-        loop {
-            for (id, doc) in kept {
-                apply_lexical_write(&mut index, namespace, &id, doc);
-            }
-            // Saves in every project wait for this lock, so the rows go in
-            // without it. With it, a write is either kept by now or finds the
-            // namespace loaded and goes to the index itself.
-            let mut loads = self.lexical_loads.lock().unwrap_or_else(|e| e.into_inner());
-            kept = take_kept(&mut loads);
-            if kept.is_empty() {
-                // Last, so that a load cut short is not taken for a whole one.
-                self.lexical_loaded
-                    .write()
-                    .expect("lexical loaded lock")
-                    .insert(namespace.to_string());
-                return true;
-            }
-        }
+        // The whole partition is replaced: a late write may have left a row in
+        // the old one after it was cleared.
+        index.clear_namespace(namespace);
+        index.namespaces.append(&mut partition.namespaces);
+        loaded.insert(namespace.to_string());
+        true
     }
 
     async fn ensure_lexical_loaded(&self, namespace: &str) -> Result<()> {
@@ -13503,7 +13519,17 @@ impl LadybugStore {
                 })
                 .await?;
 
-            if !self.install_lexical_docs(&mark, epoch, docs) {
+            // Another search may have loaded it meanwhile.
+            if self
+                .lexical_loaded
+                .read()
+                .expect("lexical loaded lock")
+                .contains(namespace)
+            {
+                return Ok(());
+            }
+            let (partition, seen) = Self::build_lexical_partition(&mark, docs);
+            if !self.install_lexical_partition(&mark, epoch, partition, seen) {
                 // Invalidated mid-load: fetch the active view again.
                 continue;
             }
@@ -37176,98 +37202,155 @@ eurostrata\src\daemon.rs",
         assert_eq!(rows, 3);
     }
 
+    fn lexical_test_doc(id: &str, content: &str) -> crate::fts::LexicalDoc {
+        let mut payload = retired_test_payload("fact", "owner", json!({}));
+        payload.content = content.to_string();
+        LadybugStore::lexical_doc("probe", id, &payload)
+    }
+
+    /// The indexed texts of `probe`, sorted.
+    fn lexical_test_contents(store: &LadybugStore) -> Vec<String> {
+        let mut found = Vec::new();
+        store.lexical.write().unwrap().remove_where("probe", |doc| {
+            found.push(doc.content.clone());
+            false
+        });
+        found.sort();
+        found
+    }
+
     /// Two searches can load a namespace at the same time. The later one must
     /// not add every row again: that took most of a minute on a real project.
     #[tokio::test]
     async fn a_namespace_loaded_meanwhile_is_not_added_again() {
         let dir = std::env::temp_dir().join(format!("ns-one-load-{}", uuid::Uuid::new_v4()));
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
-        let docs = |content: &str| {
-            let mut payload = retired_test_payload("fact", "owner", json!({}));
-            payload.content = content.to_string();
-            vec![LadybugStore::lexical_doc("probe", "row", &payload)]
-        };
         let load = store.mark_lexical_load("probe");
-        assert!(store.install_lexical_docs(&load, load.epoch(), docs("first")));
-        assert!(store.install_lexical_docs(&load, load.epoch(), docs("second")));
-        {
-            let mut index = store.lexical.write().unwrap();
-            assert_eq!(
-                index.remove_where("probe", |doc| doc.content == "second"),
-                0
-            );
-            assert_eq!(index.remove_where("probe", |doc| doc.content == "first"), 1);
-        }
+        let install = |epoch, content: &str| {
+            let docs = vec![lexical_test_doc("row", content)];
+            let (partition, seen) = LadybugStore::build_lexical_partition(&load, docs);
+            store.install_lexical_partition(&load, epoch, partition, seen)
+        };
+        assert!(install(load.epoch(), "first"));
+        assert!(install(load.epoch(), "second"));
+        assert_eq!(lexical_test_contents(&store), ["first"]);
         // A load that read before an invalidation is turned away. Another
         // project's invalidation does not touch it.
         let before = load.epoch();
         store.invalidate_inhouse_lexical("other");
         assert_eq!(load.epoch(), before);
         store.invalidate_inhouse_lexical("probe");
-        assert!(!store.install_lexical_docs(&load, before, docs("stale")));
+        assert!(!install(before, "stale"));
         assert!(!store.lexical_loaded.read().unwrap().contains("probe"));
+        // A row that a late write left in the cleared partition goes away.
+        let stray = lexical_test_doc("stray", "late");
+        store.lexical.write().unwrap().add(stray);
+        assert!(install(load.epoch(), "third"));
+        assert_eq!(lexical_test_contents(&store), ["third"]);
     }
 
     /// Rows saved, changed or deleted while a load runs skip the index. The
-    /// load that installs brings them, also when a later load is dropped.
+    /// load brings them, at whatever point of it they were written.
     #[tokio::test]
     async fn writes_during_a_load_reach_the_index() {
         let dir = std::env::temp_dir().join(format!("ns-missed-{}", uuid::Uuid::new_v4()));
         let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
         store.init("probe").await.expect("create the schema");
-        let doc = |id: &str, content: &str| {
-            let mut payload = retired_test_payload("fact", "owner", json!({}));
-            payload.content = content.to_string();
-            LadybugStore::lexical_doc("probe", id, &payload)
+        let doc = lexical_test_doc;
+        let contents = || lexical_test_contents(&store);
+        let conflict = || {
+            let mut conflict = doc("conflict", "placeholder");
+            conflict.conflicting = true;
+            conflict
         };
-        let contents = || {
-            let mut found = Vec::new();
-            let mut index = store.lexical.write().unwrap();
-            index.remove_where("probe", |doc| {
-                found.push(doc.content.clone());
-                false
-            });
-            found.sort();
-            found
+        let write = |round: &str| {
+            store.lexical_apply_doc(doc("changed", "between"));
+            store.lexical_apply_doc(doc("changed", round));
+            store.lexical_apply_doc(doc("saved", round));
+            store.lexical_remove_doc("probe", "deleted");
+            store.lexical_apply_doc(conflict());
+        };
+        let read = || {
+            vec![
+                doc("changed", "old"),
+                doc("deleted", "gone"),
+                doc("conflict", "was fine"),
+            ]
         };
 
-        let first = store.mark_lexical_load("probe");
-        let first_read = vec![
-            doc("changed", "old"),
-            doc("deleted", "gone"),
-            doc("conflict", "was fine"),
-        ];
-        store.lexical_apply_doc(doc("changed", "newer"));
-        store.lexical_apply_doc(doc("changed", "newest"));
-        store.lexical_apply_doc(doc("saved", "fresh"));
-        store.lexical_remove_doc("probe", "deleted");
-        let mut conflict = doc("conflict", "placeholder");
-        conflict.conflicting = true;
-        store.lexical_apply_doc(conflict);
-        let second = store.mark_lexical_load("probe");
-        let second_read = vec![doc("changed", "newest"), doc("saved", "fresh")];
-        assert!(store.install_lexical_docs(&first, first.epoch(), first_read));
-        assert!(store.install_lexical_docs(&second, second.epoch(), second_read));
-        assert_eq!(contents(), ["fresh", "newest"]);
-        drop((first, second));
-        assert!(store.lexical_loads.lock().unwrap().is_empty());
+        // Written before the partition is built.
+        let load = store.mark_lexical_load("probe");
+        let later = store.mark_lexical_load("probe");
+        write("new");
+        let (partition, seen) = LadybugStore::build_lexical_partition(&load, read());
+        assert!(store.install_lexical_partition(&load, load.epoch(), partition, seen));
+        assert_eq!(contents(), ["new", "new"]);
+        // A second load that read the old rows changes nothing.
+        let (partition, seen) = LadybugStore::build_lexical_partition(&later, read());
+        assert!(store.install_lexical_partition(&later, later.epoch(), partition, seen));
+        assert_eq!(contents(), ["new", "new"]);
 
-        // Without a load there is nothing to keep a write for.
+        // Written after it is built, before it is installed.
         store.invalidate_inhouse_lexical("probe");
-        store.lexical_apply_doc(doc("saved", "unread"));
-        assert!(store.lexical_loads.lock().unwrap().is_empty());
+        let (partition, seen) = LadybugStore::build_lexical_partition(&load, read());
+        write("newer");
+        assert!(store.install_lexical_partition(&load, load.epoch(), partition, seen));
+        assert_eq!(contents(), ["newer", "newer"]);
+
+        // Written once the project is loaded.
+        store.lexical_apply_doc(doc("conflict", "fine again"));
+        assert_eq!(contents(), ["fine again", "newer", "newer"]);
+        write("newest");
+        assert_eq!(contents(), ["newest", "newest"]);
 
         // A save that a removal by condition takes out again stays out.
-        let load = store.mark_lexical_load("probe");
+        store.invalidate_inhouse_lexical("probe");
         store.lexical_apply_doc(doc("saved", "removed again"));
         store.lexical_remove_where("probe", |_| true);
-        assert!(store.install_lexical_docs(&load, load.epoch(), Vec::new()));
+        let (partition, seen) = LadybugStore::build_lexical_partition(&load, Vec::new());
+        assert!(store.install_lexical_partition(&load, load.epoch(), partition, seen));
         assert!(contents().is_empty());
 
         // A rebuild turns away a load that read before it.
         let before = load.epoch();
+        let (partition, seen) = LadybugStore::build_lexical_partition(&load, read());
         store.rebuild_lexical_index(Some("probe")).await.unwrap();
-        assert!(!store.install_lexical_docs(&load, before, vec![doc("old", "old")]));
+        assert!(!store.install_lexical_partition(&load, before, partition, seen));
+
+        // Without a load there is nothing to keep a write for.
+        drop((load, later));
+        store.invalidate_inhouse_lexical("probe");
+        store.lexical_apply_doc(doc("saved", "unread"));
+        assert!(store.lexical_loads.lock().unwrap().is_empty());
+    }
+
+    /// The same through the call searches make, while its read waits for the
+    /// store. Neither row is in the store, so only the load can bring them.
+    #[tokio::test]
+    async fn a_waiting_load_keeps_writes_and_reads_again_after_an_invalidation() {
+        let dir = std::env::temp_dir().join(format!("ns-waiting-load-{}", uuid::Uuid::new_v4()));
+        let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        store.init("probe").await.expect("create the schema");
+        for invalidate in [false, true] {
+            store.invalidate_inhouse_lexical("probe");
+            let held = store.hold_turn_for_tests().await;
+            let meanwhile = async {
+                while store.lexical_loads.lock().unwrap().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                store.lexical_apply_doc(lexical_test_doc("a", "first"));
+                if invalidate {
+                    store.invalidate_inhouse_lexical("probe");
+                    store.lexical_apply_doc(lexical_test_doc("b", "second"));
+                }
+                drop(held);
+            };
+            let (load, ()) = tokio::join!(store.ensure_lexical_loaded("probe"), meanwhile);
+            load.unwrap();
+            assert!(store.lexical_loaded.read().unwrap().contains("probe"));
+            let expected = if invalidate { "second" } else { "first" };
+            assert_eq!(lexical_test_contents(&store), [expected]);
+        }
     }
 
     /// Superseded-generation targets left behind after re-ingestion do not
