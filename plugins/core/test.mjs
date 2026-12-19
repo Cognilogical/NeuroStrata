@@ -9700,6 +9700,25 @@ describe('working-set GC decision and strict state', () => {
         assert.deepEqual(saved().tool_output_digests, [])
       }
 
+      // A subagent with its own session id leaves its running parent's record.
+      const child = wsScope(root, { sessionId: 'child-session' })
+      recordSessionParent(child.sessionId, scope.sessionId)
+      const parentRecord = readFileSync(path, 'utf8')
+      await persistWorkingSet(child, wsState(child, { turn_seq: 7 }))
+      await persistInjectionMarks(child, golden, null, wsState(child))
+      await recordReadOutput(child, 'read text', 'read', 'src/a.ts', [])
+      assert.equal(readFileSync(path, 'utf8'), parentRecord)
+
+      // An owner id no session can have is not replaced.
+      for (const invalid of ['', 'x\u0000', 'x'.repeat(257), 7]) {
+        wsParent(root, { ...wsState(other), session_id: invalid })
+        const before = readFileSync(path, 'utf8')
+        await persistWorkingSet(scope, wsState(scope))
+        await persistInjectionMarks(scope, golden, null, wsState(scope))
+        await recordReadOutput(scope, 'read text', 'read', 'src/a.ts', [])
+        assert.equal(readFileSync(path, 'utf8'), before)
+      }
+
       // Another session's damaged record is replaced too.
       wsParent(root, { ...wsState(other), roots: 'damaged', epoch: 'x' })
       await persistWorkingSet(scope, wsState(scope, { turn_seq: 6 }))
