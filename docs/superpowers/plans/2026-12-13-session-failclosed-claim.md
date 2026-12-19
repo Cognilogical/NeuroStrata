@@ -1,6 +1,7 @@
 # Session trust / fail-closed claim state (#746) — plan
 
 ## Metadata
+
 - Date: 2026-12-13
 - Task: `neurostrata-ckcf` (issue `#746`, session fail-closed lane)
 - Spec: `docs/superpowers/specs/2026-12-13-session-failclosed-claim-design.md`
@@ -8,6 +9,7 @@
 - PR: #783. Owner merges only.
 
 ## Constraints
+
 - Real fixes with discriminating tests; no weakened assertions, no stubs.
 - Focused tests only, serialized under `<test-lock>` with
   `CARGO_TARGET_DIR=<target-dir>` and a memory cap.
@@ -16,6 +18,7 @@
 ## Tasks
 
 ### Task 1: Re-verify the findings against current main
+
 - [x] Check each candidate file:line in `src/task/claim.rs` and
       `src/task/session_events.rs`.
 - [x] #733 F16: stored-end guard was removed in `374b1ebc` with only a comment
@@ -26,6 +29,7 @@
       session-attestation lane; skipped and reported.
 
 ### Task 2: Cycle-qualified end guard (P1, then review P1)
+
 - [x] First attempt inverted the rule (previous-cycle stored end blocked the
       current end). Panel review 6320838882 caught it.
 - [x] Corrected: previous-cycle stored end does not block; previous-cycle
@@ -36,6 +40,7 @@
       `same_cycle_completed_end_is_terminal`.
 
 ### Task 3: Fail-closed stamps (P2-1) and precision (P2-2)
+
 - [x] With a stored end, any missing/unparseable stamp preserves it.
 - [x] With no stored end, an unparseable incoming stamp is suppressed (never
       stored); a parseable one records, including a legacy row without
@@ -50,6 +55,7 @@
       `read_claim_archives_no_end_without_a_readable_clock`.
 
 ### Task 4: Explicit outcome (P2-3)
+
 - [x] `EndOutcome { Recorded, Suppressed }`, `#[must_use]`.
 - [x] `end_object` persists the reconciled object even when suppressed and logs;
       production callers handle it; test helpers discard or assert.
@@ -60,6 +66,7 @@
 - [x] `src/server.rs` test helper asserts `Recorded` (no ignored must-use).
 
 ### Task 5: Fail-closed view (J-2/J-3/J-6, P2-5)
+
 - [x] Top-level status authoritative; non-string/unparseable fails closed.
 - [x] Tests: `view_of_fails_closed_when_top_level_status_is_not_a_string`,
       `view_of_fails_closed_when_top_level_status_is_a_bogus_string`,
@@ -68,6 +75,7 @@
       `view_of_uses_dual_source_status_precedence`.
 
 ### Task 6: Verification and handoff
+
 - [x] `cargo fmt --all -- --check`.
 - [x] Focused claim/session/resolve tests green (counts recorded in the PR).
 - [x] Commit `Refs #746`, push, head-bound `fixed@<sha>` receipt,
@@ -75,6 +83,7 @@
 - [x] Fresh panel requested at `fa2e9c08`; verdict 6322026204 requested changes.
 
 ### Task 7: Panel round 2 (P2-1 and P3 triage)
+
 - [x] No-stored-end branch suppresses unparseable stamps; a later valid
       `Completed` records.
 - [x] `read_claim` no longer fabricates `Ended { at: "" }` from a missing or

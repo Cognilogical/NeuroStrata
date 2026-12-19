@@ -157,9 +157,14 @@ pub async fn load_custom_insights(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
 ) -> Vec<InsightDefinition> {
-    let reg_id = registry_row_id(namespace);
-    let Ok(Some((_, payload))) = store.get(namespace, &reg_id).await else {
-        return Vec::new();
+    let payload = match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
+        Ok(Some((_, _, payload))) => payload,
+        Ok(None) => return Vec::new(),
+        Err(e) => {
+            let msg = crate::registry::registry_error_message(namespace, &e);
+            tracing::warn!("failed to load custom insights: {msg}");
+            return Vec::new();
+        }
     };
     let Some(arr) = payload
         .metadata
@@ -189,23 +194,32 @@ pub async fn save_custom_insight(
         def.title = def.name.clone();
     }
 
-    let reg_id = registry_row_id(namespace);
-    let (vector, mut payload) = match store.get(namespace, &reg_id).await {
-        Ok(Some(found)) => found,
-        Ok(None) => (
-            vec![0.0; 384],
-            MemoryPayload {
-                content: registry_content(namespace),
-                user_id: "system".to_string(),
-                memory_type: "fact".to_string(),
-                agent_name: None,
-                location: String::new(),
-                location_lines: String::new(),
-                metadata: registry_metadata(&[]),
-            },
-        ),
-        Err(e) => return Err(format!("failed to read registry row: {e}")),
-    };
+    let (reg_id, vector, mut payload) =
+        match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
+            Ok(Some(found)) => found,
+            Ok(None) => (
+                registry_row_id(namespace),
+                vec![0.0; 384],
+                MemoryPayload {
+                    content: registry_content(namespace),
+                    user_id: "system".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: registry_metadata(&[]),
+                },
+            ),
+            Err(e) => {
+                let reason = if crate::registry::is_ambiguous_registry_error(&e) {
+                    "ambiguous registry rows"
+                } else {
+                    "store read failed"
+                };
+                tracing::warn!("failed to read registry row for '{namespace}': {reason}");
+                return Err(format!("failed to read registry row: {reason}"));
+            }
+        };
 
     let mut existing_defs: Vec<InsightDefinition> = payload
         .metadata
@@ -294,10 +308,20 @@ pub async fn remove_custom_insight(
         return Err(format!("built-in insight '{slug}' cannot be removed"));
     }
 
-    let reg_id = registry_row_id(namespace);
-    let Ok(Some((vector, mut payload))) = store.get(namespace, &reg_id).await else {
-        return Ok(false);
-    };
+    let (reg_id, vector, mut payload) =
+        match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
+            Ok(Some(found)) => found,
+            Ok(None) => return Ok(false),
+            Err(e) => {
+                let reason = if crate::registry::is_ambiguous_registry_error(&e) {
+                    "ambiguous registry rows"
+                } else {
+                    "store read failed"
+                };
+                tracing::warn!("failed to read registry row for '{namespace}': {reason}");
+                return Err(format!("failed to read registry row: {reason}"));
+            }
+        };
     let mut existing_defs: Vec<InsightDefinition> = payload
         .metadata
         .get("insight_definitions")
@@ -788,7 +812,16 @@ async fn evaluate_custom_insight(
                     .downcast_ref::<crate::store::LadybugStore>()
                 {
                     if let Ok(hits) = ls
-                        .search_lexical(namespace, &def.query, 500, false, false, &[], "admin", 0)
+                        .search_lexical(crate::traits::LexicalSearchRequest {
+                            namespace,
+                            query: &def.query,
+                            limit: 500,
+                            include_tasks: false,
+                            include_archived: false,
+                            domains: &[],
+                            principal: "admin",
+                            fuzzy_max_distance: 0,
+                        })
                         .await
                     {
                         for hit in hits.results {
@@ -963,19 +996,37 @@ async fn evaluate_custom_insight(
     }
 }
 
-async fn build_series_report(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    name: &str,
-    title: &str,
+/// Everything one insight series is built from beyond the store and
+/// namespace: its identity, the rows it evaluates, and its bitemporal window.
+#[derive(Clone, Copy)]
+struct SeriesRequest<'a> {
+    name: &'a str,
+    title: &'a str,
     builtin: bool,
-    custom_def: Option<&InsightDefinition>,
-    visible_rows: &[SearchResult],
-    prefix_forms: &[String],
+    custom_def: Option<&'a InsightDefinition>,
+    visible_rows: &'a [SearchResult],
+    prefix_forms: &'a [String],
     from_ts: Option<i64>,
     to_ts: Option<i64>,
     backfill_points: Option<usize>,
+}
+
+async fn build_series_report(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    request: &SeriesRequest<'_>,
 ) -> InsightSeriesReport {
+    let SeriesRequest {
+        name,
+        title,
+        builtin,
+        custom_def,
+        visible_rows,
+        prefix_forms,
+        from_ts,
+        to_ts,
+        backfill_points,
+    } = *request;
     let (current_value, top_offenders) = evaluate_insight_value(
         store,
         namespace,
@@ -1037,7 +1088,9 @@ async fn build_series_report(
             let span = t_ts - f_ts;
             for i in 0..steps {
                 let step_ts = f_ts + ((span * (i as i64)) / ((steps - 1) as i64));
-                if !points_by_ts.contains_key(&step_ts) {
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    points_by_ts.entry(step_ts)
+                {
                     let (val, _) = evaluate_insight_value(
                         store,
                         namespace,
@@ -1048,14 +1101,11 @@ async fn build_series_report(
                         Some(step_ts),
                     )
                     .await;
-                    points_by_ts.insert(
-                        step_ts,
-                        InsightPoint {
-                            ts: step_ts,
-                            generation: None,
-                            value: val,
-                        },
-                    );
+                    entry.insert(InsightPoint {
+                        ts: step_ts,
+                        generation: None,
+                        value: val,
+                    });
                 }
             }
         }
@@ -1257,15 +1307,17 @@ pub async fn execute_insights(
             let report = build_series_report(
                 store,
                 &namespace,
-                &saved.name,
-                &saved.title,
-                false,
-                Some(&saved),
-                &visible_rows,
-                &prefix_forms,
-                request.from_ts,
-                request.to_ts,
-                request.backfill_points,
+                &SeriesRequest {
+                    name: &saved.name,
+                    title: &saved.title,
+                    builtin: false,
+                    custom_def: Some(&saved),
+                    visible_rows: &visible_rows,
+                    prefix_forms: &prefix_forms,
+                    from_ts: request.from_ts,
+                    to_ts: request.to_ts,
+                    backfill_points: request.backfill_points,
+                },
             )
             .await;
             Ok(InsightsResponse {
@@ -1313,15 +1365,17 @@ pub async fn execute_insights(
                 let report = build_series_report(
                     store,
                     &namespace,
-                    slug,
-                    title,
-                    true,
-                    None,
-                    &visible_rows,
-                    &no_prefix_forms,
-                    request.from_ts,
-                    request.to_ts,
-                    request.backfill_points,
+                    &SeriesRequest {
+                        name: slug,
+                        title,
+                        builtin: true,
+                        custom_def: None,
+                        visible_rows: &visible_rows,
+                        prefix_forms: &no_prefix_forms,
+                        from_ts: request.from_ts,
+                        to_ts: request.to_ts,
+                        backfill_points: request.backfill_points,
+                    },
                 )
                 .await;
                 series.push(report);
@@ -1341,15 +1395,17 @@ pub async fn execute_insights(
                 let report = build_series_report(
                     store,
                     &namespace,
-                    &def.name,
-                    &def.title,
-                    false,
-                    Some(def),
-                    &visible_rows,
-                    &prefix_forms,
-                    request.from_ts,
-                    request.to_ts,
-                    request.backfill_points,
+                    &SeriesRequest {
+                        name: &def.name,
+                        title: &def.title,
+                        builtin: false,
+                        custom_def: Some(def),
+                        visible_rows: &visible_rows,
+                        prefix_forms: &prefix_forms,
+                        from_ts: request.from_ts,
+                        to_ts: request.to_ts,
+                        backfill_points: request.backfill_points,
+                    },
                 )
                 .await;
                 series.push(report);
@@ -1815,5 +1871,252 @@ mod tests {
             .unwrap();
         assert!((cov.current_value - 0.0).abs() < 1e-6);
         assert!(cov.top_offenders.iter().any(|o| o.contains("src/priv.rs")));
+    }
+
+    #[tokio::test]
+    async fn custom_insights_handle_unmarked_relocated_and_inactive_registry_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> =
+            Arc::new(LadybugStore::new(dir.path().join("db"), 384).expect("store init"));
+        let ns = "InsightsRegistryCompat";
+        store.init(ns).await.unwrap();
+
+        let rid = crate::registry::registry_row_id(ns);
+        let original = MemoryPayload {
+            content: "registry".to_string(),
+            user_id: "keeper".to_string(),
+            memory_type: "structural".to_string(),
+            agent_name: Some("agent-x".to_string()),
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "project_root": "/tmp/insights",
+                "archived": true,
+                "doctor_state": {"ok": true},
+                "custom": "keep"
+            }),
+        };
+        store
+            .upsert(ns, &rid, vec![0.0; 384], original.clone())
+            .await
+            .unwrap();
+
+        let saved = save_custom_insight(
+            &store,
+            ns,
+            InsightDefinition {
+                name: "my-insight".to_string(),
+                title: "My Insight".to_string(),
+                query_kind: InsightQueryKind::Sparql,
+                query: "SELECT ?s WHERE { ?s ?p ?o } LIMIT 1".to_string(),
+                path_prefix: None,
+                created_at: 100,
+            },
+        )
+        .await
+        .expect("save");
+        assert_eq!(saved.name, "my-insight");
+
+        let (_, payload) = store.get(ns, &rid).await.unwrap().expect("row");
+        assert_eq!(payload.user_id, "keeper");
+        assert_eq!(payload.metadata["project_root"], json!("/tmp/insights"));
+        assert_eq!(payload.metadata["archived"], json!(true));
+        assert_eq!(payload.metadata["doctor_state"], json!({"ok": true}));
+        assert_eq!(payload.metadata["custom"], json!("keep"));
+
+        let loaded = load_custom_insights(&store, ns).await;
+        assert!(loaded.iter().any(|d| d.name == "my-insight"));
+
+        // relocated metadata-marked inactive row
+        let ns2 = "InsightsRegistryRelocated";
+        store.init(ns2).await.unwrap();
+        let relocated = MemoryPayload {
+            content: "custom".to_string(),
+            user_id: "keeper2".to_string(),
+            memory_type: "domain_registry".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "domain_registry": {"domains": []},
+                "archived": true,
+                "insight_definitions": [{
+                    "name": "relocated-insight",
+                    "title": "Relocated",
+                    "query_kind": "sparql",
+                    "query": "SELECT ?s WHERE { ?s ?p ?o } LIMIT 1",
+                    "created_at": 101
+                }]
+            }),
+        };
+        store
+            .upsert(ns2, "relocated-reg", vec![0.0; 384], relocated)
+            .await
+            .unwrap();
+        let loaded = load_custom_insights(&store, ns2).await;
+        assert!(loaded.iter().any(|d| d.name == "relocated-insight"));
+        let removed = remove_custom_insight(&store, ns2, "relocated-insight")
+            .await
+            .expect("remove");
+        assert!(removed);
+        let removed_again = remove_custom_insight(&store, ns2, "relocated-insight")
+            .await
+            .expect("remove again");
+        assert!(!removed_again);
+    }
+
+    #[tokio::test]
+    async fn custom_insights_active_canonical_unmarked_save_load_remove() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> =
+            Arc::new(LadybugStore::new(dir.path().join("db"), 384).expect("store init"));
+        let ns = "InsightsRegistryCanonicalUnmarked";
+        store.init(ns).await.unwrap();
+
+        let rid = crate::registry::registry_row_id(ns);
+        let original = MemoryPayload {
+            content: "registry".to_string(),
+            user_id: "keeper".to_string(),
+            memory_type: "structural".to_string(),
+            agent_name: Some("agent-x".to_string()),
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "project_root": "/tmp/insights-canonical",
+                "custom": "keep"
+            }),
+        };
+        store
+            .upsert(ns, &rid, vec![0.0; 384], original.clone())
+            .await
+            .unwrap();
+
+        let saved = save_custom_insight(
+            &store,
+            ns,
+            InsightDefinition {
+                name: "canonical-insight".to_string(),
+                title: "Canonical".to_string(),
+                query_kind: InsightQueryKind::Sparql,
+                query: "SELECT ?s WHERE { ?s ?p ?o } LIMIT 1".to_string(),
+                path_prefix: None,
+                created_at: 100,
+            },
+        )
+        .await
+        .expect("save on canonical unmarked row");
+        assert_eq!(saved.name, "canonical-insight");
+
+        let (_, payload) = store.get(ns, &rid).await.unwrap().expect("row");
+        assert_eq!(payload.user_id, "keeper");
+        assert_eq!(
+            payload.metadata["project_root"],
+            json!("/tmp/insights-canonical")
+        );
+        assert_eq!(payload.metadata["custom"], json!("keep"));
+
+        let loaded = load_custom_insights(&store, ns).await;
+        assert!(loaded.iter().any(|d| d.name == "canonical-insight"));
+
+        let removed = remove_custom_insight(&store, ns, "canonical-insight")
+            .await
+            .expect("remove");
+        assert!(removed);
+        let removed_again = remove_custom_insight(&store, ns, "canonical-insight")
+            .await
+            .expect("remove again");
+        assert!(!removed_again);
+    }
+
+    #[tokio::test]
+    async fn custom_insights_ambiguous_registry_rows_fail_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> =
+            Arc::new(LadybugStore::new(dir.path().join("db"), 384).expect("store init"));
+        let ns = "InsightsRegistryAmbiguous";
+        store.init(ns).await.unwrap();
+
+        for (id, name) in [("reg-a", "a-insight"), ("reg-b", "b-insight")] {
+            let payload = MemoryPayload {
+                content: "custom".to_string(),
+                user_id: "keeper".to_string(),
+                memory_type: "domain_registry".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({
+                    "domain_registry": {"domains": []},
+                    "insight_definitions": [{
+                        "name": name,
+                        "title": name,
+                        "query_kind": "sparql",
+                        "query": "SELECT ?s WHERE { ?s ?p ?o } LIMIT 1",
+                        "created_at": 101
+                    }]
+                }),
+            };
+            store.upsert(ns, id, vec![0.0; 384], payload).await.unwrap();
+        }
+
+        // load is advisory/fail-soft: ambiguity warns and returns empty.
+        let loaded = load_custom_insights(&store, ns).await;
+        assert!(
+            loaded.is_empty(),
+            "ambiguous load should fail closed: {loaded:?}"
+        );
+
+        let err = save_custom_insight(
+            &store,
+            ns,
+            InsightDefinition {
+                name: "new-insight".to_string(),
+                title: "New".to_string(),
+                query_kind: InsightQueryKind::Sparql,
+                query: "SELECT ?s WHERE { ?s ?p ?o } LIMIT 1".to_string(),
+                path_prefix: None,
+                created_at: 100,
+            },
+        )
+        .await
+        .expect_err("ambiguous save must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("ambiguous registry rows"), "{msg}");
+        assert!(!msg.contains("reg-a"), "{msg}");
+        assert!(!msg.contains("reg-b"), "{msg}");
+
+        let err = remove_custom_insight(&store, ns, "a-insight")
+            .await
+            .expect_err("ambiguous remove must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("ambiguous registry rows"), "{msg}");
+        assert!(!msg.contains("reg-a"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn custom_insights_surface_store_read_errors() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        mock.set_get_fails(true);
+        let store: Arc<dyn VectorStore> = mock;
+        let ns = "InsightsReadErrNs";
+        assert!(load_custom_insights(&store, ns).await.is_empty());
+        let err = save_custom_insight(
+            &store,
+            ns,
+            InsightDefinition {
+                name: "my-insight".to_string(),
+                title: "My Insight".to_string(),
+                query_kind: InsightQueryKind::Sparql,
+                query: "SELECT ?s WHERE { ?s ?p ?o } LIMIT 1".to_string(),
+                path_prefix: None,
+                created_at: 100,
+            },
+        )
+        .await
+        .expect_err("save must refuse when the registry row cannot be read");
+        assert!(err.contains("failed to read registry row"), "{err}");
+        let err = remove_custom_insight(&store, ns, "my-insight")
+            .await
+            .expect_err("remove must refuse when the registry row cannot be read");
+        assert!(err.contains("failed to read registry row"), "{err}");
     }
 }

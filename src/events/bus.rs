@@ -42,6 +42,13 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch, Notify};
 
+/// Durable delivery key: `(generation, sequence)`.
+type DeliveryKey = (u64, u64);
+/// Oneshot acknowledgements owed to checked mesh emits, by delivery key.
+type CheckedAcks = Arc<Mutex<HashMap<DeliveryKey, oneshot::Sender<bool>>>>;
+/// Consecutive failures per durable delivery, driving bounded backoff.
+type RetryBackoff = Arc<Mutex<HashMap<DeliveryKey, u32>>>;
+
 /// Identifies a registered subscriber: its index in the registry. Stable for
 /// the life of the bus (subscribers are never unregistered in v1).
 pub type SubscriberId = usize;
@@ -345,26 +352,6 @@ impl Queue {
         }
     }
 
-    /// Put a popped pulse back at the front, with no trimming and no drop
-    /// accounting. This is the missing-subscriber hold: the pulse was already
-    /// counted, its durable record still exists, and pushing it back where it
-    /// came from preserves the class's sequence order without evicting any
-    /// lossy pulse behind it. A poisoned queue drops the pulse instead of
-    /// panicking; its durable record replays on the next start.
-    fn push_front(&self, pulse: QueuedPulse) {
-        match lock_or_err(&self.items) {
-            Ok(mut items) => {
-                items.push_front(pulse);
-                self.last_healthy_len.store(items.len(), Ordering::Relaxed);
-            }
-            Err(error) => {
-                self.note_poison("events::bus::Queue::push_front: dropping pulse", error);
-                return;
-            }
-        }
-        self.notify.notify_one();
-    }
-
     /// Hold a durable pulse whose class has no subscriber without parking it
     /// at the head of the queue. Other classes must keep draining; only this
     /// class waits. The pulse goes after the last queued pulse of its own
@@ -506,10 +493,10 @@ pub struct ThalamicBus {
     /// Oneshot acknowledgements owed to checked mesh emits. The dispatcher
     /// resolves them when the delivery's class subscribers finish, so
     /// `emit_checked` reports success only after the sync record landed.
-    checked_acks: Arc<Mutex<HashMap<(u64, u64), oneshot::Sender<bool>>>>,
+    checked_acks: CheckedAcks,
     /// Consecutive failures per durable delivery, driving bounded exponential
     /// backoff. A successful ack clears the entry.
-    retry_backoff: Arc<Mutex<HashMap<(u64, u64), u32>>>,
+    retry_backoff: RetryBackoff,
 }
 
 /// Log a poisoned subscriber-registry acquisition once per bus (#470).
@@ -615,21 +602,24 @@ impl ThalamicBus {
     fn start_dispatcher(&self) {
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
-                handle.spawn(crate::store::ladybug::in_background("event-bus", dispatch(
-                    self.queue.clone(),
-                    self.subs.clone(),
-                    self.subs_poison_reported.clone(),
-                    self.metrics.clone(),
-                    self.bp_tx.clone(),
-                    self.store.clone(),
-                    self.outbox.clone(),
-                    self.subs_notify.clone(),
-                    self.inflight.clone(),
-                    self.publish_lock.clone(),
-                    self.checked_acks.clone(),
-                    self.retry_backoff.clone(),
-                    self.capacity,
-                )));
+                handle.spawn(crate::store::ladybug::in_background(
+                    "event-bus",
+                    dispatch(DispatchContext {
+                        queue: self.queue.clone(),
+                        subs: self.subs.clone(),
+                        subs_poison_reported: self.subs_poison_reported.clone(),
+                        metrics: self.metrics.clone(),
+                        bp_tx: self.bp_tx.clone(),
+                        store: self.store.clone(),
+                        outbox: self.outbox.clone(),
+                        subs_notify: self.subs_notify.clone(),
+                        inflight: self.inflight.clone(),
+                        publish_lock: self.publish_lock.clone(),
+                        checked_acks: self.checked_acks.clone(),
+                        retry_backoff: self.retry_backoff.clone(),
+                        capacity: self.capacity,
+                    }),
+                ));
             }
             Err(_) => tracing::warn!(
                 "ThalamicBus constructed outside a Tokio runtime; no dispatcher started, emitted pulses will queue and then drop oldest at capacity"
@@ -1284,8 +1274,8 @@ struct DeliveryCompletion {
 struct DeliveryDeps {
     outbox: Option<Arc<EventOutbox>>,
     inflight: Arc<Mutex<HashSet<(u64, u64)>>>,
-    checked_acks: Arc<Mutex<HashMap<(u64, u64), oneshot::Sender<bool>>>>,
-    retry_backoff: Arc<Mutex<HashMap<(u64, u64), u32>>>,
+    checked_acks: CheckedAcks,
+    retry_backoff: RetryBackoff,
     notify: Arc<Notify>,
 }
 
@@ -1364,7 +1354,8 @@ fn note_delivery(
     }
 }
 
-async fn dispatch(
+/// The bus handles one dispatcher task owns for its whole life.
+struct DispatchContext {
     queue: Arc<Queue>,
     subs: Arc<Mutex<Vec<Arc<dyn MemorySubscriber>>>>,
     subs_poison_reported: Arc<AtomicBool>,
@@ -1375,10 +1366,27 @@ async fn dispatch(
     subs_notify: Arc<Notify>,
     inflight: Arc<Mutex<HashSet<(u64, u64)>>>,
     publish_lock: Arc<Mutex<()>>,
-    checked_acks: Arc<Mutex<HashMap<(u64, u64), oneshot::Sender<bool>>>>,
-    retry_backoff: Arc<Mutex<HashMap<(u64, u64), u32>>>,
+    checked_acks: CheckedAcks,
+    retry_backoff: RetryBackoff,
     capacity: usize,
-) {
+}
+
+async fn dispatch(context: DispatchContext) {
+    let DispatchContext {
+        queue,
+        subs,
+        subs_poison_reported,
+        metrics,
+        bp_tx,
+        store,
+        outbox,
+        subs_notify,
+        inflight,
+        publish_lock,
+        checked_acks,
+        retry_backoff,
+        capacity,
+    } = context;
     let deps = DeliveryDeps {
         outbox: outbox.clone(),
         inflight: inflight.clone(),
@@ -2535,7 +2543,7 @@ mod tests {
             &self,
             event: &ThalamicPulse,
             _token: &RecursionToken,
-            ctx: &SubscriberContext<'_>,
+            _ctx: &SubscriberContext<'_>,
         ) -> Result<(), SubscriberError> {
             // Model the named consumer: a class subscriber acts only on the
             // variants its class is interested in (the real `GuardEventLog`
@@ -3079,7 +3087,7 @@ mod tests {
             &self,
             event: &ThalamicPulse,
             _token: &RecursionToken,
-            ctx: &SubscriberContext<'_>,
+            _ctx: &SubscriberContext<'_>,
         ) -> Result<(), SubscriberError> {
             if !EventClass::Mesh.interested_in(event) {
                 return Ok(());
@@ -3330,7 +3338,7 @@ mod tests {
             &self,
             _event: &ThalamicPulse,
             _token: &RecursionToken,
-            ctx: &SubscriberContext<'_>,
+            _ctx: &SubscriberContext<'_>,
         ) -> Result<(), SubscriberError> {
             let first = {
                 let mut seen = self.seen.lock().expect("delivery log poisoned");

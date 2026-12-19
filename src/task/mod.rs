@@ -27,6 +27,7 @@ use crate::formal_kernel::{
     evaluate_claim_decision, KernelClaimDecision, KernelClaimState, KernelHolderRelation,
 };
 use crate::judgment::DeduplicationChecker;
+
 use crate::store::LadybugStore;
 use crate::traits::{Embedder, GraphRead, MemoryPayload, SearchResult, VectorStore};
 use intake::undisposed_high_confidence_obligations;
@@ -278,18 +279,18 @@ async fn ruling_search_round(
 ) -> anyhow::Result<Vec<SearchResult>> {
     if let Some(lb) = VectorStore::as_any(&**store).downcast_ref::<LadybugStore>() {
         Ok(lb
-            .search_hybrid_with_domain(
+            .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
                 namespace,
                 vector,
-                fetch,
-                false,
-                false,
-                false,
-                &[],
-                Some(note),
-                false,
-                crate::traits::SearchMode::Hybrid,
-            )
+                limit: fetch,
+                include_tasks: false,
+                include_archived: false,
+                include_code_ast: false,
+                domains: &[],
+                query_text: Some(note),
+                exact: false,
+                search_mode: crate::traits::SearchMode::Hybrid,
+            })
             .await?
             .results)
     } else {
@@ -678,7 +679,7 @@ pub fn pack_golden_rules(
             dropped += golden_rules.len().saturating_sub(idx);
             break;
         }
-        let fits = |line: &str| line.len() + 1 <= room;
+        let fits = |line: &str| line.len() < room;
         let whole = render(rule, &content);
         let line = if fits(&whole) {
             Some(whole)
@@ -733,7 +734,7 @@ pub fn session_start_sections(
         let mut used = used + golden.iter().map(|line| line.len() + 1).sum::<usize>();
         loop {
             let notice = golden_rules_dropped_notice(dropped);
-            if used + notice.len() + 1 <= SESSION_START_SECTION_MAX_BYTES {
+            if used + notice.len() < SESSION_START_SECTION_MAX_BYTES {
                 golden.push(notice);
                 break;
             }
@@ -1508,6 +1509,51 @@ async fn load_task(
     }
 }
 
+/// The task row a caller's id addresses, read without its vector.
+///
+/// Read-only handlers (`task_get`) never write the row back, so the vector
+/// [`load_task`] carries for save paths is dead weight for them. The
+/// task-ledger port answers the payload directly when the store exposes one;
+/// a store without a ledger keeps the ordinary row read. Spellings are tried
+/// in [`crate::server::lookup_effective_row`]'s order: the canonical id this
+/// namespace writes first, then the raw id an older release stored.
+async fn load_task_for_read(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    id: &str,
+) -> Result<(String, MemoryPayload), String> {
+    let canonical = crate::domain::canonicalize_id_for_namespace(id, namespace)
+        .unwrap_or_else(|_| id.to_string());
+    let mut spellings = vec![canonical.clone()];
+    if canonical != id {
+        spellings.push(id.to_string());
+    }
+    for spelling in spellings {
+        let found = match store.task_store() {
+            Some(tasks) => tasks.load_task_row(namespace, &spelling).await,
+            None => store
+                .get(namespace, &spelling)
+                .await
+                .map(|opt| opt.map(|(_, payload)| payload)),
+        }
+        .map_err(|e| format!("Failed to read task '{}': {}", id, e))?;
+        let Some(payload) = found else { continue };
+        if payload.memory_type != "task" {
+            return Err(format!(
+                "ERROR: '{}' is a {} memory, not a task. Task tools only act on memory_type 'task' rows.",
+                spelling, payload.memory_type
+            ));
+        }
+        return Ok((spelling, payload));
+    }
+    Err(format!(
+        "ERROR: no task with id '{}' in namespace '{}'. List the work with neurostrata_task_list; ids look like '{}-xxxx'.",
+        id,
+        namespace,
+        ns_key(namespace)
+    ))
+}
+
 async fn save_task(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -1603,19 +1649,18 @@ pub fn stage_task_transition_at(
     ))
 }
 
-/// Writes a task row under an already-allocated id. Every creation path ends
-/// here so ids, timestamps, and shape look the same however a task was born.
+/// The exact payload a task creation path judges for secrets before any setup:
+/// assembled task and top-level metadata, and the persisted identity. Shared so
+/// callers that must refuse *before* any setup (namespace init, marker or plugin
+/// setup, an import batch's first write) judge the identical payload.
 ///
-/// `surface` names the entry point for the refusal message. The secret scan
-/// is the funnel invariant: the exact title and the assembled metadata are
-/// judged before any schema init or row write, so a creation path cannot be
-/// added that forgets the check.
-/// The exact payload `write_task_row` judges: title, assembled task and
-/// top-level metadata, and the persisted identity. Shared so callers that
-/// must refuse *before* any setup (namespace init, marker or plugin setup,
-/// an import batch's first write) judge the identical payload.
+/// `surface` names the entry point for the refusal message. The secret scan is
+/// the funnel invariant: it runs before any schema init or row write, so a
+/// creation path cannot be added that forgets the check. Free-text keys (title,
+/// description, note, reason, close_reason, project_description) are stripped
+/// before the scan, because the write path redacts them; structured and identity
+/// fields refuse the write.
 fn scan_task_row_payload(
-    content: &str,
     user_id: &str,
     agent_name: Option<&str>,
     task_meta: &Map<String, Value>,
@@ -1628,14 +1673,14 @@ fn scan_task_row_payload(
     }
     // Identity is persisted on the row too: a caller-supplied user or agent
     // carrying a secret must be judged before the schema init or the upsert,
-    // exactly like the title and task metadata around it.
+    // exactly like the task metadata around it.
     scan_meta.insert("user_id".to_string(), json!(user_id));
     if let Some(agent) = agent_name {
         scan_meta.insert("agent_name".to_string(), json!(agent));
     }
     // Apply the hybrid secret contract: strip free-text keys recursively so
     // structured secrets refuse the write, while free-text secrets pass to
-    // the handler redaction paths. Content is free text by definition.
+    // the handler redaction paths.
     let metadata = Value::Object(scan_meta);
     let structured = strip_free_text_fields(&metadata);
     crate::secrets::scan_entry_point("", &structured, surface)
@@ -1701,9 +1746,9 @@ async fn write_task_row(write: TaskWrite<'_>, id: &str) -> Result<(MemoryPayload
         top_level,
         surface,
     } = write;
-    if let Some(rejection) = scan_task_row_payload(
-        content, user_id, agent_name, &task_meta, &top_level, surface,
-    ) {
+    if let Some(rejection) =
+        scan_task_row_payload(user_id, agent_name, &task_meta, &top_level, surface)
+    {
         return Err(rejection);
     }
 
@@ -1739,9 +1784,9 @@ async fn store_new_task(write: TaskWrite<'_>) -> Result<(String, MemoryPayload),
     } = write;
     // Judge the assembled payload before the schema init below: a refused
     // creation must not leave a freshly initialized namespace behind.
-    if let Some(rejection) = scan_task_row_payload(
-        content, user_id, agent_name, &task_meta, &top_level, surface,
-    ) {
+    if let Some(rejection) =
+        scan_task_row_payload(user_id, agent_name, &task_meta, &top_level, surface)
+    {
         return Err(rejection);
     }
     // Listing is what finds id collisions, and listing needs the schema.
@@ -2505,7 +2550,8 @@ async fn add_related_rulings(
 /// or a reply lost, without the daemon hearing of it.
 const RULINGS_ALREADY_DELIVERED_NOTE: &str = "Rulings in related_rulings_already_delivered were sent earlier in this session. If you can't see one in your context, read it with neurostrata_task_get on its task_id and include_history: true.";
 
-/// Leaves out of a task_get `reply` each related ruling the session's context
+/// Leaves out of a task reply (`neurostrata_task_get` or
+/// `neurostrata_task_claim`) each related ruling the session's context
 /// already holds, names them in `related_rulings_already_delivered`
 /// (`{task_id, title, task_status, at}`; current title and task_status refreshed
 /// each time), and returns the ledger keys to record once the reply is built. A
@@ -2534,11 +2580,11 @@ fn leave_out_delivered_rulings(
         .collect();
     let plan = plan_once(ledger, Some(scope), &items, usize::MAX);
     if !plan.omitted.is_empty() {
-        let held: HashSet<&str> = plan.omitted.iter().map(|item| item.id.as_str()).collect();
+        let shown: HashSet<&str> = plan.show.iter().map(|item| item.id.as_str()).collect();
         let (left_out, sent): (Vec<_>, Vec<_>) = rulings
             .iter()
             .zip(&items)
-            .partition(|(_, item)| held.contains(item.id.as_str()));
+            .partition(|(_, item)| !shown.contains(item.id.as_str()));
         reply["related_rulings"] = sent.into_iter().map(|(r, _)| r.clone()).collect();
         reply["related_rulings_already_delivered"] = left_out
             .into_iter()
@@ -2555,6 +2601,104 @@ fn leave_out_delivered_rulings(
         reply["related_rulings_already_delivered_note"] = json!(RULINGS_ALREADY_DELIVERED_NOTE);
     }
     plan.keys
+}
+
+/// The three reply fields [`leave_out_delivered_rulings`] rewrites, captured
+/// so a refused record can put them back exactly.
+fn ruling_sections(reply: &Value) -> [Option<Value>; 3] {
+    [
+        reply.get("related_rulings").cloned(),
+        reply.get("related_rulings_already_delivered").cloned(),
+        reply.get("related_rulings_already_delivered_note").cloned(),
+    ]
+}
+
+fn restore_ruling_sections(reply: &mut Value, before: [Option<Value>; 3]) {
+    if let Some(obj) = reply.as_object_mut() {
+        for (key, value) in [
+            "related_rulings",
+            "related_rulings_already_delivered",
+            "related_rulings_already_delivered_note",
+        ]
+        .into_iter()
+        .zip(before)
+        {
+            match value {
+                Some(value) => {
+                    obj.insert(key.to_string(), value);
+                }
+                None => {
+                    obj.remove(key);
+                }
+            }
+        }
+    }
+}
+
+/// [`leave_out_delivered_rulings`] followed by the record of what it sent, as
+/// one step: when the record is refused (a clear, compact or end landed after
+/// the caller's last epoch check), the omitted rulings are put back whole,
+/// because the new context never got them, and `false` is returned. Otherwise
+/// the reply keeps the omissions the ledger now holds.
+fn leave_out_and_record_rulings(
+    reply: &mut Value,
+    delivered: &crate::context::delivered::DeliveredLedger,
+    rc: &crate::context::delivered::ReplyContext,
+) -> bool {
+    let before = ruling_sections(reply);
+    let keys = leave_out_delivered_rulings(reply, delivered, &rc.scope);
+    #[cfg(test)]
+    if let Some(hook) = TASK_DELIVERY_BEFORE_RECORD_HOOK.lock().unwrap().take() {
+        hook();
+    }
+    if delivered.record(
+        &rc.scope,
+        Some(rc.epoch),
+        rc.request.as_deref(),
+        rc.pending,
+        &keys,
+    ) {
+        return true;
+    }
+    restore_ruling_sections(reply, before);
+    false
+}
+
+/// The reply context when the epoch changed under the plan: everything the
+/// plan left out is sent again, golden rules the builder held included,
+/// because the new context never got any of it.
+fn restored_task_context(mut restored: Value, full_rows: bool) -> Value {
+    if let Some(obj) = restored.as_object_mut() {
+        obj.remove("already_delivered");
+        obj.remove("already_delivered_note");
+        if let Some(held) = obj.remove("held_golden_rules_snapshot") {
+            if let (Some(golden), Some(held_arr)) = (obj.get_mut("golden_rules"), held.as_array()) {
+                if let Some(golden_arr) = golden.as_array_mut() {
+                    let existing: std::collections::HashSet<String> = golden_arr
+                        .iter()
+                        .filter_map(|v| v.get("id").and_then(|x| x.as_str()).map(str::to_owned))
+                        .collect();
+                    let mut merged: Vec<Value> = held_arr
+                        .iter()
+                        .filter(|v| {
+                            v.get("id")
+                                .and_then(|x| x.as_str())
+                                .map(|id| !existing.contains(id))
+                                .unwrap_or(true)
+                        })
+                        .cloned()
+                        .collect();
+                    merged.append(golden_arr);
+                    *golden_arr = merged;
+                }
+            }
+        }
+    }
+    if full_rows {
+        restored
+    } else {
+        trimmed_graph_context(&restored)
+    }
 }
 
 /// The active task's payload with the entries of its cached
@@ -2606,10 +2750,10 @@ pub(crate) async fn task_payload_without_retired_entries(
     // exist once in the task's namespace and once in `global`. Golden entries
     // are held to the test that picked them (`golden_rules_among`), the
     // others to the retirement checks search applies.
-    fn retired_by<'a>(
-        rows: &'a [(String, MemoryPayload)],
+    fn retired_by(
+        rows: &[(String, MemoryPayload)],
         passes: impl Fn(&MemoryPayload) -> bool,
-    ) -> HashSet<&'a str> {
+    ) -> HashSet<&str> {
         let passing: HashSet<&str> = rows
             .iter()
             .filter(|(_, row)| passes(row))
@@ -2777,9 +2921,8 @@ fn persist_active_session_file_with_home(
         namespace,
         golden_rules,
         active_task,
-        &[],
+        &SessionClaimScan::default(),
         None,
-        &std::collections::HashSet::new(),
         homes,
     );
 }
@@ -3069,20 +3212,23 @@ fn persist_session_file_dropping_stale(
     namespace: &str,
     golden_rules: &[SearchResult],
     active_task: Option<(&str, &MemoryPayload)>,
-    stale_session_claims: &[(String, String)],
+    scan: &SessionClaimScan,
     stale_observed_at: Option<i64>,
-    verified_live_sessions: &std::collections::HashSet<String>,
     homes: &[std::path::PathBuf],
 ) {
+    // This entry point never attests unverified entries: they are not proven
+    // live, so they keep their existing attestation untouched.
+    let scan = SessionClaimScan {
+        unverified: std::collections::HashSet::new(),
+        ..scan.clone()
+    };
     persist_session_file_classified(
         project_root,
         namespace,
         golden_rules,
         active_task,
-        stale_session_claims,
+        &scan,
         stale_observed_at,
-        verified_live_sessions,
-        &std::collections::HashSet::new(),
         homes,
     );
 }
@@ -3092,10 +3238,8 @@ fn persist_session_file_classified(
     namespace: &str,
     golden_rules: &[SearchResult],
     active_task: Option<(&str, &MemoryPayload)>,
-    stale_session_claims: &[(String, String)],
+    scan: &SessionClaimScan,
     stale_observed_at: Option<i64>,
-    verified_live_sessions: &std::collections::HashSet<String>,
-    unverified_sessions: &std::collections::HashSet<String>,
     homes: &[std::path::PathBuf],
 ) {
     if let Some(reason) = session_root_denied(project_root, namespace, None, homes) {
@@ -3140,7 +3284,7 @@ fn persist_session_file_classified(
     let mut sheltered: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Only an entry that still names the task found stale is dropped: a
     // claim written since then keeps its entry.
-    for (session, stale_task) in stale_session_claims {
+    for (session, stale_task) in &scan.stale {
         let Some(entry) = claims.get(session).cloned() else {
             continue;
         };
@@ -3447,7 +3591,7 @@ fn persist_session_file_classified(
         .and_then(Value::as_str)
         .map(str::to_string)
     {
-        let live = verified_live_sessions.contains(sid.as_str())
+        let live = scan.verified_live.contains(sid.as_str())
             || active_holder.as_deref() == Some(sid.as_str());
         if live {
             if let Some(att) = session_attestation(namespace, &sid, &canonical_root) {
@@ -3455,7 +3599,7 @@ fn persist_session_file_classified(
             }
             // Mint failure (token unavailable): keep existing attestation so a
             // transient read failure does not strip evidence from a live holder.
-        } else if sheltered.contains(sid.as_str()) || unverified_sessions.contains(sid.as_str()) {
+        } else if sheltered.contains(sid.as_str()) || scan.unverified.contains(sid.as_str()) {
             // Guard-sheltered (may have landed during the scan) or the row
             // could not be read: neither is proven stale, so keep the
             // existing value rather than hard-deny a possibly live claim.
@@ -3470,10 +3614,10 @@ fn persist_session_file_classified(
     if let Some(sessions) = active.get_mut("sessions").and_then(Value::as_object_mut) {
         let session_ids: Vec<String> = sessions.keys().cloned().collect();
         for sid in session_ids {
-            let live = verified_live_sessions.contains(sid.as_str())
+            let live = scan.verified_live.contains(sid.as_str())
                 || active_holder.as_deref() == Some(sid.as_str());
             let uncertain =
-                sheltered.contains(sid.as_str()) || unverified_sessions.contains(sid.as_str());
+                sheltered.contains(sid.as_str()) || scan.unverified.contains(sid.as_str());
             if let Some(entry) = sessions.get_mut(&sid).and_then(Value::as_object_mut) {
                 if live {
                     if let Some(att) = session_attestation(namespace, &sid, &canonical_root) {
@@ -3642,7 +3786,10 @@ fn seed_expand_next_hops(namespace: &str, seeds: &[String], edges: &[Value]) -> 
             }),
             reason: "Seed has a real related edge; expand two hops before editing.".to_string(),
         };
-        actions.push(crate::task::routing::next_action(&trigger, &[seed.clone()]));
+        actions.push(crate::task::routing::next_action(
+            &trigger,
+            std::slice::from_ref(seed),
+        ));
         if actions.len() >= 3 {
             break;
         }
@@ -4710,21 +4857,26 @@ fn same_checkout(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
-/// The cached `project_root` of `namespace`, or `None`.
+/// The cached `project_root` of `namespace`, or `Ok(None)` when no active
+/// registry row names a root. Ambiguous/read errors are propagated (P2-4) and
+/// the lookup uses active-row authority so an archived canonical row does not
+/// win over an active relocated/marked row (P2-1).
 async fn registry_project_root(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-) -> Option<std::path::PathBuf> {
-    let rid = crate::registry::registry_row_id(namespace);
-    match store.get(namespace, &rid).await {
-        Ok(Some((_, reg_p))) => reg_p
+) -> anyhow::Result<Option<std::path::PathBuf>> {
+    let now_ts = chrono::Utc::now().timestamp();
+    let row = crate::registry::find_active_registry_row(store.as_ref(), namespace, now_ts)
+        .await
+        .map_err(|e| crate::registry::sanitize_registry_error(namespace, e))?;
+    Ok(row.and_then(|(_, _, reg_p)| {
+        reg_p
             .metadata
             .get("project_root")
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
-            .map(std::path::PathBuf::from),
-        _ => None,
-    }
+            .map(std::path::PathBuf::from)
+    }))
 }
 
 /// The root a write from `args` may use: the caller's explicit folder (through
@@ -4736,16 +4888,16 @@ async fn session_root_for_write(
     namespace: &str,
     explicit_root: Option<&std::path::Path>,
     registry_root: Option<&std::path::Path>,
-) -> Option<std::path::PathBuf> {
+) -> anyhow::Result<Option<std::path::PathBuf>> {
     match explicit_root {
         Some(exp) => {
-            let (_, scope) = resolve_task_scope(args, store, namespace).await;
-            scope
+            let (_, scope) = resolve_task_scope(args, store, namespace).await?;
+            Ok(scope
                 .worktree
                 .map(std::path::PathBuf::from)
-                .or_else(|| Some(resolve_session_root_dir(exp)))
+                .or_else(|| Some(resolve_session_root_dir(exp))))
         }
-        None => registry_root.map(std::path::Path::to_path_buf),
+        None => Ok(registry_root.map(std::path::Path::to_path_buf)),
     }
 }
 
@@ -4854,10 +5006,8 @@ async fn persist_active_session_file_async(
     namespace: &str,
     golden_rules: &[SearchResult],
     active_task: Option<(String, MemoryPayload)>,
-    stale_session_claims: Vec<(String, String)>,
+    scan: SessionClaimScan,
     stale_observed_at: Option<i64>,
-    verified_live_sessions: std::collections::HashSet<String>,
-    unverified_sessions: std::collections::HashSet<String>,
 ) {
     let root = project_root.to_path_buf();
     let namespace = namespace.to_string();
@@ -4870,10 +5020,8 @@ async fn persist_active_session_file_async(
             active_task
                 .as_ref()
                 .map(|(id, payload)| (id.as_str(), payload)),
-            &stale_session_claims,
+            &scan,
             stale_observed_at,
-            &verified_live_sessions,
-            &unverified_sessions,
             &session_home_dirs(),
         );
     })
@@ -4906,7 +5054,13 @@ pub(crate) async fn refresh_active_session_file(
     // Read the registry root before taking the file lock: a slow store must
     // not extend the lock's hold, and the root is needed for the cross-checkout
     // guard below.
-    let registry_root = registry_project_root(store, namespace).await;
+    let registry_root = match registry_project_root(store, namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(namespace = %namespace, error = %e, "refusing session-file refresh: registry root ambiguous/unreadable");
+            return;
+        }
+    };
     // The per-session entries are checked before the lock for the same
     // reason: one row read per entry, none under it (#517). An entry whose
     // task is re-claimed between the scan and the write is re-added by the
@@ -4921,16 +5075,13 @@ pub(crate) async fn refresh_active_session_file(
     // bounded by attestation expiry and the authorization liveness check
     // (A-N2/A-N5/C-1, #746 P1/P2).
     let stale_observed_at = Some(chrono::Utc::now().timestamp_millis());
-    let scan = scan_session_claims(store, namespace, project_root).await;
-    let mut verified_live = scan.verified_live;
-    // Entries whose row could not be read: carry them too, so persist neither
-    // drops their claim nor strips their evidence on uncertain evidence.
-    let unverified = scan.unverified;
-    // Carry proven-stale entries through on both paths so persist can drop
-    // them and strip their attestation. A guard-sheltered entry keeps both row
-    // and attestation (it may have landed during the scan) but the expiry and
-    // liveness checks still bound its authority.
-    let stale = scan.stale;
+    // Proven-stale entries are carried through on both paths so persist can
+    // drop them and strip their attestation; a guard-sheltered entry keeps
+    // both row and attestation (it may have landed during the scan) but the
+    // expiry and liveness checks still bound its authority. Entries whose row
+    // could not be read are carried too, so persist neither drops their claim
+    // nor strips their evidence on uncertain evidence.
+    let mut scan = scan_session_claims(store, namespace, project_root).await;
     let _session_guard = SESSION_FILE_LOCK.lock().await;
     // The file is only ever this namespace's: a root that carries another
     // project's marker or session state -- including a different git checkout
@@ -4969,19 +5120,17 @@ pub(crate) async fn refresh_active_session_file(
             // The revalidated holder is live by definition; include it even if
             // the pre-lock scan missed it or read a transient error.
             if let Some(holder) = claim::holder_of(payload.metadata.get("task")) {
-                verified_live.insert(holder.to_string());
+                scan.verified_live.insert(holder.to_string());
             } else if let Some(holder) = claimed_holder {
-                verified_live.insert(holder);
+                scan.verified_live.insert(holder);
             }
             persist_active_session_file_async(
                 project_root,
                 namespace,
                 golden_rules,
                 Some((claimed_id.to_string(), payload)),
-                stale,
+                scan.clone(),
                 stale_observed_at,
-                verified_live,
-                unverified,
             )
             .await;
         }
@@ -5063,7 +5212,7 @@ pub(crate) async fn refresh_active_session_file(
     // scan missed it.
     if let Some((_, ref payload)) = fresh {
         if let Some(holder) = claim::holder_of(payload.metadata.get("task")) {
-            verified_live.insert(holder.to_string());
+            scan.verified_live.insert(holder.to_string());
         }
     }
     persist_active_session_file_async(
@@ -5071,10 +5220,8 @@ pub(crate) async fn refresh_active_session_file(
         namespace,
         golden_rules,
         fresh,
-        stale,
+        scan,
         stale_observed_at,
-        verified_live,
-        unverified,
     )
     .await;
 }
@@ -5089,7 +5236,13 @@ async fn refresh_handoff_after_note(
     roots: &[std::path::PathBuf],
     candidates: &tokio::sync::OnceCell<GoldenRuleCandidates>,
 ) {
-    let registry_root = registry_project_root(store, namespace).await;
+    let registry_root = match registry_project_root(store, namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(namespace = %namespace, task_id = %task.id, error = %e, "refusing handoff refresh: registry root ambiguous/unreadable");
+            return;
+        }
+    };
     let homes = session_home_dirs();
     let mut seen = HashSet::new();
     let roots: Vec<&std::path::PathBuf> = roots
@@ -5133,6 +5286,7 @@ async fn refresh_handoff_after_note(
 }
 
 /// Classification of per-session claim entries against the store.
+#[derive(Default, Clone)]
 struct SessionClaimScan {
     /// `(session, task)` entries verified to no longer be that session's live claim.
     stale: Vec<(String, String)>,
@@ -5219,8 +5373,10 @@ async fn classify_session_claims(
 /// machinery, labeled by call site so a test can tell the pre-lock
 /// stale-claim scan from the guarded revalidations apart.
 #[cfg(test)]
-static STALE_READ_HOOK: std::sync::Mutex<Option<Box<dyn Fn(&'static str) + Send + Sync>>> =
-    std::sync::Mutex::new(None);
+type StaleReadHook = Box<dyn Fn(&'static str) + Send + Sync>;
+
+#[cfg(test)]
+static STALE_READ_HOOK: std::sync::Mutex<Option<StaleReadHook>> = std::sync::Mutex::new(None);
 
 #[cfg(test)]
 fn run_stale_read_hook(site: &'static str) {
@@ -5302,16 +5458,24 @@ pub(crate) async fn clear_finished_task_from_session_file(
     task_id: &str,
     roots: &[std::path::PathBuf],
 ) {
-    let rid = crate::registry::registry_row_id(namespace);
-    let registry_root = match store.get(namespace, &rid).await {
-        Ok(Some((_, registry))) => registry
-            .metadata
-            .get("project_root")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(std::path::PathBuf::from),
-        _ => None,
-    };
+    let registry_root =
+        match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
+            Ok(Some((_, _, registry))) => registry
+                .metadata
+                .get("project_root")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from),
+            Ok(None) => None,
+            Err(e) => {
+                tracing::warn!(
+                    namespace = %namespace,
+                    error = %crate::registry::registry_error_message(namespace, &e),
+                    "clear_finished_task_from_session_file: registry read failed"
+                );
+                None
+            }
+        };
     let mut seen = HashSet::new();
     let roots: Vec<&std::path::PathBuf> = roots
         .iter()
@@ -5726,7 +5890,7 @@ pub async fn build_task_graph_context_with_delivery(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        let rule_bytes = final_snippet.as_bytes().len();
+        let rule_bytes = final_snippet.len();
         let meta_key =
             crate::context::delivered::delivery_key(&r.id, &metadata_fingerprint(&entry));
         // The fingerprint alone: a rule sent short is held unchanged in full,
@@ -5760,18 +5924,18 @@ pub async fn build_task_graph_context_with_delivery(
     // Hybrid seed selection (R2.1): use the hybrid search path rather than raw
     // vector `store.search`, so graph-expanded IDs are available as seeds.
     let raw_hits = if let Some(lb) = VectorStore::as_any(&**store).downcast_ref::<LadybugStore>() {
-        lb.search_hybrid_with_domain(
+        lb.search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
             namespace,
-            vector.to_vec(),
-            12,
-            false,
-            false,
-            true,
-            &[],
-            Some(&payload.content),
-            false,
-            crate::traits::SearchMode::Hybrid,
-        )
+            vector: vector.to_vec(),
+            limit: 12,
+            include_tasks: false,
+            include_archived: false,
+            include_code_ast: true,
+            domains: &[],
+            query_text: Some(&payload.content),
+            exact: false,
+            search_mode: crate::traits::SearchMode::Hybrid,
+        })
         .await
         .map(|o| o.results)
         .unwrap_or_default()
@@ -5950,17 +6114,17 @@ pub async fn build_task_graph_context_with_delivery(
                 break;
             }
             match lb
-                .related(
+                .related(crate::traits::RelatedRequest {
                     namespace,
                     seed,
-                    &relations,
-                    crate::graph_read::related::Direction::Both,
-                    1,
-                    &[],
-                    MAX_RELATED_EDGES,
-                    None,
-                    &policy,
-                )
+                    relations: &relations,
+                    direction: crate::graph_read::related::Direction::Both,
+                    max_hops: 1,
+                    memory_types: &[],
+                    limit: MAX_RELATED_EDGES,
+                    cursor: None,
+                    cross_namespace: &policy,
+                })
                 .await
             {
                 Ok(res) => {
@@ -6244,6 +6408,16 @@ pub(crate) fn set_task_delivery_after_plan_hook(f: impl FnOnce() + Send + 'stati
 }
 
 #[cfg(test)]
+pub(crate) static TASK_DELIVERY_BEFORE_RECORD_HOOK: std::sync::Mutex<
+    Option<Box<dyn FnOnce() + Send>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_task_delivery_before_record_hook(f: impl FnOnce() + Send + 'static) {
+    *TASK_DELIVERY_BEFORE_RECORD_HOOK.lock().unwrap() = Some(Box::new(f));
+}
+
+#[cfg(test)]
 pub(crate) static TASK_CLAIM_AFTER_DECISIONS_HOOK: std::sync::Mutex<
     Option<Box<dyn FnOnce() + Send>>,
 > = std::sync::Mutex::new(None);
@@ -6431,17 +6605,17 @@ async fn synthesize_conceptual_bridges(
         let seed_location = item.get("location").and_then(|v| v.as_str()).unwrap_or("");
         let seed_tokens = feature_tokens(seed_metadata, seed_location);
         if let Ok(result) = ladybug
-            .related(
+            .related(crate::traits::RelatedRequest {
                 namespace,
-                &seed_id,
-                &relations,
-                crate::graph_read::related::Direction::Both,
-                2,
-                &[],
-                50,
-                None,
-                &policy,
-            )
+                seed: &seed_id,
+                relations: &relations,
+                direction: crate::graph_read::related::Direction::Both,
+                max_hops: 2,
+                memory_types: &[],
+                limit: 50,
+                cursor: None,
+                cross_namespace: &policy,
+            })
             .await
         {
             // hop1_ids: the via nodes reached from the seed (frontier depth 0).
@@ -6677,6 +6851,8 @@ fn is_any_home_folder(dir: &std::path::Path, homes: &[std::path::PathBuf]) -> bo
 /// folder beneath it (issue #322). Ignore that marker only when it is an
 /// *ancestor* of the walk's start; a caller naming the temp root itself keeps
 /// its own marker.
+// Retained for its unit tests; the walk calls the explicit-temp variant.
+#[cfg_attr(not(test), allow(dead_code))]
 fn is_shared_temp_ancestor(dir: &std::path::Path, start: &std::path::Path) -> bool {
     is_shared_temp_ancestor_with(dir, start, &std::env::temp_dir())
 }
@@ -6753,7 +6929,7 @@ fn walk_to_session_marker_with_temp(
             _ => return SessionMarkerWalk::NotFound,
         }
     };
-    let is_home = |dir: &std::path::Path| is_any_home_folder(dir, &homes);
+    let is_home = |dir: &std::path::Path| is_any_home_folder(dir, homes);
     let mut cur = Some(start);
     while let Some(dir) = cur {
         if dir.join(".git").exists() {
@@ -6818,8 +6994,14 @@ pub(crate) async fn receipt_ledger_root(
         return None;
     }
     let ns = crate::server::resolve_namespace(store, namespace).await;
-    if let Ok(Some((_, registry))) = store.get(&ns, &crate::registry::registry_row_id(&ns)).await {
-        if crate::registry::is_registry_row(&registry.metadata) {
+    match crate::registry::find_active_registry_row(
+        store.as_ref(),
+        &ns,
+        chrono::Utc::now().timestamp(),
+    )
+    .await
+    {
+        Ok(Some((_, _, registry))) => {
             if let Some(p) = registry
                 .metadata
                 .get("project_root")
@@ -6830,6 +7012,14 @@ pub(crate) async fn receipt_ledger_root(
                     return Some(root);
                 }
             }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(
+                namespace = %ns,
+                error = %crate::registry::registry_error_message(&ns, &e),
+                "receipt_ledger_root: registry read failed"
+            );
         }
     }
     if let Ok(dirs) = store.list(&ns, None, Some("directory")).await {
@@ -6982,10 +7172,14 @@ async fn record_graph_query_inner(
         }
     }
     if project_root.is_none() && !hint_under_home {
-        if let Ok(Some((_, registry))) =
-            store.get(&ns, &crate::registry::registry_row_id(&ns)).await
+        match crate::registry::find_active_registry_row(
+            store.as_ref(),
+            &ns,
+            chrono::Utc::now().timestamp(),
+        )
+        .await
         {
-            if crate::registry::is_registry_row(&registry.metadata) {
+            Ok(Some((_, _, registry))) => {
                 if let Some(p) = registry
                     .metadata
                     .get("project_root")
@@ -6993,6 +7187,14 @@ async fn record_graph_query_inner(
                 {
                     project_root = Some(p.to_string());
                 }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(
+                    namespace = %ns,
+                    error = %crate::registry::registry_error_message(&ns, &e),
+                    "record_graph_query: registry read failed"
+                );
             }
         }
     }
@@ -7456,44 +7658,9 @@ pub async fn task_create_with_delivery(
                 .as_ref()
                 .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
             let mut hits_for_reply = if stale_epoch {
-                let mut restored = full_context_snapshot.clone();
                 // Stale epoch: nothing was delivered in the new epoch, so restore
                 // full context including golden rules the builder omitted as held.
-                if let Some(obj) = restored.as_object_mut() {
-                    obj.remove("already_delivered");
-                    obj.remove("already_delivered_note");
-                    if let Some(held) = obj.remove("held_golden_rules_snapshot") {
-                        if let (Some(golden), Some(held_arr)) =
-                            (obj.get_mut("golden_rules"), held.as_array())
-                        {
-                            if let Some(golden_arr) = golden.as_array_mut() {
-                                let existing: std::collections::HashSet<String> = golden_arr
-                                    .iter()
-                                    .filter_map(|v| {
-                                        v.get("id").and_then(|x| x.as_str()).map(str::to_owned)
-                                    })
-                                    .collect();
-                                let mut merged: Vec<Value> = held_arr
-                                    .iter()
-                                    .filter(|v| {
-                                        v.get("id")
-                                            .and_then(|x| x.as_str())
-                                            .map(|id| !existing.contains(id))
-                                            .unwrap_or(true)
-                                    })
-                                    .cloned()
-                                    .collect();
-                                merged.append(golden_arr);
-                                *golden_arr = merged;
-                            }
-                        }
-                    }
-                }
-                if full_rows {
-                    restored
-                } else {
-                    trimmed_graph_context(&restored)
-                }
+                restored_task_context(full_context_snapshot.clone(), full_rows)
             } else if full_rows {
                 // Full-row request: resend snippet-held golden rules only when the
                 // full row was not delivered before (short->full mode switch). If the
@@ -7593,26 +7760,36 @@ pub async fn task_create_with_delivery(
             if let Some(obj) = hits_for_reply.as_object_mut() {
                 obj.remove("held_golden_rules_snapshot");
             }
-            let reply = encode_task_reply(json!({
+            if !stale_epoch {
+                if let Some((rc, keys)) = reply_scope.zip(keys) {
+                    #[cfg(test)]
+                    if let Some(hook) = TASK_DELIVERY_BEFORE_RECORD_HOOK.lock().unwrap().take() {
+                        hook();
+                    }
+                    if !delivered.record(
+                        &rc.scope,
+                        Some(rc.epoch),
+                        rc.request.as_deref(),
+                        rc.pending,
+                        &keys,
+                    ) {
+                        // The epoch ended after the last check: the new context
+                        // never got what this reply left out, so send it whole.
+                        hits_for_reply = restored_task_context(full_context_snapshot, full_rows);
+                        if let Some(obj) = hits_for_reply.as_object_mut() {
+                            obj.remove("held_golden_rules_snapshot");
+                        }
+                    }
+                }
+            }
+            encode_task_reply(json!({
                 "id": id,
                 "namespace": namespace,
                 "task": task_summary(&id, &payload, false),
                 "auto_retrieved_context": hits_for_reply,
                 "subagent_prompt_injection": subagent_prompt,
                 "redactions": redactions_json(&redactions),
-            }));
-            if !stale_epoch {
-                if let Some((rc, keys)) = reply_scope.zip(keys) {
-                    delivered.record(
-                        &rc.scope,
-                        Some(rc.epoch),
-                        rc.request.as_deref(),
-                        rc.pending,
-                        &keys,
-                    );
-                }
-            }
-            reply
+            }))
         }
         Err(e) => e,
     }
@@ -7659,6 +7836,8 @@ fn completion_event_outbox_id(task_id: &str) -> String {
 /// parent save that commits it. The bus is in-memory and cannot replay; the
 /// store can. A stop between commit and emit is recovered by
 /// `replay_pending_completion_events`.
+// Retained for its unit tests; a completion stages its outbox row inline.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn stage_completion_event(
     store: &Arc<dyn VectorStore>,
     emb: &Arc<dyn Embedder>,
@@ -7862,8 +8041,8 @@ pub async fn replay_pending_completion_events(
                 // delete (#672 F9/F23).
                 if fresh {
                     pending = true;
-                } else if store.delete(&namespace, &row.id).await.is_err() {
-                    pending = true;
+                } else {
+                    pending |= store.delete(&namespace, &row.id).await.is_err();
                 }
                 continue;
             }
@@ -7897,8 +8076,8 @@ pub async fn replay_pending_completion_events(
                 // A reopened task must not re-pulse as completed (#672 F10).
                 if fresh {
                     pending = true;
-                } else if store.delete(&namespace, &row.id).await.is_err() {
-                    pending = true;
+                } else {
+                    pending |= store.delete(&namespace, &row.id).await.is_err();
                 }
                 continue;
             }
@@ -7930,19 +8109,9 @@ async fn resolve_task_scope(
     args: &Value,
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-) -> (std::path::PathBuf, gate::GateScope) {
+) -> anyhow::Result<(std::path::PathBuf, gate::GateScope)> {
     let explicit_root = explicit_root_arg(args).map(std::path::PathBuf::from);
-    let rid = crate::registry::registry_row_id(namespace);
-    let registry_root = if let Ok(Some((_, reg_p))) = store.get(namespace, &rid).await {
-        reg_p
-            .metadata
-            .get("project_root")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(std::path::PathBuf::from)
-    } else {
-        None
-    };
+    let registry_root = registry_project_root(store, namespace).await?;
     let daemon_root = crate::daemon::resolve_project_root();
 
     let mut candidates = Vec::new();
@@ -7985,7 +8154,7 @@ async fn resolve_task_scope(
             scope.worktree = Some(canonical);
         }
     }
-    (chosen_root, scope)
+    Ok((chosen_root, scope))
 }
 
 /// What [`claim_into`] did with a claim.
@@ -8083,7 +8252,6 @@ pub(crate) async fn claim_into(
     };
     // The session the owner declared gone must still be the holder: a late
     // or retried takeover must not evict a session that took the claim since.
-    let current_holder = claim::claim_holder(current.as_ref(), &row_holder);
     let names_holder = claim::names_holder(
         current.as_ref(),
         &row_holder,
@@ -8375,7 +8543,14 @@ async fn judged_scope(
     namespace: &str,
     surface: &str,
 ) -> Result<(std::path::PathBuf, gate::GateScope), String> {
-    let (root, scope) = resolve_task_scope(args, store, namespace).await;
+    let (root, scope) = resolve_task_scope(args, store, namespace)
+        .await
+        .map_err(|e| {
+            format!(
+                "ERROR: could not resolve task scope: {}",
+                crate::registry::registry_error_message(namespace, &e)
+            )
+        })?;
     match scan_resolved_scope(&scope, surface) {
         Some(rejection) => Err(rejection),
         None => Ok((root, scope)),
@@ -8401,35 +8576,6 @@ fn scan_resolved_scope(scope: &gate::GateScope, surface: &str) -> Option<String>
         .map(|rejection| rejection.to_string())
 }
 
-/// Keys whose string values are free text under the amendment to #411: a
-/// secret there is replaced with `[REDACTED:<category>]` and the write still
-/// happens. Keys themselves are never rewritten -- a secret-shaped key is a
-/// credential the value scan would never see, so it still refuses the write.
-/// Everything else (identity, scope, structured lists, memory content) stays
-/// under the whole-write refusal.
-fn redact_free_text_fields(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            for (key, val) in map.iter_mut() {
-                if FREE_TEXT_KEYS.contains(&key.as_str()) {
-                    if let Value::String(text) = val {
-                        *text = crate::secrets::redact(text).0;
-                        continue;
-                    }
-                }
-                redact_free_text_fields(val);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                redact_free_text_fields(item);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Judge the caller's raw payload before namespace normalization: secrets in structured
 /// Keys whose string values are free text under the amendment to #411: a
 /// secret there is replaced with `[REDACTED:<category>]` and the write still
 /// happens. Keys themselves are never rewritten -- a secret-shaped key is a
@@ -8686,7 +8832,14 @@ pub async fn task_claim_with_delivery(
             // must be restored so this session's context lookup resolves
             // to its own task.
             let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
-            let registry_root = registry_project_root(&store, &namespace).await;
+            let registry_root = match registry_project_root(&store, &namespace).await {
+                Ok(r) => r,
+                Err(e) => {
+                    return format!(
+                        "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
+                    );
+                }
+            };
             let session_root = if let Some(ref exp) = explicit_root {
                 scope
                     .worktree
@@ -8729,11 +8882,23 @@ pub async fn task_claim_with_delivery(
                 "claim": claim::view_of(task.payload.metadata.get("task"), now),
             });
             // Unlike the notes, the holder may not have these yet: a
-            // ruling can be tied to the task after the first claim. A
-            // read: other claims need not wait for it.
+            // ruling can be tied to the task after the first claim, and a
+            // newly tied ruling is not in the context ledger, so it is
+            // still sent. A read: other claims need not wait for it.
             drop(_claim_guard);
             add_task_decisions(&mut body, &store, &namespace, &id).await;
             add_related_rulings(&mut body, &store, &namespace, &id).await;
+            // The same once-per-context rule as task_get: a ruling already
+            // sent in this context is omitted and named, not resent, and the
+            // repeat claim records what it sent so later replies know. A
+            // stale epoch means the context was emptied, so nothing is
+            // omitted there: the rulings are sent whole and not recorded.
+            if let Some(rc) = reply_scope.as_ref() {
+                let _turn = delivered.reply_turn();
+                if delivered.epoch(&rc.scope) == rc.epoch {
+                    leave_out_and_record_rulings(&mut body, delivered, rc);
+                }
+            }
             return encode_task_reply(body);
         }
         Ok(ClaimOutcome::Claimed {
@@ -8789,7 +8954,14 @@ pub async fn task_claim_with_delivery(
     // registry project_root. Never fall back to daemon_root here -- a worktree
     // caller without a registry root must not write into the daemon checkout.
     let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
-    let registry_root = registry_project_root(&store, &namespace).await;
+    let registry_root = match registry_project_root(&store, &namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            return format!(
+                "BLOCKED (Registry Ambiguity): task_claim refuses because the namespace registry root is ambiguous/unreadable: {e}"
+            );
+        }
+    };
     let session_root = if let Some(ref exp) = explicit_root {
         scope
             .worktree
@@ -8894,43 +9066,22 @@ pub async fn task_claim_with_delivery(
         || reply_scope
             .as_ref()
             .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
+    // Rulings follow the same once-per-context rule as the memory context,
+    // but only in a fresh epoch: a clear/compact during planning emptied the
+    // context, so a stale reply sends them whole instead of naming them
+    // already delivered. Kept so a refused record below can put them back.
+    let rulings_before = ruling_sections(&reply);
+    if !stale_epoch {
+        if let (Some(rc), Some(keys)) = (reply_scope.as_ref(), keys.as_mut()) {
+            keys.extend(leave_out_delivered_rulings(
+                &mut reply, delivered, &rc.scope,
+            ));
+        }
+    }
     let mut ctx = if stale_epoch {
-        let mut restored = full_context_snapshot;
         // Stale epoch: nothing was delivered in the new epoch, so restore
         // full context including golden rules the builder omitted as held.
-        if let Some(obj) = restored.as_object_mut() {
-            obj.remove("already_delivered");
-            obj.remove("already_delivered_note");
-            if let Some(held) = obj.remove("held_golden_rules_snapshot") {
-                if let (Some(golden), Some(held_arr)) =
-                    (obj.get_mut("golden_rules"), held.as_array())
-                {
-                    if let Some(golden_arr) = golden.as_array_mut() {
-                        let existing: std::collections::HashSet<String> = golden_arr
-                            .iter()
-                            .filter_map(|v| v.get("id").and_then(|x| x.as_str()).map(str::to_owned))
-                            .collect();
-                        let mut merged: Vec<Value> = held_arr
-                            .iter()
-                            .filter(|v| {
-                                v.get("id")
-                                    .and_then(|x| x.as_str())
-                                    .map(|id| !existing.contains(id))
-                                    .unwrap_or(true)
-                            })
-                            .cloned()
-                            .collect();
-                        merged.append(golden_arr);
-                        *golden_arr = merged;
-                    }
-                }
-            }
-        }
-        if full_rows {
-            restored
-        } else {
-            trimmed_graph_context(&restored)
-        }
+        restored_task_context(full_context_snapshot.clone(), full_rows)
     } else if full_rows {
         // Full-row request: resend snippet-held golden rules only when the
         // full row was not delivered before (short->full mode switch). If the
@@ -9026,20 +9177,31 @@ pub async fn task_claim_with_delivery(
     if let Some(obj) = ctx.as_object_mut() {
         obj.remove("held_golden_rules_snapshot");
     }
-    reply["auto_retrieved_context"] = ctx;
-    let reply = encode_task_reply(reply);
     if !stale_epoch {
         if let Some((rc, keys)) = reply_scope.zip(keys) {
-            delivered.record(
+            #[cfg(test)]
+            if let Some(hook) = TASK_DELIVERY_BEFORE_RECORD_HOOK.lock().unwrap().take() {
+                hook();
+            }
+            if !delivered.record(
                 &rc.scope,
                 Some(rc.epoch),
                 rc.request.as_deref(),
                 rc.pending,
                 &keys,
-            );
+            ) {
+                // The epoch ended after the last check: the new context never
+                // got what this reply left out, so send it whole instead.
+                restore_ruling_sections(&mut reply, rulings_before);
+                ctx = restored_task_context(full_context_snapshot, full_rows);
+                if let Some(obj) = ctx.as_object_mut() {
+                    obj.remove("held_golden_rules_snapshot");
+                }
+            }
         }
     }
-    reply
+    reply["auto_retrieved_context"] = ctx;
+    encode_task_reply(reply)
 }
 
 // ── tool: neurostrata_task_update ──────────────────────────────────────────
@@ -9069,7 +9231,7 @@ pub async fn handle_task_update(
     if let Some(rejection) = scan_raw_task_args(&args, "task_update") {
         return rejection;
     }
-    let namespace = crate::server::resolve_namespace(&store, &namespace).await;
+    let namespace = crate::server::resolve_namespace(&store, namespace).await;
     if let Err(e) = check_namespace(&namespace) {
         return e;
     }
@@ -9510,15 +9672,30 @@ pub async fn handle_task_update(
         clear_finished_task_from_session_file(&store, &namespace, &id, &session_roots).await;
     } else if should_refresh {
         let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
-        let registry_root = registry_project_root(&store, &namespace).await;
-        let session_root = session_root_for_write(
+        let registry_root = match registry_project_root(&store, &namespace).await {
+            Ok(r) => r,
+            Err(e) => {
+                return format!(
+                    "BLOCKED (Registry Ambiguity): task_update refuses because the namespace registry root is ambiguous/unreadable: {e}"
+                );
+            }
+        };
+        let session_root = match session_root_for_write(
             &args,
             &store,
             &namespace,
             explicit_root.as_deref(),
             registry_root.as_deref(),
         )
-        .await;
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return format!(
+                    "BLOCKED (Registry Ambiguity): task_update refuses because the task scope is ambiguous/unreadable: {e}"
+                );
+            }
+        };
         if let Some(root) = session_root {
             let denied = session_root_denied(
                 &root,
@@ -9619,9 +9796,12 @@ pub async fn handle_task_update(
         .filter(|h| h.len() > history_before)
         .and_then(|h| h.last())
         .cloned();
-    // task_update cannot change the description, and the caller almost
-    // always has it already (from the create or claim; task_get otherwise),
-    // so the echo leaves it out: it was most of the reply's size.
+    // task_update cannot change the description itself, and the caller
+    // almost always has it already (from the create or claim; task_get
+    // otherwise), so the echo leaves it out: on the worked example it was
+    // about half of the reply's size. A save can still redact a legacy
+    // stored description, so the omitted echo is not a promise the stored
+    // value is unchanged.
     let mut summary = task_summary(&id, &task.payload, false);
     if let Some(obj) = summary.as_object_mut() {
         obj.remove("description");
@@ -9708,12 +9888,11 @@ pub async fn task_get_with_delivery(
         .get("include_history")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let task = match load_task(&store, &namespace, &id).await {
-        Ok((task, _)) => task,
+    let (id, payload) = match load_task_for_read(&store, &namespace, &id).await {
+        Ok(row) => row,
         Err(e) => return e,
     };
-    let id = task.id.clone();
-    let mut summary = task_summary(&task.id, &task.payload, true);
+    let mut summary = task_summary(&id, &payload, true);
     let notes = summary
         .get("history")
         .and_then(|h| h.as_array())
@@ -9728,12 +9907,9 @@ pub async fn task_get_with_delivery(
         }
         obj.insert("history_count".to_string(), json!(notes.len()));
     }
-    let retired = gate::is_retired(&task.payload.metadata, chrono::Utc::now().timestamp());
-    label_history_row(&mut summary, &task.payload, retired);
-    let lease = claim::view_of(
-        task.payload.metadata.get("task"),
-        chrono::Utc::now().timestamp(),
-    );
+    let retired = gate::is_retired(&payload.metadata, chrono::Utc::now().timestamp());
+    label_history_row(&mut summary, &payload, retired);
+    let lease = claim::view_of(payload.metadata.get("task"), chrono::Utc::now().timestamp());
     let mut reply = json!({ "id": id, "namespace": namespace, "task": summary, "claim": lease });
     add_task_decisions(&mut reply, &store, &namespace, &id).await;
     add_related_rulings(&mut reply, &store, &namespace, &id).await;
@@ -9742,22 +9918,14 @@ pub async fn task_get_with_delivery(
         .as_ref()
         .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
     let _turn = delivered.reply_turn();
-    let keys = reply_scope
-        .as_ref()
-        .map(|rc| leave_out_delivered_rulings(&mut reply, delivered, &rc.scope));
-    let reply = encode(&reply);
+    // A stale epoch means the context was emptied, so nothing is omitted
+    // there: the rulings are sent whole and not recorded.
     if !stale_epoch {
-        if let Some((rc, keys)) = reply_scope.zip(keys) {
-            delivered.record(
-                &rc.scope,
-                Some(rc.epoch),
-                rc.request.as_deref(),
-                rc.pending,
-                &keys,
-            );
+        if let Some(rc) = reply_scope.as_ref() {
+            leave_out_and_record_rulings(&mut reply, delivered, rc);
         }
     }
-    reply
+    encode(&reply)
 }
 
 #[cfg(test)]
@@ -9815,8 +9983,22 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
 
     // Task rows only: the listing and the blocker statuses both read tasks and
     // nothing else, and listing the whole namespace grew the daemon ~100 MB per
-    // call.
-    let memories = match store.list(&namespace, None, Some("task")).await {
+    // call. The task-ledger port performs exactly that read when the store
+    // exposes one; a store without a ledger keeps the typed list.
+    let listed: Result<Vec<SearchResult>, _> = match store.task_store() {
+        Some(tasks) => tasks.list_task_rows(&namespace).await.map(|rows| {
+            rows.into_iter()
+                .map(|row| SearchResult {
+                    id: row.id,
+                    score: 0.0,
+                    payload: row.payload,
+                    evidence: None,
+                })
+                .collect()
+        }),
+        None => store.list(&namespace, None, Some("task")).await,
+    };
+    let memories = match listed {
         Ok(m) => m,
         Err(e) => {
             return format!(
@@ -9965,24 +10147,36 @@ async fn build_registry_write(
     )>,
     String,
 > {
-    let rid = crate::registry::registry_row_id(namespace);
-    let (existing_vec, mut payload, original_payload) = match store.get(namespace, &rid).await {
-        Ok(Some((v, p))) => (Some(v), p.clone(), Some(p)),
-        Ok(None) => (
-            None,
-            MemoryPayload {
-                content: format!("Domain registry for {namespace}"),
-                user_id: "system".to_string(),
-                memory_type: "domain_registry".to_string(),
-                agent_name: None,
-                location: String::new(),
-                location_lines: String::new(),
-                metadata: json!({"domain_registry": {"domains": []}}),
-            },
-            None,
-        ),
-        Err(e) => return Err(format!("ERROR: could not read the domain registry: {}", e)),
-    };
+    let (rid, existing_vec, mut payload, original_payload) =
+        match crate::registry::find_stored_registry_row(store.as_ref(), namespace).await {
+            Ok(Some((id, vector, payload))) => (id, Some(vector), payload.clone(), Some(payload)),
+            Ok(None) => (
+                crate::registry::registry_row_id(namespace),
+                None,
+                MemoryPayload {
+                    // P3(g) (review 6411890765, explicit): absent-row bootstrap
+                    // intentionally uses memory_type "fact" +
+                    // registry_content(namespace) as the canonical registry shape.
+                    // It must NOT change to "domain_registry" / change-type: that
+                    // would create a competing type identity for the same concept.
+                    // Pinned by build_registry_write_absent_uses_absent_or_inactive_head.
+                    content: crate::registry::registry_content(namespace),
+                    user_id: "system".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"domain_registry": {"domains": []}}),
+                },
+                None,
+            ),
+            Err(e) => {
+                return Err(format!(
+                    "ERROR: could not read the domain registry: {}",
+                    crate::registry::registry_error_message(namespace, &e)
+                ))
+            }
+        };
     // Merge into the existing structured entries so a v2 registry keeps its
     // parents/aliases/concept IRIs (a v1 string registry is promoted the same
     // way `registry::write_registry_locked` promotes it).
@@ -10038,10 +10232,10 @@ async fn build_registry_write(
             .await
             .map_err(|_| "Failed to generate embedding.".to_string())?
     };
-    let expected_head = if let Some(original) = original_payload {
+    let expected_head = if let Some(original) = original_payload.as_ref() {
         crate::rdf::action::ExpectedHead::RowFingerprint {
             row_id: rid.clone(),
-            expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(Some(&original), 0),
+            expected_fingerprint: crate::rdf::scenario::fingerprint_stored_row(original),
         }
     } else {
         crate::rdf::action::ExpectedHead::AbsentOrInactive {
@@ -10120,7 +10314,6 @@ pub async fn handle_task_complete(
             "ERROR: resolution 'wont_do' requires a non-empty 'reason' (or 'close_reason') explaining why the task is being dropped.".to_string(),
         );
     }
-    let link_memory_id = arg_str(&args, "link_memory_id").map(|s| s.to_string());
     let memory = args.get("memory").cloned();
 
     let mut complete_scan = Map::new();
@@ -10416,9 +10609,11 @@ pub async fn handle_task_complete(
                 // store predicate reads any non-blank value), but there is
                 // no successor id to name - record that shape once in the
                 // log instead of falling through silently.
-                if payload.metadata.get("superseded_by").is_some_and(|v| {
-                    !v.is_null() && v.as_str().map_or(true, |s| s.trim().is_empty())
-                }) {
+                if payload
+                    .metadata
+                    .get("superseded_by")
+                    .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| s.trim().is_empty()))
+                {
                     tracing::warn!(
                         "Lock 2: retired linked memory carries a non-string superseded_by; no successor to name"
                     );
@@ -10964,7 +11159,26 @@ pub async fn handle_task_complete(
     }
 
     if !edge && resolution != "wont_do" {
-        return Err(blocked_message(&id));
+        // Lock 2: the snapshot above predates this completion's own writes, so
+        // a concurrent extraction could have landed after it. Before refusing a
+        // snapshot miss, confirm the live direct extraction count through the
+        // task ledger; a store without a ledger answers 0 here and relies on the
+        // fresh snapshot below. Because that count is direct-only, a zero direct
+        // count still gets the opening gate's lineage-aware check against fresh
+        // rows before the refusal stands.
+        let extracted = match store.task_store() {
+            Some(tasks) => tasks
+                .count_extracted_memories_for_task(&namespace, &id)
+                .await
+                .map_err(|e| format!("Failed to verify extracted memories for '{}': {}", id, e))?,
+            None => 0,
+        };
+        if extracted == 0 {
+            let fresh = list_now().await?;
+            if !gate::extraction_exists(&fresh, &id, chrono::Utc::now().timestamp()) {
+                return Err(blocked_message(&id));
+            }
+        }
     }
 
     // Emit site 3. "The task gave way to the lesson" -- the same `Superseded`
@@ -11056,7 +11270,6 @@ pub async fn handle_task_complete(
         top_level.insert("related_to".to_string(), json!([id.as_str()]));
         // Secret scan
         if let Some(rejection) = scan_task_row_payload(
-            title,
             &follow_user_id,
             follow_agent.as_deref(),
             &task_meta,
@@ -11341,7 +11554,7 @@ pub async fn handle_task_complete(
             for w in &batch_writes {
                 all_known_ids.insert(w.id.as_str());
             }
-            let known = crate::store::ladybug::KnownIds::new(all_known_ids.into_iter());
+            let known = crate::store::ladybug::KnownIds::new(all_known_ids);
             let staged_ids: std::collections::BTreeSet<&str> =
                 batch_writes.iter().map(|w| w.id.as_str()).collect();
             let staged_known = crate::store::ladybug::KnownIds::new(staged_ids.iter().copied());
@@ -11421,7 +11634,7 @@ pub async fn handle_task_complete(
                 let effective_is_own = effective.as_ref().is_some_and(|candidate| {
                     candidate
                         .split_once(crate::domain::NAMESPACE_SEPARATOR)
-                        .map_or(true, |(prefix, _)| prefix.eq_ignore_ascii_case(&namespace))
+                        .is_none_or(|(prefix, _)| prefix.eq_ignore_ascii_case(&namespace))
                 });
                 if !is_staged && !effective_is_own {
                     if let Some(owner) = foreign_owner {
@@ -11846,9 +12059,8 @@ pub async fn handle_task_validate(args: Value, store: Arc<dyn VectorStore>) -> S
             );
         }
         // Enrichment state surface (F12/F14/F24), warn-first.
-        let rid = crate::registry::registry_row_id(&namespace);
-        match crate::traits::VectorStore::get(ls, &namespace, &rid).await {
-            Ok(Some((_, reg_payload))) => {
+        match crate::registry::find_stored_registry_row(ls, &namespace).await {
+            Ok(Some((_, _, reg_payload))) => {
                 let es = crate::registry::enrichment_state(&reg_payload.metadata);
                 if let Some(obj) = json.as_object_mut() {
                     obj.insert("enrichment_state".to_string(), es.clone());
@@ -11864,7 +12076,11 @@ pub async fn handle_task_validate(args: Value, store: Arc<dyn VectorStore>) -> S
             }
             Ok(None) => {}
             Err(e) => {
-                tracing::warn!("enrichment registry get failed for '{namespace}:{rid}': {e}");
+                tracing::warn!(
+                    namespace = %namespace,
+                    error = %crate::registry::registry_error_message(&namespace, &e),
+                    "task status: registry read failed"
+                );
             }
         }
     }
@@ -13312,7 +13528,7 @@ fn hook_hygiene_files(root: &std::path::Path) -> String {
                     match replace_stale_hook(
                         &pre_commit_target,
                         &pc_content,
-                        &SCAFFOLDED_PRE_COMMIT_HOOK,
+                        SCAFFOLDED_PRE_COMMIT_HOOK,
                         HookKind::PreCommit,
                     ) {
                         Ok(bak) => statuses.push(format!(
@@ -13394,7 +13610,7 @@ fn hook_hygiene_files(root: &std::path::Path) -> String {
         match replace_stale_hook(
             &target,
             &content,
-            &SCAFFOLDED_PRE_PUSH_HOOK,
+            SCAFFOLDED_PRE_PUSH_HOOK,
             HookKind::PrePush,
         ) {
             Ok(bak) => statuses.push(format!(
@@ -14575,7 +14791,6 @@ pub async fn import_beads(
     for (p, task_meta) in pending.iter().zip(assembled.iter()) {
         let Some(task_meta) = task_meta else { continue };
         if let Some(rejection) = scan_task_row_payload(
-            &p.title,
             p.created_by.as_deref().unwrap_or("unknown"),
             Some("beads-import"),
             task_meta,
@@ -14591,11 +14806,7 @@ pub async fn import_beads(
         .await
         .map_err(|e| format!("ERROR: could not initialize '{}': {}", namespace, e))?;
 
-    for ((p, allocation), task_meta) in pending
-        .iter()
-        .zip(allocations.iter())
-        .zip(assembled.into_iter())
-    {
+    for ((p, allocation), task_meta) in pending.iter().zip(allocations.iter()).zip(assembled) {
         let (Some(id), Some(task_meta)) = (allocation, task_meta) else {
             continue;
         };
@@ -18473,11 +18684,11 @@ exit 0
             .expect("ruling note");
         let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
         assert!(
-            !ids.iter().any(|id| *id == empty_id.as_str()),
+            !ids.contains(&empty_id.as_str()),
             "empty row must not be named: {ids:?}"
         );
         assert!(
-            !ids.iter().any(|id| *id == private_id.as_str()),
+            !ids.contains(&private_id.as_str()),
             "private row must not be named: {ids:?}"
         );
     }
@@ -19031,6 +19242,13 @@ exit 0
             self.inner.checkpoint().await
         }
 
+        async fn list_marked_registry_rows(
+            &self,
+            namespace: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list_marked_registry_rows(namespace, limit).await
+        }
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
@@ -19195,8 +19413,9 @@ exit 0
         assert_eq!(parsed.get("graph_lookup_nudge"), Some(&Value::Null));
     }
 
-    /// The update reply's task leaves out the description (the caller has
-    /// it, and an update cannot change it) and keeps every other field.
+    /// The update reply's task leaves out the description (the caller almost
+    /// always has it, and an update cannot change it) and keeps every other
+    /// summary field; a rename and a note-only update keep that shape.
     #[tokio::test]
     async fn task_update_reply_leaves_out_the_description() {
         let store = store_with_namespace("MyProj").await;
@@ -19231,6 +19450,33 @@ exit 0
         let task = parsed["task"].as_object().expect("task object");
         assert!(!task.contains_key("description"), "{reply}");
         assert!(!reply.contains("a long description"), "{reply}");
+        // Every other summary field is pinned by name: dropping or renaming
+        // any one of them (notably `updated_at`, rewritten on every update)
+        // fails here instead of slipping through unasserted.
+        let expected: std::collections::BTreeSet<&str> = [
+            "id",
+            "title",
+            "status",
+            "priority",
+            "task_type",
+            "assignee",
+            "session_id",
+            "session_token",
+            "branch",
+            "worktree",
+            "labels",
+            "blocked_by",
+            "resolution",
+            "close_reason",
+            "created_at",
+            "updated_at",
+            "history_count",
+        ]
+        .into_iter()
+        .collect();
+        let actual: std::collections::BTreeSet<&str> = task.keys().map(String::as_str).collect();
+        assert_eq!(actual, expected, "{reply}");
+        assert_eq!(task["id"], json!(id));
         assert_eq!(task["title"], "the work");
         assert_eq!(task["status"], "in_progress");
         assert_eq!(task["labels"], json!(["burn"]));
@@ -19238,6 +19484,50 @@ exit 0
         assert!(task.contains_key("blocked_by"), "{reply}");
         assert_eq!(task["assignee"], "agent");
         assert!(task.contains_key("history_count"), "{reply}");
+
+        // The rename shape: title refreshed, description still absent, same id.
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "title": "renamed work",
+                "session_id": "ses_a",
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let renamed: Value = serde_json::from_str(&reply).expect(&reply);
+        let renamed_task = renamed["task"].as_object().expect("task object");
+        assert!(!renamed_task.contains_key("description"), "{reply}");
+        assert_eq!(renamed_task["title"], "renamed work");
+        assert_eq!(renamed_task["id"], json!(id));
+        let history_after_rename = renamed_task["history_count"]
+            .as_u64()
+            .expect("history_count");
+
+        // The note-only shape: title kept, description still absent, one more
+        // history entry.
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "note": "a second note",
+                "session_id": "ses_a",
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let noted: Value = serde_json::from_str(&reply).expect(&reply);
+        let noted_task = noted["task"].as_object().expect("task object");
+        assert!(!noted_task.contains_key("description"), "{reply}");
+        assert_eq!(noted_task["title"], "renamed work");
+        assert_eq!(
+            noted_task["history_count"].as_u64().expect("history_count"),
+            history_after_rename + 1,
+            "{reply}"
+        );
     }
 
     #[tokio::test]
@@ -19699,7 +19989,955 @@ exit 0
         });
     }
 
+    #[derive(Clone)]
+    struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    struct LogWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            LogWriter(self.0.clone())
+        }
+    }
+    fn capture_logs() -> (LogBuf, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        (LogBuf(buf.clone()), buf)
+    }
+
+    #[test]
+    fn receipt_ledger_root_registry_row_patterns_p2_5() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _env = crate::daemon::project_root_env_test_lock();
+        let daemon_root =
+            std::env::temp_dir().join(format!("ns-rlr-daemon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&daemon_root);
+        std::fs::create_dir_all(daemon_root.join(".git")).unwrap();
+        let _root = crate::rebac::tests::EnvGuard::set(
+            "NEUROSTRATA_PROJECT_ROOT",
+            &daemon_root.to_string_lossy(),
+        );
+        rt.block_on(receipt_ledger_root_registry_row_patterns_p2_5_body(
+            &daemon_root,
+        ));
+        let _ = std::fs::remove_dir_all(&daemon_root);
+    }
+
+    async fn receipt_ledger_root_registry_row_patterns_p2_5_body(daemon_root: &std::path::Path) {
+        fn mkroot(name: &str) -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!("ns-rlr-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            dir
+        }
+        // canonical-unmarked
+        let store = store_with_namespace("RLR_CANON").await;
+        let root = mkroot("canon");
+        let cid = crate::registry::registry_row_id("RLR_CANON");
+        let canon = crate::traits::MemoryPayload {
+            content: crate::registry::registry_content("RLR_CANON"),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":root.to_string_lossy()}),
+        };
+        store
+            .upsert("RLR_CANON", &cid, vec![0.0; 4], canon)
+            .await
+            .unwrap();
+        let got = receipt_ledger_root(None, &store, "RLR_CANON").await;
+        assert_eq!(got, Some(root));
+
+        // relocated-marked
+        let store = store_with_namespace("RLR_RELOC").await;
+        let root = mkroot("reloc");
+        let relocated = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "domain_registry".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":root.to_string_lossy()}),
+        };
+        store
+            .upsert("RLR_RELOC", "relocated-reg", vec![0.0; 4], relocated)
+            .await
+            .unwrap();
+        let got = receipt_ledger_root(None, &store, "RLR_RELOC").await;
+        assert_eq!(got, Some(root));
+
+        // inactive canonical: no active authority, so the daemon root is used
+        let store = store_with_namespace("RLR_INACTIVE").await;
+        let root = mkroot("inactive");
+        let cid = crate::registry::registry_row_id("RLR_INACTIVE");
+        let canon = crate::traits::MemoryPayload {
+            content: crate::registry::registry_content("RLR_INACTIVE"),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":root.to_string_lossy(),"archived":true}),
+        };
+        store
+            .upsert("RLR_INACTIVE", &cid, vec![0.0; 4], canon)
+            .await
+            .unwrap();
+        let got = receipt_ledger_root(None, &store, "RLR_INACTIVE").await;
+        assert_eq!(got, Some(daemon_root.to_path_buf()));
+
+        // ambiguous => warning, fallback/no panic
+        let store = store_with_namespace("RLR_AMBIG").await;
+        let p = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        };
+        store
+            .upsert("RLR_AMBIG", "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store
+            .upsert("RLR_AMBIG", "a-row", vec![0.0; 4], p)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        let _got = receipt_ledger_root(None, &store, "RLR_AMBIG").await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("z-row,a-row"), "{logs}");
+    }
+
     #[tokio::test]
+    async fn receipt_ledger_root_ambiguous_registry_falls_back_without_panic() {
+        let store = store_with_namespace("RLR").await;
+        let p = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        };
+        let store2: Arc<dyn VectorStore> = store.clone();
+        store2
+            .upsert("RLR", "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store2
+            .upsert("RLR", "a-row", vec![0.0; 4], p)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        let _got = receipt_ledger_root(None, &store, "RLR").await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("z-row,a-row"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn clear_finished_task_from_session_file_registry_row_patterns_p2_5() {
+        // canonical-unmarked (stored selector returns canonical row)
+        let store = store_with_namespace("CLR_CANON").await;
+        let cid = crate::registry::registry_row_id("CLR_CANON");
+        let canon = crate::traits::MemoryPayload {
+            content: crate::registry::registry_content("CLR_CANON"),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":"/tmp/clr-canon"}),
+        };
+        store
+            .upsert("CLR_CANON", &cid, vec![0.0; 4], canon)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        clear_finished_task_from_session_file(&store, "CLR_CANON", "t1", &[]).await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(!logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("registry read failed"), "{logs}");
+
+        // relocated-marked
+        let store = store_with_namespace("CLR_RELOC").await;
+        let relocated = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "domain_registry".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":"/tmp/clr-reloc"}),
+        };
+        store
+            .upsert("CLR_RELOC", "relocated-reg", vec![0.0; 4], relocated)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        clear_finished_task_from_session_file(&store, "CLR_RELOC", "t1", &[]).await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(!logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("registry read failed"), "{logs}");
+
+        // inactive canonical (stored selector still returns canonical row; no warning/panic)
+        let store = store_with_namespace("CLR_INACTIVE").await;
+        let cid = crate::registry::registry_row_id("CLR_INACTIVE");
+        let canon = crate::traits::MemoryPayload {
+            content: crate::registry::registry_content("CLR_INACTIVE"),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":"/tmp/clr-inactive","archived":true}),
+        };
+        store
+            .upsert("CLR_INACTIVE", &cid, vec![0.0; 4], canon)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        clear_finished_task_from_session_file(&store, "CLR_INACTIVE", "t1", &[]).await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(!logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("registry read failed"), "{logs}");
+
+        // ambiguous => classified warning, no panic, no raw ids
+        let store = store_with_namespace("CLR_AMBIG").await;
+        let p = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        };
+        store
+            .upsert("CLR_AMBIG", "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store
+            .upsert("CLR_AMBIG", "a-row", vec![0.0; 4], p)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        clear_finished_task_from_session_file(&store, "CLR_AMBIG", "t1", &[]).await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("z-row,a-row"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn clear_finished_task_from_session_file_ambiguous_registry_warns() {
+        let store = store_with_namespace("CLR").await;
+        let p = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        };
+        let store2: Arc<dyn VectorStore> = store.clone();
+        store2
+            .upsert("CLR", "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store2
+            .upsert("CLR", "a-row", vec![0.0; 4], p)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        clear_finished_task_from_session_file(&store, "CLR", "t1", &[]).await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("z-row,a-row"), "{logs}");
+    }
+
+    #[test]
+    fn record_graph_query_registry_row_patterns_p2_5() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _env = crate::daemon::project_root_env_test_lock();
+        let daemon_root =
+            std::env::temp_dir().join(format!("ns-rgq-daemon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&daemon_root);
+        std::fs::create_dir_all(daemon_root.join(".git")).unwrap();
+        let _root = crate::rebac::tests::EnvGuard::set(
+            "NEUROSTRATA_PROJECT_ROOT",
+            &daemon_root.to_string_lossy(),
+        );
+        rt.block_on(record_graph_query_registry_row_patterns_p2_5_body(
+            &daemon_root,
+        ));
+        let _ = std::fs::remove_dir_all(&daemon_root);
+    }
+
+    async fn record_graph_query_registry_row_patterns_p2_5_body(daemon_root: &std::path::Path) {
+        // canonical-unmarked
+        let store = store_with_namespace("RGQ_CANON").await;
+        let cid = crate::registry::registry_row_id("RGQ_CANON");
+        let canon = crate::traits::MemoryPayload {
+            content: crate::registry::registry_content("RGQ_CANON"),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":"/tmp/rgq-canon"}),
+        };
+        store
+            .upsert("RGQ_CANON", &cid, vec![0.0; 4], canon)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        record_graph_query_with_root(
+            &store,
+            "RGQ_CANON",
+            "neurostrata_memories_for_file",
+            "src/main.rs",
+            None,
+        )
+        .await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(!logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("registry read failed"), "{logs}");
+
+        // relocated-marked
+        let store = store_with_namespace("RGQ_RELOC").await;
+        let relocated = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "domain_registry".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":"/tmp/rgq-reloc"}),
+        };
+        store
+            .upsert("RGQ_RELOC", "relocated-reg", vec![0.0; 4], relocated)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        record_graph_query_with_root(
+            &store,
+            "RGQ_RELOC",
+            "neurostrata_memories_for_file",
+            "src/main.rs",
+            None,
+        )
+        .await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(!logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("registry read failed"), "{logs}");
+
+        // inactive canonical: no active authority, so the daemon root is used
+        let store = store_with_namespace("RGQ_INACTIVE").await;
+        let inactive_root =
+            std::env::temp_dir().join(format!("ns-rgq-inactive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&inactive_root);
+        std::fs::create_dir_all(&inactive_root).unwrap();
+        let cid = crate::registry::registry_row_id("RGQ_INACTIVE");
+        let canon = crate::traits::MemoryPayload {
+            content: crate::registry::registry_content("RGQ_INACTIVE"),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":inactive_root.to_string_lossy(),"archived":true}),
+        };
+        store
+            .upsert("RGQ_INACTIVE", &cid, vec![0.0; 4], canon)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        record_graph_query_with_root(
+            &store,
+            "RGQ_INACTIVE",
+            "neurostrata_memories_for_file",
+            "src/main.rs",
+            None,
+        )
+        .await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(!logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("registry read failed"), "{logs}");
+        assert!(
+            daemon_root
+                .join(".NeuroStrata/session_queries.json")
+                .exists(),
+            "the daemon root receives the lookup"
+        );
+        assert!(
+            !inactive_root
+                .join(".NeuroStrata/session_queries.json")
+                .exists(),
+            "an inactive canonical row must not supply the ledger root"
+        );
+        let _ = std::fs::remove_dir_all(&inactive_root);
+
+        // ambiguous
+        let store = store_with_namespace("RGQ_AMBIG").await;
+        let p = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        };
+        store
+            .upsert("RGQ_AMBIG", "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store
+            .upsert("RGQ_AMBIG", "a-row", vec![0.0; 4], p)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        record_graph_query_with_root(
+            &store,
+            "RGQ_AMBIG",
+            "neurostrata_memories_for_file",
+            "src/main.rs",
+            None,
+        )
+        .await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("z-row,a-row"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn record_graph_query_ambiguous_registry_warns() {
+        let store = store_with_namespace("RGQ").await;
+        let p = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        };
+        let store2: Arc<dyn VectorStore> = store.clone();
+        store2
+            .upsert("RGQ", "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store2
+            .upsert("RGQ", "a-row", vec![0.0; 4], p)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        record_graph_query_with_root(
+            &store,
+            "RGQ",
+            "neurostrata_memories_for_file",
+            "src/main.rs",
+            None,
+        )
+        .await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+        assert!(!logs.contains("z-row,a-row"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn task_validate_registry_row_patterns_p2_5() {
+        async fn run(ns: &str, store: Arc<dyn VectorStore>) -> (String, String) {
+            let (mk, buf) = capture_logs();
+            let sub = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(mk)
+                .finish();
+            let _g = tracing::subscriber::set_default(sub);
+            let out = handle_task_validate(serde_json::json!({"namespace":ns}), store).await;
+            drop(_g);
+            let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+            (out, logs)
+        }
+        // canonical-unmarked
+        let store = store_with_namespace("TV_CANON").await;
+        let cid = crate::registry::registry_row_id("TV_CANON");
+        let canon = crate::traits::MemoryPayload {
+            content: crate::registry::registry_content("TV_CANON"),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":"/tmp/tv-canon"}),
+        };
+        store
+            .upsert("TV_CANON", &cid, vec![0.0; 4], canon)
+            .await
+            .unwrap();
+        let (out, logs) = run("TV_CANON", store.clone() as Arc<dyn VectorStore>).await;
+        assert!(out.contains("\"ok\"") || out.contains("ok"), "{out}");
+        assert!(!logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+
+        // relocated-marked
+        let store = store_with_namespace("TV_RELOC").await;
+        let relocated = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "domain_registry".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":"/tmp/tv-reloc"}),
+        };
+        store
+            .upsert("TV_RELOC", "relocated-reg", vec![0.0; 4], relocated)
+            .await
+            .unwrap();
+        let (out, logs) = run("TV_RELOC", store.clone() as Arc<dyn VectorStore>).await;
+        assert!(out.contains("\"ok\"") || out.contains("ok"), "{out}");
+        assert!(!logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+
+        // inactive canonical (stored selector returns canonical)
+        let store = store_with_namespace("TV_INACTIVE").await;
+        let cid = crate::registry::registry_row_id("TV_INACTIVE");
+        let canon = crate::traits::MemoryPayload {
+            content: crate::registry::registry_content("TV_INACTIVE"),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":"/tmp/tv-inactive","archived":true}),
+        };
+        store
+            .upsert("TV_INACTIVE", &cid, vec![0.0; 4], canon)
+            .await
+            .unwrap();
+        let (out, logs) = run("TV_INACTIVE", store.clone() as Arc<dyn VectorStore>).await;
+        assert!(out.contains("\"ok\"") || out.contains("ok"), "{out}");
+        assert!(!logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
+
+        // ambiguous
+        let store = store_with_namespace("TV_AMBIG").await;
+        let p = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        };
+        store
+            .upsert("TV_AMBIG", "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store
+            .upsert("TV_AMBIG", "a-row", vec![0.0; 4], p)
+            .await
+            .unwrap();
+        let (out, logs) = run("TV_AMBIG", store.clone() as Arc<dyn VectorStore>).await;
+        assert!(out.contains("\"ok\"") || out.contains("ok"), "{out}");
+        assert!(
+            logs.contains("AMBIGUOUS_REGISTRY_ROWS") || logs.contains("registry read failed"),
+            "{logs}"
+        );
+        assert!(!logs.contains("z-row,a-row"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn task_validate_ambiguous_registry_warns_no_panic_p2_5_11826() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(tmp.path().join("db"), 4).unwrap(),
+        );
+        store.init("TV").await.unwrap();
+        let p = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]}}),
+        };
+        store
+            .as_ref()
+            .upsert("TV", "z-row", vec![0.0; 4], p.clone())
+            .await
+            .unwrap();
+        store
+            .as_ref()
+            .upsert("TV", "a-row", vec![0.0; 4], p)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        let out = handle_task_validate(
+            serde_json::json!({"namespace":"TV"}),
+            store.clone() as Arc<dyn VectorStore>,
+        )
+        .await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(out.contains("\"ok\"") || out.contains("ok"), "{out}");
+        assert!(
+            logs.contains("AMBIGUOUS_REGISTRY_ROWS") || logs.contains("registry read failed"),
+            "{logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_project_root_prefers_active_row_and_rejects_inactive_canonical() {
+        // active canonical readable
+        let store = store_with_namespace("P1").await;
+        let rid = crate::registry::registry_row_id("P1");
+        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+        store
+            .upsert(
+                "P1",
+                &rid,
+                reg_vec,
+                MemoryPayload {
+                    content: crate::registry::registry_content("P1"),
+                    user_id: "u".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"domain_registry":{"version":2,"domains":["a"]},"project_root": "/tmp/p1"}),
+                },
+            )
+            .await
+            .unwrap();
+        let got = registry_project_root(&store, "P1").await.unwrap();
+        assert_eq!(got, Some(std::path::PathBuf::from("/tmp/p1")));
+
+        // inactive canonical must not win over active relocated marked row (P2-1)
+        let store = store_with_namespace("P2").await;
+        let rid = crate::registry::registry_row_id("P2");
+        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+        store
+            .upsert(
+                "P2",
+                &rid,
+                reg_vec.clone(),
+                MemoryPayload {
+                    content: crate::registry::registry_content("P2"),
+                    user_id: "u".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"domain_registry":{"version":2,"domains":["a"]},"project_root": "/tmp/archived","archived": true}),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                "P2",
+                "relocated-reg",
+                reg_vec,
+                MemoryPayload {
+                    content: "custom".to_string(),
+                    user_id: "u".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({
+                        "domain_registry": {"version":2,"domains":["b"]},
+                        "project_root": "/tmp/p2-active"
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let got = registry_project_root(&store, "P2").await.unwrap();
+        assert_eq!(got, Some(std::path::PathBuf::from("/tmp/p2-active")));
+
+        // inactive canonical alone yields no authoritative scope root
+        let store = store_with_namespace("P3").await;
+        let rid = crate::registry::registry_row_id("P3");
+        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+        store
+            .upsert(
+                "P3",
+                &rid,
+                reg_vec,
+                MemoryPayload {
+                    content: crate::registry::registry_content("P3"),
+                    user_id: "u".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"domain_registry":{"version":2,"domains":["a"]},"project_root": "/tmp/archived-only","archived": true}),
+                },
+            )
+            .await
+            .unwrap();
+        let got = registry_project_root(&store, "P3").await.unwrap();
+        assert_eq!(got, None);
+    }
+
+    #[tokio::test]
+    async fn resolve_task_scope_uses_active_canonical_registry_root() {
+        let git_root = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-b", "feature/canonical-root"])
+            .current_dir(git_root.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let store = store_with_namespace("Pscope").await;
+        let rid = crate::registry::registry_row_id("Pscope");
+        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+        store
+            .upsert(
+                "Pscope",
+                &rid,
+                reg_vec,
+                MemoryPayload {
+                    content: crate::registry::registry_content("Pscope"),
+                    user_id: "u".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({
+                        "domain_registry": {"version":2,"domains":["a"]},
+                        "project_root": git_root.path().to_string_lossy().to_string()
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let (root, scope) = resolve_task_scope(&json!({}), &store, "Pscope")
+            .await
+            .unwrap();
+        assert_eq!(root, git_root.path());
+        assert_eq!(scope.branch.as_deref(), Some("feature/canonical-root"));
+    }
+
+    #[tokio::test]
+    async fn build_registry_write_preserves_inactive_canonical_row_and_uses_stored_fingerprint() {
+        let store = store_with_namespace("P3").await;
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let rid = crate::registry::registry_row_id("P3");
+        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+        let original = MemoryPayload {
+            content: "registry".to_string(),
+            user_id: "keeper".to_string(),
+            memory_type: "structural".to_string(),
+            agent_name: Some("agent-x".to_string()),
+            location: "loc".to_string(),
+            location_lines: "1-2".to_string(),
+            metadata: json!({
+                "project_root": "/tmp/p3",
+                "archived": true,
+                "valid_to": "2099-01-01T00:00:00Z",
+                "superseded_by": "newer",
+                "doctor_state": {"ok": true},
+                "custom": "keep"
+            }),
+        };
+        store
+            .upsert("P3", &rid, reg_vec, original.clone())
+            .await
+            .unwrap();
+        let stored_original = store
+            .get("P3", &rid)
+            .await
+            .unwrap()
+            .expect("stored original row")
+            .1;
+        let out = build_registry_write(&store, &emb, "P3", &["alpha".to_string()])
+            .await
+            .unwrap()
+            .unwrap();
+        let (out_id, _vec, payload, head) = out;
+        assert_eq!(out_id, rid);
+        assert_eq!(payload.user_id, "keeper");
+        assert_eq!(payload.memory_type, "structural");
+        assert_eq!(payload.agent_name.as_deref(), Some("agent-x"));
+        assert_eq!(payload.location, "loc");
+        assert_eq!(payload.location_lines, "1-2");
+        assert_eq!(payload.metadata["project_root"], json!("/tmp/p3"));
+        assert_eq!(payload.metadata["archived"], json!(true));
+        assert_eq!(payload.metadata["valid_to"], json!("2099-01-01T00:00:00Z"));
+        assert_eq!(payload.metadata["superseded_by"], json!("newer"));
+        assert_eq!(payload.metadata["doctor_state"], json!({"ok": true}));
+        assert_eq!(payload.metadata["custom"], json!("keep"));
+        let domains = crate::registry::registry_domains(&payload.metadata);
+        assert!(domains.iter().any(|d| d == "alpha"));
+        match head {
+            crate::rdf::action::ExpectedHead::RowFingerprint {
+                row_id,
+                expected_fingerprint,
+            } => {
+                assert_eq!(row_id, rid);
+                assert_eq!(
+                    expected_fingerprint,
+                    crate::rdf::scenario::fingerprint_stored_row(&stored_original)
+                );
+            }
+            other => panic!("expected stored fingerprint head, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn build_registry_write_absent_uses_absent_or_inactive_head() {
+        let store = store_with_namespace("P4").await;
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let rid = crate::registry::registry_row_id("P4");
+        let out = build_registry_write(&store, &emb, "P4", &["beta".to_string()])
+            .await
+            .unwrap()
+            .unwrap();
+        let (out_id, _vec, payload, head) = out;
+        assert_eq!(out_id, rid);
+        assert_eq!(payload.memory_type, "fact");
+        assert_eq!(
+            crate::registry::registry_domains(&payload.metadata),
+            vec!["beta".to_string()]
+        );
+        assert_eq!(payload.metadata["domain_registry"]["version"], json!(2));
+        assert_eq!(
+            payload.metadata["domain_registry"]["domains"],
+            json!([{
+                "slug": "beta",
+                "parent": null,
+                "aliases": [],
+                "concept_iri": null
+            }])
+        );
+        match head {
+            crate::rdf::action::ExpectedHead::AbsentOrInactive { row_id } => {
+                assert_eq!(row_id, rid)
+            }
+            other => panic!("expected absent head, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn claim_resolves_scope_from_registry_project_root_and_explicit_worktree() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let non_git = tempfile::tempdir().unwrap();
@@ -19723,13 +20961,14 @@ exit 0
                 &rid,
                 reg_vec,
                 MemoryPayload {
-                    content: "registry".to_string(),
+                    content: crate::registry::registry_content("MyProj"),
                     user_id: "kenton".to_string(),
                     memory_type: "structural".to_string(),
                     agent_name: None,
                     location: String::new(),
                     location_lines: String::new(),
                     metadata: json!({
+                        "domain_registry": {"version": 1, "domains": []},
                         "project_root": git_wt.path().to_string_lossy().to_string()
                     }),
                 },
@@ -19784,6 +21023,9 @@ exit 0
     /// session's folder as `worktree`, and the claim keeps the linked
     /// worktree's branch and worktree.
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn claim_from_a_linked_worktree_of_a_marked_namespace_keeps_its_scope_with_worktree() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let tmp = tempfile::tempdir().unwrap();
@@ -19825,13 +21067,16 @@ exit 0
                 &rid,
                 reg_vec,
                 MemoryPayload {
-                    content: "registry".to_string(),
+                    content: crate::registry::registry_content("MyProj"),
                     user_id: "kenton".to_string(),
                     memory_type: "structural".to_string(),
                     agent_name: None,
                     location: String::new(),
                     location_lines: String::new(),
-                    metadata: json!({ "project_root": main.to_string_lossy().to_string() }),
+                    metadata: json!({
+                        "domain_registry": {"version": 1, "domains": []},
+                        "project_root": main.to_string_lossy().to_string()
+                    }),
                 },
             )
             .await
@@ -19890,6 +21135,9 @@ exit 0
     }
 
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn claim_from_linked_worktree_keeps_worktree_scope() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let tmp = tempfile::tempdir().unwrap();
@@ -20088,7 +21336,7 @@ exit 0
             "example-project",
             &[],
             None,
-            &[home.clone()],
+            std::slice::from_ref(&home),
         );
         assert!(!scratch.join(".NeuroStrata/active_session.json").exists());
     }
@@ -20119,6 +21367,9 @@ exit 0
     }
 
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn ledger_hint_walk_keeps_ancestor_neurostrata_except_home() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let (_tmp, home, top, nowhere) = home_test_layout();
@@ -20146,6 +21397,9 @@ exit 0
     }
 
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn ledger_hint_under_home_writes_nothing() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let (_tmp, home, top, nowhere) = home_test_layout();
@@ -20187,6 +21441,9 @@ exit 0
     }
 
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn daemon_root_walk_skips_home_but_keeps_ancestor_neurostrata() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let (_tmp, home, top, nowhere) = home_test_layout();
@@ -20217,6 +21474,9 @@ exit 0
     }
 
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn receipt_ledger_root_never_answers_home() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let (_tmp, home, top, nowhere) = home_test_layout();
@@ -20273,6 +21533,9 @@ exit 0
     /// resolution must stop there instead of landing in another project's
     /// ledger through the registry or daemon-root fallbacks.
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn receipt_root_stops_at_a_non_git_home_hint() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let (_tmp, home, top, nowhere) = home_test_layout();
@@ -20298,6 +21561,9 @@ exit 0
     }
 
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn claim_from_home_keeps_its_worktree_stamp() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let (_tmp, home, _top, nowhere) = home_test_layout();
@@ -20334,6 +21600,9 @@ exit 0
     }
 
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn claim_writes_active_session_to_explicit_cwd_not_registry_root() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let dir_a = tempfile::tempdir().unwrap();
@@ -20350,13 +21619,14 @@ exit 0
                 &rid,
                 reg_vec,
                 MemoryPayload {
-                    content: "registry".to_string(),
+                    content: crate::registry::registry_content("MyProj"),
                     user_id: "kenton".to_string(),
                     memory_type: "structural".to_string(),
                     agent_name: None,
                     location: String::new(),
                     location_lines: String::new(),
                     metadata: json!({
+                        "domain_registry": {"version": 1, "domains": []},
                         "project_root": dir_a.path().to_string_lossy().to_string()
                     }),
                 },
@@ -20622,6 +21892,9 @@ exit 0
     /// redacted too: the bootstrap description, a note staged by an action,
     /// and the rename note that quotes a title stored before redaction.
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn every_task_write_path_stores_text_redacted() {
         // Bootstrap checks project_root against NEUROSTRATA_PROJECT_ROOT when
         // it is set; sibling tests set it under this lock.
@@ -21762,6 +23035,518 @@ exit 0
         assert_eq!(ruling_notes(&again), [SLOW_CI_RULING], "{again}");
     }
 
+    /// A related ruling is sent once per context on the claim surface too: the
+    /// repeat claim omits it with an exact marker (note not resent), a ruling
+    /// tied after the first claim is still sent, stateless/subagent/no-session
+    /// callers get everything, and a compaction resets the context.
+    #[tokio::test]
+    async fn claim_sends_a_related_ruling_once_per_context() {
+        let store = store_with_namespace("MyProj").await;
+        let a = create_related_task(&store, "ruling source", json!({ "labels": ["y"] })).await;
+        let b = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        let mut whole_tasks = Vec::new();
+        for title in ["whole 1", "whole 2", "whole 3", "whole 4"] {
+            whole_tasks.push(create_related_task(&store, title, json!({ "labels": ["y"] })).await);
+        }
+        add_dated_note(&store, &a, SLOW_CI_RULING, 1).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let scope = crate::context::delivered::SessionScope::new("MyProj", "s1", None);
+        ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Startup);
+        let claim = |id: String, extra: Value| {
+            let (store, ledger) = (store.clone(), ledger.clone());
+            async move {
+                let mut args = json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b" });
+                args.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                let reply = task_claim_with_delivery(args, store, &ledger).await;
+                serde_json::from_str::<Value>(&reply)
+                    .unwrap_or_else(|_| panic!("not JSON: {reply}"))
+            }
+        };
+
+        // No session: the claim is refused before any delivery, so nothing is
+        // recorded for the ruling either.
+        let refused = task_claim_with_delivery(
+            json!({ "namespace": "MyProj", "id": whole_tasks[0].clone(), "assignee": "agent-b" }),
+            store.clone(),
+            &ledger,
+        )
+        .await;
+        assert!(refused.contains("'session_id' is required"), "{refused}");
+
+        // A stateless caller and a subagent get everything every time, and
+        // record nothing.
+        for (id, whole) in whole_tasks.into_iter().zip([
+            json!({ "session_id": "s1", "stateless": true }),
+            json!({ "session_id": "s1", "stateless": true }),
+            json!({ "session_id": "s1", "agent_id": "sub-1" }),
+            json!({ "session_id": "s1", "agent_id": "sub-1" }),
+        ]) {
+            let reply = claim(id, whole).await;
+            assert_eq!(ruling_notes(&reply), [SLOW_CI_RULING], "{reply}");
+            assert!(
+                reply.get("related_rulings_already_delivered").is_none(),
+                "{reply}"
+            );
+            let at = reply["related_rulings"][0]["at"].as_str().unwrap();
+            let id = crate::context::delivered::delivery_key(
+                &format!("ruling:{}@{at}", a),
+                SLOW_CI_RULING,
+            );
+            let key = crate::context::delivered::delivery_key(&id, SLOW_CI_RULING);
+            assert!(
+                !ledger.is_delivered(&scope, &key),
+                "stateless/subagent claim must record nothing: {reply}"
+            );
+        }
+
+        let main = json!({ "session_id": "s1" });
+        let first = claim(b.clone(), main.clone()).await;
+        assert_eq!(ruling_notes(&first), [SLOW_CI_RULING], "{first}");
+        assert_eq!(
+            first["related_rulings"][0]["title"],
+            json!("ruling source"),
+            "{first}"
+        );
+        // The key this reply recorded is the nested delivery key (the item id
+        // is itself a delivery key), so the stateless check above is real.
+        let at = first["related_rulings"][0]["at"].as_str().unwrap();
+        let id =
+            crate::context::delivered::delivery_key(&format!("ruling:{}@{at}", a), SLOW_CI_RULING);
+        let key = crate::context::delivered::delivery_key(&id, SLOW_CI_RULING);
+        assert!(ledger.is_delivered(&scope, &key), "{first}");
+
+        // Repeat claim in the same context: omitted, not resent, exact marker.
+        let again = claim(b.clone(), main.clone()).await;
+        assert!(
+            ruling_notes(&again).is_empty(),
+            "ruling must not be resent: {again}"
+        );
+        let held = &again["related_rulings_already_delivered"];
+        assert_eq!(held[0]["task_id"], json!(a), "{again}");
+        assert_eq!(held[0]["title"], json!("ruling source"), "{again}");
+        assert_eq!(held[0]["task_status"], json!("open"), "{again}");
+        assert!(held[0]["at"].is_string(), "{again}");
+        assert!(
+            held[0].get("note").is_none(),
+            "note must not be resent: {again}"
+        );
+        let note = again["related_rulings_already_delivered_note"].as_str();
+        assert!(note.unwrap().contains("include_history: true"), "{again}");
+
+        // A ruling tied to the task after the first claim is new to the
+        // context, so it is still sent while the old one stays omitted.
+        add_dated_note(&store, &a, "Owner: decided to keep the old wire format", 0).await;
+        let tied = claim(b.clone(), main.clone()).await;
+        assert_eq!(
+            ruling_notes(&tied),
+            ["Owner: decided to keep the old wire format"],
+            "{tied}"
+        );
+        assert_eq!(
+            tied["related_rulings_already_delivered"][0]["task_id"],
+            json!(a),
+            "{tied}"
+        );
+
+        // The claim's delivery was recorded: a later task_get in the same
+        // context also omits them instead of resending them.
+        let read: Value = serde_json::from_str(
+            &task_get_with_delivery(
+                json!({ "id": b, "namespace": "MyProj", "session_id": "s1" }),
+                store.clone(),
+                &ledger,
+            )
+            .await,
+        )
+        .unwrap();
+        assert!(
+            ruling_notes(&read).is_empty(),
+            "claim already sent them: {read}"
+        );
+        assert_eq!(
+            read["related_rulings_already_delivered"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2,
+            "{read}"
+        );
+
+        // Compaction empties the context: both rulings are sent again.
+        ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Compact);
+        let after_compact = claim(b, main).await;
+        assert_eq!(ruling_notes(&after_compact).len(), 2, "{after_compact}");
+        assert!(
+            after_compact
+                .get("related_rulings_already_delivered")
+                .is_none(),
+            "{after_compact}"
+        );
+    }
+
+    /// A clear/compact after the ruling plan but before the final epoch recheck
+    /// must restore the rulings whole: the new context never received them.
+    #[tokio::test]
+    async fn claim_restores_rulings_when_epoch_changes_before_finalize() {
+        let store = store_with_namespace("MyProj").await;
+        let a = create_related_task(&store, "ruling source", json!({ "labels": ["y"] })).await;
+        let b = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        add_dated_note(&store, &a, SLOW_CI_RULING, 1).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let scope = crate::context::delivered::SessionScope::new("MyProj", "s1", None);
+        ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Startup);
+        let claim = |store: Arc<dyn VectorStore>,
+                     ledger: crate::context::delivered::DeliveredLedger| {
+            let b = b.clone();
+            async move {
+                let reply = task_claim_with_delivery(
+                    json!({ "namespace": "MyProj", "id": b, "assignee": "agent-b", "session_id": "s1" }),
+                    store,
+                    &ledger,
+                )
+                .await;
+                serde_json::from_str::<Value>(&reply)
+                    .unwrap_or_else(|_| panic!("not JSON: {reply}"))
+            }
+        };
+
+        // Prime: a first claim sends and records the ruling.
+        let first = claim(store.clone(), ledger.clone()).await;
+        assert_eq!(ruling_notes(&first), [SLOW_CI_RULING], "{first}");
+
+        // Release the task so the next claim is a real (fresh) claim, not the
+        // idempotent repeat branch.
+        {
+            let (mut task, vector) = load_task(&store, "MyProj", &b).await.unwrap();
+            let obj = task_obj_mut(&mut task.payload);
+            obj.insert("status".to_string(), json!("open"));
+            obj.remove("assignee");
+            obj.remove("claimed_at");
+            obj.remove("claimed_by_session");
+            obj.remove("claim");
+            save_task(&store, "MyProj", &b, vector, task.payload)
+                .await
+                .unwrap();
+        }
+
+        // The fresh claim would omit the ruling; a compact after planning
+        // empties the context, so it must be restored whole and not recorded.
+        let hook_ledger = ledger.clone();
+        let hook_scope = scope.clone();
+        set_task_delivery_after_plan_hook(move || {
+            hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
+        });
+        let stale = claim(store.clone(), ledger.clone()).await;
+        assert_eq!(
+            ruling_notes(&stale),
+            [SLOW_CI_RULING],
+            "rulings restored on a stale epoch: {stale}"
+        );
+        assert!(
+            stale.get("related_rulings_already_delivered").is_none(),
+            "{stale}"
+        );
+
+        // Nothing was recorded in the new epoch: the next claim sends it again.
+        let fresh = claim(store.clone(), ledger.clone()).await;
+        assert_eq!(ruling_notes(&fresh), [SLOW_CI_RULING], "{fresh}");
+    }
+
+    /// Serializes the tests that install the process-wide before-record hook.
+    static BEFORE_RECORD_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A clear/compact after the final epoch recheck but before the record
+    /// must restore the context and rulings whole too.
+    #[tokio::test]
+    async fn claim_restores_context_and_rulings_when_epoch_changes_after_recheck() {
+        let _serial = BEFORE_RECORD_TEST_LOCK.lock().await;
+        let store = store_with_namespace("MyProj").await;
+        let pinned = "pinned-restore-1";
+        store
+            .upsert(
+                "MyProj",
+                pinned,
+                StubEmbedder.embed("never use docker").await.unwrap(),
+                MemoryPayload {
+                    content: "never use docker".to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"pinned": true, "access_count": 0}),
+                },
+            )
+            .await
+            .unwrap();
+        let a = create_related_task(&store, "ruling source", json!({ "labels": ["y"] })).await;
+        let b = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        add_dated_note(&store, &a, SLOW_CI_RULING, 1).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let scope = crate::context::delivered::SessionScope::new("MyProj", "s1", None);
+        ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Startup);
+        let claim = |store: Arc<dyn VectorStore>,
+                     ledger: crate::context::delivered::DeliveredLedger| {
+            let b = b.clone();
+            async move {
+                let reply = task_claim_with_delivery(
+                    json!({ "namespace": "MyProj", "id": b, "assignee": "agent-b", "session_id": "s1" }),
+                    store,
+                    &ledger,
+                )
+                .await;
+                serde_json::from_str::<Value>(&reply)
+                    .unwrap_or_else(|_| panic!("not JSON: {reply}"))
+            }
+        };
+
+        // Prime: the first claim sends and records the golden rule and ruling.
+        let first = claim(store.clone(), ledger.clone()).await;
+        assert_eq!(ruling_notes(&first), [SLOW_CI_RULING], "{first}");
+        let golden_ids = |reply: &Value| -> Vec<String> {
+            reply["auto_retrieved_context"]["golden_rules"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|r| r["id"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert!(golden_ids(&first).iter().any(|id| id == pinned), "{first}");
+
+        // Release the task so the next claim is a real (fresh) claim.
+        {
+            let (mut task, vector) = load_task(&store, "MyProj", &b).await.unwrap();
+            let obj = task_obj_mut(&mut task.payload);
+            obj.insert("status".to_string(), json!("open"));
+            obj.remove("assignee");
+            obj.remove("claimed_at");
+            obj.remove("claimed_by_session");
+            obj.remove("claim");
+            save_task(&store, "MyProj", &b, vector, task.payload)
+                .await
+                .unwrap();
+        }
+
+        // The final recheck has already passed when the context is emptied:
+        // the record is refused, so the reply must send everything again.
+        let hook_ledger = ledger.clone();
+        let hook_scope = scope.clone();
+        set_task_delivery_before_record_hook(move || {
+            hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
+        });
+        let stale = claim(store.clone(), ledger.clone()).await;
+        assert_eq!(
+            ruling_notes(&stale),
+            [SLOW_CI_RULING],
+            "rulings restored: {stale}"
+        );
+        assert!(
+            stale.get("related_rulings_already_delivered").is_none(),
+            "{stale}"
+        );
+        assert!(
+            golden_ids(&stale).iter().any(|id| id == pinned),
+            "context restored: {stale}"
+        );
+
+        // Nothing was recorded in the new epoch: the next claim sends it again.
+        let after = claim(store.clone(), ledger.clone()).await;
+        assert_eq!(ruling_notes(&after), [SLOW_CI_RULING], "{after}");
+    }
+
+    /// A clear/compact between a repeat claim's ruling prune and its record
+    /// must restore the ruling whole: the new context never got it.
+    #[tokio::test]
+    async fn repeat_claim_restores_rulings_when_epoch_changes_before_record() {
+        let _serial = BEFORE_RECORD_TEST_LOCK.lock().await;
+        let store = store_with_namespace("MyProj").await;
+        let a = create_related_task(&store, "ruling source", json!({ "labels": ["y"] })).await;
+        let b = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        add_dated_note(&store, &a, SLOW_CI_RULING, 1).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let scope = crate::context::delivered::SessionScope::new("MyProj", "s1", None);
+        ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Startup);
+        let claim = |store: Arc<dyn VectorStore>,
+                     ledger: crate::context::delivered::DeliveredLedger| {
+            let b = b.clone();
+            async move {
+                let reply = task_claim_with_delivery(
+                    json!({ "namespace": "MyProj", "id": b, "assignee": "agent-b", "session_id": "s1" }),
+                    store,
+                    &ledger,
+                )
+                .await;
+                serde_json::from_str::<Value>(&reply)
+                    .unwrap_or_else(|_| panic!("not JSON: {reply}"))
+            }
+        };
+
+        // Prime: the first claim sends and records the ruling.
+        let first = claim(store.clone(), ledger.clone()).await;
+        assert_eq!(ruling_notes(&first), [SLOW_CI_RULING], "{first}");
+
+        // The repeat claim prunes it, then a compact lands before the record:
+        // the ruling must come back whole instead of leaving only a marker.
+        let hook_ledger = ledger.clone();
+        let hook_scope = scope.clone();
+        set_task_delivery_before_record_hook(move || {
+            hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
+        });
+        let repeat = claim(store.clone(), ledger.clone()).await;
+        assert_eq!(ruling_notes(&repeat), [SLOW_CI_RULING], "{repeat}");
+        assert!(
+            repeat.get("related_rulings_already_delivered").is_none(),
+            "{repeat}"
+        );
+
+        // Nothing was recorded in the new epoch: the next claim sends it again.
+        let after = claim(store.clone(), ledger.clone()).await;
+        assert_eq!(ruling_notes(&after), [SLOW_CI_RULING], "{after}");
+    }
+
+    /// task_get restores a pruned ruling when the context is emptied before
+    /// its record lands.
+    #[tokio::test]
+    async fn task_get_restores_rulings_when_epoch_changes_before_record() {
+        let _serial = BEFORE_RECORD_TEST_LOCK.lock().await;
+        let store = store_with_namespace("MyProj").await;
+        let a = create_related_task(&store, "ruling source", json!({ "labels": ["y"] })).await;
+        let b = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        add_dated_note(&store, &a, SLOW_CI_RULING, 1).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let scope = crate::context::delivered::SessionScope::new("MyProj", "s1", None);
+        ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Startup);
+        let read = |store: Arc<dyn VectorStore>,
+                    ledger: crate::context::delivered::DeliveredLedger| {
+            let b = b.clone();
+            async move {
+                let reply = task_get_with_delivery(
+                    json!({ "id": b, "namespace": "MyProj", "session_id": "s1" }),
+                    store,
+                    &ledger,
+                )
+                .await;
+                serde_json::from_str::<Value>(&reply)
+                    .unwrap_or_else(|_| panic!("not JSON: {reply}"))
+            }
+        };
+
+        // Prime: the first read sends and records the ruling.
+        let first = read(store.clone(), ledger.clone()).await;
+        assert_eq!(ruling_notes(&first), [SLOW_CI_RULING], "{first}");
+
+        // The next read prunes it, then a compact lands before the record.
+        let hook_ledger = ledger.clone();
+        let hook_scope = scope.clone();
+        set_task_delivery_before_record_hook(move || {
+            hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
+        });
+        let second = read(store.clone(), ledger.clone()).await;
+        assert_eq!(ruling_notes(&second), [SLOW_CI_RULING], "{second}");
+        assert!(
+            second.get("related_rulings_already_delivered").is_none(),
+            "{second}"
+        );
+
+        // Nothing was recorded in the new epoch: the next read sends it again.
+        let third = read(store.clone(), ledger.clone()).await;
+        assert_eq!(ruling_notes(&third), [SLOW_CI_RULING], "{third}");
+    }
+
+    /// task_create restores the context when the epoch is emptied before its
+    /// record lands.
+    #[tokio::test]
+    async fn task_create_restores_context_when_epoch_changes_before_record() {
+        let _serial = BEFORE_RECORD_TEST_LOCK.lock().await;
+        let store = store_with_namespace("MyProj").await;
+        let pinned = "pinned-create-1";
+        store
+            .upsert(
+                "MyProj",
+                pinned,
+                StubEmbedder.embed("never use docker").await.unwrap(),
+                MemoryPayload {
+                    content: "never use docker".to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"pinned": true, "access_count": 0}),
+                },
+            )
+            .await
+            .unwrap();
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let scope = crate::context::delivered::SessionScope::new("MyProj", "s1", None);
+        ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Startup);
+        let create = |store: Arc<dyn VectorStore>,
+                      ledger: crate::context::delivered::DeliveredLedger| async move {
+            let reply = task_create_with_delivery(
+                json!({ "namespace": "MyProj", "title": "created", "session_id": "s1" }),
+                emb(),
+                store,
+                &ledger,
+            )
+            .await;
+            serde_json::from_str::<Value>(&reply).unwrap_or_else(|_| panic!("not JSON: {reply}"))
+        };
+        let golden_ids = |reply: &Value| -> Vec<String> {
+            reply["auto_retrieved_context"]["golden_rules"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|r| r["id"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // Prime: the first create sends and records the golden rule.
+        let first = create(store.clone(), ledger.clone()).await;
+        assert!(golden_ids(&first).iter().any(|id| id == pinned), "{first}");
+
+        // The next create would omit it; a compact lands before the record.
+        let hook_ledger = ledger.clone();
+        let hook_scope = scope.clone();
+        set_task_delivery_before_record_hook(move || {
+            hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
+        });
+        let second = create(store.clone(), ledger.clone()).await;
+        assert!(
+            golden_ids(&second).iter().any(|id| id == pinned),
+            "context restored: {second}"
+        );
+        assert!(
+            second["auto_retrieved_context"]
+                .get("already_delivered")
+                .is_none(),
+            "{second}"
+        );
+    }
+
+    #[test]
+    fn restored_task_context_merges_held_golden_rules_and_drops_delivery_markers() {
+        let snapshot = json!({
+            "golden_rules": [{"id": "kept"}],
+            "held_golden_rules_snapshot": [{"id": "kept"}, {"id": "held"}],
+            "already_delivered": ["kept#x"],
+            "already_delivered_note": "sent before",
+        });
+        let restored = restored_task_context(snapshot, true);
+        assert_eq!(
+            restored["golden_rules"],
+            json!([{"id": "held"}, {"id": "kept"}])
+        );
+        assert!(restored.get("already_delivered").is_none());
+        assert!(restored.get("already_delivered_note").is_none());
+        assert!(restored.get("held_golden_rules_snapshot").is_none());
+    }
+
     /// A parent's ruling reaches its child, and a sibling under the same
     /// parent counts as related without a shared label.
     #[tokio::test]
@@ -21993,7 +23778,7 @@ exit 0
         // Tie-break at same timestamp: task_id asc, then note asc.
         // Generated IDs are random, so derive the expected order from the
         // actual IDs using the same (task_id, note) ordering.
-        let mut expected = vec![
+        let mut expected = [
             (a.clone(), "Owner: decided to allow canary rollout"),
             (a.clone(), "Owner: decided to keep the old wire format"),
             (b.clone(), "Owner: decided to keep the old wire format"),
@@ -22709,12 +24494,14 @@ exit 0
     /// scopes the delegated identity, and `claim_into` must read that scoped
     /// principal rather than the process/config one.
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn delegated_principal_cannot_take_over_a_live_claim() {
-        let _env = crate::rebac::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
+        let _env = crate::test_support::env_test_lock();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_as(&store, &id, "ses_a").await;
@@ -22730,11 +24517,6 @@ exit 0
         )
         .await;
 
-        match oldp {
-            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
-            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
-        }
-        drop(_env);
         assert!(refused.starts_with("ERROR"), "{refused}");
         assert!(refused.contains("admin/owner authority"), "{refused}");
         assert!(
@@ -23452,13 +25234,17 @@ exit 0
         assert_eq!(last["note"], "starting", "{task}");
 
         let without = create_task(&store, "MyProj", "moved without a session", 2).await;
-        let reply = handle_task_update(
+        handle_task_update(
             json!({ "namespace": "MyProj", "id": without, "status": "in_progress",
                     "assignee": "agent-v" }),
             emb(),
             store.clone(),
         )
         .await;
+        assert!(
+            !reply.starts_with("ERROR"),
+            "sessionless update failed: {reply}"
+        );
         let task = stored_task(&store, &without).await;
         assert_eq!(
             task["status"], "in_progress",
@@ -24136,6 +25922,9 @@ exit 0
     /// session file's `sessions` map, while the top-level fields still name
     /// the latest claim. Ending one task removes only its session's entry.
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn two_sessions_in_one_folder_each_keep_their_own_claim() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
@@ -24207,6 +25996,9 @@ exit 0
     /// A claim writes its own history note, which must not hide the note the
     /// last holder left for the next one.
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn session_handoff_survives_a_claim_after_a_real_note() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
@@ -24235,6 +26027,9 @@ exit 0
     }
 
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn session_handoff_is_absent_when_a_task_has_only_automatic_notes() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
@@ -24267,6 +26062,9 @@ exit 0
     /// note saved on the active task must reach it at once. Notes are open to
     /// every session, so another session's note counts too.
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn session_handoff_follows_an_update_note_on_the_active_task() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
@@ -24300,6 +26098,9 @@ exit 0
     /// A failed rule read while a note is saved must not look like a project
     /// without rules: the next session start would show none.
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn session_handoff_refresh_keeps_the_rules_when_they_cannot_be_read() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
@@ -24349,6 +26150,9 @@ exit 0
     /// Two sessions share one folder: the file's handoff is the one of the
     /// task its top level names, whatever the other session does.
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn session_handoff_of_another_sessions_task_is_not_overwritten() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
@@ -24379,6 +26183,9 @@ exit 0
     /// Blocking a task removes its session's entry, as it clears the
     /// top-level fields.
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn blocking_a_task_removes_its_sessions_entry() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
@@ -24448,6 +26255,9 @@ exit 0
     /// in progress (finished elsewhere, archived, never existed), and keeps
     /// one that is.
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn a_snapshot_drops_entries_whose_task_is_no_longer_held() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
@@ -24482,6 +26292,9 @@ exit 0
     /// lock and only an under-lock re-read can keep a completion that lands
     /// between the phases from being overwritten by a stale snapshot.
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn the_stale_entry_check_reads_rows_outside_the_session_file_lock() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
@@ -24646,9 +26459,8 @@ exit 0
             "MyProj",
             &[],
             Some(("MyProj-told", &older)),
-            &[],
+            &SessionClaimScan::default(),
             None,
-            &std::collections::HashSet::new(),
             &session_home_dirs(),
         );
         let entry = stored_session(root.path())["sessions"]["ses_1"].clone();
@@ -24690,9 +26502,8 @@ exit 0
             "MyProj",
             &[],
             Some(("MyProj-t1", &task_with_note)),
-            &[],
+            &SessionClaimScan::default(),
             None,
-            &std::collections::HashSet::new(),
             &session_home_dirs(),
         );
         let after_first = stored_session(root.path());
@@ -24725,9 +26536,8 @@ exit 0
             "MyProj",
             &[],
             Some(("MyProj-t2", &task_without_note)),
-            &[],
+            &SessionClaimScan::default(),
             None,
-            &std::collections::HashSet::new(),
             &session_home_dirs(),
         );
         let after_second = stored_session(root.path());
@@ -24765,9 +26575,8 @@ exit 0
             "MyProj",
             &[],
             Some(("MyProj-t1", &task_with_note)),
-            &[],
+            &SessionClaimScan::default(),
             None,
-            &std::collections::HashSet::new(),
             &session_home_dirs(),
         );
         assert_eq!(
@@ -24799,9 +26608,8 @@ exit 0
             "MyProj",
             &[],
             Some(("MyProj-t2", &task_whitespace_note)),
-            &[],
+            &SessionClaimScan::default(),
             None,
-            &std::collections::HashSet::new(),
             &session_home_dirs(),
         );
         let after_second = stored_session(root.path());
@@ -24869,9 +26677,8 @@ exit 0
                 "MyProj",
                 &[],
                 Some((reclaim_id.as_str(), &payload)),
-                &[],
+                &SessionClaimScan::default(),
                 None,
-                &std::collections::HashSet::new(),
                 &session_home_dirs(),
             );
         })));
@@ -24898,6 +26705,9 @@ exit 0
     /// keeps its entry: the drop is guarded by the scan's observation time
     /// instead of a second store read under the lock (#517).
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn a_reclaim_between_scan_and_write_survives_the_stale_drop() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
@@ -24973,9 +26783,8 @@ exit 0
                     "MyProj",
                     &[],
                     Some((hook_id.as_str(), &payload)),
-                    &[],
+                    &SessionClaimScan::default(),
                     None,
-                    &std::collections::HashSet::new(),
                     &session_home_dirs(),
                 );
             }));
@@ -25066,6 +26875,9 @@ exit 0
     /// entries: a snapshot refresh (with and without a candidate) and the
     /// cleanup of a finished task that is not theirs.
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn snapshot_and_cleanup_keep_other_sessions_entries() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
@@ -25109,6 +26921,9 @@ exit 0
     /// Claims from two sessions landing at once both keep their entry: every
     /// write is a read-modify-write under the session-file locks.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn concurrent_claims_from_two_sessions_both_keep_their_entry() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
@@ -25230,6 +27045,9 @@ exit 0
     /// all refuse a root that carries another project's marker, another
     /// namespace's session file, or a different git checkout than the registry.
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn session_writes_refuse_a_root_that_belongs_to_another_project() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
@@ -25318,6 +27136,9 @@ exit 0
     /// Positive proof for an update: a marker for this namespace writes the
     /// session file, including a non-git explicit root with no registry.
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn task_update_writes_a_marked_root_or_an_explicit_safe_root() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
@@ -25362,6 +27183,9 @@ exit 0
     /// The registry root and a linked worktree of the same repository are the
     /// same checkout: an update may write the worktree's session file.
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn task_update_accepts_a_worktree_of_the_registry_checkout() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
@@ -25402,6 +27226,9 @@ exit 0
     /// root must be refused before it creates any state there, while a linked
     /// worktree of the same repository is still allowed.
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn refresh_refuses_a_checkout_other_than_the_registry_root() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
@@ -25456,6 +27283,9 @@ exit 0
     /// A blank `worktree` is not a root: it must fall through to `cwd` rather
     /// than shadow it with an unusable path, in claim and update alike.
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn a_blank_worktree_falls_through_to_cwd() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
@@ -25495,6 +27325,9 @@ exit 0
     /// An update with neither an explicit root nor a registry root must not
     /// fall back to the daemon's own checkout.
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn task_update_without_a_root_never_writes_the_daemon_checkout() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let daemon = git_checkout();
@@ -25522,6 +27355,9 @@ exit 0
     /// leave the finished task active: the claimed branch skips the stale
     /// write, and the completion's cleanup still clears the file.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn a_completion_during_a_claimed_refresh_never_leaves_it_active() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let base = store_with_namespace("MyProj").await;
@@ -25600,6 +27436,9 @@ exit 0
     /// A completion or archive that lands while a snapshot refresh is
     /// filtering must clear the task fields rather than re-announce it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn a_completion_or_archive_during_a_snapshot_refresh_clears_the_task() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let base = store_with_namespace("MyProj").await;
@@ -25666,6 +27505,9 @@ exit 0
     /// the row that is now live. The snapshot refresh must leave the file as
     /// it is instead of clearing a claim that is still in progress here.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn a_double_injection_change_leaves_the_snapshot_file_alone() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let base = store_with_namespace("MyProj").await;
@@ -25728,6 +27570,9 @@ exit 0
     /// winning holder's session, as a hooked call does, so the holder check
     /// runs under the race.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn concurrent_update_and_complete_leave_a_consistent_session_file() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = store_with_namespace("MyProj").await;
@@ -27341,9 +29186,8 @@ exit 0
                 "MyProj",
                 &[],
                 Some(("t-1", &payload)),
-                &[],
+                &SessionClaimScan::default(),
                 None,
-                &std::collections::HashSet::new(),
                 &[],
             );
 
@@ -27425,9 +29269,8 @@ exit 0
             "NeuroStrata",
             &[],
             Some(("neurostrata-real", &active)),
-            &[],
+            &SessionClaimScan::default(),
             None,
-            &std::collections::HashSet::new(),
             &session_home_dirs(),
         );
 
@@ -27521,9 +29364,12 @@ exit 0
             "NeuroStrata",
             &[],
             Some(("neurostrata-a", &active_a)),
-            &[],
+            &SessionClaimScan {
+                stale: Vec::new(),
+                verified_live: live.clone(),
+                unverified: std::collections::HashSet::new(),
+            },
             None,
-            &live,
             &session_home_dirs(),
         );
         let stored = stored_session(root.path());
@@ -27553,9 +29399,12 @@ exit 0
             "NeuroStrata",
             &[],
             Some(("neurostrata-b", &active_b)),
-            &[],
+            &SessionClaimScan {
+                stale: Vec::new(),
+                verified_live: live.clone(),
+                unverified: std::collections::HashSet::new(),
+            },
             None,
-            &live,
             &session_home_dirs(),
         );
         let stored2 = stored_session(root.path());
@@ -27606,9 +29455,12 @@ exit 0
             "NeuroStrata",
             &[],
             None,
-            &[],
+            &SessionClaimScan {
+                stale: Vec::new(),
+                verified_live: live.clone(),
+                unverified: std::collections::HashSet::new(),
+            },
             None,
-            &live,
             &session_home_dirs(),
         );
         let stored = stored_session(root.path());
@@ -27658,9 +29510,13 @@ exit 0
             "NeuroStrata",
             &[],
             None,
-            &[("ses-b".to_string(), "neurostrata-b".to_string())],
+            &SessionClaimScan {
+                stale: vec![("ses-b".to_string(), "neurostrata-b".to_string())],
+                verified_live: std::collections::HashSet::new(),
+                unverified: std::collections::HashSet::new(),
+            },
             Some(observed_at),
-            &std::collections::HashSet::new(), // not verified live (scan said stale)
+            // not verified live (scan said stale)
             &session_home_dirs(),
         );
         let stored = stored_session(root.path());
@@ -27734,9 +29590,12 @@ exit 0
                 "NeuroStrata",
                 &[],
                 Some(("neurostrata-c", &older_claim)),
-                &[("ses-b".to_string(), "neurostrata-b".to_string())],
+                &SessionClaimScan {
+                    stale: vec![("ses-b".to_string(), "neurostrata-b".to_string())],
+                    verified_live: std::collections::HashSet::new(),
+                    unverified: std::collections::HashSet::new(),
+                },
                 Some(observed_at),
-                &std::collections::HashSet::new(),
                 &session_home_dirs(),
             );
         };
@@ -27808,10 +29667,12 @@ exit 0
             "NeuroStrata",
             &[],
             None,
-            &[],
+            &SessionClaimScan {
+                stale: Vec::new(),
+                verified_live: std::collections::HashSet::new(),
+                unverified: unverified.clone(),
+            },
             None,
-            &std::collections::HashSet::new(),
-            &unverified,
             &session_home_dirs(),
         );
         let stored = stored_session(root.path());
@@ -27913,9 +29774,12 @@ exit 0
             "NeuroStrata",
             &[],
             Some(("neurostrata-live", &active)),
-            &[("ses-stale".to_string(), "neurostrata-old".to_string())],
+            &SessionClaimScan {
+                stale: vec![("ses-stale".to_string(), "neurostrata-old".to_string())],
+                verified_live: live.clone(),
+                unverified: std::collections::HashSet::new(),
+            },
             Some(2_000),
-            &live,
             &session_home_dirs(),
         );
         let stored = stored_session(root.path());
@@ -27990,9 +29854,12 @@ exit 0
             "NeuroStrata",
             &[],
             Some(("neurostrata-x", &holderless)),
-            &[],
+            &SessionClaimScan {
+                stale: Vec::new(),
+                verified_live: std::collections::HashSet::new(),
+                unverified: std::collections::HashSet::new(),
+            },
             Some(2_000),
-            &std::collections::HashSet::new(),
             &session_home_dirs(),
         );
         let stored = stored_session(root.path());
@@ -28019,9 +29886,12 @@ exit 0
             "NeuroStrata",
             &[],
             Some(("neurostrata-x", &holderless)),
-            &[],
+            &SessionClaimScan {
+                stale: Vec::new(),
+                verified_live: live.clone(),
+                unverified: std::collections::HashSet::new(),
+            },
             Some(2_000),
-            &live,
             &session_home_dirs(),
         );
         let stored = stored_session(root.path());
@@ -28135,9 +30005,12 @@ exit 0
                 "NeuroStrata",
                 &[],
                 Some(("neurostrata-live", &active)),
-                &[],
+                &SessionClaimScan {
+                    stale: Vec::new(),
+                    verified_live: live.clone(),
+                    unverified: std::collections::HashSet::new(),
+                },
                 None,
-                &live,
                 &session_home_dirs(),
             );
         });
@@ -28204,9 +30077,12 @@ exit 0
             "NeuroStrata",
             &[],
             Some(("neurostrata-old", &older)),
-            &[],
+            &SessionClaimScan {
+                stale: Vec::new(),
+                verified_live: live.clone(),
+                unverified: std::collections::HashSet::new(),
+            },
             None,
-            &live,
             &session_home_dirs(),
         );
         let stored = stored_session(root.path());
@@ -28285,9 +30161,8 @@ exit 0
             "MyProj",
             &[],
             Some(("t-1", &payload)),
-            &[],
+            &SessionClaimScan::default(),
             None,
-            &std::collections::HashSet::new(),
             &[],
         );
         let session_path = dir.path().join(".NeuroStrata").join("active_session.json");
@@ -30112,6 +31987,13 @@ exit 0
             self.inner.checkpoint().await
         }
 
+        async fn list_marked_registry_rows(
+            &self,
+            namespace: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list_marked_registry_rows(namespace, limit).await
+        }
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
@@ -30289,6 +32171,13 @@ exit 0
         fn opened_via_recovery(&self) -> bool {
             self.inner.opened_via_recovery()
         }
+        async fn list_marked_registry_rows(
+            &self,
+            namespace: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list_marked_registry_rows(namespace, limit).await
+        }
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
@@ -30403,6 +32292,13 @@ exit 0
             self.inner.checkpoint().await
         }
 
+        async fn list_marked_registry_rows(
+            &self,
+            namespace: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list_marked_registry_rows(namespace, limit).await
+        }
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
@@ -30529,6 +32425,13 @@ exit 0
             self.inner.checkpoint().await
         }
 
+        async fn list_marked_registry_rows(
+            &self,
+            namespace: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list_marked_registry_rows(namespace, limit).await
+        }
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
@@ -30797,6 +32700,9 @@ exit 0
     }
 
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn secret_in_bootstrap_description_is_redacted() {
         // Bootstrap checks project_root against NEUROSTRATA_PROJECT_ROOT when
         // it is set; sibling tests set it under this lock.
@@ -31556,6 +33462,13 @@ exit 0
             self.inner.checkpoint().await
         }
 
+        async fn list_marked_registry_rows(
+            &self,
+            namespace: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list_marked_registry_rows(namespace, limit).await
+        }
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
@@ -32726,6 +34639,9 @@ exit 0
     // ── bootstrap (section 3.2) ─────────────────────────────────────────
 
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn bootstrap_creates_the_first_task_and_returns_the_instructions() {
         // Bootstrap checks project_root against NEUROSTRATA_PROJECT_ROOT when
         // it is set; sibling tests set it under this lock.
@@ -33026,6 +34942,9 @@ exit 0
     // ── task_setup (sections 3.2 and 8) ─────────────────────────────────
 
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn setup_detects_a_legacy_hook_and_beads_and_creates_the_migration_tasks() {
         // Setup checks project_root against NEUROSTRATA_PROJECT_ROOT when it is
         // set; sibling tests set it under this lock.
@@ -33140,6 +35059,9 @@ exit 0
     }
 
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn setup_on_a_clean_project_suggests_the_plain_hook_and_flags_the_seeded_overlap() {
         // Setup checks project_root against NEUROSTRATA_PROJECT_ROOT when it is
         // set; sibling tests set it under this lock.
@@ -34001,9 +35923,9 @@ exit 0
             .expect("ladybug");
         ladybug
             .with_conn(move |conn| {
-                conn.query(&format!(
-                    "MERGE (a:Memory {{id: 'mem-a'}}), (b:Memory {{id: 'mem-b'}}) MERGE (a)-[r:GOVERNS {{source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}}]->(b)"
-                ))?;
+                conn.query(
+                    "MERGE (a:Memory {id: 'mem-a'}), (b:Memory {id: 'mem-b'}) MERGE (a)-[r:GOVERNS {source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}]->(b)",
+                )?;
                 Ok(())
             })
             .await
@@ -34077,7 +35999,7 @@ exit 0
         let mut total: usize = 0;
         for g in golden {
             let snippet = g["snippet"].as_str().expect("snippet str");
-            total += snippet.as_bytes().len();
+            total += snippet.len();
             // Whole content: every shown rule keeps its full decorated content.
             let id = g["id"].as_str().unwrap();
             let n = match id {
@@ -35569,8 +37491,7 @@ exit 0
         let store2 = store.clone();
         let ledger2 = ledger.clone();
         let main2 = main.clone();
-        let mut second =
-            tokio::spawn(async move { once_call(&store2, &ledger2, None, main2).await });
+        let second = tokio::spawn(async move { once_call(&store2, &ledger2, None, main2).await });
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         assert!(
             !second.is_finished(),
@@ -35595,6 +37516,9 @@ exit 0
     }
 
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn task_create_serializes_recording_with_reply_turn() {
         let store = once_store().await;
         let ledger = started_ledger();
@@ -35604,8 +37528,7 @@ exit 0
         let store2 = store.clone();
         let ledger2 = ledger.clone();
         let main2 = main.clone();
-        let mut handle =
-            tokio::spawn(async move { once_call(&store2, &ledger2, None, main2).await });
+        let handle = tokio::spawn(async move { once_call(&store2, &ledger2, None, main2).await });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(
             !handle.is_finished(),
@@ -35979,12 +37902,19 @@ exit 0
             ),
             (0, true, false, Some("cross-domain bridges")),
             (0, false, true, Some("project background")),
-            (0, true, true, Some("cross-domain bridges, project background")),
+            (
+                0,
+                true,
+                true,
+                Some("cross-domain bridges, project background"),
+            ),
             (
                 1,
                 true,
                 true,
-                Some("code or document rows (1), cross-domain bridges, project background; neurostrata_search_memory finds the rows"),
+                Some(
+                    "code or document rows (1), cross-domain bridges, project background; neurostrata_search_memory finds the rows",
+                ),
             ),
         ] {
             assert_eq!(
@@ -36205,6 +38135,9 @@ exit 0
     // ── setup writes the project marker (root-marker spec 6.4) ───────────
 
     #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
     async fn task_setup_returns_root_hint_fields() {
         // The marker-writing call consults NEUROSTRATA_PROJECT_ROOT when it is
         // set, and sibling tests set it under this lock. Take the same lock so
@@ -36501,7 +38434,8 @@ exit 0
             None,
             quiet_bus(),
         )
-        .await;
+        .await
+        .expect("the completion commits before its pulse is replayed");
         let lesson_id = store
             .list("MyProj", None, None)
             .await
@@ -36768,6 +38702,13 @@ exit 0
         async fn checkpoint(&self) -> anyhow::Result<()> {
             self.inner.checkpoint().await
         }
+        async fn list_marked_registry_rows(
+            &self,
+            namespace: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list_marked_registry_rows(namespace, limit).await
+        }
 
         fn as_any(&self) -> &dyn std::any::Any {
             self
@@ -36946,12 +38887,12 @@ exit 0
             None,
             quiet_bus(),
         ));
-        match tokio::time::timeout(std::time::Duration::from_secs(10), &mut completion).await {
-            Ok(result) => panic!(
-                "the variant completion finished while the canonical lock was held: {result:?}"
-            ),
-            Err(_) => {} // still blocked on the canonical lock, as required
+        if let Ok(result) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), &mut completion).await
+        {
+            panic!("the variant completion finished while the canonical lock was held: {result:?}");
         }
+        // Otherwise it is still blocked on the canonical lock, as required.
         drop(held);
         let reply = tokio::time::timeout(std::time::Duration::from_secs(30), completion)
             .await
@@ -37894,6 +39835,13 @@ exit 0
             async fn checkpoint(&self) -> anyhow::Result<()> {
                 self.inner.checkpoint().await
             }
+            async fn list_marked_registry_rows(
+                &self,
+                namespace: &str,
+                limit: usize,
+            ) -> anyhow::Result<Vec<SearchResult>> {
+                self.inner.list_marked_registry_rows(namespace, limit).await
+            }
             fn as_any(&self) -> &dyn std::any::Any {
                 self
             }
@@ -38086,6 +40034,13 @@ exit 0
             }
             async fn checkpoint(&self) -> anyhow::Result<()> {
                 self.inner.checkpoint().await
+            }
+            async fn list_marked_registry_rows(
+                &self,
+                namespace: &str,
+                limit: usize,
+            ) -> anyhow::Result<Vec<SearchResult>> {
+                self.inner.list_marked_registry_rows(namespace, limit).await
             }
             fn as_any(&self) -> &dyn std::any::Any {
                 self

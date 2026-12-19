@@ -189,21 +189,23 @@ function createMockDaemonServer(port = 0) {
                       type: 'text',
                       text: JSON.stringify({
                         files: (params.arguments?.files ?? []).map((path) => ({
-                        path,
-                        memories: [
-                          {
-                            id: 'mem-rule-1',
-                            valid_from: '2026-01-01T00:00:00Z',
-                            memory_type: 'rule',
-                            content: 'Always claim a task before editing files.'
-                          },
-                          {
-                            id: 'mem-fact-2',
-                            valid_from: '2026-01-02T00:00:00Z',
-                            memory_type: 'fact',
-                            content: 'The daemon serves MCP on 127.0.0.1:34343.'
-                          }
-                        ]
+                          path,
+                          memories: [
+                            {
+                              id: 'mem-rule-1',
+                              valid_from: '2026-01-01T00:00:00Z',
+                              memory_type: 'rule',
+                              content:
+                                'Always claim a task before editing files.'
+                            },
+                            {
+                              id: 'mem-fact-2',
+                              valid_from: '2026-01-02T00:00:00Z',
+                              memory_type: 'fact',
+                              content:
+                                'The daemon serves MCP on 127.0.0.1:34343.'
+                            }
+                          ]
                         }))
                       })
                     }
@@ -581,7 +583,7 @@ test('buildSubagentContextHeader includes required fields', () => {
   )
 })
 
-test('working-set GC postToolUse normalizes camelCase and replaces textResultForLlm', () => {
+test('working-set GC postToolUse normalizes camelCase and leaves the result whole', () => {
   const root = canonicalTempDir('ns-github-ws-result-')
   try {
     writeGithubWorkingSetParent(root)
@@ -597,19 +599,7 @@ test('working-set GC postToolUse normalizes camelCase and replaces textResultFor
       'postToolUse',
       root
     )
-    assert.deepEqual(Object.keys(reply).sort(), [
-      'additionalContext',
-      'modifiedResult'
-    ])
-    assert.deepEqual(Object.keys(reply.modifiedResult).sort(), [
-      'resultType',
-      'textResultForLlm'
-    ])
-    assert.equal(reply.modifiedResult.resultType, 'success')
-    assert.match(
-      reply.modifiedResult.textResultForLlm,
-      /\[NeuroStrata GC Stub ->/
-    )
+    assert.deepEqual(Object.keys(reply), ['additionalContext'])
     assert.ok(!stdout.includes(raw))
     assert.match(reply.additionalContext, /task:task-github-gc/)
     const state = JSON.parse(

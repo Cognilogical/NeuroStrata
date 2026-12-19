@@ -27,6 +27,16 @@
 /// `crate::daemon` name the same object.
 pub(crate) use crate::daemon::ENV_LOCK;
 
+/// Acquire [`ENV_LOCK`] for an env-mutating test, recovering poison left by an
+/// earlier panicking holder. Environment changes are restored by RAII guards
+/// before unwind reaches this mutex, so a prior panic cannot leak a value and
+/// must not cascade into later tests panicking on the poisoned lock.
+pub(crate) fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Holds [`ENV_LOCK`] while a request without a principal header runs as
 /// `base`. Fields drop in order: the variables are restored, then the lock
 /// is released.

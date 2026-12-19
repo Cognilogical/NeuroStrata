@@ -685,7 +685,7 @@ pub async fn execute_locate(
         if let Some(raw_calls) = row.payload.metadata.get("calls").and_then(|v| v.as_array()) {
             for c in raw_calls.iter().filter_map(|v| v.as_str()) {
                 let terminal = c
-                    .rsplit(|ch: char| ch == ':' || ch == '.')
+                    .rsplit([':', '.'])
                     .next()
                     .unwrap_or(c)
                     .to_ascii_lowercase();
@@ -740,16 +740,16 @@ pub async fn execute_locate(
         .downcast_ref::<crate::store::LadybugStore>()
     {
         if let Ok(lex_outcome) = ls
-            .search_tantivy_lexical_with_options(
-                &namespace,
-                &query,
-                fetch_limit,
-                false,
-                false,
-                &[],
-                &principal,
-                true,
-            )
+            .search_tantivy_lexical_with_options(crate::store::ladybug::TantivyLexicalRequest {
+                namespace: &namespace,
+                query: &query,
+                limit: fetch_limit,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: &principal,
+                include_code_ast: true,
+            })
             .await
         {
             for (rank, hit) in lex_outcome.results.iter().enumerate() {
@@ -768,18 +768,18 @@ pub async fn execute_locate(
                     + slot_plan.expansion_taken
                     + slot_plan.remaining_taken) as usize;
                 if let Ok(hyb_outcome) = ls
-                    .search_hybrid_with_domain(
-                        &namespace,
-                        vec,
-                        hyb_limit.max(fetch_limit),
-                        false,
-                        false,
-                        true,
-                        &[],
-                        Some(&query),
-                        false,
-                        SearchMode::Hybrid,
-                    )
+                    .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
+                        namespace: &namespace,
+                        vector: vec,
+                        limit: hyb_limit.max(fetch_limit),
+                        include_tasks: false,
+                        include_archived: false,
+                        include_code_ast: true,
+                        domains: &[],
+                        query_text: Some(&query),
+                        exact: false,
+                        search_mode: SearchMode::Hybrid,
+                    })
                     .await
                 {
                     for (rank, hit) in hyb_outcome.results.iter().enumerate() {
@@ -1065,7 +1065,16 @@ pub async fn execute_locate(
     {
         for path in &selected_paths {
             if let Ok(hits) = ls
-                .memories_for_file(&namespace, None, path, None, true, &[], &[], 20)
+                .memories_for_file(crate::traits::MemoriesForFileRequest {
+                    namespace: &namespace,
+                    source: None,
+                    path,
+                    symbol: None,
+                    include_ancestors: true,
+                    memory_types: &[],
+                    exclude_ids: &[],
+                    limit: 20,
+                })
                 .await
             {
                 for hit in hits {

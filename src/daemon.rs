@@ -278,6 +278,13 @@ pub(crate) fn project_root_env_test_lock() -> std::sync::MutexGuard<'static, ()>
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[cfg(test)]
+pub(crate) fn project_root_env_test_lock_blocking() -> std::sync::MutexGuard<'static, ()> {
+    ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Constant-time equality for credential comparison: a wrong token must
 /// not leak how much of it was right through response timing.
 fn token_eq(provided: &str, expected: &str) -> bool {
@@ -451,7 +458,7 @@ async fn auth_middleware(
                 return forbidden(
                     "forbidden -- this route also requires the operator token \
                      (X-NeuroStrata-Operator; see operator.token in the config directory)",
-                )
+                );
             }
         }
     }
@@ -853,7 +860,7 @@ fn event_outbox_dir() -> Result<PathBuf, String> {
                     return Err(format!(
                         "cannot inspect outbox directory {}: {err}",
                         dir.display()
-                    ))
+                    ));
                 }
             }
             Ok(dir)
@@ -1065,7 +1072,7 @@ fn resolve_caller_path(raw: &Path) -> Result<PathBuf, String> {
                      on this machine, or its non-existent remainder is not plain \
                      relative components",
                     raw.display()
-                ))
+                ));
             }
         }
     }
@@ -1608,6 +1615,7 @@ pub(crate) async fn start_daemon_on(
         .route("/diff-tour", post(handle_http_diff_tour))
         .route("/insights", post(handle_http_insights))
         .route("/taxonomy", post(handle_http_taxonomy))
+        .route("/ontology-catalog", post(handle_http_ontology_catalog))
         .route("/data-connector", post(handle_http_data_connector))
         .route("/vault-sync", post(handle_http_vault_sync))
         .route("/shutdown", post(handle_shutdown))
@@ -1706,9 +1714,15 @@ pub(crate) async fn start_daemon_on(
                     // refuse the quiet moment for a while, and a warning per
                     // attempt would bury the log without adding anything.
                     if failures == 1 {
-                        eprintln!("WARNING: checkpoint failed, so recent writes stay in the log until one succeeds. Retrying: {}", e);
+                        eprintln!(
+                            "WARNING: checkpoint failed, so recent writes stay in the log until one succeeds. Retrying: {}",
+                            e
+                        );
                     } else if failures % 10 == 0 {
-                        eprintln!("WARNING: {} checkpoints in a row have failed -- everything written since the last success would be lost to a hard kill: {}", failures, e);
+                        eprintln!(
+                            "WARNING: {} checkpoints in a row have failed -- everything written since the last success would be lost to a hard kill: {}",
+                            failures, e
+                        );
                     }
                     wait = checkpoint_backoff(failures);
                 }
@@ -1746,7 +1760,9 @@ pub(crate) async fn start_daemon_on(
     // had rebuilt or relinked it. The periodic checkpoint keeps running
     // meanwhile, and is stopped only once the walk is done.
     if !ingests.wait_idle(ingest_wait_budget(cause)).await {
-        eprintln!("WARNING: an ingest was still running when the daemon had to stop, so its namespace may be only partly rebuilt. Ingest it again.");
+        eprintln!(
+            "WARNING: an ingest was still running when the daemon had to stop, so its namespace may be only partly rebuilt. Ingest it again."
+        );
     }
 
     let _ = stop_periodic.send(true);
@@ -2171,7 +2187,7 @@ async fn handle_cli_read(
                     "unknown read op '{}': expected 'namespaces', 'list' or 'project_root'",
                     other
                 ),
-            ))
+            ));
         }
     };
     Ok(value.to_string())
@@ -2232,7 +2248,7 @@ async fn cli_root_value(
                             "{} holds no project marker for '{ns}'; write the marker first (`neurostrata-mcp root set` or `hooks install`)",
                             marked.display()
                         ),
-                    ))
+                    ));
                 }
             }
             let ok = crate::registry::set_project_root(store, Some(emb), &ns, root).await;
@@ -3257,6 +3273,24 @@ async fn handle_http_taxonomy(
     )
 }
 
+async fn handle_http_ontology_catalog(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<serde_json::Value>,
+) -> impl axum::response::IntoResponse {
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::handlers::ontology_catalog::handle_ontology_catalog_with_principal(
+        &req,
+        &principal,
+        state.vector_store.clone(),
+    )
+    .await;
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+}
+
 async fn handle_http_learning_status() -> (
     axum::http::StatusCode,
     axum::Json<crate::learning::status::LearnStatus>,
@@ -3393,21 +3427,8 @@ mod tests {
 
         // Restores on drop, so a panicking assertion cannot leak a privileged
         // principal into every later test in this process.
-        struct EnvRestore(&'static str, Option<String>);
-        impl Drop for EnvRestore {
-            fn drop(&mut self) {
-                match &self.1 {
-                    Some(v) => std::env::set_var(self.0, v),
-                    None => std::env::remove_var(self.0),
-                }
-            }
-        }
-
-        let prev_principal = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
-        let prev_strict = std::env::var("NEUROSTRATA_STRICT_REBAC").ok();
-        let _principal_restore = EnvRestore("NEUROSTRATA_PRINCIPAL", prev_principal);
-        let _strict_restore = EnvRestore("NEUROSTRATA_STRICT_REBAC", prev_strict);
-        std::env::remove_var("NEUROSTRATA_STRICT_REBAC");
+        let mut principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
 
         fn headers(value: Option<&'static str>) -> HeaderMap {
             let mut headers = HeaderMap::new();
@@ -3417,7 +3438,6 @@ mod tests {
             headers
         }
 
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
         assert_eq!(
             super::request_authenticated_principal(&headers(Some("eve"))),
             "eve",
@@ -3433,7 +3453,7 @@ mod tests {
             "admin"
         );
 
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "alice");
+        principal.update("alice");
         assert_eq!(
             super::request_authenticated_principal(&headers(Some("admin"))),
             "alice",
@@ -3452,7 +3472,7 @@ mod tests {
         // admin-authenticated base may delegate it, and a non-admin base that
         // sends a session id stays itself. The event body's session_id never
         // participates in this decision.
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "anonymous");
+        principal.update("anonymous");
         assert_eq!(
             super::request_authenticated_principal(&headers(Some("ses-victim"))),
             "anonymous",
@@ -3460,13 +3480,13 @@ mod tests {
         );
         // A second non-admin base: delegation is admin-only, not
         // "everything except anonymous".
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "owner");
+        principal.update("owner");
         assert_eq!(
             super::request_authenticated_principal(&headers(Some("ses-victim"))),
             "owner",
             "a non-admin owner base cannot name a session principal via the header"
         );
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
+        principal.update("admin");
         assert_eq!(
             super::request_authenticated_principal(&headers(Some("ses-victim"))),
             "ses-victim",
@@ -4064,14 +4084,17 @@ mod tests {
     fn project_root_comes_from_the_env_and_falls_back_to_the_cwd() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let configured = scratch_root("root-env");
-        std::env::set_var(PROJECT_ROOT_ENV, &configured);
+        let mut root_env = crate::rebac::tests::EnvGuard::set(
+            PROJECT_ROOT_ENV,
+            configured.to_str().expect("utf-8 scratch root"),
+        );
         assert_eq!(
             resolve_project_root(),
             configured,
             "the env var names the served project even though the process sits elsewhere"
         );
 
-        std::env::remove_var(PROJECT_ROOT_ENV);
+        root_env.clear();
         assert_eq!(
             resolve_project_root(),
             std::env::current_dir().unwrap(),
@@ -4206,7 +4229,10 @@ mod tests {
 
         let store = Arc::new(RecordingStore::default());
         let root_a = scratch_root("anchor-a");
-        std::env::set_var(PROJECT_ROOT_ENV, &root_a);
+        let mut root_env = crate::rebac::tests::EnvGuard::set(
+            PROJECT_ROOT_ENV,
+            root_a.to_str().expect("utf-8 scratch root"),
+        );
 
         let bus = daemon_bus(store.clone(), DIMENSIONS);
         bus.emit(
@@ -4234,7 +4260,7 @@ mod tests {
         // Re-point the env var: a bus built afterwards follows, and the
         // root that stopped being configured sees nothing new.
         let root_b = scratch_root("anchor-b");
-        std::env::set_var(PROJECT_ROOT_ENV, &root_b);
+        root_env.update(root_b.to_str().expect("utf-8 scratch root"));
 
         let bus = daemon_bus(store.clone(), DIMENSIONS);
         bus.emit(
@@ -4256,7 +4282,7 @@ mod tests {
             !echoed(&root_a).unwrap().contains("c2-b"),
             "the old root never sees pulses emitted after it stopped being configured"
         );
-        std::env::remove_var(PROJECT_ROOT_ENV);
+        root_env.clear();
         assert!(
             std::env::var_os(PROJECT_ROOT_ENV).is_none(),
             "the var is restored to unset so no later test observes this root"
@@ -4273,13 +4299,16 @@ mod tests {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for tag in ["pass-one", "pass-two"] {
             let root = scratch_root(tag);
-            std::env::set_var(PROJECT_ROOT_ENV, &root);
+            let mut root_env = crate::rebac::tests::EnvGuard::set(
+                PROJECT_ROOT_ENV,
+                root.to_str().expect("utf-8 scratch root"),
+            );
             assert_eq!(
                 resolve_project_root(),
                 root,
                 "{tag}: the root resolved is the one this test just set, with no interference"
             );
-            std::env::remove_var(PROJECT_ROOT_ENV);
+            root_env.clear();
             assert!(
                 std::env::var_os(PROJECT_ROOT_ENV).is_none(),
                 "{tag}: the var is cleared at the end of every pass"
@@ -5030,7 +5059,10 @@ mod tests {
         std::sync::MutexGuard<'static, ()>,
     ) {
         let credential_guard = credential_file_test_lock();
-        std::env::set_var(PROJECT_ROOT_ENV, root);
+        let mut root_env = crate::rebac::tests::EnvGuard::set(
+            PROJECT_ROOT_ENV,
+            root.to_str().expect("utf-8 scratch root"),
+        );
         let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = probe.local_addr().unwrap().to_string();
         drop(probe);
@@ -5043,7 +5075,7 @@ mod tests {
         let base = format!("http://{addr}");
         let bare = reqwest::Client::new();
         wait_for_serving(&bare, &addr).await;
-        std::env::remove_var(PROJECT_ROOT_ENV);
+        root_env.clear();
         let token_dir = token_config_dir();
         let token = std::fs::read_to_string(token_dir.join("daemon.token"))
             .expect("the daemon created its token file before serving");
@@ -5887,17 +5919,7 @@ mod tests {
         use axum::response::IntoResponse;
 
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        struct EnvRestore(Option<String>);
-        impl Drop for EnvRestore {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
-                    None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
-                }
-            }
-        }
-        let _restore = EnvRestore(std::env::var("NEUROSTRATA_PRINCIPAL").ok());
-        std::env::set_var("NEUROSTRATA_PRINCIPAL", "anonymous");
+        let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "anonymous");
 
         let root = scratch_root("session-event-body-principal");
         std::fs::create_dir_all(&root).unwrap();
@@ -6136,7 +6158,10 @@ mod tests {
         let lb_store = Arc::new(
             crate::store::LadybugStore::for_testing(&db_dir, 8).expect("open LadybugStore"),
         );
-        std::env::set_var(PROJECT_ROOT_ENV, &root);
+        let mut root_env = crate::rebac::tests::EnvGuard::set(
+            PROJECT_ROOT_ENV,
+            root.to_str().expect("utf-8 scratch root"),
+        );
         let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = probe.local_addr().unwrap().to_string();
         drop(probe);
@@ -6149,7 +6174,7 @@ mod tests {
         let base = format!("http://{addr}");
         let bare = reqwest::Client::new();
         wait_for_serving(&bare, &addr).await;
-        std::env::remove_var(PROJECT_ROOT_ENV);
+        root_env.clear();
         let token_dir = token_config_dir();
         let token = std::fs::read_to_string(token_dir.join("daemon.token")).unwrap();
         let operator = std::fs::read_to_string(token_dir.join("operator.token")).unwrap();

@@ -140,10 +140,10 @@ pub fn extract_visible_to(metadata: &Value) -> Vec<String> {
                 .filter_map(|v| {
                     if let Some(s) = v.as_str() {
                         Some(s.to_string())
-                    } else if let Some(p) = v.get("principal").and_then(|p| p.as_str()) {
-                        Some(p.to_string())
                     } else {
-                        None
+                        v.get("principal")
+                            .and_then(|p| p.as_str())
+                            .map(|p| p.to_string())
                     }
                 })
                 .collect();
@@ -488,6 +488,14 @@ pub(crate) mod tests {
             std::env::remove_var(key);
             Self { key, prev }
         }
+        /// Change the value while keeping the original snapshot for `Drop`.
+        pub(crate) fn update(&mut self, val: &str) {
+            std::env::set_var(self.key, val);
+        }
+        /// Remove the key while keeping the original snapshot for `Drop`.
+        pub(crate) fn clear(&mut self) {
+            std::env::remove_var(self.key);
+        }
     }
     impl Drop for EnvGuard {
         fn drop(&mut self) {
@@ -555,11 +563,42 @@ pub(crate) mod tests {
         assert_eq!(current_authenticated_principal(), "alice");
     }
 
+    /// #723 J-P1-5: a panicking env-mutating test must restore the variable
+    /// through its RAII guard and must not make later env tests panic on the
+    /// poisoned lock. Exercises the real lock and the converted site.
+    #[test]
+    fn a_panicking_env_test_restores_env_and_does_not_poison_other_tests() {
+        let key = "NEUROSTRATA_STRICT_REBAC";
+        let prev = {
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            std::env::var(key).ok()
+        };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _restore = EnvGuard::set(key, "1");
+            panic!("simulated env test failure");
+        }));
+        assert!(panicked.is_err(), "the simulated test must panic");
+        assert_eq!(
+            std::env::var(key).ok(),
+            prev,
+            "a panicking env test must not leave the variable mutated"
+        );
+        assert!(
+            ENV_LOCK.is_poisoned(),
+            "the panic must have poisoned the lock so recovery is exercised"
+        );
+        // The real converted site and a fresh lock acquisition both recover.
+        strict_mode_overrides_the_env_principal();
+        current_authenticated_principal_trims_and_ignores_empty();
+        drop(ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
     /// #707 P2-3: strict mode is fail-closed and must not be overridable by the
     /// principal env var -- an override to "admin" included.
     #[test]
-    fn strict_mode_overrides_the_env_principal() {
-        let _lock = ENV_LOCK.lock().unwrap();
+    pub(crate) fn strict_mode_overrides_the_env_principal() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _home = HomeGuard::empty();
         let _p = EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
         let _s = EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
