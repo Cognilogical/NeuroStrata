@@ -40242,6 +40242,17 @@ exit 0
         golden_rules_block, rules_in, seed_access_rules, seed_rule, ALL_RULES, OPEN_RULES,
     };
 
+    /// Runs `test` with the project-root variables locked. The lock is taken
+    /// outside the async code, so it is never held across an await.
+    fn holding_env_lock(test: impl std::future::Future<Output = ()>) {
+        let _env_guard = crate::daemon::project_root_env_test_lock_blocking();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(test);
+    }
+
     /// One pinned rule row for [`golden_rules_among`].
     fn access_row(id: &str, text: &str, owner: &str, visible_to: &[&str]) -> SearchResult {
         SearchResult {
@@ -40359,88 +40370,86 @@ exit 0
     /// Every write to the session file or the task's stored prompt, run as a
     /// caller who may read the hidden rules. A public control rule added just
     /// before each write shows that the write happened.
-    #[tokio::test]
-    // The process-global test lock must stay held across the whole async test;
-    // dropping it at an await would let parallel tests race the environment.
-    #[allow(clippy::await_holding_lock)]
-    async fn saved_rule_copies_are_public_only() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
-        let store = store_with_rules().await;
-        let root = git_checkout();
-        let cwd = root.path().to_string_lossy().into_owned();
-        let id = create_task(&store, "MyProj", "the work", 2).await;
-        // Collected, so one failing path does not hide the others.
-        let mut failures: Vec<String> = Vec::new();
-        let mut check = |control: &str, saved: &str| {
-            let shown = rules_in(saved);
-            if shown != OPEN_RULES || !saved.contains(control) {
-                failures.push(format!("{control}: {shown:?} in {saved}"));
-            }
-        };
-        let saved_rules = || stored_session(root.path())["golden_rules"].to_string();
-        let update = |extra: Value| {
-            let mut args = json!({
-                "namespace": "MyProj", "id": id, "session_id": "s1", "cwd": cwd,
-            });
-            for (key, value) in extra.as_object().unwrap() {
-                args[key] = value.clone();
-            }
-            handle_task_update(args, emb(), store.clone())
-        };
+    #[test]
+    fn saved_rule_copies_are_public_only() {
+        holding_env_lock(async {
+            let store = store_with_rules().await;
+            let root = git_checkout();
+            let cwd = root.path().to_string_lossy().into_owned();
+            let id = create_task(&store, "MyProj", "the work", 2).await;
+            // Collected, so one failing path does not hide the others.
+            let mut failures: Vec<String> = Vec::new();
+            let mut check = |control: &str, saved: &str| {
+                let shown = rules_in(saved);
+                if shown != OPEN_RULES || !saved.contains(control) {
+                    failures.push(format!("{control}: {shown:?} in {saved}"));
+                }
+            };
+            let saved_rules = || stored_session(root.path())["golden_rules"].to_string();
+            let update = |extra: Value| {
+                let mut args = json!({
+                    "namespace": "MyProj", "id": id, "session_id": "s1", "cwd": cwd,
+                });
+                for (key, value) in extra.as_object().unwrap() {
+                    args[key] = value.clone();
+                }
+                handle_task_update(args, emb(), store.clone())
+            };
 
-        as_caller("alice", async {
-            let control = "CONTROL-FIRST-CLAIM";
-            seed_rule(&store, "MyProj", control, &[]).await;
-            claim_from(&store, &id, "s1", root.path()).await;
-            check(control, &saved_rules());
-            let file = stored_session(root.path());
-            let prompt = file["subagent_prompt_injection"].as_str();
-            check(control, prompt.expect("the file's prompt"));
+            as_caller("alice", async {
+                let control = "CONTROL-FIRST-CLAIM";
+                seed_rule(&store, "MyProj", control, &[]).await;
+                claim_from(&store, &id, "s1", root.path()).await;
+                check(control, &saved_rules());
+                let file = stored_session(root.path());
+                let prompt = file["subagent_prompt_injection"].as_str();
+                check(control, prompt.expect("the file's prompt"));
 
-            let control = "CONTROL-REPEAT-CLAIM";
-            seed_rule(&store, "MyProj", control, &[]).await;
-            let repeat = claim_from(&store, &id, "s1", root.path()).await;
-            assert!(repeat.contains("already claimed"), "{repeat}");
-            check(control, &saved_rules());
+                let control = "CONTROL-REPEAT-CLAIM";
+                seed_rule(&store, "MyProj", control, &[]).await;
+                let repeat = claim_from(&store, &id, "s1", root.path()).await;
+                assert!(repeat.contains("already claimed"), "{repeat}");
+                check(control, &saved_rules());
 
-            let control = "CONTROL-NOTE";
-            seed_rule(&store, "MyProj", control, &[]).await;
-            note_on(&store, &id, "s1", "Next: run the parser tests").await;
-            check(control, &saved_rules());
+                let control = "CONTROL-NOTE";
+                seed_rule(&store, "MyProj", control, &[]).await;
+                note_on(&store, &id, "s1", "Next: run the parser tests").await;
+                check(control, &saved_rules());
 
-            let control = "CONTROL-RENAME";
-            seed_rule(&store, "MyProj", control, &[]).await;
-            update(json!({ "title": "the real work" })).await;
-            let (_, row) = store.get("MyProj", &id).await.unwrap().unwrap();
-            check(control, &task_injection(&row).expect("the stored prompt"));
+                let control = "CONTROL-RENAME";
+                seed_rule(&store, "MyProj", control, &[]).await;
+                update(json!({ "title": "the real work" })).await;
+                let (_, row) = store.get("MyProj", &id).await.unwrap().unwrap();
+                check(control, &task_injection(&row).expect("the stored prompt"));
 
-            let blocked = update(json!({ "status": "blocked", "note": "waits" })).await;
-            assert!(blocked.contains("\"blocked\""), "{blocked}");
-            let control = "CONTROL-UNBLOCK";
-            seed_rule(&store, "MyProj", control, &[]).await;
-            let resumed = update(json!({ "status": "in_progress", "note": "ready" })).await;
-            assert!(resumed.contains("\"in_progress\""), "{resumed}");
-            check(control, &saved_rules());
+                let blocked = update(json!({ "status": "blocked", "note": "waits" })).await;
+                assert!(blocked.contains("\"blocked\""), "{blocked}");
+                let control = "CONTROL-UNBLOCK";
+                seed_rule(&store, "MyProj", control, &[]).await;
+                let resumed = update(json!({ "status": "in_progress", "note": "ready" })).await;
+                assert!(resumed.contains("\"in_progress\""), "{resumed}");
+                check(control, &saved_rules());
 
-            let released = update(json!({ "status": "open" })).await;
-            assert!(released.contains("\"open\""), "{released}");
-            let control = "CONTROL-CLAIM-BY-UPDATE";
-            seed_rule(&store, "MyProj", control, &[]).await;
-            update(json!({ "status": "in_progress" })).await;
-            check(control, &saved_rules());
+                let released = update(json!({ "status": "open" })).await;
+                assert!(released.contains("\"open\""), "{released}");
+                let control = "CONTROL-CLAIM-BY-UPDATE";
+                seed_rule(&store, "MyProj", control, &[]).await;
+                update(json!({ "status": "in_progress" })).await;
+                check(control, &saved_rules());
 
-            let control = "CONTROL-SNAPSHOT";
-            seed_rule(&store, "MyProj", control, &[]).await;
-            crate::server::handle_get_snapshot(
-                json!({ "namespace": "MyProj", "project_root": cwd }),
-                store.clone(),
-            )
-            .await
-            .expect("snapshot");
-            check(control, &saved_rules());
-        })
-        .await;
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
+                let control = "CONTROL-SNAPSHOT";
+                seed_rule(&store, "MyProj", control, &[]).await;
+                crate::server::handle_get_snapshot(
+                    json!({ "namespace": "MyProj", "project_root": cwd }),
+                    store.clone(),
+                )
+                .await
+                .expect("snapshot");
+                check(control, &saved_rules());
+            })
+            .await;
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+        });
     }
 
     #[tokio::test]
@@ -40543,59 +40552,57 @@ exit 0
 
     /// Metadata that cannot be read may hide an access list, so the rule is
     /// shown to nobody; absent metadata is an ordinary public rule.
-    #[tokio::test]
-    // The process-global test lock must stay held across the whole async test;
-    // dropping it at an await would let parallel tests race the environment.
-    #[allow(clippy::await_holding_lock)]
-    async fn an_unreadable_global_rule_is_never_a_golden_rule() {
-        const UNREADABLE: [&str; 2] = ["BROKEN-TEXT", "BROKEN-ARRAY"];
-        const ABSENT: [&str; 3] = ["PLAIN-EMPTY", "PLAIN-BLANK", "PLAIN-NULL"];
-        let _env_guard = crate::daemon::project_root_env_test_lock();
-        let store = store_with_namespace("MyProj").await;
-        for (text, raw) in [
-            (UNREADABLE[0], "not json"),
-            (UNREADABLE[1], "[1,2,3]"),
-            (ABSENT[0], ""),
-            (ABSENT[1], "  "),
-            (ABSENT[2], "null"),
-        ] {
-            seed_rule(&store, "global", text, &[]).await;
-            set_raw_global_metadata(&store, text, raw).await;
-        }
-        let mut failures: Vec<String> = Vec::new();
-        let mut check = |place: &str, shown: &str| {
-            for text in UNREADABLE.iter().filter(|text| shown.contains(**text)) {
-                failures.push(format!("{place}: {text} is shown in {shown}"));
+    #[test]
+    fn an_unreadable_global_rule_is_never_a_golden_rule() {
+        holding_env_lock(async {
+            const UNREADABLE: [&str; 2] = ["BROKEN-TEXT", "BROKEN-ARRAY"];
+            const ABSENT: [&str; 3] = ["PLAIN-EMPTY", "PLAIN-BLANK", "PLAIN-NULL"];
+            let store = store_with_namespace("MyProj").await;
+            for (text, raw) in [
+                (UNREADABLE[0], "not json"),
+                (UNREADABLE[1], "[1,2,3]"),
+                (ABSENT[0], ""),
+                (ABSENT[1], "  "),
+                (ABSENT[2], "null"),
+            ] {
+                seed_rule(&store, "global", text, &[]).await;
+                set_raw_global_metadata(&store, text, raw).await;
             }
-            for text in ABSENT.iter().filter(|text| !shown.contains(**text)) {
-                failures.push(format!("{place}: {text} is missing from {shown}"));
-            }
-        };
-        let (project, global) = (git_checkout(), git_checkout());
-        let id = create_task(&store, "MyProj", "the work", 2).await;
+            let mut failures: Vec<String> = Vec::new();
+            let mut check = |place: &str, shown: &str| {
+                for text in UNREADABLE.iter().filter(|text| shown.contains(**text)) {
+                    failures.push(format!("{place}: {text} is shown in {shown}"));
+                }
+                for text in ABSENT.iter().filter(|text| !shown.contains(**text)) {
+                    failures.push(format!("{place}: {text} is missing from {shown}"));
+                }
+            };
+            let (project, global) = (git_checkout(), git_checkout());
+            let id = create_task(&store, "MyProj", "the work", 2).await;
 
-        as_caller("admin", async {
-            let claimed = claim_from(&store, &id, "s1", project.path()).await;
-            check("claim reply", &reply_rules(&reply_json(&claimed)));
-            let file = stored_session(project.path());
-            check("claim session file", &file["golden_rules"].to_string());
-            for (namespace, root) in [("MyProj", &project), ("global", &global)] {
-                let args = json!({
-                    "namespace": namespace, "project_root": root.path().to_string_lossy(),
-                });
-                let text = crate::server::handle_get_snapshot(args, store.clone())
-                    .await
-                    .expect("snapshot");
-                check(&format!("{namespace} snapshot"), &golden_rules_block(&text));
-                let file = stored_session(root.path());
-                check(
-                    &format!("{namespace} snapshot session file"),
-                    &file["golden_rules"].to_string(),
-                );
-            }
-        })
-        .await;
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
+            as_caller("admin", async {
+                let claimed = claim_from(&store, &id, "s1", project.path()).await;
+                check("claim reply", &reply_rules(&reply_json(&claimed)));
+                let file = stored_session(project.path());
+                check("claim session file", &file["golden_rules"].to_string());
+                for (namespace, root) in [("MyProj", &project), ("global", &global)] {
+                    let args = json!({
+                        "namespace": namespace, "project_root": root.path().to_string_lossy(),
+                    });
+                    let text = crate::server::handle_get_snapshot(args, store.clone())
+                        .await
+                        .expect("snapshot");
+                    check(&format!("{namespace} snapshot"), &golden_rules_block(&text));
+                    let file = stored_session(root.path());
+                    check(
+                        &format!("{namespace} snapshot session file"),
+                        &file["golden_rules"].to_string(),
+                    );
+                }
+            })
+            .await;
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+        });
     }
 
     /// The title of the claimed task and the text of every row it should match.
@@ -40729,114 +40736,110 @@ exit 0
         assert_hits(&reply, "open-fact", &["broken-fact", "broken-rule"]);
     }
 
-    #[tokio::test]
-    // The process-global test lock must stay held across the whole async test;
-    // dropping it at an await would let parallel tests race the environment.
-    #[allow(clippy::await_holding_lock)]
-    async fn each_operation_reads_the_rule_candidates_once() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
-        let fault = Arc::new(FaultStore::new(store_with_rules().await));
-        let store: Arc<dyn VectorStore> = fault.clone();
-        let root = git_checkout();
-        // (global rows read, project pinned rows read) since the last call.
-        let reads = || {
-            (
-                fault
-                    .golden_reads
-                    .swap(0, std::sync::atomic::Ordering::SeqCst),
-                fault
-                    .pinned_reads
-                    .swap(0, std::sync::atomic::Ordering::SeqCst),
-            )
-        };
-        let update = |id: &str, extra: Value| {
-            let mut args = json!({ "namespace": "MyProj", "id": id, "session_id": "s1" });
-            args.as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            handle_task_update(args, emb(), store.clone())
-        };
-        let list = |with_prompts: bool| {
-            let args = json!({
-                "namespace": "MyProj", "include_prompt_injection": with_prompts,
-            });
-            handle_task_list(args, store.clone())
-        };
-        // Compared as one list, so a wrong count does not hide the others.
-        let mut counts = Vec::new();
+    #[test]
+    fn each_operation_reads_the_rule_candidates_once() {
+        holding_env_lock(async {
+            let fault = Arc::new(FaultStore::new(store_with_rules().await));
+            let store: Arc<dyn VectorStore> = fault.clone();
+            let root = git_checkout();
+            // (global rows read, project pinned rows read) since the last call.
+            let reads = || {
+                (
+                    fault
+                        .golden_reads
+                        .swap(0, std::sync::atomic::Ordering::SeqCst),
+                    fault
+                        .pinned_reads
+                        .swap(0, std::sync::atomic::Ordering::SeqCst),
+                )
+            };
+            let update = |id: &str, extra: Value| {
+                let mut args = json!({ "namespace": "MyProj", "id": id, "session_id": "s1" });
+                args.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                handle_task_update(args, emb(), store.clone())
+            };
+            let list = |with_prompts: bool| {
+                let args = json!({
+                    "namespace": "MyProj", "include_prompt_injection": with_prompts,
+                });
+                handle_task_list(args, store.clone())
+            };
+            // Compared as one list, so a wrong count does not hide the others.
+            let mut counts = Vec::new();
 
-        reads();
-        let id = create_task(&store, "MyProj", "the work", 2).await;
-        counts.push(("create", reads()));
-        claim_from(&store, &id, "s1", root.path()).await;
-        counts.push(("first claim", reads()));
-        assert!(stored_session(root.path())["golden_rules"].is_array());
-        let repeat = claim_from(&store, &id, "s1", root.path()).await;
-        counts.push(("repeat claim", reads()));
-        assert!(repeat.contains("already claimed"), "{repeat}");
+            reads();
+            let id = create_task(&store, "MyProj", "the work", 2).await;
+            counts.push(("create", reads()));
+            claim_from(&store, &id, "s1", root.path()).await;
+            counts.push(("first claim", reads()));
+            assert!(stored_session(root.path())["golden_rules"].is_array());
+            let repeat = claim_from(&store, &id, "s1", root.path()).await;
+            counts.push(("repeat claim", reads()));
+            assert!(repeat.contains("already claimed"), "{repeat}");
 
-        let note = "Next: run the parser tests";
-        let renamed = update(&id, json!({ "title": "the real work", "note": note })).await;
-        counts.push(("rename with a note", reads()));
-        assert!(renamed.contains("the real work"), "{renamed}");
-        let file = stored_session(root.path());
-        assert_eq!(file["handoff_note"], json!(note), "{file}");
-        let prioritized = reply_json(&update(&id, json!({ "priority": 1 })).await);
-        counts.push(("priority", reads()));
-        assert_eq!(prioritized["id"], json!(id), "{prioritized}");
+            let note = "Next: run the parser tests";
+            let renamed = update(&id, json!({ "title": "the real work", "note": note })).await;
+            counts.push(("rename with a note", reads()));
+            assert!(renamed.contains("the real work"), "{renamed}");
+            let file = stored_session(root.path());
+            assert_eq!(file["handoff_note"], json!(note), "{file}");
+            let prioritized = reply_json(&update(&id, json!({ "priority": 1 })).await);
+            counts.push(("priority", reads()));
+            assert_eq!(prioritized["id"], json!(id), "{prioritized}");
 
-        for (title, session) in [("second task", "s2"), ("third task", "s3")] {
-            let id = create_task(&store, "MyProj", title, 2).await;
-            claim_from(&store, &id, session, root.path()).await;
-        }
-        reads();
-        let listed = reply_json(&list(true).await);
-        counts.push(("listing", reads()));
-        for i in 0..3 {
-            let prompt = &listed["tasks"][i]["subagent_prompt_injection"];
-            assert_eq!(rules_in(&prompt.to_string()), OPEN_RULES, "{listed}");
-        }
-        list(false).await;
-        counts.push(("listing without prompts", reads()));
+            for (title, session) in [("second task", "s2"), ("third task", "s3")] {
+                let id = create_task(&store, "MyProj", title, 2).await;
+                claim_from(&store, &id, session, root.path()).await;
+            }
+            reads();
+            let listed = reply_json(&list(true).await);
+            counts.push(("listing", reads()));
+            for i in 0..3 {
+                let prompt = &listed["tasks"][i]["subagent_prompt_injection"];
+                assert_eq!(rules_in(&prompt.to_string()), OPEN_RULES, "{listed}");
+            }
+            list(false).await;
+            counts.push(("listing without prompts", reads()));
 
-        assert_eq!(
-            counts,
-            [
-                ("create", (1, 1)),
-                ("first claim", (1, 1)),
-                ("repeat claim", (1, 1)),
-                ("rename with a note", (1, 1)),
-                ("priority", (0, 0)),
-                ("listing", (1, 1)),
-                ("listing without prompts", (0, 0)),
-            ]
-        );
+            assert_eq!(
+                counts,
+                [
+                    ("create", (1, 1)),
+                    ("first claim", (1, 1)),
+                    ("repeat claim", (1, 1)),
+                    ("rename with a note", (1, 1)),
+                    ("priority", (0, 0)),
+                    ("listing", (1, 1)),
+                    ("listing without prompts", (0, 0)),
+                ]
+            );
+        });
     }
 
-    #[tokio::test]
-    // The process-global test lock must stay held across the whole async test;
-    // dropping it at an await would let parallel tests race the environment.
-    #[allow(clippy::await_holding_lock)]
-    async fn a_rename_with_a_note_keeps_the_files_rules_when_they_cannot_be_read() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
-        let store = store_with_rules().await;
-        let root = git_checkout();
-        let id = create_task(&store, "MyProj", "the work", 2).await;
-        claim_from(&store, &id, "s1", root.path()).await;
-        let before = stored_session(root.path())["golden_rules"].clone();
-        assert_eq!(rules_in(&before.to_string()), OPEN_RULES, "{before}");
+    #[test]
+    fn a_rename_with_a_note_keeps_the_files_rules_when_they_cannot_be_read() {
+        holding_env_lock(async {
+            let store = store_with_rules().await;
+            let root = git_checkout();
+            let id = create_task(&store, "MyProj", "the work", 2).await;
+            claim_from(&store, &id, "s1", root.path()).await;
+            let before = stored_session(root.path())["golden_rules"].clone();
+            assert_eq!(rules_in(&before.to_string()), OPEN_RULES, "{before}");
 
-        let mut fault = FaultStore::new(store.clone());
-        fault.fail_list = true;
-        let args = json!({
-            "namespace": "MyProj", "id": id, "session_id": "s1",
-            "title": "the real work", "note": "Next: run the parser tests",
+            let mut fault = FaultStore::new(store.clone());
+            fault.fail_list = true;
+            let args = json!({
+                "namespace": "MyProj", "id": id, "session_id": "s1",
+                "title": "the real work", "note": "Next: run the parser tests",
+            });
+            let updated = reply_json(&handle_task_update(args, emb(), Arc::new(fault)).await);
+            assert_eq!(updated["id"], json!(id), "{updated}");
+            let (_, row) = store.get("MyProj", &id).await.unwrap().unwrap();
+            assert_eq!(row.content, "the real work");
+            let file = stored_session(root.path());
+            assert_eq!(file["golden_rules"], before, "{file}");
         });
-        let updated = reply_json(&handle_task_update(args, emb(), Arc::new(fault)).await);
-        assert_eq!(updated["id"], json!(id), "{updated}");
-        let (_, row) = store.get("MyProj", &id).await.unwrap().unwrap();
-        assert_eq!(row.content, "the real work");
-        let file = stored_session(root.path());
-        assert_eq!(file["golden_rules"], before, "{file}");
     }
 }
