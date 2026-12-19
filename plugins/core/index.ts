@@ -4318,20 +4318,31 @@ function wsInspectWorkingSet(
     : { state: adopted, refusal: null }
 }
 /**
- * Writer policy: only a state that is this session's at this epoch may be
- * mutated. Anything else is named in a warning and left byte-identical, so an
- * older caller can never downgrade a newer working set or claim a foreign one.
+ * Writer policy: a writer may change this session's state at this epoch. A
+ * state of another session in the same project and namespace is replaced with
+ * a blank one of this session: the file has one slot and nothing clears it when
+ * a session ends, so keeping that state would leave every later session without
+ * its own. Anything else is named in a warning and left byte-identical, so an
+ * older caller can never downgrade a newer working set or claim another
+ * project's.
  */
 function wsWritableWorkingSet(
   sessionPath: string,
   active: WorkingSetScope,
   raw: unknown
 ): WorkingSetState | null {
+  const owner = wsRecord(raw)
+  if (
+    typeof owner?.session_id === 'string' &&
+    owner.session_id !== active.sessionId &&
+    wsSameWorkingSetIdentity({ ...owner, session_id: active.sessionId }, active)
+  )
+    return wsBlankState(active)
   const held = wsInspectWorkingSet(raw, active)
   if (held.refusal === 'foreign') {
     warnSessionFile(
       `working-set:${sessionPath}`,
-      `${sessionPath} holds a working set for another project, namespace or session; leaving it untouched`
+      `${sessionPath} holds a working set for another project or namespace; leaving it untouched`
     )
     return null
   }

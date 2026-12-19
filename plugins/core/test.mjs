@@ -9656,13 +9656,73 @@ describe('working-set GC decision and strict state', () => {
       }
       assert.equal(readFileSync(path, 'utf8'), before)
       assert.ok(
-        warnings.some((line) =>
-          line.includes('another project, namespace or session')
-        ),
+        warnings.some((line) => line.includes('another project or namespace')),
         `expected an identity warning, got ${JSON.stringify(warnings)}`
       )
     } finally {
       rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a new session replaces the record an ended session left in the shared slot', async () => {
+    const root = canonicalTempDir('ns-core-ws-next-session-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(
+        root,
+        wsState(scope, { session_id: 'ended', epoch: 3, turn_seq: 9 })
+      )
+      const saved = () => JSON.parse(readFileSync(path, 'utf8')).working_set
+      const golden = 'a'.repeat(64)
+      await persistInjectionMarks(scope, golden, null, wsState(scope))
+      assert.equal(saved().session_id, scope.sessionId)
+      assert.equal(saved().golden_injected_fingerprint, golden)
+
+      wsParent(root, wsState(scope, { session_id: 'ended' }))
+      await persistWorkingSet(scope, wsState(scope, { turn_seq: 5 }))
+      assert.equal(saved().session_id, scope.sessionId)
+      assert.equal(saved().turn_seq, 5)
+
+      wsParent(root, wsState(scope, { session_id: 'ended' }))
+      await recordReadOutput(scope, 'read text', 'read', 'src/a.ts', [])
+      assert.equal(saved().session_id, scope.sessionId)
+      assert.equal(saved().tool_output_digests.length, 1)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a later OpenCode session keeps its history on a call where nothing changed', async () => {
+    const root = canonicalTempDir('ns-core-ws-later-opencode-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope, { session_id: 'ended' }), {
+        golden_rules: ['keep this rule in view']
+      })
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const history = Array.from({ length: 30 }, (_, i) => `message ${i}`)
+      const call = async () => {
+        const event = {
+          sessionID: scope.sessionId,
+          system: [],
+          messages: history.map((text) => ({
+            role: 'user',
+            content: [{ type: 'text', text }]
+          }))
+        }
+        await sessionContextHandler(event, config)
+        assert.ok(event.system[0].text.includes('keep this rule in view'))
+        return event.messages.slice(0, -1).map((m) => m.content[0].text)
+      }
+      await call()
+      assert.deepEqual(await call(), history)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
     }
   })
 
@@ -9720,9 +9780,7 @@ describe('working-set GC decision and strict state', () => {
         `expected a newer-epoch warning, got ${JSON.stringify(warnings)}`
       )
       assert.ok(
-        !warnings.some((line) =>
-          line.includes('another project, namespace or session')
-        ),
+        !warnings.some((line) => line.includes('another project or namespace')),
         `malformed same-identity state must not be called foreign: ${warnings.join('\n')}`
       )
     } finally {
@@ -9751,7 +9809,7 @@ describe('working-set GC decision and strict state', () => {
         !warnings.some(
           (line) =>
             line.includes('newer epoch') ||
-            line.includes('another project, namespace or session')
+            line.includes('another project or namespace')
         ),
         `same-epoch malformed state is ours to restart: ${warnings.join('\n')}`
       )
@@ -10172,7 +10230,7 @@ describe('working-set GC decision and strict state', () => {
               (line) =>
                 line.includes('newer epoch') ||
                 line.includes('no verifiable owner') ||
-                line.includes('another project, namespace or session')
+                line.includes('another project or namespace')
             ),
             `${writer} must warn for ${label}: ${warnings.join('\n')}`
           )
@@ -10240,7 +10298,7 @@ describe('working-set GC decision and strict state', () => {
           !warnings.some(
             (line) =>
               line.includes('newer epoch') ||
-              line.includes('another project, namespace or session')
+              line.includes('another project or namespace')
           ),
           `an older state is superseded, not refused: ${warnings.join('\n')}`
         )
@@ -10985,9 +11043,7 @@ describe('working-set read record and recall dehydration', () => {
         `expected a newer-epoch warning, got ${JSON.stringify(warnings)}`
       )
       assert.ok(
-        !warnings.some((line) =>
-          line.includes('another project, namespace or session')
-        ),
+        !warnings.some((line) => line.includes('another project or namespace')),
         `malformed same-identity state must not be called foreign: ${warnings.join('\n')}`
       )
     } finally {
@@ -11089,8 +11145,7 @@ describe('working-set read record and recall dehydration', () => {
 
   for (const [label, overrides] of [
     ['project', { project_id: 'f'.repeat(64) }],
-    ['namespace', { namespace: 'Other' }],
-    ['session', { session_id: 'other-session' }]
+    ['namespace', { namespace: 'Other' }]
   ]) {
     it(`leaves a working set from another ${label} untouched`, async () => {
       const root = canonicalTempDir(`ns-core-ws-other-${label}-`)
@@ -11115,7 +11170,7 @@ describe('working-set read record and recall dehydration', () => {
         assert.equal(readFileSync(path, 'utf8'), before)
         assert.ok(
           warnings.some((line) =>
-            line.includes('another project, namespace or session')
+            line.includes('another project or namespace')
           ),
           `expected an identity warning, got ${JSON.stringify(warnings)}`
         )
@@ -11176,9 +11231,7 @@ describe('working-set read record and recall dehydration', () => {
       }
       assert.equal(readFileSync(path, 'utf8'), before)
       assert.ok(
-        warnings.some((line) =>
-          line.includes('another project, namespace or session')
-        ),
+        warnings.some((line) => line.includes('another project or namespace')),
         `expected an identity warning, got ${JSON.stringify(warnings)}`
       )
       const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
@@ -12192,9 +12245,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       }
       assert.equal(readFileSync(path, 'utf8'), before)
       assert.ok(
-        warnings.some((line) =>
-          line.includes('another project, namespace or session')
-        ),
+        warnings.some((line) => line.includes('another project or namespace')),
         `expected an identity warning, got ${JSON.stringify(warnings)}`
       )
       assert.ok(
@@ -12276,9 +12327,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         `expected a newer-epoch warning, got ${JSON.stringify(warnings)}`
       )
       assert.ok(
-        !warnings.some((line) =>
-          line.includes('another project, namespace or session')
-        ),
+        !warnings.some((line) => line.includes('another project or namespace')),
         `malformed same-identity state must not be called foreign: ${warnings.join('\n')}`
       )
     } finally {
@@ -12308,7 +12357,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         !warnings.some(
           (line) =>
             line.includes('newer epoch') ||
-            line.includes('another project, namespace or session')
+            line.includes('another project or namespace')
         ),
         `same-epoch malformed state is ours to restart: ${warnings.join('\n')}`
       )
@@ -14716,16 +14765,16 @@ describe("two sessions in one project folder: each frame shows its session's own
       )
       assert.ok(!frameA.includes('task-b'), `got: ${frameA}`)
       assert.ok(frameA.includes('always claim first'), `got: ${frameA}`)
-      // The shared working set belongs to B. A's frame may name A's task from
-      // the per-session map, but A must not overwrite B's working-set bytes.
+      // The file has one working set, and it passes to the session that writes
+      // last: B's is replaced, and A's holds nothing of B's.
       const shared = JSON.parse(
         readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
       ).working_set
-      assert.equal(shared.session_id, 'session-b')
+      assert.equal(shared.session_id, 'session-a')
       const rootsA = (await loadWorkingSet(a)).roots
       assert.ok(
-        !rootsA.some((n) => n.id === 'task:task-a'),
-        "A does not clobber B's working set"
+        rootsA.some((n) => n.id === 'task:task-a'),
+        "A's own task is rooted"
       )
       assert.ok(
         !rootsA.some((n) => n.id === 'task:task-b'),
