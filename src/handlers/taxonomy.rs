@@ -228,6 +228,7 @@ pub async fn handle_taxonomy_with_auth_and_bus(
     let resolved_principal =
         crate::rebac::resolve_principal(authenticated_principal, requested_principal.as_deref());
     let security = ActionSecurityContext {
+        session_id: None,
         authenticated_principal: authenticated_principal.to_string(),
         requested_principal: Some(resolved_principal),
     };

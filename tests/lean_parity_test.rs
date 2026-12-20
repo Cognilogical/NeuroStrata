@@ -7,7 +7,7 @@
 //! Three contracts:
 //! 1. the kernel compiles standalone with zero `--extern` flags (Aeneas/Charon
 //!    extractability precondition);
-//! 2. the exhaustive 4,395-row truth table produced by the Rust kernel equals the
+//! 2. the exhaustive 4,427-row truth table produced by the Rust kernel equals the
 //!    one emitted by `lake --dir proofs exe neurostrata-proofs`;
 //! 3. no Lean proof source carries a `sorry` placeholder or an `axiom`.
 
@@ -31,12 +31,12 @@ use formal_kernel::{
     holder_status_tag, import_precheck_tag, intersect_var_bounds, is_action_memory_shareable,
     is_memory_valid_at, join_task_status, kernel_rule_tag, lifecycle_can_transition,
     may_change_status, procedure_fire_tag, resolve_cross_file_call, resolve_scenario_row,
-    retention_verdict_tag, seq_decision_tag, sovereignty_decision_tag, task_step_tag,
-    verify_derivation_certificate, ActionMemoryKind, ActionReceiptState, ActionTaskTargetStatus,
-    EpistemicStatus, KernelActionReceiptState, KernelCertificateStep, KernelCertificateVerdict,
-    KernelClaimState, KernelConnectorOp, KernelConnectorPostGateInput, KernelConnectorPostVerdict,
-    KernelConnectorPreGateInput, KernelConnectorPreVerdict, KernelHolderRelation,
-    KernelProcedureTrust, ReducerOpKind, TwinBoundError,
+    retention_verdict_tag, seq_decision_tag, sovereignty_decision_tag, task_step_ends_claim,
+    task_step_tag, verify_derivation_certificate, ActionMemoryKind, ActionReceiptState,
+    ActionTaskTargetStatus, EpistemicStatus, KernelActionReceiptState, KernelCertificateStep,
+    KernelCertificateVerdict, KernelClaimState, KernelConnectorOp, KernelConnectorPostGateInput,
+    KernelConnectorPostVerdict, KernelConnectorPreGateInput, KernelConnectorPreVerdict,
+    KernelHolderRelation, KernelProcedureTrust, ReducerOpKind, TwinBoundError,
 };
 
 /// Compact witness tuple for the short CERT_CHAIN fail-closed cases.
@@ -159,7 +159,7 @@ fn repo_root() -> PathBuf {
 /// executable's output, and its per-section asserts pin each section. So a
 /// drift shows up as a failed assertion, not as a silently wrong capacity;
 /// keep this number in sync when a section is added.
-const CANONICAL_TRUTH_TABLE_LINES: usize = 4395;
+const CANONICAL_TRUTH_TABLE_LINES: usize = 4427;
 
 /// Generates the canonical truth table in `proofs/Main.lean` order.
 fn generate_rust_truth_table() -> Vec<String> {
@@ -179,6 +179,20 @@ fn generate_rust_truth_table() -> Vec<String> {
                         tag
                     ));
                 }
+            }
+        }
+    }
+
+    for &from in TASK_STATUSES.iter() {
+        for &to in TASK_STATUSES.iter() {
+            for &holds_claim in [false, true].iter() {
+                lines.push(format!(
+                    "TASK_ENDS_CLAIM|{}|{}|{}|{}",
+                    from.as_str(),
+                    to.as_str(),
+                    bool_str(holds_claim),
+                    bool_str(task_step_ends_claim(from, to, holds_claim))
+                ));
             }
         }
     }
@@ -1612,8 +1626,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     // below is the real check. Section-count assertions pin the breakdown.
     assert_eq!(
         rust_lines.len(),
-        4395,
-        "expected 4395 canonical lines; section asserts below are authoritative"
+        4427,
+        "expected 4427 canonical lines; section asserts below are authoritative"
     );
 
     // Section-count verification (authoritative breakdown; matches generation
@@ -1626,6 +1640,11 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         *section_counts.get("TASK_FSM").unwrap_or(&0),
         64,
         "expected 64 TASK_FSM rows"
+    );
+    assert_eq!(
+        *section_counts.get("TASK_ENDS_CLAIM").unwrap_or(&0),
+        32,
+        "expected 32 TASK_ENDS_CLAIM rows"
     );
     assert_eq!(
         *section_counts.get("LIFECYCLE").unwrap_or(&0),
@@ -1915,6 +1934,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         "MESH_MERGE|archived|superseded|false|false|true|apply",
         "TASK_FSM|open|done|true|false|err_extraction_required",
         "TASK_FSM|in_progress|done|true|false|err_extraction_required",
+        "TASK_ENDS_CLAIM|in_progress|blocked|true|true",
+        "TASK_ENDS_CLAIM|open|blocked|false|false",
         "TASK_CLAIM|in_progress|caller|live|false|false|false|idempotent_same_session",
         "TASK_CLAIM|in_progress|caller|stale|false|false|false|idempotent_same_session",
         "TASK_CLAIM|in_progress|caller|ended_by_holder_session|false|false|false|revive_own_ended",

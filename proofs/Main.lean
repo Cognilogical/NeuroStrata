@@ -90,6 +90,10 @@ def main : IO Unit := do
         for hasExtraction in [false, true] do
           let tag := applyTag f t hasReason hasExtraction
           IO.println s!"TASK_FSM|{f.asStr}|{t.asStr}|{boolToStr hasReason}|{boolToStr hasExtraction}|{tag}"
+  for f in statuses do
+    for t in statuses do
+      for holdsClaim in [false, true] do
+        IO.println s!"TASK_ENDS_CLAIM|{f.asStr}|{t.asStr}|{boolToStr holdsClaim}|{boolToStr (endsClaim f t holdsClaim)}"
   for f in lifecycles do
     for t in lifecycles do
       IO.println s!"LIFECYCLE|{f.asStr}|{t.asStr}|{boolToStr (canTransitionTo f t)}"
