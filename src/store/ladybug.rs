@@ -31668,17 +31668,15 @@ eurostrata\src\daemon.rs",
         assert_eq!(bridges(&cached), bridges(&reference));
     }
 
+    /// Source, relation and target of each link.
+    type HopLinks = std::collections::BTreeSet<(String, String, String)>;
+    /// Id, then type and content of each neighbor.
+    type HopRows = std::collections::BTreeMap<String, (String, String)>;
+
     /// One hop from `seed` read the old way, kept as the oracle for
     /// `fetch_related_subgraph`: an `IN` list with every row column. Returns
     /// the links and the neighbor rows.
-    #[allow(clippy::type_complexity)]
-    fn one_hop_by_list_scan(
-        conn: &Connection,
-        seed: &str,
-    ) -> Result<(
-        std::collections::BTreeSet<(String, String, String)>,
-        std::collections::BTreeMap<String, (String, String)>,
-    )> {
+    fn one_hop_by_list_scan(conn: &Connection, seed: &str) -> Result<(HopLinks, HopRows)> {
         let mut links = std::collections::BTreeSet::new();
         let mut rows = std::collections::BTreeMap::new();
         for (link, outgoing) in [("-[e]->", true), ("<-[e]-", false)] {
