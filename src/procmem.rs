@@ -749,7 +749,7 @@ impl Drop for CallGuard {
             if let Err(e) = append(
                 &log_path,
                 &line(
-                    &self.tool.as_deref().unwrap_or(""),
+                    self.tool.as_deref().unwrap_or(""),
                     self.namespace.as_deref(),
                     self.before,
                     after,
