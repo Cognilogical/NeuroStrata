@@ -3070,6 +3070,9 @@ function wsProjectId(projectRoot) {
 export const __workingSetTest = {
     projectId(projectRoot) {
         return wsProjectId(projectRoot);
+    },
+    truncateEscapedToken(text, maxBytes) {
+        return wsTruncateEscapedToken(text, maxBytes);
     }
 };
 function wsScope(value) {
@@ -4546,10 +4549,14 @@ function wsGoldenProjection(node, summary) {
 /** Truncate escaped text without cutting a `%XX` escape or a UTF-8 char. */
 function wsTruncateEscapedToken(text, maxBytes) {
     let out = wsTruncateUtf8(text, maxBytes);
-    const lastPercent = out.lastIndexOf('%');
-    if (lastPercent !== -1 && out.length - lastPercent < 3)
+    // Trimming a partial `%XX` can expose another one ("%%2" -> "%"), so
+    // repeat until the tail is not a partial escape (F0228).
+    while (true) {
+        const lastPercent = out.lastIndexOf('%');
+        if (lastPercent === -1 || out.length - lastPercent >= 3)
+            return out;
         out = out.slice(0, lastPercent);
-    return out;
+    }
 }
 /** The handoff note the session file carries, as the first context line. */
 function wsHandoffLine(activeSession, maxBytes = WORKING_SET_SUMMARY_MAX_BYTES) {
@@ -5464,7 +5471,7 @@ export async function runWorkingSetTurnBoundary(scopeInput, eventId, turnId, pre
     const advanced = await advanceWorkingSetTurn(state, scope.namespace, scope.sessionId, scope.projectRoot, [], wsExpansion);
     advanced.active_turn_id = newTurn ? turnId : advanced.active_turn_id;
     const final = wsFinalize(advanced, scope, parent);
-    const changed = final.fingerprint !== before.frame_fingerprint ||
+    const changedBeforePreserve = final.fingerprint !== before.frame_fingerprint ||
         final.state.turn_seq !== before.turn_seq;
     if (!preserveFingerprints) {
         if (before.last_injected_fingerprint !== wsEmptyFingerprint() &&
@@ -5484,7 +5491,10 @@ export async function runWorkingSetTurnBoundary(scopeInput, eventId, turnId, pre
         frame: final.frame,
         fingerprint: final.fingerprint,
         goldenFingerprint: final.goldenFingerprint,
-        changed
+        // A preserved boundary marks nothing sent: the next call re-delivers the
+        // frame, so a pre-preserve difference must not be reported as delivered
+        // (F0472). Without the flag the ordinary comparison stands.
+        changed: preserveFingerprints ? false : changedBeforePreserve
     };
 }
 async function runWorkingSetContextCycleInternal(scopeInput, markInjected) {

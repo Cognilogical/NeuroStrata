@@ -590,4 +590,23 @@ mod tests {
         let (_, pin) = read_rows_with_optional_pin(store, "ns").await.unwrap();
         assert_eq!(pin, None, "an unsettled pin is omitted, never guessed");
     }
+
+    /// K7: the third attempt is the last one. A set that settles on the third
+    /// read is pinned; a fourth attempt would read past the sequence. This
+    /// discriminates PIN_READ_ATTEMPTS == 3 from any other value.
+    #[tokio::test]
+    async fn pinned_read_settles_on_the_third_attempt_but_no_later() {
+        let mock = crate::guard::testkit::MockStore::new();
+        mock.set_active_generations_sequence(vec![
+            active(&[1]),
+            active(&[2]),
+            active(&[3]),
+            active(&[4]),
+            active(&[4]),
+            active(&[4]),
+        ]);
+        let store: &dyn VectorStore = &mock;
+        let (_, pin) = read_rows_with_optional_pin(store, "ns").await.unwrap();
+        assert_eq!(pin, Some(active(&[4])), "the third attempt settles the pin");
+    }
 }

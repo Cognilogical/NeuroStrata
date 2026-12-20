@@ -1857,4 +1857,24 @@ test('cli-hook truncation caps byte length including marker (F0222)', async () =
   // Maximality: one more astral char would exceed budget.
   const withoutMarker = out.slice(0, -marker.length)
   assert.ok(Buffer.byteLength(withoutMarker + '🙂' + marker) > 16384)
+  // F0229: the cut falls on grapheme clusters. A family emoji (four code
+  // points joined by ZWJ) placed so the old code-point loop would keep only
+  // its first member plus the trailing ZWJ must be dropped whole.
+  const family = '👨\u200d👩\u200d👧\u200d👦'
+  const budget = 16384 - Buffer.byteLength(marker)
+  const filler = 'a'.repeat(budget - 7)
+  const split = fn(filler + family + 'b'.repeat(100))
+  assert.ok(split.endsWith(marker), 'missing truncation marker')
+  const kept = split.slice(0, -marker.length)
+  assert.equal(kept, filler, 'a cut must not split a grapheme cluster')
+  assert.ok(!kept.endsWith('\u200d'), 'trailing ZWJ would join the marker')
+  // Maximality is now per cluster: the whole family fits no longer.
+  assert.ok(Buffer.byteLength(kept + family + marker) > 16384)
+  // A combining mark never survives without its base.
+  const combining = 'e\u0301'.repeat(20)
+  const base = 'a'.repeat(budget - 1)
+  const marked = fn(base + combining)
+  const keptMarks = marked.slice(0, -marker.length)
+  assert.equal(keptMarks, base)
+  assert.ok(!/[\u0300-\u036f]/.test(keptMarks), 'lone combining mark kept')
 })

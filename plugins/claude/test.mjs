@@ -1214,7 +1214,71 @@ test('Stop replies are normalized in the stand-in bundle path too', () => {
   }
 })
 
-test('Stop strips hookSpecificOutput.additionalContext when a frame is pending (C-N2)', () => {
+test('Stop reply shaping keeps only the documented fields, per branch (K3)', () => {
+  const root = canonicalTempDir('ns-claude-stop-branches-')
+  try {
+    const runnerDir = join(root, 'runner')
+    mkdirSync(join(runnerDir, 'dist'), { recursive: true })
+    copyFileSync(RUNNER, join(runnerDir, 'cli-hook.mjs'))
+    writeFileSync(
+      join(runnerDir, 'dist', 'index.js'),
+      [
+        'export const initialize = async () => {}',
+        'export const readHarnessConfig = () => ({})',
+        'export const resolveHookProjectDir = () => process.env.CLAUDE_PROJECT_DIR',
+        'export const usableNamespace = (value) => value',
+        'export default {',
+        '  handleHookEvent: async () => JSON.parse(process.env.STOP_REPLY)',
+        '}'
+      ].join('\n')
+    )
+    const runStop = (reply) => {
+      const run = spawnSync(
+        process.execPath,
+        [join(runnerDir, 'cli-hook.mjs')],
+        {
+          input: JSON.stringify({
+            hook_event_name: 'Stop',
+            session_id: 'ses-claude-gc',
+            cwd: root
+          }),
+          cwd: root,
+          env: {
+            ...process.env,
+            CLAUDE_PROJECT_DIR: root,
+            STOP_REPLY: JSON.stringify(reply)
+          },
+          encoding: 'utf8',
+          timeout: 30000
+        }
+      )
+      assert.equal(run.status, 0, run.stderr)
+      return JSON.parse(run.stdout)
+    }
+    // block keeps its reason ...
+    assert.deepEqual(runStop({ decision: 'block', reason: 'keep working' }), {
+      continue: true,
+      decision: 'block',
+      reason: 'keep working'
+    })
+    // ... and a block without one invents no reason field.
+    assert.deepEqual(runStop({ decision: 'block' }), {
+      continue: true,
+      decision: 'block'
+    })
+    // A reason with no block decision controls nothing and is dropped.
+    assert.deepEqual(runStop({ reason: 'orphan' }), { continue: true })
+    // Non-object replies shape to the bare continuation.
+    for (const reply of ['a string', 42, null, [1, 2]]) {
+      assert.deepEqual(runStop(reply), { continue: true }, String(reply))
+    }
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Stop drops hookSpecificOutput and preserves both injection marks when a frame is pending (C-N2)', () => {
   const root = canonicalTempDir('ns-claude-stop-strip-')
   try {
     writeClaudeWorkingSetParent(root)
@@ -1231,6 +1295,7 @@ test('Stop strips hookSpecificOutput.additionalContext when a frame is pending (
     const session = JSON.parse(readFileSync(sessionFile, 'utf8'))
     session.golden_rules = ['strip-me rule']
     writeFileSync(sessionFile, JSON.stringify(session))
+    const before = JSON.parse(readFileSync(sessionFile, 'utf8')).working_set
 
     const stop = runClaudeReply(
       {
@@ -1247,6 +1312,14 @@ test('Stop strips hookSpecificOutput.additionalContext when a frame is pending (
     assert.equal(
       Object.prototype.hasOwnProperty.call(stop, 'hookSpecificOutput'),
       false
+    )
+    // The mechanism, not just the reply shape: the boundary preserved both
+    // marks, so the next tool call still sees the frame as uninjected.
+    const after = JSON.parse(readFileSync(sessionFile, 'utf8')).working_set
+    assert.equal(after.frame_fingerprint, before.frame_fingerprint)
+    assert.equal(
+      after.last_injected_fingerprint,
+      before.last_injected_fingerprint
     )
   } finally {
     resetModuleState()

@@ -671,6 +671,7 @@ export type WorkingSetExpansion = (request: WorkingSetExpansionRequest) => Promi
 /** Internal seams for the working-set tests in `test.mjs`. */
 export declare const __workingSetTest: {
     projectId(projectRoot: string): string | null;
+    truncateEscapedToken(text: string, maxBytes: number): string;
 };
 /** Mirrors the first-match Rust/Lean working-set decision table exactly. */
 export declare function evaluateWorkingSetEviction(input: {
