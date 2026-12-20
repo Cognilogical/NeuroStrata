@@ -156,6 +156,35 @@ function noOpReply(name) {
   return {}
 }
 
+// A Stop reply can wake the agent as a new turn, so a handler may not smuggle
+// context fields into it. Keep only the explicit continue flag, the bounded
+// user-facing fields, and a documented block decision, at any depth the
+// handler returned them (F0475, the same rule as Claude's stopReply).
+function stopReply(reply) {
+  const out = { continue: true }
+  if (!reply || typeof reply !== 'object') return out
+  if (typeof reply.continue === 'boolean') out.continue = reply.continue
+  if (
+    typeof reply.systemMessage === 'string' &&
+    reply.systemMessage.length <= 4096
+  ) {
+    out.systemMessage = reply.systemMessage
+  }
+  if (typeof reply.stopReason === 'string' && reply.stopReason.length <= 1024) {
+    out.stopReason = reply.stopReason
+  }
+  if (reply.decision === 'block') {
+    out.decision = 'block'
+    out.reason =
+      typeof reply.reason === 'string' &&
+      reply.reason.length <= 1024 &&
+      reply.reason
+        ? reply.reason
+        : 'Blocked by NeuroStrata hook'
+  }
+  return out
+}
+
 function normalizedPreToolUse(event) {
   return {
     ...event,
@@ -319,7 +348,7 @@ async function main() {
     }
     out = {}
   } else if (name === 'Stop') {
-    out = await handler(event)
+    out = stopReply(await handler(event))
   } else {
     out = noOpReply(name)
   }

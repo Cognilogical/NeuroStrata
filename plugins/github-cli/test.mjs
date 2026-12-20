@@ -710,6 +710,30 @@ test('working-set GC sessionStart preToolUse and agentStop preserve native shape
   }
 })
 
+test('a Stop reply is allowlisted whatever the handler returns (F0475)', () => {
+  const root = canonicalTempDir('ns-github-stop-allowlist-')
+  try {
+    writeGithubWorkingSetParent(root)
+    // The handler answers as it would for the event it was given (a
+    // PreToolUse, whose reply carries hookSpecificOutput). At Stop none of
+    // that may reach the host: it would wake the agent as a new turn.
+    const { reply } = runGithubReply(
+      {
+        sessionId: 'ses-github-gc',
+        hook_event_name: 'PreToolUse',
+        toolName: 'read',
+        toolArgs: { path: 'a.ts' }
+      },
+      'Stop',
+      root
+    )
+    assert.deepEqual(reply, { continue: true })
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 // ── PR #400: event-specific hook failure replies ────────────────────────
 test('hook runner replies in the shape of the failing event (#400)', async () => {
   const { spawnSync } = await import('node:child_process')
