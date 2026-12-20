@@ -23,14 +23,14 @@
 
 The installer writes one config file per harness, each naming the namespace:
 
-| Harness     | Config file                                                                                         |
-| ----------- | --------------------------------------------------------------------------------------------------- |
-| Claude Code | `.NeuroStrata/plugins/claude/neurostrata.json` (`{"id": "neurostrata-claude", "namespace": "..."}`) |
-| OpenCode    | `.opencode/neurostrata-plugin.json` (`neurostrata.namespace`)                                       |
-| Codex       | `.codex/plugins/neurostrata.json` (hooks: `.codex/hooks.json`)                                      |
-| Hermes      | `.hermes/plugins/neurostrata.json`                                                                  |
-| OpenClaw    | `.openclaw/plugins/neurostrata.json`                                                                |
-| GitHub CLI  | `.NeuroStrata/plugins/github-cli/copilot-extension.json` (hooks: `.github/hooks/neurostrata.json`)  |
+| Harness     | Config file                                                                                            |
+| ----------- | ------------------------------------------------------------------------------------------------------ |
+| Claude Code | `.NeuroStrata/plugins/claude/neurostrata.json` (`{"id": "neurostrata-claude", "namespace": "..."}`)    |
+| OpenCode    | `.opencode/neurostrata-plugin.json` (`neurostrata.namespace`)                                          |
+| Codex       | `.codex/plugins/neurostrata.json` (paths resolve from the repository root; hooks: `.codex/hooks.json`) |
+| Hermes      | `.hermes/plugins/neurostrata.json`                                                                     |
+| OpenClaw    | `.openclaw/plugins/neurostrata.json`                                                                   |
+| GitHub CLI  | `.NeuroStrata/plugins/github-cli/copilot-extension.json` (hooks: `.github/hooks/neurostrata.json`)     |
 
 Each CLI hook runner (`cli-hook.mjs`) reads its harness's config file (`readHarnessConfig`) and passes it to the plugin as config; the plugin reads `NEUROSTRATA_NAMESPACE` itself, in its own place in the order. The runner the installer writes to `<root>/.NeuroStrata/plugins/<harness>/` reads `<root>`'s config first, then the one at the project folder's checkout top (and its main checkout's, for a linked worktree). The Claude hooks (PreToolUse, SessionStart, Stop, SessionEnd, PreCompact) run `node "<runner>"`, with no namespace in the command. An older install's `NEUROSTRATA_NAMESPACE=<ns> node "<runner>"` commands are repaired by the installer: the first namespace they name (SessionStart, then PreToolUse, then Stop) is written to Claude's config file and read back before the commands lose it; if that fails, those commands stay as they are and the install reply carries a warning. A fresh install whose config file cannot be written still installs the hooks, with the same warning.
 

@@ -2863,12 +2863,13 @@ export class NeuroStrataMCPClient {
     const pending = readPendingSessionEvents(projectRoot, now)
     this.pendingRoot = null
     // Only reports queued under this client's authority go out with its
-    // token (P2-11); a planted entry stays on disk until it expires and is
-    // never delivered by a mismatched flusher. Entries queued before the
-    // binding existed carry no auth and are accepted as legacy.
+    // token (P2-11): a planted or missing-auth entry is never delivered by a
+    // tokened client. Legacy no-auth entries are accepted only for no-token
+    // clients (cannot bypass a real token binding).
     const binding = sessionEventAuthBinding(this.endpoint, this.token)
     for (const e of pending) {
-      if (e.auth && e.auth !== binding) continue
+      const legacyNoToken = !this.token && !e.auth
+      if (!legacyNoToken && e.auth !== binding) continue
       const result = await this.postSessionEvent(pendingBody(e))
       if (!result.ok && sessionEventRetriable(result.status)) {
         this.pendingRoot = projectRoot
@@ -5775,7 +5776,6 @@ export function renderWorkingSetFrame(
       )
       const manifest = `[NeuroStrata Golden Rule Manifest] count=${golden.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
       goldenLines.push(manifest)
-      goldenMarkLines.push(manifest)
       // Rules the frame could not hold still arrive: each call renders the
       // window after the last one. rule_window_seq advances once per tool
       // cycle in runWorkingSetToolCycle (tool cycles are not turns, so
@@ -5788,6 +5788,15 @@ export function renderWorkingSetFrame(
         golden.length > 0
           ? (state.turn_seq + (state.rule_window_seq ?? 0)) % golden.length
           : 0
+      // Mark ALL rules (not only the shown window) so an out-of-window edit
+      // changes the fingerprint and the frame is re-sent (F0459), and include
+      // the window start so rotation still advances one window per tool cycle
+      // (F0461) instead of latching the first window as sent forever.
+      goldenMarkLines.push(manifest)
+      goldenMarkLines.push(`[window] start=${start} count=${golden.length}\n`)
+      for (const node of golden) {
+        goldenMarkLines.push(wsGoldenProjection(node, node.summary))
+      }
       const rotated = [...golden.slice(start), ...golden.slice(0, start)]
       let deferredUsed = 0
       for (const node of rotated) {
@@ -5807,12 +5816,21 @@ export function renderWorkingSetFrame(
             wsTruncateUtf8(node.summary, summaryBudget)
           )
         }
-        if (deferredUsed + Buffer.byteLength(line) > availableBytes) continue
+        if (deferredUsed + Buffer.byteLength(line) > availableBytes) {
+          // F0461: guarantee progress — always place at least one rule per
+          // window, even if it must be shrunk to the remaining bytes. Cut on
+          // an escape boundary so a truncated line never exposes a partial
+          // `%XX` token (F0227).
+          if (deferredUsed === 0 && availableBytes > 0) {
+            line = wsTruncateEscapedToken(line, availableBytes)
+            if (Buffer.byteLength(line) > 0) {
+              goldenLines.push(line)
+              deferredUsed += Buffer.byteLength(line)
+            }
+          }
+          continue
+        }
         goldenLines.push(line)
-        // The full projection of a shown rule: a tail edit changes the mark
-        // even when the rendered window is byte-identical, and the rotating
-        // window still changes it because the shown set changes.
-        goldenMarkLines.push(wsGoldenProjection(node, node.summary))
         deferredUsed += Buffer.byteLength(line)
       }
     }
