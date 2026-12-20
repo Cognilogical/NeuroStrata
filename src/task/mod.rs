@@ -63,6 +63,15 @@ fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     }
 }
 
+/// `None` when the argument is left out or null; any other type is an error.
+fn optional_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("ERROR: '{}' must be true or false.", key)),
+    }
+}
+
 fn string_list(args: &Value, key: &str) -> Result<Vec<String>, String> {
     match args.get(key) {
         None => Ok(Vec::new()),
@@ -2855,14 +2864,12 @@ fn task_block_entry_id(line: &str) -> Option<&str> {
 fn persist_active_session_file_with_home(
     project_root: &std::path::Path,
     namespace: &str,
-    golden_rules: &[SearchResult],
     active_task: Option<(&str, &MemoryPayload)>,
     homes: &[std::path::PathBuf],
 ) {
     persist_session_file_dropping_stale(
         project_root,
         namespace,
-        golden_rules,
         active_task,
         &SessionClaimScan::default(),
         None,
@@ -3153,7 +3160,6 @@ pub(super) fn verify_session_attestation(
 fn persist_session_file_dropping_stale(
     project_root: &std::path::Path,
     namespace: &str,
-    golden_rules: &[SearchResult],
     active_task: Option<(&str, &MemoryPayload)>,
     scan: &SessionClaimScan,
     stale_observed_at: Option<i64>,
@@ -3168,7 +3174,7 @@ fn persist_session_file_dropping_stale(
     persist_session_file_classified(
         project_root,
         namespace,
-        golden_rules,
+        &[],
         active_task,
         &scan,
         stale_observed_at,
@@ -5313,6 +5319,7 @@ async fn classify_session_claims(
 /// Test seam: runs before each task-store read of the session-file
 /// machinery, labeled by call site so a test can tell the pre-lock
 /// stale-claim scan from the guarded revalidations apart.
+/// Test seam hook payload: a callback run at each labeled read site.
 #[cfg(test)]
 type StaleReadHook = Box<dyn Fn(&'static str) + Send + Sync>;
 
@@ -5782,17 +5789,65 @@ pub async fn build_task_graph_context_with_delivery(
     )>,
 ) -> (Value, String) {
     let golden_rules = collect_golden_rules(store, namespace, None).await;
+    build_task_graph_context_with_rules(
+        store,
+        namespace,
+        task_id,
+        vector,
+        payload,
+        delivered_scope,
+        &golden_rules,
+    )
+    .await
+}
+
+/// As [`build_task_graph_context_with_delivery`], but the Golden Rules were
+/// already read. A listing builds one block per in-progress row: reading the
+/// rules once per listing makes every block describe one snapshot instead of
+/// one read per row, and removes the repeatable per-row cost of that read.
+pub(crate) async fn build_task_graph_context_reusing_rules(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+    vector: &[f32],
+    payload: &MemoryPayload,
+    golden_rules: &[SearchResult],
+) -> (Value, String) {
+    build_task_graph_context_with_rules(
+        store,
+        namespace,
+        task_id,
+        vector,
+        payload,
+        None,
+        golden_rules,
+    )
+    .await
+}
+
+async fn build_task_graph_context_with_rules(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+    vector: &[f32],
+    payload: &MemoryPayload,
+    delivered_scope: Option<(
+        &crate::context::delivered::DeliveredLedger,
+        &crate::context::delivered::SessionScope,
+    )>,
+    golden_rules: &[SearchResult],
+) -> (Value, String) {
     let mut golden_json = Vec::new();
     // Every rule, also the held and deferred ones below: the byte budget is
     // for the session's own reply, and a subagent has no later call.
-    let golden_lines = golden_prompt_lines(&golden_rules);
+    let golden_lines = golden_prompt_lines(golden_rules);
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut golden_bytes: usize = 0;
     let mut shown_fresh: usize = 0;
     let mut held_golden_ids: Vec<String> = Vec::new();
     let mut held_golden_json: Vec<Value> = Vec::new();
 
-    for r in &golden_rules {
+    for r in golden_rules {
         // Whole, not a snippet: a session is sent a rule once, so a cut copy
         // would be the only one it gets.
         let presented =
@@ -9827,7 +9882,241 @@ pub async fn handle_task_get(args: Value, store: Arc<dyn VectorStore>) -> String
     task_get_with_delivery(args, store, &Default::default()).await
 }
 
+/// Logged when a listing looks like one from a plugin older than the
+/// `include_prompt_injection` default of false. An agent can send the same
+/// call, so the text says "may be".
+const OLD_PLUGIN_WARNING: &str = "neurostrata_task_list was called for in_progress tasks without include_prompt_injection, so each in_progress row got its subagent prompt block, with one search per task. The caller may be an older harness plugin; current plugins send the argument. To refresh the plugin files, call neurostrata_get_snapshot in that project or run `neurostrata-mcp hooks install` there, then restart the harness. Update a plugin installed another way by hand. Logged once per namespace; the daemon remembers a bounded number of namespaces, and past that bound the set resets, so a namespace may warn again.";
+
+/// The namespaces [`OLD_PLUGIN_WARNING`] was logged for.
+///
+/// Bounded: a long-lived daemon can see many namespaces, and one retained
+/// string per namespace is unbounded growth. Past the cap the set resets, so
+/// an old namespace may warn once more -- the warning is advisory, memory is
+/// not.
+#[derive(Default)]
+struct OldPluginWarnings(StdMutex<HashSet<String>>);
+
+/// The most namespaces [`OLD_PLUGIN_WARNING`] remembers before the set resets.
+const OLD_PLUGIN_WARNING_NAMESPACES: usize = 1024;
+
+/// The call a plugin older than the `include_prompt_injection` default of
+/// false sends for a subagent's prompt: `status: "in_progress"` with the
+/// argument omitted. That plugin ignores task_list errors and starts the
+/// subagent anyway, and a running one is not reloaded when its files are
+/// refreshed, so the call gets the block (and the Golden Rules in it) as
+/// before. Omission is the only evidence of the old shape: an explicit `null`
+/// is what a current client may serialize for an unset value, so it is not
+/// the older call and stays lean.
+fn older_plugin_call(prompt_injection_left_out: bool, status: Option<Status>) -> bool {
+    prompt_injection_left_out && status == Some(Status::InProgress)
+}
+
+impl OldPluginWarnings {
+    /// True the first time a namespace gets the call an older plugin sends
+    /// when it wants the prompt block: `status: "in_progress"` with
+    /// `include_prompt_injection` omitted, answered with at least one row.
+    /// Current plugins always send the argument, and an explicit null is not
+    /// omission: a client may serialize unset values as null, so it is not
+    /// evidence of an older plugin and does not warn.
+    fn due(
+        &self,
+        prompt_injection_left_out: bool,
+        namespace: &str,
+        status: Option<Status>,
+        rows: usize,
+    ) -> bool {
+        older_plugin_call(prompt_injection_left_out, status) && rows > 0 && {
+            let mut seen = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let full = seen.len() >= OLD_PLUGIN_WARNING_NAMESPACES;
+            if full && !seen.contains(namespace) {
+                seen.clear();
+            }
+            seen.insert(namespace.to_string())
+        }
+    }
+}
+
+/// `neurostrata_task_list`: one short row per task. A row leaves out the
+/// description unless `include_description` asks for it, and the prompt block
+/// unless `include_prompt_injection` is true or the call is an older plugin's
+/// (see [`older_plugin_call`]: `in_progress` with the flag omitted). An
+/// explicit `false` or `null` is the lean listing, and a default listing (no
+/// `status`) never gets the block.
+/// `query` still matches the
+/// description, so a row can match on text it does not show.
+/// `neurostrata_task_get` returns one task's description. `query` matches by
+/// Unicode lowercasing, not case folding: `straße` does not match `strasse`.
 pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> String {
+    static WARNINGS: std::sync::LazyLock<OldPluginWarnings> =
+        std::sync::LazyLock::new(OldPluginWarnings::default);
+    task_list_with_warnings(args, store, &WARNINGS).await
+}
+
+fn refresh_root_dedupe_key(root: &std::path::Path) -> String {
+    dunce::canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .to_string_lossy()
+        .to_string()
+}
+
+fn push_candidate_refresh_root(
+    out: &mut Vec<std::path::PathBuf>,
+    seen: &mut std::collections::HashSet<String>,
+    root: std::path::PathBuf,
+    target_namespace: &str,
+) {
+    let Some(root) = walk_to_worktree_marker(&root) else {
+        return;
+    };
+    if crate::root_marker::refuse_root_target(&root).is_some() {
+        return;
+    }
+    if !project_namespace_matches_target(&root, target_namespace) {
+        return;
+    }
+    let key = refresh_root_dedupe_key(&root);
+    if seen.insert(key) {
+        out.push(root);
+    }
+}
+
+fn project_namespace_matches_target(root: &std::path::Path, target_namespace: &str) -> bool {
+    match crate::root_marker::read_marker(root) {
+        crate::root_marker::MarkerRead::Valid(cfg) => {
+            cfg.namespace.eq_ignore_ascii_case(target_namespace)
+        }
+        _ => crate::task::harness_plugins::explicit_namespace(root)
+            .ok()
+            .is_some_and(|ns| ns.eq_ignore_ascii_case(target_namespace)),
+    }
+}
+
+async fn candidate_refresh_roots(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    match registry_project_root(store, namespace).await {
+        Ok(Some(root)) => push_candidate_refresh_root(&mut out, &mut seen, root, namespace),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(
+                namespace = %namespace,
+                error = %e,
+                "older-plugin task_list refresh: registry root lookup failed"
+            );
+        }
+    }
+
+    match crate::config::Config::load() {
+        Ok(cfg) => {
+            for ctx in cfg.project_contexts.values() {
+                let project = match (ctx.file_name(), ctx.parent()) {
+                    (Some(name), Some(parent)) if name == ".NeuroStrata" => parent.to_path_buf(),
+                    _ => ctx.clone(),
+                };
+                push_candidate_refresh_root(&mut out, &mut seen, project, namespace);
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                namespace = %namespace,
+                error = %e,
+                "older-plugin task_list refresh: config load failed; skipping configured project contexts"
+            );
+        }
+    }
+
+    match store.list(namespace, None, Some("directory")).await {
+        Ok(dirs) => {
+            for d in &dirs {
+                if let Some(p) = d
+                    .payload
+                    .metadata
+                    .get("absolute_path")
+                    .and_then(|v| v.as_str())
+                    .filter(|p| !p.trim().is_empty())
+                {
+                    push_candidate_refresh_root(
+                        &mut out,
+                        &mut seen,
+                        std::path::PathBuf::from(p),
+                        namespace,
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                namespace = %namespace,
+                error = %e,
+                "older-plugin task_list refresh: directory row lookup failed"
+            );
+        }
+    }
+
+    if let Some(served) = crate::daemon::served_project_root() {
+        push_candidate_refresh_root(&mut out, &mut seen, served, namespace);
+    }
+
+    out
+}
+
+async fn refresh_older_plugin_installs(store: &Arc<dyn VectorStore>, namespace: &str) {
+    let roots = candidate_refresh_roots(store, namespace).await;
+    if roots.is_empty() {
+        tracing::warn!(
+            namespace = %namespace,
+            "older-plugin task_list refresh: no refreshable project root found for namespace; plugin files not refreshed"
+        );
+        return;
+    }
+    for root in roots {
+        let report = harness_plugins::auto_install_detected_plugins(
+            &root,
+            harness_plugins::ConfigNamespace::Keep(Some(namespace)),
+            None,
+        );
+        let warnings = report
+            .get("warnings")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if warnings.is_empty() {
+            tracing::debug!(
+                namespace = %namespace,
+                root = %root.display(),
+                installed_plugins = report
+                    .get("installed_plugins")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0),
+                "older-plugin task_list refresh refreshed harness plugin files"
+            );
+        } else {
+            for warning in &warnings {
+                let warning = warning
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| warning.to_string());
+                tracing::warn!(
+                    namespace = %namespace,
+                    root = %root.display(),
+                    warning = %warning,
+                    "older-plugin task_list refresh warning"
+                );
+            }
+        }
+    }
+}
+
+async fn task_list_with_warnings(
+    args: Value,
+    store: Arc<dyn VectorStore>,
+    warnings: &OldPluginWarnings,
+) -> String {
     let namespace = match required_str(&args, "namespace") {
         Ok(v) => v,
         Err(e) => return e,
@@ -9837,9 +10126,12 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
     }
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
 
-    let status_filter = match arg_str(&args, "status") {
-        None => None,
-        Some(s) => match Status::parse(s) {
+    // `status` and `assignee` are refused on a wrong type like `query` and
+    // the flags: silently ignoring one returned the whole listing, and for
+    // `status` it also skipped the older-plugin prompt-block fallback.
+    let status_filter = match args.get("status") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match Status::parse(s) {
             Some(st) => Some(st),
             None => {
                 return format!(
@@ -9848,32 +10140,76 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
                 );
             }
         },
+        Some(_) => return "ERROR: 'status' must be a string.".to_string(),
     };
-    let assignee_filter = arg_str(&args, "assignee").map(|s| s.to_string());
-    let include_done = args
-        .get("include_done")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let ready_only = args.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
+    let assignee_filter = match args.get("assignee") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return "ERROR: 'assignee' must be a string.".to_string(),
+    };
+    // A blank query is no filter, as in neurostrata_context_plan.
+    // Another type is refused: ignoring it would return the whole listing.
+    let query = match args.get("query") {
+        None | Some(Value::Null) => None,
+        // The same per-character lowercasing the row match uses, so both
+        // sides of the comparison are transformed identically.
+        Some(Value::String(q)) => Some(
+            q.trim()
+                .chars()
+                .flat_map(char::to_lowercase)
+                .collect::<String>(),
+        )
+        .filter(|q| !q.is_empty()),
+        Some(_) => return "ERROR: 'query' must be a string.".to_string(),
+    };
+    let include_description = match optional_bool(&args, "include_description") {
+        Ok(v) => v.unwrap_or(false),
+        Err(e) => return e,
+    };
+    let include_done = match optional_bool(&args, "include_done") {
+        Ok(v) => v.unwrap_or(false),
+        Err(e) => return e,
+    };
+    let ready_only = match optional_bool(&args, "ready") {
+        Ok(v) => v.unwrap_or(false),
+        Err(e) => return e,
+    };
     // Retired rows are history, and history is not work: the gate does not
     // judge them and the snapshot does not offer them, so the listing does
     // not either. The opt-in shows them, labelled, for the audit.
-    let include_retired = args
-        .get("include_retired")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let include_history = args
-        .get("include_history")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let include_retired = match optional_bool(&args, "include_retired") {
+        Ok(v) => v.unwrap_or(false),
+        Err(e) => return e,
+    };
+    let include_history = match optional_bool(&args, "include_history") {
+        Ok(v) => v.unwrap_or(false),
+        Err(e) => return e,
+    };
     // The block is a hybrid search and a graph expansion per in-progress
-    // task. A caller that only asks which task is active (the plugins'
-    // pre-edit hook, on every mutating tool call) opts out; with many tasks
-    // in progress the default listing outlasts the hook's time limit.
-    let include_prompt_injection = args
-        .get("include_prompt_injection")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    // task, and it repeats the Golden Rules on every row, so only a caller
+    // that needs the brief (a plugin building a subagent's prompt) asks for
+    // it. With many tasks in progress, building it outlasts a hook's time
+    // limit.
+    let include_prompt_injection = match optional_bool(&args, "include_prompt_injection") {
+        Ok(v) => v.unwrap_or(false),
+        Err(e) => return e,
+    };
+    // Only an omitted argument is an older plugin's call. An explicit null is
+    // a current client's way of saying "unset", so it stays lean like an
+    // explicit false: no block, no search, no warning. Omission on an
+    // in_progress listing gets the block and counts for the census.
+    let prompt_injection_left_out = args.get("include_prompt_injection").is_none();
+    let include_prompt_injection =
+        include_prompt_injection || older_plugin_call(prompt_injection_left_out, status_filter);
+
+    // The older plugin's call refreshes harness plugin files before the task
+    // listing and before any listing-error return. That gives the next hook or
+    // CLI process the fail-closed guard even when this listing is empty,
+    // filtered out, or fails. Only the older-plugin call shape refreshes;
+    // explicit false/null and non-in_progress calls stay untouched.
+    if older_plugin_call(prompt_injection_left_out, status_filter) {
+        refresh_older_plugin_installs(&store, &namespace).await;
+    }
 
     // Task rows only: the listing and the blocker statuses both read tasks and
     // nothing else, and listing the whole namespace grew the daemon ~100 MB per
@@ -9931,6 +10267,46 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
                 && is_ready(&m.id, &m.payload, &statuses, &committed)
         });
     }
+    // Last, because it lowercases each remaining row's text.
+    if let Some(query) = &query {
+        tasks.retain(|m| {
+            let description = m
+                .payload
+                .metadata
+                .get("task")
+                .and_then(|t| t.get("description"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            // `query` is already lowercase, so an exact hit needs no
+            // allocation; otherwise lowercase into one buffer reused across
+            // the row's fields instead of a fresh string per field.
+            let mut lowered = String::new();
+            for text in [m.id.as_str(), m.payload.content.as_str(), description] {
+                if text.contains(query.as_str()) {
+                    return true;
+                }
+                lowered.clear();
+                lowered.extend(text.chars().flat_map(char::to_lowercase));
+                if lowered.contains(query.as_str()) {
+                    return true;
+                }
+            }
+            false
+        });
+    }
+
+    if warnings.due(
+        prompt_injection_left_out,
+        &namespace,
+        status_filter,
+        tasks.len(),
+    ) {
+        tracing::warn!(
+            namespace = ?namespace,
+            "{}",
+            OLD_PLUGIN_WARNING
+        );
+    }
 
     // Highest priority first; ties keep the list deterministic by id.
     tasks.sort_by(|a, b| {
@@ -9949,6 +10325,9 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
             let mut summary = task_summary(&m.id, &m.payload, include_history);
             if let Some(obj) = summary.as_object_mut() {
                 obj.insert("ready".to_string(), json!(ready));
+                if !include_description {
+                    obj.remove("description");
+                }
             }
             label_history_row(&mut summary, &m.payload, retired);
             summary
@@ -9961,6 +10340,20 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
     // standard header "### NeuroStrata Task & Graph Context", ALWAYS recompute
     // via build_task_graph_context (so archived rules / new rules are reflected).
     // If cached does NOT start with that header (synthetic test fixture), keep it.
+    //
+    // The Golden Rules are read once for the whole listing, not once per row:
+    // every block in one reply then describes the same rule snapshot, and the
+    // read repeats with the listing, not with each row in it. Every in-progress
+    // row still gets its block -- nothing is truncated.
+    let needs_rules = include_prompt_injection
+        && tasks
+            .iter()
+            .any(|m| gate::task_status(m) == Status::InProgress);
+    let golden_rules = if needs_rules {
+        collect_golden_rules(&store, &namespace, None).await
+    } else {
+        Vec::new()
+    };
     for (i, m) in tasks.iter().enumerate() {
         if include_prompt_injection && gate::task_status(m) == Status::InProgress {
             let expected_goal = format!("| Goal: {}\n", m.payload.content);
@@ -9986,19 +10379,29 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
                 .await
                 .map(|(_task, vec)| vec)
                 .unwrap_or_default();
-            let (_hits, prompt) =
-                build_task_graph_context(&store, &namespace, &m.id, &vector, &m.payload).await;
+            let (_hits, prompt) = build_task_graph_context_reusing_rules(
+                &store,
+                &namespace,
+                &m.id,
+                &vector,
+                &m.payload,
+                &golden_rules,
+            )
+            .await;
             if let Some(obj) = summaries[i].as_object_mut() {
                 obj.insert("subagent_prompt_injection".to_string(), json!(prompt));
             }
         }
     }
 
-    encode(&json!({
+    // Compact, unlike the other task replies: a listing is many rows, and
+    // indentation adds to each one.
+    json!({
         "namespace": namespace,
         "count": summaries.len(),
         "tasks": summaries,
-    }))
+    })
+    .to_string()
 }
 
 // ── tool: neurostrata_task_complete ────────────────────────────────────────
@@ -10062,7 +10465,7 @@ async fn build_registry_write(
                 return Err(format!(
                     "ERROR: could not read the domain registry: {}",
                     crate::registry::registry_error_message(namespace, &e)
-                ))
+                ));
             }
         };
     // Merge into the existing structured entries so a v2 registry keeps its
@@ -12136,7 +12539,9 @@ and committed in this session or filed as a tracked task via
 ## 1. Zero-Action Start (mandatory)
 Pre-flight every session with `neurostrata_get_snapshot` (`namespace: "{ns}"`).
 No code or file edits until a task exists AND is claimed by this session:
-1. `neurostrata_task_list` with `ready: true` to pick up existing work, or
+1. `neurostrata_task_list` with `ready: true` to pick up existing work
+   (`query` finds a task by text; rows leave out the description, which
+   `neurostrata_task_get` returns), or
 2. `neurostrata_task_create` (namespace, title) then `neurostrata_task_claim`
    (id, namespace, assignee, session_id).
 Never use TodoWrite, TaskCreate, `bd`, or markdown TODO lists: tasks live in
@@ -12156,7 +12561,7 @@ Every 3–5 mutation steps, pause and append a state summary on the task via
 `neurostrata_task_update` (`note` appends to history). Maintain a running
 conversational transcript via `neurostrata_append_log`. The task record IS
 Tier-3 task memory -- recover a session with `neurostrata_task_list` +
-`neurostrata_get_memory`, not log archaeology.
+`neurostrata_task_get`, not log archaeology.
 
 ## 4. Memory, Knowledge Base & Automatic Graph-First Propagation
 NeuroStrata is a general-purpose, project-oriented memory, knowledge-base, and
@@ -12167,6 +12572,7 @@ used only when anchoring to specific files or code symbols; correct outdated
 records via `neurostrata_supersede_memory`; never bulk-delete).
 - **Graph-First Lookup:** Before blind `grep`/`glob` or editing files, query `neurostrata_memories_for_file`, `neurostrata_related`, `neurostrata_trace_call_chain`, `neurostrata_impact_analysis`, `neurostrata_search_memory` (`mode`: `"hybrid"` (default), `include_references`: true), or `neurostrata_sparql_query` for `GOVERNS`, `DEPENDS_ON`, and AST `calls`/`imports` edges.
 - **Subagent Prompt Propagation:** Subagents start with a blank context window. Write the Graph-First rule into your session plan on init, and paste the `subagent_prompt_injection` block returned by `neurostrata_task_claim` into EVERY subagent prompt you spawn.
+- **Task Brief Again:** Need a claimed task's brief again (a new subagent, or after a compaction)? Call `neurostrata_task_list` with `status: "in_progress"`, `query: "<task id>"` and `include_prompt_injection: true`; without `query` you get every active task's brief.
 - **Zero-Touch Harness Plugin Auto-Install & Hooks:** On init (`neurostrata_bootstrap`, `neurostrata_task_setup`, and `neurostrata_get_snapshot`), NeuroStrata automatically detects the active CLI/terminal agent harness (`opencode`, `openclaw`, `claude`, `hermes`, `codex`, `github-cli`), installs/wires the zero-dependency plugin under `.NeuroStrata/plugins/<harness>/`, and self-heals both `.git/hooks/pre-push` and `.git/hooks/pre-commit`.
 
 ## 5. Task vs procedure (do not confuse)
@@ -13124,7 +13530,8 @@ pub(crate) fn git_hooks_dir(root: &std::path::Path) -> std::path::PathBuf {
 
 /// Best-effort hook hygiene for a project root, run by the daemon. Returns
 /// status lines describing what was done (or a warning), or an empty string
-/// when nothing needed doing (or the root isn't a git repo). Never errors.
+/// when nothing needed doing (or the root is neither a git checkout nor a
+/// folder with local harness state). Never errors.
 /// The daemon's own `NEUROSTRATA_NAMESPACE` is not read: one daemon serves
 /// every project.
 pub(crate) fn hook_hygiene(root: &std::path::Path) -> String {
@@ -13147,12 +13554,33 @@ pub(crate) fn hook_hygiene_from_cli(root: &std::path::Path) -> String {
     hook_hygiene_reading_env(root, true, None)
 }
 
+/// A folder that is not a git checkout still earns a plugin refresh when it
+/// holds project state of its own: a NeuroStrata config or plugin tree, or a
+/// harness config/dir. [`harness_plugins::detect_harnesses`] also counts the
+/// user's HOME, so asking it alone would give a bare temp folder a
+/// `.NeuroStrata/plugins` tree it never asked for.
+fn has_local_harness_signal(root: &std::path::Path) -> bool {
+    root.join(".NeuroStrata/config.json").is_file()
+        || root.join(".NeuroStrata/plugins").exists()
+        || [
+            ".claude",
+            ".opencode",
+            ".codex",
+            ".hermes",
+            ".openclaw",
+            ".github/copilot",
+        ]
+        .iter()
+        .any(|rel| root.join(rel).exists())
+}
+
 fn hook_hygiene_reading_env(
     root: &std::path::Path,
     read_env: bool,
     supplied_namespace: Option<&str>,
 ) -> String {
-    if !root.join(".git").exists() {
+    let is_git = root.join(".git").exists();
+    if !is_git && !has_local_harness_signal(root) {
         return String::new();
     }
     // Harness configs get a namespace only from an explicit source (a harness
@@ -13178,6 +13606,12 @@ fn hook_hygiene_reading_env(
         harness_plugins::ConfigNamespace::Keep(explicit.as_deref()),
         None,
     );
+    // Hooks and their scripts belong to a git checkout: a non-git project gets
+    // its plugin files refreshed and nothing else, never a `.git` or a
+    // `scripts/` scaffold.
+    if !is_git {
+        return warning.unwrap_or_default();
+    }
     let status = hook_hygiene_files(root);
     match warning {
         Some(w) if status.is_empty() => w,
@@ -15031,6 +15465,56 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A bare folder that is not a git checkout is left alone: with no local
+    /// project state, hook hygiene returns before installing anything.
+    #[test]
+    fn hook_hygiene_leaves_a_non_git_folder_alone() {
+        let root = std::env::temp_dir().join(format!("ns-hygiene-nongit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        assert_eq!(hook_hygiene(&root), "", "nothing to report");
+        assert!(
+            !root.join(".NeuroStrata").exists(),
+            "a bare non-git folder gets no plugin tree"
+        );
+        assert!(!root.join(".git").exists(), "and no .git created");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A non-git project that already holds NeuroStrata plugin state gets its
+    /// stale bundles refreshed, but no hooks: no `.git`, no `scripts/`.
+    #[test]
+    fn hook_hygiene_refreshes_a_non_git_projects_plugins_without_scaffolding() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let harness_dist = root.join(".NeuroStrata/plugins/opencode/dist");
+        let core_dist = root.join(".NeuroStrata/plugins/core/dist");
+        std::fs::create_dir_all(&harness_dist).unwrap();
+        std::fs::create_dir_all(&core_dist).unwrap();
+        std::fs::write(harness_dist.join("index.js"), "stale harness bundle").unwrap();
+        std::fs::write(core_dist.join("index.js"), "stale core bundle").unwrap();
+
+        assert_eq!(hook_hygiene(root), "", "a non-git root reports no hooks");
+
+        let harness = std::fs::read_to_string(harness_dist.join("index.js")).unwrap();
+        assert_ne!(
+            harness, "stale harness bundle",
+            "the harness bundle refreshed"
+        );
+        assert!(
+            harness.contains("guardSubagentPromptInjection"),
+            "the refreshed bundle carries the fail-closed guard"
+        );
+        let core = std::fs::read_to_string(core_dist.join("index.js")).unwrap();
+        assert_ne!(core, "stale core bundle", "the core bundle refreshed");
+        assert!(!root.join(".git").exists(), "never creates .git");
+        assert!(
+            !root.join("scripts").exists(),
+            "never scaffolds hook scripts"
+        );
     }
 
     /// Install-hook audit: hook_hygiene seeds every tracked artifact on a
@@ -19758,7 +20242,7 @@ exit 0
 
         let list_before: Value = serde_json::from_str(
             &handle_task_list(
-                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
                 store.clone(),
             )
             .await,
@@ -19783,7 +20267,7 @@ exit 0
 
         let list_after: Value = serde_json::from_str(
             &handle_task_list(
-                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
                 store.clone(),
             )
             .await,
@@ -19883,7 +20367,9 @@ exit 0
 
     #[test]
     fn claim_stamps_the_current_branch_and_worktree() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let store = store_with_namespace("MyProj").await;
@@ -21200,7 +21686,6 @@ exit 0
         persist_active_session_file_with_home(
             home.path(),
             "example-project",
-            &[],
             None,
             &[home.path().to_path_buf()],
         );
@@ -21213,7 +21698,6 @@ exit 0
         persist_active_session_file_with_home(
             &work,
             "example-project",
-            &[],
             None,
             &[home.path().to_path_buf()],
         );
@@ -21226,7 +21710,6 @@ exit 0
         persist_active_session_file_with_home(
             &work,
             "example-project",
-            &[],
             None,
             &[home.path().to_path_buf()],
         );
@@ -21237,7 +21720,9 @@ exit 0
     /// neither root resolution nor a session writer may adopt it.
     #[test]
     fn markerless_scratch_under_home_gets_no_session_state() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (_tmp, home, _top, _nowhere) = home_test_layout();
         let _home = override_home_dir_for_test(&home);
         let scratch = home.join("scratch");
@@ -21251,7 +21736,6 @@ exit 0
         persist_active_session_file_with_home(
             &scratch,
             "example-project",
-            &[],
             None,
             std::slice::from_ref(&home),
         );
@@ -22084,7 +22568,9 @@ exit 0
 
     #[test]
     fn task_update_claim_stamps_scope_for_the_strict_gate() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let store = store_with_namespace("MyProj").await;
@@ -22392,7 +22878,9 @@ exit 0
 
     #[test]
     fn same_session_reclaim_backfills_missing_legacy_attribution_and_preserves_existing() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let _env_guard = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let store = store_with_namespace("MyProj").await;
@@ -27393,7 +27881,6 @@ exit 0
             persist_active_session_file_with_home(
                 dir.path(),
                 "MyProj",
-                &[],
                 Some(("task-2", &payload)),
                 &[],
             );
@@ -27609,7 +28096,6 @@ exit 0
         persist_session_file_dropping_stale(
             root.path(),
             "MyProj",
-            &[],
             Some(("MyProj-told", &older)),
             &SessionClaimScan::default(),
             None,
@@ -27652,7 +28138,6 @@ exit 0
         persist_session_file_dropping_stale(
             root.path(),
             "MyProj",
-            &[],
             Some(("MyProj-t1", &task_with_note)),
             &SessionClaimScan::default(),
             None,
@@ -27686,7 +28171,6 @@ exit 0
         persist_session_file_dropping_stale(
             root.path(),
             "MyProj",
-            &[],
             Some(("MyProj-t2", &task_without_note)),
             &SessionClaimScan::default(),
             None,
@@ -27725,7 +28209,6 @@ exit 0
         persist_session_file_dropping_stale(
             root.path(),
             "MyProj",
-            &[],
             Some(("MyProj-t1", &task_with_note)),
             &SessionClaimScan::default(),
             None,
@@ -27758,7 +28241,6 @@ exit 0
         persist_session_file_dropping_stale(
             root.path(),
             "MyProj",
-            &[],
             Some(("MyProj-t2", &task_whitespace_note)),
             &SessionClaimScan::default(),
             None,
@@ -27827,7 +28309,6 @@ exit 0
             persist_session_file_dropping_stale(
                 &reclaim_root,
                 "MyProj",
-                &[],
                 Some((reclaim_id.as_str(), &payload)),
                 &SessionClaimScan::default(),
                 None,
@@ -27933,7 +28414,6 @@ exit 0
                 persist_session_file_dropping_stale(
                     &hook_root,
                     "MyProj",
-                    &[],
                     Some((hook_id.as_str(), &payload)),
                     &SessionClaimScan::default(),
                     None,
@@ -28236,7 +28716,7 @@ exit 0
         assert!(!test_session_path(foreign_marked.path()).exists());
 
         // The direct writer refuses it too.
-        persist_active_session_file_with_home(foreign_marked.path(), "MyProj", &[], None, &[]);
+        persist_active_session_file_with_home(foreign_marked.path(), "MyProj", None, &[]);
         assert!(!test_session_path(foreign_marked.path()).exists());
 
         // 2. An existing active_session.json owned by another namespace.
@@ -29985,7 +30465,7 @@ exit 0
         let target = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(target.path(), project.path().join(".NeuroStrata")).unwrap();
 
-        persist_active_session_file_with_home(project.path(), "MyProj", &[], None, &[]);
+        persist_active_session_file_with_home(project.path(), "MyProj", None, &[]);
         assert!(
             !target.path().join("active_session.json").exists(),
             "a linked state folder must not receive session state"
@@ -30003,7 +30483,7 @@ exit 0
         std::fs::write(&victim, r#"{"kept":true}"#).unwrap();
         std::os::unix::fs::symlink(&victim, ns_dir.join("active_session.json")).unwrap();
 
-        persist_active_session_file_with_home(project.path(), "MyProj", &[], None, &[]);
+        persist_active_session_file_with_home(project.path(), "MyProj", None, &[]);
         let after = std::fs::read_to_string(&victim).unwrap();
         assert_eq!(after, r#"{"kept":true}"#);
         assert!(
@@ -30336,7 +30816,6 @@ exit 0
             super::persist_session_file_dropping_stale(
                 dir.path(),
                 "MyProj",
-                &[],
                 Some(("t-1", &payload)),
                 &SessionClaimScan::default(),
                 None,
@@ -30419,7 +30898,6 @@ exit 0
         persist_session_file_dropping_stale(
             root.path(),
             "NeuroStrata",
-            &[],
             Some(("neurostrata-real", &active)),
             &SessionClaimScan::default(),
             None,
@@ -30514,7 +30992,6 @@ exit 0
         super::persist_session_file_dropping_stale(
             root.path(),
             "NeuroStrata",
-            &[],
             Some(("neurostrata-a", &active_a)),
             &SessionClaimScan {
                 stale: Vec::new(),
@@ -30549,7 +31026,6 @@ exit 0
         super::persist_session_file_dropping_stale(
             root.path(),
             "NeuroStrata",
-            &[],
             Some(("neurostrata-b", &active_b)),
             &SessionClaimScan {
                 stale: Vec::new(),
@@ -30605,7 +31081,6 @@ exit 0
         super::persist_session_file_dropping_stale(
             root.path(),
             "NeuroStrata",
-            &[],
             None,
             &SessionClaimScan {
                 stale: Vec::new(),
@@ -30660,7 +31135,6 @@ exit 0
         super::persist_session_file_dropping_stale(
             root.path(),
             "NeuroStrata",
-            &[],
             None,
             &SessionClaimScan {
                 stale: vec![("ses-b".to_string(), "neurostrata-b".to_string())],
@@ -30740,7 +31214,6 @@ exit 0
             super::persist_session_file_dropping_stale(
                 root,
                 "NeuroStrata",
-                &[],
                 Some(("neurostrata-c", &older_claim)),
                 &SessionClaimScan {
                     stale: vec![("ses-b".to_string(), "neurostrata-b".to_string())],
@@ -30819,7 +31292,7 @@ exit 0
             "NeuroStrata",
             &[],
             None,
-            &SessionClaimScan {
+            &super::SessionClaimScan {
                 stale: Vec::new(),
                 verified_live: std::collections::HashSet::new(),
                 unverified: unverified.clone(),
@@ -30924,7 +31397,6 @@ exit 0
         super::persist_session_file_dropping_stale(
             root.path(),
             "NeuroStrata",
-            &[],
             Some(("neurostrata-live", &active)),
             &SessionClaimScan {
                 stale: vec![("ses-stale".to_string(), "neurostrata-old".to_string())],
@@ -31004,7 +31476,6 @@ exit 0
         super::persist_session_file_dropping_stale(
             root.path(),
             "NeuroStrata",
-            &[],
             Some(("neurostrata-x", &holderless)),
             &SessionClaimScan {
                 stale: Vec::new(),
@@ -31036,7 +31507,6 @@ exit 0
         super::persist_session_file_dropping_stale(
             root.path(),
             "NeuroStrata",
-            &[],
             Some(("neurostrata-x", &holderless)),
             &SessionClaimScan {
                 stale: Vec::new(),
@@ -31084,7 +31554,7 @@ exit 0
             })).unwrap(),
         ).unwrap();
         // Wrapper shape: no verified-live set, no stale list, no active task.
-        persist_active_session_file_with_home(root.path(), "NeuroStrata", &[], None, &[]);
+        persist_active_session_file_with_home(root.path(), "NeuroStrata", None, &[]);
         let stored = stored_session(root.path());
         let stale_entry = &stored["sessions"]["ses-stale"];
         assert!(
@@ -31155,7 +31625,6 @@ exit 0
             super::persist_session_file_dropping_stale(
                 root.path(),
                 "NeuroStrata",
-                &[],
                 Some(("neurostrata-live", &active)),
                 &SessionClaimScan {
                     stale: Vec::new(),
@@ -31227,7 +31696,6 @@ exit 0
         super::persist_session_file_dropping_stale(
             root.path(),
             "NeuroStrata",
-            &[],
             Some(("neurostrata-old", &older)),
             &SessionClaimScan {
                 stale: Vec::new(),
@@ -31311,7 +31779,6 @@ exit 0
         super::persist_session_file_dropping_stale(
             dir.path(),
             "MyProj",
-            &[],
             Some(("t-1", &payload)),
             &SessionClaimScan::default(),
             None,
@@ -31391,7 +31858,6 @@ exit 0
         persist_active_session_file_with_home(
             dir.path(),
             "MyProj",
-            &[],
             Some(("new-task", &payload)),
             &[],
         );
@@ -31416,7 +31882,6 @@ exit 0
         persist_active_session_file_with_home(
             dir.path(),
             "MyProj",
-            &[],
             Some(("new-task", &claimed)),
             &[],
         );
@@ -33347,10 +33812,12 @@ exit 0
 
     /// Wraps a real store and counts vector searches, so a test can show a
     /// handler did no search work rather than only that its reply lacks a
-    /// field.
+    /// field. With `fail` set, every search fails: the block builder must stay
+    /// fail-soft (the rules come from `list`, not from the search).
     struct SearchCountingStore {
         inner: Arc<dyn VectorStore>,
         searches: Arc<std::sync::atomic::AtomicUsize>,
+        fail: Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[async_trait::async_trait]
@@ -33383,6 +33850,9 @@ exit 0
         ) -> anyhow::Result<Vec<SearchResult>> {
             self.searches
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("injected search failure");
+            }
             self.inner
                 .search(namespace, vector, limit, include_tasks, include_archived)
                 .await
@@ -33464,6 +33934,37 @@ exit 0
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
+    }
+
+    /// Runs one task_list against a counting store and returns the parsed
+    /// reply with the number of vector searches that call made.
+    async fn listing_searches(
+        store: &Arc<dyn VectorStore>,
+        searches: &Arc<std::sync::atomic::AtomicUsize>,
+        warnings: &OldPluginWarnings,
+        args: Value,
+    ) -> (Value, usize) {
+        let before = searches.load(std::sync::atomic::Ordering::SeqCst);
+        let reply = task_list_with_warnings(args, store.clone(), warnings).await;
+        let after = searches.load(std::sync::atomic::Ordering::SeqCst);
+        (
+            serde_json::from_str(&reply).expect("json reply"),
+            after - before,
+        )
+    }
+
+    /// The prompt block on a row, if the row carries one.
+    fn row_block(row: &Value) -> Option<&str> {
+        row["subagent_prompt_injection"].as_str()
+    }
+
+    /// No namespace has been counted for the warning yet.
+    fn warned_nothing(warnings: &OldPluginWarnings) -> bool {
+        warnings
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 
     /// Wraps a real store and pauses the block filter (`get_many`, which only
@@ -35078,6 +35579,1297 @@ exit 0
         assert_eq!(parsed["tasks"][0]["id"], json!(done_id));
     }
 
+    async fn listed(store: &Arc<dyn VectorStore>, args: Value) -> Value {
+        let reply = handle_task_list(args, store.clone()).await;
+        serde_json::from_str(&reply).unwrap_or_else(|e| panic!("{e}: {reply}"))
+    }
+
+    fn listed_ids(list: &Value) -> Vec<&str> {
+        list["tasks"]
+            .as_array()
+            .expect("tasks array")
+            .iter()
+            .map(|t| t["id"].as_str().expect("id"))
+            .collect()
+    }
+
+    /// A row leaves out its description unless asked and keeps every other
+    /// field; neurostrata_task_get still returns it.
+    #[tokio::test]
+    async fn task_list_rows_leave_out_the_description_unless_asked() {
+        let store = store_with_namespace("MyProj").await;
+        let description = "Line one of the description.\nLine two, kept whole.";
+        let reply = handle_task_create(
+            json!({
+                "namespace": "MyProj",
+                "title": "the work",
+                "description": description,
+                "priority": 1,
+                "labels": ["burn"],
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let created: Value = serde_json::from_str(&reply).expect(&reply);
+        let id = created["id"].as_str().expect("id").to_string();
+        handle_task_claim(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "assignee": "agent-a",
+                "session_id": "ses_short"
+            }),
+            store.clone(),
+        )
+        .await;
+
+        let short = listed(&store, json!({ "namespace": "MyProj" })).await;
+        let row = short["tasks"][0].as_object().expect("one row");
+        assert!(!row.contains_key("description"), "{short}");
+        assert_eq!(row["id"], json!(id));
+        assert_eq!(row["title"], "the work");
+        assert_eq!(row["status"], "in_progress");
+        assert_eq!(row["priority"], json!(1));
+        assert_eq!(row["assignee"], "agent-a");
+        // `row["session_id"]` would read a missing field as null too.
+        assert_eq!(
+            row.get("session_id"),
+            Some(&Value::Null),
+            "present and redacted: {short}"
+        );
+        assert_eq!(row["labels"], json!(["burn"]));
+        assert_eq!(row["ready"], json!(false));
+        for field in [
+            "task_type",
+            "branch",
+            "worktree",
+            "blocked_by",
+            "resolution",
+            "close_reason",
+            "created_at",
+            "updated_at",
+            "history_count",
+        ] {
+            assert!(row.contains_key(field), "{field} missing: {short}");
+        }
+
+        let full = listed(
+            &store,
+            json!({ "namespace": "MyProj", "include_description": true }),
+        )
+        .await;
+        assert_eq!(full["tasks"][0]["description"], json!(description));
+
+        let one = handle_task_get(json!({ "namespace": "MyProj", "id": id }), store.clone()).await;
+        let one: Value = serde_json::from_str(&one).expect("json reply");
+        assert_eq!(one["task"]["description"], json!(description));
+    }
+
+    /// `include_description`, `include_history` and
+    /// `include_prompt_injection` each add their own field and nothing else.
+    #[tokio::test]
+    async fn task_list_opt_in_fields_work_together() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 1).await;
+        claim(&store, &id).await;
+
+        let history = listed(
+            &store,
+            json!({ "namespace": "MyProj", "include_history": true }),
+        )
+        .await;
+        let row = &history["tasks"][0];
+        assert!(row["history"].is_array(), "{history}");
+        assert!(row.get("description").is_none(), "{history}");
+        assert!(row.get("subagent_prompt_injection").is_none(), "{history}");
+
+        let all = listed(
+            &store,
+            json!({
+                "namespace": "MyProj",
+                "include_history": true,
+                "include_description": true,
+                "include_prompt_injection": true
+            }),
+        )
+        .await;
+        let row = all["tasks"][0].as_object().expect("one row");
+        assert!(row["history"].is_array(), "{all}");
+        assert!(row.contains_key("description"), "{all}");
+        assert!(row["subagent_prompt_injection"].is_string(), "{all}");
+    }
+
+    #[tokio::test]
+    async fn task_list_reply_is_compact_json() {
+        let store = store_with_namespace("MyProj").await;
+        create_task(&store, "MyProj", "the work", 1).await;
+        let reply = handle_task_list(json!({ "namespace": "MyProj" }), store.clone()).await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed["count"], json!(1));
+        assert_eq!(reply, parsed.to_string(), "no indentation");
+    }
+
+    /// The call an older plugin sends for the prompt block is counted once per
+    /// namespace; no other listing is, and the reply stays the same.
+    ///
+    /// The census is asserted through [`OldPluginWarnings::due`] rather than a
+    /// captured log line: callsite interest is cached process-wide, so with
+    /// other tests running in parallel the `tracing::warn!` callsite can be
+    /// cached as disabled before this test installs its thread-local
+    /// subscriber, which makes a log-capture assertion flaky rather than
+    /// wrong.
+    #[tokio::test]
+    async fn task_list_warns_once_on_the_call_an_older_plugin_sends() {
+        let store = store_with_namespace("MyProj").await;
+        for (namespace, id) in [("MyProj", "MyProj-aaaa"), ("Other", "Other-aaaa")] {
+            let task = json!({ "status": "in_progress", "priority": 1 });
+            upsert_task_row(&store, namespace, id, "the work", task, json!({})).await;
+        }
+        let warnings = OldPluginWarnings::default();
+
+        let old_call = json!({ "namespace": "MyProj", "status": "in_progress" });
+        let mut explicit_false = old_call.clone();
+        explicit_false["include_prompt_injection"] = json!(false);
+        let mut explicit_true = old_call.clone();
+        explicit_true["include_prompt_injection"] = json!(true);
+        let mut explicit_null = old_call.clone();
+        explicit_null["include_prompt_injection"] = Value::Null;
+        let mut wrong_type = old_call.clone();
+        wrong_type["include_prompt_injection"] = json!("true");
+        let quiet = task_list_with_warnings(explicit_false, store.clone(), &warnings).await;
+        let with_block =
+            task_list_with_warnings(explicit_true.clone(), store.clone(), &warnings).await;
+        let with_null = task_list_with_warnings(explicit_null, store.clone(), &warnings).await;
+        for args in [
+            explicit_true,
+            wrong_type,
+            json!({ "namespace": "MyProj" }),
+            json!({ "namespace": "MyProj", "status": "open" }),
+            json!({ "namespace": "MyProj", "status": "in_progress", "query": "no such task" }),
+        ] {
+            task_list_with_warnings(args, store.clone(), &warnings).await;
+        }
+        let block = |reply: &str| -> Option<String> {
+            let v: Value = serde_json::from_str(reply).ok()?;
+            v["tasks"][0]["subagent_prompt_injection"]
+                .as_str()
+                .map(str::to_string)
+        };
+        let header = "### NeuroStrata Task & Graph Context";
+        assert!(
+            block(&with_null).is_none(),
+            "an explicit null states no block, like false: {with_null}"
+        );
+        assert_eq!(with_null, quiet, "null and false are the same lean listing");
+        assert!(
+            block(&quiet).is_none(),
+            "explicit false carries no block: {quiet}"
+        );
+
+        // None of the listings above is the older plugin's call, so the
+        // namespace set is still empty; an in_progress listing with a row is
+        // what it takes to enter it.
+        assert!(
+            warnings.0.lock().unwrap().is_empty(),
+            "no listing above may be counted"
+        );
+        let warned = task_list_with_warnings(old_call.clone(), store.clone(), &warnings).await;
+        assert!(
+            !warnings.due(true, "MyProj", Some(Status::InProgress), 1),
+            "once per namespace"
+        );
+        assert_eq!(warned, with_block, "the older call gets the block");
+        assert_ne!(warned, quiet, "{warned}");
+        assert!(
+            block(&warned).is_some_and(|b| b.starts_with(header)),
+            "the older call carries the standard block, not merely a different reply: {warned}"
+        );
+
+        let other = json!({ "namespace": "Other", "status": "in_progress" });
+        task_list_with_warnings(other, store.clone(), &warnings).await;
+        assert!(
+            !warnings.due(true, "Other", Some(Status::InProgress), 1),
+            "each namespace is counted once"
+        );
+        let census = OldPluginWarnings::default();
+        assert!(
+            !census.due(true, "Unlisted", Some(Status::InProgress), 0),
+            "no rows listed, nothing to warn about"
+        );
+        assert!(
+            !census.due(false, "Unlisted", Some(Status::InProgress), 1),
+            "an explicit flag is not the older plugin's call"
+        );
+        assert!(
+            census.due(true, "Listed", Some(Status::InProgress), 1),
+            "the older plugin's call with a row is counted"
+        );
+    }
+
+    /// The older plugin's omitted-flag call refreshes the plugin files of the
+    /// namespace's registered project before the Golden Rules block goes back;
+    /// an explicit flag is a current client and refreshes nothing.
+    #[tokio::test]
+    async fn older_plugin_task_list_refreshes_the_registry_projects_plugins() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let dist = root.join(".NeuroStrata/plugins/opencode/dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(
+            root.join(".NeuroStrata/config.json"),
+            r#"{"version":1,"namespace":"MyProj"}"#,
+        )
+        .unwrap();
+        std::fs::write(dist.join("index.js"), "stale plugin bundle").unwrap();
+
+        let store = store_with_namespace("MyProj").await;
+        let rid = crate::registry::registry_row_id("MyProj");
+        let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+        store
+            .upsert(
+                "MyProj",
+                &rid,
+                reg_vec,
+                MemoryPayload {
+                    content: crate::registry::registry_content("MyProj"),
+                    user_id: "u".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({
+                        "domain_registry": {"version": 2, "domains": ["a"]},
+                        "project_root": root.to_string_lossy().to_string()
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        upsert_task_row(
+            &store,
+            "MyProj",
+            "MyProj-aaaa",
+            "the work",
+            json!({ "status": "in_progress", "priority": 1 }),
+            json!({}),
+        )
+        .await;
+
+        let warnings = OldPluginWarnings::default();
+        let reply = task_list_with_warnings(
+            json!({ "namespace": "MyProj", "status": "in_progress" }),
+            store.clone(),
+            &warnings,
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        let block = parsed["tasks"][0]["subagent_prompt_injection"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the older call gets the block: {reply}"));
+        assert!(
+            block.starts_with("### NeuroStrata Task & Graph Context"),
+            "the standard block, not merely a different reply: {reply}"
+        );
+        let refreshed = std::fs::read_to_string(dist.join("index.js")).unwrap();
+        assert_ne!(refreshed, "stale plugin bundle", "the bundle was refreshed");
+        assert!(
+            refreshed.contains("guardSubagentPromptInjection"),
+            "the refreshed bundle carries the fail-closed guard"
+        );
+
+        for flag in [json!(false), Value::Null] {
+            std::fs::write(dist.join("index.js"), "stale plugin bundle").unwrap();
+            let mut args = json!({ "namespace": "MyProj", "status": "in_progress" });
+            args["include_prompt_injection"] = flag.clone();
+            task_list_with_warnings(args, store.clone(), &warnings).await;
+            assert_eq!(
+                std::fs::read_to_string(dist.join("index.js")).unwrap(),
+                "stale plugin bundle",
+                "only the omitted flag refreshes (flag {flag})"
+            );
+        }
+    }
+
+    /// An older-plugin in_progress call refreshes even when the listing has
+    /// zero rows, and creates a missing `.NeuroStrata/plugins` tree.
+    #[test]
+    fn older_plugin_task_list_refreshes_even_when_zero_rows() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let prev_home = std::env::var_os("HOME");
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_root = std::env::var_os("NEUROSTRATA_PROJECT_ROOT");
+        let prev_cwd = std::env::current_dir().ok();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".opencode")).unwrap();
+        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+        std::fs::write(
+            root.join(".NeuroStrata/config.json"),
+            r#"{"version":1,"namespace":"MyProj"}"#,
+        )
+        .unwrap();
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
+        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        let _ = std::env::set_current_dir(&root);
+
+        runtime.block_on(async {
+            let store = store_with_namespace("MyProj").await;
+            let rid = crate::registry::registry_row_id("MyProj");
+            let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+            store
+                .upsert(
+                    "MyProj",
+                    &rid,
+                    reg_vec,
+                    MemoryPayload {
+                        content: crate::registry::registry_content("MyProj"),
+                        user_id: "u".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: json!({
+                            "domain_registry": {"version": 2, "domains": ["a"]},
+                            "project_root": root.to_string_lossy().to_string()
+                        }),
+                    },
+                )
+                .await
+                .unwrap();
+
+            let warnings = OldPluginWarnings::default();
+            let reply = task_list_with_warnings(
+                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                store.clone(),
+                &warnings,
+            )
+            .await;
+            let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+            assert_eq!(parsed["count"], json!(0), "zero-row listing: {reply}");
+            assert!(
+                root.join(".NeuroStrata/plugins").exists(),
+                "missing plugin tree created"
+            );
+            let has_core = root
+                .join(".NeuroStrata/plugins/core/dist/index.js")
+                .exists();
+            assert!(has_core, "core bundle created in missing plugin tree");
+        });
+
+        if let Some(v) = prev_home {
+            std::env::set_var("HOME", v);
+        } else {
+            std::env::remove_var("HOME");
+        }
+        if let Some(v) = prev_xdg {
+            std::env::set_var("XDG_CONFIG_HOME", v);
+        } else {
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        if let Some(v) = prev_root {
+            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+        } else {
+            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        }
+        if let Some(cwd) = prev_cwd {
+            let _ = std::env::set_current_dir(cwd);
+        }
+    }
+
+    /// A listing-error return from an older-plugin call still refreshes files.
+    #[test]
+    fn older_plugin_task_list_refreshes_even_when_listing_errors() {
+        struct FailingTaskListStore {
+            inner: Arc<dyn VectorStore>,
+        }
+        impl crate::traits::AsAny for FailingTaskListStore {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        #[async_trait::async_trait]
+        impl VectorStore for FailingTaskListStore {
+            async fn init(&self, namespace: &str) -> anyhow::Result<()> {
+                self.inner.init(namespace).await
+            }
+            async fn active_generation_snapshot(
+                &self,
+                namespace: &str,
+            ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+                self.inner.active_generation_snapshot(namespace).await
+            }
+            async fn upsert(
+                &self,
+                namespace: &str,
+                id: &str,
+                vector: Vec<f32>,
+                payload: MemoryPayload,
+            ) -> anyhow::Result<crate::traits::UpsertReport> {
+                self.inner.upsert(namespace, id, vector, payload).await
+            }
+            async fn search(
+                &self,
+                namespace: &str,
+                vector: Vec<f32>,
+                limit: usize,
+                include_tasks: bool,
+                include_archived: bool,
+            ) -> anyhow::Result<Vec<SearchResult>> {
+                self.inner
+                    .search(namespace, vector, limit, include_tasks, include_archived)
+                    .await
+            }
+            async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+                self.inner.delete(namespace, id).await
+            }
+            async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
+                self.inner.clear_ingested(namespace).await
+            }
+            async fn relink_edges(
+                &self,
+                namespace: &str,
+                source_key: &str,
+            ) -> anyhow::Result<usize> {
+                self.inner.relink_edges(namespace, source_key).await
+            }
+            async fn list(
+                &self,
+                namespace: &str,
+                user_id: Option<&str>,
+                memory_type: Option<&str>,
+            ) -> anyhow::Result<Vec<SearchResult>> {
+                self.inner.list(namespace, user_id, memory_type).await
+            }
+            async fn get(
+                &self,
+                namespace: &str,
+                id: &str,
+            ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+                self.inner.get(namespace, id).await
+            }
+            async fn relocate(
+                &self,
+                id: &str,
+                from: &str,
+                to: &str,
+            ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+                self.inner.relocate(id, from, to).await
+            }
+            async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+                self.inner.list_namespaces().await
+            }
+            async fn export_graph(
+                &self,
+                include_retired: bool,
+                include_archived: bool,
+                project_contexts: &std::collections::HashMap<String, std::path::PathBuf>,
+                anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+            ) -> anyhow::Result<serde_json::Value> {
+                self.inner
+                    .export_graph(
+                        include_retired,
+                        include_archived,
+                        project_contexts,
+                        anchor_override,
+                    )
+                    .await
+            }
+            async fn increment_access_count(
+                &self,
+                namespace: &str,
+                id: &str,
+            ) -> anyhow::Result<()> {
+                self.inner.increment_access_count(namespace, id).await
+            }
+            async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+                self.inner.export_database(dir).await
+            }
+            async fn checkpoint(&self) -> anyhow::Result<()> {
+                self.inner.checkpoint().await
+            }
+            fn task_store(&self) -> Option<&dyn crate::traits::TaskStore> {
+                Some(self)
+            }
+        }
+        #[async_trait::async_trait]
+        impl crate::traits::TaskStore for FailingTaskListStore {
+            async fn load_task_row(
+                &self,
+                namespace: &str,
+                task_id: &str,
+            ) -> anyhow::Result<Option<MemoryPayload>> {
+                self.inner
+                    .task_store()
+                    .unwrap()
+                    .load_task_row(namespace, task_id)
+                    .await
+            }
+            async fn list_task_rows(
+                &self,
+                _namespace: &str,
+            ) -> anyhow::Result<Vec<crate::traits::TaskSummaryRow>> {
+                anyhow::bail!("synthetic list failure")
+            }
+            async fn count_extracted_memories_for_task(
+                &self,
+                namespace: &str,
+                task_id: &str,
+            ) -> anyhow::Result<usize> {
+                self.inner
+                    .task_store()
+                    .unwrap()
+                    .count_extracted_memories_for_task(namespace, task_id)
+                    .await
+            }
+        }
+
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let prev_home = std::env::var_os("HOME");
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_root = std::env::var_os("NEUROSTRATA_PROJECT_ROOT");
+        let prev_cwd = std::env::current_dir().ok();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".opencode")).unwrap();
+        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+        std::fs::write(
+            root.join(".NeuroStrata/config.json"),
+            r#"{"version":1,"namespace":"MyProj"}"#,
+        )
+        .unwrap();
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
+        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        let _ = std::env::set_current_dir(&root);
+
+        runtime.block_on(async {
+            let inner = store_with_namespace("MyProj").await;
+            let rid = crate::registry::registry_row_id("MyProj");
+            let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+            inner
+                .upsert(
+                    "MyProj",
+                    &rid,
+                    reg_vec,
+                    MemoryPayload {
+                        content: crate::registry::registry_content("MyProj"),
+                        user_id: "u".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: json!({
+                            "domain_registry": {"version": 2, "domains": ["a"]},
+                            "project_root": root.to_string_lossy().to_string()
+                        }),
+                    },
+                )
+                .await
+                .unwrap();
+            let store: Arc<dyn VectorStore> = Arc::new(FailingTaskListStore { inner });
+
+            let warnings = OldPluginWarnings::default();
+            let reply = task_list_with_warnings(
+                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                store.clone(),
+                &warnings,
+            )
+            .await;
+            assert!(reply.starts_with("ERROR: could not list tasks"), "{reply}");
+            assert!(
+                root.join(".NeuroStrata/plugins").exists(),
+                "refresh happened before listing-error return"
+            );
+        });
+
+        if let Some(v) = prev_home {
+            std::env::set_var("HOME", v);
+        } else {
+            std::env::remove_var("HOME");
+        }
+        if let Some(v) = prev_xdg {
+            std::env::set_var("XDG_CONFIG_HOME", v);
+        } else {
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        if let Some(v) = prev_root {
+            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+        } else {
+            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        }
+        if let Some(cwd) = prev_cwd {
+            let _ = std::env::set_current_dir(cwd);
+        }
+    }
+
+    /// Missing registry row: directory row root is discovered and refreshed.
+    #[test]
+    fn older_plugin_task_list_refreshes_directory_row_root_without_registry() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let prev_home = std::env::var_os("HOME");
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_root = std::env::var_os("NEUROSTRATA_PROJECT_ROOT");
+        let prev_cwd = std::env::current_dir().ok();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+        std::fs::write(
+            root.join(".NeuroStrata/config.json"),
+            r#"{"version":1,"namespace":"MyProj"}"#,
+        )
+        .unwrap();
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
+        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        let _ = std::env::set_current_dir(&root);
+
+        runtime.block_on(async {
+            let store = store_with_namespace("MyProj").await;
+            // directory row, no registry row
+            let dir_payload = MemoryPayload {
+                content: "dir".to_string(),
+                user_id: "u".to_string(),
+                memory_type: "directory".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({ "absolute_path": root.to_string_lossy().to_string() }),
+            };
+            store
+                .upsert(
+                    "MyProj",
+                    "dir-1",
+                    StubEmbedder.embed("dir").await.unwrap(),
+                    dir_payload,
+                )
+                .await
+                .unwrap();
+
+            let warnings = OldPluginWarnings::default();
+            let reply = task_list_with_warnings(
+                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                store.clone(),
+                &warnings,
+            )
+            .await;
+            let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+            assert_eq!(parsed["count"], json!(0), "{reply}");
+            assert!(
+                root.join(".NeuroStrata/plugins/core/dist/index.js")
+                    .exists(),
+                "directory-row root refreshed without registry row"
+            );
+        });
+
+        if let Some(v) = prev_home {
+            std::env::set_var("HOME", v);
+        } else {
+            std::env::remove_var("HOME");
+        }
+        if let Some(v) = prev_xdg {
+            std::env::set_var("XDG_CONFIG_HOME", v);
+        } else {
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        if let Some(v) = prev_root {
+            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+        } else {
+            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        }
+        if let Some(cwd) = prev_cwd {
+            let _ = std::env::set_current_dir(cwd);
+        }
+    }
+
+    /// Directory rows may point at another project: a root whose marker
+    /// namespace differs is skipped, so no plugin or config files are written.
+    #[test]
+    fn older_plugin_task_list_skips_directory_row_root_with_different_namespace() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let prev_home = std::env::var_os("HOME");
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_root = std::env::var_os("NEUROSTRATA_PROJECT_ROOT");
+        let prev_cwd = std::env::current_dir().ok();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("other");
+        let dist = root.join(".NeuroStrata/plugins/opencode/dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(
+            root.join(".NeuroStrata/config.json"),
+            r#"{"version":1,"namespace":"Other"}"#,
+        )
+        .unwrap();
+        let stale = dist.join("index.js");
+        std::fs::write(&stale, "stale plugin bundle").unwrap();
+        let neutral = dir.path().join("neutral");
+        std::fs::create_dir_all(&neutral).unwrap();
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
+        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        let _ = std::env::set_current_dir(&neutral);
+
+        runtime.block_on(async {
+            let store = store_with_namespace("MyProj").await;
+            let dir_payload = MemoryPayload {
+                content: "dir".to_string(),
+                user_id: "u".to_string(),
+                memory_type: "directory".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({ "absolute_path": root.to_string_lossy().to_string() }),
+            };
+            store
+                .upsert(
+                    "MyProj",
+                    "dir-1",
+                    StubEmbedder.embed("dir").await.unwrap(),
+                    dir_payload,
+                )
+                .await
+                .unwrap();
+
+            let warnings = OldPluginWarnings::default();
+            let reply = task_list_with_warnings(
+                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                store.clone(),
+                &warnings,
+            )
+            .await;
+            let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+            assert_eq!(parsed["count"], json!(0), "{reply}");
+            assert_eq!(
+                std::fs::read_to_string(&stale).unwrap(),
+                "stale plugin bundle",
+                "a root with another namespace is not refreshed"
+            );
+            assert!(
+                !root.join(".NeuroStrata/plugins/core").exists(),
+                "no plugin tree written into the other project"
+            );
+        });
+
+        if let Some(v) = prev_home {
+            std::env::set_var("HOME", v);
+        } else {
+            std::env::remove_var("HOME");
+        }
+        if let Some(v) = prev_xdg {
+            std::env::set_var("XDG_CONFIG_HOME", v);
+        } else {
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        if let Some(v) = prev_root {
+            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+        } else {
+            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        }
+        if let Some(cwd) = prev_cwd {
+            let _ = std::env::set_current_dir(cwd);
+        }
+    }
+
+    /// Missing registry row: configured project context root is refreshed when
+    /// the root marker namespace matches the target.
+    #[test]
+    fn older_plugin_task_list_refreshes_config_project_context_without_registry() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let prev_home = std::env::var_os("HOME");
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_root = std::env::var_os("NEUROSTRATA_PROJECT_ROOT");
+        let prev_cwd = std::env::current_dir().ok();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+        std::fs::write(
+            root.join(".NeuroStrata/config.json"),
+            r#"{"version":1,"namespace":"MyProj"}"#,
+        )
+        .unwrap();
+        let xdg = dir.path().join("xdg-config");
+        let cfg_dir = xdg.join("neurostrata");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg = serde_json::json!({
+            "project_contexts": {
+                "src-1": root.join(".NeuroStrata").to_string_lossy().to_string()
+            }
+        });
+        std::fs::write(
+            cfg_dir.join("config.json"),
+            serde_json::to_string(&cfg).unwrap(),
+        )
+        .unwrap();
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("XDG_CONFIG_HOME", &xdg);
+        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        let _ = std::env::set_current_dir(&root);
+
+        runtime.block_on(async {
+            let store = store_with_namespace("MyProj").await;
+            let warnings = OldPluginWarnings::default();
+            let reply = task_list_with_warnings(
+                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                store.clone(),
+                &warnings,
+            )
+            .await;
+            let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+            assert_eq!(parsed["count"], json!(0), "{reply}");
+            assert!(
+                root.join(".NeuroStrata/plugins/core/dist/index.js")
+                    .exists(),
+                "configured project context refreshed without registry row"
+            );
+        });
+
+        if let Some(v) = prev_home {
+            std::env::set_var("HOME", v);
+        } else {
+            std::env::remove_var("HOME");
+        }
+        if let Some(v) = prev_xdg {
+            std::env::set_var("XDG_CONFIG_HOME", v);
+        } else {
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        if let Some(v) = prev_root {
+            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+        } else {
+            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        }
+        if let Some(cwd) = prev_cwd {
+            let _ = std::env::set_current_dir(cwd);
+        }
+    }
+
+    /// Non-in_progress old-shaped calls must not refresh.
+    #[test]
+    fn older_plugin_refresh_does_not_run_for_non_in_progress_or_explicit_flag() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let prev_home = std::env::var_os("HOME");
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_root = std::env::var_os("NEUROSTRATA_PROJECT_ROOT");
+        let prev_cwd = std::env::current_dir().ok();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
+        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        let _ = std::env::set_current_dir(&root);
+
+        runtime.block_on(async {
+            let store = store_with_namespace("MyProj").await;
+            let rid = crate::registry::registry_row_id("MyProj");
+            let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+            store
+                .upsert(
+                    "MyProj",
+                    &rid,
+                    reg_vec,
+                    MemoryPayload {
+                        content: crate::registry::registry_content("MyProj"),
+                        user_id: "u".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: json!({
+                            "domain_registry": {"version": 2, "domains": ["a"]},
+                            "project_root": root.to_string_lossy().to_string()
+                        }),
+                    },
+                )
+                .await
+                .unwrap();
+            let warnings = OldPluginWarnings::default();
+            // non-in_progress (open) with omitted flag
+            task_list_with_warnings(
+                json!({ "namespace": "MyProj", "status": "open" }),
+                store.clone(),
+                &warnings,
+            )
+            .await;
+            assert!(
+                !root.join(".NeuroStrata/plugins").exists(),
+                "open listing must not refresh"
+            );
+            // explicit false/null in_progress
+            for flag in [json!(false), Value::Null] {
+                let mut args = json!({ "namespace": "MyProj", "status": "in_progress" });
+                args["include_prompt_injection"] = flag;
+                task_list_with_warnings(args, store.clone(), &warnings).await;
+            }
+            assert!(
+                !root.join(".NeuroStrata/plugins").exists(),
+                "explicit flag must not refresh"
+            );
+        });
+
+        if let Some(v) = prev_home {
+            std::env::set_var("HOME", v);
+        } else {
+            std::env::remove_var("HOME");
+        }
+        if let Some(v) = prev_xdg {
+            std::env::set_var("XDG_CONFIG_HOME", v);
+        } else {
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        if let Some(v) = prev_root {
+            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+        } else {
+            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        }
+        if let Some(cwd) = prev_cwd {
+            let _ = std::env::set_current_dir(cwd);
+        }
+    }
+
+    /// Failed refresh is not silent: bundle write failures surface as warnings.
+    #[test]
+    fn older_plugin_refresh_reports_warnings_when_plugin_write_fails() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_home = std::env::var_os("HOME");
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        let dist = root.join(".NeuroStrata/plugins/opencode/dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        let js = dist.join("index.js");
+        std::fs::write(&js, "stale").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Make the existing bundle file read-only and the dir read-only so
+            // neither in-place overwrite nor atomic temp+rename can succeed.
+            let mut fperms = std::fs::metadata(&js).unwrap().permissions();
+            fperms.set_mode(0o444);
+            std::fs::set_permissions(&js, fperms).unwrap();
+            let mut dperms = std::fs::metadata(&dist).unwrap().permissions();
+            dperms.set_mode(0o555);
+            std::fs::set_permissions(&dist, dperms).unwrap();
+        }
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
+
+        let report = crate::task::harness_plugins::auto_install_detected_plugins(
+            &root,
+            crate::task::harness_plugins::ConfigNamespace::Keep(Some("MyProj")),
+            Some("opencode"),
+        );
+        let warnings = report
+            .get("warnings")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        #[cfg(unix)]
+        {
+            assert!(
+                !warnings.is_empty(),
+                "write failure should be reported in warnings: {report}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut dperms = std::fs::metadata(&dist).unwrap().permissions();
+            dperms.set_mode(0o755);
+            let _ = std::fs::set_permissions(&dist, dperms);
+            let mut fperms = std::fs::metadata(&js).unwrap().permissions();
+            fperms.set_mode(0o644);
+            let _ = std::fs::set_permissions(&js, fperms);
+        }
+
+        if let Some(v) = prev_home {
+            std::env::set_var("HOME", v);
+        } else {
+            std::env::remove_var("HOME");
+        }
+        if let Some(v) = prev_xdg {
+            std::env::set_var("XDG_CONFIG_HOME", v);
+        } else {
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+    }
+
+    /// The warning's dedupe set is bounded: past the cap it resets instead of
+    /// growing for the daemon's whole lifetime, so a namespace may warn again.
+    #[test]
+    fn old_plugin_warning_dedupe_set_is_bounded() {
+        let warnings = OldPluginWarnings::default();
+        let due = |ns: &str| warnings.due(true, ns, Some(Status::InProgress), 1);
+        for i in 0..OLD_PLUGIN_WARNING_NAMESPACES {
+            assert!(due(&format!("ns-{i}")), "first call for ns-{i} warns");
+        }
+        assert!(!due("ns-0"), "a remembered namespace does not warn again");
+        assert!(due("ns-overflow"), "a new namespace past the cap warns");
+        assert!(due("ns-0"), "the set reset at the cap, so ns-0 warns again");
+        assert!(
+            warnings.0.lock().unwrap_or_else(|e| e.into_inner()).len()
+                <= OLD_PLUGIN_WARNING_NAMESPACES,
+            "the set never grows past its cap"
+        );
+    }
+
+    /// A wrongly typed `query` or flag is refused, not ignored: ignoring it
+    /// returned the whole listing, or rows without the part that was asked
+    /// for. Null still means "not set".
+    #[tokio::test]
+    async fn task_list_refuses_a_wrongly_typed_query_or_flag() {
+        let store = store_with_namespace("MyProj").await;
+        for (id, title) in [("MyProj-aaaa", "one"), ("MyProj-bbbb", "two")] {
+            let task = json!({ "status": "open", "priority": 1 });
+            upsert_task_row(&store, "MyProj", id, title, task, json!({})).await;
+        }
+        for (key, value, kind) in [
+            ("query", json!(7), "a string"),
+            ("query", json!(["one"]), "a string"),
+            ("include_prompt_injection", json!("true"), "true or false"),
+            ("include_description", json!("true"), "true or false"),
+            ("include_history", json!(1), "true or false"),
+            ("include_done", json!("true"), "true or false"),
+            ("include_retired", json!(1), "true or false"),
+            ("ready", json!("true"), "true or false"),
+            ("status", json!(true), "a string"),
+            ("status", json!(1), "a string"),
+            ("assignee", json!(7), "a string"),
+            ("assignee", json!(["agent-a"]), "a string"),
+        ] {
+            let mut args = json!({ "namespace": "MyProj" });
+            args[key] = value;
+            assert_eq!(
+                handle_task_list(args, store.clone()).await,
+                format!("ERROR: '{key}' must be {kind}.")
+            );
+        }
+        let unset = json!({ "namespace": "MyProj", "query": null, "include_history": null,
+            "include_description": null, "include_prompt_injection": null,
+            "include_done": null, "include_retired": null, "ready": null,
+            "status": null, "assignee": null });
+        assert_eq!(
+            handle_task_list(unset, store.clone()).await,
+            handle_task_list(json!({ "namespace": "MyProj" }), store.clone()).await
+        );
+    }
+
+    /// Alternate spellings of a status are refused, not parsed into some other
+    /// state: a lenient parse could silently skip the older-plugin exception.
+    #[tokio::test]
+    async fn task_list_refuses_a_non_canonical_status() {
+        let store = store_with_namespace("MyProj").await;
+        create_task(&store, "MyProj", "the work", 1).await;
+        for text in ["In_Progress", "IN_PROGRESS", "in-progress", "in progress"] {
+            assert_eq!(
+                handle_task_list(
+                    json!({ "namespace": "MyProj", "status": text }),
+                    store.clone()
+                )
+                .await,
+                format!("ERROR: unknown status '{text}'. Valid: open, in_progress, blocked, done."),
+                "{text}"
+            );
+        }
+    }
+
+    /// `query` is a case-insensitive text match over id, title and
+    /// description, also when the row does not show the description, and it
+    /// narrows the other filters instead of replacing them.
+    #[tokio::test]
+    async fn task_list_query_matches_id_title_and_description() {
+        let store = store_with_namespace("MyProj").await;
+        for (id, title, task) in [
+            (
+                "MyProj-aaaa",
+                "Tune the Parser",
+                json!({ "status": "open", "priority": 1 }),
+            ),
+            (
+                "MyProj-bbbb",
+                "second piece of work",
+                json!({ "status": "open", "priority": 2, "blocked_by": ["MyProj-aaaa"],
+                    "labels": ["burn"],
+                    "description": "The PARSER drops a trailing comma." }),
+            ),
+            (
+                "MyProj-cccc",
+                "third piece of work",
+                json!({ "status": "in_progress", "priority": 3, "assignee": "agent-a",
+                    "description": "Nothing to do with it. ÜBERSICHT, Straße." }),
+            ),
+            (
+                "MyProj-dddd",
+                "an old parser fix",
+                json!({ "status": "done", "priority": 4,
+                    "description": "It lost the last token." }),
+            ),
+        ] {
+            upsert_task_row(&store, "MyProj", id, title, task, json!({})).await;
+        }
+        upsert_task_row(
+            &store,
+            "MyProj",
+            "MyProj-eeee",
+            "a replaced parser task",
+            json!({ "status": "open", "priority": 5 }),
+            json!({ "valid_to": chrono::Utc::now().timestamp() - 1 }),
+        )
+        .await;
+
+        // Title and description, whatever the case; done stays hidden.
+        let hits = listed(&store, json!({ "namespace": "MyProj", "query": "pArSeR" })).await;
+        assert_eq!(listed_ids(&hits), vec!["MyProj-aaaa", "MyProj-bbbb"]);
+        assert_eq!(hits["count"], json!(2));
+        assert!(
+            hits["tasks"][1].get("description").is_none(),
+            "matched on a description the row leaves out: {hits}"
+        );
+
+        let by_id = listed(&store, json!({ "namespace": "MyProj", "query": "CCCC" })).await;
+        assert_eq!(listed_ids(&by_id), vec!["MyProj-cccc"]);
+
+        let none = listed(&store, json!({ "namespace": "MyProj", "query": "lexer" })).await;
+        assert_eq!(none["count"], json!(0));
+
+        // Combined with the other filters.
+        for (filter, expected) in [
+            (json!({ "ready": true }), vec!["MyProj-aaaa"]),
+            (json!({ "status": "done" }), vec!["MyProj-dddd"]),
+            (json!({ "status": "in_progress" }), vec![]),
+            (
+                json!({ "include_done": true }),
+                vec!["MyProj-aaaa", "MyProj-bbbb", "MyProj-dddd"],
+            ),
+            (
+                json!({ "include_retired": true }),
+                vec!["MyProj-aaaa", "MyProj-bbbb", "MyProj-eeee"],
+            ),
+            (json!({ "assignee": "agent-a" }), vec![]),
+            (
+                json!({ "assignee": "agent-a", "query": "nothing to do" }),
+                vec!["MyProj-cccc"],
+            ),
+            (json!({ "query": "last token" }), vec![]),
+            (
+                json!({ "include_done": true, "query": "last token" }),
+                vec!["MyProj-dddd"],
+            ),
+            // Assignee, labels and blocked_by are not searched.
+            (json!({ "query": "agent-a" }), vec![]),
+            (json!({ "query": "burn" }), vec![]),
+            (json!({ "query": "myproj-aaaa" }), vec!["MyProj-aaaa"]),
+            // Both sides are lowercased, not case-folded.
+            (json!({ "query": "übersicht" }), vec!["MyProj-cccc"]),
+            (json!({ "query": "strasse" }), vec![]),
+        ] {
+            let mut args = json!({ "namespace": "MyProj", "query": "parser" });
+            for (key, value) in filter.as_object().unwrap() {
+                args[key.as_str()] = value.clone();
+            }
+            let list = listed(&store, args).await;
+            assert_eq!(listed_ids(&list), expected, "{filter}");
+        }
+
+        // A blank query is no filter; padding around one is ignored.
+        for blank in ["", "   "] {
+            let list = listed(&store, json!({ "namespace": "MyProj", "query": blank })).await;
+            assert_eq!(list["count"], json!(3), "{list}");
+        }
+        let padded = listed(&store, json!({ "namespace": "MyProj", "query": " comma " })).await;
+        assert_eq!(listed_ids(&padded), vec!["MyProj-bbbb"]);
+
+        // A blocker the query does not match still blocks: the same query
+        // found MyProj-bbbb just above, without `ready`.
+        let comma = listed(&store, json!({ "namespace": "MyProj", "query": "comma" })).await;
+        assert_eq!(
+            listed_ids(&comma),
+            vec!["MyProj-bbbb"],
+            "the exact query matches before `ready` excludes the row: {comma}"
+        );
+        let blocked = listed(
+            &store,
+            json!({ "namespace": "MyProj", "query": "comma", "ready": true }),
+        )
+        .await;
+        assert_eq!(blocked["count"], json!(0), "{blocked}");
+    }
+
+    /// Rows from before claims were recorded have the four holder fields and
+    /// no `claim` object, or no task object at all. `query` finds both, and
+    /// matches the description the row would show: the one inside the task
+    /// object, never a top-level copy.
+    #[tokio::test]
+    async fn task_list_query_reads_legacy_rows() {
+        let store = store_with_namespace("MyProj").await;
+        let task = json!({ "status": "in_progress", "assignee": "agent-a",
+            "session_id": "ses_old", "branch": "main", "worktree": "/wt/old",
+            "description": "Drops a trailing comma." });
+        // A divergent top-level description: the two candidate sources say
+        // different things, so a match on one and not the other is evidence
+        // of which one the query and the row actually read.
+        upsert_task_row(
+            &store,
+            "MyProj",
+            "MyProj-aaaa",
+            "old work",
+            task,
+            json!({ "description": "Top-level shadow text." }),
+        )
+        .await;
+        upsert_task_row(
+            &store,
+            "MyProj",
+            "MyProj-bbbb",
+            "bare row",
+            Value::Null,
+            json!({}),
+        )
+        .await;
+
+        let hits = listed(
+            &store,
+            json!({ "namespace": "MyProj", "query": "COMMA", "assignee": "agent-a",
+                "include_description": true }),
+        )
+        .await;
+        assert_eq!(listed_ids(&hits), vec!["MyProj-aaaa"]);
+        assert_eq!(hits["tasks"][0]["description"], "Drops a trailing comma.");
+
+        // The divergent top-level copy is neither searched nor shown.
+        let shadow = listed(&store, json!({ "namespace": "MyProj", "query": "shadow" })).await;
+        assert_eq!(shadow["count"], json!(0), "{shadow}");
+
+        let bare = listed(&store, json!({ "namespace": "MyProj", "query": "bare" })).await;
+        assert_eq!(listed_ids(&bare), vec!["MyProj-bbbb"]);
+    }
+
     /// Writes a task row with hand-set top-level metadata, so a test can
     /// plant a retired row the task tools would never create.
     async fn upsert_task_row(
@@ -36432,14 +38224,35 @@ exit 0
         );
     }
 
-    /// A caller that only asks which task is active (the plugins' pre-edit
-    /// hook, on every mutating tool call) passes
-    /// `include_prompt_injection: false` and gets the rows without the
-    /// per-task block, so the listing does not search once per in-progress
-    /// task. Without the argument the block is still built.
+    /// A listing leaves out the per-task block, and runs no search for it,
+    /// unless the caller passes `include_prompt_injection: true` (a plugin
+    /// building a subagent's prompt) or sends the call an older plugin sends
+    /// for that prompt: `status: "in_progress"` with the flag omitted. An
+    /// explicit `false` (the plugins' pre-edit hook), an explicit `null` (a
+    /// client serializing an unset value), and a listing without that status
+    /// get no block and no search.
     #[tokio::test]
-    async fn task_list_leaves_out_the_prompt_block_when_asked() {
+    async fn task_list_builds_the_prompt_block_when_asked_or_for_an_older_plugin() {
         let store = store_with_namespace("MyProj").await;
+        let golden = "Always run the gate before a push.";
+        let vector = StubEmbedder.embed(golden).await.unwrap();
+        store
+            .upsert(
+                "MyProj",
+                "pinned-golden-1",
+                vector,
+                MemoryPayload {
+                    content: golden.to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "pinned": true }),
+                },
+            )
+            .await
+            .unwrap();
         let task_id = create_task(&store, "MyProj", "Fix production unwrap", 1).await;
         handle_task_claim(
             json!({
@@ -36452,12 +38265,36 @@ exit 0
         )
         .await;
 
+        // A pinned rule in another namespace: block building must stay inside
+        // the caller's namespace, so it can never reach the block.
+        store.init("Other").await.unwrap();
+        let foreign = "FOREIGN-NAMESPACE-RULE must not leak.";
+        let foreign_vector = StubEmbedder.embed(foreign).await.unwrap();
+        store
+            .upsert(
+                "Other",
+                "other-pinned-1",
+                foreign_vector,
+                MemoryPayload {
+                    content: foreign.to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "pinned": true }),
+                },
+            )
+            .await
+            .unwrap();
+
         // The block is built by a search per in-progress task; the wrapper
         // is not a LadybugStore, so that search goes through `search`.
         let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counting: Arc<dyn VectorStore> = Arc::new(SearchCountingStore {
             inner: store.clone(),
             searches: searches.clone(),
+            fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         let lean: Value = serde_json::from_str(
             &handle_task_list(
@@ -36490,22 +38327,601 @@ exit 0
 
         let full: Value = serde_json::from_str(
             &handle_task_list(
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
+                counting.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        let after_full = searches.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            after_full, 1,
+            "one in-progress row costs exactly one search, not one per memory in the namespace"
+        );
+        assert!(
+            full["tasks"][0]["subagent_prompt_injection"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("### NeuroStrata Task & Graph Context")),
+            "a listing that asks for the block carries it: {full}"
+        );
+
+        // The exact call an older plugin sends for a subagent's prompt: it
+        // relies on the block for the Golden Rules. It costs exactly what the
+        // explicit call costs for the same row -- one search, no double search
+        // per row -- and its reply is the explicit call's reply.
+        let older: Value = serde_json::from_str(
+            &handle_task_list(
                 json!({ "namespace": "MyProj", "status": "in_progress" }),
                 counting.clone(),
             )
             .await,
         )
         .unwrap();
+        assert_eq!(
+            searches.load(std::sync::atomic::Ordering::SeqCst) - after_full,
+            1,
+            "the older call searches once for the one in-progress row, like explicit true"
+        );
+        assert_eq!(
+            older, full,
+            "leaving the argument out must not change the reply for this call"
+        );
+        let block = older["tasks"][0]["subagent_prompt_injection"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the older plugin's call carries the block: {older}"));
+        assert!(block.contains(golden), "with the Golden Rules: {block}");
         assert!(
-            searches.load(std::sync::atomic::Ordering::SeqCst) > 0,
-            "the default listing searches to build the block"
+            !block.contains(foreign),
+            "another namespace's pinned rule must not leak: {block}"
         );
         assert!(
-            full["tasks"][0]["subagent_prompt_injection"]
+            !lean["tasks"][0].to_string().contains(golden),
+            "explicit false gets no Golden Rules: {lean}"
+        );
+
+        // An explicit null is a statement too: a current client may
+        // serialize an unset value as null, and that must not trigger the
+        // older plugin's search.
+        let after_older = searches.load(std::sync::atomic::Ordering::SeqCst);
+        let nulled: Value = serde_json::from_str(
+            &handle_task_list(
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": null }),
+                counting.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(
+            searches.load(std::sync::atomic::Ordering::SeqCst),
+            after_older,
+            "the null call runs no search, like explicit false"
+        );
+        assert!(
+            nulled["tasks"][0]
+                .get("subagent_prompt_injection")
+                .is_none(),
+            "null must not add the block: {nulled}"
+        );
+        assert_eq!(nulled, lean, "null and false are the same lean listing");
+
+        let before = searches.load(std::sync::atomic::Ordering::SeqCst);
+        let plain: Value = serde_json::from_str(
+            &handle_task_list(json!({ "namespace": "MyProj" }), counting.clone()).await,
+        )
+        .unwrap();
+        assert!(
+            plain["tasks"][0].get("subagent_prompt_injection").is_none(),
+            "a listing without the in_progress status leaves the block out: {plain}"
+        );
+        assert_eq!(
+            searches.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "a listing without the older plugin's call runs no search"
+        );
+    }
+
+    /// The reachability guarantee, scoped to the call an older plugin actually
+    /// sends: `status: "in_progress"` with `include_prompt_injection` omitted.
+    /// No combination of the other arguments can reach an in-progress row
+    /// without its Golden Rules block. A default listing (status omitted or
+    /// null) is deliberately not covered: #761 req 2 keeps it short and runs no
+    /// search. That row is what the old plugin launches a subagent with, and
+    /// it ignores task_list errors, so the daemon is the last place that can
+    /// refuse to hand it over bare.
+    #[tokio::test]
+    async fn an_omitted_flag_on_an_in_progress_listing_cannot_reach_a_short_row() {
+        let store = store_with_namespace("MyProj").await;
+        let golden = "Always run the gate before a push.";
+        let vector = StubEmbedder.embed(golden).await.unwrap();
+        store
+            .upsert(
+                "MyProj",
+                "pinned-golden-reach",
+                vector,
+                MemoryPayload {
+                    content: golden.to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "pinned": true }),
+                },
+            )
+            .await
+            .unwrap();
+        let id = create_task(&store, "MyProj", "Fix production unwrap", 1).await;
+        handle_task_claim(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "assignee": "agent-a",
+                "session_id": "ses_reach"
+            }),
+            store.clone(),
+        )
+        .await;
+
+        for extra in [
+            json!({}),
+            json!({ "include_description": true }),
+            json!({ "include_history": true }),
+            json!({ "include_done": true }),
+            json!({ "include_retired": true }),
+            json!({ "query": "Fix" }),
+            json!({ "assignee": "agent-a" }),
+        ] {
+            let mut args = json!({ "namespace": "MyProj", "status": "in_progress" });
+            for (key, value) in extra.as_object().expect("object") {
+                args[key] = value.clone();
+            }
+            let reply: Value =
+                serde_json::from_str(&handle_task_list(args.clone(), store.clone()).await).unwrap();
+            let rows = reply["tasks"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{args} lists the in-progress task: {reply}"));
+            assert_eq!(rows.len(), 1, "{args}: {reply}");
+            let block = rows[0]["subagent_prompt_injection"]
                 .as_str()
-                .is_some_and(|s| s.starts_with("### NeuroStrata Task & Graph Context")),
-            "the default listing still carries the block: {full}"
+                .unwrap_or_else(|| panic!("{args} must carry the block: {reply}"));
+            assert!(
+                block.starts_with("### NeuroStrata Task & Graph Context"),
+                "{args}: {block}"
+            );
+            assert!(block.contains(golden), "{args}: {block}");
+        }
+    }
+
+    /// A default listing (status omitted or null) is not the older plugin's
+    /// call: even with an in-progress row it stays short, runs no search and
+    /// does not warn. #761 req 2 keeps the default listing cheap.
+    #[tokio::test]
+    async fn a_default_listing_stays_short_without_a_search_or_warning() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 1).await;
+        claim(&store, &id).await;
+        let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting: Arc<dyn VectorStore> = Arc::new(SearchCountingStore {
+            inner: store.clone(),
+            searches: searches.clone(),
+            fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        let warnings = OldPluginWarnings::default();
+        for args in [
+            json!({ "namespace": "MyProj" }),
+            json!({ "namespace": "MyProj", "status": null }),
+        ] {
+            let (reply, ran) =
+                listing_searches(&counting, &searches, &warnings, args.clone()).await;
+            assert_eq!(ran, 0, "a default listing runs no search: {args}");
+            let rows = reply["tasks"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{args} lists the in-progress task: {reply}"));
+            assert_eq!(rows.len(), 1, "{args}: {reply}");
+            assert!(row_block(&rows[0]).is_none(), "{args}: {reply}");
+        }
+        assert!(warned_nothing(&warnings), "a default listing does not warn");
+    }
+
+    /// An explicit null is a statement, not omission: it never gets the block,
+    /// never runs a search and never warns -- for `in_progress`, for a
+    /// non-in_progress status, for status omitted or null, and for an empty
+    /// listing.
+    #[tokio::test]
+    async fn an_explicit_null_flag_stays_lean_in_every_status() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 1).await;
+        claim(&store, &id).await;
+        let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting: Arc<dyn VectorStore> = Arc::new(SearchCountingStore {
+            inner: store.clone(),
+            searches: searches.clone(),
+            fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        let warnings = OldPluginWarnings::default();
+        for args in [
+            json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": null }),
+            json!({ "namespace": "MyProj", "status": "open", "include_prompt_injection": null }),
+            json!({ "namespace": "MyProj", "include_prompt_injection": null }),
+            json!({ "namespace": "MyProj", "status": null, "include_prompt_injection": null }),
+            json!({ "namespace": "MyProj", "status": "in_progress", "query": "no such task", "include_prompt_injection": null }),
+        ] {
+            let (reply, ran) =
+                listing_searches(&counting, &searches, &warnings, args.clone()).await;
+            assert_eq!(ran, 0, "{args} must run no search: {reply}");
+            for row in reply["tasks"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{args}: {reply}"))
+            {
+                assert!(row_block(row).is_none(), "{args}: {row}");
+            }
+        }
+        assert!(warned_nothing(&warnings), "an explicit null never warns");
+    }
+
+    /// The explicit flag is a statement in both directions, with and without a
+    /// status filter: true asks for the block (one search per in-progress row)
+    /// and false stays lean. Only in-progress rows ever carry a block.
+    #[tokio::test]
+    async fn the_explicit_flag_branches_by_status() {
+        let store = store_with_namespace("MyProj").await;
+        let in_progress = create_task(&store, "MyProj", "the work", 1).await;
+        claim(&store, &in_progress).await;
+        create_task(&store, "MyProj", "open work", 2).await;
+        let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting: Arc<dyn VectorStore> = Arc::new(SearchCountingStore {
+            inner: store.clone(),
+            searches: searches.clone(),
+            fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        let warnings = OldPluginWarnings::default();
+        for (args, want_searches, want_block) in [
+            (
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
+                1,
+                true,
+            ),
+            (
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": false }),
+                0,
+                false,
+            ),
+            (
+                json!({ "namespace": "MyProj", "include_prompt_injection": true }),
+                1,
+                true,
+            ),
+            (
+                json!({ "namespace": "MyProj", "include_prompt_injection": false }),
+                0,
+                false,
+            ),
+            (
+                json!({ "namespace": "MyProj", "status": null, "include_prompt_injection": true }),
+                1,
+                true,
+            ),
+            (
+                json!({ "namespace": "MyProj", "status": null, "include_prompt_injection": false }),
+                0,
+                false,
+            ),
+        ] {
+            let (reply, ran) =
+                listing_searches(&counting, &searches, &warnings, args.clone()).await;
+            assert_eq!(ran, want_searches, "{args}: {reply}");
+            let rows = reply["tasks"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{args}: {reply}"));
+            assert!(
+                rows.iter().any(|r| r["id"] == json!(in_progress)),
+                "{args} lists the in-progress row: {reply}"
+            );
+            for row in rows {
+                let is_in_progress = row["id"] == json!(in_progress);
+                assert_eq!(
+                    row_block(row).is_some(),
+                    want_block && is_in_progress,
+                    "{args}: {row}"
+                );
+            }
+        }
+        assert!(warned_nothing(&warnings), "an explicit flag never warns");
+    }
+
+    /// A wrongly typed flag is refused before any row is read: an error reply,
+    /// no search and no warning.
+    #[tokio::test]
+    async fn a_wrong_type_flag_is_an_error_without_search_or_warning() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 1).await;
+        claim(&store, &id).await;
+        let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting: Arc<dyn VectorStore> = Arc::new(SearchCountingStore {
+            inner: store.clone(),
+            searches: searches.clone(),
+            fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        let warnings = OldPluginWarnings::default();
+        let reply = task_list_with_warnings(
+            json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": "true" }),
+            counting,
+            &warnings,
+        )
+        .await;
+        assert_eq!(
+            reply,
+            "ERROR: 'include_prompt_injection' must be true or false."
         );
+        assert_eq!(
+            searches.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a refused flag runs no search"
+        );
+        assert!(warned_nothing(&warnings), "a refused flag does not warn");
+    }
+
+    /// The block costs exactly one search per in-progress row that survives the
+    /// filters: N rows cost N for explicit true and for the older omitted call
+    /// -- not N^2 and not 2N -- and a query filter charges only the matching
+    /// in-progress rows. An omitted call on an empty listing gets no block, no
+    /// search and no warning.
+    #[tokio::test]
+    async fn prompt_block_search_cost_is_exactly_one_per_in_progress_row() {
+        let store = store_with_namespace("MyProj").await;
+        let rows = 5;
+        for i in 0..rows {
+            let id = create_task(&store, "MyProj", &format!("alpha work {i}"), 1).await;
+            claim(&store, &id).await;
+        }
+        for i in 0..3 {
+            create_task(&store, "MyProj", &format!("beta open {i}"), 2).await;
+        }
+        let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting: Arc<dyn VectorStore> = Arc::new(SearchCountingStore {
+            inner: store.clone(),
+            searches: searches.clone(),
+            fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        let warnings = OldPluginWarnings::default();
+
+        let (explicit, ran) = listing_searches(
+            &counting,
+            &searches,
+            &warnings,
+            json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
+        )
+        .await;
+        assert_eq!(explicit["count"], json!(rows), "{explicit}");
+        assert_eq!(
+            ran, rows,
+            "explicit true: one search per in-progress row, not N^2 or 2N"
+        );
+        assert!(
+            explicit["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| row_block(r).is_some()),
+            "{explicit}"
+        );
+
+        let (legacy, ran) = listing_searches(
+            &counting,
+            &searches,
+            &warnings,
+            json!({ "namespace": "MyProj", "status": "in_progress" }),
+        )
+        .await;
+        assert_eq!(legacy, explicit, "the omitted call is the explicit reply");
+        assert_eq!(
+            ran, rows,
+            "the older call costs exactly the same N searches"
+        );
+
+        let (filtered, ran) = listing_searches(
+            &counting,
+            &searches,
+            &warnings,
+            json!({ "namespace": "MyProj", "status": "in_progress", "query": "alpha work 3" }),
+        )
+        .await;
+        assert_eq!(filtered["count"], json!(1), "{filtered}");
+        assert_eq!(
+            ran, 1,
+            "a query charges only the remaining in-progress rows"
+        );
+
+        let fresh = OldPluginWarnings::default();
+        let (empty, ran) = listing_searches(
+            &counting,
+            &searches,
+            &fresh,
+            json!({ "namespace": "MyProj", "status": "in_progress", "query": "no such task" }),
+        )
+        .await;
+        assert_eq!(empty["count"], json!(0), "{empty}");
+        assert_eq!(ran, 0, "an empty listing runs no search");
+        assert!(warned_nothing(&fresh), "an empty listing does not warn");
+    }
+
+    /// No listing row is truncated: more in-progress rows than the session file
+    /// could hold still each get a block carrying the Golden Rules, at exactly
+    /// one search per row.
+    #[tokio::test]
+    async fn task_list_gives_every_in_progress_row_a_block_and_one_search_each() {
+        let store = store_with_namespace("MyProj").await;
+        let golden = "Always run the gate before a push.";
+        let vector = StubEmbedder.embed(golden).await.unwrap();
+        store
+            .upsert(
+                "MyProj",
+                "pinned-golden-many",
+                vector,
+                MemoryPayload {
+                    content: golden.to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "pinned": true }),
+                },
+            )
+            .await
+            .unwrap();
+        let rows = 17;
+        for i in 0..rows {
+            let id = create_task(&store, "MyProj", &format!("work {i}"), 1).await;
+            handle_task_claim(
+                json!({
+                    "namespace": "MyProj",
+                    "id": id,
+                    "assignee": "agent-a",
+                    "session_id": format!("ses_{i}")
+                }),
+                store.clone(),
+            )
+            .await;
+        }
+        let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting: Arc<dyn VectorStore> = Arc::new(SearchCountingStore {
+            inner: store.clone(),
+            searches: searches.clone(),
+            fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        let listed: Value = serde_json::from_str(
+            &handle_task_list(
+                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                counting,
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(listed["count"], json!(rows), "every row is listed");
+        for row in listed["tasks"].as_array().unwrap() {
+            let block = row["subagent_prompt_injection"]
+                .as_str()
+                .unwrap_or_else(|| panic!("every in-progress row gets a block: {row}"));
+            assert!(
+                block.starts_with("### NeuroStrata Task & Graph Context"),
+                "{block}"
+            );
+            assert!(block.contains(golden), "with the Golden Rules: {block}");
+        }
+        assert_eq!(
+            searches.load(std::sync::atomic::Ordering::SeqCst),
+            rows,
+            "exactly one search per in-progress row, and none per listed memory"
+        );
+    }
+
+    /// `query` filters rows before the block is built: a matching in-progress
+    /// row gets its block and costs one search, a non-matching one costs none.
+    #[tokio::test]
+    async fn task_list_filters_by_query_before_building_blocks() {
+        let store = store_with_namespace("MyProj").await;
+        let alpha = create_task(&store, "MyProj", "alpha work", 1).await;
+        let beta = create_task(&store, "MyProj", "beta work", 1).await;
+        for (id, session) in [(&alpha, "ses_a"), (&beta, "ses_b")] {
+            handle_task_claim(
+                json!({
+                    "namespace": "MyProj",
+                    "id": id,
+                    "assignee": "agent-a",
+                    "session_id": session
+                }),
+                store.clone(),
+            )
+            .await;
+        }
+        let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting: Arc<dyn VectorStore> = Arc::new(SearchCountingStore {
+            inner: store.clone(),
+            searches: searches.clone(),
+            fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        let listed: Value = serde_json::from_str(
+            &handle_task_list(
+                json!({
+                    "namespace": "MyProj",
+                    "status": "in_progress",
+                    "query": "alpha"
+                }),
+                counting,
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(listed["count"], json!(1), "{listed}");
+        assert_eq!(listed["tasks"][0]["id"], json!(alpha));
+        assert!(
+            listed["tasks"][0]["subagent_prompt_injection"].is_string(),
+            "the matching row still gets its block: {listed}"
+        );
+        assert_eq!(
+            searches.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the filtered-out row must not be searched"
+        );
+    }
+
+    /// A failing vector search does not fail the listing: the block keeps the
+    /// Goal and the Golden Rules (read from `list`, not the search) and simply
+    /// has no related context.
+    #[tokio::test]
+    async fn task_list_keeps_a_block_with_its_rules_when_the_search_fails() {
+        let store = store_with_namespace("MyProj").await;
+        let golden = "Always run the gate before a push.";
+        let vector = StubEmbedder.embed(golden).await.unwrap();
+        store
+            .upsert(
+                "MyProj",
+                "pinned-golden-fail",
+                vector,
+                MemoryPayload {
+                    content: golden.to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "pinned": true }),
+                },
+            )
+            .await
+            .unwrap();
+        let id = create_task(&store, "MyProj", "Fix the flaky test", 1).await;
+        handle_task_claim(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "assignee": "agent-a",
+                "session_id": "ses_fail"
+            }),
+            store.clone(),
+        )
+        .await;
+        let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting: Arc<dyn VectorStore> = Arc::new(SearchCountingStore {
+            inner: store.clone(),
+            searches: searches.clone(),
+            fail: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        });
+        let listed: Value = serde_json::from_str(
+            &handle_task_list(
+                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                counting,
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(searches.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let block = listed["tasks"][0]["subagent_prompt_injection"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the block survives a failed search: {listed}"));
+        assert!(block.contains("Fix the flaky test"), "{block}");
+        assert!(block.contains(golden), "{block}");
     }
 
     /// R6: `handle_task_list` must recompute `subagent_prompt_injection` for
@@ -36555,7 +38971,7 @@ exit 0
         // 3. handle_task_list must include the rule id/snippet in the prompt.
         let list_before: Value = serde_json::from_str(
             &handle_task_list(
-                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
                 store.clone(),
             )
             .await,
@@ -36592,7 +39008,7 @@ exit 0
         // 5. handle_task_list again: the archived rule must no longer appear.
         let list_after: Value = serde_json::from_str(
             &handle_task_list(
-                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
                 store.clone(),
             )
             .await,
@@ -38716,18 +41132,25 @@ exit 0
         let store = once_store().await;
         let ledger = started_ledger();
         let main = json!({"session_id": "s1"});
-        // Hold the turn so create cannot plan/record until we release it.
-        let held = ledger.reply_turn();
-        let store2 = store.clone();
+        // Hold the turn on a blocking thread so create cannot plan/record
+        // until we release it; holding the guard here would cross an await.
+        let (release, released) = std::sync::mpsc::channel::<()>();
         let ledger2 = ledger.clone();
+        let holder = tokio::task::spawn_blocking(move || {
+            let _held = ledger2.reply_turn();
+            released.recv().expect("the test releases the turn");
+        });
+        let store2 = store.clone();
+        let ledger3 = ledger.clone();
         let main2 = main.clone();
-        let handle = tokio::spawn(async move { once_call(&store2, &ledger2, None, main2).await });
+        let handle = tokio::spawn(async move { once_call(&store2, &ledger3, None, main2).await });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(
             !handle.is_finished(),
             "create must wait for reply_turn before recording/planning"
         );
-        drop(held);
+        release.send(()).expect("the holder waits");
+        holder.await.expect("the turn holder finishes");
         let reply = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
             .await
             .expect("create should finish after turn released")
@@ -39302,7 +41725,7 @@ exit 0
         .await;
         let list: Value = serde_json::from_str(
             &handle_task_list(
-                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
                 store.clone(),
             )
             .await,

@@ -123,6 +123,9 @@ spareval = { version = "0.2", features = ["sparql-12"] }
 sparesults = { version = "0.3", features = ["sparql-12"] }
 oxiri = "0.2"
 graphql-parser = "0.4"
+# notify 9.0 pulls xxhash-rust (xxh3) for the poll backend's event
+# de-duplication; its 9.0.0 changelog does not mention the dependency, so this
+# note is the record. Reviewed: a pure hash helper, no I/O or unsafe surface.
 notify = "9.0"
 
 # native-tls (pulled in by reqwest, ureq and hf-hub) only needs OpenSSL on
