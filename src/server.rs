@@ -3344,6 +3344,42 @@ const FILE_TOUCH_MAX_FILES: usize = 6;
 /// The room kept for the one line naming what a file-touch reply left out.
 const FILE_TOUCH_OVERFLOW_CHARS: usize = 400;
 
+/// The file-touch dedup key of a path: two spellings of one file share a key,
+/// so it counts once against the 6-file cap (F0385). Backslashes are
+/// separators, `.` and empty segments vanish, and `..` pops a real component
+/// only: popping past the root would collapse distinct paths (`../a` vs `a`)
+/// into one key and silently drop a file from the plan. A leading `\\` or
+/// `//` stays a UNC root: on Windows `\\server\share\file` is a share while
+/// `/server/share/file` is rooted on the current drive, and mapping both to
+/// `/server/share/file` dropped one of them before the lookup (#852).
+fn file_touch_path_key(path: &str) -> String {
+    let p = path.replace('\\', "/");
+    let unc = p.starts_with("//");
+    let absolute = unc || p.starts_with('/');
+    let mut out: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if matches!(out.last(), Some(last) if *last != "..") {
+                    out.pop();
+                } else if !absolute {
+                    out.push(seg);
+                }
+            }
+            _ => out.push(seg),
+        }
+    }
+    let joined = out.join("/");
+    if unc {
+        format!("//{joined}")
+    } else if absolute {
+        format!("/{joined}")
+    } else {
+        joined
+    }
+}
+
 /// `neurostrata_context_plan` with `trigger: "file_touch"`: the governing
 /// memories of the files one tool call touches. Each file is looked up as
 /// `neurostrata_memories_for_file` looks up a path (default types, limit 5,
@@ -3429,35 +3465,6 @@ async fn file_touch_plan(
         // first one opened.
         epoch = Some(delivered.begin_epoch(scope, EpochStart::Resume));
     }
-    let norm_path = |p: &str| -> String {
-        // F0385/V2: normalize spellings so the same file does not count twice
-        // against the 6-file cap (exact string compare missed ./foo vs foo,
-        // backslash variants). `..` only pops a real component: popping past
-        // the root would collapse distinct paths (../a vs a) into one key and
-        // silently drop a file from the plan.
-        let p = p.replace('\\', "/");
-        let absolute = p.starts_with('/');
-        let mut out: Vec<&str> = Vec::new();
-        for seg in p.split('/') {
-            match seg {
-                "" | "." => {}
-                ".." => {
-                    if matches!(out.last(), Some(last) if *last != "..") {
-                        out.pop();
-                    } else if !absolute {
-                        out.push(seg);
-                    }
-                }
-                _ => out.push(seg),
-            }
-        }
-        let joined = out.join("/");
-        if absolute {
-            format!("/{joined}")
-        } else {
-            joined
-        }
-    };
     let mut paths: Vec<&str> = Vec::new();
     let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
     for path in arguments
@@ -3471,7 +3478,7 @@ async fn file_touch_plan(
         if path.is_empty() {
             continue;
         }
-        let key = norm_path(path);
+        let key = file_touch_path_key(path);
         if seen_paths.insert(key) {
             paths.push(path);
         }
@@ -35004,6 +35011,59 @@ mod context_plan_tests {
         );
         assert_ids(&reply, "memories", &["rule:a"]);
         assert!(reply.get("not_looked_up").is_none(), "{reply}");
+    }
+
+    /// The dedup key folds spellings of one file but never a UNC path into a
+    /// rooted one: on Windows `\\server\share\file` names a share and
+    /// `/server/share/file` the current drive (#852).
+    #[test]
+    fn file_touch_path_key_keeps_unc_apart_from_rooted() {
+        let unc = file_touch_path_key(r"\\server\share\file");
+        assert_eq!(unc, "//server/share/file");
+        assert_eq!(unc, file_touch_path_key("//server/share/file"));
+        assert_eq!(unc, file_touch_path_key(r"\\server\share\.\file"));
+        assert_ne!(unc, file_touch_path_key("/server/share/file"));
+        assert_ne!(unc, file_touch_path_key(r"\server\share\file"));
+        // The older spellings still fold, and `..` still only pops a real
+        // component.
+        assert_eq!(
+            file_touch_path_key("./src//one.rs"),
+            file_touch_path_key(r"src\one.rs")
+        );
+        assert_eq!(
+            file_touch_path_key("/a/b/../c"),
+            file_touch_path_key("/a/c")
+        );
+        assert_ne!(file_touch_path_key("../a"), file_touch_path_key("a"));
+    }
+
+    /// A touch naming a UNC path and a rooted path with the same remainder
+    /// looks up both; the two UNC spellings are one file (#852).
+    #[tokio::test]
+    async fn file_touch_keeps_unc_and_rooted_paths_apart() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let reply = touch(
+            &store,
+            &ledger,
+            &[
+                r"\\server\share\file",
+                "/server/share/file",
+                "//server/share/file",
+            ],
+            json!({}),
+        )
+        .await;
+        let paths: Vec<&str> = reply["files"]
+            .as_array()
+            .unwrap_or_else(|| panic!("files: {reply}"))
+            .iter()
+            .filter_map(|file| file["path"].as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![r"\\server\share\file", "/server/share/file"],
+            "{reply}"
+        );
     }
 
     /// `max_bytes` is a request, not a bypass of the reply ceiling (F0384):
