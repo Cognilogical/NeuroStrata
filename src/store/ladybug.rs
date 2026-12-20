@@ -55655,7 +55655,9 @@ eurostrata\src\daemon.rs",
                         search_inner(&store, request)
                     ),
                     async {
-                        reached.notified().await;
+                        tokio::time::timeout(Duration::from_secs(60), reached.notified())
+                            .await
+                            .expect("the search never came to its first turn");
                         if supersede {
                             store
                                 .write_with_deadline("publishing", supersede_generation)
