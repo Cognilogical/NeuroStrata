@@ -576,13 +576,22 @@ function createOpenClawShim() {
           }
         )
         const snippets = recalls.flatMap((r) => r.snippets)
+        const recalled = recalls.filter((r) => r.snippets.length > 0)
         if (snippets.length > 0) {
           const conversation = requireCtx().conversation
-          if (typeof conversation?.injectSystemMessage !== 'function')
-            throw new Error('conversation.injectSystemMessage is unavailable')
-          await conversation.injectSystemMessage(
-            `[NeuroStrata] Governing memories for ${op.path}:\n${snippets.join('\n')}`
-          )
+          if (typeof conversation?.injectSystemMessage !== 'function') {
+            // The recall happened but cannot reach the agent: say so as the
+            // injection failure it is, with how many recalls were lost, not
+            // as a prefetch error (F0383).
+            requireCtx().logger?.warn?.(
+              `File-touch recall not injected: conversation.injectSystemMessage is unavailable (${recalled.length} recall(s) lost)`,
+              { path: op.path, lost: recalled.length }
+            )
+          } else {
+            await conversation.injectSystemMessage(
+              `[NeuroStrata] Governing memories for ${op.path}:\n${snippets.join('\n')}`
+            )
+          }
         }
       } catch (error) {
         requireCtx().logger?.warn?.('File-touch prefetch failed', {

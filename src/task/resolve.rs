@@ -309,7 +309,7 @@ mod tests {
 
     /// The resolver's first tier is the caller's own claim in its folder, so
     /// a subagent's claim there is primary even when the session's own legacy
-    /// row elsewhere is newer: the handover's here-subset ranking agrees.
+    /// row elsewhere is newer.
     #[test]
     fn a_subagents_claim_in_the_folder_outranks_the_sessions_own_legacy_claim_elsewhere() {
         let rows = vec![

@@ -91,6 +91,9 @@ pub struct MockStore {
     /// Toggle to make `active_generation_snapshot` fail as an unsupported or
     /// corrupt store does.
     snapshot_fails: Mutex<bool>,
+    /// How many upcoming snapshot reads fail transiently, so a retry policy
+    /// can be tested against a fault that clears.
+    snapshot_failures_remaining: AtomicUsize,
     /// Optional override for `any_metadata_contains`. `Some(v)` returns `v`
     /// without consulting rows; `None` computes from rows (the default). Used
     /// to model a stale or unanswerable existence probe deterministically.
@@ -117,6 +120,7 @@ impl MockStore {
             active_generation_snapshot_sequence: Mutex::new(std::collections::VecDeque::new()),
             publication_writes: AtomicU64::new(0),
             snapshot_fails: Mutex::new(false),
+            snapshot_failures_remaining: AtomicUsize::new(0),
             any_metadata_contains_result: Mutex::new(None),
         }
     }
@@ -153,11 +157,11 @@ impl MockStore {
 
     /// Compatibility alias for the #700 precheck tests: consume `seq` in order
     /// and pin its last value, so an exhausted script repeats it as the old
-    /// FIFO helper did.
+    /// FIFO helper did. An empty script pins the empty set instead of leaving a
+    /// previous pin in place.
     pub fn set_active_generations_seq(&self, seq: Vec<HashSet<u64>>) {
-        if let Some(last) = seq.last().cloned() {
-            self.set_active_generations(last);
-        }
+        let last = seq.last().cloned().unwrap_or_default();
+        self.set_active_generations(last);
         self.set_active_generations_sequence(seq);
     }
 
@@ -173,6 +177,13 @@ impl MockStore {
     /// the row-pinned snapshot (or one with a corrupt stamp) does.
     pub fn set_active_generation_snapshot_fails(&self, fails: bool) {
         *self.snapshot_fails.lock().expect("mock store lock") = fails;
+    }
+
+    /// Make the next `times` snapshot reads fail, then succeed: a transient
+    /// fault a retry can recover from, unlike the persistent toggle above.
+    pub fn fail_active_generation_snapshot_times(&self, times: usize) {
+        self.snapshot_failures_remaining
+            .store(times, Ordering::SeqCst);
     }
 
     /// Override `any_metadata_contains` with a fixed answer. `Some(v)` returns
@@ -619,7 +630,12 @@ impl VectorStore for MockStore {
         &self,
         _namespace: &str,
     ) -> Result<Vec<(String, u64, u64)>> {
-        if *self.snapshot_fails.lock().expect("mock store lock") {
+        if *self.snapshot_fails.lock().expect("mock store lock")
+            || self
+                .snapshot_failures_remaining
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
             return Err(anyhow::anyhow!(
                 "MockStore active_generation_snapshot configured to fail"
             ));
@@ -736,5 +752,20 @@ impl Embedder for StubEmbedder {
 
     fn dimensions(&self) -> usize {
         4
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An empty script is a real pin of the empty set, not "keep whatever was
+    /// pinned before".
+    #[tokio::test]
+    async fn an_empty_generation_script_clears_the_previous_pin() {
+        let mock = MockStore::new();
+        mock.set_active_generations(HashSet::from([7]));
+        mock.set_active_generations_seq(Vec::new());
+        assert_eq!(mock.active_generations("ns").await.unwrap(), HashSet::new());
     }
 }

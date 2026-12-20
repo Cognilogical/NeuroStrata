@@ -92,6 +92,9 @@ toml = "1.2.1"
 dunce = "1"
 uuid = { version = "1.29", features = ["v4", "v5", "v7", "serde"] }
 chrono = { version = "0.4.45", features = ["serde"] }
+# Already in the tree transitively; a direct edge lets bounded reply text cut
+# on grapheme clusters instead of splitting one (#746 F0355).
+unicode-segmentation = "1.13"
 tree-sitter = "0.27.1"
 ignore = "0.4.34"
 tree-sitter-rust = "0.24.2"

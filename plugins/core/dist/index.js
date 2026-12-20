@@ -8543,7 +8543,7 @@ const executeAfterHandler = async (output, secondArg) => {
             suffixParts.push(`[NeuroStrata Plugin — TASK INTENT DETECTED]\nDetected intent markers: ${markerList} — consider creating a task to track this work.`);
         }
     }
-    // 3. JIT file-touch recall (deduplicated per sessionId:epoch:absolutePath).
+    // 3. JIT file-touch recall (deduplicated per sessionId:agentId:epoch:absolutePath).
     if (toolName !== '' && isFileTouchTool(toolName)) {
         const filePath = event?.args?.path ??
             event?.args?.filePath ??
@@ -8552,7 +8552,14 @@ const executeAfterHandler = async (output, secondArg) => {
         if (filePath) {
             const fp = absoluteToolPath(String(filePath), agentDirFromCtx(pluginCtx));
             const resolved = {};
-            const dedupKey = `${sessionId ?? '__no_session__'}:${epoch}:${fp}`;
+            const agentId = asString(event?.agent_id) ??
+                asString(event?.agentId) ??
+                (sessionId ? callerSession(sessionId).agentId : undefined);
+            // The daemon scopes a subagent's context by (top-level session,
+            // agent): a parent lifecycle reset must clear its child's ledger, and
+            // two subagents of one session must not suppress each other's files
+            // (F0388/F0390).
+            const dedupKey = `${sessionId ?? '__no_session__'}:${agentId ?? ''}:${epoch}:${fp}`;
             const seen = sessionSeenFiles(sessionId);
             // A before-handler record for this path, still fresh, means the lookup
             // for this call already happened: consume it once (F0372).
@@ -8567,11 +8574,6 @@ const executeAfterHandler = async (output, secondArg) => {
             else if (!seen.has(dedupKey)) {
                 let snippets = [];
                 try {
-                    const agentId = asString(event?.agent_id) ??
-                        asString(event?.agentId) ??
-                        (sessionId ? callerSession(sessionId).agentId : undefined);
-                    // The daemon scopes a subagent's context by (top-level session,
-                    // agent): a parent lifecycle reset must clear its child's ledger.
                     const prefetchSessionId = sessionId
                         ? callerSession(sessionId).sessionId
                         : sessionId;
