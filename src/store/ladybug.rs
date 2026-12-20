@@ -31679,21 +31679,44 @@ eurostrata\src\daemon.rs",
         assert_eq!(bridges(&cached), bridges(&reference));
     }
 
-    /// Source, relation, target and validity of each link.
-    type HopLinks = std::collections::BTreeSet<(String, String, String, i64, i64)>;
+    /// Source, relation, target and validity of each link. Sorted by the first
+    /// three; links that share them keep the order they were read in, because
+    /// the first one gives `related` its evidence.
+    type HopLinks = Vec<(String, String, String, i64, i64)>;
     /// Id, then type and content of each neighbor.
     type HopRows = std::collections::BTreeMap<String, (String, String)>;
 
-    /// One hop from `seed` read the old way, kept as the oracle for
+    fn sort_links(links: &mut HopLinks) {
+        links.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+    }
+
+    fn hop_links<'a>(
+        edges: impl Iterator<Item = &'a crate::graph_read::related::EdgeSpec>,
+    ) -> HopLinks {
+        let mut links = edges
+            .map(|e| {
+                let (source, target) = (e.source.clone(), e.target.clone());
+                (source, e.relation.clone(), target, e.valid_from, e.valid_to)
+            })
+            .collect::<HopLinks>();
+        sort_links(&mut links);
+        links
+    }
+
+    /// One hop from `starts` read the old way, kept as the oracle for
     /// `fetch_related_subgraph`: an `IN` list with every row column. Returns
     /// the links and the neighbor rows.
-    fn one_hop_by_list_scan(conn: &Connection, seed: &str) -> Result<(HopLinks, HopRows)> {
-        let mut links = std::collections::BTreeSet::new();
+    fn one_hop_by_list_scan(conn: &Connection, starts: &[&str]) -> Result<(HopLinks, HopRows)> {
+        let mut links = HopLinks::new();
         let mut rows = std::collections::BTreeMap::new();
+        let list = starts
+            .iter()
+            .map(|id| format!("'{}'", escape_ladybug_string(id)))
+            .collect::<Vec<_>>()
+            .join(", ");
         for (link, outgoing) in [("-[e]->", true), ("<-[e]-", false)] {
             for row in conn.query(&format!(
-                "MATCH (a:Memory){link}(b:Memory) WHERE a.id IN ['{}'] AND b.namespace = 'probe' RETURN a.id, label(e), b.id, b.memory_type, b.content, e.valid_from, e.valid_to LIMIT {RELATED_FETCH_LIMIT}",
-                escape_ladybug_string(seed)
+                "MATCH (a:Memory){link}(b:Memory) WHERE a.id IN [{list}] AND b.namespace = 'probe' RETURN a.id, label(e), b.id, b.memory_type, b.content, e.valid_from, e.valid_to LIMIT {RELATED_FETCH_LIMIT}"
             ))? {
                 let row = row.row_result()?;
                 let text = |i: usize| format!("{}", row[i]);
@@ -31704,10 +31727,11 @@ eurostrata\src\daemon.rs",
                 }
                 let (from, to) = if outgoing { (0, 2) } else { (2, 0) };
                 let stamp = |i: usize| text(i).parse::<i64>().unwrap_or(0);
-                links.insert((text(from), text(1), text(to), stamp(5), stamp(6)));
+                links.push((text(from), text(1), text(to), stamp(5), stamp(6)));
                 rows.insert(text(2), (text(3), text(4)));
             }
         }
+        sort_links(&mut links);
         Ok((links, rows))
     }
 
@@ -31769,6 +31793,9 @@ eurostrata\src\daemon.rs",
                 create_form_scan_edge(conn, "few", "gone", "RELATES_TO")?;
                 create_form_scan_edge(conn, "o'hub", "n-plain", "CONTAINS")?;
                 conn.query("MATCH (:Memory {id: 'few'})-[e]->(b:Memory) SET e.valid_from = 10 + size(b.id), e.valid_to = 9000000000 + size(b.id)")?;
+                for from in [7, 3, 5] {
+                    conn.query(&format!("MATCH (a:Memory {{id: 'few'}}), (b:Memory {{id: 'n-plain'}}) CREATE (a)-[:RELATES_TO {{valid_from: {from}, valid_to: 9000000000}}]->(b)"))?;
+                }
                 for i in 0..45 {
                     let id = format!("m-{i:02}");
                     if i % 2 == 0 {
@@ -31802,20 +31829,17 @@ eurostrata\src\daemon.rs",
                         &p,
                         &Default::default(),
                     )?;
-                    let links = edges
-                        .iter()
-                        .map(|e| {
-                            let (source, target) = (e.source.clone(), e.target.clone());
-                            (source, e.relation.clone(), target, e.valid_from, e.valid_to)
-                        })
-                        .collect::<HopLinks>();
+                    let links = hop_links(edges.iter());
                     let rows = nodes
                         .into_iter()
                         .filter(|n| n.id != seed)
                         .map(|n| (n.id, (n.memory_type, n.content)))
                         .collect::<HopRows>();
-                    assert_eq!(edges.len(), links.len(), "{seed}: a link is read once");
-                    assert_eq!((links, rows), one_hop_by_list_scan(conn, seed)?, "{seed}");
+                    assert_eq!(
+                        (links, rows),
+                        one_hop_by_list_scan(conn, &[seed])?,
+                        "{seed}"
+                    );
                     Ok(())
                 })
                 .await
@@ -31852,26 +31876,44 @@ eurostrata\src\daemon.rs",
         }
     }
 
-    /// Links up to the fetch limit are all read. Above it the cut stays at the
-    /// limit, for the start row and for a second hop from a single neighbor.
+    /// Above the fetch limit the old query decides which links are kept: for a
+    /// start row, for one neighbor on the way, and for several.
     #[tokio::test]
-    async fn related_cuts_a_hub_at_the_fetch_limit() {
+    async fn related_cuts_a_hub_where_the_list_scan_cut_it() {
         let store = retired_test_store().await;
         store
             .with_conn(|conn| {
-                for id in ["full", "over", "near-full", "near-over"] {
+                for id in ["full", "over", "under", "near-full", "near-over", "near-all"] {
                     create_form_scan_row(conn, id, "fact", "", json!({}))?;
                 }
-                conn.query(&format!("UNWIND range(1, {}) AS n CREATE (:Memory {{id: 'h-' + string(n), namespace: 'probe', content: 'row ' + string(n), user_id: 'agent', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{{}}', embedding: [1.0, 0.0, 0.0, 0.0]}})", RELATED_FETCH_LIMIT + 1))?;
-                conn.query("MATCH (a:Memory {id: 'over'}), (b:Memory) WHERE b.id STARTS WITH 'h-' CREATE (a)-[:CONTAINS]->(b)")?;
-                conn.query("MATCH (a:Memory {id: 'full'}), (b:Memory) WHERE b.id STARTS WITH 'h-' AND b.id <> 'h-1' CREATE (a)-[:CONTAINS]->(b)")?;
-                create_form_scan_edge(conn, "near-full", "full", "RELATES_TO")?;
-                create_form_scan_edge(conn, "near-over", "over", "RELATES_TO")?;
+                conn.query(&format!("UNWIND range(1, {}) AS n CREATE (:Memory {{id: 'h-' + string(n), namespace: 'probe', content: 'row ' + string(n), user_id: 'agent', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{{}}', embedding: [1.0, 0.0, 0.0, 0.0]}})", RELATED_FETCH_LIMIT + 60))?;
+                for (hub, links) in [
+                    ("over", RELATED_FETCH_LIMIT + 60),
+                    ("full", RELATED_FETCH_LIMIT),
+                ] {
+                    conn.query(&format!("UNWIND range(1, {links}) AS n MATCH (a:Memory {{id: '{hub}'}}), (b:Memory) WHERE b.id = 'h-' + string(n) CREATE (a)-[:CONTAINS]->(b)"))?;
+                }
+                conn.query("MATCH (a:Memory), (b:Memory {id: 'under'}) WHERE a.id STARTS WITH 'h-' CREATE (a)-[:RELATES_TO]->(b)")?;
+                for (near, hub) in [
+                    ("near-full", "full"),
+                    ("near-over", "over"),
+                    ("near-all", "full"),
+                    ("near-all", "over"),
+                ] {
+                    create_form_scan_edge(conn, near, hub, "DEPENDS_ON")?;
+                }
                 Ok(())
             })
             .await
             .unwrap();
-        for (seed, hops) in [("full", 1), ("over", 1), ("near-full", 2), ("near-over", 2)] {
+        for (seed, hops, starts) in [
+            ("full", 1, vec!["full"]),
+            ("over", 1, vec!["over"]),
+            ("under", 1, vec!["under"]),
+            ("near-full", 2, vec!["full"]),
+            ("near-over", 2, vec!["over"]),
+            ("near-all", 2, vec!["full", "over"]),
+        ] {
             store
                 .with_conn(move |conn| {
                     let policy = crate::graph_read::traversal::CrossNamespacePolicy::default();
@@ -31884,12 +31926,17 @@ eurostrata\src\daemon.rs",
                         &policy,
                         &Default::default(),
                     )?;
-                    let contained = edges.iter().filter(|e| e.relation == "CONTAINS").count();
-                    assert_eq!(contained, RELATED_FETCH_LIMIT, "{seed}");
-                    let hubs: Vec<_> = nodes.iter().filter(|n| n.id.starts_with("h-")).collect();
-                    assert_eq!(hubs.len(), RELATED_FETCH_LIMIT, "{seed}");
-                    for node in hubs {
-                        assert_eq!(node.content, node.id.replace("h-", "row "), "{seed}");
+                    let to_rows = |e: &&crate::graph_read::related::EdgeSpec| {
+                        e.source.starts_with("h-") || e.target.starts_with("h-")
+                    };
+                    let links = hop_links(edges.iter().filter(to_rows));
+                    assert_eq!(links.len(), RELATED_FETCH_LIMIT, "{seed}");
+                    let (mut expected, expected_rows) = one_hop_by_list_scan(conn, &starts)?;
+                    expected.retain(|l| l.0.starts_with("h-") || l.2.starts_with("h-"));
+                    assert_eq!(links, expected, "{seed}");
+                    for node in nodes.iter().filter(|n| n.id.starts_with("h-")) {
+                        let (_, content) = &expected_rows[&node.id];
+                        assert_eq!(&node.content, content, "{seed}");
                     }
                     Ok(())
                 })
