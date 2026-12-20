@@ -81,7 +81,14 @@ def evaluateClaim (status : Status) (relation : HolderRelation) (state : ClaimSt
 /-- Whether a caller may change the task's status or complete it: only the
 holder's session while its claim object is live. A sessionless caller may not
 bypass a live claim held by another session; a legacy claim (no claim object),
-an unheld row and a claim that is not live keep main's rule. -/
+an unheld row and a claim that is not live keep main's rule.
+
+The status→state mapping (a row with a claim object uses the claim's liveness
+whatever its status; an unclaimed row uses main's rule: `in_progress` the
+task's last update, every other status `Stale`) lives in Rust
+`task::claim::refuse_non_holder`, not here. This definition takes the state as
+an input, so the Lean parity surface verifies the holder rule but not that
+mapping. -/
 @[simp]
 def mayChangeStatus (_callerHasSession : Bool) (hasClaimObject : Bool)
     (relation : HolderRelation) (state : ClaimState) : Bool :=

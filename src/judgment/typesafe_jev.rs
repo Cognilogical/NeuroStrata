@@ -248,9 +248,7 @@ mod tests {
     use super::*;
 
     fn remote_provider() -> TypeSafeJevProvider {
-        let provider = TypeSafeJevProvider::new(String::new())
-            .expect("provider constructs even without a key");
-        provider
+        TypeSafeJevProvider::new(String::new()).expect("provider constructs even without a key")
     }
 
     /// R13: a non-loopback base_url must be refused before any HTTP request is
