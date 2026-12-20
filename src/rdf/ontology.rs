@@ -1729,11 +1729,7 @@ impl OntologyIndex {
             {
                 for (path, _) in &shape.property_constraints {
                     let path_violations = self.validate_path(payload, path, shape);
-                    for v in path_violations {
-                        if !out.iter().any(|e| e.field == v.field && e.why == v.why) {
-                            out.push(v);
-                        }
-                    }
+                    crate::rdf::shacl::merge_w3c_violations(&mut out, path_violations);
                 }
             }
         }
@@ -1742,15 +1738,7 @@ impl OntologyIndex {
         let data_ttl = crate::rdf::shacl::project_memory_payload_to_turtle(payload);
         if let Some(shapes_ttl) = &self.shapes_ttl {
             match crate::rdf::shacl::validate_rdf_with_ontobug(&data_ttl, shapes_ttl) {
-                Ok(w3c) => {
-                    for v in w3c {
-                        let field = crate::rdf::shacl::normalize_ontobug_field(&v.field);
-                        let why = v.why.clone();
-                        if !out.iter().any(|e| e.field == field && e.why == why) {
-                            out.push(crate::rdf::shacl::ShaclViolation { field, why });
-                        }
-                    }
-                }
+                Ok(w3c) => crate::rdf::shacl::merge_w3c_violations(&mut out, w3c),
                 Err(e) => {
                     out.push(crate::rdf::shacl::ShaclViolation {
                         field: "shacl.runtime".to_string(),
@@ -1766,17 +1754,12 @@ impl OntologyIndex {
     /// and ontology domain/reasoning constraints (`ReasoningAdapter::validate_payload`).
     pub fn validate_strict_post_image(&self, payload: &MemoryPayload) -> Vec<ShaclViolation> {
         let mut violations = crate::rdf::shacl::validate_memory(payload);
-        for v in self.shacl_validate(payload) {
-            if !violations.contains(&v) {
-                violations.push(v);
-            }
-        }
+        crate::rdf::shacl::merge_w3c_violations(&mut violations, self.shacl_validate(payload));
         let adapter = crate::rdf::reasoning::ReasoningAdapter::new();
-        for v in adapter.validate_payload(self, payload) {
-            if !violations.contains(&v) {
-                violations.push(v);
-            }
-        }
+        crate::rdf::shacl::merge_w3c_violations(
+            &mut violations,
+            adapter.validate_payload(self, payload),
+        );
         violations
     }
 
@@ -3676,14 +3659,20 @@ ns:CustomRuleDomainShape a sh:NodeShape ;
             metadata: serde_json::json!({"source": "owner", "enforcement": "ENFORCED"}),
         };
         let v = idx.shacl_validate(&payload);
-        assert!(
-            v.iter().any(|x| x.why.contains("custom domain required")),
-            "custom W3C shape must flag the missing domain (W3C-only): {v:?}"
-        );
-        assert!(
-            !v.iter()
-                .any(|x| x.why.contains("source is required for a rule")),
-            "legacy source check must not fire for this payload: {v:?}"
+        assert_eq!(
+            v,
+            vec![
+                ShaclViolation {
+                    field: "metadata.domain".to_string(),
+                    why: "https://neurostrata.org/vocab#domain is required (minCount 1)"
+                        .to_string(),
+                },
+                ShaclViolation {
+                    field: "metadata.domain".to_string(),
+                    why: "custom domain required".to_string(),
+                },
+            ],
+            "custom W3C shape must flag the missing domain with exact violations"
         );
     }
 
@@ -3712,9 +3701,20 @@ ns:CustomRuleDomainShape a sh:NodeShape ;
             metadata: serde_json::json!({"source": "owner", "enforcement": "ENFORCED"}),
         };
         let v = idx.validate_strict_post_image(&payload);
-        assert!(
-            v.iter().any(|x| x.why.contains("custom domain required")),
-            "strict post-image (production gate) must reject custom-shape violation: {v:?}"
+        assert_eq!(
+            v,
+            vec![
+                ShaclViolation {
+                    field: "metadata.domain".to_string(),
+                    why: "https://neurostrata.org/vocab#domain is required (minCount 1)"
+                        .to_string(),
+                },
+                ShaclViolation {
+                    field: "metadata.domain".to_string(),
+                    why: "custom domain required".to_string(),
+                },
+            ],
+            "strict post-image (production gate) must reject custom-shape violation exactly"
         );
     }
 
