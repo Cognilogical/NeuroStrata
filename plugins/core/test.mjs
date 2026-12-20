@@ -15955,6 +15955,18 @@ describe("two sessions in one project folder: each frame shows its session's own
 })
 
 describe("task claims carry the harness's own session id", () => {
+  it('stamps actions and scenarios, as it does task updates', () => {
+    for (const name of [
+      'neurostrata_task_update',
+      'mcp__neurostrata__neurostrata_action',
+      'neurostrata_neurostrata_scenario'
+    ]) {
+      const args = { namespace: 'example-project', session_id: 'made-up' }
+      assert.equal(stampHarnessSessionId(name, args, 'ses-1'), true, name)
+      assert.equal(args.session_id, 'ses-1', name)
+    }
+  })
+
   const claimArgs = () => ({
     id: 'task-sid',
     namespace: 'NeuroStrata',

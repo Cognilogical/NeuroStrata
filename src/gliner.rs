@@ -133,8 +133,8 @@ fn char_index_by_byte(text: &str) -> Vec<usize> {
     let mut chars = 0usize;
     for (byte, ch) in text.char_indices() {
         map[byte] = chars;
-        for interior in byte + 1..byte + ch.len_utf8() {
-            map[interior] = chars;
+        for slot in &mut map[byte + 1..byte + ch.len_utf8()] {
+            *slot = chars;
         }
         chars += 1;
     }
@@ -150,6 +150,7 @@ fn char_index_by_byte(text: &str) -> Vec<usize> {
 ///   - punctuation-only token
 ///   - word ending with punctuation (phrase includes that word, then stops)
 ///   - end of input
+///
 /// All candidates are review-only (`review_only = true`) and carry exact
 /// character offsets into the original text plus extractor provenance.
 /// Contract: offsets index `text` exactly as passed (Unicode scalar indices).
@@ -181,7 +182,7 @@ pub fn extract_candidates(text: &str) -> Vec<GlinerCandidate> {
 
         // Build a multi-word phrase of consecutive capitalised words.
         let mut phrase = word;
-        let mut start_offset = word_start;
+        let start_offset = word_start;
         let mut end_offset = word_end;
         let mut j = i + 1;
 
@@ -309,9 +310,18 @@ fn decode_gliner_outputs(
     num_labels: usize,
     threshold: f32,
 ) -> Option<Vec<DecodedSpan>> {
+    // Zero tokens cannot be a successful decode and `num_labels == 0` has no
+    // spans to emit; reject both before any layout match can accept them.
+    if num_tokens == 0 || num_labels == 0 {
+        return None;
+    }
+    let triangular_windows = num_tokens
+        .checked_add(1)
+        .and_then(|n| num_tokens.checked_mul(n))
+        .map(|product| product / 2);
     match shape {
         // [1, num_tokens, num_labels] token classification / BIO-like logits
-        [1, t, l] if *t == num_tokens && *l == num_labels && num_labels > 0 => {
+        [1, t, l] if *t == num_tokens && *l == num_labels => {
             let mut spans = Vec::new();
             let mut active: Option<(usize, usize, f32, usize)> = None; // (label, start, sum, count)
             for tok in 0..num_tokens {
@@ -368,9 +378,7 @@ fn decode_gliner_outputs(
         // different input (or a truncated export) is rejected rather than
         // decoded against the wrong windows and stamped with trusted
         // provenance.
-        [1, s, l]
-            if *l == num_labels && num_labels > 0 && *s == num_tokens * (num_tokens + 1) / 2 =>
-        {
+        [1, s, l] if *l == num_labels && triangular_windows == Some(*s) => {
             let spans_count = *s;
             // Infer span enumeration over token windows in row-major (start, width) order.
             let mut spans = Vec::new();
@@ -402,7 +410,7 @@ fn decode_gliner_outputs(
             Some(spans)
         }
         // [1, num_tokens, max_width, num_labels] span matrix
-        [1, t, w, l] if *t == num_tokens && *l == num_labels && num_labels > 0 => {
+        [1, t, w, l] if *t == num_tokens && *l == num_labels => {
             let max_width = *w;
             let mut spans = Vec::new();
             for start in 0..num_tokens {
@@ -537,7 +545,7 @@ impl GlinerEngine {
                                         outputs.iter().next().and_then(|(_name, value)| {
                                             let (shape, data) =
                                                 value.try_extract_tensor::<f32>().ok()?;
-                                            Some((tensor_shape_to_vec(&shape), data.to_vec()))
+                                            Some((tensor_shape_to_vec(shape), data.to_vec()))
                                         });
                                     if let Some((shape_vec, data)) = tensor {
                                         match decode_gliner_outputs(
@@ -920,6 +928,47 @@ mod tests {
         assert!(decode_gliner_outputs(&[2, 3], &data, 4, 2, 0.5).is_none());
         // Span-classification shape whose span count exceeds the token windows.
         assert!(decode_gliner_outputs(&[1, 20, 2], &data, 3, 2, 0.5).is_none());
+    }
+
+    /// Zero tokens is not a decodable input: `[1, 0, L]` must be rejected
+    /// instead of accepted as a successful empty decode.
+    #[test]
+    fn decode_gliner_outputs_rejects_zero_tokens() {
+        assert!(decode_gliner_outputs(&[1, 0, 2], &[], 0, 2, 0.5).is_none());
+        assert!(decode_gliner_outputs(&[1, 0, 2, 2], &[], 0, 2, 0.5).is_none());
+    }
+
+    /// Zero labels has no spans to emit; every matching layout must return
+    /// `None` rather than treating it as a successful empty decode.
+    #[test]
+    fn decode_gliner_outputs_rejects_zero_labels() {
+        assert!(
+            decode_gliner_outputs(&[1, 4, 0], &[], 4, 0, 0.5).is_none(),
+            "token-classification layout with zero labels must be rejected"
+        );
+        assert!(
+            decode_gliner_outputs(&[1, 4, 1, 0], &[], 4, 0, 0.5).is_none(),
+            "span-matrix layout with zero labels must be rejected"
+        );
+    }
+
+    /// The triangular window count must use checked arithmetic: an overflowing
+    /// token count must reject the shape, not panic or wrap into a match.
+    #[test]
+    fn decode_gliner_outputs_checks_triangular_window_overflow() {
+        // Addition overflow (`num_tokens + 1`): wrapping add/mul yields s=0,
+        // which matches `[1, 0, 2]` and would return Some(empty).
+        assert!(
+            decode_gliner_outputs(&[1, 0, 2], &[], usize::MAX, 2, 0.5).is_none(),
+            "addition-overflow triangular window must not panic or decode"
+        );
+        // Multiplication overflow with a non-overflowing `num_tokens + 1`:
+        // `(MAX-2) * (MAX-1)` wraps to 6, so wrapping arithmetic yields s=3
+        // and matches `[1, 3, 2]` instead of rejecting it.
+        assert!(
+            decode_gliner_outputs(&[1, 3, 2], &[], usize::MAX - 2, 2, 0.5).is_none(),
+            "multiplication-overflow triangular window must not decode"
+        );
     }
 
     #[test]
