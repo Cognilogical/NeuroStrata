@@ -40447,39 +40447,60 @@ eurostrata\src\daemon.rs",
         assert!(!ids.contains(&"retired-rule".to_string()), "{:?}", ids);
     }
 
-    /// #699 F5: self-mention exclusion must drop raw, namespace-canonical,
-    /// and bare-id spellings. Bare ids canonicalize unchanged (raw==canonical),
-    /// while a mis-cased qualified id yields distinct raw/canonical spellings;
-    /// both must be excluded by the retain predicate used by mention paths.
-    #[test]
-    fn mention_self_edge_exclusion_covers_raw_canonical_and_bare_spellings() {
-        let namespace = "NeuroStrata";
+    /// #699 F5: the production mention pass must exclude the writing row's own
+    /// id under every spelling that resolves to it (full id and short alias),
+    /// while still linking a different symbol (#746 J-1 F5).
+    #[tokio::test]
+    async fn mention_self_edge_exclusion_covers_raw_canonical_and_bare_spellings() {
+        let store = retired_test_store().await;
+        let x = crate::parser::ingest::generation_scoped_id("probe", 1, "src/x.rs");
+        let y = crate::parser::ingest::generation_scoped_id("probe", 1, "src/y.rs");
+        for id in [&x, &y] {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.5; 4],
+                    retired_test_payload("symbol", "auto-ingestor", json!({})),
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .publish_generation("probe", PROBE_SOURCE, 1)
+            .await
+            .unwrap();
 
-        // Bare-id spelling: canonicalize is identity for bare ids.
-        let bare_raw = "task-699-bare".to_string();
-        let bare_canonical =
-            crate::domain::canonicalize_id_for_namespace(&bare_raw, namespace).unwrap();
-        assert_eq!(bare_canonical, bare_raw);
-        let mut bare_mentions = vec![bare_raw.clone(), "NeuroStrata::other".to_string()];
-        bare_mentions.retain(|m| m != &bare_raw && m != &bare_canonical);
-        assert_eq!(bare_mentions, vec!["NeuroStrata::other".to_string()]);
+        // The writing row is x itself and mentions x by its logical path and by
+        // its short alias, plus a different symbol y.
+        let content = "self src/x.rs alias x.rs and src/y.rs";
+        let mut payload =
+            retired_test_payload("symbol", "agent", json!({ "note": "self and other" }));
+        payload.content = content.to_string();
+        store
+            .upsert("probe", &x, vec![0.5; 4], payload)
+            .await
+            .unwrap();
 
-        // Qualified mis-cased spelling: raw and namespace-canonical differ.
-        let raw_id = "neurostrata::task-699".to_string();
-        let canonical_id =
-            crate::domain::canonicalize_id_for_namespace(&raw_id, namespace).unwrap();
-        assert_eq!(canonical_id, "NeuroStrata::task-699");
-        assert_ne!(raw_id, canonical_id);
-        let mut mentions = vec![
-            raw_id.clone(),
-            canonical_id.clone(),
-            "NeuroStrata::other".to_string(),
-        ];
-        mentions.retain(|m| m != &raw_id && m != &canonical_id);
-        assert_eq!(
-            mentions,
-            vec!["NeuroStrata::other".to_string()],
-            "raw and namespace-canonical self spellings must be excluded"
+        let (_, row) = store.get("probe", &x).await.unwrap().expect("row");
+        let mentions: Vec<String> = row
+            .metadata
+            .get("mentions")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(mentions, vec![y.clone()], "only the other symbol is kept");
+        assert!(
+            !store.has_edge("probe", &x, "RELATES_TO", &x).await.unwrap(),
+            "no self-mention edge"
+        );
+        assert!(
+            store.has_edge("probe", &x, "RELATES_TO", &y).await.unwrap(),
+            "the other symbol is still linked"
         );
     }
 

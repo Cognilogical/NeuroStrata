@@ -645,6 +645,11 @@ pub fn names_holder(claim: Option<&Claim>, row_holder: &str, named: Option<&str>
 
 /// The session holding the task: the claim object's holder, else the row's
 /// compatibility copy (a caller without a session reads no claim object).
+///
+/// A claim object is authoritative even when its holder id is empty: the empty
+/// id names no caller (`names_holder` requires a non-blank name) and
+/// `relation_of` reports the claim as `Unheld`, so a malformed claim never
+/// revives the row's possibly stale copy.
 pub fn claim_holder<'a>(claim: Option<&'a Claim>, row_holder: &'a str) -> &'a str {
     claim.map_or(row_holder, |c| c.holder.session_id.as_str())
 }
@@ -658,8 +663,9 @@ pub fn claim_holder<'a>(claim: Option<&'a Claim>, row_holder: &'a str) -> &'a st
 /// The status→state forcing below (`in_progress` uses the claim's liveness;
 /// every other status forces `Stale`) is deliberately outside the kernel
 /// `may_change_status`, which takes the state as an input: the Lean parity
-/// surface covers the holder rule, not this mapping. The same note sits at the
-/// kernel function.
+/// surface covers the holder rule, not this mapping. This note is the single
+/// definition; the kernel function and `docs/vision/product-vision.md` refer
+/// here instead of restating it.
 pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -> Option<String> {
     let read = read_claim(task);
     let in_progress = task.get("status").and_then(Value::as_str) == Some("in_progress");
@@ -669,7 +675,6 @@ pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -
         None => KernelClaimState::Stale,
     };
     let allowed = may_change_status(
-        is_session(caller_session),
         read.as_ref().is_some_and(|c| !c.legacy),
         relation_of(read.as_ref(), caller_session),
         state,
@@ -1113,6 +1118,24 @@ mod tests {
         let mut missing = claim(10);
         missing.seen_at = None;
         assert!(seen_at_due(&missing, NOW), "a missing seen_at renews");
+    }
+
+    /// A claim object is authoritative even when its holder id is empty: the
+    /// row's compatibility copy does not revive it. An empty holder id names
+    /// no caller (`names_holder` requires a non-blank name), so the relation
+    /// is `Unheld` rather than a holder invented from the row copy.
+    #[test]
+    fn an_empty_claim_holder_does_not_fall_back_to_the_row_copy() {
+        let mut c = claim(10);
+        c.holder.session_id = String::new();
+        assert_eq!(claim_holder(Some(&c), "row-session"), "");
+        assert!(!names_holder(Some(&c), "row-session", Some("row-session")));
+        assert_eq!(
+            relation_of(Some(&c), Some("row-session")),
+            KernelHolderRelation::Unheld
+        );
+        assert_eq!(claim_holder(None, "row-session"), "row-session");
+        assert!(names_holder(None, "row-session", Some("row-session")));
     }
 
     #[test]
