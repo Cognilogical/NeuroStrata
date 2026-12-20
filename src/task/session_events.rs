@@ -469,7 +469,10 @@ pub(crate) async fn handle_session_event_at(
             && p != session
             && !matches!(evidence, SessionFileEvidence::Evidenced)
         {
-            return reply(vec![], Some("caller is not authorized to end this session"));
+            return reply(
+                vec![],
+                Some("caller is not authorized for this session event"),
+            );
         }
     }
     match kind {
@@ -2826,7 +2829,7 @@ mod tests {
         assert_eq!(reply["ok"], json!(true), "{reply}");
         assert_eq!(
             reply["skipped"],
-            json!("caller is not authorized to end this session"),
+            json!("caller is not authorized for this session event"),
             "{reply}"
         );
         let c = claim_of(&f.store, "t-1").await;
@@ -2983,7 +2986,7 @@ mod tests {
         assert_eq!(reply["ok"], json!(true), "{reply}");
         assert_ne!(
             reply["skipped"],
-            json!("caller is not authorized to end this session"),
+            json!("caller is not authorized for this session event"),
             "an evidenced session end must not be refused: {reply}"
         );
     }
@@ -3675,7 +3678,7 @@ mod tests {
             assert_eq!(reply3["ok"], json!(true), "{reply3}");
             assert_eq!(
                 reply3["skipped"],
-                json!("caller is not authorized to end this session"),
+                json!("caller is not authorized for this session event"),
                 "{reply3}"
             );
             assert!(claim_of(&f3.store, "t-v").await.ended.is_none());
@@ -3745,7 +3748,7 @@ mod tests {
         assert_eq!(reply["ok"], json!(true), "{reply}");
         assert_eq!(
             reply["skipped"],
-            json!("caller is not authorized to end this session"),
+            json!("caller is not authorized for this session event"),
             "{reply}"
         );
         let task = task_of(&f.store, "t-victim").await;
@@ -3813,7 +3816,7 @@ mod tests {
         assert_eq!(reply["ok"], json!(true), "{reply}");
         assert_eq!(
             reply["skipped"],
-            json!("caller is not authorized to end this session"),
+            json!("caller is not authorized for this session event"),
             "{reply}"
         );
         assert!(

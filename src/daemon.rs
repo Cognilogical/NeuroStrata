@@ -5990,7 +5990,7 @@ mod tests {
         // be ended. A body-selected principal would pass this gate.
         assert_eq!(
             reply["skipped"],
-            serde_json::json!("caller is not authorized to end this session"),
+            serde_json::json!("caller is not authorized for this session event"),
             "{reply}"
         );
         let (_, payload) = store

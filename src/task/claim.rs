@@ -668,6 +668,14 @@ pub fn claim_holder<'a>(claim: Option<&'a Claim>, row_holder: &'a str) -> &'a st
 /// definition; the kernel function and `docs/vision/product-vision.md` refer
 /// here instead of restating it.
 pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -> Option<String> {
+    // A missing task row cannot prove it holds no claim, so it must not pass
+    // as an unheld one: an absent `metadata.task` would otherwise fail open.
+    // The caller always has a stored row; only a malformed read reaches this.
+    if !task.is_object() {
+        return Some(
+            "has no readable task row: refusing the status change until it reloads".to_string(),
+        );
+    }
     let read = read_claim(task);
     let in_progress = task.get("status").and_then(Value::as_str) == Some("in_progress");
     let state = match read.as_ref() {
@@ -1425,6 +1433,37 @@ mod tests {
         assert!(refuse_non_holder(&task, Some("B"), NOW + STALE_AFTER_SECS).is_none());
     }
 
+    #[test]
+    fn a_missing_task_row_is_refused_not_read_as_unclaimed() {
+        // A malformed read (metadata.task absent) must not fail open: with a
+        // Null row the gate cannot see a claim, so it refuses instead.
+        assert!(
+            refuse_non_holder(&Value::Null, Some("B"), NOW).is_some(),
+            "an unreadable task row must be refused, not treated as unheld"
+        );
+        // A real unclaimed row keeps main's behavior.
+        let row = json!({"status": "in_progress"});
+        assert!(refuse_non_holder(&row, Some("B"), NOW).is_none());
+    }
+
+    #[test]
+    fn a_blocked_row_with_a_live_claim_still_protects_its_holder() {
+        // The claim's liveness governs every status, not only in_progress: a
+        // blocked row's live claim refuses another session (and would be let
+        // through if the mapping forced `Stale` for non-in-progress).
+        let mut task = Map::new();
+        task.insert("status".into(), json!("blocked"));
+        write_claim(&mut task, &claim(10), Some("A"));
+        let live = Value::Object(task);
+        assert!(refuse_non_holder(&live, Some("B"), NOW).is_some());
+        assert!(refuse_non_holder(&live, Some("A"), NOW).is_none());
+        // A stale claim on the same blocked row is free to another session.
+        let mut stale = Map::new();
+        stale.insert("status".into(), json!("blocked"));
+        write_claim(&mut stale, &claim(STALE_AFTER_SECS + 1), Some("A"));
+        assert!(refuse_non_holder(&Value::Object(stale), Some("B"), NOW).is_none());
+    }
+
     /// An older daemon replaced A with B through the fields: ending the
     /// claim ends B's, and A's takeover stays on record.
     #[test]
@@ -1740,11 +1779,6 @@ mod tests {
         ),
         (
             "src/task/session_events.rs",
-            r#"v.get("session_id")"#,
-            "session event JSON (SessionEvent::from_json), not a task-row compatibility field",
-        ),
-        (
-            "src/task/session_events.rs",
             r#"obj.get("session_id")"#,
             "active_session.json read (session_evidenced_in_root), not a task-row compatibility field",
         ),
@@ -1941,6 +1975,30 @@ mod tests {
         // ends where it should.
         assert!(!code.contains("worktree"));
         assert!(code.contains("t[\"branch\"]"));
+    }
+
+    /// Every allowance names a real access in its file, and no access is
+    /// allowed twice: an entry that matches nothing (or a duplicate) widens
+    /// the scan's exemption list silently.
+    #[test]
+    fn every_not_task_rows_allowance_matches_one_real_access() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut seen = std::collections::HashSet::new();
+        for (rel, allowed, why) in NOT_TASK_ROWS {
+            assert!(
+                seen.insert((*rel, *allowed)),
+                "duplicate allowance for {rel} {allowed} ({why})"
+            );
+            let code = production_code(&std::fs::read_to_string(root.join(rel)).unwrap());
+            let compact = code.split_whitespace().collect::<String>();
+            // The scan's access appends the closing paren; the source may go
+            // on with an argument list (insert("session_id".to_string(), ...)).
+            let needle = allowed.strip_suffix(')').unwrap_or(allowed);
+            assert!(
+                compact.contains(needle),
+                "allowance matches no access in {rel}: {allowed} ({why})"
+            );
+        }
     }
 
     #[test]
