@@ -292,7 +292,12 @@ fn generate_rust_truth_table() -> Vec<String> {
     }
 
     // HOLDER_STATUS: 48 rows (caller has a session × claim object × 3 holder
-    // relations × 4 claim states)
+    // relations × 4 claim states). The status→state mapping (a row with a
+    // claim object uses the claim's liveness whatever its status; an
+    // unclaimed row uses main's rule: in_progress the task's last update,
+    // every other status Stale) lives in Rust task::claim::refuse_non_holder
+    // and is outside the kernel/Lean parity surface, which verifies the
+    // holder rule; no row below covers that mapping.
     for &has_session in [false, true].iter() {
         for &has_object in [false, true].iter() {
             for &(relation_label, relation) in relations.iter() {

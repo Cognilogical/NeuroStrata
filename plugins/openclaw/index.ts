@@ -7,7 +7,9 @@ import {
   currentSessionEpoch,
   detectTaskIntentsLocal,
   discoverProjectNamespace,
+  guardSubagentPromptInjection,
   initialize,
+  isSubagentTool,
   loadDaemonToken,
   markWorkingSetTouches,
   parseGuardValidate,
@@ -384,6 +386,22 @@ function createOpenClawShim() {
   }
   const OPENCLAW_SHELL_TOOLS = ['terminal', 'bash', 'shell', 'command']
 
+  // Harness-prefixed spellings of a subagent tool: `functions.Task` (OpenAI
+  // function namespace), `mcp__<server>__Task` (MCP) and `openclaw_Task`
+  // (runner prefix). Only these namespaces normalize: a plain tool such as
+  // `my_task` must not be mistaken for a subagent launch.
+  const OPENCLAW_TOOL_NAMESPACES = new Set(['functions', 'mcp', 'openclaw'])
+
+  function normalizeOpenClawToolName(name: string): string {
+    if (isSubagentTool(name)) return name
+    const parts = name.split(/[.:_]+/).filter(Boolean)
+    if (parts.length < 2) return name
+    const bare = parts[parts.length - 1]
+    return OPENCLAW_TOOL_NAMESPACES.has(parts[0]) && isSubagentTool(bare)
+      ? bare
+      : name
+  }
+
   function guardToHookResponse(guard: OpenClawGuard): Record<string, unknown> {
     if (guard.verdict === 'reject') {
       return {
@@ -419,7 +437,9 @@ function createOpenClawShim() {
       asString(event.hook_event_name) ??
       asString(event.eventName) ??
       'PreToolUse'
-    const toolName = asString(event.tool_name) ?? asString(event.toolName) ?? ''
+    const toolName = normalizeOpenClawToolName(
+      asString(event.tool_name) ?? asString(event.toolName) ?? ''
+    )
     const rawInput = event.tool_input ?? event.input ?? event.args ?? {}
     const toolInput = asRecord(rawInput)
 
@@ -432,6 +452,35 @@ function createOpenClawShim() {
         }
       }
       return { continue: true }
+    }
+
+    if (isSubagentTool(toolName)) {
+      const targets: Record<string, unknown>[] = [toolInput]
+      for (const key of ['input', 'args']) {
+        const nested = asRecord(toolInput[key])
+        if (Object.keys(nested).length > 0) targets.push(nested)
+      }
+      const injection = await guardSubagentPromptInjection(
+        targets,
+        config.namespace,
+        activeTaskId
+      )
+      if (!injection.ok) {
+        return {
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: `Subagent launch blocked: ${injection.reason}`
+          }
+        }
+      }
+      return {
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'allow',
+          updatedInput: toolInput
+        }
+      }
     }
 
     const fileOpType = OPENCLAW_FILE_OP_TOOLS[toolName]
