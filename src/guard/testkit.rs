@@ -445,7 +445,7 @@ impl VectorStore for MockStore {
         namespace: &str,
         limit: usize,
     ) -> Result<Vec<SearchResult>> {
-        let mut rows = self.rows.lock().expect("mock store lock");
+        let rows = self.rows.lock().expect("mock store lock");
         let mut out: Vec<SearchResult> = rows
             .iter()
             .filter(|r| r.namespace == namespace)

@@ -484,22 +484,20 @@ mod tests {
     async fn a_rule_row_with_only_an_ambiguous_guard_key_is_not_a_candidate() {
         use crate::guard::testkit::MockStore;
         let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
-        for (i, key) in ["id", "version", "status"].iter().enumerate() {
-            let value = if *key == "version" {
-                json!(1)
-            } else {
-                json!("x")
-            };
-            let mut metadata = serde_json::Map::new();
-            metadata.insert((*key).to_string(), value);
-            seed(
-                &store,
-                "guard",
-                &format!("ambiguous-{i}"),
-                "rule",
-                serde_json::Value::Object(metadata),
-            )
-            .await;
+        let ambiguous: Vec<(String, serde_json::Value)> = ["id", "version", "status"]
+            .iter()
+            .enumerate()
+            .map(|(i, key)| {
+                let value = if *key == "version" {
+                    json!(1)
+                } else {
+                    json!("x")
+                };
+                (format!("ambiguous-{i}"), json!({ *key: value }))
+            })
+            .collect();
+        for (id, metadata) in &ambiguous {
+            seed(&store, "guard", id, "rule", metadata.clone()).await;
         }
         seed(&store, "guard", "plain", "rule", json!({})).await;
         seed(
@@ -510,10 +508,31 @@ mod tests {
             guard_fields("full", "docker"),
         )
         .await;
+        // The doc above says the drop is through the logged corrupt-rule
+        // path: assert the log, not only the candidate list. The dispatcher
+        // guard is thread-local and this test is single-threaded.
+        let logs = crate::util::CapturedLogs::default();
+        let ids = {
+            let _guard = tracing::dispatcher::set_default(&logs.warn_dispatch());
+            candidates(store, "guard").await
+        };
         assert_eq!(
-            candidates(store, "guard").await,
+            ids,
             vec!["full".to_string()],
             "only a complete guard row is a candidate"
+        );
+        let logs = logs.text();
+        for (id, _) in &ambiguous {
+            assert!(
+                logs.contains(&format!(
+                    "guard rule row {id} missing required metadata field"
+                )),
+                "ambiguous key row {id} must be dropped through the logged path: {logs}"
+            );
+        }
+        assert!(
+            !logs.contains("row plain "),
+            "an ordinary rule is skipped silently: {logs}"
         );
     }
 

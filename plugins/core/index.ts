@@ -1953,7 +1953,9 @@ const SESSION_SCOPED_TOOLS = [
 
 /**
  * The NeuroStrata tools that carry the harness session id: every task-scoped
- * call plus the graph-first lookups that credit the caller's task. The id is
+ * call (actions change task status too; scenarios take it for compatibility)
+ * plus the graph-first
+ * lookups that credit the caller's task. The id is
  * the host's own, never a caller-supplied label (#517, #433 point 2).
  */
 const SESSION_STAMPED_TOOLS = [
@@ -8700,49 +8702,87 @@ function sessionMatches(
 }
 
 /**
- * Resolve the active task from the daemon (fail-soft). Caches activeTaskId,
- * activeSessionId and cachedTaskInjection.
+ * How the requested prompt block fared. `not_requested` is the lean listing
+ * (`include_prompt_injection: false`); every other value answers a caller that
+ * asked for the block. Subagent launch treats anything but `available` as a
+ * denial: the Golden Rules are not optional context.
+ */
+export type PromptInjectionState =
+  | 'not_requested'
+  | 'available'
+  | 'missing'
+  | 'malformed'
+  | 'unavailable'
+
+/**
+ * Resolve the active task from the daemon (fail-soft for task identity).
+ * Caches activeTaskId, activeSessionId and cachedTaskInjection. The
+ * promptInjectionState tells a caller that asked for the block whether it is
+ * safe to launch a subagent.
  */
 export async function resolveActiveTaskFromDaemon(
   namespace: string,
-  preferredTaskId?: string | null,
+  preferredTaskId: string | null,
   // false: the caller needs the active task id only. The daemon builds each
   // row's prompt block with a search per in-progress task, which outlasts the
   // request limit when many tasks are in progress; the pre-edit guard does not
   // read the block. Nothing is cached then, so a later subagent call asks again.
-  withPromptInjection = true
+  // Required, not defaulted: every caller states whether it wants the block,
+  // so the type checker, not a textual count, enumerates them.
+  withPromptInjection: boolean
 ): Promise<{
   taskId: string | null
   sessionId: string | null
   promptInjection: string | null
+  promptInjectionState: PromptInjectionState
 }> {
+  // Only an explicit false is the lean listing. A caller that omits the flag
+  // at runtime (a dynamic or un-upgraded call site TypeScript cannot see)
+  // keeps the old default: the block is required, so a daemon that cannot
+  // supply it fails the launch closed.
+  const requiresBlock = withPromptInjection !== false
   if (!mcpClient) {
     return {
       taskId: activeTaskId,
       sessionId: activeSessionId,
-      promptInjection: null
+      promptInjection: null,
+      promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
     }
   }
   const cacheInjection = (id: string, block: string | null) => {
-    if (withPromptInjection) cachedTaskInjection.set(id, block)
+    if (requiresBlock) cachedTaskInjection.set(id, block)
   }
   try {
     const text = await mcpClient.callTool('neurostrata_task_list', {
       namespace,
       status: 'in_progress',
-      ...(withPromptInjection ? {} : { include_prompt_injection: false })
+      // The daemon builds the block only when asked.
+      include_prompt_injection: requiresBlock
     })
-    let body: Record<string, unknown> = {}
+    let body: Record<string, unknown>
     try {
       body = asRecord(JSON.parse(text))
     } catch {
-      body = {}
+      return {
+        taskId: activeTaskId,
+        sessionId: activeSessionId,
+        promptInjection: null,
+        promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
+      }
     }
     const tasks = Array.isArray(body.tasks)
       ? body.tasks
       : Array.isArray(body.items)
         ? body.items
-        : []
+        : null
+    if (tasks === null) {
+      return {
+        taskId: activeTaskId,
+        sessionId: activeSessionId,
+        promptInjection: null,
+        promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
+      }
+    }
     const projectRoot = effectiveProjectRoot(config)
     let target: Record<string, unknown> | null = null
     let targetRank = -1
@@ -8826,25 +8866,69 @@ export async function resolveActiveTaskFromDaemon(
       if (preferredTaskId && !cachedTaskInjection.has(preferredTaskId)) {
         cacheInjection(preferredTaskId, promptInjection)
       }
+      const effectiveInjection = preferredTaskId
+        ? (cachedTaskInjection.get(preferredTaskId) ?? promptInjection)
+        : promptInjection
       return {
         taskId: preferredTaskId ?? taskId ?? null,
         sessionId: sessionId ?? activeSessionId,
-        promptInjection: preferredTaskId
-          ? (cachedTaskInjection.get(preferredTaskId) ?? promptInjection)
-          : promptInjection
+        promptInjection: effectiveInjection,
+        // A whitespace-only block is not available: the launch guard
+        // requires a non-empty trimmed block, so the state must agree.
+        promptInjectionState: requiresBlock
+          ? effectiveInjection?.trim()
+            ? 'available'
+            : 'missing'
+          : 'not_requested'
       }
     }
     if (preferredTaskId && !cachedTaskInjection.has(preferredTaskId)) {
       cacheInjection(preferredTaskId, null)
     }
+    return {
+      taskId: activeTaskId,
+      sessionId: activeSessionId,
+      promptInjection: null,
+      promptInjectionState: requiresBlock ? 'missing' : 'not_requested'
+    }
   } catch {
     // fail-soft: daemon unreachable or "Unknown tool"
+    return {
+      taskId: activeTaskId,
+      sessionId: activeSessionId,
+      promptInjection: null,
+      promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
+    }
   }
-  return {
-    taskId: activeTaskId,
-    sessionId: activeSessionId,
-    promptInjection: null
+}
+
+/**
+ * The daemon's Golden Rules block plus the governing memories of repo file
+ * paths named in the prompt. Shared by the fail-soft enrichment and the
+ * fail-closed launch guard so both carry the same context.
+ */
+async function collectSubagentExtraContext(
+  prompt: string,
+  namespace: string,
+  injection: string | null
+): Promise<string> {
+  const extraLines: string[] = []
+  if (injection) extraLines.push(injection)
+  const files = extractRepoFilePaths(prompt).slice(0, 5)
+  const seenInPrompt = new Set<string>()
+  for (const fp of files) {
+    try {
+      const snippets = await recallMemoriesForSubagentFile(
+        namespace,
+        fp,
+        seenInPrompt
+      )
+      extraLines.push(...snippets)
+    } catch {
+      // prefetch failures never block subagent injection
+    }
   }
+  return extraLines.join('\n')
 }
 
 /**
@@ -8866,13 +8950,14 @@ export async function enrichAndInjectSubagentPrompt(
   let effectiveTaskId: string | null = taskId ?? null
   let injection: string | null = null
   if (!effectiveTaskId) {
-    const resolved = await resolveActiveTaskFromDaemon(namespace)
+    const resolved = await resolveActiveTaskFromDaemon(namespace, null, true)
     effectiveTaskId = resolved.taskId
     injection = resolved.promptInjection
   } else if (!cachedTaskInjection.has(effectiveTaskId)) {
     const resolved = await resolveActiveTaskFromDaemon(
       namespace,
-      effectiveTaskId
+      effectiveTaskId,
+      true
     )
     injection =
       cachedTaskInjection.get(effectiveTaskId) ??
@@ -8885,29 +8970,152 @@ export async function enrichAndInjectSubagentPrompt(
     agentId: resolveSubagentAgentId(target),
     codeMode: detectCodeMode(pluginCtx, config)
   }
-  const extraLines: string[] = []
-  if (injection) extraLines.push(injection)
-  const files = extractRepoFilePaths(target.prompt).slice(0, 5)
-  const seenInPrompt = new Set<string>()
-  for (const fp of files) {
-    try {
-      const snippets = await recallMemoriesForSubagentFile(
-        namespace,
-        fp,
-        seenInPrompt
-      )
-      extraLines.push(...snippets)
-    } catch {
-      // prefetch failures never block subagent injection
-    }
-  }
   return injectSubagentPrompt(
     target,
     namespace,
     effectiveTaskId,
-    extraLines.join('\n'),
+    await collectSubagentExtraContext(target.prompt, namespace, injection),
     headerOptions
   )
+}
+
+/**
+ * Strict counterpart of the fail-soft resolution: a caller about to launch a
+ * subagent gets either the daemon-built Golden Rules block or a reason to
+ * deny. It never falls back to the generic header.
+ */
+export type SubagentPromptInjectionResult =
+  | { ok: true; taskId: string | null; injection: string }
+  | { ok: false; reason: string }
+
+export async function resolveSubagentPromptInjection(
+  namespace: string,
+  preferredTaskId?: string | null
+): Promise<SubagentPromptInjectionResult> {
+  const resolved = await resolveActiveTaskFromDaemon(
+    namespace,
+    preferredTaskId ?? null,
+    true
+  )
+  if (resolved.promptInjection && resolved.promptInjection.trim()) {
+    return {
+      ok: true,
+      taskId: resolved.taskId,
+      injection: resolved.promptInjection
+    }
+  }
+  const task = resolved.taskId ? ` for task \`${resolved.taskId}\`` : ''
+  if (resolved.promptInjectionState === 'malformed') {
+    return {
+      ok: false,
+      reason: `neurostrata_task_list returned a malformed response${task}; refusing to launch a subagent without the Golden Rules`
+    }
+  }
+  if (resolved.promptInjectionState === 'unavailable') {
+    return {
+      ok: false,
+      reason: `neurostrata_task_list was unavailable${task}; refusing to launch a subagent without the Golden Rules`
+    }
+  }
+  return {
+    ok: false,
+    reason: `no subagent prompt injection (Golden Rules) is available${task}; refresh the task context before launching a subagent`
+  }
+}
+
+/**
+ * Every prompt-carrying object a subagent call may hand us: the call itself
+ * plus its nested `input`/`args` payloads, once each by identity. Shared by
+ * the PreToolUse reply and the execute.before hook so both paths inject and
+ * deny identically.
+ */
+function collectSubagentPromptTargets(
+  value: unknown
+): Record<string, unknown>[] {
+  const targets: Record<string, unknown>[] = []
+  const seen = new Set<unknown>()
+  const add = (candidate: unknown) => {
+    if (
+      !candidate ||
+      typeof candidate !== 'object' ||
+      Array.isArray(candidate) ||
+      seen.has(candidate)
+    ) {
+      return
+    }
+    seen.add(candidate)
+    targets.push(candidate as Record<string, unknown>)
+  }
+  add(value)
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>
+    add(record.input)
+    add(record.args)
+  }
+  return targets
+}
+
+/**
+ * Inject the Golden Rules into every prompt target or refuse the launch. Used
+ * by every subagent launch path (core hooks and the harness shims), so a
+ * daemon error, a malformed listing or a missing block can never degrade into
+ * "allow with the generic header".
+ */
+export async function guardSubagentPromptInjection(
+  targets: Record<string, unknown>[],
+  namespace: string,
+  taskId?: string | null
+): Promise<{ ok: boolean; reason?: string }> {
+  const promptTargets = targets.filter(
+    (target) => typeof target.prompt === 'string'
+  )
+  if (promptTargets.length === 0) {
+    return {
+      ok: false,
+      reason:
+        'the subagent call carries no prompt; the Golden Rules cannot be injected'
+    }
+  }
+  const unmarked = promptTargets.filter(
+    (target) => !(target.prompt as string).includes(SUBAGENT_CONTEXT_MARKER)
+  )
+  // Validate the Golden Rules on every launch, even when every prompt is
+  // already marked: a spoofed or carried-over marker must not skip the daemon.
+  const resolved = await resolveSubagentPromptInjection(namespace, taskId)
+  if (!resolved.ok) return resolved
+  // A marker alone proves nothing: the current block itself must be in the
+  // prompt. A marker-only prompt (stale, carried over, or spoofed) denies
+  // the launch instead of passing on the strength of the heading.
+  for (const target of promptTargets) {
+    const prompt = target.prompt as string
+    if (
+      prompt.includes(SUBAGENT_CONTEXT_MARKER) &&
+      !prompt.includes(resolved.injection)
+    ) {
+      return {
+        ok: false,
+        reason:
+          'the prompt already carries the NeuroStrata subagent marker but not the current Golden Rules block; refresh the prompt before launching a subagent'
+      }
+    }
+  }
+  for (const target of unmarked) {
+    injectSubagentPrompt(
+      target,
+      namespace,
+      resolved.taskId,
+      await collectSubagentExtraContext(
+        target.prompt as string,
+        namespace,
+        resolved.injection
+      ),
+      {
+        agentId: resolveSubagentAgentId(target),
+        codeMode: detectCodeMode(pluginCtx, config)
+      }
+    )
+  }
+  return { ok: true }
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -10351,50 +10559,26 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     cachedTaskInjection.clear()
   }
 
-  // Enhancement 1: resolve active task from daemon before subagent injection & mutating guard.
-  if (!activeTaskId && (isSubagentTool(toolName) || isMutatingTool(toolName))) {
+  // Enhancement 1: resolve active task from daemon before the mutating guard.
+  // A subagent launch resolves strictly in its own branch below: it needs the
+  // Golden Rules block, not just the task id.
+  if (!activeTaskId && isMutatingTool(toolName)) {
     try {
-      await resolveActiveTaskFromDaemon(
-        config.namespace,
-        null,
-        isSubagentTool(toolName)
-      )
+      await resolveActiveTaskFromDaemon(config.namespace, null, false)
     } catch {
       // fail-soft
     }
   }
 
-  // Enhancement 2 & 3: subagent tool prompt enrichment.
+  // Enhancement 2 & 3: subagent tool prompt enrichment, fail closed.
   if (isSubagentTool(toolName)) {
-    const targets: Record<string, unknown>[] = []
-    if (input?.input && typeof input.input === 'object') {
-      targets.push(input.input as Record<string, unknown>)
-    }
-    if (input?.args && typeof input.args === 'object') {
-      targets.push(input.args as Record<string, unknown>)
-    }
-    if (targets.length === 0 && input && typeof input === 'object') {
-      targets.push(input as Record<string, unknown>)
-    }
-    for (const target of targets) {
-      try {
-        await enrichAndInjectSubagentPrompt(
-          target,
-          config.namespace,
-          activeTaskId
-        )
-      } catch {
-        injectSubagentPrompt(
-          target,
-          config.namespace,
-          activeTaskId,
-          undefined,
-          {
-            agentId: resolveSubagentAgentId(target),
-            codeMode: detectCodeMode(pluginCtx, config)
-          }
-        )
-      }
+    const injection = await guardSubagentPromptInjection(
+      collectSubagentPromptTargets(input),
+      config.namespace,
+      activeTaskId
+    )
+    if (!injection.ok) {
+      throw new Error(`Subagent launch blocked: ${injection.reason}`)
     }
   }
 
@@ -10789,13 +10973,24 @@ export async function handleHookEvent(
       }
     }
 
-    // Subagent tools: enrich & inject subagent prompt, return allow + updatedInput.
+    // Subagent tools: inject the Golden Rules or deny the launch. A daemon
+    // error, a malformed listing or a missing block never becomes an allow
+    // with the generic header.
     if (isSubagentTool(toolNameRaw)) {
-      await enrichAndInjectSubagentPrompt(
-        toolInput,
+      const injection = await guardSubagentPromptInjection(
+        collectSubagentPromptTargets(toolInput),
         config.namespace,
         activeTaskId
       )
+      if (!injection.ok) {
+        return {
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: `Subagent launch blocked: ${injection.reason}`
+          }
+        }
+      }
       // Codex rejects `continue` on PreToolUse replies; the allow decision
       // alone is the contract. `continue` stays on Stop replies below.
       return {
