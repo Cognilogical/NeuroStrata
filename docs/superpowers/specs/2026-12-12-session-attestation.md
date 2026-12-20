@@ -154,10 +154,14 @@ at that point; do not add it in this PR.
     Compact (privilege bypasses only the file-evidence gate); the reply's
     `did` is empty, the session file is re-read byte-identical, and the
     successor's claim stays live in the store.
-13. `request_authenticated_principal_header_rules` (`src/daemon.rs`): the
-    session principal is a transport claim; only an admin-authenticated base
-    may delegate it via `x-neurostrata-principal`, and non-admin bases
-    (`anonymous`, `alice`, `owner`) sending a session id stay themselves.
+13. `request_authenticated_principal_header_rules` and
+    `auth_middleware_scopes_admin_transport_after_bearer_auth`
+    (`src/daemon.rs`): the session principal is a transport claim; a bare
+    `admin` principal string outside `auth_middleware`'s authenticated
+    admin-transport scope cannot delegate, only an admin base inside that
+    bearer-authenticated scope may delegate via `x-neurostrata-principal`,
+    and non-admin bases (`anonymous`, `alice`, `owner`) sending a session id
+    stay themselves.
 14. `event_path_never_falls_back_when_operator_token_unusable`
     (`src/task/session_events.rs`): with `operator.token` missing, empty, or
     unreadable (isolated token dir) and a readable `daemon.token`, anonymous

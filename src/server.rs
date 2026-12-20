@@ -151,6 +151,17 @@ pub(crate) fn as_principal<R>(principal: &str, f: impl FnOnce() -> R) -> R {
 /// Test-only seam for the delegated request principal. Production code enters
 /// this same scope inside `process_mcp_request_with_watch_and_principal`, so a
 /// test that needs a delegated identity uses the same path the daemon uses.
+/// Runs `future` as `principal` for a route that resolves its principal from
+/// request headers outside the MCP dispatcher (HTTP `/chat/ask`).
+pub(crate) async fn with_authenticated_principal<F>(principal: &str, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    REQUEST_AUTHENTICATED_PRINCIPAL
+        .scope(principal.to_string(), future)
+        .await
+}
+
 #[cfg(test)]
 pub(crate) async fn with_authenticated_principal_for_test<F>(
     principal: &str,
@@ -159,9 +170,7 @@ pub(crate) async fn with_authenticated_principal_for_test<F>(
 where
     F: std::future::Future,
 {
-    REQUEST_AUTHENTICATED_PRINCIPAL
-        .scope(principal.to_string(), future)
-        .await
+    with_authenticated_principal(principal, future).await
 }
 
 /// Production MCP/HTTP request-path principal resolver.
@@ -12116,19 +12125,15 @@ pub(crate) async fn handle_chat_ask(
         .unwrap_or(5)
         .clamp(1, 20) as usize;
     let system = arguments.get("system").and_then(|v| v.as_str());
-    let cfg = crate::config::Config::from_default_path()
+    let cfg = crate::config::Config::load()
         .map(|c| c.rag_chat)
         .unwrap_or_else(|e| {
-            tracing::warn!("Config::from_default_path failed in chat_ask, using defaults: {e}");
+            tracing::warn!("Config::load failed in chat_ask, using defaults: {e}");
             Default::default()
         });
-    // Chat endpoint uses Config.default_principal (server config source) when no
-    // explicit principal argument is supplied; request-path MCP tool auth uses
-    // resolve_request_principal/current_authenticated_principal (F12 split, documented).
-    let principal = arguments
-        .get("principal")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&cfg.default_principal);
+    // Every entry path (MCP tool dispatch, HTTP /chat/ask, CLI chat) resolves
+    // its principal through the shared request resolver.
+    let principal = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
     if let Err(e) = check_namespace_arg(ns_raw) {
         return e;
     }
@@ -12159,7 +12164,7 @@ pub(crate) async fn handle_chat_ask(
         store,
         emb,
         &namespace,
-        principal,
+        &principal,
         question,
         crate::rag_chat::AskOptions {
             limit: top_k,
@@ -32044,6 +32049,56 @@ mod tests {
             .as_str()
             .expect("receipt_id")
             .to_string();
+
+        // 4b. Anonymous dispatch must be denied outright (F0023 restored
+        // negative leg): the same apply request without a principal role
+        // cannot act and leaves no receipt behind.
+        let anon_req = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(40)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "neurostrata_action",
+                "arguments": {
+                    "namespace": ns,
+                    "action": "apply",
+                    "slug": "recalibrate-cooling-loop",
+                    "params": { "twin_id": "loop-a", "target_temp": 42.5 }
+                }
+            })),
+        };
+        let anon_resp = dispatch_as(
+            "anonymous",
+            anon_req,
+            Arc::new(StubEmbedder),
+            store.clone(),
+            ingests.clone(),
+            bus.clone(),
+        )
+        .await;
+        let anon_json: Value =
+            serde_json::from_str(anon_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .expect("anonymous apply returns JSON");
+        assert_eq!(
+            anon_json["ok"],
+            serde_json::json!(false),
+            "anonymous apply must be denied: {anon_json}"
+        );
+        assert_eq!(
+            anon_json["outcome"],
+            serde_json::json!("rejected"),
+            "anonymous apply must be rejected: {anon_json}"
+        );
+        assert!(
+            anon_json["submission_failures"]
+                .as_array()
+                .is_some_and(|failures| failures.iter().any(|f| f["code"] == "rebac_denied")),
+            "anonymous denial must record rebac_denied: {anon_json}"
+        );
+        assert!(
+            anon_json["applied"].is_null(),
+            "anonymous apply must not report an applied receipt: {anon_json}"
+        );
 
         // 5. Dispatch "revert"
         let rev_req = JsonRpcRequest {

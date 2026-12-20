@@ -4581,15 +4581,12 @@ mod tests {
     async fn cli_root_registry_refuses_a_pristine_store_without_an_embedder() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let _env = crate::daemon::project_root_env_test_lock();
-        let old_home = std::env::var_os("HOME");
-        let old_model = std::env::var_os("NEUROSTRATA_MODEL");
-        let old_key = std::env::var_os("NS_TEST_MISSING_KEY");
-        std::env::remove_var("NEUROSTRATA_MODEL");
-        std::env::remove_var("NS_TEST_MISSING_KEY");
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let _model = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_MODEL");
+        let _key = crate::rebac::tests::EnvGuard::unset("NS_TEST_MISSING_KEY");
         let root =
             std::env::temp_dir().join(format!("ns-cli-root-registry-{}", uuid::Uuid::new_v4()));
-        let home = root.join("home");
-        let config_dir = home.join(".config").join("neurostrata");
+        let config_dir = _home.home().join(".config").join("neurostrata");
         std::fs::create_dir_all(&config_dir).unwrap();
         // A remote model with no API key makes build_embedder fail fast; the
         // registry still needs only the configured dimensions.
@@ -4605,35 +4602,24 @@ mod tests {
             serde_json::json!({ "db_path": db.to_string_lossy() }).to_string(),
         )
         .unwrap();
-        std::env::set_var("HOME", &home);
-        let outcome = async {
-            let err = match open_cli_root_registry(DaemonProbe::Absent).await {
-                Ok(_) => panic!("#390: a pristine store with no embedder must not be minted"),
-                Err(e) => e,
-            };
-            assert!(
-                err.contains("complete setup before writing root markers"),
-                "{err}"
-            );
-            assert!(
-                !store_path_present(&db),
-                "#390: the refused open left no bare store file"
-            );
-        }
-        .await;
-        match old_home {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
-        }
-        match old_model {
-            Some(v) => std::env::set_var("NEUROSTRATA_MODEL", v),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
-        }
-        match old_key {
-            Some(v) => std::env::set_var("NS_TEST_MISSING_KEY", v),
-            None => std::env::remove_var("NS_TEST_MISSING_KEY"),
-        }
-        outcome
+        assert_eq!(
+            crate::config::Config::default_path().unwrap(),
+            config_dir.join("config.json"),
+            "config resolution must read the isolated home"
+        );
+        _home.assert_isolated();
+        let err = match open_cli_root_registry(DaemonProbe::Absent).await {
+            Ok(_) => panic!("#390: a pristine store with no embedder must not be minted"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("complete setup before writing root markers"),
+            "{err}"
+        );
+        assert!(
+            !store_path_present(&db),
+            "#390: the refused open left no bare store file"
+        );
     }
 
     /// `#212a`: the staging step creates its destination exclusively and

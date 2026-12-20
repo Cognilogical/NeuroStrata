@@ -19,7 +19,6 @@ pub struct RagChatConfig {
     pub timeout_secs: u64,
     pub allow_remote_base_url: bool,
     pub remote_egress_allowed: bool,
-    pub default_principal: String,
 }
 
 impl Default for RagChatConfig {
@@ -33,7 +32,6 @@ impl Default for RagChatConfig {
             timeout_secs: 30,
             allow_remote_base_url: false,
             remote_egress_allowed: false,
-            default_principal: "local-user".into(),
         }
     }
 }
@@ -95,7 +93,6 @@ pub struct AskOptions<'a> {
     pub provider: Arc<dyn LlmProvider>,
     pub remote_egress_allowed: bool,
 }
-
 pub async fn retrieve_context_with_egress(
     store: Arc<dyn crate::traits::VectorStore>,
     emb: Arc<dyn crate::traits::Embedder>,
@@ -250,6 +247,7 @@ pub fn build_prompt_with_citations(
     (prompt, citations)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn retrieve_context(
     store: Arc<dyn crate::traits::VectorStore>,
     emb: Arc<dyn crate::traits::Embedder>,
@@ -458,6 +456,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn ask(
     store: Arc<dyn crate::traits::VectorStore>,
     emb: Arc<dyn crate::traits::Embedder>,
