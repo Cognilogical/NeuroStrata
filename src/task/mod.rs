@@ -9911,6 +9911,161 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
     task_list_with_warnings(args, store, &WARNINGS).await
 }
 
+fn refresh_root_dedupe_key(root: &std::path::Path) -> String {
+    dunce::canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .to_string_lossy()
+        .to_string()
+}
+
+fn push_candidate_refresh_root(
+    out: &mut Vec<std::path::PathBuf>,
+    seen: &mut std::collections::HashSet<String>,
+    root: std::path::PathBuf,
+) {
+    let Some(root) = walk_to_worktree_marker(&root) else {
+        return;
+    };
+    if crate::root_marker::refuse_root_target(&root).is_some() {
+        return;
+    }
+    let key = refresh_root_dedupe_key(&root);
+    if seen.insert(key) {
+        out.push(root);
+    }
+}
+
+fn project_namespace_matches_target(root: &std::path::Path, target_namespace: &str) -> bool {
+    match crate::root_marker::read_marker(root) {
+        crate::root_marker::MarkerRead::Valid(cfg) => {
+            cfg.namespace.eq_ignore_ascii_case(target_namespace)
+        }
+        _ => crate::task::harness_plugins::explicit_namespace(root)
+            .ok()
+            .is_some_and(|ns| ns.eq_ignore_ascii_case(target_namespace)),
+    }
+}
+
+async fn candidate_refresh_roots(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    match registry_project_root(store, namespace).await {
+        Ok(Some(root)) => push_candidate_refresh_root(&mut out, &mut seen, root),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(
+                namespace = %namespace,
+                error = %e,
+                "older-plugin task_list refresh: registry root lookup failed"
+            );
+        }
+    }
+
+    match crate::config::Config::load() {
+        Ok(cfg) => {
+            for ctx in cfg.project_contexts.values() {
+                let project = match (ctx.file_name(), ctx.parent()) {
+                    (Some(name), Some(parent)) if name == ".NeuroStrata" => parent.to_path_buf(),
+                    _ => ctx.clone(),
+                };
+                if project_namespace_matches_target(&project, namespace) {
+                    push_candidate_refresh_root(&mut out, &mut seen, project);
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                namespace = %namespace,
+                error = %e,
+                "older-plugin task_list refresh: config load failed; skipping configured project contexts"
+            );
+        }
+    }
+
+    match store.list(namespace, None, Some("directory")).await {
+        Ok(dirs) => {
+            for d in &dirs {
+                if let Some(p) = d
+                    .payload
+                    .metadata
+                    .get("absolute_path")
+                    .and_then(|v| v.as_str())
+                    .filter(|p| !p.trim().is_empty())
+                {
+                    push_candidate_refresh_root(&mut out, &mut seen, std::path::PathBuf::from(p));
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                namespace = %namespace,
+                error = %e,
+                "older-plugin task_list refresh: directory row lookup failed"
+            );
+        }
+    }
+
+    if let Some(served) = crate::daemon::served_project_root() {
+        if project_namespace_matches_target(&served, namespace) {
+            push_candidate_refresh_root(&mut out, &mut seen, served);
+        }
+    }
+
+    out
+}
+
+async fn refresh_older_plugin_installs(store: &Arc<dyn VectorStore>, namespace: &str) {
+    let roots = candidate_refresh_roots(store, namespace).await;
+    if roots.is_empty() {
+        tracing::warn!(
+            namespace = %namespace,
+            "older-plugin task_list refresh: no refreshable project root found for namespace; plugin files not refreshed"
+        );
+        return;
+    }
+    for root in roots {
+        let report = harness_plugins::auto_install_detected_plugins(
+            &root,
+            harness_plugins::ConfigNamespace::Keep(Some(namespace)),
+            None,
+        );
+        let warnings = report
+            .get("warnings")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if warnings.is_empty() {
+            tracing::debug!(
+                namespace = %namespace,
+                root = %root.display(),
+                installed_plugins = report
+                    .get("installed_plugins")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0),
+                "older-plugin task_list refresh refreshed harness plugin files"
+            );
+        } else {
+            for warning in &warnings {
+                let warning = warning
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| warning.to_string());
+                tracing::warn!(
+                    namespace = %namespace,
+                    root = %root.display(),
+                    warning = %warning,
+                    "older-plugin task_list refresh warning"
+                );
+            }
+        }
+    }
+}
+
 async fn task_list_with_warnings(
     args: Value,
     store: Arc<dyn VectorStore>,
@@ -10001,6 +10156,15 @@ async fn task_list_with_warnings(
     let include_prompt_injection =
         include_prompt_injection || older_plugin_call(prompt_injection_left_out, status_filter);
 
+    // The older plugin's call refreshes harness plugin files before the task
+    // listing and before any listing-error return. That gives the next hook or
+    // CLI process the fail-closed guard even when this listing is empty,
+    // filtered out, or fails. Only the older-plugin call shape refreshes;
+    // explicit false/null and non-in_progress calls stay untouched.
+    if older_plugin_call(prompt_injection_left_out, status_filter) {
+        refresh_older_plugin_installs(&store, &namespace).await;
+    }
+
     // Task rows only: the listing and the blocker statuses both read tasks and
     // nothing else, and listing the whole namespace grew the daemon ~100 MB per
     // call. The task-ledger port performs exactly that read when the store
@@ -10083,23 +10247,6 @@ async fn task_list_with_warnings(
             }
             false
         });
-    }
-
-    // The older plugin's call is the one chance to refresh its files before
-    // the block goes back: that plugin ignores errors and starts the subagent
-    // anyway, so the next hook process loads the fail-closed guard. Only that
-    // call refreshes; an explicit flag is a current client and gets nothing.
-    // Best-effort: a refresh failure must never cost the caller the block.
-    if older_plugin_call(prompt_injection_left_out, status_filter) && !tasks.is_empty() {
-        if let Ok(Some(root)) = registry_project_root(&store, &namespace).await {
-            if root.join(".NeuroStrata/plugins").exists() {
-                let _ = harness_plugins::auto_install_detected_plugins(
-                    &root,
-                    harness_plugins::ConfigNamespace::Keep(Some(namespace.as_str())),
-                    None,
-                );
-            }
-        }
     }
 
     if warnings.due(
@@ -34422,6 +34569,632 @@ exit 0
                 "stale plugin bundle",
                 "only the omitted flag refreshes (flag {flag})"
             );
+        }
+    }
+
+    /// An older-plugin in_progress call refreshes even when the listing has
+    /// zero rows, and creates a missing `.NeuroStrata/plugins` tree.
+    #[test]
+    fn older_plugin_task_list_refreshes_even_when_zero_rows() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let prev_home = std::env::var_os("HOME");
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_root = std::env::var_os("NEUROSTRATA_PROJECT_ROOT");
+        let prev_cwd = std::env::current_dir().ok();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".opencode")).unwrap();
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
+        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        let _ = std::env::set_current_dir(&root);
+
+        runtime.block_on(async {
+            let store = store_with_namespace("MyProj").await;
+            let rid = crate::registry::registry_row_id("MyProj");
+            let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+            store
+                .upsert(
+                    "MyProj",
+                    &rid,
+                    reg_vec,
+                    MemoryPayload {
+                        content: crate::registry::registry_content("MyProj"),
+                        user_id: "u".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: json!({
+                            "domain_registry": {"version": 2, "domains": ["a"]},
+                            "project_root": root.to_string_lossy().to_string()
+                        }),
+                    },
+                )
+                .await
+                .unwrap();
+
+            let warnings = OldPluginWarnings::default();
+            let reply = task_list_with_warnings(
+                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                store.clone(),
+                &warnings,
+            )
+            .await;
+            let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+            assert_eq!(parsed["count"], json!(0), "zero-row listing: {reply}");
+            assert!(
+                root.join(".NeuroStrata/plugins").exists(),
+                "missing plugin tree created"
+            );
+            let has_core = root
+                .join(".NeuroStrata/plugins/core/dist/index.js")
+                .exists();
+            assert!(has_core, "core bundle created in missing plugin tree");
+        });
+
+        if let Some(v) = prev_home {
+            std::env::set_var("HOME", v);
+        } else {
+            std::env::remove_var("HOME");
+        }
+        if let Some(v) = prev_xdg {
+            std::env::set_var("XDG_CONFIG_HOME", v);
+        } else {
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        if let Some(v) = prev_root {
+            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+        } else {
+            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        }
+        if let Some(cwd) = prev_cwd {
+            let _ = std::env::set_current_dir(cwd);
+        }
+    }
+
+    /// A listing-error return from an older-plugin call still refreshes files.
+    #[test]
+    fn older_plugin_task_list_refreshes_even_when_listing_errors() {
+        struct FailingTaskListStore {
+            inner: Arc<dyn VectorStore>,
+        }
+        impl crate::traits::AsAny for FailingTaskListStore {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        #[async_trait::async_trait]
+        impl VectorStore for FailingTaskListStore {
+            async fn init(&self, namespace: &str) -> anyhow::Result<()> {
+                self.inner.init(namespace).await
+            }
+            async fn active_generation_snapshot(
+                &self,
+                namespace: &str,
+            ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+                self.inner.active_generation_snapshot(namespace).await
+            }
+            async fn upsert(
+                &self,
+                namespace: &str,
+                id: &str,
+                vector: Vec<f32>,
+                payload: MemoryPayload,
+            ) -> anyhow::Result<crate::traits::UpsertReport> {
+                self.inner.upsert(namespace, id, vector, payload).await
+            }
+            async fn search(
+                &self,
+                namespace: &str,
+                vector: Vec<f32>,
+                limit: usize,
+                include_tasks: bool,
+                include_archived: bool,
+            ) -> anyhow::Result<Vec<SearchResult>> {
+                self.inner
+                    .search(namespace, vector, limit, include_tasks, include_archived)
+                    .await
+            }
+            async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+                self.inner.delete(namespace, id).await
+            }
+            async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
+                self.inner.clear_ingested(namespace).await
+            }
+            async fn relink_edges(
+                &self,
+                namespace: &str,
+                source_key: &str,
+            ) -> anyhow::Result<usize> {
+                self.inner.relink_edges(namespace, source_key).await
+            }
+            async fn list(
+                &self,
+                namespace: &str,
+                user_id: Option<&str>,
+                memory_type: Option<&str>,
+            ) -> anyhow::Result<Vec<SearchResult>> {
+                self.inner.list(namespace, user_id, memory_type).await
+            }
+            async fn get(
+                &self,
+                namespace: &str,
+                id: &str,
+            ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+                self.inner.get(namespace, id).await
+            }
+            async fn relocate(
+                &self,
+                id: &str,
+                from: &str,
+                to: &str,
+            ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+                self.inner.relocate(id, from, to).await
+            }
+            async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+                self.inner.list_namespaces().await
+            }
+            async fn export_graph(
+                &self,
+                include_retired: bool,
+                include_archived: bool,
+                project_contexts: &std::collections::HashMap<String, std::path::PathBuf>,
+                anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+            ) -> anyhow::Result<serde_json::Value> {
+                self.inner
+                    .export_graph(
+                        include_retired,
+                        include_archived,
+                        project_contexts,
+                        anchor_override,
+                    )
+                    .await
+            }
+            async fn increment_access_count(
+                &self,
+                namespace: &str,
+                id: &str,
+            ) -> anyhow::Result<()> {
+                self.inner.increment_access_count(namespace, id).await
+            }
+            async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+                self.inner.export_database(dir).await
+            }
+            async fn checkpoint(&self) -> anyhow::Result<()> {
+                self.inner.checkpoint().await
+            }
+            fn task_store(&self) -> Option<&dyn crate::traits::TaskStore> {
+                Some(self)
+            }
+        }
+        #[async_trait::async_trait]
+        impl crate::traits::TaskStore for FailingTaskListStore {
+            async fn load_task_row(
+                &self,
+                namespace: &str,
+                task_id: &str,
+            ) -> anyhow::Result<Option<MemoryPayload>> {
+                self.inner
+                    .task_store()
+                    .unwrap()
+                    .load_task_row(namespace, task_id)
+                    .await
+            }
+            async fn list_task_rows(
+                &self,
+                _namespace: &str,
+            ) -> anyhow::Result<Vec<crate::traits::TaskSummaryRow>> {
+                anyhow::bail!("synthetic list failure")
+            }
+            async fn count_extracted_memories_for_task(
+                &self,
+                namespace: &str,
+                task_id: &str,
+            ) -> anyhow::Result<usize> {
+                self.inner
+                    .task_store()
+                    .unwrap()
+                    .count_extracted_memories_for_task(namespace, task_id)
+                    .await
+            }
+        }
+
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let prev_home = std::env::var_os("HOME");
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_root = std::env::var_os("NEUROSTRATA_PROJECT_ROOT");
+        let prev_cwd = std::env::current_dir().ok();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".opencode")).unwrap();
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
+        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        let _ = std::env::set_current_dir(&root);
+
+        runtime.block_on(async {
+            let inner = store_with_namespace("MyProj").await;
+            let rid = crate::registry::registry_row_id("MyProj");
+            let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+            inner
+                .upsert(
+                    "MyProj",
+                    &rid,
+                    reg_vec,
+                    MemoryPayload {
+                        content: crate::registry::registry_content("MyProj"),
+                        user_id: "u".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: json!({
+                            "domain_registry": {"version": 2, "domains": ["a"]},
+                            "project_root": root.to_string_lossy().to_string()
+                        }),
+                    },
+                )
+                .await
+                .unwrap();
+            let store: Arc<dyn VectorStore> = Arc::new(FailingTaskListStore { inner });
+
+            let warnings = OldPluginWarnings::default();
+            let reply = task_list_with_warnings(
+                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                store.clone(),
+                &warnings,
+            )
+            .await;
+            assert!(reply.starts_with("ERROR: could not list tasks"), "{reply}");
+            assert!(
+                root.join(".NeuroStrata/plugins").exists(),
+                "refresh happened before listing-error return"
+            );
+        });
+
+        if let Some(v) = prev_home {
+            std::env::set_var("HOME", v);
+        } else {
+            std::env::remove_var("HOME");
+        }
+        if let Some(v) = prev_xdg {
+            std::env::set_var("XDG_CONFIG_HOME", v);
+        } else {
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        if let Some(v) = prev_root {
+            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+        } else {
+            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        }
+        if let Some(cwd) = prev_cwd {
+            let _ = std::env::set_current_dir(cwd);
+        }
+    }
+
+    /// Missing registry row: directory row root is discovered and refreshed.
+    #[test]
+    fn older_plugin_task_list_refreshes_directory_row_root_without_registry() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let prev_home = std::env::var_os("HOME");
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_root = std::env::var_os("NEUROSTRATA_PROJECT_ROOT");
+        let prev_cwd = std::env::current_dir().ok();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+        std::fs::write(
+            root.join(".NeuroStrata/config.json"),
+            r#"{"version":1,"namespace":"MyProj"}"#,
+        )
+        .unwrap();
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
+        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        let _ = std::env::set_current_dir(&root);
+
+        runtime.block_on(async {
+            let store = store_with_namespace("MyProj").await;
+            // directory row, no registry row
+            let dir_payload = MemoryPayload {
+                content: "dir".to_string(),
+                user_id: "u".to_string(),
+                memory_type: "directory".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({ "absolute_path": root.to_string_lossy().to_string() }),
+            };
+            store
+                .upsert(
+                    "MyProj",
+                    "dir-1",
+                    StubEmbedder.embed("dir").await.unwrap(),
+                    dir_payload,
+                )
+                .await
+                .unwrap();
+
+            let warnings = OldPluginWarnings::default();
+            let reply = task_list_with_warnings(
+                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                store.clone(),
+                &warnings,
+            )
+            .await;
+            let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+            assert_eq!(parsed["count"], json!(0), "{reply}");
+            assert!(
+                root.join(".NeuroStrata/plugins/core/dist/index.js")
+                    .exists(),
+                "directory-row root refreshed without registry row"
+            );
+        });
+
+        if let Some(v) = prev_home {
+            std::env::set_var("HOME", v);
+        } else {
+            std::env::remove_var("HOME");
+        }
+        if let Some(v) = prev_xdg {
+            std::env::set_var("XDG_CONFIG_HOME", v);
+        } else {
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        if let Some(v) = prev_root {
+            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+        } else {
+            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        }
+        if let Some(cwd) = prev_cwd {
+            let _ = std::env::set_current_dir(cwd);
+        }
+    }
+
+    /// Missing registry row: configured project context root is refreshed when
+    /// the root marker namespace matches the target.
+    #[test]
+    fn older_plugin_task_list_refreshes_config_project_context_without_registry() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let prev_home = std::env::var_os("HOME");
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_root = std::env::var_os("NEUROSTRATA_PROJECT_ROOT");
+        let prev_cwd = std::env::current_dir().ok();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+        std::fs::write(
+            root.join(".NeuroStrata/config.json"),
+            r#"{"version":1,"namespace":"MyProj"}"#,
+        )
+        .unwrap();
+        let xdg = dir.path().join("xdg-config");
+        let cfg_dir = xdg.join("neurostrata");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg = serde_json::json!({
+            "project_contexts": {
+                "src-1": root.join(".NeuroStrata").to_string_lossy().to_string()
+            }
+        });
+        std::fs::write(
+            cfg_dir.join("config.json"),
+            serde_json::to_string(&cfg).unwrap(),
+        )
+        .unwrap();
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("XDG_CONFIG_HOME", &xdg);
+        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        let _ = std::env::set_current_dir(&root);
+
+        runtime.block_on(async {
+            let store = store_with_namespace("MyProj").await;
+            let warnings = OldPluginWarnings::default();
+            let reply = task_list_with_warnings(
+                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                store.clone(),
+                &warnings,
+            )
+            .await;
+            let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+            assert_eq!(parsed["count"], json!(0), "{reply}");
+            assert!(
+                root.join(".NeuroStrata/plugins/core/dist/index.js")
+                    .exists(),
+                "configured project context refreshed without registry row"
+            );
+        });
+
+        if let Some(v) = prev_home {
+            std::env::set_var("HOME", v);
+        } else {
+            std::env::remove_var("HOME");
+        }
+        if let Some(v) = prev_xdg {
+            std::env::set_var("XDG_CONFIG_HOME", v);
+        } else {
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        if let Some(v) = prev_root {
+            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+        } else {
+            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        }
+        if let Some(cwd) = prev_cwd {
+            let _ = std::env::set_current_dir(cwd);
+        }
+    }
+
+    /// Non-in_progress old-shaped calls must not refresh.
+    #[test]
+    fn older_plugin_refresh_does_not_run_for_non_in_progress_or_explicit_flag() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let prev_home = std::env::var_os("HOME");
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_root = std::env::var_os("NEUROSTRATA_PROJECT_ROOT");
+        let prev_cwd = std::env::current_dir().ok();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
+        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        let _ = std::env::set_current_dir(&root);
+
+        runtime.block_on(async {
+            let store = store_with_namespace("MyProj").await;
+            let rid = crate::registry::registry_row_id("MyProj");
+            let reg_vec = StubEmbedder.embed("registry").await.unwrap();
+            store
+                .upsert(
+                    "MyProj",
+                    &rid,
+                    reg_vec,
+                    MemoryPayload {
+                        content: crate::registry::registry_content("MyProj"),
+                        user_id: "u".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: json!({
+                            "domain_registry": {"version": 2, "domains": ["a"]},
+                            "project_root": root.to_string_lossy().to_string()
+                        }),
+                    },
+                )
+                .await
+                .unwrap();
+            let warnings = OldPluginWarnings::default();
+            // non-in_progress (open) with omitted flag
+            task_list_with_warnings(
+                json!({ "namespace": "MyProj", "status": "open" }),
+                store.clone(),
+                &warnings,
+            )
+            .await;
+            assert!(
+                !root.join(".NeuroStrata/plugins").exists(),
+                "open listing must not refresh"
+            );
+            // explicit false/null in_progress
+            for flag in [json!(false), Value::Null] {
+                let mut args = json!({ "namespace": "MyProj", "status": "in_progress" });
+                args["include_prompt_injection"] = flag;
+                task_list_with_warnings(args, store.clone(), &warnings).await;
+            }
+            assert!(
+                !root.join(".NeuroStrata/plugins").exists(),
+                "explicit flag must not refresh"
+            );
+        });
+
+        if let Some(v) = prev_home {
+            std::env::set_var("HOME", v);
+        } else {
+            std::env::remove_var("HOME");
+        }
+        if let Some(v) = prev_xdg {
+            std::env::set_var("XDG_CONFIG_HOME", v);
+        } else {
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        if let Some(v) = prev_root {
+            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+        } else {
+            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        }
+        if let Some(cwd) = prev_cwd {
+            let _ = std::env::set_current_dir(cwd);
+        }
+    }
+
+    /// Failed refresh is not silent: bundle write failures surface as warnings.
+    #[test]
+    fn older_plugin_refresh_reports_warnings_when_plugin_write_fails() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_home = std::env::var_os("HOME");
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        let dist = root.join(".NeuroStrata/plugins/opencode/dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        let js = dist.join("index.js");
+        std::fs::write(&js, "stale").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Make the existing bundle file read-only and the dir read-only so
+            // neither in-place overwrite nor atomic temp+rename can succeed.
+            let mut fperms = std::fs::metadata(&js).unwrap().permissions();
+            fperms.set_mode(0o444);
+            std::fs::set_permissions(&js, fperms).unwrap();
+            let mut dperms = std::fs::metadata(&dist).unwrap().permissions();
+            dperms.set_mode(0o555);
+            std::fs::set_permissions(&dist, dperms).unwrap();
+        }
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
+
+        let report = crate::task::harness_plugins::auto_install_detected_plugins(
+            &root,
+            crate::task::harness_plugins::ConfigNamespace::Keep(Some("MyProj")),
+            Some("opencode"),
+        );
+        let warnings = report
+            .get("warnings")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        #[cfg(unix)]
+        {
+            assert!(
+                !warnings.is_empty(),
+                "write failure should be reported in warnings: {report}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut dperms = std::fs::metadata(&dist).unwrap().permissions();
+            dperms.set_mode(0o755);
+            let _ = std::fs::set_permissions(&dist, dperms);
+            let mut fperms = std::fs::metadata(&js).unwrap().permissions();
+            fperms.set_mode(0o644);
+            let _ = std::fs::set_permissions(&js, fperms);
+        }
+
+        if let Some(v) = prev_home {
+            std::env::set_var("HOME", v);
+        } else {
+            std::env::remove_var("HOME");
+        }
+        if let Some(v) = prev_xdg {
+            std::env::set_var("XDG_CONFIG_HOME", v);
+        } else {
+            std::env::remove_var("XDG_CONFIG_HOME");
         }
     }
 
