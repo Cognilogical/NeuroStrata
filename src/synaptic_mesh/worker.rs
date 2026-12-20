@@ -245,6 +245,29 @@ fn newest_applied_time(record: &MeshRecord) -> i64 {
         .unwrap_or(lifecycle)
 }
 
+/// Whether the stored and incoming revisions come from one outbox counter.
+///
+/// A generation match is necessary but not sufficient: the per-origin
+/// watermark must attribute that generation to `node_id`. A legacy aggregate
+/// watermark (no per-origin attribution) cannot vouch for any named origin, or
+/// a generation-reused record would be read as that origin's history and
+/// suppress its first delivery (K5/F0139).
+///
+/// A record written before the origin was recorded cannot be told apart from
+/// another outbox by its number alone, so the no-generation case falls back to
+/// the author: a foreign writer's sequence is not comparable, and treating it
+/// as comparable is what dropped its lifecycle update.
+fn same_origin_counter(existing: &MeshRecord, record: &MeshRecord, node_id: &str) -> bool {
+    match (existing.bus_generation, record.bus_generation) {
+        (Some(committed), Some(incoming)) if committed == incoming => existing
+            .applied_origins
+            .get(&incoming)
+            .is_some_and(|watermark| watermark.for_origin(node_id).is_some()),
+        (Some(_), Some(_)) => false,
+        _ => existing.lifecycle.created_by == node_id,
+    }
+}
+
 fn apply_one(
     entry: &OutboxEntry,
     mesh: &MeshStorage,
@@ -401,18 +424,7 @@ fn apply_one(
         // previous global comparison. A generation number alone is NOT origin
         // identity (J7): two nodes can draw the same generation, and the
         // per-origin watermark says who actually delivered what.
-        let same_origin = match (existing.bus_generation, record.bus_generation) {
-            (Some(committed), Some(incoming)) if committed == incoming => existing
-                .applied_origins
-                .get(&incoming)
-                .is_some_and(|watermark| watermark.for_origin(node_id).is_some()),
-            (Some(_), Some(_)) => false,
-            // A record written before the origin was recorded cannot be told
-            // apart from another outbox by its number alone, so fall back to
-            // the author: a foreign writer's sequence is not comparable, and
-            // treating it as comparable is what dropped its lifecycle update.
-            _ => !foreign_author,
-        };
+        let same_origin = same_origin_counter(&existing, &record, node_id);
         let independent_collision = (foreign_author && (entry.op == OP_CREATED || is_taxonomy))
             // A definition is content AND its structured metadata: a taxonomy
             // record can repeat its summary text while changing e.g.
@@ -3186,6 +3198,54 @@ mod tests {
             vec!["node-a", "node-b"],
             "each origin keeps its own slot: {watermark:?}"
         );
+    }
+
+    /// K5/F0139: a legacy aggregate watermark carries no origin attribution,
+    /// so a generation match alone must not read it as `node-a`'s history.
+    /// With the old `origins.is_empty()` fallback this test fails: the
+    /// aggregate would vouch for any origin and the incoming first delivery
+    /// would be suppressed as a replay.
+    #[test]
+    fn a_legacy_aggregate_does_not_vouch_for_a_reused_generation_origin() {
+        let (mesh, outbox) = fixture("legacy-aggregate-origin", None);
+        let id = Uuid::now_v7();
+        let mut create = created(&id.to_string(), shareable_metadata());
+        create.ts = 1_700_000_500;
+        create.bus_seq = Some(1);
+        create.bus_key = Some("5:1:create".to_string());
+        create.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"5:1:create");
+        outbox.append(&create).unwrap();
+        drain_once(&outbox, &mesh, "node-a").unwrap();
+        let stored = stored_record(&mesh, &id);
+
+        let mut incoming = stored.clone();
+        incoming.bus_generation = Some(5);
+        incoming.bus_seq = Some(2);
+
+        // The unattributed aggregate: generation matches, no origin named.
+        let mut legacy = stored.clone();
+        legacy
+            .applied_origins
+            .insert(5, AppliedOrigin::new(1000, 1_700_001_000));
+        assert!(
+            !same_origin_counter(&legacy, &incoming, "node-a"),
+            "a legacy aggregate must not impersonate an origin"
+        );
+
+        // The same watermark, attributed to the origin, is comparable.
+        let mut attributed = stored.clone();
+        let mut watermark = AppliedOrigin::new(1000, 1_700_001_000);
+        watermark.record("node-a", 1000, 1_700_001_000);
+        attributed.applied_origins.insert(5, watermark);
+        assert!(same_origin_counter(&attributed, &incoming, "node-a"));
+        assert!(
+            !same_origin_counter(&attributed, &incoming, "node-b"),
+            "another origin's attribution never vouches for this one"
+        );
+
+        // A generation mismatch is never one counter, attributed or not.
+        incoming.bus_generation = Some(6);
+        assert!(!same_origin_counter(&attributed, &incoming, "node-a"));
     }
 
     /// The signature must cover the ordering metadata. `bus_generation` and

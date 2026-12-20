@@ -196,6 +196,8 @@ import {
   persistConceptualBridges,
   mutateSessionFileLocked,
   __sessionFileLockTest,
+  __giveBackTest,
+  __fileTouchDedupTest,
   DAEMON_MEMORY_ADVICE_MARKER,
   resetAdvisoryStateForTesting,
   extractDaemonMemoryAdvisory,
@@ -16658,5 +16660,72 @@ describe('issue #672 PR #655: bounds and canonical project id', () => {
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
+  })
+})
+
+describe('bounded give-back bookkeeping (F0377/F0382)', () => {
+  it('keys a session by a short deterministic digest, never the raw ids', () => {
+    const long = 'x'.repeat(4096)
+    const key = __giveBackTest.sessionKey({
+      session_id: long,
+      agent_id: 'agent-1'
+    })
+    assert.equal(key.length, 16)
+    assert.match(key, /^[0-9a-f]{16}$/)
+    assert.ok(!key.includes(long), 'the raw session id is not embedded')
+    assert.equal(
+      __giveBackTest.sessionKey({ session_id: long, agent_id: 'agent-1' }),
+      key,
+      'the key is deterministic'
+    )
+    assert.notEqual(
+      __giveBackTest.sessionKey({ session_id: long, agent_id: 'agent-2' }),
+      key,
+      'the agent id is part of the hashed tuple'
+    )
+    assert.notEqual(
+      __giveBackTest.sessionKey({ session_id: long }),
+      key,
+      'a missing agent id differs from a present one'
+    )
+  })
+
+  it('namespaces a give-back key and merges before capping', () => {
+    assert.notEqual(
+      __giveBackTest.giveBackKey('ns-a', { session_id: 's' }),
+      __giveBackTest.giveBackKey('ns-b', { session_id: 's' })
+    )
+    const map = new Map()
+    __giveBackTest.appendBounded(map, 'k', ['r1', 'r2'])
+    __giveBackTest.appendBounded(map, 'k', ['r2', 'r3'])
+    assert.deepEqual(
+      map.get('k'),
+      ['r1', 'r2', 'r3'],
+      'a retried request appears once'
+    )
+    const many = Array.from(
+      { length: __giveBackTest.max + 10 },
+      (_, i) => `q${i}`
+    )
+    __giveBackTest.appendBounded(map, 'k2', many)
+    const capped = map.get('k2')
+    assert.equal(capped.length, __giveBackTest.max)
+    assert.equal(capped.at(-1), `q${__giveBackTest.max + 9}`, 'newest kept')
+    assert.equal(capped[0], 'q10', 'oldest dropped first')
+  })
+
+  it('keys a file-touch pair by namespace and path, with a ttl', () => {
+    const key = __fileTouchDedupTest.key('ns', '/repo/a.ts')
+    assert.equal(
+      key,
+      __fileTouchDedupTest.key('ns', '/repo/a.ts'),
+      'the key is deterministic'
+    )
+    assert.notEqual(key, __fileTouchDedupTest.key('ns2', '/repo/a.ts'))
+    assert.notEqual(key, __fileTouchDedupTest.key('ns', '/repo/b.ts'))
+    assert.ok(
+      __fileTouchDedupTest.ttlMs > 0 && __fileTouchDedupTest.ttlMs <= 120_000,
+      'a stale record expires instead of suppressing a later call'
+    )
   })
 })

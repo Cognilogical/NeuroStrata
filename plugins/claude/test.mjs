@@ -1140,24 +1140,39 @@ test('Stop replies are normalized to the documented shape (no wake-up fields)', 
         '}'
       ].join('\n')
     )
-    const run = spawnSync(process.execPath, [join(runnerDir, 'cli-hook.mjs')], {
-      input: JSON.stringify({
-        hook_event_name: 'Stop',
-        session_id: 'ses-claude-gc',
-        cwd: root
-      }),
-      cwd: root,
-      env: { ...process.env, CLAUDE_PROJECT_DIR: root },
-      encoding: 'utf8',
-      timeout: 30000
-    })
-    assert.equal(run.status, 0, run.stderr)
-    assert.deepEqual(JSON.parse(run.stdout), {
-      continue: true,
-      systemMessage: 'kept',
-      decision: 'block',
-      reason: 'keep working'
-    })
+    // Both Stop and SubagentStop share the reply-shape contract: the hook
+    // process must never leak wake-up context to the model on either.
+    for (const hook_event_name of ['Stop', 'SubagentStop']) {
+      const run = spawnSync(
+        process.execPath,
+        [join(runnerDir, 'cli-hook.mjs')],
+        {
+          input: JSON.stringify({
+            hook_event_name,
+            session_id: 'ses-claude-gc',
+            cwd: root
+          }),
+          cwd: root,
+          env: { ...process.env, CLAUDE_PROJECT_DIR: root },
+          encoding: 'utf8',
+          timeout: 30000
+        }
+      )
+      assert.equal(run.status, 0, run.stderr)
+      assert.deepEqual(
+        JSON.parse(run.stdout),
+        {
+          continue: true,
+          systemMessage: 'kept',
+          // A bounded stopReason is part of the documented Stop shape; the
+          // wake-up fields (hookSpecificOutput, suppressOutput) are not.
+          stopReason: 'handler stop',
+          decision: 'block',
+          reason: 'keep working'
+        },
+        hook_event_name
+      )
+    }
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })

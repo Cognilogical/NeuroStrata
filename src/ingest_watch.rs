@@ -188,26 +188,58 @@ fn unlabelled_rename_side_is_gone(path: &Path) -> bool {
     }
 }
 
+/// What a native removal told us about the removed entry (F0395).
+///
+/// `Any` and `Other` both leave file-vs-folder unknown, but they are
+/// distinct backend signals: `Any` is "no label", `Other` is "a
+/// backend-specific kind outside File/Folder/Any". Keeping them apart means
+/// a future backend-specific rule can split them without re-deriving the
+/// match, and the host default is applied knowingly to each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemovalKind {
+    File,
+    Folder,
+    /// The backend did not label the kind (Windows ReadDirectoryChangesW and
+    /// kqueue commonly report this).
+    Unlabelled,
+    /// A backend-specific removal kind outside File/Folder/Any.
+    BackendSpecific,
+}
+
+impl RemovalKind {
+    fn from_native(kind: &RemoveKind) -> Self {
+        match kind {
+            RemoveKind::File => Self::File,
+            RemoveKind::Folder => Self::Folder,
+            RemoveKind::Any => Self::Unlabelled,
+            RemoveKind::Other => Self::BackendSpecific,
+        }
+    }
+
+    /// Was the gone path a file? A labelled kind proves it; an unlabelled or
+    /// backend-specific one falls to the host default.
+    fn was_file(self) -> bool {
+        match self {
+            Self::File => true,
+            Self::Folder => false,
+            Self::Unlabelled | Self::BackendSpecific => UNLABELLED_GONE_PATH_IS_A_FILE,
+        }
+    }
+}
+
 /// Whether a normalized event's old path was a file. One derivation feeds both
 /// the paired rename path (destination known) and the main match (destination
 /// may be absent), so a fix to one cannot silently miss the other.
 fn removed_file_for(kind: WatchEventKind, native: &EventKind, new_path: Option<&Path>) -> bool {
     match kind {
         WatchEventKind::Remove => match native {
-            EventKind::Remove(RemoveKind::File) => true,
+            EventKind::Remove(native) => RemovalKind::from_native(native).was_file(),
             // The old side of a rename whose destination was never seen:
             // moved out of the watched root, or the pair was lost.
             EventKind::Modify(ModifyKind::Name(_)) => UNLABELLED_GONE_PATH_IS_A_FILE,
             // A generic Modify translated to Remove because the path stat'd as
             // NotFound (raced modify-then-delete). Host default applies.
             EventKind::Modify(_) => UNLABELLED_GONE_PATH_IS_A_FILE,
-            EventKind::Remove(RemoveKind::Folder) => false,
-            // RemoveKind::Any: backend did not label the kind (Windows
-            // ReadDirectoryChangesW / kqueue commonly report this).
-            EventKind::Remove(RemoveKind::Any) => UNLABELLED_GONE_PATH_IS_A_FILE,
-            // RemoveKind::Other: backend-specific removal kind outside
-            // File/Folder/Any; use the host default.
-            EventKind::Remove(RemoveKind::Other) => UNLABELLED_GONE_PATH_IS_A_FILE,
             _ => false,
         },
         WatchEventKind::Rename => new_path.is_some_and(rename_source_was_file),
@@ -2513,10 +2545,24 @@ mod tests {
         assert!(translate_native_event(&write, &pending, &roots).is_some());
     }
 
-    /// A file-labelled removal is always a file; a folder is never one; an
-    /// unlabelled removal follows the host default (file on non-Windows).
+    /// A file-labelled removal is always a file; a folder is never one; the
+    /// two unlabelled kinds stay distinct even though both follow the host
+    /// default (file on non-Windows).
     #[test]
     fn translate_native_remove_keeps_only_a_known_file_kind() {
+        assert_eq!(
+            RemovalKind::from_native(&RemoveKind::Any),
+            RemovalKind::Unlabelled
+        );
+        assert_eq!(
+            RemovalKind::from_native(&RemoveKind::Other),
+            RemovalKind::BackendSpecific
+        );
+        assert_ne!(
+            RemovalKind::from_native(&RemoveKind::Any),
+            RemovalKind::from_native(&RemoveKind::Other),
+            "an unlabelled removal is not a backend-specific one"
+        );
         let pending = Mutex::new(HashMap::new());
         let roots = Mutex::new(HashSet::new());
         let path = PathBuf::from("/tmp/fresh-root/scripts/build");
@@ -2534,6 +2580,42 @@ mod tests {
             let translated = translate_native_event(&ev, &pending, &roots).unwrap();
             assert_eq!(translated.kind, WatchEventKind::Remove);
             assert_eq!(translated.removed_file, expected, "{kind:?}");
+        }
+    }
+
+    /// An unknown top-level kind still goes through the NotFound translation
+    /// (F0396): a gone path is a removal, a present one stays Modify.
+    #[test]
+    fn unknown_top_level_kinds_translate_a_gone_path_to_remove() {
+        let pending = Mutex::new(HashMap::new());
+        let roots = Mutex::new(HashSet::new());
+        let base = tempfile::tempdir().unwrap();
+        let gone = base.path().join("gone.rs");
+        let present = base.path().join("present.rs");
+        std::fs::write(&present, "x").unwrap();
+        for kind in [EventKind::Any, EventKind::Other] {
+            let ev = Event {
+                kind: kind.clone(),
+                paths: vec![gone.clone()],
+                attrs: Default::default(),
+            };
+            let translated = translate_native_event(&ev, &pending, &roots).unwrap();
+            assert_eq!(
+                translated.kind,
+                WatchEventKind::Remove,
+                "{kind:?} on a missing path"
+            );
+            let ev = Event {
+                kind,
+                paths: vec![present.clone()],
+                attrs: Default::default(),
+            };
+            let translated = translate_native_event(&ev, &pending, &roots).unwrap();
+            assert_eq!(
+                translated.kind,
+                WatchEventKind::Modify,
+                "a present path is an upsert, not a removal"
+            );
         }
     }
 

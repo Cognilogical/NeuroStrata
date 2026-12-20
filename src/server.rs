@@ -34978,6 +34978,58 @@ mod context_plan_tests {
             .collect()
     }
 
+    /// One file, several spellings: the plan looks it up once, not once per
+    /// spelling (F0385). Exact-string dedup would count five files against
+    /// the 6-file cap and repeat the same memories five times.
+    #[tokio::test]
+    async fn file_touch_dedups_path_spellings_before_the_cap() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let reply = touch(
+            &store,
+            &ledger,
+            &[
+                "src/one.rs",
+                "./src/one.rs",
+                "src//one.rs",
+                "src/./one.rs",
+                "src\\one.rs",
+            ],
+            json!({}),
+        )
+        .await;
+        assert_eq!(
+            reply["files"].as_array().map(Vec::len),
+            Some(1),
+            "one file per normalized path: {reply}"
+        );
+        assert_ids(&reply, "memories", &["rule:a"]);
+        assert!(reply.get("not_looked_up").is_none(), "{reply}");
+    }
+
+    /// `max_bytes` is a request, not a bypass of the reply ceiling (F0384):
+    /// a huge value renders exactly like the default, and a tiny one only
+    /// shrinks the reply.
+    #[tokio::test]
+    async fn file_touch_clamps_max_bytes_to_the_reply_ceiling() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let long = format!("rule long {}", "x".repeat(FILE_TOUCH_MAX_CHARS * 2));
+        seed_rule(&store, "rule:long", vec![0.1f32; 4], "src/one.rs", &long).await;
+        let default = touch(&store, &ledger, &["src/one.rs"], json!({})).await;
+        let huge = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"max_bytes": u64::MAX}),
+        )
+        .await;
+        assert_eq!(huge, default, "u64::MAX is clamped to the default ceiling");
+        let tiny = touch(&store, &ledger, &["src/one.rs"], json!({"max_bytes": 1})).await;
+        assert!(
+            tiny.to_string().len() < default.to_string().len(),
+            "a tiny budget shrinks the reply: {tiny}"
+        );
+    }
+
     /// For one file a file touch serves what the file-touch lookup on main
     /// served: memories_for_file with limit 5 and max_chars 6,500, whole or
     /// as pointers, with no AST neighborhood.

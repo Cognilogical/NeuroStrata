@@ -891,6 +891,30 @@ export declare const PREFETCH_MAX_CHARS = 6500;
  * so no file disappears silently.
  */
 export declare const LEGACY_FILE_TOUCH_MAX_FILES = 6;
+/** The session fields of a file-touch call; empty for a stateless one. */
+type TouchSession = {
+    session_id?: string;
+    agent_id?: string;
+};
+declare function boundedSessionKey(session: TouchSession): string;
+declare function giveBackKey(namespace: string, session: TouchSession): string;
+/** Adds `requests` to `map`'s list for `key`, once each, newest kept. */
+declare function appendBounded(map: Map<string, string[]>, key: string, requests: string[]): void;
+/** Test handle for the bounded give-back bookkeeping (F0377/F0382). */
+export declare const __giveBackTest: {
+    sessionKey: typeof boundedSessionKey;
+    giveBackKey: typeof giveBackKey;
+    appendBounded: typeof appendBounded;
+    failed: () => Map<string, string[]>;
+    max: number;
+};
+/** Key of one file-touch lookup pair (F0372). */
+declare function beforeHandledKey(namespace: string, path: string): string;
+/** Test handle for the file-touch pair bookkeeping. */
+export declare const __fileTouchDedupTest: {
+    key: typeof beforeHandledKey;
+    ttlMs: number;
+};
 export interface FileMemoryHit {
     id: string;
     valid_from: string;
