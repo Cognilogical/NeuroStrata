@@ -292,10 +292,7 @@ impl LexicalIndex {
             return;
         }
         let namespace = doc.namespace.clone();
-        self.namespaces
-            .entry(namespace)
-            .or_insert_with(NamespaceIndex::new)
-            .add(doc);
+        self.namespaces.entry(namespace).or_default().add(doc);
     }
 
     /// Insert or replace a document, returning whether it replaced one.
@@ -600,7 +597,7 @@ pub fn tokenize_whitespace(text: &str) -> Vec<String> {
 /// boundaries, lowercase, and strip punctuation from the edges.
 pub fn tokenize_code(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for segment in text.split(|c: char| matches!(c, '/' | '\\' | '.' | ':' | '_' | '-')) {
+    for segment in text.split(['/', '\\', '.', ':', '_', '-']) {
         let segment = segment.trim_matches(|c: char| !c.is_alphanumeric());
         if segment.is_empty() {
             continue;
@@ -679,8 +676,8 @@ fn retirement_visible(doc: &LexicalDoc, now: i64, as_of: Option<i64>) -> bool {
     // Tantivy index mirrors it with its `has_valid_to` field, so the query
     // filter and the per-hit veto cannot disagree and starve a page slot.
     match as_of {
-        None => doc.valid_to.map_or(true, |v| v > now),
-        Some(ts) => doc.valid_from.unwrap_or(0) <= ts && doc.valid_to.map_or(true, |v| ts < v),
+        None => doc.valid_to.is_none_or(|v| v > now),
+        Some(ts) => doc.valid_from.unwrap_or(0) <= ts && doc.valid_to.is_none_or(|v| ts < v),
     }
 }
 
