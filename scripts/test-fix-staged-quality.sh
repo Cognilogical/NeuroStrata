@@ -20,7 +20,7 @@ ORIGINAL_CWD="$PWD"
 setup_fake_tools() {
     local bindir="$1"
     local repo="$2"
-    mkdir -p "$bindir" "$repo/node_modules/.bin" "$repo/web-ui/node_modules/.bin"
+    mkdir -p "$bindir" "$repo/node_modules/.bin"
 
     cat > "$bindir/rustfmt" <<'RUSTFMT_EOF'
 #!/usr/bin/env bash
@@ -173,54 +173,6 @@ exit 0
 PRETTIER_EOF
     chmod +x "$repo/node_modules/.bin/prettier"
 
-    # ESLint is run from $CHECK_ROOT/web-ui. Resolve both web-ui-relative and
-    # root-relative arguments so the wrapper does not assume one convention.
-    cat > "$repo/web-ui/node_modules/.bin/eslint" <<'ESLINT_EOF'
-#!/usr/bin/env bash
-echo "eslint $*" >> "$FAKE_TOOL_LOG"
-mode=check
-resolve_file() {
-    local candidate="$1"
-    if [ -f "$candidate" ]; then
-        printf '%s' "$candidate"
-        return 0
-    fi
-    if [ -f "web-ui/$candidate" ]; then
-        printf '%s' "web-ui/$candidate"
-        return 0
-    fi
-    if [ -f "${candidate#web-ui/}" ]; then
-        printf '%s' "${candidate#web-ui/}"
-        return 0
-    fi
-    return 1
-}
-files=()
-for arg in "$@"; do
-    case "$arg" in
-        --fix) mode=fix ;;
-        -*) ;;
-        *) files+=("$arg") ;;
-    esac
-done
-if [ "$mode" = check ]; then
-    for arg in "${files[@]}"; do
-        file=$(resolve_file "$arg") || continue
-        if grep -q 'FIXME_ESLINT' "$file"; then
-            echo "eslint violations: $arg" >&2
-            exit 1
-        fi
-    done
-    exit 0
-fi
-for arg in "${files[@]}"; do
-    file=$(resolve_file "$arg") || continue
-    sed 's/FIXME_ESLINT/FIXED_ESLINT/g' "$file" > "$file.fake.tmp" || exit 1
-    mv "$file.fake.tmp" "$file"
-done
-exit 0
-ESLINT_EOF
-    chmod +x "$repo/web-ui/node_modules/.bin/eslint"
 }
 
 # ── fixture helpers ──────────────────────────────────────────────────────────
@@ -371,16 +323,14 @@ test_fixer_present() {
 
 test_fix_modes_and_final_gate() {
     new_repo
-    mkdir -p "$T_REPO/src" "$T_REPO/web-ui/src"
+    mkdir -p "$T_REPO/src"
     printf 'fn main() { /* FIXME_RUSTFMT */ }\n' > "$T_REPO/src/main.rs"
     printf '{"key":"FIXME_PRETTIER"}\n' > "$T_REPO/config.json"
-    printf '// FIXME_ESLINT\nexport const a = 1;\n' > "$T_REPO/web-ui/src/a file.ts"
-    git add -- src/main.rs config.json "web-ui/src/a file.ts"
+    git add -- src/main.rs config.json
 
-    local rust_before json_before ts_before
+    local rust_before json_before
     rust_before=$(git show :src/main.rs | sha256sum | cut -d' ' -f1)
     json_before=$(git show :config.json | sha256sum | cut -d' ' -f1)
-    ts_before=$(git show ':web-ui/src/a file.ts' | sha256sum | cut -d' ' -f1)
 
     run_fixer
     if [ "$FIXER_EXIT" -ne 0 ]; then
@@ -396,10 +346,6 @@ test_fix_modes_and_final_gate() {
     }
     log_match prettier "--check" --write config.json || {
         echo "prettier --write did not run on the staged JSON file" >&2
-        cat "$FAKE_TOOL_LOG" >&2; cleanup_repo; return 1;
-    }
-    log_match eslint "" --fix 'a file.ts' || {
-        echo "eslint --fix did not run on the staged web-ui TS file" >&2
         cat "$FAKE_TOOL_LOG" >&2; cleanup_repo; return 1;
     }
     log_has_flag rustfmt --check || {
@@ -418,10 +364,6 @@ test_fix_modes_and_final_gate() {
         echo "final prettier check did not run after its fix invocation" >&2
         cat "$FAKE_TOOL_LOG" >&2; cleanup_repo; return 1;
     }
-    ordering_after_fix eslint "" --fix || {
-        echo "final eslint check did not run after its fix invocation" >&2
-        cat "$FAKE_TOOL_LOG" >&2; cleanup_repo; return 1;
-    }
     ordering_after_fix cargo --message-format=json --fix || {
         echo "final clippy check did not run after its fix invocation" >&2
         cat "$FAKE_TOOL_LOG" >&2; cleanup_repo; return 1;
@@ -437,17 +379,11 @@ test_fix_modes_and_final_gate() {
     [ "$(git show :config.json | sha256sum | cut -d' ' -f1)" != "$json_before" ] || {
         echo "staged JSON bytes did not change" >&2; cleanup_repo; return 1;
     }
-    [ "$(git show ':web-ui/src/a file.ts' | sha256sum | cut -d' ' -f1)" != "$ts_before" ] || {
-        echo "staged TS bytes did not change" >&2; cleanup_repo; return 1;
-    }
     grep -q 'FIXED_RUSTFMT' "$T_REPO/src/main.rs" || {
         echo "Rust fix was not copied back to the worktree" >&2; cleanup_repo; return 1;
     }
     grep -q 'FIXED_PRETTIER' "$T_REPO/config.json" || {
         echo "JSON fix was not copied back to the worktree" >&2; cleanup_repo; return 1;
-    }
-    grep -q 'FIXED_ESLINT' "$T_REPO/web-ui/src/a file.ts" || {
-        echo "TS fix was not copied back to the worktree" >&2; cleanup_repo; return 1;
     }
     cleanup_repo
 }

@@ -1255,6 +1255,64 @@ test('OpenCode V2 context projects tier 0 into system and tier 2 into message ta
   }
 })
 
+test('OpenCode host lookup maps a child that started before the stream', async () => {
+  const root = canonicalTempDir('ns-opencode-host-parent-')
+  try {
+    writeMarker(root, 'gc-opencode-host-parent')
+    mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+    const path = join(root, '.NeuroStrata', 'active_session.json')
+    writeFileSync(
+      path,
+      JSON.stringify({
+        namespace: 'HostLookupNs',
+        session_id: 'ses-parent',
+        task_id: 'task-parent',
+        status: 'in_progress',
+        golden_rules: ['always claim first']
+      })
+    )
+    resetClientForTesting()
+    const asked = []
+    const sessionHooks = new Map()
+    await plugin.initialize({
+      location: { directory: root, project: { root, canonical: root } },
+      session: {
+        hook: (name, fn) => sessionHooks.set(name, fn),
+        get: async ({ sessionID }) => {
+          asked.push(sessionID)
+          return sessionID === 'ses-child'
+            ? { id: sessionID, parentID: 'ses-parent' }
+            : { id: sessionID }
+        }
+      },
+      tool: { hook() {} },
+      config: {
+        namespace: 'HostLookupNs',
+        endpoint: 'http://127.0.0.1:1/mcp',
+        requestTimeoutMs: 50,
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+    })
+    const event = {
+      sessionID: 'ses-child',
+      system: [],
+      messages: [{ role: 'user', content: 'hello' }]
+    }
+    await sessionHooks.get('context')(event)
+    const saved = JSON.parse(readFileSync(path, 'utf8'))
+    assert.equal(saved.session_parents['ses-child'], 'ses-parent')
+    assert.equal(saved.working_set, undefined)
+    assert.equal(saved.child_working_sets['ses-child'].session_id, 'ses-child')
+    assert.ok(asked.includes('ses-child'), asked.join(','))
+    assert.ok(asked.includes('ses-parent'), asked.join(','))
+    assert.match(event.system[0].text, /always claim first/)
+    assert.match(event.messages[1].content, /task-parent/)
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 // ── Session lifecycle reports (session ownership plan 4) ────────────────
 async function lifecycleDaemon() {
   const reports = []
