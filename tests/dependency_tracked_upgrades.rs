@@ -10,7 +10,7 @@ const OXIRI_VERSION: &str = "0.2.11";
 const BASE_IMAGE: &str = "ubuntu:24.04";
 const ICU_PACKAGE: &str = "libicu74";
 const TYPESCRIPT_PIN: &str = "~6.0.3";
-const KNOWN_MANIFESTS: [&str; 8] = [
+const KNOWN_MANIFESTS: [&str; 7] = [
     "plugins/core/package.json",
     "plugins/claude/package.json",
     "plugins/codex/package.json",
@@ -18,7 +18,6 @@ const KNOWN_MANIFESTS: [&str; 8] = [
     "plugins/opencode/package.json",
     "plugins/github-cli/package.json",
     "plugins/openclaw/package.json",
-    "web-ui/package.json",
 ];
 
 struct TrackedAction {
@@ -894,7 +893,10 @@ fn tracked_upgrades_decision_record_names_all_four() {
         (
             "TypeScript",
             vec![
-                format!("`{TYPESCRIPT_PIN}` in all 8 manifests"),
+                format!(
+                    "`{TYPESCRIPT_PIN}` in all {} manifests",
+                    KNOWN_MANIFESTS.len()
+                ),
                 "**Deferred** to TypeScript 7.1".to_owned(),
             ],
         ),
@@ -1123,20 +1125,20 @@ fn dockerfile_base_has_no_ci_consumer() {
 }
 
 #[test]
-fn typescript_pins_are_6_0_3_across_plugins_and_web_ui() {
+fn typescript_pins_are_6_0_3_across_plugins() {
     const PIN: &str = TYPESCRIPT_PIN;
 
     let committed = committed_files();
     for manifest in KNOWN_MANIFESTS {
         assert!(
             committed.iter().any(|path| path == manifest),
-            "known TypeScript manifest {manifest} is missing from HEAD; #339 pins all eight manifests to {PIN}"
+            "known TypeScript manifest {manifest} is missing from HEAD; #339 pins all seven manifests to {PIN}"
         );
     }
     let manifests = discover_manifests(&committed);
     assert!(
         manifest_count_matches_record(&manifests),
-        "found {} manifests but the decision record pins TypeScript in all 8; a new plugin manifest must update the record and gate together",
+        "found {} manifests but the decision record pins TypeScript in all 7; a new plugin manifest must update the record and gate together",
         manifests.len()
     );
 
@@ -1148,12 +1150,12 @@ fn typescript_pins_are_6_0_3_across_plugins_and_web_ui() {
         let declarations = typescript_declarations(&document);
         assert!(
             !declarations.is_empty(),
-            "{manifest} has no typescript dependency; #339 pins every plugin and web-ui manifest to {PIN}"
+            "{manifest} has no typescript dependency; #339 pins every plugin manifest to {PIN}"
         );
         for typescript in declarations {
             assert_eq!(
                 typescript, PIN,
-                "{manifest} pins TypeScript {typescript:?}; #339 requires {PIN} across every plugin and web-ui manifest"
+                "{manifest} pins TypeScript {typescript:?}; #339 requires {PIN} across every plugin manifest"
             );
             let parsed = Version::parse(typescript.trim().trim_start_matches('~'));
             assert_ne!(
@@ -1605,12 +1607,11 @@ fn extra_manifest_breaks_the_recorded_count() {
     ] {
         committed.push(format!("plugins/{name}/package.json"));
     }
-    committed.push("web-ui/package.json".to_owned());
     let manifests = discover_manifests(&committed);
-    assert_eq!(manifests.len(), 9);
+    assert_eq!(manifests.len(), 8);
     assert!(
         !manifest_count_matches_record(&manifests),
-        "a ninth plugin manifest must fail the 'all 8 manifests' claim in the decision record"
+        "a ninth plugin manifest must fail the 'all 7 manifests' claim in the decision record"
     );
 }
 

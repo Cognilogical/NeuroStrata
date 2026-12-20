@@ -167,7 +167,7 @@ Implementation note (registry lookup contracts): catalog/index authority accepts
 
 `POST /cli/root` is how `hooks install` and `root set` set a namespace's cached root through a running daemon (`{"op": "cache_root", "namespace", "root"}`). The `root` is a caller path: it must resolve inside the daemon startup root or an `allowed_external_dirs` entry (refused with `403` otherwise, the same rule as `/ingest`), and it must hold a project marker for the namespace. The route only writes the registry row.
 
-All endpoints are served by the **neurostrata-mcp daemon** on `127.0.0.1:34343`. Tauri acts as a lightweight HTTP client; Cursor MCP integration proxies stdio JSON-RPC requests.
+All endpoints are served by the **neurostrata-mcp daemon** on `127.0.0.1:34343`. Cursor MCP integration proxies stdio JSON-RPC requests.
 
 When `store.max_db_bytes` (or `NEUROSTRATA_MAX_DB_BYTES`) is set, a write that would carry the store past the cap is refused before it reaches the engine. The tool call fails with `ERROR [STORE_FULL]` naming the current size and the cap, and the store's contents are unchanged; the daemon-memory advisory points buffer-pool failures at `NEUROSTRATA_BUFFER_POOL_BYTES` / `store.buffer_pool_bytes`. The only supported remedies are raising `store.max_db_bytes` (or `NEUROSTRATA_MAX_DB_BYTES`) and restarting, or deleting one specific known-hallucination id with `neurostrata-mcp delete`; bulk deletion and removing the store are not supported. An over-cap store still opens so it can be read and its cap raised.
 

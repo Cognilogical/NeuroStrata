@@ -81,22 +81,13 @@ exit 0
 PRETTIER_EOF
     chmod +x "$bindir/prettier"
 
-    cat > "$bindir/eslint" <<'ESLINT_EOF'
-#!/usr/bin/env bash
-echo "eslint $*" >> "$FAKE_TOOL_LOG"
-exit 0
-ESLINT_EOF
-    chmod +x "$bindir/eslint"
-
-    # Local-only Prettier/ESLint resolution: the quality script resolves
-    # node_modules/.bin/prettier (repo root) and web-ui/node_modules/.bin/eslint
-    # relative to the repo.  bindir is always $tmpdir/bin, so repo is $tmpdir/repo.
-    # Derive repo dir from bindir (always $tmpdir/repo when bindir is $tmpdir/bin).
+    # Local-only Prettier resolution: the quality script resolves
+    # node_modules/.bin/prettier relative to the repo.  bindir is always
+    # $tmpdir/bin, so repo is $tmpdir/repo.
     local repo_dir
     repo_dir="$(dirname "$bindir")/repo"
-    mkdir -p "$repo_dir/node_modules/.bin" "$repo_dir/web-ui/node_modules/.bin"
+    mkdir -p "$repo_dir/node_modules/.bin"
     cp "$bindir/prettier" "$repo_dir/node_modules/.bin/prettier"
-    cp "$bindir/eslint" "$repo_dir/web-ui/node_modules/.bin/eslint"
 }
 
 # Test helper: run script in temp repo
@@ -570,98 +561,6 @@ P_EOF
     grep -q "required tool 'prettier' not found" "$tmpdir/out.log" || { echo "Missing prettier setup diagnostic" >&2; cat "$tmpdir/out.log" >&2; return 1; }
     grep -Fxq "  npm ci" "$tmpdir/out.log" || { echo "Setup hint must be exactly 'npm ci'" >&2; cat "$tmpdir/out.log" >&2; return 1; }
     ! grep -q "PATH_PRETTIER_EXECUTED" "$FAKE_TOOL_LOG" 2>/dev/null || { echo "PATH prettier executed despite local-only requirement" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
-
-    cd - >/dev/null
-    rm -rf "$tmpdir"
-    return 0
-}
-
-# Test 13: PATH eslint exists but local web-ui/node_modules/.bin/eslint absent -> fail with npm --prefix web-ui ci
-test_local_eslint_mandatory() {
-    local tmpdir
-    tmpdir=$(mktemp -d)
-    local repo="$tmpdir/repo"
-    local bindir="$tmpdir/bin"
-    export FAKE_TOOL_LOG="$tmpdir/tool.log"
-
-    mkdir -p "$bindir"
-    cat > "$bindir/eslint" <<'E_EOF'
-#!/usr/bin/env bash
-echo "PATH_ESLINT_EXECUTED $*" >> "$FAKE_TOOL_LOG"
-exit 0
-E_EOF
-    chmod +x "$bindir/eslint"
-    # local prettier present so prettier check does not mask the eslint check
-    mkdir -p "$repo/node_modules/.bin"
-    cat > "$repo/node_modules/.bin/prettier" <<'P_EOF'
-#!/usr/bin/env bash
-echo "prettier $*" >> "$FAKE_TOOL_LOG"
-exit 0
-P_EOF
-    chmod +x "$repo/node_modules/.bin/prettier"
-
-    mkdir -p "$repo/web-ui"
-    echo 'const x = 1;' > "$repo/web-ui/foo.ts"
-    cd "$repo"
-    git init -q
-    git config user.email "test@test.com"
-    git config user.name "Test"
-    git add web-ui/foo.ts
-
-    PATH="$bindir:$PATH" bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1
-    local exit_code=$?
-
-    [ $exit_code -ne 0 ] || { echo "Expected nonzero exit when local eslint missing" >&2; cat "$tmpdir/out.log" >&2; return 1; }
-    grep -q "required tool 'eslint' not found" "$tmpdir/out.log" || { echo "Missing eslint setup diagnostic" >&2; cat "$tmpdir/out.log" >&2; return 1; }
-    grep -Fxq "  npm --prefix web-ui ci" "$tmpdir/out.log" || { echo "Setup hint must be exactly 'npm --prefix web-ui ci'" >&2; cat "$tmpdir/out.log" >&2; return 1; }
-    ! grep -q "PATH_ESLINT_EXECUTED" "$FAKE_TOOL_LOG" 2>/dev/null || { echo "PATH eslint executed despite local-only requirement" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
-
-    cd - >/dev/null
-    rm -rf "$tmpdir"
-    return 0
-}
-
-# Test 14: local ESLint runs from $ROOT/web-ui with web-ui-relative args (space-safe, one arg); non-web-ui excluded
-test_eslint_cwd_and_args() {
-    local tmpdir
-    tmpdir=$(mktemp -d)
-    local repo="$tmpdir/repo"
-    local bindir="$tmpdir/bin"
-    export FAKE_TOOL_LOG="$tmpdir/tool.log"
-    export ESLINT_LOG="$tmpdir/eslint.log"
-
-    mkdir -p "$bindir"
-    mkdir -p "$repo/node_modules/.bin" "$repo/web-ui/node_modules/.bin" "$repo/web-ui/src" "$repo/src"
-    cat > "$repo/node_modules/.bin/prettier" <<'P_EOF'
-#!/usr/bin/env bash
-echo "prettier $*" >> "$FAKE_TOOL_LOG"
-exit 0
-P_EOF
-    chmod +x "$repo/node_modules/.bin/prettier"
-
-    cat > "$repo/web-ui/node_modules/.bin/eslint" <<'E_EOF'
-#!/usr/bin/env bash
-pwd >> "$ESLINT_LOG"
-for a in "$@"; do echo "ARG:$a" >> "$ESLINT_LOG"; done
-exit 0
-E_EOF
-    chmod +x "$repo/web-ui/node_modules/.bin/eslint"
-
-    echo 'export const a = 1;' > "$repo/web-ui/src/a file.ts"
-    echo 'const b = 1;' > "$repo/src/b.js"
-    cd "$repo"
-    git init -q
-    git config user.email "test@test.com"
-    git config user.name "Test"
-    git add "web-ui/src/a file.ts" "src/b.js"
-
-    PATH="$bindir:$PATH" bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1
-    local exit_code=$?
-    [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; return 1; }
-    grep -Eq '/tree/web-ui$' "$ESLINT_LOG" || { echo "ESLint cwd was not the staged snapshot web-ui" >&2; cat "$ESLINT_LOG" >&2; return 1; }
-    grep -Fxq "ARG:src/a file.ts" "$ESLINT_LOG" || { echo "ESLint did not receive web-ui-relative 'src/a file.ts' as one arg" >&2; cat "$ESLINT_LOG" >&2; return 1; }
-    ! grep -q "ARG:src/b.js" "$ESLINT_LOG" || { echo "ESLint received non-web-ui src/b.js" >&2; cat "$ESLINT_LOG" >&2; return 1; }
-    ! grep -q "ARG:web-ui/src/a file.ts" "$ESLINT_LOG" || { echo "ESLint received non-relative web-ui/ prefix" >&2; cat "$ESLINT_LOG" >&2; return 1; }
 
     cd - >/dev/null
     rm -rf "$tmpdir"
@@ -2271,8 +2170,6 @@ run_test "Clippy skipped without Rust/Cargo files" test_clippy_skipped_without_r
 run_test "Clippy runs for staged Cargo.toml" test_clippy_runs_for_cargo_manifest
 run_test "Cargo exit 1 with no stdout is fatal" test_cargo_exit1_no_stdout
 run_test "Local Prettier mandatory over PATH" test_local_prettier_mandatory
-run_test "Local ESLint mandatory over PATH" test_local_eslint_mandatory
-run_test "ESLint cwd and web-ui-relative args" test_eslint_cwd_and_args
 run_test "Pre-commit delegation quality failure nonzero, ledger unchanged" test_pre_commit_hook_delegation_quality_failure_propagates_nonzero_ledger_unchanged
 run_test "Pre-commit delegation quality success preserves ledger" test_pre_commit_hook_delegation_quality_success_preserves_ledger
 run_test "Pre-commit delegation absent quality script no fabrication" test_pre_commit_hook_delegation_absent_quality_script
