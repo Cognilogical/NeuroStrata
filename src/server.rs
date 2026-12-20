@@ -241,8 +241,9 @@ pub async fn process_mcp_request_with_watch_and_principal(
 // Compatibility wrapper retained for existing callers and tests; callers that
 // carry a watch service go through `process_mcp_request_with_watch_and_principal`,
 // which the daemon calls to pass its watch service and the authenticated
-// principal.
-#[allow(dead_code)]
+// principal. Test-only: every caller lives in a `#[cfg(test)]` module, and the
+// wrapper's fresh ledger would be wrong for any real caller (F0387).
+#[cfg(test)]
 pub async fn process_mcp_request(
     request: JsonRpcRequest,
     emb: Arc<dyn Embedder>,
@@ -3450,6 +3451,16 @@ async fn file_touch_plan(
     let scope = text_arg("session_id")
         .filter(|_| !stateless)
         .map(|session_id| SessionScope::new(namespace, session_id, text_arg("agent_id")));
+    let has_give_back =
+        arguments.get("forget_request").is_some() || arguments.get("settled").is_some();
+    let has_files = arguments
+        .get("files")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        });
     let mut epoch = None;
     if let Some(scope) = &scope {
         // One request, or several: give-backs that failed earlier are
@@ -3483,8 +3494,12 @@ async fn file_touch_plan(
         }
         // A new epoch begins with the session's lifecycle report
         // (POST /session/event); here the epoch is kept, or a session's
-        // first one opened.
-        epoch = Some(delivered.begin_epoch(scope, EpochStart::Resume));
+        // first one opened. A call with nothing to look up and nothing to
+        // give back records nothing, so it must not open (and LRU-evict)
+        // a scope either (F0386).
+        if has_files || has_give_back {
+            epoch = Some(delivered.begin_epoch(scope, EpochStart::Resume));
+        }
     }
     // A pending touch holds its memories back from other touches; without a
     // request id nothing could ever settle or give it back, so it would
@@ -3492,16 +3507,6 @@ async fn file_touch_plan(
     // would actually record: no scope records nothing (stateless included),
     // and a control-only give-back call (settle/forget only, no file lookup
     // that could record new keys) is honored as a give-back (#716 P2-1, #746).
-    let has_give_back =
-        arguments.get("forget_request").is_some() || arguments.get("settled").is_some();
-    let has_files = arguments
-        .get("files")
-        .and_then(Value::as_array)
-        .is_some_and(|items| {
-            items
-                .iter()
-                .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
-        });
     let control_only_give_back = has_give_back && !has_files;
     if pending && request.is_none() && scope.is_some() && !control_only_give_back {
         return refuse(
@@ -35232,6 +35237,25 @@ mod context_plan_tests {
         );
         assert_ids(&reply, "memories", &["rule:a"]);
         assert!(reply.get("not_looked_up").is_none(), "{reply}");
+    }
+
+    /// F0386: a touch with nothing to look up and nothing to give back opens
+    /// no scope, so it cannot evict another session's delivery memory.
+    #[tokio::test]
+    async fn an_empty_touch_does_not_open_or_evict_a_scope() {
+        let (_tmp, store, _) = touch_fixture().await;
+        let ledger = crate::context::delivered::DeliveredLedger::new(1);
+        let held = touch_scope("held");
+        let epoch = ledger.begin_epoch(&held, EpochStart::Resume);
+        let key = crate::context::delivered::delivery_key("rule:a", "rule a");
+        ledger.record(&held, Some(epoch), None, false, std::slice::from_ref(&key));
+        assert!(ledger.suppresses_delivery(&held, &key), "precondition");
+        let reply = touch(&store, &ledger, &[], json!({"session_id": "empty"})).await;
+        assert_eq!(reply["files"].as_array().map(Vec::len), Some(0), "{reply}");
+        assert!(
+            ledger.suppresses_delivery(&held, &key),
+            "an empty touch must not evict another session's scope"
+        );
     }
 
     /// Slash spellings fold and `..` stays honest on every host.
