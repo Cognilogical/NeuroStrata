@@ -26028,18 +26028,17 @@ exit 0
         let after_action = stored_task(&store, &id).await;
         assert_eq!(after_action["status"], "blocked");
         assert_eq!(after_action["claim"]["ended"]["reason"], "released");
-        // Undo is a status-changing new step; claim released by action must not be resurrected.
+        // Undo is a status-changing new step; claim released by action must not be
+        // resurrected. blocked -> in_progress is not a legal inverse, so the undo
+        // is refused and nothing is written.
         let undo = run_action(&store, json!({"namespace":"MyProj","action":"revert","receipt_id":receipt,"session_id":"ses_b"})).await;
+        assert_eq!(undo["ok"], false, "{undo}");
         let after = stored_task(&store, &id).await;
+        assert_eq!(after, after_action, "refused undo writes nothing: {after}");
         assert_eq!(
             after["claim"]["ended"]["reason"], "released",
             "claim not resurrected: {after}"
         );
-        if undo["ok"] == true {
-            assert_ne!(after["status"], "blocked");
-        } else {
-            assert_eq!(after["status"], "blocked");
-        }
 
         // Successful status-changing undo on unclaimed task by any session; no claim restored.
         let id2 = create_task(&store, "MyProj", "plain work", 2).await;
@@ -26073,6 +26072,52 @@ exit 0
             holder4.is_none() || holder4.unwrap().is_null(),
             "no old claim restored: {after4}"
         );
+    }
+
+    /// A status-changing undo is a new step under the same holder rule as
+    /// `neurostrata_task_update`: another session's live claim refuses it and
+    /// leaves the row, claim and heartbeat untouched; the holder's undo then
+    /// goes through without restoring the old claim.
+    #[tokio::test]
+    async fn task_action_undo_status_change_refused_under_another_sessions_live_claim() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        // An open task that still holds a live claim is the discriminating
+        // state (#678): the claim, not the status, decides who may act.
+        edit_task(&store, &id, |t| {
+            t["status"] = json!("open");
+            t["updated_at"] = json!(chrono::Utc::now().to_rfc3339());
+        })
+        .await;
+        let start = run_action(&store, json!({"namespace":"MyProj","action":"apply","slug":"start","params":{"task_id":id},"session_id":"ses_a"})).await;
+        assert_eq!(start["ok"], true, "{start}");
+        let receipt = start["applied"]["receipt_id"].as_str().unwrap().to_string();
+        let held = stored_task(&store, &id).await;
+        assert_eq!(held["status"], "in_progress", "{held}");
+        let view = crate::task::claim::view_of(Some(&held), chrono::Utc::now().timestamp());
+        assert_eq!(view["live"], true, "{view}");
+
+        let refused = run_action(&store, json!({"namespace":"MyProj","action":"revert","receipt_id":receipt,"session_id":"ses_b"})).await;
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(
+            refused["error"], "action submission rejected (1 failures)",
+            "{refused}"
+        );
+        assert_eq!(
+            stored_task(&store, &id).await,
+            held,
+            "a refused undo writes nothing and restores no old claim/heartbeat"
+        );
+
+        let undo = run_action(&store, json!({"namespace":"MyProj","action":"revert","receipt_id":receipt,"session_id":"ses_a"})).await;
+        assert_eq!(undo["ok"], true, "{undo}");
+        let after = stored_task(&store, &id).await;
+        assert_eq!(after["status"], "open", "{after}");
+        let view = crate::task::claim::view_of(Some(&after), chrono::Utc::now().timestamp());
+        assert_eq!(view["live"], false, "no old claim restored: {view}");
+        assert_eq!(after["claim"]["ended"]["reason"], "released", "{after}");
     }
 
     #[tokio::test]
