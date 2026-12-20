@@ -280,15 +280,11 @@ jobs:
         shell: bash
         run: cargo nextest run --locked -p neurostrata-mcp --partition slice:${{ matrix.shard }}/4 --test-threads=1
 
-      # nextest does not run doctests, so the first shard covers them.
-      - name: Test doctests
-        if: matrix.shard == 1
-        shell: bash
-        run: cargo test --locked --doc -- --test-threads=1
-
       # The wasm crate is path-locked to the same workspace but builds its own
       # dep set (wasm-bindgen, tracing); run its unit tests explicitly so a
       # broken --locked resolution or a wasm-only test regression fails CI.
+      # The root package is binary-only (no library target), so it has no
+      # doctest target; the wasm package's doc tests run with its suite.
       - name: Test wasm crate
         if: matrix.shard == 1
         shell: bash
