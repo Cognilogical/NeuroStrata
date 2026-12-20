@@ -562,11 +562,12 @@ pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelCla
         .as_deref()
         .and_then(|t| age_of_timestamp(t, now))
     {
-        // A future stamp reads as age zero for liveness, not as a negative
-        // age that stays under the stale bound forever (above this bound's
-        // worth of future skew it would strand the claim). The holder's
-        // next call repairs the stamp to the daemon clock ([`seen_at_due`]),
-        // after which this clamp ages normally and the claim can go stale.
+        // A future stamp (negative age) is clamped to zero for liveness, so it
+        // reads as Live. That would strand the claim if left unrepaired;
+        // [`seen_at_due`] treats a negative age as due so the holder's next call
+        // rewrites the stamp to the daemon clock, after which the stamp ages
+        // normally and can go stale. The effective bound is therefore
+        // STALE_AFTER_SECS from the repair point (not from the future stamp).
         Some(a) if a.max(0) <= STALE_AFTER_SECS => KernelClaimState::Live,
         _ => KernelClaimState::Stale,
     }
@@ -702,12 +703,15 @@ pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -
         .map(|a| format!(", agent '{a}'"))
         .unwrap_or_default();
     // Only a claim object is checked, and [`state`] calls one live only by a
-    // readable `seen_at`, so this age is the one liveness used.
+    // readable `seen_at`, so this age is the one liveness used. Clamp: a
+    // future-dated stamp is negative in raw seconds but reads as age zero for
+    // liveness (state() clamps); the refusal must not print "last seen -60s ago".
     let seen = c
         .seen_at
         .as_deref()
         .and_then(|t| age_of_timestamp(t, now))
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(0);
     Some(format!(
         "is held by the current holder{} (last seen {}s ago): only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale ({} minutes without a call from its holder) and claim it, or, only if the owner says that session is gone, claim it with takeover: true, a reason, and the holder_session_id supplied by the owner (not disclosed here).",
         agent,
@@ -1116,6 +1120,24 @@ mod tests {
         );
     }
 
+    /// F0362: touch() must not rewrite claimed_at.
+    #[test]
+    fn touch_does_not_rewrite_claimed_at() {
+        let mut task = serde_json::Map::new();
+        task.insert("status".into(), json!("in_progress"));
+        task.insert("updated_at".into(), json!(ts(10)));
+        let mut c = claim(10);
+        let claimed_at = ts(5000);
+        c.holder = holder("ses_A");
+        c.claimed_at = Some(claimed_at.clone());
+        c.seen_at = Some(ts(2000));
+        write_claim(&mut task, &c, Some("ses_A"));
+        assert!(touch(&mut task, "ses_A", NOW, "2026-11-24T11:00:00Z"));
+        let after = read_claim(&Value::Object(task)).expect("claim");
+        assert_eq!(after.claimed_at.as_deref(), Some(claimed_at.as_str()));
+        assert_eq!(after.seen_at.as_deref(), Some("2026-11-24T11:00:00Z"));
+    }
+
     #[test]
     fn seen_at_due_repairs_a_future_stamp_and_renews_an_aged_one() {
         assert!(
@@ -1130,6 +1152,55 @@ mod tests {
         let mut missing = claim(10);
         missing.seen_at = None;
         assert!(seen_at_due(&missing, NOW), "a missing seen_at renews");
+        assert_eq!(
+            state(&missing, Some(NOW - 10), NOW),
+            KernelClaimState::Stale,
+            "missing seen_at is stale via the liveness path (not just the boolean helper)"
+        );
+    }
+
+    /// F0362: a future-dated seen_at must not print a negative age.
+    #[test]
+    fn refuse_non_holder_clamps_a_future_seen_age() {
+        let mut task = serde_json::Map::new();
+        task.insert("status".into(), json!("in_progress"));
+        task.insert("updated_at".into(), json!(ts(10)));
+        let mut c = claim(-60);
+        c.holder = holder("A");
+        write_claim(&mut task, &c, Some("A"));
+        let msg = refuse_non_holder(&Value::Object(task), Some("B"), NOW)
+            .expect("other session must be refused");
+        assert!(msg.contains("last seen 0s ago"), "{msg}");
+        assert!(!msg.contains("last seen -"), "{msg}");
+    }
+
+    /// F0360: boundary and malformed-seen_at pins for seen_at_due.
+    #[test]
+    fn seen_at_due_boundary_and_malformed() {
+        assert!(
+            seen_at_due(&claim(SEEN_AT_REFRESH_SECS), NOW),
+            "age == SEEN_AT_REFRESH_SECS is due (exclusive upper bound)"
+        );
+        let mut bad = claim(10);
+        bad.seen_at = Some("not-a-timestamp".into());
+        assert!(seen_at_due(&bad, NOW), "malformed seen_at is due");
+    }
+
+    /// F0360: state() + touch() composition repairs a future-stamped claim.
+    #[test]
+    fn touch_repairs_future_stamp_and_keeps_state_live() {
+        let mut c = claim(-60);
+        c.holder = holder("A");
+        let mut task = serde_json::Map::new();
+        write_claim(&mut task, &c, Some("A"));
+        assert!(seen_at_due(&c, NOW));
+        assert_eq!(state(&c, None, NOW), KernelClaimState::Live);
+        let changed = touch(&mut task, "A", NOW, &ts(0));
+        assert!(changed, "future stamp should be repaired");
+        let repaired = read_claim(&Value::Object(task)).expect("claim");
+        assert_eq!(repaired.seen_at.as_deref(), Some(ts(0).as_str()));
+        assert!(!seen_at_due(&repaired, NOW));
+        assert_eq!(state(&repaired, None, NOW), KernelClaimState::Live);
     }
 
     /// A claim object is authoritative even when its holder id is empty: the
