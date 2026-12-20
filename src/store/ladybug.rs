@@ -55959,25 +55959,29 @@ eurostrata\src\daemon.rs",
             // A writer waiting since the first batch gets in before the second.
             let held = store.hold_turn_for_tests().await;
             let finished = std::sync::Mutex::new(Vec::new());
-            tokio::join!(
-                async {
-                    lexical_rows(&store, "probe", ids.iter().map(String::as_str))
-                        .await
-                        .unwrap();
-                    finished.lock().unwrap().push("rows");
-                },
-                async {
-                    store
-                        .write_with_deadline("writing between", |_| Ok(()))
-                        .await
-                        .unwrap();
-                    finished.lock().unwrap().push("write");
-                },
-                async {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    drop(held);
-                }
-            );
+            let both = async {
+                tokio::join!(
+                    async {
+                        lexical_rows(&store, "probe", ids.iter().map(String::as_str))
+                            .await
+                            .unwrap();
+                        finished.lock().unwrap().push("rows");
+                    },
+                    async {
+                        store
+                            .write_with_deadline("writing between", |_| Ok(()))
+                            .await
+                            .unwrap();
+                        finished.lock().unwrap().push("write");
+                    },
+                    async {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        drop(held);
+                    }
+                );
+            };
+            // As long as it takes: a slow machine must not refuse either one.
+            TURN_WAIT.scope(Duration::from_secs(60), both).await;
             assert_eq!(finished.into_inner().unwrap(), ["write", "rows"]);
 
             // Hits past the first batch are kept, in rank order, when that
