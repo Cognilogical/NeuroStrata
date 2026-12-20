@@ -25008,7 +25008,8 @@ exit 0
         let store = store_with_namespace("MyProj").await;
         let reader = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
         let a = create_related_task(&store, "a", json!({ "labels": ["y"] })).await;
-        let base = chrono::Utc::now() - chrono::Duration::days(1);
+        let now = chrono::Utc::now() - chrono::Duration::days(1);
+        let base = chrono::DateTime::from_timestamp(now.timestamp(), 0).unwrap();
         let at = |millis: i64| {
             (base + chrono::Duration::milliseconds(millis))
                 .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
