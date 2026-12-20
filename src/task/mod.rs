@@ -1000,6 +1000,38 @@ mod session_start_section_tests {
         assert_eq!(last, &golden_rules_dropped_notice(dropped));
     }
 
+    /// F4/F0225: the delivered and dropped counts are asserted from a
+    /// fixture-side model, not read back off the SUT's own output. The model,
+    /// from the constants alone: the handoff is capped at 1024 bytes (1025
+    /// with its newline), leaving 3071 of 4096. The 40-rule notice is 53
+    /// bytes (+1 newline), so packing gets 3017. A whole 200-word rule line
+    /// is "[rule] rN: " + 1000 = 1011 bytes, so r0 and r1 fit whole (2024); a
+    /// shortened rule is the same prefix + 200 chars + "..." = 214 bytes, so
+    /// r2..r5 fit (856 more, 2884 total) and r6..r39 (34 rules) do not fit in
+    /// the remaining 133. The notice then fits (2884 + 1025 + 53 < 4096).
+    /// Any shared formatting bug that changed a count would break this.
+    #[test]
+    fn session_start_sections_pins_the_independently_expected_counts() {
+        let note = "n".repeat(SESSION_START_HANDOFF_MAX_BYTES * 2);
+        let rules: Vec<SearchResult> = (0..40)
+            .map(|i| rule(&format!("r{i}"), &"word ".repeat(200)))
+            .collect();
+        let (handoff, golden) = session_start_sections(Some(&note), &rules);
+        assert_eq!(handoff.unwrap().len(), SESSION_START_HANDOFF_MAX_BYTES);
+        assert_eq!(golden.len(), 7, "{golden:?}");
+        let whole = |i: usize| format!("[rule] r{i}: {}", "word ".repeat(200));
+        let shortened = |i: usize| format!("[rule] r{i}: {}...", "word ".repeat(40));
+        assert_eq!(golden[0], whole(0));
+        assert_eq!(golden[1], whole(1));
+        for (slot, i) in (2..6).enumerate() {
+            assert_eq!(golden[2 + slot], shortened(i), "rule {i}");
+        }
+        assert_eq!(
+            golden[6],
+            "(+34 more Golden Rules: call neurostrata_get_snapshot)"
+        );
+    }
+
     #[test]
     fn format_golden_rules_section_reports_rules_left_out() {
         let rules = [rule("a", &"x".repeat(3850)), rule("b", &"y".repeat(2000))];

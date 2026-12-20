@@ -14488,6 +14488,67 @@ describe('PR #435 regression tests', () => {
     }
   })
 
+  it('a preserved boundary reports nothing changed and keeps both injection marks (F0472/F0513)', async () => {
+    const root = canonicalTempDir('ns-core-ws-preserve-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope, { turn_seq: 0 }))
+      // An ordinary boundary establishes a turn and a delivered frame.
+      const first = await runWorkingSetTurnBoundary(scope, 'ev-1', 'turn-1')
+      assert.equal(first.changed, true)
+      const before = await loadWorkingSet(scope)
+      assert.notEqual(before.frame_fingerprint, '')
+      // A new turn at a Stop-like boundary with preserve: the render differs
+      // (turn counter, TTL), but both marks stay as they were and nothing is
+      // reported as sent, so the next call still re-delivers the frame.
+      const preserved = await runWorkingSetTurnBoundary(
+        scope,
+        'ev-2',
+        'turn-2',
+        true
+      )
+      assert.equal(
+        preserved.changed,
+        false,
+        'a preserved boundary marks nothing sent'
+      )
+      const after = await loadWorkingSet(scope)
+      assert.equal(after.frame_fingerprint, before.frame_fingerprint)
+      assert.equal(
+        after.last_injected_fingerprint,
+        before.last_injected_fingerprint
+      )
+      assert.equal(after.turn_seq, 2, 'the turn still advances')
+      // The duplicate-event exit: same event id, no advance, nothing sent.
+      const duplicate = await runWorkingSetTurnBoundary(
+        scope,
+        'ev-2',
+        'turn-3',
+        true
+      )
+      assert.equal(duplicate.duplicateEvent, true)
+      assert.equal(duplicate.changed, false)
+      // The not-a-new-turn exit: a fresh event id under the same turn id.
+      const sameTurn = await runWorkingSetTurnBoundary(
+        scope,
+        'ev-3',
+        'turn-2',
+        true
+      )
+      assert.equal(sameTurn.duplicateEvent, undefined)
+      assert.equal(sameTurn.changed, false)
+      const finalState = await loadWorkingSet(scope)
+      assert.equal(finalState.turn_seq, 2, 'neither exit advances the turn')
+      assert.equal(
+        finalState.frame_fingerprint,
+        before.frame_fingerprint,
+        'preservation survives both exits'
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('anchors the synthetic fallback marker to its segment', async () => {
     const root = canonicalTempDir('ns-core-ws-fallback-')
     try {
@@ -14697,13 +14758,13 @@ describe('PR #435 regression tests', () => {
       const injected = session.working_set.last_injected_fingerprint
       assert.equal(typeof injected, 'string')
       assert.notEqual(injected, '')
-      // Simulate a preserved/stale frame_fingerprint while keeping the actual
-      // frame content identical to the one that produced `injected`.
-      // Tool cycles do not update frame_fingerprint, so it stays at the zero
-      // default while last_injected_fingerprint is set. Rewind rule_window_seq
-      // so the next no-op tool cycle (which increments it once for
-      // advanceTurn:false) lands on the same value and produces the same
-      // finalized fingerprint.
+      // Simulate a divergent state: a preserved Stop boundary restores the
+      // pre-boundary marks, and another writer can leave frame_fingerprint
+      // out of step with the frame last_injected_fingerprint was taken from.
+      // (A tool cycle itself persists both from the same finalized frame.)
+      // Rewind rule_window_seq so the next no-op tool cycle (which increments
+      // it once for advanceTurn:false) lands on the same value and produces
+      // the same finalized fingerprint.
       session.working_set.frame_fingerprint = '0'.repeat(64)
       session.working_set.rule_window_seq =
         (session.working_set.rule_window_seq ?? 0) === 0
@@ -18014,6 +18075,32 @@ describe('issue #672 PR #655: bounds and canonical project id', () => {
       )
     } finally {
       rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('wsTruncateEscapedToken never leaves a partial escape or half a code point (F0228)', async () => {
+    const { __workingSetTest } = await import('./dist/index.js')
+    for (const [text, maxBytes] of [
+      ['%%2', 3],
+      ['abc%2', 5],
+      ['%25%2', 5],
+      ['🧠'.repeat(10) + '%25', 21],
+      ['100%%', 5]
+    ]) {
+      const out = __workingSetTest.truncateEscapedToken(text, maxBytes)
+      assert.ok(
+        Buffer.byteLength(out) <= maxBytes,
+        `${JSON.stringify(text)}: stays in budget`
+      )
+      assert.ok(
+        !/%(?:[0-9A-Fa-f])?$/u.test(out),
+        `${JSON.stringify(text)}: no partial escape in ${JSON.stringify(out)}`
+      )
+      assert.equal(
+        Buffer.from(out, 'utf8').toString('utf8'),
+        out,
+        'the result decodes back to itself (no lone surrogate)'
+      )
     }
   })
 })
