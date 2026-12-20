@@ -38,10 +38,12 @@ identity gate. No new secret file, route, handler, header, or HTTP surface.
 ### Task 1: HMAC helper and session-file attestation write
 
 **Files:**
+
 - Modify `<feature-worktree>/src/task/mod.rs` — new helper module/function near `persist_session_file_dropping_stale`; add `session_attestation` field to the object it writes.
 - Test: `<feature-worktree>/src/task/mod.rs` (`mod tests`).
 
 **Interfaces:**
+
 - Consumes: `crate::daemon::operator_token_path()`,
   `crate::daemon::load_or_create_operator_token()` (write path),
   `crate::daemon::read_operator_token()` (verify path), `sha2::Sha256`, `hex`,
@@ -89,10 +91,12 @@ Focused evidence at the final code head: 8 targeted `#746` tests passed and the 
 ### Task 2: Fail-closed verification in End/Compact gates
 
 **Files:**
+
 - Modify `<feature-worktree>/src/task/session_events.rs` — `session_file_evidence`, `session_evidenced_in_root`, the End identity gate, and `mod tests`.
 - Test: same file.
 
 **Interfaces:**
+
 - Consumes: `super::verify_session_attestation`, `resolve_session_root_dir`, the mutation's resolved namespace (`expected_namespace`), and `session_evidenced_in_root(root, expected_namespace, session)`.
 
 - [x] **Step 1: Write failing tests** (names and assertions from spec section "Discriminating tests" items 1-6). Seed a victim claim with `seed(&f.store, "t-victim", ("ses-victim", None), &f.root(), NOW)`; write a planted session file with no attestation; assert End reply refused and victim claim live. For the success case, write the file through the persistence path so it carries a real attestation.

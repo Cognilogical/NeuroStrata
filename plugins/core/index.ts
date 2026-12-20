@@ -1969,7 +1969,9 @@ const SESSION_STAMPED_TOOLS = [
   'neurostrata_sparql_query',
   'neurostrata_retrieve_context',
   'neurostrata_get_memory',
-  'neurostrata_get_neighborhood'
+  'neurostrata_get_neighborhood',
+  'neurostrata_action',
+  'neurostrata_scenario'
 ]
 
 /**

@@ -77,12 +77,12 @@ remain immortal nodes; the frame keeps as many as fit.
 The working-set frame is delivered at `SessionStart` through each harness's
 hook runner:
 
-| Harness | Runner | Session start | Tool calls |
-| --- | --- | --- | --- |
-| Claude Code | `plugins/claude/cli-hook.mjs` | `runWorkingSetContextCycle` | `runWorkingSetToolCycle` |
-| Codex | `plugins/codex/cli-hook.mjs` | `runWorkingSetContextCycle` | `runWorkingSetToolCycle` |
+| Harness              | Runner                            | Session start               | Tool calls               |
+| -------------------- | --------------------------------- | --------------------------- | ------------------------ |
+| Claude Code          | `plugins/claude/cli-hook.mjs`     | `runWorkingSetContextCycle` | `runWorkingSetToolCycle` |
+| Codex                | `plugins/codex/cli-hook.mjs`      | `runWorkingSetContextCycle` | `runWorkingSetToolCycle` |
 | Copilot (github-cli) | `plugins/github-cli/cli-hook.mjs` | `runWorkingSetContextCycle` | `runWorkingSetToolCycle` |
-| OpenCode | `plugins/opencode/cli-hook.mjs` | `runWorkingSetContextCycle` | `runWorkingSetToolCycle` |
+| OpenCode             | `plugins/opencode/cli-hook.mjs`   | `runWorkingSetContextCycle` | `runWorkingSetToolCycle` |
 
 OpenCode's CLI runner previously answered `SessionStart`, `UserPromptSubmit`
 and `PostToolUse` with a no-op. It now mirrors the Claude runner: context at
