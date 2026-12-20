@@ -456,11 +456,13 @@ pub const fn handover_allowed(
 /// live. The session dimension is therefore the adapter's, not a kernel input:
 /// this function sees only the relation it resolved.
 ///
-/// The status→state forcing (`in_progress` uses the claim's liveness; every
-/// other status forces `Stale`) lives in `task::claim::refuse_non_holder`,
-/// not here: this function takes the state as an input, so the Lean parity
-/// surface verifies the holder rule but not that mapping. The canonical note
-/// is on `refuse_non_holder`; the split is deliberate.
+/// The status→state mapping (a row with a claim object uses the claim's
+/// liveness whatever its status; an unclaimed row uses main's rule:
+/// `in_progress` the task's last update, every other status `Stale`) lives in
+/// `task::claim::refuse_non_holder`, not here: this function takes the state
+/// as an input, so the Lean parity surface verifies the holder rule but not
+/// that mapping. The canonical note is on `refuse_non_holder`; the split is
+/// deliberate.
 pub const fn may_change_status(
     has_claim_object: bool,
     relation: KernelHolderRelation,

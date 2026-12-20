@@ -900,7 +900,10 @@ fn project_root_env() -> Option<PathBuf> {
 /// wrong project's buffer entirely (task-8 review, C2). The env var is what
 /// a unit file or wrapper shell sets; the cwd stays as the fallback so a
 /// plain `neurostrata-mcp daemon` on a developer's machine still serves the
-/// tree it was started from.
+/// tree it was started from. The cwd is only a served root when it is a
+/// project and neither the home folder nor a filesystem root (the qualifier
+/// [`served_project_root`] applies; this function also bounds caller paths,
+/// so it answers even where nothing may be served).
 ///
 /// This root also bounds caller-path checks, so it always answers; where the
 /// daemon writes files is [`served_project_root`]'s answer.
@@ -4106,6 +4109,28 @@ mod tests {
         );
     }
 
+    /// The single reader's contract: unset and empty both fall back; any
+    /// non-empty value (even whitespace) is a root.
+    #[test]
+    fn the_project_root_env_reader_treats_unset_and_empty_alike() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut root_env = crate::rebac::tests::EnvGuard::set(PROJECT_ROOT_ENV, "");
+        assert_eq!(project_root_env(), None, "an empty var falls back");
+        root_env.update("  ");
+        assert_eq!(
+            project_root_env(),
+            Some(PathBuf::from("  ")),
+            "whitespace is a value, not empty"
+        );
+        root_env.update("/tmp/root-env-reader");
+        assert_eq!(
+            project_root_env(),
+            Some(PathBuf::from("/tmp/root-env-reader"))
+        );
+        root_env.clear();
+        assert_eq!(project_root_env(), None, "unset falls back");
+    }
+
     /// The served root decides where the daemon writes files, so the cwd
     /// counts only when it is a project; the env var always wins.
     #[test]
@@ -4117,6 +4142,15 @@ mod tests {
             served_root_for(None, &home, Some(&home)),
             None,
             "the home folder is never served, even with a project config"
+        );
+
+        // A filesystem root is refused before the project probe runs, so no
+        // config there could make it served (the same refusal as the home
+        // folder; "/" is the only root a test can name portably).
+        assert_eq!(
+            served_root_for(None, Path::new("/"), None),
+            None,
+            "a filesystem root is never served"
         );
 
         let plain = scratch_root("served-plain");
@@ -4143,16 +4177,28 @@ mod tests {
         );
 
         // A linked worktree's `.git` is a FILE naming its gitdir, not a
-        // directory; it is still a checkout root and must be served.
+        // directory; it is still a checkout root and must be served. The
+        // layout is git's real one: `<main>/.git/worktrees/<name>/` with a
+        // `commondir` file pointing back at `<main>/.git`, so the common-dir
+        // reader is exercised, not only `.git` existence.
         let linked = scratch_root("served-git-file");
-        let admin = scratch_root("served-git-file-admin");
+        let main = scratch_root("served-git-file-main");
+        let admin = main.join(".git").join("worktrees").join("served-git-file");
         std::fs::create_dir_all(&admin).unwrap();
         std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
         std::fs::write(
             linked.join(".git"),
             format!("gitdir: {}\n", admin.display()),
         )
         .unwrap();
+        let common = crate::paths::common_git_dir(&linked.to_string_lossy())
+            .expect("a linked worktree has a common git dir");
+        assert_eq!(
+            std::fs::canonicalize(&common).unwrap(),
+            std::fs::canonicalize(main.join(".git")).unwrap(),
+            "a linked worktree resolves through commondir to the main git dir"
+        );
         assert_eq!(
             served_root_for(None, &linked, None),
             Some(linked.clone()),

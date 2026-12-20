@@ -153,7 +153,7 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
                             || task.get("status").and_then(Value::as_str)
                                 != Some("in_progress")) =>
                 {
-                    return Some(claim)
+                    return Some(claim);
                 }
                 // Another session (or the same one, as above) claimed through
                 // the fields: it holds the task by main's rules, and the
@@ -661,16 +661,19 @@ pub fn claim_holder<'a>(claim: Option<&'a Claim>, row_holder: &'a str) -> &'a st
 /// ways forward. A live claim protects its holder on every status (#678); an
 /// unclaimed non-in-progress row keeps main's behavior.
 ///
-/// The status→state forcing below (`in_progress` uses the claim's liveness;
-/// every other status forces `Stale`) is deliberately outside the kernel
-/// `may_change_status`, which takes the state as an input: the Lean parity
-/// surface covers the holder rule, not this mapping. This note is the single
-/// definition; the kernel function and `docs/vision/product-vision.md` refer
-/// here instead of restating it.
+/// The status→state mapping below (a row with a claim object uses the claim's
+/// liveness whatever its status; an unclaimed row uses main's rule:
+/// `in_progress` reads the task's last update, every other status reads
+/// `Stale`) is deliberately outside the kernel `may_change_status`, which
+/// takes the state as an input: the Lean parity surface covers the holder
+/// rule, not this mapping. This note is the single definition; the kernel
+/// function and `docs/vision/product-vision.md` refer here instead of
+/// restating it.
 pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -> Option<String> {
     // A missing task row cannot prove it holds no claim, so it must not pass
-    // as an unheld one: an absent `metadata.task` would otherwise fail open.
-    // The caller always has a stored row; only a malformed read reaches this.
+    // as an unheld one: an absent `metadata.task` would otherwise fail open
+    // (#746 P2-5). The caller always has a stored row; only a malformed read
+    // reaches this.
     if !task.is_object() {
         return Some(
             "has no readable task row: refusing the status change until it reloads".to_string(),
@@ -1254,6 +1257,37 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_task_row_is_refused_not_read_as_unclaimed() {
+        // A malformed read (metadata.task absent) must not fail open: with a
+        // Null row the gate cannot see a claim, so it refuses instead.
+        assert!(
+            refuse_non_holder(&Value::Null, Some("B"), NOW).is_some(),
+            "an unreadable task row must be refused, not treated as unheld"
+        );
+        // A real unclaimed row keeps main's behavior.
+        let row = json!({"status": "in_progress"});
+        assert!(refuse_non_holder(&row, Some("B"), NOW).is_none());
+    }
+
+    #[test]
+    fn a_blocked_row_with_a_live_claim_still_protects_its_holder() {
+        // The claim's liveness governs every status, not only in_progress: a
+        // blocked row's live claim refuses another session (and would be let
+        // through if the mapping forced `Stale` for non-in-progress).
+        let mut task = Map::new();
+        task.insert("status".into(), json!("blocked"));
+        write_claim(&mut task, &claim(10), Some("A"));
+        let live = Value::Object(task);
+        assert!(refuse_non_holder(&live, Some("B"), NOW).is_some());
+        assert!(refuse_non_holder(&live, Some("A"), NOW).is_none());
+        // A stale claim on the same blocked row is free to another session.
+        let mut stale = Map::new();
+        stale.insert("status".into(), json!("blocked"));
+        write_claim(&mut stale, &claim(STALE_AFTER_SECS + 1), Some("A"));
+        assert!(refuse_non_holder(&Value::Object(stale), Some("B"), NOW).is_none());
+    }
+
+    #[test]
     fn fields_that_contradict_the_object_win() {
         let mut task = Map::new();
         let mut c = claim(10);
@@ -1431,37 +1465,6 @@ mod tests {
         assert!(refuse_non_holder(&task, Some("B"), NOW).is_some());
         assert!(refuse_non_holder(&task, Some("A"), NOW).is_none());
         assert!(refuse_non_holder(&task, Some("B"), NOW + STALE_AFTER_SECS).is_none());
-    }
-
-    #[test]
-    fn a_missing_task_row_is_refused_not_read_as_unclaimed() {
-        // A malformed read (metadata.task absent) must not fail open: with a
-        // Null row the gate cannot see a claim, so it refuses instead.
-        assert!(
-            refuse_non_holder(&Value::Null, Some("B"), NOW).is_some(),
-            "an unreadable task row must be refused, not treated as unheld"
-        );
-        // A real unclaimed row keeps main's behavior.
-        let row = json!({"status": "in_progress"});
-        assert!(refuse_non_holder(&row, Some("B"), NOW).is_none());
-    }
-
-    #[test]
-    fn a_blocked_row_with_a_live_claim_still_protects_its_holder() {
-        // The claim's liveness governs every status, not only in_progress: a
-        // blocked row's live claim refuses another session (and would be let
-        // through if the mapping forced `Stale` for non-in-progress).
-        let mut task = Map::new();
-        task.insert("status".into(), json!("blocked"));
-        write_claim(&mut task, &claim(10), Some("A"));
-        let live = Value::Object(task);
-        assert!(refuse_non_holder(&live, Some("B"), NOW).is_some());
-        assert!(refuse_non_holder(&live, Some("A"), NOW).is_none());
-        // A stale claim on the same blocked row is free to another session.
-        let mut stale = Map::new();
-        stale.insert("status".into(), json!("blocked"));
-        write_claim(&mut stale, &claim(STALE_AFTER_SECS + 1), Some("A"));
-        assert!(refuse_non_holder(&Value::Object(stale), Some("B"), NOW).is_none());
     }
 
     /// An older daemon replaced A with B through the fields: ending the
@@ -1759,6 +1762,11 @@ mod tests {
         ),
         (
             "src/task/mod.rs",
+            r#"args.get("assignee")"#,
+            "tool arguments (task_list's assignee filter), not a task row",
+        ),
+        (
+            "src/task/mod.rs",
             r#"value.get("session_id")"#,
             "session file (active_session.json)",
         ),
@@ -1781,11 +1789,6 @@ mod tests {
             "src/task/session_events.rs",
             r#"obj.get("session_id")"#,
             "active_session.json read (session_evidenced_in_root), not a task-row compatibility field",
-        ),
-        (
-            "src/task/session_events.rs",
-            r#"query.get("session_id")"#,
-            "session_queries.json ledger row, not a task-row compatibility field",
         ),
         (
             "src/task/mod.rs",
@@ -1961,22 +1964,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_source_scan_skips_tests_comments_and_strings() {
-        let src = "fn a(t: &V) { t.get(\"x\"); } // t.get(\"session_id\")\n\
-                   #[cfg(test)]\nmod tests { fn b() { let c = '{'; t.get(\"session_id\"); } }\n\
-                   /* t.get(\"session_id\") */ fn c<'a>() { let s = \"}\"; t.get(\"session_id\"); }\n\
-                   #[cfg(test)]\nfn d() { let q = ('\\'','{'); t[\"worktree\"]; }\n\
-                   fn e() { t[\"branch\"]; }";
-        let code = production_code(src);
-        assert_eq!(code.matches("session_id").count(), 1);
-        assert!(code.contains("t.get(\"session_id\"); }"));
-        // The escaped quote does not hide the `{` after it, so the test item
-        // ends where it should.
-        assert!(!code.contains("worktree"));
-        assert!(code.contains("t[\"branch\"]"));
-    }
-
     /// Every allowance names a real access in its file, and no access is
     /// allowed twice: an entry that matches nothing (or a duplicate) widens
     /// the scan's exemption list silently.
@@ -1999,6 +1986,22 @@ mod tests {
                 "allowance matches no access in {rel}: {allowed} ({why})"
             );
         }
+    }
+
+    #[test]
+    fn the_source_scan_skips_tests_comments_and_strings() {
+        let src = "fn a(t: &V) { t.get(\"x\"); } // t.get(\"session_id\")\n\
+                   #[cfg(test)]\nmod tests { fn b() { let c = '{'; t.get(\"session_id\"); } }\n\
+                   /* t.get(\"session_id\") */ fn c<'a>() { let s = \"}\"; t.get(\"session_id\"); }\n\
+                   #[cfg(test)]\nfn d() { let q = ('\\'','{'); t[\"worktree\"]; }\n\
+                   fn e() { t[\"branch\"]; }";
+        let code = production_code(src);
+        assert_eq!(code.matches("session_id").count(), 1);
+        assert!(code.contains("t.get(\"session_id\"); }"));
+        // The escaped quote does not hide the `{` after it, so the test item
+        // ends where it should.
+        assert!(!code.contains("worktree"));
+        assert!(code.contains("t[\"branch\"]"));
     }
 
     #[test]

@@ -604,8 +604,11 @@ async fn replace_session(
             continue;
         }
         let denied = super::session_root_denied(other, namespace, registry_root.as_deref(), &homes);
+        // The sweep folder is recorded by a claim, not named by the caller:
+        // it needs positive proof (marker or registry checkout), so an
+        // unregistered, markerless folder is not refreshed (F0086).
         if denied.is_some()
-            || !super::session_root_authorized(other, namespace, registry_root.as_deref(), true)
+            || !super::session_root_authorized(other, namespace, registry_root.as_deref(), false)
         {
             tracing::warn!(
                 folder = %folder,
@@ -2142,7 +2145,7 @@ mod tests {
     /// the authorized one is updated, the unconfigured ones are left untouched
     /// (#746 Hawk F2, positive control included).
     #[tokio::test]
-    async fn the_handover_sweep_is_unbounded_across_recorded_folders() {
+    async fn a_handover_moves_claims_from_recorded_folders_but_refreshes_only_authorized_files() {
         let f = fixture().await;
         let mut dirs = Vec::new();
         // Three recorded folders; only the first is authorized.
@@ -2203,6 +2206,106 @@ mod tests {
                 "unconfigured folder {i}'s session file is not refreshed"
             );
         }
+    }
+
+    /// A folder recorded by a claim but proven by neither a root marker nor
+    /// the namespace's registry is not refreshed: the sweep folder is not the
+    /// caller's explicit root, so it gets no explicit-root allowance (#746
+    /// P3-5 / F0086).
+    // Serializes against env-mutating tests: event handling reads the project
+    // root and home, so the guard must outlive the awaits (as in `fixture`).
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_sweep_folder_without_marker_or_registry_is_not_refreshed() {
+        let guard = crate::daemon::project_root_env_test_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "ns-lifecycle-unregistered-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        const NS2: &str = "UnregisteredNs";
+        store.init("global").await.unwrap();
+        store.init(NS2).await.unwrap();
+        let caller_repo = git_repo();
+        let recorded = tempfile::tempdir().unwrap();
+        let recorded_folder = recorded.path().to_string_lossy().into_owned();
+        let ns_dir = recorded.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": NS2,
+                "sessions": { "ses-a": { "task_id": "t-1", "task_ids": ["t-1"], "updated_at": 1 } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let at = utc(NOW);
+        let mut task = Map::new();
+        task.insert("status".into(), json!("in_progress"));
+        task.insert("updated_at".into(), json!(at));
+        let c = claim::Claim {
+            holder: Holder {
+                session_id: "ses-a".into(),
+                agent_id: None,
+            },
+            worktree: Some(recorded_folder),
+            branch: None,
+            claimed_at: Some(at.clone()),
+            seen_at: Some(at),
+            ended: None,
+            history: vec![],
+            legacy: false,
+            corrupt_downgraded: false,
+        };
+        claim::write_claim(&mut task, &c, Some("agent"));
+        let vector = StubEmbedder.embed("t-1").await.unwrap();
+        store
+            .upsert(
+                NS2,
+                "t-1",
+                vector,
+                MemoryPayload {
+                    content: "title of t-1".into(),
+                    user_id: "tester".into(),
+                    memory_type: "task".into(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "task": Value::Object(task) }),
+                },
+            )
+            .await
+            .unwrap();
+        let caller = caller_repo.path().to_string_lossy().into_owned();
+        let send2 = |body: Value, now: i64| {
+            handle_session_event_at(SessionEvent::from_json(&body), store.clone(), "admin", now)
+        };
+        let end = send2(
+            json!({"namespace": NS2, "session_id": "ses-a", "folder": caller, "kind": "end"}),
+            NOW,
+        )
+        .await;
+        assert_eq!(end["ok"], json!(true), "{end}");
+        let start = json!({
+            "namespace": NS2, "session_id": "ses-c", "folder": caller,
+            "kind": "start", "replaces": "ses-a", "reason": "clear"
+        });
+        let reply = send2(start, NOW + 5).await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        // The claim moves (the move follows the claim's own folder) ...
+        let (_, payload) = store.get(NS2, "t-1").await.unwrap().expect("task row");
+        let moved = claim::read_claim(&payload.metadata["task"]).expect("claim");
+        assert_eq!(moved.holder.session_id, "ses-c");
+        // ... but the folder with no marker and no registry root is not
+        // refreshed, so its file still names the predecessor.
+        assert!(
+            session_entry(recorded.path(), "ses-a").is_some(),
+            "no marker and no registry root: the session file must not be refreshed"
+        );
+        drop(guard);
     }
 
     #[tokio::test]
@@ -3865,6 +3968,28 @@ mod tests {
             "ses-c",
             "30 s by event time, though 6000 s by receipt"
         );
+
+        // The exact boundary by event time: 60 s hands over, 61 s does not,
+        // though both are delivered long after they happened.
+        for (id, event_age, moves) in [
+            ("t-3", HANDOVER_GRACE_SECS, true),
+            ("t-4", HANDOVER_GRACE_SECS + 1, false),
+        ] {
+            seed(&f.store, id, ("ses-b", None), &f.root(), NOW - 200).await;
+            let mut end = event("end", "ses-b", &f.root());
+            end["occurred_at"] = json!(utc(NOW));
+            send(&f, "admin", end, NOW).await;
+            let mut start = event("start", "ses-c", &f.root());
+            start["replaces"] = json!("ses-b");
+            start["occurred_at"] = json!(utc(NOW + event_age));
+            send(&f, "admin", start, NOW + 6000).await;
+            let holder = claim_of(&f.store, id).await.holder.session_id;
+            assert_eq!(
+                holder == "ses-c",
+                moves,
+                "{id} at +{event_age}s by event time"
+            );
+        }
 
         seed(&f.store, "t-2", ("ses-x", None), &f.root(), NOW - 200).await;
         let mut future = event("end", "ses-x", &f.root());
