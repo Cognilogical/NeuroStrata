@@ -3374,6 +3374,7 @@ async fn file_touch_plan(
         arguments
             .get(key)
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|s| !s.is_empty())
     };
     // A non-boolean `pending` is not "false": dropping the flag would deliver
@@ -3391,16 +3392,6 @@ async fn file_touch_plan(
     // A stateless call names its session only to credit the lookup: the
     // ledger is neither read nor written.
     let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
-    // A pending touch holds its memories back from other touches; without a
-    // request id nothing could ever settle or give it back, so it would
-    // silently become a settled record (#702). Refuse instead -- except when
-    // stateless: nothing is recorded, so `pending` is inert there (#716 P2-1).
-    if pending && !stateless && request.is_none() {
-        return refuse(
-            "pending requires request_id: a pending touch holds its memories back, and only a request id lets them be settled or given back"
-                .to_string(),
-        );
-    }
     let scope = text_arg("session_id")
         .filter(|_| !stateless)
         .map(|session_id| SessionScope::new(namespace, session_id, text_arg("agent_id")));
@@ -3413,19 +3404,45 @@ async fn file_touch_plan(
             Some(Value::Array(rs)) => rs.iter().filter_map(Value::as_str).collect(),
             _ => Vec::new(),
         };
-        for request in given_back.into_iter().filter(|r| !r.is_empty()) {
+        for request in given_back
+            .into_iter()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
             delivered.forget_request(scope, request);
         }
         // Pending calls the guard allowed: their keys now count.
-        if let Some(Value::Array(settled)) = arguments.get("settled") {
-            for request in settled.iter().filter_map(Value::as_str) {
-                delivered.settle(scope, request);
+        match arguments.get("settled") {
+            Some(Value::String(r)) if !r.trim().is_empty() => delivered.settle(scope, r.trim()),
+            Some(Value::Array(settled)) => {
+                for request in settled
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                {
+                    delivered.settle(scope, request);
+                }
             }
+            _ => {}
         }
         // A new epoch begins with the session's lifecycle report
         // (POST /session/event); here the epoch is kept, or a session's
         // first one opened.
         epoch = Some(delivered.begin_epoch(scope, EpochStart::Resume));
+    }
+    // A pending touch holds its memories back from other touches; without a
+    // request id nothing could ever settle or give it back, so it would
+    // silently become a settled record (#702). Refuse only when the call
+    // would actually record: no scope records nothing (stateless included),
+    // and a call carrying give-back args is honored as a give-back (#716 P2-1).
+    let has_give_back =
+        arguments.get("forget_request").is_some() || arguments.get("settled").is_some();
+    if pending && request.is_none() && scope.is_some() && !has_give_back {
+        return refuse(
+            "pending requires request_id: a pending touch holds its memories back, and without a request id those memories could never be settled or given back"
+                .to_string(),
+        );
     }
     let mut paths: Vec<&str> = Vec::new();
     for path in arguments
@@ -3547,8 +3564,9 @@ async fn file_touch_plan(
         // A caller that gives up waiting names this request in
         // forget_request, so a reply that never arrived is not recorded.
         // A call the guard may still deny (pending) holds its keys back
-        // from suppressing other calls until it is settled; it always has
-        // a request id (checked above).
+        // from suppressing other calls until it is settled. pending and
+        // recorded implies a non-blank request id, enforced above; the
+        // invariant holds at this call site, not for every caller.
         if delivered.record(scope, Some(epoch), request, pending, &sent) {
             reply["already_delivered"] = serde_json::json!(already_delivered);
         } else {
@@ -7267,7 +7285,21 @@ fn active_task_graph_tool_names(
 /// The memory types the snapshot does not read in bulk: the ingested code
 /// graph and the guard event log. They are most of an ingested namespace (on
 /// one store 40k of 42k rows) and almost never feed the snapshot.
-const SNAPSHOT_BULK_TYPES: &[&str] = &["code_ast", "symbol", "file", "doc_section", "guard_event"];
+const SNAPSHOT_BULK_TYPES: &[&str] = &[
+    "code_ast",
+    "symbol",
+    "file",
+    "doc_section",
+    "guard_event",
+    "guard_event_drop",
+    "guard_event_quarantine",
+];
+
+/// Audit-trail row types. They are evidence for the guard log, never knowledge
+/// a snapshot (or its doctor pass) may read or render as a memory -- in any
+/// read mode, narrow or whole-namespace.
+const SNAPSHOT_AUDIT_ONLY_TYPES: &[&str] =
+    &["guard_event", "guard_event_drop", "guard_event_quarantine"];
 
 /// Metadata keys that let a row of `SNAPSHOT_BULK_TYPES` change the snapshot
 /// text: Golden Rules (pinned), stale warnings (stale_after), the top five
@@ -7290,6 +7322,10 @@ enum SnapshotRead {
 /// row's domains: drop archived rows (unless asked for), mesh-conflicting rows
 /// and the registry row. Shared by every read so they all filter alike.
 fn snapshot_visible_rows(rows: &mut Vec<SearchResult>, include_archived: bool) -> Vec<String> {
+    // Audit-trail rows are not knowledge, whatever read mode produced them:
+    // the whole-namespace fallback must not turn a guard event into a memory
+    // line just because the narrow read is not the one running.
+    rows.retain(|r| !SNAPSHOT_AUDIT_ONLY_TYPES.contains(&r.payload.memory_type.as_str()));
     if !include_archived {
         rows.retain(|r| !crate::handlers::archive_memory::is_archived(&r.payload));
     }
@@ -35219,11 +35255,11 @@ mod context_plan_tests {
         )
         .await;
         assert_eq!(refused["ok"], false, "{refused}");
-        assert!(
-            refused["error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("request_id"),
+        assert_eq!(
+            refused["error"],
+            json!(
+                "pending requires request_id: a pending touch holds its memories back, and without a request id those memories could never be settled or given back"
+            ),
             "{refused}"
         );
         // Nothing was recorded: the next touch still sends the rule.
@@ -35334,6 +35370,115 @@ mod context_plan_tests {
         )
         .await;
         assert_ids(&after, "memories", &["rule:a"]);
+    }
+
+    /// #716 P2-1: a pending call that carries a give-back is honored as a
+    /// give-back, not vetoed for lacking a request id: settled applies.
+    #[tokio::test]
+    async fn file_touch_applies_settled_on_a_pending_call() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let first = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "r1", "pending": true}),
+        )
+        .await;
+        let key = first["files"][0]["memories"][0]["delivery_key"]
+            .as_str()
+            .expect("key")
+            .to_string();
+        assert!(!ledger.is_delivered(&touch_scope("s1"), &key), "pending");
+
+        // Settled as a bare string, the same form forget_request accepts.
+        let settled = touch(
+            &store,
+            &ledger,
+            &[],
+            json!({"session_id": "s1", "pending": true, "settled": "r1"}),
+        )
+        .await;
+        assert_ne!(settled["ok"], json!(false), "{settled}");
+        assert!(
+            ledger.is_delivered(&touch_scope("s1"), &key),
+            "settled was applied before any refusal: {settled}"
+        );
+    }
+
+    /// #716 P2-1: a given-back request is gone, so settling it later is a
+    /// no-op rather than a delivery.
+    #[tokio::test]
+    async fn file_touch_applies_forget_on_a_pending_call() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let first = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "r2", "pending": true}),
+        )
+        .await;
+        let key = first["files"][0]["memories"][0]["delivery_key"]
+            .as_str()
+            .expect("key")
+            .to_string();
+        let given_back = touch(
+            &store,
+            &ledger,
+            &[],
+            json!({"session_id": "s1", "pending": true, "forget_request": "r2"}),
+        )
+        .await;
+        assert_ne!(given_back["ok"], json!(false), "{given_back}");
+        touch(
+            &store,
+            &ledger,
+            &[],
+            json!({"session_id": "s1", "settled": ["r2"]}),
+        )
+        .await;
+        assert!(
+            !ledger.is_delivered(&touch_scope("s1"), &key),
+            "the give-back removed r2, so settling it cannot deliver"
+        );
+    }
+
+    /// #716 P3-2: request ids are trimmed, and a blank one names no request:
+    /// with pending it is refused instead of opening a key.
+    #[tokio::test]
+    async fn file_touch_trims_and_rejects_a_blank_request_id() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let refused = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "   ", "pending": true}),
+        )
+        .await;
+        assert_eq!(refused["ok"], false, "{refused}");
+
+        // A padded id is the same request as the bare one.
+        let first = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": " r1 ", "pending": true}),
+        )
+        .await;
+        let key = first["files"][0]["memories"][0]["delivery_key"]
+            .as_str()
+            .expect("key")
+            .to_string();
+        touch(
+            &store,
+            &ledger,
+            &[],
+            json!({"session_id": "s1", "settled": ["r1"]}),
+        )
+        .await;
+        assert!(
+            ledger.is_delivered(&touch_scope("s1"), &key),
+            "the padded id settled the request"
+        );
     }
 
     /// A patch that touches several files gets every file's memories, dealt
@@ -36817,6 +36962,40 @@ mod snapshot_narrow_read_tests {
                 .await
                 .expect("snapshot");
             assert!(!reply.contains(&old_id), "{read:?}: {reply}");
+            replies.push(reply);
+        }
+        assert_eq!(replies[1], replies[0]);
+    }
+
+    /// A quarantine row is audit evidence, not knowledge: even carrying the
+    /// metadata that makes the narrow read keep a bulk row (a huge access
+    /// count, a pin), neither read renders it.
+    #[tokio::test]
+    async fn a_quarantine_row_is_never_rendered_as_a_memory() {
+        let mut replies = Vec::new();
+        for read in [SnapshotRead::Full, SnapshotRead::Narrow] {
+            let store = test_store().await;
+            put_fresh_registry(&store).await;
+            seed_mixed(&store, 6).await;
+            put(
+                &store,
+                &format!("{NS}::guard_event_quarantine::9::9"),
+                row(
+                    "guard_event_quarantine",
+                    "thalamic_bus",
+                    "guard_event quarantine: durable id holds a row that does not record the delivered call",
+                    json!({ "access_count": 100_000, "pinned": true, "generation": 9, "seq": 9 }),
+                ),
+            )
+            .await;
+            let store: Arc<dyn VectorStore> = Arc::new(store);
+            let reply = get_snapshot_reading(json!({ "namespace": NS }), store, read)
+                .await
+                .expect("snapshot");
+            assert!(
+                !reply.contains("guard_event quarantine"),
+                "{read:?}: {reply}"
+            );
             replies.push(reply);
         }
         assert_eq!(replies[1], replies[0]);

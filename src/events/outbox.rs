@@ -695,6 +695,7 @@ impl EventOutbox {
     /// [`EventOutbox::open`] with an explicit compaction cap. Production uses
     /// the default; tests use a small cap to exercise the size rule without
     /// writing eight megabytes.
+    #[cfg(test)]
     pub fn open_with_max_bytes(dir: &Path, max_bytes: u64) -> Result<Self, EventOutboxError> {
         Self::open_with_limits(dir, max_bytes, MAX_PENDING_ENTRIES_PER_CLASS)
     }
@@ -716,6 +717,7 @@ impl EventOutbox {
         use fs2::FileExt;
         let instance_lock = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(dir.join(INSTANCE_LOCK_FILE_NAME))?;
@@ -822,10 +824,7 @@ impl EventOutbox {
     ) -> Result<T, EventOutboxError> {
         use fs2::FileExt;
         self.instance_lock.lock_exclusive().map_err(|e| {
-            EventOutboxError::Io(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("outbox advisory lock: {e}"),
-            ))
+            EventOutboxError::Io(std::io::Error::other(format!("outbox advisory lock: {e}")))
         })?;
         let out = f();
         let _ = FileExt::unlock(&self.instance_lock);
@@ -886,6 +885,7 @@ impl EventOutbox {
     /// `sync_data`, and only then record it in the mirror and return its
     /// sequence. A failed append changes nothing -- no mirror entry, no
     /// sequence consumed, and no bytes (the write step rolls the file back).
+    #[cfg(test)]
     pub fn append(
         &self,
         class: EventClass,
@@ -1104,6 +1104,46 @@ impl EventOutbox {
     /// move backwards.
     pub fn advance(&self, class: EventClass, seq: u64) -> Result<(), EventOutboxError> {
         self.with_instance_lock(|| self.advance_inner(class, seq))
+    }
+
+    /// The dead-letter log: entries that exhausted their delivery attempts.
+    pub const DEAD_LETTER_FILE: &'static str = "event-outbox.dead-letter.jsonl";
+
+    /// Retire one entry that exhausted its delivery attempts: append it, with
+    /// the attempt count, to the dead-letter log, then acknowledge its
+    /// sequence so the outbox stops replaying it. The log line is synced
+    /// BEFORE the offset moves, so a crash between the two redelivers (the
+    /// entry is still pending) instead of losing it. Returns whether the
+    /// entry was pending and is now retired; an already-acknowledged entry is
+    /// `Ok(false)`, which the caller treats as retired too.
+    pub fn dead_letter(
+        &self,
+        class: EventClass,
+        seq: u64,
+        attempts: u32,
+    ) -> Result<bool, EventOutboxError> {
+        let Some(entry) = self
+            .pending(class)
+            .into_iter()
+            .find(|entry| entry.seq == seq)
+        else {
+            return Ok(false);
+        };
+        let record = serde_json::json!({
+            "v": entry.v,
+            "seq": entry.seq,
+            "class": class.as_str(),
+            "at": entry.at,
+            "attempts": attempts,
+            "dead_lettered_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "pulse": entry.pulse,
+        });
+        let mut file = open_private_append(&self.dir.join(Self::DEAD_LETTER_FILE))?;
+        use std::io::Write;
+        writeln!(file, "{record}")?;
+        file.sync_data()?;
+        self.advance(class, seq)?;
+        Ok(true)
     }
 
     fn advance_inner(&self, class: EventClass, seq: u64) -> Result<(), EventOutboxError> {

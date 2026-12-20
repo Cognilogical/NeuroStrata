@@ -28,7 +28,7 @@ use crate::events::{
 };
 use crate::traits::MemoryPayload;
 use async_trait::async_trait;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -115,6 +115,10 @@ struct ExpectedCall<'a> {
     payload_hash: u32,
     verdict: &'a str,
     rule_ids_triggered: &'a [String],
+    /// The stamp of this attempt. It is not identity (see `records_this_call`),
+    /// but the facet history is materialized from it rather than from the
+    /// stored row, so the comparison never feeds itself.
+    ts: i64,
 }
 
 impl GuardEventLog {
@@ -195,26 +199,42 @@ impl GuardEventLog {
         );
         match ctx
             .store
-            .append_record(namespace, &id, vec![0.0; self.dimensions], payload.clone())
+            .append_record(namespace, &id, vec![0.0; self.dimensions], payload)
             .await
         {
             Ok(()) => {
                 self.count_drop(&id);
                 Ok(())
             }
-            Err(error) => match ctx.store.get(namespace, &id).await {
-                Ok(Some((_, found))) if same_payload(&found, &payload, GUARD_EVENT_DROP_TYPE) => {
-                    // The row was already committed by an earlier attempt whose
-                    // append was abandoned (the crash-after-append replay). The
-                    // durable row is the drop: count it on this instance too,
-                    // or the counter reports 0 while the evidence exists. The
-                    // counted-id set keeps a retry on the counting instance
-                    // from counting the same row twice.
-                    self.count_drop(&id);
-                    Ok(())
+            Err(error) => {
+                // Rebuilt rather than cloned before the write: the happy path
+                // pays no clone, and the error path needs the same identity.
+                let payload = drop_evidence_payload(
+                    namespace,
+                    mismatch.pulse_namespace,
+                    mismatch.trace_id,
+                    mismatch.action_type,
+                    mismatch.payload_hash,
+                    mismatch.verdict,
+                    mismatch.rule_ids_triggered,
+                    ctx.ts,
+                );
+                match ctx.store.get(namespace, &id).await {
+                    Ok(Some((_, found)))
+                        if same_payload(&found, &payload, GUARD_EVENT_DROP_TYPE) =>
+                    {
+                        // The row was already committed by an earlier attempt whose
+                        // append was abandoned (the crash-after-append replay). The
+                        // durable row is the drop: count it on this instance too,
+                        // or the counter reports 0 while the evidence exists. The
+                        // counted-id set keeps a retry on the counting instance
+                        // from counting the same row twice.
+                        self.count_drop(&id);
+                        Ok(())
+                    }
+                    _ => Err(error),
                 }
-                _ => Err(error),
-            },
+            }
         }
     }
 
@@ -252,32 +272,157 @@ impl GuardEventLog {
                 namespace,
                 &quarantine_id,
                 vec![0.0; self.dimensions],
-                payload.clone(),
+                payload,
             )
             .await
         {
             Ok(()) => Ok(()),
             Err(error) => {
+                // Rebuilt rather than cloned before the write: the happy path
+                // pays no clone, and the error path needs the same identity.
+                let payload = quarantine_payload(namespace, conflicted_id, generation, seq, found);
                 // An earlier retry already quarantined this entry: ack only when
                 // the existing row is the same quarantine payload (not some
                 // unrelated row that happens to share the id).
                 match ctx.store.get(namespace, &quarantine_id).await {
+                    Ok(Some((_id, found_row))) if same_quarantine(&found_row, &payload) => Ok(()),
+                    // The id is held by a row that is not this quarantine and
+                    // nothing here ever overwrites it, so the append can never
+                    // succeed: a retry would loop forever with no change an
+                    // operator could see. Record the drop under the fallback id
+                    // and ack the entry (#664 P2-7).
                     Ok(Some((_id, found_row))) => {
-                        // The quarantine id is deterministic, so a row there
-                        // may be an earlier retry's -- or a collision. Ack only
-                        // when the whole payload is the same quarantine; a
-                        // stale or partial row that agrees on the routing
-                        // fields must not be acked as the prior one (#714).
-                        if same_quarantine(&found_row, &payload) {
-                            Ok(())
-                        } else {
-                            Err(error)
-                        }
+                        self.record_quarantine_fallback(
+                            ctx,
+                            namespace,
+                            conflicted_id,
+                            generation,
+                            seq,
+                            found,
+                            &quarantine_id,
+                            &found_row,
+                        )
+                        .await
                     }
+                    // Nothing was written and nothing is there: a retry may yet
+                    // succeed, so the entry stays pending.
                     _ => Err(error),
                 }
             }
         }
+    }
+
+    /// The quarantine id was already held by a different row, so the
+    /// quarantine can never be written there. Record the drop under the
+    /// fallback evidence id instead. A failed fallback is retried only while a
+    /// later attempt could succeed: a fallback id held by a foreign row is
+    /// permanent too, so it acks with the loud log as the operator signal.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_quarantine_fallback(
+        &self,
+        ctx: &SubscriberContext<'_>,
+        namespace: &str,
+        conflicted_id: &str,
+        generation: u64,
+        seq: u64,
+        found: &MemoryPayload,
+        quarantine_id: &str,
+        held: &MemoryPayload,
+    ) -> Result<(), SubscriberError> {
+        let id = format!("{namespace}::{GUARD_EVENT_DROP_PREFIX}::{generation}::{seq}");
+        let payload = quarantine_fallback_payload(
+            namespace,
+            conflicted_id,
+            generation,
+            seq,
+            found,
+            quarantine_id,
+            held,
+        );
+        tracing::error!(
+            namespace = namespace,
+            id = %id,
+            quarantine_id = %quarantine_id,
+            "guard_event_log: the quarantine id is held by a different row; recording a fallback drop and acking the entry"
+        );
+        let error = match ctx
+            .store
+            .append_record(namespace, &id, vec![0.0; self.dimensions], payload)
+            .await
+        {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        // Rebuilt rather than cloned before the write: the happy path pays no
+        // clone, and the error path needs the same identity.
+        let payload = quarantine_fallback_payload(
+            namespace,
+            conflicted_id,
+            generation,
+            seq,
+            found,
+            quarantine_id,
+            held,
+        );
+        match ctx.store.get(namespace, &id).await {
+            // Our own earlier fallback (its append was abandoned after the
+            // commit): ack, as for a replayed audit row.
+            Ok(Some((_, row))) if same_payload(&row, &payload, GUARD_EVENT_DROP_TYPE) => Ok(()),
+            // A foreign row holds the fallback id too: retrying cannot change
+            // either id, so ack and let the two error lines be the record.
+            Ok(Some((_, row))) => {
+                tracing::error!(
+                    namespace = namespace,
+                    id = %id,
+                    held_memory_type = %row.memory_type,
+                    "guard_event_log: the fallback drop id is also held by a different row; acking with the log as the only record"
+                );
+                Ok(())
+            }
+            // The read failed or found nothing: the next attempt may still
+            // write the fallback, so the entry stays pending.
+            _ => Err(error),
+        }
+    }
+}
+
+/// The row that records a poisoned durable entry whose quarantine id is held
+/// by another row, so the quarantine itself can never be written. Built from
+/// stable fields only -- no error text -- so a retry's read-back can recognize
+/// its own earlier attempt.
+fn quarantine_fallback_payload(
+    namespace: &str,
+    conflicted_id: &str,
+    generation: u64,
+    seq: u64,
+    found: &MemoryPayload,
+    quarantine_id: &str,
+    held: &MemoryPayload,
+) -> MemoryPayload {
+    MemoryPayload {
+        content: format!(
+            "guard_event quarantine fallback: durable id {conflicted_id} (generation {generation}, seq {seq}) is poisoned and its quarantine id {quarantine_id} is held by a different row, so the quarantine could not be written"
+        ),
+        user_id: SYSTEM_USER_ID.to_string(),
+        memory_type: GUARD_EVENT_DROP_TYPE.to_string(),
+        agent_name: Some("thalamic_bus".to_string()),
+        location: String::new(),
+        location_lines: String::new(),
+        metadata: json!({
+            "conflicted_id": conflicted_id,
+            "generation": generation,
+            "seq": seq,
+            "quarantine_id": quarantine_id,
+            "held_memory_type": held.memory_type,
+            "held_content": held.content.chars().take(200).collect::<String>(),
+            "found_trace_id": found.metadata.get("trace_id"),
+            "found_action_type": found.metadata.get("action_type"),
+            "found_payload_hash": found.metadata.get("payload_hash"),
+            "found_verdict": found.metadata.get("verdict"),
+            "found_rule_ids_triggered": found.metadata.get("rule_ids_triggered"),
+            "namespace": namespace,
+            "source": "thalamic_bus:guard_event_log",
+        }),
     }
 }
 
@@ -414,6 +559,8 @@ fn same_payload(found: &MemoryPayload, expected: &MemoryPayload, memory_type: &s
             metadata.remove("ts");
         }
     }
+    normalize_identity_metadata(&mut found_metadata);
+    normalize_identity_metadata(&mut expected_metadata);
     found.content == expected.content
         && found.user_id == expected.user_id
         && found.memory_type == expected.memory_type
@@ -421,6 +568,25 @@ fn same_payload(found: &MemoryPayload, expected: &MemoryPayload, memory_type: &s
         && found.location == expected.location
         && found.location_lines == expected.location_lines
         && found_metadata == expected_metadata
+}
+
+/// Removes the two presentation-only differences from a metadata object
+/// before identity comparison: `rule_ids_triggered` is a set (its order is
+/// not identity) and an explicit `null` is the same as an absent key (the
+/// store may materialize either shape).
+fn normalize_identity_metadata(metadata: &mut Value) {
+    let Some(object) = metadata.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::Array(rules)) = object.get_mut("rule_ids_triggered") {
+        let mut sorted: Vec<String> = rules
+            .iter()
+            .map(|rule| rule.as_str().unwrap_or_default().to_string())
+            .collect();
+        sorted.sort_unstable();
+        *rules = sorted.into_iter().map(Value::String).collect();
+    }
+    object.retain(|_, value| !value.is_null());
 }
 
 #[async_trait]
@@ -535,6 +701,7 @@ impl MemorySubscriber for GuardEventLog {
                         payload_hash: *payload_hash,
                         verdict,
                         rule_ids_triggered,
+                        ts: ctx.ts,
                     },
                 ) =>
             {
@@ -590,9 +757,9 @@ fn durable_audit_identity(delivery: Option<DurableDelivery>) -> Option<(u64, u64
 ///
 /// It compares the whole written row, not a few identifying fields: a planted
 /// or half-written row under the predictable id must not be acked just because
-/// its trace and verdict agree. `ts` is compared against itself -- the bus
-/// stamps it afresh on every attempt while the committed row keeps the first
-/// attempt's -- and the facet fields are compared through the store's own
+/// its trace and verdict agree. `ts` is excluded from identity on both sides --
+/// the bus stamps it afresh on every attempt while the committed row keeps the
+/// first attempt's -- and the facet fields are compared through the store's own
 /// normalizer, which materializes them on every write.
 ///
 /// `payload_hash` is 32 bits, so two different payloads collide with
@@ -636,32 +803,58 @@ fn records_this_call(
     // The store materializes the facet fields into every written metadata
     // object, so the expected row is built through the same normalizer instead
     // of hand-listing keys: an extra, missing or altered key is a mismatch.
-    // `ts` is taken from the committed row because the bus stamps it afresh on
-    // every attempt while the row keeps the first attempt's.
+    // `ts` is not identity -- the bus stamps it afresh on every attempt while
+    // the row keeps the first attempt's -- so it is compared on neither side
+    // (see `same_payload` for the same exclusion on drop rows). The rule list
+    // is compared as the multiset below, so both metadata copies are sorted
+    // first: a reordered replay is the same call.
     let Some(stored_ts) = row.metadata.get("ts").and_then(|ts| ts.as_i64()) else {
         return false;
     };
+    let mut expected_rules: Vec<String> = expected
+        .rule_ids_triggered
+        .iter()
+        .map(String::from)
+        .collect();
+    expected_rules.sort_unstable();
     let mut expected_metadata = json!({
         "trace_id": expected.trace_id,
         "action_type": expected.action_type,
         "payload_hash": expected.payload_hash,
         "verdict": expected.verdict,
-        "rule_ids_triggered": stored_rules,
-        "ts": stored_ts,
+        "rule_ids_triggered": expected_rules,
         "namespace": expected.namespace,
         "source": "thalamic_bus:guard_event_log",
     });
+    // Materialized from THIS attempt's stamp, never the stored row's: the facet
+    // history must be compared, not copied from the row it is compared to.
     crate::domain::materialize_facets_bitemporal(
         GUARD_EVENT_TYPE,
         &mut expected_metadata,
-        stored_ts,
+        expected.ts,
     );
     // Compare through the same normalization instead of requiring the facet
     // fields literally: a store with its own write path materializes them, the
     // trait default (plain `upsert`) does not, and both must recognize the same
     // committed call. Any other extra, missing or altered key still mismatches.
     let mut stored_metadata = row.metadata.clone();
+    if let Some(metadata) = stored_metadata.as_object_mut() {
+        metadata.remove("ts");
+        if let Some(Value::Array(rules)) = metadata.get_mut("rule_ids_triggered") {
+            let mut sorted: Vec<String> = rules
+                .iter()
+                .map(|rule| rule.as_str().unwrap_or_default().to_string())
+                .collect();
+            sorted.sort_unstable();
+            *rules = sorted.into_iter().map(Value::String).collect();
+        }
+    }
     crate::domain::materialize_facets_bitemporal(GUARD_EVENT_TYPE, &mut stored_metadata, stored_ts);
+    // The facet timestamps are the write's clock, which is the one thing a
+    // replay legitimately changes; the facet names and their active/retracted
+    // state are identity and stay compared.
+    normalize_facet_history(&mut expected_metadata);
+    normalize_facet_history(&mut stored_metadata);
 
     row.memory_type == GUARD_EVENT_TYPE
         && row.user_id == SYSTEM_USER_ID
@@ -684,6 +877,31 @@ fn records_this_call(
                 &stored_rules_owned,
                 expected.payload_hash,
             )
+}
+
+/// Drop the timestamps from a materialized facet history before identity
+/// comparison: `valid_from`/`valid_to` are the write's clock, and a replay is
+/// stamped afresh. The facet name, its `inferred` flag and whether it is active
+/// (`valid_to` null) or retracted stay compared; entries are sorted so history
+/// order is not identity either.
+fn normalize_facet_history(metadata: &mut Value) {
+    let Some(entries) = metadata
+        .get_mut("facets_bitemporal")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for entry in entries.iter_mut() {
+        let Some(object) = entry.as_object_mut() else {
+            continue;
+        };
+        for key in ["valid_from", "valid_to"] {
+            if object.get(key).map(|value| !value.is_null()) == Some(true) {
+                object.insert(key.to_string(), json!("when"));
+            }
+        }
+    }
+    entries.sort_by_key(|entry| entry.to_string());
 }
 
 /// One row's id, owned by the namespace the call was made in.
@@ -1333,12 +1551,14 @@ mod tests {
         );
     }
 
-    /// #714 P2-8: the quarantine ack is payload equality, not a field
-    /// checklist. A row under the deterministic quarantine id that agrees with
-    /// every field the enumerative comparison looked at but carries different
-    /// content is not the prior quarantine and must not be acked.
+    /// #714 P2-8 + #664 P2-7: the quarantine ack is payload equality, not a
+    /// field checklist. A row under the deterministic quarantine id that
+    /// agrees with every compared field but carries different content is not
+    /// the prior quarantine -- and because nothing ever overwrites that id,
+    /// retrying can never succeed. The entry is acked after a fallback drop
+    /// row records the poison, instead of retrying forever.
     #[tokio::test]
-    async fn a_quarantine_id_holding_a_different_payload_is_not_acked() {
+    async fn a_quarantine_id_holding_a_different_payload_is_acked_with_a_fallback_drop() {
         let (_dir, store) = scratch("quarantine-payload");
         store.init("poisoned").await.expect("init");
         let delivery = audit_delivery(77, 21);
@@ -1401,9 +1621,17 @@ mod tests {
             chrono::Utc::now().timestamp(),
         )
         .await;
-        assert!(
-            refused.is_err(),
-            "a lookalike quarantine row is not a prior quarantine"
+        refused.expect("a permanent quarantine conflict is acked, not retried");
+        let (_, fallback) = store
+            .get("poisoned", "poisoned::guard_event_drop::77::21")
+            .await
+            .expect("read the fallback drop")
+            .expect("the fallback drop records the poison");
+        assert_eq!(fallback.memory_type, "guard_event_drop");
+        assert_eq!(
+            fallback.metadata["quarantine_id"],
+            serde_json::json!(quarantine_id),
+            "the drop names the id that could not be written"
         );
     }
 
@@ -1485,6 +1713,18 @@ mod tests {
             }),
             ("non-integer ts", |row, _| {
                 row.metadata["ts"] = serde_json::json!("later")
+            }),
+            ("rule_ids_triggered", |row, _| {
+                row.metadata["rule_ids_triggered"] = serde_json::json!(["rule.c"])
+            }),
+            ("retracted facet", |row, _| {
+                row.metadata["facets_bitemporal"] = serde_json::json!([{
+                    "facet": "enforced-rule",
+                    "inferred": true,
+                    "valid_from": 5,
+                    "valid_to": 6
+                }]);
+                row.metadata["facets"] = serde_json::json!(["enforced-rule"]);
             }),
             ("nonzero vector", |_, vector| vector[0] = 1.0),
         ];
@@ -1807,6 +2047,84 @@ mod tests {
         assert_eq!(sub.namespace_mismatch_drops(), 2);
     }
 
+    /// The quarantine identity compares rule ids as a set and treats an
+    /// explicit null as an absent key: a retry that rewrites either shape is
+    /// the same quarantine, while a different rule is not (#714 P3-3, P3-4).
+    #[test]
+    fn same_payload_normalizes_rule_order_and_explicit_nulls() {
+        let row = |metadata: serde_json::Value| MemoryPayload {
+            content: "q".to_string(),
+            user_id: SYSTEM_USER_ID.to_string(),
+            memory_type: GUARD_EVENT_QUARANTINE_TYPE.to_string(),
+            agent_name: Some("thalamic_bus".to_string()),
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        let base = json!({"rule_ids_triggered": ["a", "b"], "trace_id": "t"});
+        let reordered = json!({"rule_ids_triggered": ["b", "a"], "trace_id": "t"});
+        let nulled = json!({"rule_ids_triggered": ["a", "b"], "trace_id": "t", "verdict": null});
+        let changed = json!({"rule_ids_triggered": ["a", "c"], "trace_id": "t"});
+        assert!(same_payload(
+            &row(base.clone()),
+            &row(reordered),
+            GUARD_EVENT_QUARANTINE_TYPE
+        ));
+        assert!(same_payload(
+            &row(base.clone()),
+            &row(nulled),
+            GUARD_EVENT_QUARANTINE_TYPE
+        ));
+        assert!(!same_payload(
+            &row(base),
+            &row(changed),
+            GUARD_EVENT_QUARANTINE_TYPE
+        ));
+    }
+
+    /// `ts` is the one field excluded from identity on purpose (the bus stamps
+    /// each attempt afresh while the row keeps the first), but everything else
+    /// is compared against the incoming call -- never against the stored row.
+    #[test]
+    fn records_this_call_excludes_only_the_attempt_stamp() {
+        let row = audit_payload(
+            "ns",
+            "trace",
+            "shell",
+            7,
+            "deny",
+            &["b".to_string(), "a".to_string()],
+            100,
+        );
+        let vector = vec![0.0; TEST_DIMENSIONS];
+        let rules = vec!["a".to_string(), "b".to_string()];
+        let expected = |ts: i64| ExpectedCall {
+            namespace: "ns",
+            trace_id: "trace",
+            action_type: "shell",
+            payload_hash: 7,
+            verdict: "deny",
+            rule_ids_triggered: &rules,
+            ts,
+        };
+        assert!(records_this_call(
+            &row,
+            &vector,
+            TEST_DIMENSIONS,
+            &expected(100)
+        ));
+        assert!(
+            records_this_call(&row, &vector, TEST_DIMENSIONS, &expected(999)),
+            "a later attempt stamp is the same call"
+        );
+        let mut wrong_rules = row.clone();
+        wrong_rules.metadata["rule_ids_triggered"] = json!(["a", "c"]);
+        assert!(
+            !records_this_call(&wrong_rules, &vector, TEST_DIMENSIONS, &expected(100)),
+            "the rule list is compared against the call, not itself"
+        );
+    }
+
     /// The counted-id set is a diagnostic window, not a ledger: it must not
     /// grow without bound for the daemon's life, and eviction must not stop
     /// counting.
@@ -1888,9 +2206,12 @@ mod tests {
     /// The quarantine id is deterministic, so the retry's read-back can land
     /// on a stale or partial row. When its routing fields agree but the found
     /// call's details do not, it is a collision, not the prior quarantine:
-    /// acking it would leave operators holding the wrong record (#714).
+    /// acking it as the prior one would leave operators holding the wrong
+    /// record (#714). But the id can never be freed by retrying, so the entry
+    /// is acked after a fallback drop row instead of looping forever (#664
+    /// P2-7).
     #[tokio::test]
-    async fn a_quarantine_id_held_by_a_row_with_other_found_details_is_not_acked() {
+    async fn a_quarantine_id_collision_acks_after_a_fallback_drop() {
         let (_dir, store) = scratch("quarantine-collision");
         store
             .init("collide")
@@ -1950,18 +2271,10 @@ mod tests {
             .await
             .expect("plant the stale quarantine row");
 
-        let refused = deliver(
-            &store,
-            "collide",
-            delivery,
-            &guarded("collide", "retry-trace"),
-            4242,
-        )
-        .await;
-        assert!(
-            refused.is_err(),
-            "a quarantine-id collision is never acked as the prior quarantine"
-        );
+        let pulse = guarded("collide", "retry-trace");
+        deliver(&store, "collide", delivery, &pulse, 4242)
+            .await
+            .expect("a permanent quarantine collision is acked after the fallback");
         let (_, row) = store
             .get("collide", &quarantine_id)
             .await
@@ -1976,6 +2289,98 @@ mod tests {
             json!("some-other-trace"),
             "and its found-call details are untouched"
         );
+        let fallback_id = "collide::guard_event_drop::77::21";
+        let (_, fallback) = store
+            .get("collide", fallback_id)
+            .await
+            .expect("read the fallback row")
+            .expect("the fallback drop is recorded");
+        assert_eq!(fallback.memory_type, GUARD_EVENT_DROP_TYPE);
+        assert_eq!(fallback.metadata["quarantine_id"], json!(quarantine_id));
+        assert_eq!(fallback.metadata["conflicted_id"], json!(durable_id));
+
+        // A replay finds its own fallback row and acks without a second write.
+        deliver(&store, "collide", delivery, &pulse, 4243)
+            .await
+            .expect("the replay of the fallback is acked");
+        let fallback_rows: Vec<String> = store
+            .list("collide", None, Some(GUARD_EVENT_DROP_TYPE))
+            .await
+            .expect("list rows")
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(fallback_rows, vec![fallback_id.to_string()]);
+    }
+
+    /// When the fallback id is held by a foreign row too, nothing can be
+    /// written under either id, so the entry is acked rather than retried
+    /// forever; the error log is the record and neither row is touched.
+    #[tokio::test]
+    async fn a_double_quarantine_collision_acks_without_overwriting() {
+        let (_dir, store) = scratch("quarantine-double-collision");
+        store
+            .init("twice")
+            .await
+            .expect("the namespace's table exists");
+        let delivery = audit_delivery(77, 22);
+        let durable_id = audit_id("twice", Some(delivery));
+        store
+            .append_record(
+                "twice",
+                &durable_id,
+                vec![0.0; TEST_DIMENSIONS],
+                audit_payload(
+                    "twice",
+                    "the-wrong-call",
+                    "shell",
+                    1,
+                    "deny",
+                    &["rule.x".to_string()],
+                    1,
+                ),
+            )
+            .await
+            .expect("plant the colliding audit row");
+        let planted = |id: &str| MemoryPayload {
+            content: format!("occupied {id}"),
+            user_id: SYSTEM_USER_ID.to_string(),
+            memory_type: "operator_note".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({ "note": id }),
+        };
+        for id in [
+            "twice::guard_event_quarantine::77::22",
+            "twice::guard_event_drop::77::22",
+        ] {
+            store
+                .append_record("twice", id, vec![0.0; TEST_DIMENSIONS], planted(id))
+                .await
+                .expect("plant the occupying row");
+        }
+
+        deliver(
+            &store,
+            "twice",
+            delivery,
+            &guarded("twice", "retry-trace"),
+            4242,
+        )
+        .await
+        .expect("a double collision is acked, not retried forever");
+        for id in [
+            "twice::guard_event_quarantine::77::22",
+            "twice::guard_event_drop::77::22",
+        ] {
+            let (_, row) = store
+                .get("twice", id)
+                .await
+                .expect("read the planted row")
+                .expect("the planted row survives");
+            assert_eq!(row.content, format!("occupied {id}"));
+        }
     }
 
     /// #664 P2-7 / panel P1: a pulse/context namespace mismatch is a permanent

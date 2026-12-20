@@ -365,9 +365,20 @@ function pathParts(rel: string): string[] {
   return rel.split(/[\\/]/).filter((part) => part !== '' && part !== '.')
 }
 
-/** The nearest folder at or above `dir` holding `.git` (folder or file). */
+/** The nearest folder at or above `dir` holding a real `.git` (folder or file).
+ *  A linked or otherwise non-regular marker is not a checkout: the gitdir it
+ *  names would be read and trusted through an arbitrary path (P3-8). */
 function checkoutTop(dir: string): string | null {
-  return ancestorsOf(dir).find((d) => existsSync(join(d, '.git'))) ?? null
+  return (
+    ancestorsOf(dir).find((d) => {
+      try {
+        const st = lstatSync(join(d, '.git'))
+        return !st.isSymbolicLink() && (st.isDirectory() || st.isFile())
+      } catch {
+        return false
+      }
+    }) ?? null
+  )
 }
 
 /** `rel` against `base` unless it is already absolute. */
@@ -745,22 +756,26 @@ export function readHarnessConfig(
 const CLAUDE_SESSION_DIRS_KEEP = 20
 
 /**
- * True only when `stateDir` is a real `.NeuroStrata` directly under `root`,
- * every step a real directory (no link/junction), and `sessionPath` is absent
- * or a real file. A repo-controlled link can point into another project, so
- * SessionStart must not read or write session state through one (#378 F8).
- */
-/**
  * A preflight `lstat` may miss an entry another writer is deleting right now.
  * Windows reports that delete-pending entry as `EPERM`, the same busy state
- * the lock protocol's opens see, so it is not a refusal: acquisition waits it
- * out and re-checks the path itself. Only a real miss or a lasting denial is
- * decided here.
+ * the lock protocol's opens see. For the lock and break markers the
+ * acquisition that follows waits it out; the session file itself is read once,
+ * so tolerating the busy state here only keeps a momentary delete from
+ * refusing the session -- its bounded read still decides a lasting denial.
+ * Only a real miss or a lasting denial is decided here (D-2).
  */
 function preflightMissIsExpected(err: unknown): boolean {
   return errnoCode(err) === 'ENOENT' || lockEntryIsBusy(err)
 }
 
+/**
+ * True only when `stateDir` is a real `.NeuroStrata` directly under `root`,
+ * every step a real directory (no link/junction), and `sessionPath` is absent,
+ * a real file, or momentarily busy (a delete-pending entry, which only the
+ * lock protocol can wait out). A repo-controlled link can point into another
+ * project, so SessionStart must not read or write session state through one
+ * (#378 F8).
+ */
 function safeProjectStateDir(
   root: string,
   stateDir: string,
@@ -779,6 +794,7 @@ function safeProjectStateDir(
     if (realRoot === null || realState === null) return false
     if (realState !== join(realRoot, '.NeuroStrata')) return false
     try {
+      sessionLockTestHooks.beforePreflightStat?.({ path: sessionPath })
       const st = lstatSync(sessionPath)
       if (st.isSymbolicLink() || !st.isFile()) return false
     } catch (err) {
@@ -789,6 +805,9 @@ function safeProjectStateDir(
     // read/rename/unlink, so refuse it before any acquisition starts.
     for (const suffix of ['.lock', '.lock.break']) {
       try {
+        sessionLockTestHooks.beforePreflightStat?.({
+          path: `${sessionPath}${suffix}`
+        })
         const st = lstatSync(`${sessionPath}${suffix}`)
         if (st.isSymbolicLink() || !st.isFile()) return false
       } catch (err) {
@@ -918,8 +937,18 @@ function errnoCode(err: unknown): string | undefined {
  * delete-pending entry as `EPERM` too, so the daemon's separate
  * `lock_entry_is_deleting` case has no plugin counterpart.
  */
+function isWindowsBusyError(err: unknown, windowsBusy: boolean): boolean {
+  const code = errnoCode(err)
+  // Windows reports both a delete-pending entry (`EPERM`) and a reader that
+  // does not share delete access (`EBUSY`); every loop treats them alike.
+  return windowsBusy && (code === 'EPERM' || code === 'EBUSY')
+}
+
 function lockEntryIsBusy(err: unknown): boolean {
-  return process.platform === 'win32' && errnoCode(err) === 'EPERM'
+  return isWindowsBusyError(
+    err,
+    process.platform === 'win32' || sessionLockTestHooks.windowsBusy === true
+  )
 }
 
 function safeUnlink(path: string): void {
@@ -1110,6 +1139,17 @@ function sleepLockBackoff(deadline: number, attempt: number): void {
   sleepSync(Math.min(sessionLockBackoff(attempt), deadline - now))
 }
 
+/**
+ * One bounded wait on a busy entry. `true` means another attempt is worth
+ * making; `false` means the deadline passed. Every busy loop shares it, so
+ * they all pace and time out a busy entry the same way (D-7).
+ */
+function waitOutBusy(deadline: number, attempt: number): boolean {
+  if (sessionLockNow() >= deadline) return false
+  sleepLockBackoff(deadline, attempt)
+  return true
+}
+
 function newSessionLockToken(): string {
   return `${process.pid}-${Date.now()}-${sessionLockSeq++}-${Math.random()
     .toString(36)
@@ -1186,49 +1226,96 @@ function writeLockPayload(path: string, token: string): void {
  * Remove an entry only while it still has this token and is still a regular
  * file (not a symlink swapped in after the read). `true` also covers an
  * already-absent entry.
+ *
+ * `callerDeadline` composes with the release's own bounded wait: a caller with
+ * a shorter deadline is honored, never stretched to the full release wait
+ * (D-5).
  */
-function releaseSessionEntry(path: string, token: string): boolean {
-  const deadline = sessionLockNow() + SESSION_LOCK_RELEASE_WAIT_MS
-  for (let attempt = 0; ; attempt++) {
+function releaseSessionEntry(
+  path: string,
+  token: string,
+  callerDeadline?: number
+): boolean {
+  const started = sessionLockNow()
+  const deadline = Math.min(
+    callerDeadline ?? Number.POSITIVE_INFINITY,
+    started + SESSION_LOCK_RELEASE_WAIT_MS
+  )
+  let attempt = 0
+  const giveUpBusy = (key: string, what: string): false => {
+    warnSessionFile(
+      `${key}:${path}`,
+      `could not ${what} ${path} (still busy after ${Math.round(
+        sessionLockNow() - started
+      )}ms)`
+    )
+    return false
+  }
+  while (true) {
     const entry = readLockEntry(path)
     if (entry.kind === 'missing') return true
     if (entry.kind === 'busy') {
       // Windows reports an entry its last holder is deleting as EPERM until
       // that handle closes. Giving up here would orphan the lock (or break
-      // marker) for every later acquirer, so retry within a short deadline.
-      if (sessionLockNow() >= deadline) {
-        warnSessionFile(
-          `unlock-busy:${path}`,
-          `could not remove the session file lock ${path} (still busy after ${SESSION_LOCK_RELEASE_WAIT_MS}ms)`
-        )
-        return false
+      // marker) for every later acquirer, so retry within the deadline.
+      if (!waitOutBusy(deadline, attempt++)) {
+        return giveUpBusy('unlock-busy', 'remove the session file lock')
       }
-      sleepLockBackoff(deadline, attempt)
       continue
     }
     if (entry.kind !== 'file' || entry.snapshot.token !== token) return false
     let st
     try {
+      sessionLockTestHooks.beforeReleaseStat?.({ path })
       st = lstatSync(path)
     } catch (err) {
       if (errnoCode(err) === 'ENOENT') return true
-      if (lockEntryIsBusy(err) && sessionLockNow() < deadline) {
-        sleepLockBackoff(deadline, attempt)
+      if (lockEntryIsBusy(err)) {
+        if (!waitOutBusy(deadline, attempt++)) {
+          // D-6: this expiry warns like the read and unlink branches.
+          return giveUpBusy(
+            'unlock-lstat-busy',
+            'inspect the session file lock'
+          )
+        }
         continue
       }
       return false
     }
     if (st.isSymbolicLink() || !st.isFile()) return false
+    // The verify above and the unlink below are not one operation: pin the
+    // entry's identity once more immediately before removing it, so a
+    // swapped-in entry is refused instead of deleted (D-4).
+    sessionLockTestHooks.beforeReleaseRecheck?.({ path })
+    const pinned = readLockEntry(path)
+    if (pinned.kind === 'busy') {
+      if (!waitOutBusy(deadline, attempt++)) {
+        return giveUpBusy('unlock-busy', 'remove the session file lock')
+      }
+      continue
+    }
+    if (
+      pinned.kind !== 'file' ||
+      !sameLockIdentity(entry.snapshot, pinned.snapshot)
+    ) {
+      return false
+    }
     try {
+      sessionLockTestHooks.beforeReleaseUnlink?.({ path })
       unlinkSync(path)
       return true
     } catch (err) {
       if (errnoCode(err) === 'ENOENT') return true
-      const busy =
-        lockEntryIsBusy(err) ||
-        (process.platform === 'win32' && errnoCode(err) === 'EBUSY')
-      if (busy && sessionLockNow() < deadline) {
-        sleepLockBackoff(deadline, attempt)
+      if (lockEntryIsBusy(err)) {
+        if (!waitOutBusy(deadline, attempt++)) {
+          warnSessionFile(
+            `unlock-error:${path}`,
+            `could not remove the session file lock ${path} (${String(
+              (err as Error)?.message ?? err
+            )})`
+          )
+          return false
+        }
         continue
       }
       warnSessionFile(
@@ -1252,13 +1339,17 @@ function releaseSessionEntry(path: string, token: string): boolean {
  * `breakStaleSessionLock`. Leaving it behind would make every later
  * acquisition wait out a marker no live breaker owns.
  */
-function recoverStaleBreak(breakPath: string, observed: LockSnapshot): boolean {
+function recoverStaleBreak(
+  breakPath: string,
+  observed: LockSnapshot,
+  deadline?: number
+): boolean {
   const entry = readLockEntry(breakPath)
   if (entry.kind !== 'file') return false
   if (!snapshotIsStale(entry.snapshot, SESSION_LOCK_BREAK_TTL_MS)) return false
   if (!sameLockIdentity(observed, entry.snapshot)) return false
   if (entry.snapshot.token !== null) {
-    return releaseSessionEntry(breakPath, entry.snapshot.token)
+    return releaseSessionEntry(breakPath, entry.snapshot.token, deadline)
   }
   // No token to verify against: recheck that the marker is still stale and
   // still tokenless as the same identity just observed, so a concurrent
@@ -1307,6 +1398,18 @@ interface SessionLockTestHooks {
   beforeBreakRecheck?: (info: { breakPath: string }) => void
   beforeBreakRename?: (info: { breakPath: string }) => void
   beforeLockOpen?: (info: { path: string }) => void
+  /** Injects a stat failure at the session-file preflight. */
+  beforePreflightStat?: (info: { path: string }) => void
+  /** Injects a stat failure just before a release re-verifies its entry. */
+  beforeReleaseStat?: (info: { path: string }) => void
+  /** Runs between a release's verification and its identity recheck. */
+  beforeReleaseRecheck?: (info: { path: string }) => void
+  /** Injects a release-time unlink failure. */
+  beforeReleaseUnlink?: (info: { path: string }) => void
+  /** Injects a rename failure in the replace-with-retry path. */
+  beforeRenameReplace?: (info: { from: string; to: string }) => void
+  /** Treats `EPERM`/`EBUSY` as the Windows busy states on any host. */
+  windowsBusy?: boolean
 }
 
 let sessionLockTestHooks: SessionLockTestHooks = {}
@@ -1344,7 +1447,7 @@ function postAcquireBarrier(
     if (entry.kind === 'file') {
       if (
         snapshotIsStale(entry.snapshot, SESSION_LOCK_BREAK_TTL_MS) &&
-        recoverStaleBreak(breakPath, entry.snapshot)
+        recoverStaleBreak(breakPath, entry.snapshot, deadline)
       ) {
         continue
       }
@@ -1390,7 +1493,7 @@ function breakStaleSessionLock(
     if (entry.kind !== 'file') return false
     if (!snapshotIsStale(entry.snapshot, SESSION_LOCK_BREAK_TTL_MS))
       return false
-    if (!recoverStaleBreak(breakPath, entry.snapshot)) return false
+    if (!recoverStaleBreak(breakPath, entry.snapshot, deadline)) return false
     if (sessionLockNow() >= deadline) return false
     try {
       writeLockPayload(breakPath, token)
@@ -1424,7 +1527,7 @@ function breakStaleSessionLock(
     safeUnlink(stale)
     return true
   } finally {
-    releaseSessionEntry(breakPath, token)
+    releaseSessionEntry(breakPath, token, deadline)
   }
 }
 
@@ -1472,7 +1575,7 @@ function acquireSessionFileLock(
     if (breakEntry.kind === 'file') {
       if (
         snapshotIsStale(breakEntry.snapshot, SESSION_LOCK_BREAK_TTL_MS) &&
-        recoverStaleBreak(breakPath, breakEntry.snapshot)
+        recoverStaleBreak(breakPath, breakEntry.snapshot, deadline)
       ) {
         continue
       }
@@ -1487,8 +1590,7 @@ function acquireSessionFileLock(
       const code = errnoCode(err)
       if (code === 'EINTR') continue
       if (lockEntryIsBusy(err)) {
-        sleepLockBackoff(deadline, attempt)
-        attempt++
+        if (waitOutBusy(deadline, attempt)) attempt++
         continue
       }
       if (code !== 'EEXIST') {
@@ -1510,8 +1612,7 @@ function acquireSessionFileLock(
       }
       if (entry.kind === 'missing') continue
       if (entry.kind === 'busy') {
-        sleepLockBackoff(deadline, attempt)
-        attempt++
+        if (waitOutBusy(deadline, attempt)) attempt++
         continue
       }
       if (
@@ -1528,7 +1629,7 @@ function acquireSessionFileLock(
     const ownEntry = readLockEntry(lockPath)
     if (ownEntry.kind !== 'file' || ownEntry.snapshot.token !== token) {
       // Already gone or replaced; it is not ours, so release only on a match.
-      releaseSessionEntry(lockPath, token)
+      releaseSessionEntry(lockPath, token, deadline)
       continue
     }
     const own = ownEntry.snapshot
@@ -1585,8 +1686,19 @@ export const __sessionFileLockTest = {
   ): SessionFileLockTestHandle | null {
     return acquireSessionFileLock(sessionPath, timeoutMs)
   },
-  release(handle: SessionFileLockTestHandle): void {
-    releaseSessionFileLock(handle)
+  release(handle: SessionFileLockTestHandle, deadline?: number): void {
+    releaseSessionEntry(handle.lockPath, handle.token, deadline)
+  },
+  /** Rename over an existing file with the busy retry, for busy-class tests. */
+  renameReplacing(from: string, to: string): void {
+    renameReplacing(from, to)
+  },
+  /** The busy predicate with the Windows state forced on or off. */
+  busyError(code: string, windowsBusy: boolean): boolean {
+    return isWindowsBusyError(
+      Object.assign(new Error(code), { code }),
+      windowsBusy
+    )
   },
   /** Recover a stale marker using its current snapshot, for gate tests. */
   recoverStaleBreak(breakPath: string): boolean {
@@ -1893,16 +2005,14 @@ const RENAME_REPLACE_WAIT_MS = 500
  */
 function renameReplacing(from: string, to: string): void {
   const deadline = sessionLockNow() + RENAME_REPLACE_WAIT_MS
-  for (let attempt = 0; ; attempt++) {
+  let attempt = 0
+  while (true) {
     try {
+      sessionLockTestHooks.beforeRenameReplace?.({ from, to })
       renameSync(from, to)
       return
     } catch (err) {
-      const busy =
-        lockEntryIsBusy(err) ||
-        (process.platform === 'win32' && errnoCode(err) === 'EBUSY')
-      if (!busy || sessionLockNow() >= deadline) throw err
-      sleepLockBackoff(deadline, attempt)
+      if (!lockEntryIsBusy(err) || !waitOutBusy(deadline, attempt++)) throw err
     }
   }
 }
@@ -3718,12 +3828,20 @@ function wsCanonicalProjectRoot(projectRoot: string): string | null {
   }
 }
 /**
- * The working set's project id: SHA-256 of the real root written with `/`,
- * trailing slashes removed (a drive root `C:\` hashes as `C:`).
+ * The working set's project id: SHA-256 of the real root written with `/`
+ * and trailing slashes removed -- except a lone `/`, which is already the
+ * whole root (a drive root `C:\` hashes as `C:`).
  */
-export function wsProjectId(projectRoot: string): string | null {
+function wsProjectId(projectRoot: string): string | null {
   const canonical = wsCanonicalProjectRoot(projectRoot)
   return canonical === null ? null : wsSha(canonical)
+}
+
+/** Internal seams for the working-set tests in `test.mjs`. */
+export const __workingSetTest = {
+  projectId(projectRoot: string): string | null {
+    return wsProjectId(projectRoot)
+  }
 }
 function wsScope(value: WorkingSetScope): WorkingSetScope | null {
   const rec = wsRecord(value)

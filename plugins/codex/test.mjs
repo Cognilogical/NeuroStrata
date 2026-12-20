@@ -30,7 +30,7 @@ import plugin, {
   SUBAGENT_CONTEXT_MARKER,
   buildSubagentContextHeader,
   injectSubagentPrompt,
-  wsProjectId
+  __workingSetTest
 } from './dist/index.js'
 
 function resetModuleState() {
@@ -197,21 +197,23 @@ function createMockDaemonServer(port = 0) {
                       type: 'text',
                       text: JSON.stringify({
                         files: (params.arguments?.files ?? []).map((path) => ({
-                        path,
-                        memories: [
-                          {
-                            id: 'mem-rule-1',
-                            valid_from: '2026-01-01T00:00:00Z',
-                            memory_type: 'rule',
-                            content: 'Always claim a task before editing files.'
-                          },
-                          {
-                            id: 'mem-fact-2',
-                            valid_from: '2026-01-02T00:00:00Z',
-                            memory_type: 'fact',
-                            content: 'The daemon serves MCP on 127.0.0.1:34343.'
-                          }
-                        ]
+                          path,
+                          memories: [
+                            {
+                              id: 'mem-rule-1',
+                              valid_from: '2026-01-01T00:00:00Z',
+                              memory_type: 'rule',
+                              content:
+                                'Always claim a task before editing files.'
+                            },
+                            {
+                              id: 'mem-fact-2',
+                              valid_from: '2026-01-02T00:00:00Z',
+                              memory_type: 'fact',
+                              content:
+                                'The daemon serves MCP on 127.0.0.1:34343.'
+                            }
+                          ]
                         }))
                       })
                     }
@@ -832,7 +834,7 @@ test('UserPromptSubmit preserves typed edges in the working set', () => {
     )
     parent.working_set = {
       version: 1,
-      project_id: wsProjectId(root),
+      project_id: __workingSetTest.projectId(root),
       namespace: 'gc-codex',
       session_id: 'ses-codex-gc',
       epoch: 0,
@@ -912,8 +914,9 @@ test('working-set GC failures and unknown events return neutral success', () => 
 // ── PR #400: event-specific hook failure replies ────────────────────────
 test('hook runner replies in the shape of the failing event (#400)', async () => {
   const { spawnSync } = await import('node:child_process')
-  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } =
-    await import('node:fs')
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import(
+    'node:fs'
+  )
   const { tmpdir } = await import('node:os')
   const { join, dirname } = await import('node:path')
   const { fileURLToPath } = await import('node:url')

@@ -125,6 +125,29 @@ interface SessionLockTestHooks {
     beforeLockOpen?: (info: {
         path: string;
     }) => void;
+    /** Injects a stat failure at the session-file preflight. */
+    beforePreflightStat?: (info: {
+        path: string;
+    }) => void;
+    /** Injects a stat failure just before a release re-verifies its entry. */
+    beforeReleaseStat?: (info: {
+        path: string;
+    }) => void;
+    /** Runs between a release's verification and its identity recheck. */
+    beforeReleaseRecheck?: (info: {
+        path: string;
+    }) => void;
+    /** Injects a release-time unlink failure. */
+    beforeReleaseUnlink?: (info: {
+        path: string;
+    }) => void;
+    /** Injects a rename failure in the replace-with-retry path. */
+    beforeRenameReplace?: (info: {
+        from: string;
+        to: string;
+    }) => void;
+    /** Treats `EPERM`/`EBUSY` as the Windows busy states on any host. */
+    windowsBusy?: boolean;
 }
 export interface SessionFileLockTestHandle {
     lockPath: string;
@@ -137,7 +160,11 @@ export interface SessionFileLockTestHandle {
  */
 export declare const __sessionFileLockTest: {
     acquire(sessionPath: string, timeoutMs?: number): SessionFileLockTestHandle | null;
-    release(handle: SessionFileLockTestHandle): void;
+    release(handle: SessionFileLockTestHandle, deadline?: number): void;
+    /** Rename over an existing file with the busy retry, for busy-class tests. */
+    renameReplacing(from: string, to: string): void;
+    /** The busy predicate with the Windows state forced on or off. */
+    busyError(code: string, windowsBusy: boolean): boolean;
     /** Recover a stale marker using its current snapshot, for gate tests. */
     recoverStaleBreak(breakPath: string): boolean;
     setHooks(hooks: SessionLockTestHooks | null): void;
@@ -639,11 +666,10 @@ export interface ActiveSessionState {
     [key: string]: unknown;
 }
 export type WorkingSetExpansion = (request: WorkingSetExpansionRequest) => Promise<WorkingSetNode | WorkingSetStub | null>;
-/**
- * The working set's project id: SHA-256 of the real root written with `/`,
- * trailing slashes removed (a drive root `C:\` hashes as `C:`).
- */
-export declare function wsProjectId(projectRoot: string): string | null;
+/** Internal seams for the working-set tests in `test.mjs`. */
+export declare const __workingSetTest: {
+    projectId(projectRoot: string): string | null;
+};
 /** Mirrors the first-match Rust/Lean working-set decision table exactly. */
 export declare function evaluateWorkingSetEviction(input: {
     tier: WorkingSetTier;

@@ -31,7 +31,7 @@ import plugin, {
   injectSubagentPrompt,
   WORKING_SET_FRAME_OPEN,
   WORKING_SET_FRAME_CLOSE,
-  wsProjectId
+  __workingSetTest
 } from './dist/index.js'
 
 function resetModuleState() {
@@ -1087,7 +1087,7 @@ test('hook runner rotates the deferred Golden Rules window on PostToolUse', asyn
   try {
     writeMarker(root, 'gc-opencode')
     mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
-    const projectId = wsProjectId(root)
+    const projectId = __workingSetTest.projectId(root)
     const mkRule = (i) => {
       const id = `rule:deferred-${i}-${'x'.repeat(900)}`
       const summary = 's'.repeat(512)

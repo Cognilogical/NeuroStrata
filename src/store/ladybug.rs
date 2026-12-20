@@ -3076,14 +3076,16 @@ fn cap_lock_path_for(local_path: &std::path::Path) -> std::path::PathBuf {
     canonical_store_path(local_path).with_extension("store-cap.lock")
 }
 
-/// The cap-lock deadline. `Instant` arithmetic panics on overflow for extreme
-/// budgets (e.g. a huge `NEUROSTRATA_WRITE_TIMEOUT_SECS`), so an unrepresentable
-/// deadline is treated as effectively unbounded (one day) rather than as
-/// already expired.
+/// The deadline a caller anchored for a cap-lock wait. `Instant` arithmetic
+/// panics on overflow for extreme budgets (e.g. a huge
+/// `NEUROSTRATA_WRITE_TIMEOUT_SECS`), so a requested wait too large for
+/// `Instant` saturates at [`MAX_CAP_LOCK_WAIT`] -- the same one-year ceiling the
+/// write budget is read with -- rather than silently shrinking to a day that
+/// the caller never asked for (P3-4).
 fn compute_cap_lock_deadline(timeout: std::time::Duration) -> std::time::Instant {
     let now = std::time::Instant::now();
-    now.checked_add(timeout)
-        .unwrap_or_else(|| now + std::time::Duration::from_secs(86_400))
+    now.checked_add(timeout.min(MAX_CAP_LOCK_WAIT))
+        .unwrap_or_else(|| now + MAX_CAP_LOCK_WAIT)
 }
 
 /// Whether a lock error is contention (someone else holds the lock) rather
@@ -10389,13 +10391,27 @@ fn active_generations_checked(
     let mut gens = std::collections::HashSet::new();
     for row in conn.query(&query)? {
         let row = row.row_result()?;
-        if let Ok(g) = format!("{}", row[0]).parse::<i64>() {
-            if g > 0 {
-                gens.insert(g as u64);
-            }
+        let generation = active_generation_pointer_of(&row[0], namespace)?;
+        if generation > 0 {
+            gens.insert(generation);
         }
     }
     Ok(gens)
+}
+
+/// One active-generation pointer. The query already filters `> 0`, so a
+/// non-numeric value is corruption, not an absent pointer: skipping it would
+/// hide a generation and make its rows look superseded. Zero means "no active
+/// pointer" and is the only non-positive value accepted.
+fn active_generation_pointer_of(value: &lbug::Value, namespace: &str) -> Result<u64> {
+    let raw = format!("{value}");
+    match raw.parse::<i64>() {
+        Ok(generation) if generation > 0 => Ok(generation as u64),
+        Ok(_) => Ok(0),
+        Err(_) => anyhow::bail!(
+            "active_generations_checked: unreadable active_generation in namespace '{namespace}': {value:?}"
+        ),
+    }
 }
 
 /// Parse one snapshot generation, failing closed on anything that is not a
@@ -20028,8 +20044,13 @@ impl LadybugStore {
             // through the same alias the write path uses.
             self.resolve_legacy_alias(namespace, id).await
         };
-        let alias_error = aliased.as_ref().err().map(|error| format!("{error:#}"));
-        let aliased = aliased.ok().flatten();
+        // The error is kept whole, never flattened to a string: a read that
+        // cannot consult the alias table must report the original chain, and a
+        // direct hit that answers anyway must say the lookup failed.
+        let (aliased, alias_error) = match aliased {
+            Ok(aliased) => (aliased, None),
+            Err(error) => (None, Some(error)),
+        };
         let namespace = namespace.to_string();
         let id = id.to_string();
         let mut candidates = vec![id.clone()];
@@ -20040,12 +20061,19 @@ impl LadybugStore {
         }
         self.with_conn(move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
-            for candidate in candidates {
+            for (index, candidate) in candidates.into_iter().enumerate() {
                 let safe_id = escape_ladybug_string(&candidate);
                 let query = format!("MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id = '{}' RETURN m.embedding, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata", safe_ns, safe_id);
                 let mut result = conn.query(&query)?;
                 let Some(row) = result.next().map(|r| r.row_result()).transpose()? else { continue };
-                let vec = vector_from_value(&row[0]);
+                if index == 0 {
+                    if let Some(error) = &alias_error {
+                        tracing::warn!(
+                            "legacy alias lookup failed during read; the direct row answered: {error:#}"
+                        );
+                    }
+                }
+                let vec = vector_from_value(&row[0])?;
                 let content: String = format!("{}", row[1]);
                 let uid: String = format!("{}", row[2]);
                 let memory_type: String = format!("{}", row[3]);
@@ -20076,11 +20104,10 @@ impl LadybugStore {
                 )));
             }
             // A failed alias lookup is only forgiven when the direct row was
-            // found above: turning it into a read miss would be silent.
+            // found above: turning it into a read miss would be silent. The
+            // original error (with its source chain) is what the caller gets.
             match alias_error {
-                Some(error) => Err(anyhow::anyhow!(
-                    "legacy alias lookup failed during read: {error}"
-                )),
+                Some(error) => Err(error.context("legacy alias lookup failed during read")),
                 None => Ok(None),
             }
         })
@@ -20090,18 +20117,22 @@ impl LadybugStore {
 
 /// Read a stored embedding cell into a plain vector. The column is `FLOAT[N]`
 /// -- an ARRAY -- but older readers saw a LIST, so both shapes are accepted.
-fn vector_from_value(value: &lbug::Value) -> Vec<f32> {
+/// A non-numeric cell is corruption, not a shorter vector: it is refused
+/// rather than silently dropped.
+fn vector_from_value(value: &lbug::Value) -> Result<Vec<f32>> {
     let mut vector: Vec<f32> = Vec::new();
     if let lbug::Value::Array(_, values) | lbug::Value::List(_, values) = value {
         for value in values {
             match value {
                 lbug::Value::Float(f) => vector.push(*f),
                 lbug::Value::Double(d) => vector.push(*d as f32),
-                _ => {}
+                other => anyhow::bail!(
+                    "corrupt embedding cell: expected FLOAT or DOUBLE, found {other:?}"
+                ),
             }
         }
     }
-    vector
+    Ok(vector)
 }
 
 /// Recheck a legacy-shaped address inside the write turn. The owner check can
@@ -21718,6 +21749,7 @@ impl VectorStore for LadybugStore {
                     Some(row) => row
                         .first()
                         .map(vector_from_value)
+                        .transpose()?
                         .is_some_and(|vector| vector.iter().any(|value| *value != 0.0)),
                     None => false,
                 }
@@ -29072,6 +29104,17 @@ fn write_turn_budget() -> std::time::Duration {
     write_timeout()
 }
 
+/// The most a write budget may be: one year. Named once because the
+/// environment budget is clamped to it and an unrepresentable `Instant`
+/// deadline saturates to it, so both ends agree instead of one silently
+/// shrinking to a day (P3-4).
+const MAX_WRITE_BUDGET_SECS: u64 = 86_400 * 365;
+
+/// [`MAX_WRITE_BUDGET_SECS`] as a duration: the ceiling a cap-lock deadline
+/// saturates at when the requested wait is not representable.
+const MAX_CAP_LOCK_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(MAX_WRITE_BUDGET_SECS);
+
 /// How long a write may wait before the caller is told the database is busy.
 /// Override with NEUROSTRATA_WRITE_TIMEOUT_SECS where an unusually large
 /// database makes the default too tight.
@@ -29081,10 +29124,10 @@ fn write_timeout() -> std::time::Duration {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|s| *s > 0)
         .unwrap_or(30);
-    // MEDIUM 4822961571: cap at 1 year so downstream `Instant` arithmetic
+    // MEDIUM 4822961571: cap at one year so downstream `Instant` arithmetic
     // (compute_cap_lock_deadline) never sees an absurd budget; the helper still
     // guards overflow for any other caller.
-    std::time::Duration::from_secs(secs.min(86_400 * 365))
+    std::time::Duration::from_secs(secs.min(MAX_WRITE_BUDGET_SECS))
 }
 
 /// How long a full-store migration may wait. A migration runs the whole store
@@ -32425,6 +32468,25 @@ eurostrata\src\daemon.rs",
             elapsed < std::time::Duration::from_secs(2),
             "must not block far past the bound (old bug: indefinite): {elapsed:?}"
         );
+    }
+
+    /// P3-4: an unrepresentable wait saturates at the named one-year ceiling,
+    /// never silently at one day, and a normal budget is honoured as given.
+    #[test]
+    fn a_huge_budget_saturates_at_the_named_ceiling_not_one_day() {
+        let start = std::time::Instant::now();
+        let deadline = compute_cap_lock_deadline(std::time::Duration::from_secs(u64::MAX));
+        let waited = deadline.saturating_duration_since(start);
+        assert!(
+            waited >= std::time::Duration::from_secs(MAX_WRITE_BUDGET_SECS / 2),
+            "a huge budget must not shrink to a day: {waited:?}"
+        );
+        assert!(
+            waited <= MAX_CAP_LOCK_WAIT + std::time::Duration::from_secs(1),
+            "saturated at the named ceiling: {waited:?}"
+        );
+        let small = compute_cap_lock_deadline(std::time::Duration::from_millis(50));
+        assert!(small.saturating_duration_since(start) >= std::time::Duration::from_millis(50));
     }
 
     /// A zero budget must fail on the first contended try, not spin for one
@@ -67174,6 +67236,96 @@ mod store_migration {
                 .as_deref(),
             Some("src/main.rs")
         );
+    }
+
+    /// A failed alias lookup is not a read miss: with a direct hit the read
+    /// still answers (and says the lookup failed), and without one the
+    /// original error chain survives to the caller.
+    #[tokio::test]
+    async fn a_failed_alias_lookup_keeps_its_error_and_only_forgives_a_direct_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("alias-read.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row("src/main.rs", Some("alpha"), "{}")],
+        );
+        let store = open(&db);
+        store.init("alpha").await.expect("the store opens");
+        // Force the alias map to reload, and that reload to fail.
+        store.invalidate_legacy_aliases();
+        store
+            .legacy_alias_load_failures
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        let (_, payload) = store
+            .get("alpha", "src/main.rs")
+            .await
+            .expect("a direct hit is not turned into an error")
+            .expect("the direct row exists");
+        assert_eq!(payload.content, "content-src/main.rs");
+
+        // Nothing answers the read: the alias failure is the error, with its
+        // cause still attached.
+        store
+            .legacy_alias_load_failures
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        let error = store
+            .get("alpha", "alpha::no/such.rs")
+            .await
+            .expect_err("a miss plus an alias failure is an error");
+        let chain = format!("{error:#}");
+        assert!(
+            chain.contains("legacy alias lookup failed during read"),
+            "{chain}"
+        );
+        assert!(
+            chain.contains("legacy id alias load failed (injected transient failure)"),
+            "the source error is preserved: {chain}"
+        );
+    }
+
+    /// A corrupt active-generation pointer is an error, never an empty set:
+    /// skipping it would silently mark a live generation as superseded.
+    #[test]
+    fn a_corrupt_active_generation_pointer_fails_closed() {
+        assert_eq!(
+            active_generation_pointer_of(&lbug::Value::Int64(7), "ns").expect("a real pointer"),
+            7
+        );
+        assert_eq!(
+            active_generation_pointer_of(&lbug::Value::Int64(0), "ns").expect("no pointer"),
+            0
+        );
+        for corrupt in [
+            lbug::Value::String("not-a-number".to_string()),
+            lbug::Value::Null(lbug::LogicalType::Any),
+        ] {
+            let error = active_generation_pointer_of(&corrupt, "ns")
+                .expect_err("a corrupt pointer is an error");
+            assert!(
+                format!("{error:#}").contains("unreadable active_generation"),
+                "{error:#}"
+            );
+        }
+    }
+
+    /// A non-numeric embedding cell is corruption: the reader refuses it
+    /// instead of returning a silently shorter vector.
+    #[test]
+    fn a_non_numeric_embedding_cell_is_an_error_not_a_truncated_vector() {
+        let good = lbug::Value::Array(
+            lbug::LogicalType::Any,
+            vec![lbug::Value::Float(1.0), lbug::Value::Double(2.0)],
+        );
+        assert_eq!(
+            vector_from_value(&good).expect("numeric cells"),
+            vec![1.0f32, 2.0]
+        );
+        let corrupt = lbug::Value::Array(
+            lbug::LogicalType::Any,
+            vec![lbug::Value::Float(1.0), lbug::Value::Int64(2)],
+        );
+        assert!(vector_from_value(&corrupt).is_err());
     }
 
     #[tokio::test]
