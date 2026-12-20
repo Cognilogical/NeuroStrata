@@ -1022,7 +1022,7 @@ async fn search_inner(
                     all_primaries_with_exact.push(cp);
                 }
             }
-            let mut stale_ids: HashSet<String> = HashSet::new();
+            let mut lost_a_hit = false;
             if search_mode == crate::traits::SearchMode::Hybrid {
                 for lp in hybrid_lexical_primaries {
                     let lp_bare = bare_id_of(&lp.id);
@@ -1043,7 +1043,7 @@ async fn search_inner(
                         continue;
                     }
                     if stale {
-                        stale_ids.insert(lp.id);
+                        lost_a_hit = true;
                     } else {
                         all_primaries_with_exact.push(lp);
                     }
@@ -1081,7 +1081,7 @@ async fn search_inner(
             }
             Ok((
                 all_primaries_with_exact,
-                stale_ids,
+                lost_a_hit,
                 vec_rank_by_id,
                 lex_rank_by_id,
                 mode,
@@ -1096,7 +1096,7 @@ async fn search_inner(
         .with_conn(move |conn| {
             let (
                 all_primaries_with_exact,
-                stale_ids,
+                lost_a_hit,
                 vec_rank_by_id,
                 lex_rank_by_id,
                 mode,
@@ -1146,8 +1146,7 @@ async fn search_inner(
             for row in &all_primaries_with_exact {
                 lost_ids.remove(&row.id);
             }
-            lost_ids.extend(stale_ids);
-            let mut lost_a_row = !lost_ids.is_empty();
+            let mut lost_a_row = lost_a_hit || !lost_ids.is_empty();
             // Stubs name no stored row, so there is nothing to look up.
             inferred_results.retain(|row| !row.payload.content.is_empty());
             let inferred_count = inferred_results.len();
@@ -1297,6 +1296,15 @@ async fn search_inner(
                         // A row dropped above does not come back through a link.
                         && !lost_ids.contains(id)
                         && !row_filter.excludes(payload, now)
+                        // Nor does one this search ranked whose generation was
+                        // superseded since: it would keep its rank.
+                        && (!(vec_rank_by_id.contains_key(id) || lex_rank_by_id.contains_key(id))
+                            || active.reaches(
+                                id,
+                                &namespace,
+                                &payload.memory_type,
+                                &payload.metadata,
+                            ))
                 });
                 // A retired node in the middle of a path invalidates only that path.
                 let live_via: std::collections::HashSet<String> =
@@ -55375,15 +55383,18 @@ eurostrata\src\daemon.rs",
 
         /// A keyword hit is picked before the first turn of the vector part. A
         /// generation published in between must drop it all the same, also when
-        /// a surviving row links to it.
+        /// a surviving row links to it, and also when its newer version is picked.
         #[tokio::test]
         async fn a_keyword_hit_superseded_before_the_first_turn_is_dropped() {
-            for supersede in [false, true] {
+            for (supersede, newer_row) in [(false, false), (true, false), (true, true)] {
                 let (_dir, store) = store_with_a_linked_row().await;
                 seed_generation_row(&store, "[-1.0, 0.0, 0.0, 0.0]").await;
                 store
-                    .write_with_deadline("linking", |conn| {
+                    .write_with_deadline("linking", move |conn| {
                         conn.query("MATCH (a:Memory {id: 'seed'}), (b:Memory {id: 'probe::1::src/a.rs'}) CREATE (a)-[:RELATES_TO]->(b)")?;
+                        if newer_row {
+                            conn.query("CREATE (:Memory {id: 'probe::2::src/a.rs', namespace: 'probe', content: 'newer row', user_id: 'owner', memory_type: 'code_ast', agent_name: '', location: '', location_lines: '', metadata: '{\"source_key\": \"src\"}', embedding: CAST([-1.0, 0.0, 0.0, 0.0] AS FLOAT[4])})")?;
+                        }
                         Ok(())
                     })
                     .await
@@ -55415,8 +55426,11 @@ eurostrata\src\daemon.rs",
                 assert!(found_ids(&found.results).contains(&"seed"));
                 let hit = found.results.iter().find(|r| r.id == "probe::1::src/a.rs");
                 if supersede {
-                    assert!(hit.is_none());
-                    assert!(found.incomplete, "the lost row must be reported");
+                    assert!(hit.is_none(), "newer row: {newer_row}");
+                    let newer = found_ids(&found.results).contains(&"probe::2::src/a.rs");
+                    assert_eq!(newer, newer_row);
+                    // The newer version takes the place of the one dropped.
+                    assert_eq!(found.incomplete, !newer_row);
                 } else {
                     let by_keyword = hit.unwrap().evidence.iter().flatten().any(|e| {
                         e.kind == crate::traits::EvidenceKind::DirectMatch
