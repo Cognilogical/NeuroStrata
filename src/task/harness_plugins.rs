@@ -654,15 +654,16 @@ const CLAUDE_FILE_TOOLS_MATCHER: &str = "Read|Write|Edit|MultiEdit|Bash|Task";
 /// MCP tool `mcp__<server>__<tool>` in hook payloads and matchers (Codex
 /// 0.170: `McpHandler::hook_tool_name_for`, which also accepts an
 /// `updatedInput` rewrite of MCP arguments).
-const SESSION_SCOPE_MATCHER: &str = "mcp__.*__neurostrata_(task_claim|task_create|task_update|task_complete|task_get|get_snapshot|memories_for_file|related|search_memory|sparql_query|retrieve_context|get_memory|get_neighborhood)";
+const SESSION_SCOPE_MATCHER: &str = "mcp__.*__neurostrata_(task_claim|task_create|task_update|task_complete|task_get|get_snapshot|memories_for_file|related|search_memory|sparql_query|retrieve_context|get_memory|get_neighborhood|action|scenario)";
 /// The session-scope matchers older installers wrote: before task_update was
-/// in it, before every stamped tool was, before task_create was, and before
-/// task_get was stamped.
-const LEGACY_SESSION_SCOPE_MATCHERS: [&str; 4] = [
+/// in it, before every stamped tool was, before task_create was, before
+/// task_get was stamped, and before actions and scenarios were.
+const LEGACY_SESSION_SCOPE_MATCHERS: [&str; 5] = [
     "mcp__.*__neurostrata_(task_claim|get_snapshot)",
     "mcp__.*__neurostrata_(task_claim|task_update|get_snapshot)",
     "mcp__.*__neurostrata_(task_claim|task_update|task_complete|get_snapshot|memories_for_file|related|search_memory|sparql_query|retrieve_context|get_memory|get_neighborhood)",
     "mcp__.*__neurostrata_(task_claim|task_create|task_update|task_complete|get_snapshot|memories_for_file|related|search_memory|sparql_query|retrieve_context|get_memory|get_neighborhood)",
+    "mcp__.*__neurostrata_(task_claim|task_create|task_update|task_complete|task_get|get_snapshot|memories_for_file|related|search_memory|sparql_query|retrieve_context|get_memory|get_neighborhood)",
 ];
 
 /// Rewrite the installer's own PreToolUse entries that still carry one of
