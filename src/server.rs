@@ -3437,10 +3437,20 @@ async fn file_touch_plan(
     // request id nothing could ever settle or give it back, so it would
     // silently become a settled record (#702). Refuse only when the call
     // would actually record: no scope records nothing (stateless included),
-    // and a call carrying give-back args is honored as a give-back (#716 P2-1).
+    // and a control-only give-back call (settle/forget only, no file lookup
+    // that could record new keys) is honored as a give-back (#716 P2-1, #746).
     let has_give_back =
         arguments.get("forget_request").is_some() || arguments.get("settled").is_some();
-    if pending && request.is_none() && scope.is_some() && !has_give_back {
+    let has_files = arguments
+        .get("files")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        });
+    let control_only_give_back = has_give_back && !has_files;
+    if pending && request.is_none() && scope.is_some() && !control_only_give_back {
         return refuse(
             "pending requires request_id: a pending touch holds its memories back, and without a request id those memories could never be settled or given back"
                 .to_string(),
@@ -35266,6 +35276,70 @@ mod context_plan_tests {
         )
         .await;
         assert_ids(&after, "memories", &["rule:a"]);
+    }
+
+    /// #746 P2: a give-back arg does not exempt a file-touch that also looks
+    /// up files and would record new keys under no request id (None holder =
+    /// delivered forever).
+    #[tokio::test]
+    async fn file_touch_refuses_pending_file_touch_without_request_id_even_with_settled() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let refused = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "pending": true, "settled": []}),
+        )
+        .await;
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(
+            refused["error"],
+            json!(
+                "pending requires request_id: a pending touch holds its memories back, and without a request id those memories could never be settled or given back"
+            ),
+            "{refused}"
+        );
+        // Nothing was recorded: the next touch still sends the rule.
+        let after = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert_ids(&after, "memories", &["rule:a"]);
+    }
+
+    /// #746 P2: a control-only give-back (no file lookup, so no new keys) is
+    /// still honored without a request id.
+    #[tokio::test]
+    async fn file_touch_allows_control_only_pending_give_back_without_request_id() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let first = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "r1", "pending": true}),
+        )
+        .await;
+        let key = first["files"][0]["memories"][0]["delivery_key"]
+            .as_str()
+            .expect("key")
+            .to_string();
+        assert!(!ledger.is_delivered(&touch_scope("s1"), &key), "pending");
+
+        let settled = touch(
+            &store,
+            &ledger,
+            &[],
+            json!({"session_id": "s1", "pending": true, "settled": ["r1"]}),
+        )
+        .await;
+        assert_ne!(settled["ok"], json!(false), "{settled}");
+        assert!(
+            ledger.is_delivered(&touch_scope("s1"), &key),
+            "control-only settled was applied: {settled}"
+        );
     }
 
     /// #716 P2-1: a stateless touch records nothing, so `pending` is inert

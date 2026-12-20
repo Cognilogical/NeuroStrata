@@ -609,8 +609,10 @@ function sameFolder(a: string, b: string): boolean {
 
 /**
  * Walk up from resolve(startDir) looking for `.git` (dir or file); return the
- * directory containing it. With no `.git` above (pass 2), the nearest folder
- * holding a valid project marker (`.NeuroStrata/config.json`), else the
+ * directory containing it. A symlinked or otherwise non-regular `.git` marker
+ * is ignored (same rule as `checkoutTop`) so a planted link cannot anchor the
+ * root to an arbitrary gitdir. With no `.git` above (pass 2), the nearest
+ * folder holding a valid project marker (`.NeuroStrata/config.json`), else the
  * nearest folder holding `.NeuroStrata` other than the home folder, else
  * resolve(startDir).
  */
@@ -618,16 +620,9 @@ export function findProjectRoot(
   startDir = process.cwd(),
   home: string = homedir()
 ): string {
-  // Pass 1: walk up looking for `.git` first; a `.git` anchors the project root.
-  let current = resolve(startDir)
-  while (true) {
-    if (existsSync(join(current, '.git'))) {
-      return current
-    }
-    const next = dirname(current)
-    if (next === current) break
-    current = next
-  }
+  // Pass 1: walk up looking for `.git` first; a real `.git` anchors the root.
+  const gitTop = checkoutTop(resolve(startDir))
+  if (gitTop !== null) return gitTop
   // Pass 2: no `.git` anywhere in the ancestor chain.
   const chain = ancestorsOf(resolve(startDir))
   const marked = chain.find((dir) => markerAt(dir)?.valid === true)

@@ -10875,11 +10875,19 @@ fn replay_restore_commit_journal(
                     .unwrap_or(false)
         });
     if fully_installed {
+        // Discard superseded stashes and any staged-member/marker residue the
+        // scan already validated, then remove the stage dir itself. The
+        // creator-pid marker is a scanned entry too; leaving it behind makes
+        // remove_dir fail and leaks the stage (P1 review).
         for entry in scanned_entries_matching(scan, |name| name.starts_with("stash-")) {
             let _ = std::fs::remove_file(stage_dir.join(&entry.name));
         }
+        for entry in scanned_entries_matching(scan, |name| name.starts_with("member-")) {
+            let _ = std::fs::remove_file(stage_dir.join(&entry.name));
+        }
         let _ = std::fs::remove_file(stage_dir.join(RESTORE_COMMIT_JOURNAL));
-        let _ = std::fs::remove_dir(stage_dir);
+        let _ = std::fs::remove_file(stage_dir.join(RESTORE_STAGE_MARKER));
+        std::fs::remove_dir(stage_dir)?;
         return Ok(ReplayOutcome::Completed);
     }
     for member in &journal.members {
@@ -10913,7 +10921,8 @@ fn replay_restore_commit_journal(
         let _ = std::fs::remove_file(stage_dir.join(&entry.name));
     }
     let _ = std::fs::remove_file(stage_dir.join(RESTORE_COMMIT_JOURNAL));
-    let _ = std::fs::remove_dir(stage_dir);
+    let _ = std::fs::remove_file(stage_dir.join(RESTORE_STAGE_MARKER));
+    std::fs::remove_dir(stage_dir)?;
     Ok(ReplayOutcome::RolledBack)
 }
 

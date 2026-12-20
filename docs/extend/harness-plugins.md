@@ -60,7 +60,7 @@ A report never changes a hook's reply or exit code. It waits at most 1.5 s; a re
 
 **Tool names.** Harnesses prefix MCP tools: OpenCode names them `<server>_<tool>` (`neurostrata_neurostrata_task_claim`), Claude Code and Codex `mcp__<server>__<tool>`. The plugins map every spelling to the bare `neurostrata_<tool>` name (`canonicalToolName` in core, copied in Hermes) before any check against a NeuroStrata tool: claim and memory-write tracking, the session-scoped tools, and the NeuroStrata tools whose results get no task-intent reminder, because a task note or memory they return is stored data, not new work.
 
-`findProjectRoot` stops only at a real `.git` directory or file: a symlink or other non-regular marker is not a checkout and is skipped, because the gitdir it names would otherwise be read through an arbitrary path. Without `.git` above the folder, it takes the nearest folder holding a valid marker, else the nearest folder holding `.NeuroStrata`, but never the home folder: `~/.NeuroStrata` holds the user's own state, not a project's.
+`findProjectRoot` stops only at a real `.git` directory or file (the same `checkoutTop` lstat/regular check): a symlink or other non-regular marker is not a checkout and is skipped, because the gitdir it names would otherwise be read through an arbitrary path. Without `.git` above the folder, it takes the nearest folder holding a valid marker, else the nearest folder holding `.NeuroStrata`, but never the home folder: `~/.NeuroStrata` holds the user's own state, not a project's.
 
 The plugin is harness-agnostic: the same `createHarnessPlugin` function works for OpenCode, Claude, Hermes, and Codex because it only depends on the harness hook interface, not on harness internals.
 

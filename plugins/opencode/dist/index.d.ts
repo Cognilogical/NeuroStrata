@@ -78,8 +78,10 @@ export declare function usableNamespace(raw: unknown): string | undefined;
 export declare function findRootMarker(startDir: string): FoundRootMarker | null;
 /**
  * Walk up from resolve(startDir) looking for `.git` (dir or file); return the
- * directory containing it. With no `.git` above (pass 2), the nearest folder
- * holding a valid project marker (`.NeuroStrata/config.json`), else the
+ * directory containing it. A symlinked or otherwise non-regular `.git` marker
+ * is ignored (same rule as `checkoutTop`) so a planted link cannot anchor the
+ * root to an arbitrary gitdir. With no `.git` above (pass 2), the nearest
+ * folder holding a valid project marker (`.NeuroStrata/config.json`), else the
  * nearest folder holding `.NeuroStrata` other than the home folder, else
  * resolve(startDir).
  */

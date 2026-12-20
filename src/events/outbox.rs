@@ -1187,6 +1187,11 @@ impl EventOutbox {
         use std::io::Write;
         writeln!(file, "{record}")?;
         file.sync_data()?;
+        // The directory entry for a newly created dead-letter log must be
+        // durable before advance() can return early on a concurrent no-op ack
+        // (another handle already advanced). Otherwise a crash can lose the
+        // first dead-letter file while the offset is already past this seq.
+        sync_dir(&self.dir);
         self.advance(class, seq)?;
         Ok(true)
     }

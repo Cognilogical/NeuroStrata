@@ -901,26 +901,46 @@ impl WatchEventSource for NotifyEventSource {
                 .map_err(|_| "watch roots mutex poisoned".to_string())?;
             roots.insert(normalized.clone())
         };
-        {
+        let watch_result = (|| {
             let mut watcher = self
                 .watcher
                 .lock()
                 .map_err(|_| "watch watcher mutex poisoned".to_string())?;
-            if let Err(err) = watcher.watch(&normalized, notify::RecursiveMode::Recursive) {
-                if newly_registered {
-                    if let Ok(mut roots) = self.watched_roots.lock() {
-                        roots.remove(&normalized);
-                    }
+            watcher
+                .watch(&normalized, notify::RecursiveMode::Recursive)
+                .map_err(|err| format!("could not watch {}: {err}", normalized.display()))
+        })();
+        if let Err(err) = watch_result {
+            if newly_registered {
+                if let Ok(mut roots) = self.watched_roots.lock() {
+                    roots.remove(&normalized);
                 }
-                return Err(format!("could not watch {}: {err}", normalized.display()));
             }
+            return Err(err);
         }
-        let mut aliases = self
-            .watch_aliases
-            .lock()
-            .map_err(|_| "watch aliases mutex poisoned".to_string())?;
-        aliases.insert(normalized.clone(), normalized.clone());
-        aliases.insert(root.to_path_buf(), normalized);
+        let alias_result = (|| {
+            let mut aliases = self
+                .watch_aliases
+                .lock()
+                .map_err(|_| "watch aliases mutex poisoned".to_string())?;
+            aliases.insert(normalized.clone(), normalized.clone());
+            aliases.insert(root.to_path_buf(), normalized.clone());
+            Ok::<(), String>(())
+        })();
+        if let Err(err) = alias_result {
+            // Roll back the live watch and the root registration: a watched-but-
+            // unaliased root is still "active" and can misattribute overlapping
+            // roots. The watcher and root-set guards are never nested.
+            if let Ok(mut watcher) = self.watcher.lock() {
+                let _ = watcher.unwatch(&normalized);
+            }
+            if newly_registered {
+                if let Ok(mut roots) = self.watched_roots.lock() {
+                    roots.remove(&normalized);
+                }
+            }
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -2310,6 +2330,53 @@ mod tests {
             new_path: None,
             removed_file: false,
         }
+    }
+
+    /// #746 P2: a watcher-lock failure must not leave the root registered as
+    /// active (fail closed), and must not nest the root-set lock under the
+    /// watcher guard.
+    #[test]
+    fn watch_root_rolls_back_registration_when_watcher_lock_is_poisoned() {
+        let src = NotifyEventSource::new().expect("source");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = src.watcher.lock().unwrap();
+            panic!("poison watcher mutex");
+        }));
+
+        let err = src.watch_root(&root).unwrap_err();
+        assert!(err.contains("poisoned"), "{err}");
+        let roots = src.watched_roots.lock().unwrap();
+        assert!(
+            !roots.contains(&normalize_watch_path(&root)),
+            "failed watch must not leave root registered: {roots:?}"
+        );
+    }
+
+    /// #746 P2: an alias-map lock failure after a successful watch must roll
+    /// the registration back so a stale root cannot misattribute events.
+    #[test]
+    fn watch_root_rolls_back_registration_when_alias_lock_is_poisoned() {
+        let src = NotifyEventSource::new().expect("source");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = src.watch_aliases.lock().unwrap();
+            panic!("poison alias mutex");
+        }));
+
+        let err = src.watch_root(&root).unwrap_err();
+        assert!(err.contains("poisoned"), "{err}");
+        let roots = src.watched_roots.lock().unwrap();
+        assert!(
+            !roots.contains(&normalize_watch_path(&root)),
+            "alias-lock failure must not leave root registered: {roots:?}"
+        );
     }
 
     /// Regression for #384: a channel-full drop must leave a durable marker for
