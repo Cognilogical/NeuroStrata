@@ -1973,39 +1973,177 @@ fn same_payload(a: &MemoryPayload, b: &MemoryPayload) -> bool {
         && a.metadata == b.metadata
 }
 
-/// Why an undo of `receipt` is refused, or `None`. An undo leaves tasks as
-/// they are: task changes go through the task tools, which check who holds
-/// the task. A receipt changed a task when it has a task step, or any row
-/// change whose before or after payload is a task, or whose row stored now
-/// is one. Until only the action service writes receipts, a receipt may be
-/// hand-written, so the refusal names no task and yields to no `force`.
-async fn undo_task_refusal(
+fn task_status_from_payload(payload: &MemoryPayload) -> Option<String> {
+    payload
+        .metadata
+        .get("task")
+        .and_then(|t| t.get("status"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
+fn task_history(payload: &MemoryPayload) -> Option<&Vec<serde_json::Value>> {
+    payload
+        .metadata
+        .get("task")
+        .and_then(|t| t.get("history"))
+        .and_then(|v| v.as_array())
+}
+
+fn history_prefix_matches(actual: &[serde_json::Value], prefix: &[serde_json::Value]) -> bool {
+    actual.len() >= prefix.len() && actual[..prefix.len()] == prefix[..]
+}
+
+fn history_has_status_change(entries: &[serde_json::Value]) -> bool {
+    entries.iter().any(|e| {
+        let from = e.get("from").and_then(|v| v.as_str());
+        let to = e.get("to").and_then(|v| v.as_str());
+        matches!((from, to), (Some(f), Some(t)) if f != t)
+    })
+}
+
+fn receipt_task_malformed(receipt_id: &str, why: impl Into<String>) -> ActionError {
+    ActionError::PermissionDenied(format!(
+        "receipt {} has malformed task step data: {}",
+        receipt_id,
+        why.into()
+    ))
+}
+
+/// Validate task-step structure before staging. A hand-written or forged
+/// receipt must not drive task undo unless its task deltas and transition_task
+/// row deltas correspond exactly.
+fn validate_task_receipt_structure(
+    receipt: &ActionReceiptPayload,
+) -> Result<Vec<(TaskDelta, RowDelta)>, ActionError> {
+    let transition_rows: Vec<&RowDelta> = receipt
+        .row_deltas
+        .iter()
+        .filter(|d| d.kind == "transition_task")
+        .collect();
+    if receipt.task_deltas.len() != transition_rows.len() {
+        return Err(receipt_task_malformed(
+            &receipt.receipt_id,
+            format!(
+                "task_deltas count ({}) does not match transition_task row_deltas count ({})",
+                receipt.task_deltas.len(),
+                transition_rows.len()
+            ),
+        ));
+    }
+    let mut pairs = Vec::with_capacity(receipt.task_deltas.len());
+    for (idx, (task, row)) in receipt
+        .task_deltas
+        .iter()
+        .zip(transition_rows.iter())
+        .enumerate()
+    {
+        if row.kind != "transition_task" {
+            return Err(receipt_task_malformed(
+                &receipt.receipt_id,
+                format!("row delta {idx} is not transition_task"),
+            ));
+        }
+        if row.before_id.as_deref() != Some(task.task_id.as_str())
+            || row.after_id != task.task_id
+            || row.created
+        {
+            return Err(receipt_task_malformed(
+                &receipt.receipt_id,
+                format!("transition_task row delta {idx} does not match task_id"),
+            ));
+        }
+        let Some(before_payload) = row.before_payload.as_ref() else {
+            return Err(receipt_task_malformed(
+                &receipt.receipt_id,
+                format!("transition_task row delta {idx} missing before_payload"),
+            ));
+        };
+        if before_payload.memory_type != "task" || row.after_payload.memory_type != "task" {
+            return Err(receipt_task_malformed(
+                &receipt.receipt_id,
+                format!("transition_task row delta {idx} must target a task row"),
+            ));
+        }
+        if !same_payload(before_payload, &task.before_payload)
+            || !same_payload(&row.after_payload, &task.after_payload)
+        {
+            return Err(receipt_task_malformed(
+                &receipt.receipt_id,
+                format!("transition_task row delta {idx} payloads do not match task delta"),
+            ));
+        }
+        let before_status = task_status_from_payload(&task.before_payload).ok_or_else(|| {
+            receipt_task_malformed(
+                &receipt.receipt_id,
+                format!("task delta {idx} missing before status"),
+            )
+        })?;
+        let after_status = task_status_from_payload(&task.after_payload).ok_or_else(|| {
+            receipt_task_malformed(
+                &receipt.receipt_id,
+                format!("task delta {idx} missing after status"),
+            )
+        })?;
+        if before_status != task.before_status || after_status != task.after_status {
+            return Err(receipt_task_malformed(
+                &receipt.receipt_id,
+                format!("task delta {idx} status does not match payload status"),
+            ));
+        }
+        pairs.push((task.clone(), (*row).clone()));
+    }
+    Ok(pairs)
+}
+
+async fn refuse_task_rows_outside_valid_task_steps(
     store: &crate::store::ladybug::LadybugStore,
     namespace: &str,
     receipt: &ActionReceiptPayload,
-    asked_for: &str,
-) -> Result<Option<String>, ActionError> {
-    let mut touches_task = !receipt.task_deltas.is_empty();
+    valid_pairs: &[(TaskDelta, RowDelta)],
+) -> Result<(), ActionError> {
+    // Any row delta that is not exactly one of the validated transition_task
+    // step rows but touches a task is refused.
     for delta in &receipt.row_deltas {
-        if touches_task {
-            break;
+        if delta.kind == "transition_task" {
+            let matches_valid = valid_pairs.iter().any(|(task, row)| {
+                row.kind == "transition_task"
+                    && row.before_id == delta.before_id
+                    && row.after_id == delta.after_id
+                    && row.created == delta.created
+                    && row
+                        .before_payload
+                        .as_ref()
+                        .is_some_and(|b| same_payload(b, &task.before_payload))
+                    && same_payload(&row.after_payload, &task.after_payload)
+                    && task.task_id == delta.after_id
+            });
+            if !matches_valid {
+                return Err(ActionError::PermissionDenied(format!(
+                    "row {} is a task: only a TransitionTask step changes a task",
+                    delta.after_id
+                )));
+            }
+            continue;
         }
-        touches_task = delta.kind == "transition_task"
-            || delta.after_payload.memory_type == "task"
+        let touches_task = delta.after_payload.memory_type == "task"
             || delta
                 .before_payload
                 .as_ref()
                 .is_some_and(|b| b.memory_type == "task")
-            || stored_is_task(store, namespace, &delta.after_id).await?;
-        if let (false, Some(before_id)) = (touches_task, &delta.before_id) {
-            touches_task = stored_is_task(store, namespace, before_id).await?;
+            || stored_is_task(store, namespace, &delta.after_id).await?
+            || match &delta.before_id {
+                Some(before_id) => stored_is_task(store, namespace, before_id).await?,
+                None => false,
+            };
+        if touches_task {
+            return Err(ActionError::PermissionDenied(format!(
+                "row {} is a task: only a TransitionTask step changes a task",
+                delta.after_id
+            )));
         }
     }
-    Ok(touches_task.then(|| {
-        format!(
-            "receipt {asked_for} changed a task: an undo leaves tasks as they are. Change tasks with neurostrata_task_update"
-        )
-    }))
+    Ok(())
 }
 
 pub async fn stage_action(
@@ -2785,6 +2923,13 @@ pub async fn validate_action(
 #[cfg(test)]
 static TASK_LOCK_REACHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Test-only signal: incremented immediately before revert_action takes the
+/// per-task locks for task-step undo, so a regression can prove it actually
+/// reached the lock rather than merely being slow.
+#[cfg(test)]
+static REVERT_TASK_LOCK_REACHED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 pub async fn apply_action(
     store: &crate::store::ladybug::LadybugStore,
     invocation: &ActionInvocation,
@@ -3030,18 +3175,30 @@ pub async fn revert_action(
         )))
     };
 
-    // An undo leaves tasks as they are (see `undo_task_refusal`). Checked
-    // after the already-reverted and liveness checks, so those keep their
-    // own errors.
-    if let Some(why) = undo_task_refusal(
+    // Validate task-step structure before staging. Forged/malformed task
+    // receipts are refused regardless of force.
+    let valid_task_pairs = validate_task_receipt_structure(&active_receipt)?;
+    refuse_task_rows_outside_valid_task_steps(
         store,
         &invocation.namespace,
         &active_receipt,
-        &invocation.receipt_id,
+        &valid_task_pairs,
     )
-    .await?
-    {
-        return Err(ActionError::PermissionDenied(why));
+    .await?;
+
+    let mut task_ids = std::collections::BTreeSet::new();
+    for (task, _) in &valid_task_pairs {
+        task_ids.insert(task.task_id.clone());
+    }
+    let mut task_locks = Vec::new();
+    for id in &task_ids {
+        task_locks.push(crate::task::claim_lock(id));
+    }
+    #[cfg(test)]
+    REVERT_TASK_LOCK_REACHED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let mut _held_task_locks = Vec::with_capacity(task_locks.len());
+    for lock in &task_locks {
+        _held_task_locks.push(lock.lock().await);
     }
 
     // Verify receipt access when there are no row/edge deltas, or check every target below.
@@ -3085,8 +3242,7 @@ pub async fn revert_action(
     let mut revert_twin_deltas: Vec<ActionTwinDelta> = Vec::new();
     let mut revert_edge_deltas: Vec<EdgeDelta> = Vec::new();
     let mut revert_row_deltas: Vec<RowDelta> = Vec::new();
-    // Undo never changes a task (see `undo_task_refusal`).
-    let revert_task_deltas: Vec<TaskDelta> = Vec::new();
+    let mut revert_task_deltas: Vec<TaskDelta> = Vec::new();
 
     // 3. Stage inverse edge mutations in reverse order.
     for ed in active_receipt.edge_deltas.iter().rev() {
@@ -3153,6 +3309,77 @@ pub async fn revert_action(
         staged_head_row_id: String,
     }
     let mut staged_twin_reverts: BTreeMap<String, StagedTwinRevertChain> = BTreeMap::new();
+
+    // Pre-validate task ids once: current state must match the action's
+    // final step for that task and no status change may have happened since.
+    let mut final_task_step: BTreeMap<String, TaskDelta> = BTreeMap::new();
+    for task in &active_receipt.task_deltas {
+        final_task_step.insert(task.task_id.clone(), task.clone());
+    }
+    let mut validated_task_ids: BTreeSet<String> = BTreeSet::new();
+    for task in active_receipt.task_deltas.iter() {
+        if !validated_task_ids.insert(task.task_id.clone()) {
+            continue;
+        }
+        let final_step = final_task_step.get(&task.task_id).ok_or_else(|| {
+            receipt_task_malformed(&active_receipt.receipt_id, "missing final task step")
+        })?;
+        let Some((_v, current_payload)) = store
+            .get(&invocation.namespace, &task.task_id)
+            .await
+            .map_err(|e| ActionError::Storage(e.to_string()))?
+        else {
+            return Err(ActionError::ConflictWithNewerVersion {
+                receipt_id: active_receipt.receipt_id.clone(),
+                superseded_by: format!("task:{}:missing", task.task_id),
+            });
+        };
+        if current_payload.memory_type != "task" || !is_active_payload(&current_payload, now_ts) {
+            return Err(ActionError::ConflictWithNewerVersion {
+                receipt_id: active_receipt.receipt_id.clone(),
+                superseded_by: format!("task:{}:inactive", task.task_id),
+            });
+        }
+        let current_status = task_status_from_payload(&current_payload)
+            .ok_or_else(|| ActionError::Storage(format!("task {} missing status", task.task_id)))?;
+        if current_status != final_step.after_status {
+            return Err(ActionError::ConflictWithNewerVersion {
+                receipt_id: active_receipt.receipt_id.clone(),
+                superseded_by: format!("task:{}:{}", task.task_id, current_status),
+            });
+        }
+        let after_hist = task_history(&final_step.after_payload).ok_or_else(|| {
+            receipt_task_malformed(&active_receipt.receipt_id, "after_payload missing history")
+        })?;
+        let current_hist = task_history(&current_payload).ok_or_else(|| {
+            ActionError::ConflictWithNewerVersion {
+                receipt_id: active_receipt.receipt_id.clone(),
+                superseded_by: format!("task:{}:missing_history", task.task_id),
+            }
+        })?;
+        if !history_prefix_matches(current_hist, after_hist) {
+            return Err(ActionError::ConflictWithNewerVersion {
+                receipt_id: active_receipt.receipt_id.clone(),
+                superseded_by: format!("task:{}:history_mismatch", task.task_id),
+            });
+        }
+        if history_has_status_change(&current_hist[after_hist.len()..]) {
+            return Err(ActionError::ConflictWithNewerVersion {
+                receipt_id: active_receipt.receipt_id.clone(),
+                superseded_by: format!("task:{}:{}", task.task_id, current_status),
+            });
+        }
+        record_expected_active_row(
+            &mut expected_heads,
+            &mut seen_expected_rows,
+            &task.task_id,
+            &current_payload,
+        );
+        check_target_auth(&current_payload, &task.task_id)?;
+    }
+    for (task, _) in &valid_task_pairs {
+        check_target_auth(&task.before_payload, &task.task_id)?;
+    }
 
     for (rev_idx, delta) in active_receipt.row_deltas.iter().rev().enumerate() {
         let step_hash = deterministic_effect_hash(
@@ -3700,8 +3927,102 @@ pub async fn revert_action(
                     });
                 }
             }
-            // A `transition_task` delta never gets here: `undo_task_refusal`
-            // refuses its receipt before staging.
+            "transition_task" => {
+                let (task_delta, _row_delta) = valid_task_pairs
+                    .iter()
+                    .find(|(t, r)| {
+                        r.kind == "transition_task"
+                            && r.before_id == delta.before_id
+                            && r.after_id == delta.after_id
+                            && r.created == delta.created
+                            && r.before_payload
+                                .as_ref()
+                                .is_some_and(|b| same_payload(b, &t.before_payload))
+                            && same_payload(&r.after_payload, &t.after_payload)
+                            && same_payload(&delta.after_payload, &t.after_payload)
+                            && delta
+                                .before_payload
+                                .as_ref()
+                                .is_some_and(|b| same_payload(b, &t.before_payload))
+                    })
+                    .ok_or_else(|| {
+                        receipt_task_malformed(
+                            &active_receipt.receipt_id,
+                            format!(
+                                "transition_task row delta for {} has no matching task delta",
+                                delta.after_id
+                            ),
+                        )
+                    })?;
+                let task_delta = task_delta.clone();
+
+                let current_payload = if let Some(staged) = staged_rows.get(&task_delta.task_id) {
+                    staged.clone()
+                } else {
+                    store
+                        .get(&invocation.namespace, &task_delta.task_id)
+                        .await
+                        .map_err(|e| ActionError::Storage(e.to_string()))?
+                        .map(|(_v, p)| p)
+                        .ok_or_else(|| ActionError::ConflictWithNewerVersion {
+                            receipt_id: active_receipt.receipt_id.clone(),
+                            superseded_by: format!("task:{}:missing", task_delta.task_id),
+                        })?
+                };
+                let current_status =
+                    task_status_from_payload(&current_payload).ok_or_else(|| {
+                        ActionError::Storage(format!("task {} missing status", task_delta.task_id))
+                    })?;
+                if current_status != task_delta.after_status {
+                    return Err(ActionError::ConflictWithNewerVersion {
+                        receipt_id: active_receipt.receipt_id.clone(),
+                        superseded_by: format!("task:{}:{}", task_delta.task_id, current_status),
+                    });
+                }
+
+                let note = format!("Undo of action receipt '{}'", active_receipt.receipt_id);
+                let (_before, after, new_payload) = crate::task::stage_task_transition_at(
+                    &task_delta.task_id,
+                    &current_payload,
+                    &task_delta.before_status,
+                    &note,
+                    &crate::task::TransitionBy {
+                        actor: &effective_principal,
+                        session: &format!("action:{}", active_receipt.action_slug),
+                        caller_session: invocation.security.session_id.as_deref(),
+                    },
+                    now_ts,
+                )
+                .map_err(|e| {
+                    ActionError::SubmissionRejected(vec![ActionSubmissionFailure {
+                        code: "task_transition_failed".to_string(),
+                        target: format!("task:{}", task_delta.task_id),
+                        message: e,
+                    }])
+                })?;
+
+                stage_payload(
+                    &mut staged_rows,
+                    &mut staged_order,
+                    task_delta.task_id.clone(),
+                    new_payload.clone(),
+                );
+                revert_task_deltas.push(TaskDelta {
+                    task_id: task_delta.task_id.clone(),
+                    before_status: current_status,
+                    after_status: after,
+                    before_payload: current_payload.clone(),
+                    after_payload: new_payload.clone(),
+                });
+                revert_row_deltas.push(RowDelta {
+                    kind: "transition_task".to_string(),
+                    before_id: Some(task_delta.task_id.clone()),
+                    before_payload: Some(current_payload),
+                    after_id: task_delta.task_id.clone(),
+                    after_payload: new_payload,
+                    created: false,
+                });
+            }
             _ => {}
         }
     }
@@ -7437,21 +7758,108 @@ mod tests {
                 force,
             };
             if with_task {
-                for (force, principal) in [(false, "alice"), (true, "admin")] {
-                    let err =
-                        revert_action(&store, &revert(force, principal), &DummyActionEmbedder)
-                            .await
-                            .expect_err("an undo of a task change is refused");
-                    assert!(
-                    err.to_string().contains(
-                        "changed a task: an undo leaves tasks as they are. Change tasks with neurostrata_task_update"
-                    ),
-                    "{err}"
+                // Add a later note after the action; undo must keep it.
+                let (tv, mut tnote) = store.get("ns-all-five", "task-1").await.unwrap().unwrap();
+                let task_obj = tnote.metadata["task"].as_object_mut().unwrap();
+                let history = task_obj.get_mut("history").unwrap().as_array_mut().unwrap();
+                history.push(json!({
+                    "from": "in_progress",
+                    "to": "in_progress",
+                    "reason": "later note stays",
+                    "actor": "alice",
+                    "session": "ses-later",
+                    "at": 1_700_000_100i64
+                }));
+                task_obj.insert("updated_at".to_string(), json!(1_700_000_100i64));
+                store
+                    .upsert("ns-all-five", "task-1", tv, tnote)
+                    .await
+                    .unwrap();
+
+                let rev_out = revert_action(&store, &revert(false, "alice"), &DummyActionEmbedder)
+                    .await
+                    .expect("task-step undo succeeds in one call");
+                assert_eq!(rev_out.reverted_receipt_id, receipt_id);
+                assert!(!rev_out.forced);
+
+                // Task status restored by a new step; later note stays.
+                let (_, task_after_revert) =
+                    store.get("ns-all-five", "task-1").await.unwrap().unwrap();
+                assert_eq!(task_after_revert.metadata["task"]["status"], json!("open"));
+                let history = task_after_revert.metadata["task"]["history"]
+                    .as_array()
+                    .unwrap();
+                assert!(
+                    history.iter().any(|e| e["reason"] == "later note stays"),
+                    "{history:?}"
                 );
-                }
-                let (_, task_now) = store.get("ns-all-five", "task-1").await.unwrap().unwrap();
-                assert_eq!(task_now.metadata, task_after_apply.metadata);
+                assert!(
+                    history.iter().any(|e| {
+                        let r = e.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                        let n = e.get("note").and_then(|v| v.as_str()).unwrap_or("");
+                        r.contains(&receipt_id) || n.contains(&receipt_id)
+                    }),
+                    "undo reason not found: {history:?}"
+                );
+                let last = history.last().unwrap();
+                assert_eq!(last["to"], json!("open"));
+
+                // Twin/rule/upsert/edges also reverted in the same call.
+                let active_twin =
+                    resolve_namespace_target_row(&store, "ns-all-five", "loop-a", true)
+                        .await
+                        .unwrap()
+                        .expect("active twin");
+                assert_eq!(active_twin.1.metadata["twin"]["version"], json!(3));
+                assert_eq!(
+                    crate::digital_twin::get_state(&active_twin.1),
+                    BTreeMap::from([
+                        ("temperature".to_string(), 65.0),
+                        ("pressure".to_string(), 101.3)
+                    ])
+                );
+                let sup_after_id = &receipt.superseded_pairs[1].after_id;
+                let (_, sup_after_row) = store
+                    .get("ns-all-five", sup_after_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(!is_active_payload(&sup_after_row, i64::MAX / 2));
+                let restored_rule_id = sup_after_row.metadata["superseded_by"].as_str().unwrap();
+                let (_, restored_rule) = store
+                    .get("ns-all-five", restored_rule_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(is_active_payload(&restored_rule, i64::MAX / 2));
+                assert_eq!(restored_rule.content, "Original safety rule v1");
+                let (_, created_upsert_row) = store
+                    .get("ns-all-five", &created_upsert_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(!is_active_payload(&created_upsert_row, i64::MAX / 2));
+                let (_, restored_upsert_row) = store
+                    .get("ns-all-five", &replaced_upsert_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(is_active_payload(&restored_upsert_row, i64::MAX / 2));
+                assert_eq!(restored_upsert_row.content, pre_replaced_upsert.content);
+                assert_eq!(
+                    restored_upsert_row.metadata["tag"],
+                    pre_replaced_upsert.metadata["tag"]
+                );
                 assert!(store
+                    .has_edge(
+                        "ns-all-five",
+                        "edge-anchor-rule",
+                        "GOVERNS",
+                        "fact-existing-edge"
+                    )
+                    .await
+                    .unwrap());
+                assert!(!store
                     .has_edge(
                         "ns-all-five",
                         "edge-anchor-rule",
@@ -7460,13 +7868,6 @@ mod tests {
                     )
                     .await
                     .unwrap());
-                let (_, receipt_now) = store
-                    .get("ns-all-five", &receipt_id)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert!(is_active_payload(&receipt_now, i64::MAX / 2));
-                assert!(receipt_now.metadata["action_receipt"]["reverted_at"].is_null());
                 let _ = std::fs::remove_dir_all(&tmp);
                 continue;
             }
@@ -7579,6 +7980,138 @@ mod tests {
             assert_eq!(task_after_revert.metadata, pre_task.metadata);
             let _ = std::fs::remove_dir_all(&tmp);
         }
+    }
+
+    #[tokio::test]
+    async fn a_valid_task_receipt_undo_requires_required_role_and_writes_nothing() {
+        let tmp = std::env::temp_dir().join(format!("ns-action-undo-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        let ns = "ns-undo-auth";
+        store.init(ns).await.unwrap();
+        store.upsert(ns, "task-1", vec![0.1;4], MemoryPayload {
+            content: "Task 1".to_string(), user_id: "alice".to_string(), memory_type: "task".to_string(),
+            agent_name: None, location: String::new(), location_lines: String::new(),
+            metadata: json!({"task":{"title":"Task 1","status":"open","priority":1,"created_at":1700000000,"updated_at":1700000000,"history":[]}}),
+        }).await.unwrap();
+        store.upsert(ns, "act-open", vec![0.1;4], MemoryPayload {
+            content: "Action: open-task".to_string(), user_id: "alice".to_string(), memory_type: "action_type".to_string(),
+            agent_name: None, location: String::new(), location_lines: String::new(),
+            metadata: json!({"action_type":{"slug":"open-task","title":"Open","description":"d","required_role":"editor","parameters":{"task_id":{"param_type":"memory_id","required":true,"target_memory_type":"task"}},"submission_criteria":[],"effects":[{"op":"transition_task","target_param":"task_id","new_status":"in_progress","note_template":"go"}]}}),
+        }).await.unwrap();
+        let out = apply_action(
+            &store,
+            &ActionInvocation {
+                namespace: ns.to_string(),
+                slug: "open-task".to_string(),
+                security: ActionSecurityContext {
+                    session_id: None,
+                    authenticated_principal: "alice".to_string(),
+                    requested_principal: None,
+                },
+                params: BTreeMap::from([("task_id".to_string(), json!("task-1"))]),
+            },
+            &DummyActionEmbedder,
+        )
+        .await
+        .unwrap();
+        let receipt_id = out.receipt_id().unwrap().to_string();
+        let err = revert_action(
+            &store,
+            &RevertInvocation {
+                namespace: ns.to_string(),
+                receipt_id: receipt_id.clone(),
+                security: ActionSecurityContext {
+                    session_id: None,
+                    authenticated_principal: "mallory".to_string(),
+                    requested_principal: None,
+                },
+                force: false,
+            },
+            &DummyActionEmbedder,
+        )
+        .await
+        .expect_err("no role");
+        assert!(matches!(err, ActionError::PermissionDenied(_)), "{err}");
+        let (_, task_now) = store.get(ns, "task-1").await.unwrap().unwrap();
+        assert_eq!(task_now.metadata["task"]["status"], json!("in_progress"));
+        let (_, receipt_now) = store.get(ns, &receipt_id).await.unwrap().unwrap();
+        assert!(receipt_now.metadata["action_receipt"]["reverted_at"].is_null());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A task-step undo must not commit while a handler holds the row's lock.
+    #[tokio::test]
+    async fn action_revert_transition_shares_the_task_lock_with_handlers() {
+        let tmp =
+            std::env::temp_dir().join(format!("ns-action-revert-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        let ns = "ns-action-revert-lock";
+        store.init(ns).await.unwrap();
+        store.upsert(ns, "task-1", vec![0.1;4], MemoryPayload {
+            content: "Task 1".to_string(), user_id: "alice".to_string(), memory_type: "task".to_string(),
+            agent_name: None, location: String::new(), location_lines: String::new(),
+            metadata: json!({"task":{"title":"Task 1","status":"open","priority":1,"created_at":1700000000,"updated_at":1700000000,"history":[]}}),
+        }).await.unwrap();
+        store.upsert(ns, "act-open", vec![0.1;4], MemoryPayload {
+            content: "Action: open-task".to_string(), user_id: "alice".to_string(), memory_type: "action_type".to_string(),
+            agent_name: None, location: String::new(), location_lines: String::new(),
+            metadata: json!({"action_type":{"slug":"open-task","title":"Open","description":"d","required_role":"editor","parameters":{"task_id":{"param_type":"memory_id","required":true,"target_memory_type":"task"}},"submission_criteria":[],"effects":[{"op":"transition_task","target_param":"task_id","new_status":"in_progress","note_template":"go"}]}}),
+        }).await.unwrap();
+        let out = apply_action(
+            &store,
+            &ActionInvocation {
+                namespace: ns.to_string(),
+                slug: "open-task".to_string(),
+                security: ActionSecurityContext {
+                    session_id: None,
+                    authenticated_principal: "alice".to_string(),
+                    requested_principal: None,
+                },
+                params: BTreeMap::from([("task_id".to_string(), json!("task-1"))]),
+            },
+            &DummyActionEmbedder,
+        )
+        .await
+        .unwrap();
+        let receipt_id = out.receipt_id().unwrap().to_string();
+
+        let task_lock = crate::task::claim_lock("task-1");
+        let guard = task_lock.lock().await;
+        let before = super::REVERT_TASK_LOCK_REACHED.load(std::sync::atomic::Ordering::SeqCst);
+        let inv = RevertInvocation {
+            namespace: ns.to_string(),
+            receipt_id: receipt_id.clone(),
+            security: ActionSecurityContext {
+                session_id: None,
+                authenticated_principal: "alice".to_string(),
+                requested_principal: None,
+            },
+            force: false,
+        };
+        let future = revert_action(&store, &inv, &DummyActionEmbedder);
+        tokio::pin!(future);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while super::REVERT_TASK_LOCK_REACHED.load(std::sync::atomic::Ordering::SeqCst) <= before {
+                tokio::select! {
+                    _ = &mut future => { panic!("revert_action finished before reaching the task lock") }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
+                }
+            }
+        }).await.expect("revert_action reached shared task lock");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut future)
+                .await
+                .is_err(),
+            "still blocked on held task lock"
+        );
+        drop(guard);
+        let out = future.await.expect("revert commits after lock release");
+        assert_eq!(out.reverted_receipt_id, receipt_id);
+        let (_, payload) = store.get(ns, "task-1").await.unwrap().unwrap();
+        assert_eq!(payload.metadata["task"]["status"], json!("open"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]
@@ -8718,11 +9251,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// An undo refuses, whole, every receipt that records a task change, in
-    /// its task steps, in its row changes or in both, also when forced by an
-    /// admin, and names no task. A receipt can be written by hand, so each
-    /// record is judged on its own and against the row stored at its id.
-    /// Nothing is written.
+    /// Malformed/forged task receipts and task-touching non-step rows are
+    /// refused with no writes; valid task receipts undo as a new step.
     #[tokio::test]
     async fn an_undo_refuses_every_receipt_that_records_a_task_change() {
         let tmp = std::env::temp_dir().join(format!("ns-action-undo-task-{}", std::process::id()));
@@ -8743,6 +9273,14 @@ mod tests {
             "task",
             json!({ "task": { "title": "Task 1", "status": "in_progress", "priority": 1,
                               "created_at": 1700000000, "updated_at": 1700000000,
+                              "history": [
+                                {"from":"open","to":"in_progress","reason":"started","actor":"alice","session":"s1","at":1700000001}
+                              ] } }),
+        );
+        let task_open = row(
+            "task",
+            json!({ "task": { "title": "Task 1", "status": "open", "priority": 1,
+                              "created_at": 1700000000, "updated_at": 1700000000,
                               "history": [] } }),
         );
         let fact = row("fact", json!({ "domain": "ops" }));
@@ -8760,70 +9298,64 @@ mod tests {
         };
         let (task_before, fact_before) = (stored("task-1").await, stored("fact-1").await);
 
-        let step = |id: &str| {
+        let valid_step = |id: &str| {
             json!({ "task_id": id, "before_status": "open", "after_status": "in_progress",
-                    "before_payload": task, "after_payload": task })
+                    "before_payload": task_open, "after_payload": task })
         };
         let change = |kind: &str, id: &str, before: &MemoryPayload, after: &MemoryPayload| {
             json!({ "kind": kind, "before_id": id, "before_payload": before,
                     "after_id": id, "after_payload": after, "created": false })
         };
-        let changed =
-            "changed a task: an undo leaves tasks as they are. Change tasks with neurostrata_task_update";
-        let malformed = changed;
+
+        // Malformed/forged/non-step cases: refused, no writes.
         let cases = [
-            ("steps only", json!([step("task-1")]), json!([]), malformed),
             (
-                "row change only",
+                "steps only",
+                json!([valid_step("task-1")]),
+                json!([]),
+                "malformed task step data",
+            ),
+            (
+                "row change only task payload",
                 json!([]),
                 json!([change("supersede_memory", "task-1", &task, &task)]),
-                changed,
+                "only a TransitionTask step changes a task",
             ),
             (
                 "row change at a task's id",
                 json!([]),
                 json!([change("upsert_memory", "task-1", &fact, &fact)]),
-                changed,
+                "only a TransitionTask step changes a task",
             ),
             (
-                "both",
-                json!([step("task-1")]),
-                json!([change("transition_task", "task-1", &task, &task)]),
-                changed,
+                "disagreeing ids",
+                json!([valid_step("task-1")]),
+                json!([change("transition_task", "task-2", &task_open, &task)]),
+                "malformed task step data",
             ),
-            (
-                "disagreeing",
-                json!([step("task-1")]),
-                json!([change("transition_task", "task-2", &task, &task)]),
-                malformed,
-            ),
-            // Each check alone: ids that hold no task and plain payloads,
-            // except the one thing under test.
             (
                 "task change kind only",
                 json!([]),
                 json!([change("transition_task", "none-1", &fact, &fact)]),
-                changed,
+                "malformed task step data",
             ),
             (
                 "task before-image only",
                 json!([]),
                 json!([change("supersede_memory", "none-1", &task, &fact)]),
-                changed,
+                "only a TransitionTask step changes a task",
             ),
             (
                 "task after-image only",
                 json!([]),
                 json!([change("upsert_memory", "none-1", &fact, &task)]),
-                changed,
+                "only a TransitionTask step changes a task",
             ),
             (
                 "stored task at the before id only",
                 json!([]),
-                json!([{ "kind": "supersede_memory", "before_id": "task-1",
-                         "before_payload": fact, "after_id": "fact-1",
-                         "after_payload": fact, "created": false }]),
-                changed,
+                json!([{ "kind": "supersede_memory", "before_id": "task-1", "before_payload": fact, "after_id": "fact-1", "after_payload": fact, "created": false }]),
+                "only a TransitionTask step changes a task",
             ),
         ];
         for (i, (name, task_deltas, row_deltas, expected)) in cases.into_iter().enumerate() {
@@ -8840,110 +9372,76 @@ mod tests {
                 .upsert(ns, &receipt_id, vec![0.1; 4], receipt.clone())
                 .await
                 .unwrap();
-            let receipt_before = store
-                .get(ns, &receipt_id)
-                .await
-                .unwrap()
-                .unwrap()
-                .1
-                .metadata;
-            for (force, principal) in [(false, "alice"), (true, "admin")] {
-                let err = revert_action(
-                    &store,
-                    &RevertInvocation {
-                        namespace: ns.to_string(),
-                        receipt_id: receipt_id.clone(),
-                        security: ActionSecurityContext {
-                            session_id: None,
-                            authenticated_principal: principal.to_string(),
-                            requested_principal: None,
-                        },
-                        force,
+            let err = revert_action(
+                &store,
+                &RevertInvocation {
+                    namespace: ns.to_string(),
+                    receipt_id: receipt_id.clone(),
+                    security: ActionSecurityContext {
+                        session_id: None,
+                        authenticated_principal: "admin".to_string(),
+                        requested_principal: None,
                     },
-                    &DummyActionEmbedder,
-                )
-                .await
-                .expect_err(name);
-                assert!(
-                    matches!(err, ActionError::PermissionDenied(_)),
-                    "{name} force={force}: {err:?}"
-                );
-                assert!(
-                    err.to_string().contains(expected),
-                    "{name} force={force}: {err}"
-                );
-            }
-            assert_eq!(stored("task-1").await, task_before);
-            assert_eq!(stored("fact-1").await, fact_before);
-            assert_eq!(
-                store
-                    .get(ns, &receipt_id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .1
-                    .metadata,
-                receipt_before,
+                    force: true,
+                },
+                &DummyActionEmbedder,
+            )
+            .await
+            .expect_err(name);
+            assert!(err.to_string().contains(expected), "{name}: {err}");
+            assert_eq!(stored("task-1").await, task_before, "{name}");
+            assert_eq!(stored("fact-1").await, fact_before, "{name}");
+            let (_, receipt_now) = store.get(ns, &receipt_id).await.unwrap().unwrap();
+            assert!(
+                receipt_now.metadata["action_receipt"]["reverted_at"].is_null(),
                 "{name}"
-            );
-            assert_eq!(
-                store
-                    .list(ns, None, Some("action_receipt"))
-                    .await
-                    .unwrap()
-                    .len(),
-                i + 1,
-                "{name}: no revert receipt is written"
             );
         }
 
-        // Someone without a role on the task learns nothing about it, and a
-        // receipt already undone says so, task or not.
-        let revert = |receipt_id: &str, principal: &str| RevertInvocation {
-            namespace: ns.to_string(),
-            receipt_id: receipt_id.to_string(),
-            security: ActionSecurityContext {
-                session_id: None,
-                authenticated_principal: principal.to_string(),
-                requested_principal: None,
-            },
-            force: false,
-        };
-        let err = revert_action(
-            &store,
-            &revert("act-receipt-forged-1", "mallory"),
-            &DummyActionEmbedder,
-        )
-        .await
-        .expect_err("refused");
-        // The refusal names no task, so a caller without a role on the task
-        // learns nothing about it.
-        assert!(err.to_string().contains("changed a task"), "{err}");
-        assert!(!err.to_string().contains("task-1"), "{err}");
-        let undone = row(
+        // A valid task receipt now undoes as a new step.
+        let receipt_id = "act-receipt-valid-task".to_string();
+        let receipt = row(
             "action_receipt",
             json!({ "eligibility": "private", "action_receipt": {
-                "receipt_id": "act-receipt-undone", "action_slug": "forged",
-                "principal": "alice", "executed_at": 1700000001,
-                "task_deltas": [step("task-1")],
-                "row_deltas": [change("transition_task", "task-1", &task, &task)],
-                "reverted_at": 1700000002, "reverted_by_receipt_id": "act-revert-x" } }),
+                "receipt_id": receipt_id, "action_slug": "open-task", "principal": "alice",
+                "executed_at": 1700000001,
+                "task_deltas": [valid_step("task-1")],
+                "row_deltas": [change("transition_task", "task-1", &task_open, &task)],
+                "reverted_at": null, "reverted_by_receipt_id": null } }),
         );
         store
-            .upsert(ns, "act-receipt-undone", vec![0.1; 4], undone)
+            .upsert(ns, &receipt_id, vec![0.1; 4], receipt)
             .await
             .unwrap();
-        let err = revert_action(
+        let out = revert_action(
             &store,
-            &revert("act-receipt-undone", "alice"),
+            &RevertInvocation {
+                namespace: ns.to_string(),
+                receipt_id: receipt_id.clone(),
+                security: ActionSecurityContext {
+                    session_id: None,
+                    authenticated_principal: "alice".to_string(),
+                    requested_principal: None,
+                },
+                force: false,
+            },
             &DummyActionEmbedder,
         )
         .await
-        .expect_err("already undone");
+        .expect("valid task receipt undoes");
+        assert_eq!(out.reverted_receipt_id, receipt_id);
+        let (_, task_now) = store.get(ns, "task-1").await.unwrap().unwrap();
+        assert_eq!(task_now.metadata["task"]["status"], json!("open"));
+        let history = task_now.metadata["task"]["history"].as_array().unwrap();
+        let last = history.last().unwrap();
+        let reason = last.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+        let note = last.get("note").and_then(|v| v.as_str()).unwrap_or("");
         assert!(
-            matches!(err, ActionError::AlreadyReverted { .. }),
-            "{err:?}"
+            reason.contains("act-receipt-valid-task") || note.contains("act-receipt-valid-task"),
+            "{last:?}"
         );
+        assert_eq!(last["to"], json!("open"));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

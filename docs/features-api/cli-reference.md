@@ -404,7 +404,7 @@ neurostrata-mcp action log <namespace> [--limit 100]
 
 The 5-stage fail-closed gate (ReBAC → Typed Parameters → Offline SPARQL ASK → TwinVarPrecondition → Post-Image SHACL) runs on `validate` and `apply`.
 
-`--session-id` names the calling session. A task with a live claim changes status only for the session holding it, as with `neurostrata_task_update`, so without it `validate` and `apply` are refused when they would change such a task's status. `revert` refuses any receipt that changed a task, whatever the session: an undo leaves tasks as they are. `scenario apply-action` takes the same option for compatibility; a scenario never stages or commits a task change.
+`--session-id` names the calling session (agent-supplied/pass-through; NeuroStrata does not authenticate it). A task with a live claim changes status only for the session holding it, as with `neurostrata_task_update`, so without it `validate` and `apply` are refused when they would change such a task's status. `revert` of a task-changing receipt stages the inverse transition as a new step on the current task row (#827): status-changing undo needs the holder session, note undo is open to every session, later notes stay, no old claim/heartbeat is restored, and stale status/history is refused with no writes. `scenario apply-action` takes the same option for compatibility; a scenario never stages or commits a task change.
 
 ### `taxonomy`
 

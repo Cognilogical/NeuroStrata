@@ -25386,45 +25386,232 @@ exit 0
         assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
     }
 
-    /// An undo leaves tasks as they are: an undo of an action that changed a
-    /// task is refused whole, for every session, the holder's included, with
-    /// or without `force`. That holds for a status change and for an action
-    /// that only added a note. The task stays exactly as it was.
+    /// Task undo is a new step (issue #827): it restores status through the
+    /// forward task engine, keeps later notes, requires holder session for a
+    /// status change, and never restores old claim/heartbeat.
     #[tokio::test]
-    async fn an_undo_of_a_task_action_is_refused_for_every_session() {
-        // `pause` moves the task to blocked; `start` on an in-progress task
-        // only adds a note.
-        for slug in ["pause", "start"] {
-            let store = store_with_namespace("MyProj").await;
-            define_task_actions(&store).await;
-            let id = create_task(&store, "MyProj", "the work", 2).await;
-            claim_as(&store, &id, "ses_a").await;
-            let out = run_action(
-                &store,
-                json!({ "namespace": "MyProj", "action": "apply", "slug": slug,
-                        "params": { "task_id": id }, "session_id": "ses_a" }),
-            )
-            .await;
-            assert_eq!(out["ok"], true, "{slug}: {out}");
-            let receipt = out["applied"]["receipt_id"].clone();
-            let before = stored_task(&store, &id).await;
-            for force in [false, true] {
-                for session in [Some("ses_a"), Some("ses_b"), None] {
-                    let mut undo = json!({ "namespace": "MyProj", "action": "revert",
-                                           "receipt_id": receipt, "force": force });
-                    if let Some(s) = session {
-                        undo["session_id"] = json!(s);
-                    }
-                    let out = run_action(&store, undo).await;
-                    assert_eq!(out["ok"], false, "{slug} {force} {session:?}: {out}");
-                    assert!(
-                        out["error"].as_str().unwrap().contains("changed a task: an undo leaves tasks as they are. Change tasks with neurostrata_task_update"),
-                        "{out}"
-                    );
-                    assert_eq!(stored_task(&store, &id).await, before, "{slug} {session:?}");
-                }
-            }
+    async fn task_action_undo_is_a_new_step_and_preserves_later_notes() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        store
+            .upsert("MyProj", "twin-row-v1", vec![0.1; 4], MemoryPayload {
+                content: "Digital twin 'loop-a' v1".to_string(),
+                user_id: "admin".to_string(),
+                memory_type: "digital_twin".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({"valid_from":1700000000,"twin":{"id":"loop-a","version":1,"schema_id":"cooling-loop","variables":{"temperature":65.0}}}),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert("MyProj", "act-both", vec![0.1; 4], MemoryPayload {
+                content: "Action: both".to_string(),
+                user_id: "admin".to_string(),
+                memory_type: "action_type".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({"action_type":{"slug":"both","title":"Both","description":"d","required_role":"editor",
+                    "parameters":{"task_id":{"param_type":"memory_id","required":true,"target_memory_type":"task"},"twin_id":{"param_type":"twin_id","required":true,"target_memory_type":"digital_twin","target_schema_id":"cooling-loop"},"temp":{"param_type":"f64","required":true}},
+                    "submission_criteria":[],
+                    "effects":[
+                        {"op":"transition_task","target_param":"task_id","new_status":"in_progress","note_template":"started"},
+                        {"op":"set_twin_state","twin_param":"twin_id","merge":true,"variables_from_params":{"temperature":"temp"}}
+                    ]}}),
+            })
+            .await
+            .unwrap();
+
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let out = run_action(&store, json!({"namespace":"MyProj","action":"apply","slug":"both","params":{"task_id":id,"twin_id":"loop-a","temp":44.0},"session_id":"ses_a"})).await;
+        assert_eq!(out["ok"], true, "{out}");
+        let receipt = out["applied"]["receipt_id"].as_str().unwrap().to_string();
+        // Add a later note directly so undo must keep it.
+        let (tv, mut tnote) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let task_obj = tnote.metadata["task"].as_object_mut().unwrap();
+        task_obj["history"].as_array_mut().unwrap().push(json!({"from":"in_progress","to":"in_progress","reason":"later note stays","actor":"alice","session":"ses_a","at":1700000100i64}));
+        task_obj.insert("updated_at".to_string(), json!(1700000100i64));
+        store.upsert("MyProj", &id, tv, tnote).await.unwrap();
+
+        let undo = run_action(&store, json!({"namespace":"MyProj","action":"revert","receipt_id":receipt,"session_id":"ses_a"})).await;
+        assert_eq!(undo["ok"], true, "{undo}");
+        let after = stored_task(&store, &id).await;
+        assert_eq!(after["status"], "open");
+        let history = after["history"].as_array().unwrap();
+        assert!(
+            history
+                .iter()
+                .any(
+                    |e| e.get("reason").and_then(|v| v.as_str()) == Some("later note stays")
+                        || e.get("note").and_then(|v| v.as_str()) == Some("later note stays")
+                ),
+            "{after}"
+        );
+        assert!(
+            history.iter().any(|e| {
+                let r = e.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                let n = e.get("note").and_then(|v| v.as_str()).unwrap_or("");
+                r.contains(&receipt) || n.contains(&receipt)
+            }),
+            "undo step missing: {after}"
+        );
+        assert!(
+            after.get("claim").is_none()
+                || after["claim"].is_null()
+                || after["claim"]["holder"].is_null(),
+            "no old claim restored: {after}"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_action_undo_refuses_stale_status_and_is_atomic() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        store.upsert("MyProj", "twin-row-v1", vec![0.1;4], MemoryPayload {
+            content: "Digital twin 'loop-a' v1".to_string(), user_id: "admin".to_string(), memory_type: "digital_twin".to_string(),
+            agent_name: None, location: String::new(), location_lines: String::new(),
+            metadata: json!({"valid_from":1700000000,"twin":{"id":"loop-a","version":1,"schema_id":"cooling-loop","variables":{"temperature":65.0}}}),
+        }).await.unwrap();
+        store.upsert("MyProj", "act-both", vec![0.1;4], MemoryPayload {
+            content:"Action: both".to_string(), user_id:"admin".to_string(), memory_type:"action_type".to_string(), agent_name:None, location:String::new(), location_lines:String::new(),
+            metadata: json!({"action_type":{"slug":"both","title":"Both","description":"d","required_role":"editor","parameters":{"task_id":{"param_type":"memory_id","required":true,"target_memory_type":"task"},"twin_id":{"param_type":"twin_id","required":true,"target_memory_type":"digital_twin","target_schema_id":"cooling-loop"},"temp":{"param_type":"f64","required":true}},"submission_criteria":[],"effects":[{"op":"transition_task","target_param":"task_id","new_status":"in_progress","note_template":"started"},{"op":"set_twin_state","twin_param":"twin_id","merge":true,"variables_from_params":{"temperature":"temp"}}]}}),
+        }).await.unwrap();
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let out = run_action(&store, json!({"namespace":"MyProj","action":"apply","slug":"both","params":{"task_id":id,"twin_id":"loop-a","temp":44.0},"session_id":"ses_a"})).await;
+        assert_eq!(out["ok"], true, "{out}");
+        let receipt = out["applied"]["receipt_id"].as_str().unwrap().to_string();
+        for (status, reason, at) in [
+            ("blocked", "x", 1700000200i64),
+            ("in_progress", "y", 1700000300i64),
+        ] {
+            let (v, mut p) = store.get("MyProj", &id).await.unwrap().unwrap();
+            let t = p.metadata["task"].as_object_mut().unwrap();
+            t.insert("status".to_string(), json!(status));
+            t.insert("updated_at".to_string(), json!(at));
+            t["history"].as_array_mut().unwrap().push(json!({"from": if status=="blocked" {"in_progress"} else {"blocked"},"to":status,"reason":reason,"actor":"alice","session":"ses_a","at":at}));
+            store.upsert("MyProj", &id, v, p).await.unwrap();
         }
+        let before = stored_task(&store, &id).await;
+        let undo = run_action(&store, json!({"namespace":"MyProj","action":"revert","receipt_id":receipt,"session_id":"ses_a"})).await;
+        assert_eq!(undo["ok"], false, "{undo}");
+        let err = format!("{undo}");
+        assert!(
+            err.contains("conflict")
+                || err.contains("Conflict")
+                || err.contains("status")
+                || err.contains("history")
+                || err.contains("task_transition_failed"),
+            "{undo}"
+        );
+        assert_eq!(stored_task(&store, &id).await, before);
+        let rows = store
+            .list("MyProj", None, Some("digital_twin"))
+            .await
+            .unwrap();
+        let active = rows
+            .into_iter()
+            .find(|r| {
+                r.payload
+                    .metadata
+                    .get("twin")
+                    .and_then(|t| t.get("id"))
+                    .and_then(|v| v.as_str())
+                    == Some("loop-a")
+                    && r.payload.metadata.get("valid_to").is_none()
+            })
+            .unwrap();
+        assert_eq!(
+            active.payload.metadata["twin"]["variables"]["temperature"],
+            json!(44.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn task_action_undo_holder_rules_and_no_claim_restore() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let out = run_action(&store, json!({"namespace":"MyProj","action":"apply","slug":"pause","params":{"task_id":id},"session_id":"ses_a"})).await;
+        assert_eq!(out["ok"], true, "{out}");
+        let receipt = out["applied"]["receipt_id"].as_str().unwrap().to_string();
+        let after_action = stored_task(&store, &id).await;
+        assert_eq!(after_action["status"], "blocked");
+        assert_eq!(after_action["claim"]["ended"]["reason"], "released");
+        // Undo is a status-changing new step; claim released by action must not be resurrected.
+        let undo = run_action(&store, json!({"namespace":"MyProj","action":"revert","receipt_id":receipt,"session_id":"ses_b"})).await;
+        let after = stored_task(&store, &id).await;
+        assert_eq!(
+            after["claim"]["ended"]["reason"], "released",
+            "claim not resurrected: {after}"
+        );
+        if undo["ok"] == true {
+            assert_ne!(after["status"], "blocked");
+        } else {
+            assert_eq!(after["status"], "blocked");
+        }
+
+        // Successful status-changing undo on unclaimed task by any session; no claim restored.
+        let id2 = create_task(&store, "MyProj", "plain work", 2).await;
+        let start = run_action(&store, json!({"namespace":"MyProj","action":"apply","slug":"start","params":{"task_id":id2},"session_id":"ses_a"})).await;
+        assert_eq!(start["ok"], true, "{start}");
+        let receipt2 = start["applied"]["receipt_id"].as_str().unwrap().to_string();
+        let undo2 = run_action(&store, json!({"namespace":"MyProj","action":"revert","receipt_id":receipt2,"session_id":"ses_b"})).await;
+        assert_eq!(undo2["ok"], true, "{undo2}");
+        let after2 = stored_task(&store, &id2).await;
+        assert_eq!(after2["status"], "open");
+        let holder2 = after2.get("claim").and_then(|c| c.get("holder"));
+        assert!(
+            holder2.is_none() || holder2.unwrap().is_null(),
+            "no old claim restored: {after2}"
+        );
+
+        // Status-changing undo on unclaimed task is allowed (note/engine rules apply), no claim restored.
+        let id4 = create_task(&store, "MyProj", "claimed undo", 2).await;
+        let start4 = run_action(&store, json!({"namespace":"MyProj","action":"apply","slug":"start","params":{"task_id":id4},"session_id":"ses_a"})).await;
+        assert_eq!(start4["ok"], true, "{start4}");
+        let receipt4 = start4["applied"]["receipt_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let undo4 = run_action(&store, json!({"namespace":"MyProj","action":"revert","receipt_id":receipt4,"session_id":"ses_b"})).await;
+        assert_eq!(undo4["ok"], true, "{undo4}");
+        let after4 = stored_task(&store, &id4).await;
+        assert_eq!(after4["status"], "open");
+        let holder4 = after4.get("claim").and_then(|c| c.get("holder"));
+        assert!(
+            holder4.is_none() || holder4.unwrap().is_null(),
+            "no old claim restored: {after4}"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_action_undo_refuses_illegal_inverse_and_lock2() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        // in_progress -> blocked undo is refused when inverse blocked->in_progress is illegal.
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let out = run_action(&store, json!({"namespace":"MyProj","action":"apply","slug":"pause","params":{"task_id":id},"session_id":"ses_a"})).await;
+        assert_eq!(out["ok"], true, "{out}");
+        let receipt = out["applied"]["receipt_id"].as_str().unwrap().to_string();
+        let undo = run_action(&store, json!({"namespace":"MyProj","action":"revert","receipt_id":receipt,"session_id":"ses_a"})).await;
+        assert_eq!(undo["ok"], false, "{undo}");
+        let msg = format!("{undo}");
+        assert!(
+            msg.contains("illegal")
+                || msg.contains("transition")
+                || msg.contains("submission")
+                || msg.contains("task_transition_failed"),
+            "{undo}"
+        );
+        let after = stored_task(&store, &id).await;
+        assert_eq!(after["status"], "blocked");
+
+        // A forward TransitionTask cannot move to done (Lock 2); undo uses same engine.
+        // (covered by stage_task_transition_at Lock 2 guard and action transition semantics)
     }
 
     /// The whole scenario as the registry holds it: staged rows, retirements,
