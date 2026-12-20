@@ -9963,11 +9963,15 @@ fn push_candidate_refresh_root(
     out: &mut Vec<std::path::PathBuf>,
     seen: &mut std::collections::HashSet<String>,
     root: std::path::PathBuf,
+    target_namespace: &str,
 ) {
     let Some(root) = walk_to_worktree_marker(&root) else {
         return;
     };
     if crate::root_marker::refuse_root_target(&root).is_some() {
+        return;
+    }
+    if !project_namespace_matches_target(&root, target_namespace) {
         return;
     }
     let key = refresh_root_dedupe_key(&root);
@@ -9995,7 +9999,7 @@ async fn candidate_refresh_roots(
     let mut seen = std::collections::HashSet::new();
 
     match registry_project_root(store, namespace).await {
-        Ok(Some(root)) => push_candidate_refresh_root(&mut out, &mut seen, root),
+        Ok(Some(root)) => push_candidate_refresh_root(&mut out, &mut seen, root, namespace),
         Ok(None) => {}
         Err(e) => {
             tracing::warn!(
@@ -10013,9 +10017,7 @@ async fn candidate_refresh_roots(
                     (Some(name), Some(parent)) if name == ".NeuroStrata" => parent.to_path_buf(),
                     _ => ctx.clone(),
                 };
-                if project_namespace_matches_target(&project, namespace) {
-                    push_candidate_refresh_root(&mut out, &mut seen, project);
-                }
+                push_candidate_refresh_root(&mut out, &mut seen, project, namespace);
             }
         }
         Err(e) => {
@@ -10037,7 +10039,12 @@ async fn candidate_refresh_roots(
                     .and_then(|v| v.as_str())
                     .filter(|p| !p.trim().is_empty())
                 {
-                    push_candidate_refresh_root(&mut out, &mut seen, std::path::PathBuf::from(p));
+                    push_candidate_refresh_root(
+                        &mut out,
+                        &mut seen,
+                        std::path::PathBuf::from(p),
+                        namespace,
+                    );
                 }
             }
         }
@@ -10051,9 +10058,7 @@ async fn candidate_refresh_roots(
     }
 
     if let Some(served) = crate::daemon::served_project_root() {
-        if project_namespace_matches_target(&served, namespace) {
-            push_candidate_refresh_root(&mut out, &mut seen, served);
-        }
+        push_candidate_refresh_root(&mut out, &mut seen, served, namespace);
     }
 
     out
@@ -35080,6 +35085,11 @@ exit 0
         let root = dir.path();
         let dist = root.join(".NeuroStrata/plugins/opencode/dist");
         std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(
+            root.join(".NeuroStrata/config.json"),
+            r#"{"version":1,"namespace":"MyProj"}"#,
+        )
+        .unwrap();
         std::fs::write(dist.join("index.js"), "stale plugin bundle").unwrap();
 
         let store = store_with_namespace("MyProj").await;
@@ -35167,6 +35177,12 @@ exit 0
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::create_dir_all(root.join(".opencode")).unwrap();
+        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+        std::fs::write(
+            root.join(".NeuroStrata/config.json"),
+            r#"{"version":1,"namespace":"MyProj"}"#,
+        )
+        .unwrap();
         std::env::set_var("HOME", dir.path());
         std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
         std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
@@ -35396,6 +35412,12 @@ exit 0
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::create_dir_all(root.join(".opencode")).unwrap();
+        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+        std::fs::write(
+            root.join(".NeuroStrata/config.json"),
+            r#"{"version":1,"namespace":"MyProj"}"#,
+        )
+        .unwrap();
         std::env::set_var("HOME", dir.path());
         std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
         std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
@@ -35520,6 +35542,97 @@ exit 0
                 root.join(".NeuroStrata/plugins/core/dist/index.js")
                     .exists(),
                 "directory-row root refreshed without registry row"
+            );
+        });
+
+        if let Some(v) = prev_home {
+            std::env::set_var("HOME", v);
+        } else {
+            std::env::remove_var("HOME");
+        }
+        if let Some(v) = prev_xdg {
+            std::env::set_var("XDG_CONFIG_HOME", v);
+        } else {
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        if let Some(v) = prev_root {
+            std::env::set_var("NEUROSTRATA_PROJECT_ROOT", v);
+        } else {
+            std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        }
+        if let Some(cwd) = prev_cwd {
+            let _ = std::env::set_current_dir(cwd);
+        }
+    }
+
+    /// Directory rows may point at another project: a root whose marker
+    /// namespace differs is skipped, so no plugin or config files are written.
+    #[test]
+    fn older_plugin_task_list_skips_directory_row_root_with_different_namespace() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let prev_home = std::env::var_os("HOME");
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_root = std::env::var_os("NEUROSTRATA_PROJECT_ROOT");
+        let prev_cwd = std::env::current_dir().ok();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("other");
+        let dist = root.join(".NeuroStrata/plugins/opencode/dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(
+            root.join(".NeuroStrata/config.json"),
+            r#"{"version":1,"namespace":"Other"}"#,
+        )
+        .unwrap();
+        let stale = dist.join("index.js");
+        std::fs::write(&stale, "stale plugin bundle").unwrap();
+        let neutral = dir.path().join("neutral");
+        std::fs::create_dir_all(&neutral).unwrap();
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("xdg-config"));
+        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        let _ = std::env::set_current_dir(&neutral);
+
+        runtime.block_on(async {
+            let store = store_with_namespace("MyProj").await;
+            let dir_payload = MemoryPayload {
+                content: "dir".to_string(),
+                user_id: "u".to_string(),
+                memory_type: "directory".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({ "absolute_path": root.to_string_lossy().to_string() }),
+            };
+            store
+                .upsert(
+                    "MyProj",
+                    "dir-1",
+                    StubEmbedder.embed("dir").await.unwrap(),
+                    dir_payload,
+                )
+                .await
+                .unwrap();
+
+            let warnings = OldPluginWarnings::default();
+            let reply = task_list_with_warnings(
+                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                store.clone(),
+                &warnings,
+            )
+            .await;
+            let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+            assert_eq!(parsed["count"], json!(0), "{reply}");
+            assert_eq!(
+                std::fs::read_to_string(&stale).unwrap(),
+                "stale plugin bundle",
+                "a root with another namespace is not refreshed"
+            );
+            assert!(
+                !root.join(".NeuroStrata/plugins/core").exists(),
+                "no plugin tree written into the other project"
             );
         });
 
