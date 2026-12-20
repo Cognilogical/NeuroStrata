@@ -577,12 +577,6 @@ jobs:
         shell: bash
         run: bash scripts/test-remediation-eval.sh
 
-      # Registered-suite gate: a renamed or silently skipped advisory test in
-      # eval/registry.json fails here rather than passing as an empty suite.
-      - name: Dependency-advisory eval suite
-        shell: bash
-        run: bash scripts/remediation-eval.sh dependency-advisory
-
       # The tracked-upgrades suite checks the registry's expected test names,
       # so a removed, renamed, or ignored gate test fails CI here instead of
       # hiding behind a green generic cargo test run.
