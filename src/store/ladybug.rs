@@ -211,6 +211,152 @@ fn prefilter_query(safe_ns: &str, excluded_types_str: &str, scan_cap: usize) -> 
     )
 }
 
+/// What a search leaves out whatever was asked, unless the caller opted in.
+#[derive(Clone, Copy)]
+struct SearchRowFilter {
+    include_tasks: bool,
+    include_archived: bool,
+    include_code_ast: bool,
+}
+
+impl SearchRowFilter {
+    fn excludes(self, payload: &MemoryPayload, now: i64) -> bool {
+        self.reasons(payload, now).contains(&true)
+    }
+
+    /// Each reason on its own, for a recheck that must see a new one appear.
+    fn reasons(self, payload: &MemoryPayload, now: i64) -> [bool; 6] {
+        let metadata = &payload.metadata;
+        [
+            is_retired_at(metadata, now),
+            !self.include_archived && is_archived(metadata),
+            is_mesh_conflicting(metadata),
+            crate::registry::is_registry_row(metadata),
+            !self.include_tasks && payload.memory_type == "task",
+            !self.include_code_ast
+                && (payload.memory_type == "code_ast" || payload.memory_type == "doc_section"),
+        ]
+    }
+}
+
+/// The payload of a row returned as `m.id, m.content, m.user_id,
+/// m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata`.
+fn payload_of_row(row: &[lbug::Value]) -> MemoryPayload {
+    MemoryPayload {
+        content: format!("{}", row[1]),
+        user_id: format!("{}", row[2]),
+        memory_type: format!("{}", row[3]),
+        agent_name: Some(format!("{}", row[4])),
+        location: format!("{}", row[5]),
+        location_lines: format!("{}", row[6]),
+        metadata: parse_metadata_or_warn(&format!("{}", row[7]), "metadata"),
+    }
+}
+
+/// Reads rows by primary key, one index lookup per id: `m.id IN [...]` would
+/// scan the table. Ids without a row (in `namespace`, when given) are absent.
+fn rows_by_id<'a>(
+    conn: &Connection,
+    namespace: Option<&str>,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Result<HashMap<String, MemoryPayload>> {
+    let mut seen = HashSet::new();
+    let id_list = ids
+        .into_iter()
+        .filter(|id| seen.insert(*id))
+        .map(|id| format!("'{}'", escape_ladybug_string(id)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if id_list.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let in_namespace = namespace.map_or(String::new(), |namespace| {
+        format!(" AND m.namespace = '{}'", escape_ladybug_string(namespace))
+    });
+    let mut rows = HashMap::new();
+    for row in conn.query(&format!(
+        "UNWIND [{id_list}] AS wanted MATCH (m:Memory) WHERE m.id = wanted{in_namespace} RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata"
+    ))? {
+        let row = row.row_result()?;
+        rows.insert(format!("{}", row[0]), payload_of_row(&row));
+    }
+    Ok(rows)
+}
+
+/// The stored id a qualified id reads from when no row carries that id itself:
+/// `LadybugStore::resolve_legacy_alias` for a caller already inside a turn.
+/// `legacy_alias_in_conn` is the writer's form and refuses protected rows,
+/// which a read must still find.
+fn legacy_alias_for_read(conn: &Connection, namespace: &str, id: &str) -> Result<Option<String>> {
+    if let Some((scoped_namespace, generation, _)) = split_scoped_id(id) {
+        if scoped_namespace == namespace && generation_is_closed(conn, namespace, generation)? {
+            return Ok(None);
+        }
+    }
+    let canonical_id =
+        crate::parser::ingest::qualified_id(namespace, logical_path_in_namespace(id, namespace));
+    if legacy_alias_exists(conn, &canonical_id)? {
+        let query = format!(
+            "MATCH (a:LegacyIdAlias {{canonical_id: '{}'}}) RETURN a.id",
+            escape_ladybug_string(&canonical_id)
+        );
+        if let Some(row) = conn.query(&query)?.next() {
+            return Ok(Some(format!("{}", row.row_result()?[0])));
+        }
+    }
+    exact_prefixed_bare_row(conn, namespace, id)
+}
+
+/// Brings rows picked in an earlier store turn up to date: each gets its
+/// current payload, and a row that is gone is dropped. So is a row that
+/// `rejections` now turns away for a reason that did not hold when it was
+/// picked; a reason that already held then was waived by the stage that
+/// picked it. Only eligibility is judged again: score and evidence still say
+/// why the row was picked.
+fn recheck_rows<const N: usize>(
+    conn: &Connection,
+    namespace: &str,
+    picked: Vec<SearchResult>,
+    rejections: impl Fn(&SearchResult, bool) -> [bool; N],
+) -> Result<Vec<SearchResult>> {
+    let mut current = rows_by_id(conn, Some(namespace), picked.iter().map(|r| r.id.as_str()))?;
+    let mut kept = Vec::with_capacity(picked.len());
+    for mut row in picked {
+        let before = rejections(&row, true);
+        let payload = match current.remove(&row.id) {
+            Some(payload) => payload,
+            // A lexical hit can carry the id a legacy row is known by.
+            None => {
+                let Some(stored_id) = legacy_alias_for_read(conn, namespace, &row.id)? else {
+                    continue;
+                };
+                let Some(payload) =
+                    rows_by_id(conn, Some(namespace), [stored_id.as_str()])?.remove(&stored_id)
+                else {
+                    continue;
+                };
+                payload
+            }
+        };
+        row.payload = payload;
+        let now_rejected = rejections(&row, false);
+        if before.iter().zip(now_rejected).all(|(was, is)| *was || !is) {
+            kept.push(row);
+        }
+    }
+    Ok(kept)
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Tests only: a search run in this scope reports when its keyword part is
+    /// done, then waits before it takes its first turn for the vector part.
+    static SEARCH_PAUSE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    /// Tests only: how long reads and writes in this scope wait for their turn, so that a
+    /// slow machine cannot turn a wait the test made into a refusal.
+    static TURN_WAIT: std::time::Duration;
+}
+
 /// Arguments for [`search_inner`], grouped so the shared routine stays within
 /// the argument-count lint without changing any caller's knobs.
 struct SearchInnerRequest<'a> {
@@ -247,6 +393,10 @@ pub struct SearchPage {
 }
 
 /// Internal search routine shared by `search`, `search_with_domain`, and `search_hybrid_with_domain`.
+///
+/// The store is held in two turns, so a waiting writer gets in between: one
+/// picks the direct matches, the next rechecks them and expands the graph. A
+/// refused second turn fails the search with the same busy error as the first.
 async fn search_inner(
     store: &LadybugStore,
     request: SearchInnerRequest<'_>,
@@ -444,9 +594,34 @@ async fn search_inner_with_prefilter(
         }
     }
 
+    #[cfg(test)]
+    if let Ok((reached, go_on)) = SEARCH_PAUSE.try_with(Clone::clone) {
+        reached.notify_one();
+        go_on.notified().await;
+    }
+
     let metric_ns = namespace.clone();
-    let outcome = store
+    let row_filter = SearchRowFilter {
+        include_tasks,
+        include_archived,
+        include_code_ast,
+    };
+    let primary_keep_cap = if search_mode == crate::traits::SearchMode::Hybrid {
+        (limit.max(5) * 4).max(20)
+    } else {
+        limit
+    };
+    // LadybugDB (the embedder) has no OFFSET, so we over-fetch with a larger LIMIT and
+    // filter/trim in Rust. The multiplier bounds cost: at most
+    // FETCH_MULTIPLIER * limit rows are scanned from the engine.
+    const FETCH_MULTIPLIER: usize = 10;
+    let fetch_limit = limit * FETCH_MULTIPLIER;
+    let (turn_namespace, turn_domain_keys, turn_query_text) =
+        (namespace.clone(), domain_keys.clone(), query_text.clone());
+    let picked = store
         .with_conn(move |conn| {
+            let (namespace, domain_keys, query_text) =
+                (turn_namespace, turn_domain_keys, turn_query_text);
             // Atomic with the query: no other writer can change the marker
             // between validation and scoring.
             identity_gate.check(conn, true)?;
@@ -457,14 +632,22 @@ async fn search_inner_with_prefilter(
             // Active generations for this namespace, resolved per source so a
             // row is validated against the source that owns it (not just any
             // active generation in the namespace). Read once per search.
-            let (by_source, active_set, max_code_gen) =
-                active_generations_by_source_of(conn, &namespace);
+            let active = ActiveGenerations::read(conn, &namespace);
 
-            // LadybugDB (the embedder) has no OFFSET, so we over-fetch with a larger LIMIT and
-            // filter/trim in Rust. The multiplier bounds cost: at most
-            // FETCH_MULTIPLIER * limit rows are scanned from the engine.
-            const FETCH_MULTIPLIER: usize = 10;
-            let fetch_limit = limit * FETCH_MULTIPLIER;
+            // Types the caller did not ask for are excluded in the queries, so
+            // they are never read and never consume the candidate budget.
+            let mut excluded_types = STRUCTURAL_MEMORY_TYPES.to_vec();
+            if !include_tasks {
+                excluded_types.push("task");
+            }
+            if !include_code_ast {
+                excluded_types.extend(["code_ast", "doc_section"]);
+            }
+            let excluded_types_str = excluded_types
+                .iter()
+                .map(|t| format!("'{}'", t))
+                .collect::<Vec<_>>()
+                .join(", ");
 
             // Step 0: Exact-name pre-pass (F1).
             let mut exact_matches: Vec<SearchResult> = Vec::new();
@@ -481,10 +664,11 @@ async fn search_inner_with_prefilter(
                             rest = &after[end+1..];
                         } else { break; }
                     }
-                    let safe_ns = escape_ladybug_string(&namespace);
+                    // `NOT NULL IN [...]` is NULL, so a row without a type
+                    // needs its own clause to stay findable by name.
                     let exact_q = format!(
-                        "MATCH (m:Memory) WHERE m.namespace = '{}' RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata",
-                        safe_ns
+                        "MATCH (m:Memory) WHERE m.namespace = '{}' AND (m.memory_type IS NULL OR NOT m.memory_type IN [{}]) RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata",
+                        safe_ns, excluded_types_str
                     );
                     match conn.query(&exact_q) {
                         Ok(rows) => {
@@ -498,25 +682,13 @@ async fn search_inner_with_prefilter(
                                     }
                                 };
                                 let id: String = format!("{}", row[0]);
-                                let content: String = format!("{}", row[1]);
-                                let user_id: String = format!("{}", row[2]);
-                                let memory_type: String = format!("{}", row[3]);
-                                let agent_name: String = format!("{}", row[4]);
-                                let location: String = format!("{}", row[5]);
-                                let location_lines: String = format!("{}", row[6]);
-                                let metadata_str: String = format!("{}", row[7]);
-                                let metadata_val: Value = parse_metadata_or_warn(&metadata_str, "metadata");
-                                if is_retired_at(&metadata_val, now) { continue; }
-                                if !include_archived && is_archived(&metadata_val) { continue; }
-                                if is_mesh_conflicting(&metadata_val) { continue; }
-                                if crate::registry::is_registry_row(&metadata_val) { continue; }
-                                if !domain_keys.is_empty() && !crate::domain::domain_keys(&metadata_val).iter().any(|k| domain_keys.contains(k)) { continue; }
-                                if !include_tasks && memory_type == "task" { continue; }
-                                if !include_code_ast && (memory_type == "code_ast" || memory_type == "doc_section") { continue; }
-                                if STRUCTURAL_MEMORY_TYPES.contains(&memory_type.as_str()) { continue; }
+                                let payload = payload_of_row(&row);
+                                if row_filter.excludes(&payload, now) { continue; }
+                                let metadata_val = &payload.metadata;
+                                if !domain_keys.is_empty() && !crate::domain::domain_keys(metadata_val).iter().any(|k| domain_keys.contains(k)) { continue; }
                                 let symbol = metadata_val.get("symbol").and_then(|v| v.as_str()).map(|s| s.to_lowercase());
-                                let location_l = location.to_lowercase();
-                                let content_l = content.to_lowercase();
+                                let location_l = payload.location.to_lowercase();
+                                let content_l = payload.content.to_lowercase();
                                 let mut matched = false;
                                 for t in &targets {
                                     let tl = t.to_lowercase();
@@ -534,11 +706,7 @@ async fn search_inner_with_prefilter(
                                 exact_matches.push(SearchResult {
                                     id: id.clone(),
                                     score: 0.0,
-                                    payload: MemoryPayload {
-                                        content, user_id, memory_type,
-                                        agent_name: Some(agent_name),
-                                        location, location_lines, metadata: metadata_val,
-                                    },
+                                    payload,
                                     evidence: Some(vec![crate::traits::SearchEvidence {
                                         kind: crate::traits::EvidenceKind::DirectMatch,
                                         path: vec![],
@@ -571,24 +739,7 @@ async fn search_inner_with_prefilter(
             //
             // ORDER BY dist ASC, id ASC gives deterministic tie-breaking so the
             // same query returns the same rows across runs.
-            // Build the row-class filter for the base query.
-            // We exclude tasks, archived, and mesh-conflicting rows HERE so they
-            // never consume the candidate budget. The server escape hatches
-            // (include_tasks, include_archived) control whether these filters apply.
-            let mut excluded_types = STRUCTURAL_MEMORY_TYPES.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-            if !include_tasks {
-                excluded_types.push("task".to_string());
-            }
-            if !include_code_ast {
-                excluded_types.push("code_ast".to_string());
-                excluded_types.push("doc_section".to_string());
-            }
-            let excluded_types_str = excluded_types
-                .iter()
-                .map(|t| format!("'{}'", t))
-                .collect::<Vec<_>>()
-                .join(", ");
-
+            //
             // Optional exact in-memory dot-product prefilter (default OFF):
             // NEUROSTRATA_VECTOR_PREFILTER=exact_dot narrows the exact scan to
             // the highest-dot ids. It never approximates: non-unit vectors,
@@ -675,7 +826,7 @@ async fn search_inner_with_prefilter(
             };
 
             let search_query = format!(
-                "MATCH (m:Memory) WHERE m.namespace = '{}' AND NOT m.memory_type IN [{}]{} RETURN m.id, array_distance(m.embedding, {}) AS dist, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata ORDER BY dist ASC, m.id ASC LIMIT {}",
+                "MATCH (m:Memory) WHERE m.namespace = '{}' AND NOT m.memory_type IN [{}]{} RETURN m.id, array_distance(m.embedding, {}) AS dist ORDER BY dist ASC, m.id ASC LIMIT {}",
                 safe_ns, excluded_types_str, prefilter_clause, vec_str, fetch_limit
             );
 
@@ -688,6 +839,7 @@ async fn search_inner_with_prefilter(
             // for each logical id. Maps bare_id -> (generation, index in all_primaries).
             let mut best_by_bare: HashMap<String, (u64, usize)> = HashMap::new();
 
+            let mut ranked: Vec<(String, f32)> = Vec::with_capacity(result_count);
             for row in result {
                 let row = row.row_result()?;
                 let id: String = format!("{}", row[0]);
@@ -709,41 +861,36 @@ async fn search_inner_with_prefilter(
                         None => continue,
                     }
                 };
+                ranked.push((id, distance));
+            }
 
-                let content: String = format!("{}", row[2]);
-                let user_id: String = format!("{}", row[3]);
-                let memory_type: String = format!("{}", row[4]);
-                let agent_name: String = format!("{}", row[5]);
-                let location: String = format!("{}", row[6]);
-                let location_lines: String = format!("{}", row[7]);
-                let metadata_str: String = format!("{}", row[8]);
-
-                let metadata_val: Value = parse_metadata_or_warn(&metadata_str, "metadata");
-
-                // Skip retired rows -- they do not count toward the limit.
-                if is_retired_at(&metadata_val, now) {
+            // The loop below usually stops well before the last ranked row, so
+            // whole rows are read a page at a time, as it reaches them.
+            let pages = ranked.chunks(primary_keep_cap.max(20)).flat_map(|page| {
+                match rows_by_id(conn, Some(&namespace), page.iter().map(|(id, _)| id.as_str())) {
+                    Ok(mut rows) => page
+                        .iter()
+                        .filter_map(|(id, distance)| {
+                            Some(Ok((id.clone(), *distance, rows.remove(id)?)))
+                        })
+                        .collect(),
+                    Err(e) => vec![Err(e)],
+                }
+            });
+            for row in pages {
+                let (id, distance, payload) = row?;
+                // Filtered rows do not count toward the limit.
+                if row_filter.excludes(&payload, now) {
                     continue;
                 }
-
-                // Row-class filters: archived and mesh-conflicting rows are
-                // filtered HERE in the store so they never consume a primary slot.
-                // The server escape hatches control these filters.
-                if !include_archived && is_archived(&metadata_val) {
-                    continue;
-                }
-                if is_mesh_conflicting(&metadata_val) {
-                    continue;
-                }
-                if crate::registry::is_registry_row(&metadata_val) {
-                    continue;
-                }
+                let metadata_val = &payload.metadata;
 
                 // Domain filter check: happens AFTER row-class filters and BEFORE usage boost.
                 // The domain_keys set is already normalized (lowercase-kebab).
                 let domain_match = if domain_keys.is_empty() {
                     true // empty key set = no filter asked for
                 } else {
-                    crate::domain::domain_keys(&metadata_val)
+                    crate::domain::domain_keys(metadata_val)
                         .iter()
                         .any(|k| domain_keys.contains(k))
                 };
@@ -751,16 +898,9 @@ async fn search_inner_with_prefilter(
                 // Active-generation filter (Wave 2.1): drop rows from superseded
                 // ingest generations or other namespaces before they consume a
                 // candidate slot. Unscoped normative rows always pass.
-                let kept_id = is_active_scoped_row(
-                    &id,
-                    &namespace,
-                    &memory_type,
-                    &metadata_val,
-                    &by_source,
-                    &active_set,
-                    max_code_gen,
-                );
-                let Some(_kept_id) = kept_id else { continue };
+                if !active.reaches(&id, &namespace, &payload.memory_type, metadata_val) {
+                    continue;
+                }
 
                 // Usage boost: ln(1+n) gives a real gain even at n=1, and the
                 // cap at half distance preserves semantic ranking order.
@@ -773,7 +913,7 @@ async fn search_inner_with_prefilter(
                 let access_count = metadata_val.get("access_count").and_then(|v| v.as_i64()).unwrap_or(0);
                 let n = access_count.max(0) as f32;
                 let gain = 0.05 * (1.0 + n).ln();
-                let source_gain = if crate::traits::has_source(&metadata_val) { SOURCE_RANK_GAIN } else { 0.0 };
+                let source_gain = if crate::traits::has_source(metadata_val) { SOURCE_RANK_GAIN } else { 0.0 };
                 let feedback_gain = metadata_val
                     .get("feedback_score")
                     .and_then(|v| v.as_f64())
@@ -807,15 +947,7 @@ async fn search_inner_with_prefilter(
                 let sr = SearchResult {
                     id: id.clone(),
                     score: boosted_distance,
-                    payload: MemoryPayload {
-                        content,
-                        user_id,
-                        memory_type,
-                        agent_name: Some(agent_name),
-                        location,
-                        location_lines,
-                        metadata: metadata_val,
-                    },
+                    payload,
                     evidence: Some(vec![crate::traits::SearchEvidence {
                         kind: crate::traits::EvidenceKind::DirectMatch,
                         path: vec![],
@@ -886,12 +1018,7 @@ async fn search_inner_with_prefilter(
                 } else {
                     filtered_primaries.len()
                 };
-                let primary_scan_cap = if search_mode == crate::traits::SearchMode::Hybrid {
-                    (limit.max(5) * 4).max(20)
-                } else {
-                    limit
-                };
-                if stop_count >= primary_scan_cap
+                if stop_count >= primary_keep_cap
                     && (limit < 3 || normative_count >= normative_slot_limit(limit))
                 {
                     break;
@@ -920,11 +1047,6 @@ async fn search_inner_with_prefilter(
             // Determine chosen set and mode, reserving normative slots within `limit`
             // so structural (code_ast/doc_section) primaries cannot crowd out
             // normative rules/facts/decisions/procedures before graph expansion.
-            let primary_keep_cap = if search_mode == crate::traits::SearchMode::Hybrid {
-                (limit.max(5) * 4).max(20)
-            } else {
-                limit
-            };
             let (chosen_primaries, mode) = if domain_keys.is_empty() {
                 // No filter asked for: all rows go to both lists, mode is Vector
                 (reserve_normative_slots(all_primaries, primary_keep_cap), DomainMatchMode::Vector)
@@ -942,6 +1064,7 @@ async fn search_inner_with_prefilter(
                     all_primaries_with_exact.push(cp);
                 }
             }
+            let mut lost_a_hit = false;
             if search_mode == crate::traits::SearchMode::Hybrid {
                 for lp in hybrid_lexical_primaries {
                     let lp_bare = bare_id_of(&lp.id);
@@ -949,7 +1072,21 @@ async fn search_inner_with_prefilter(
                         r.id == lp.id
                             || (lp_bare.is_some() && bare_id_of(&r.id) == lp_bare)
                     });
-                    if !already_present {
+                    // Read in an earlier turn, so judged again here: the next
+                    // turn only looks for reasons that are new since this one.
+                    let stale = row_filter.excludes(&lp.payload, now)
+                        || !active.reaches(
+                            &lp.id,
+                            &namespace,
+                            &lp.payload.memory_type,
+                            &lp.payload.metadata,
+                        );
+                    if already_present {
+                        continue;
+                    }
+                    if stale {
+                        lost_a_hit = true;
+                    } else {
                         all_primaries_with_exact.push(lp);
                     }
                 }
@@ -984,6 +1121,79 @@ async fn search_inner_with_prefilter(
                     }
                 }
             }
+            Ok((
+                all_primaries_with_exact,
+                lost_a_hit,
+                vec_rank_by_id,
+                lex_rank_by_id,
+                mode,
+                result_count >= fetch_limit,
+                active,
+                now,
+            ))
+        })
+        .await?;
+
+    let outcome = store
+        .with_conn(move |conn| {
+            let (
+                all_primaries_with_exact,
+                lost_a_hit,
+                vec_rank_by_id,
+                lex_rank_by_id,
+                mode,
+                budget_exhausted,
+                picked_active,
+                picked_at,
+            ) = picked;
+            let safe_ns = escape_ladybug_string(&namespace);
+            // Read again: a row retired while this turn was awaited carries a
+            // later stamp than the first turn's clock.
+            let now = chrono::Utc::now().timestamp();
+            let active = ActiveGenerations::read(conn, &namespace);
+            let rejections = |row: &SearchResult, when_picked: bool| {
+                let (active, at) = if when_picked {
+                    (&picked_active, picked_at)
+                } else {
+                    (&active, now)
+                };
+                let MemoryPayload {
+                    memory_type,
+                    metadata,
+                    ..
+                } = &row.payload;
+                let [retired, archived, conflicting, registry, task, code] =
+                    row_filter.reasons(&row.payload, at);
+                [
+                    retired,
+                    archived,
+                    conflicting,
+                    registry,
+                    task,
+                    code,
+                    STRUCTURAL_MEMORY_TYPES.contains(&memory_type.as_str()),
+                    !domain_keys.is_empty()
+                        && !crate::domain::domain_keys(metadata)
+                            .iter()
+                            .any(|k| domain_keys.contains(k)),
+                    !active.reaches(&row.id, &namespace, memory_type, metadata),
+                ]
+            };
+            // Stubs name no stored row, so there is nothing to look up.
+            inferred_results.retain(|row| !row.payload.content.is_empty());
+            let mut lost_ids: HashSet<String> = all_primaries_with_exact
+                .iter()
+                .chain(&inferred_results)
+                .map(|r| r.id.clone())
+                .collect();
+            let all_primaries_with_exact =
+                recheck_rows(conn, &namespace, all_primaries_with_exact, rejections)?;
+            let inferred_results = recheck_rows(conn, &namespace, inferred_results, rejections)?;
+            for row in all_primaries_with_exact.iter().chain(&inferred_results) {
+                lost_ids.remove(&row.id);
+            }
+            let lost_a_row = lost_a_hit || !lost_ids.is_empty();
+
             let primary_rank_by_id: std::collections::HashMap<String, usize> =
                 all_primaries_with_exact
                     .iter()
@@ -1043,30 +1253,30 @@ async fn search_inner_with_prefilter(
 
                 // One-hop neighbor queries (outgoing and incoming)
                 let neighbor_out_q = format!(
-                    "MATCH (a:Memory)-[e]->(b:Memory) WHERE a.id IN [{}] AND b.namespace = '{}' AND NOT b.id IN [{}] RETURN DISTINCT b.id, b.content, b.user_id, b.memory_type, b.agent_name, b.location, b.location_lines, b.metadata, a.id, label(e) AS relation, e.extractor AS extractor, true AS outgoing ORDER BY b.id ASC, a.id ASC, relation ASC LIMIT {}",
+                    "MATCH (a:Memory)-[e]->(b:Memory) WHERE a.id IN [{}] AND b.namespace = '{}' AND NOT b.id IN [{}] RETURN DISTINCT b.id, a.id, label(e) AS relation, e.extractor AS extractor, true AS outgoing ORDER BY b.id ASC, a.id ASC, relation ASC LIMIT {}",
                     id_list, safe_ns, id_list, fetch_limit
                 );
                 let neighbor_in_q = format!(
-                    "MATCH (a:Memory)<-[e]-(b:Memory) WHERE a.id IN [{}] AND b.namespace = '{}' AND NOT b.id IN [{}] RETURN DISTINCT b.id, b.content, b.user_id, b.memory_type, b.agent_name, b.location, b.location_lines, b.metadata, a.id, label(e) AS relation, e.extractor AS extractor, false AS outgoing ORDER BY b.id ASC, a.id ASC, relation ASC LIMIT {}",
+                    "MATCH (a:Memory)<-[e]-(b:Memory) WHERE a.id IN [{}] AND b.namespace = '{}' AND NOT b.id IN [{}] RETURN DISTINCT b.id, a.id, label(e) AS relation, e.extractor AS extractor, false AS outgoing ORDER BY b.id ASC, a.id ASC, relation ASC LIMIT {}",
                     id_list, safe_ns, id_list, fetch_limit
                 );
 
                 // Two-hop governing queries (outgoing and incoming)
                 let govern_out_q = format!(
-                    "MATCH (a:Memory)-[e]->(f:Memory)<-[:GOVERNS]-(r:Memory) WHERE a.id IN [{}] AND r.namespace = '{}' AND NOT r.id IN [{}] RETURN DISTINCT r.id, r.content, r.user_id, r.memory_type, r.agent_name, r.location, r.location_lines, r.metadata, a.id, label(e) AS relation, f.id, f.metadata, true AS outgoing ORDER BY r.id ASC, f.id ASC, a.id ASC, relation ASC LIMIT {}",
+                    "MATCH (a:Memory)-[e]->(f:Memory)<-[:GOVERNS]-(r:Memory) WHERE a.id IN [{}] AND r.namespace = '{}' AND NOT r.id IN [{}] RETURN DISTINCT r.id, a.id, label(e) AS relation, f.id, true AS outgoing ORDER BY r.id ASC, f.id ASC, a.id ASC, relation ASC LIMIT {}",
                     id_list, safe_ns, id_list, fetch_limit
                 );
                 let govern_in_q = format!(
-                    "MATCH (a:Memory)<-[e]-(f:Memory)<-[:GOVERNS]-(r:Memory) WHERE a.id IN [{}] AND r.namespace = '{}' AND NOT r.id IN [{}] RETURN DISTINCT r.id, r.content, r.user_id, r.memory_type, r.agent_name, r.location, r.location_lines, r.metadata, a.id, label(e) AS relation, f.id, f.metadata, false AS outgoing ORDER BY r.id ASC, f.id ASC, a.id ASC, relation ASC LIMIT {}",
+                    "MATCH (a:Memory)<-[e]-(f:Memory)<-[:GOVERNS]-(r:Memory) WHERE a.id IN [{}] AND r.namespace = '{}' AND NOT r.id IN [{}] RETURN DISTINCT r.id, a.id, label(e) AS relation, f.id, false AS outgoing ORDER BY r.id ASC, f.id ASC, a.id ASC, relation ASC LIMIT {}",
                     id_list, safe_ns, id_list, fetch_limit
                 );
 
                 let govern_out_cont_q = format!(
-                    "MATCH (a:Memory)-[:CONTAINS]->(f1:Memory)-[:CONTAINS]->(f:Memory)<-[:GOVERNS]-(r:Memory) WHERE a.id IN [{}] AND r.namespace = '{}' AND NOT r.id IN [{}] RETURN DISTINCT r.id, r.content, r.user_id, r.memory_type, r.agent_name, r.location, r.location_lines, r.metadata, a.id, 'CONTAINS' AS relation, f.id, f.metadata, f1.id, f1.metadata, true AS outgoing ORDER BY r.id ASC, f.id ASC, f1.id ASC, a.id ASC LIMIT {}",
+                    "MATCH (a:Memory)-[:CONTAINS]->(f1:Memory)-[:CONTAINS]->(f:Memory)<-[:GOVERNS]-(r:Memory) WHERE a.id IN [{}] AND r.namespace = '{}' AND NOT r.id IN [{}] RETURN DISTINCT r.id, a.id, 'CONTAINS' AS relation, f.id, f1.id, true AS outgoing ORDER BY r.id ASC, f.id ASC, f1.id ASC, a.id ASC LIMIT {}",
                     id_list, safe_ns, id_list, fetch_limit
                 );
                 let govern_in_cont_q = format!(
-                    "MATCH (a:Memory)<-[:CONTAINS]-(f1:Memory)<-[:CONTAINS]-(f:Memory)<-[:GOVERNS]-(r:Memory) WHERE a.id IN [{}] AND r.namespace = '{}' AND NOT r.id IN [{}] RETURN DISTINCT r.id, r.content, r.user_id, r.memory_type, r.agent_name, r.location, r.location_lines, r.metadata, a.id, 'CONTAINS' AS relation, f.id, f.metadata, f1.id, f1.metadata, false AS outgoing ORDER BY r.id ASC, f.id ASC, f1.id ASC, a.id ASC LIMIT {}",
+                    "MATCH (a:Memory)<-[:CONTAINS]-(f1:Memory)<-[:CONTAINS]-(f:Memory)<-[:GOVERNS]-(r:Memory) WHERE a.id IN [{}] AND r.namespace = '{}' AND NOT r.id IN [{}] RETURN DISTINCT r.id, a.id, 'CONTAINS' AS relation, f.id, f1.id, false AS outgoing ORDER BY r.id ASC, f.id ASC, f1.id ASC, a.id ASC LIMIT {}",
                     id_list, safe_ns, id_list, fetch_limit
                 );
 
@@ -1074,9 +1284,76 @@ async fn search_inner_with_prefilter(
                 // Symmetric through the task: (m:Memory)-[:EXTRACTED_FROM]->(t:Memory)<-[:EXTRACTED_FROM]-(s:Memory)
                 // m = originating primary, t = intermediate task, s = sibling candidate.
                 let episode_sibling_q = format!(
-                    "MATCH (m:Memory)-[:EXTRACTED_FROM]->(t:Memory)<-[:EXTRACTED_FROM]-(s:Memory) WHERE m.id IN [{}] AND s.namespace = '{}' AND NOT s.id IN [{}] RETURN DISTINCT s.id, s.content, s.user_id, s.memory_type, s.agent_name, s.location, s.location_lines, s.metadata, m.id, t.id, t.metadata ORDER BY s.id ASC, m.id ASC, t.id ASC LIMIT {}",
+                    "MATCH (m:Memory)-[:EXTRACTED_FROM]->(t:Memory)<-[:EXTRACTED_FROM]-(s:Memory) WHERE m.id IN [{}] AND s.namespace = '{}' AND NOT s.id IN [{}] RETURN DISTINCT s.id, m.id, t.id ORDER BY s.id ASC, m.id ASC, t.id ASC LIMIT {}",
                     id_list, safe_ns, id_list, fetch_limit
                 );
+
+                // Content and metadata are left out of the queries above: the
+                // engine reads such a column for the whole table, not only for
+                // the rows that match. The rows they name are read by key here.
+                let path_rows = |q: &String| {
+                    let mut found: Vec<Vec<lbug::Value>> = Vec::new();
+                    match conn.query(q) {
+                        Ok(rows) => {
+                            for row in rows {
+                                match row.row_result() {
+                                    Ok(row) => found.push(row),
+                                    Err(e) => {
+                                        tracing::warn!("query failed: {e}");
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => tracing::warn!("query failed: {e}"),
+                    }
+                    found
+                };
+                let neighbor_rows = [&neighbor_out_q, &neighbor_in_q].map(path_rows);
+                let govern_rows = [&govern_out_q, &govern_in_q].map(path_rows);
+                let govern_cont_rows = [&govern_out_cont_q, &govern_in_cont_q].map(path_rows);
+                let sibling_rows = path_rows(&episode_sibling_q);
+                let column = |rows: &[Vec<lbug::Value>], at: usize| {
+                    rows.iter()
+                        .map(|row| format!("{}", row[at]))
+                        .collect::<Vec<_>>()
+                };
+                let result_ids: Vec<String> = neighbor_rows
+                    .iter()
+                    .chain(&govern_rows)
+                    .chain(&govern_cont_rows)
+                    .chain([&sibling_rows])
+                    .flat_map(|rows| column(rows, 0))
+                    .collect();
+                let mut via_ids = column(&sibling_rows, 2);
+                via_ids.extend(govern_rows.iter().flat_map(|rows| column(rows, 3)));
+                via_ids.extend(govern_cont_rows.iter().flat_map(|rows| {
+                    column(rows, 3).into_iter().chain(column(rows, 4))
+                }));
+                let mut candidate_rows =
+                    rows_by_id(conn, Some(&namespace), result_ids.iter().map(String::as_str))?;
+                let reaches = |active: &ActiveGenerations, id: &str, payload: &MemoryPayload| {
+                    active.reaches(id, &namespace, &payload.memory_type, &payload.metadata)
+                };
+                candidate_rows.retain(|id, payload| {
+                    let ranked = vec_rank_by_id.contains_key(id) || lex_rank_by_id.contains_key(id);
+                    !primary_set.contains(id.as_str())
+                        // A row dropped above does not come back through a link.
+                        && !lost_ids.contains(id)
+                        && !row_filter.excludes(payload, now)
+                        // Nor does one whose generation was superseded between
+                        // the turns, or one this search ranked: it would keep its
+                        // rank. Links do lead to rows superseded before that.
+                        && (reaches(&active, id, payload)
+                            || !(ranked || reaches(&picked_active, id, payload)))
+                });
+                // A retired node in the middle of a path invalidates only that path.
+                let live_via: std::collections::HashSet<String> =
+                    rows_by_id(conn, None, via_ids.iter().map(String::as_str))?
+                        .into_iter()
+                        .filter(|(_, payload)| !is_retired_at(&payload.metadata, now))
+                        .map(|(id, _)| id)
+                        .collect();
 
                 // Phase 1: Read all rows, build evidence, group by result ID.
                 // Value: (payload, evidence_list, co_occurrence_count).
@@ -1093,43 +1370,14 @@ async fn search_inner_with_prefilter(
                     std::collections::HashMap::new();
 
                 // Process one-hop neighbor queries (4 directed branches total).
-                for q in [&neighbor_out_q, &neighbor_in_q] {
-                    match conn.query(q) {
-                        Ok(rows) => {
-                        for row in rows {
-                            let row = match row.row_result() {
-                                Ok(row) => row,
-                                Err(e) => {
-                                    // Disposition: mirror this query's failure handling (warn, no further rows).
-                                    tracing::warn!("query failed: {e}");
-                                    break;
-                                }
-                            };
+                        for row in neighbor_rows.iter().flatten() {
                             let result_id: String = format!("{}", row[0]);
-                            let content: String = format!("{}", row[1]);
-                            let user_id: String = format!("{}", row[2]);
-                            let memory_type: String = format!("{}", row[3]);
-                            let agent_name: String = format!("{}", row[4]);
-                            let location: String = format!("{}", row[5]);
-                            let location_lines: String = format!("{}", row[6]);
-                            let metadata_str: String = format!("{}", row[7]);
-                            let metadata_val: Value =
-                                parse_metadata_or_warn(&metadata_str, "metadata");
-                            if is_retired_at(&metadata_val, now) { continue; }
-                            if primary_set.contains(result_id.as_str()) { continue; }
+                            let Some(payload) = candidate_rows.get(&result_id) else { continue };
 
-                            // Row-class filters for expansion candidates (same as primaries)
-                            // Use memory_type column directly, not metadata
-                            if !include_tasks && memory_type == "task" { continue; }
-                            if !include_code_ast && (memory_type == "code_ast" || memory_type == "doc_section") { continue; }
-                            if !include_archived && is_archived(&metadata_val) { continue; }
-                            if is_mesh_conflicting(&metadata_val) { continue; }
-                            if crate::registry::is_registry_row(&metadata_val) { continue; }
-
-                            let primary_id: String = format!("{}", row[8]);
-                            let relation: String = format!("{}", row[9]);
-                            let extractor: String = format!("{}", row[10]);
-                            let outgoing: bool = row_flag_true(&row[11]);
+                            let primary_id: String = format!("{}", row[1]);
+                            let relation: String = format!("{}", row[2]);
+                            let extractor: String = format!("{}", row[3]);
+                            let outgoing: bool = row_flag_true(&row[4]);
                             if !supported_labels.contains(&relation.as_str()) { continue; }
 
                             let (src, tgt) = if outgoing {
@@ -1145,11 +1393,7 @@ async fn search_inner_with_prefilter(
 
                             let entry = by_id.entry(result_id).or_default();
                             if entry.payload.is_none() {
-                                entry.payload = Some(MemoryPayload {
-                                    content, user_id, memory_type,
-                                    agent_name: Some(agent_name),
-                                    location, location_lines, metadata: metadata_val,
-                                });
+                                entry.payload = Some(payload.clone());
                             }
                             // Track distinct primary sources for co-occurrence ranking
                             let p_rank = primary_rank_by_id
@@ -1177,51 +1421,19 @@ async fn search_inner_with_prefilter(
                                 });
                             }
                         }
-                    }
-                    Err(e) => { tracing::warn!("query failed: {e}"); }
-                }
-                }
 
                 // Process two-hop governing queries
-                for q in [&govern_out_q, &govern_in_q] {
-                    match conn.query(q) {
-                        Ok(rows) => {
-                        for row in rows {
-                            let row = match row.row_result() {
-                                Ok(row) => row,
-                                Err(e) => {
-                                    // Disposition: mirror this query's failure handling (warn, no further rows).
-                                    tracing::warn!("query failed: {e}");
-                                    break;
-                                }
-                            };
+                        for row in govern_rows.iter().flatten() {
                             let result_id: String = format!("{}", row[0]);
-                            // memory_type is at row[3] (r.memory_type) - use column directly for task filter
-                            let memory_type: String = format!("{}", row[3]);
-                            let metadata_str: String = format!("{}", row[7]);
-                            let metadata_val: Value =
-                                parse_metadata_or_warn(&metadata_str, "metadata");
-                            if is_retired_at(&metadata_val, now) { continue; }
-                            if primary_set.contains(result_id.as_str()) { continue; }
+                            let Some(payload) = candidate_rows.get(&result_id) else { continue };
 
-                            // Row-class filters for expansion candidates
-                            // Use memory_type column directly, not metadata (same as one-hop fix)
-                            if !include_tasks && memory_type == "task" { continue; }
-                            if !include_code_ast && (memory_type == "code_ast" || memory_type == "doc_section") { continue; }
-                            if !include_archived && is_archived(&metadata_val) { continue; }
-                            if is_mesh_conflicting(&metadata_val) { continue; }
-                            if crate::registry::is_registry_row(&metadata_val) { continue; }
-
-                            let primary_id: String = format!("{}", row[8]);
-                            let relation: String = format!("{}", row[9]);
-                            let f_id: String = format!("{}", row[10]);
-                            let f_metadata_str: String = format!("{}", row[11]);
-                            let f_metadata: Value =
-                                parse_metadata_or_warn(&f_metadata_str, "f_metadata");
-                            let outgoing: bool = row_flag_true(&row[12]);
+                            let primary_id: String = format!("{}", row[1]);
+                            let relation: String = format!("{}", row[2]);
+                            let f_id: String = format!("{}", row[3]);
+                            let outgoing: bool = row_flag_true(&row[4]);
 
                             // Retired intermediate invalidates only that path
-                            if is_retired_at(&f_metadata, now) { continue; }
+                            if !live_via.contains(&f_id) { continue; }
                             if !supported_labels.contains(&relation.as_str()) { continue; }
 
                             let (src1, tgt1) = if outgoing {
@@ -1244,16 +1456,7 @@ async fn search_inner_with_prefilter(
 
                             let entry = by_id.entry(result_id).or_default();
                             if entry.payload.is_none() {
-                                let content: String = format!("{}", row[1]);
-                                let user_id: String = format!("{}", row[2]);
-                                let agent_name: String = format!("{}", row[4]);
-                                let location: String = format!("{}", row[5]);
-                                let location_lines: String = format!("{}", row[6]);
-                                entry.payload = Some(MemoryPayload {
-                                    content, user_id, memory_type: memory_type.clone(),
-                                    agent_name: Some(agent_name),
-                                    location, location_lines, metadata: metadata_val,
-                                });
+                                entry.payload = Some(payload.clone());
                             }
                             // Track distinct primary sources for co-occurrence ranking
                             let p_rank = primary_rank_by_id
@@ -1276,50 +1479,19 @@ async fn search_inner_with_prefilter(
                                 });
                             }
                         }
-                    }
-                    Err(e) => { tracing::warn!("query failed: {e}"); }
-                }
-                }
 
                 // Process 3-hop transitive governing queries (CONTAINS hops).
-                for q in [&govern_out_cont_q, &govern_in_cont_q] {
-                    match conn.query(q) {
-                        Ok(rows) => {
-                        for row in rows {
-                            let row = match row.row_result() {
-                                Ok(row) => row,
-                                Err(e) => {
-                                    // Disposition: mirror this query's failure handling (warn, no further rows).
-                                    tracing::warn!("query failed: {e}");
-                                    break;
-                                }
-                            };
+                        for row in govern_cont_rows.iter().flatten() {
                             let result_id: String = format!("{}", row[0]);
-                            let memory_type: String = format!("{}", row[3]);
-                            let metadata_str: String = format!("{}", row[7]);
-                            let metadata_val: Value =
-                                parse_metadata_or_warn(&metadata_str, "metadata");
-                            if is_retired_at(&metadata_val, now) { continue; }
-                            if primary_set.contains(result_id.as_str()) { continue; }
-                            if !include_tasks && memory_type == "task" { continue; }
-                            if !include_code_ast && (memory_type == "code_ast" || memory_type == "doc_section") { continue; }
-                            if !include_archived && is_archived(&metadata_val) { continue; }
-                            if is_mesh_conflicting(&metadata_val) { continue; }
-                            if crate::registry::is_registry_row(&metadata_val) { continue; }
+                            let Some(payload) = candidate_rows.get(&result_id) else { continue };
 
-                            let primary_id: String = format!("{}", row[8]);
-                            let f_id: String = format!("{}", row[10]);
-                            let f_metadata_str: String = format!("{}", row[11]);
-                            let f_metadata: Value =
-                                parse_metadata_or_warn(&f_metadata_str, "f_metadata");
-                            let f1_id: String = format!("{}", row[12]);
-                            let f1_metadata_str: String = format!("{}", row[13]);
-                            let f1_metadata: Value =
-                                parse_metadata_or_warn(&f1_metadata_str, "f1_metadata");
-                            let outgoing: bool = row_flag_true(&row[14]);
+                            let primary_id: String = format!("{}", row[1]);
+                            let f_id: String = format!("{}", row[3]);
+                            let f1_id: String = format!("{}", row[4]);
+                            let outgoing: bool = row_flag_true(&row[5]);
 
-                            if is_retired_at(&f_metadata, now) { continue; }
-                            if is_retired_at(&f1_metadata, now) { continue; }
+                            if !live_via.contains(&f_id) { continue; }
+                            if !live_via.contains(&f1_id) { continue; }
 
                             let (src1, tgt1) = if outgoing {
                                 (primary_id.clone(), f1_id.clone())
@@ -1346,16 +1518,7 @@ async fn search_inner_with_prefilter(
 
                             let entry = by_id.entry(result_id).or_default();
                             if entry.payload.is_none() {
-                                let content: String = format!("{}", row[1]);
-                                let user_id: String = format!("{}", row[2]);
-                                let agent_name: String = format!("{}", row[4]);
-                                let location: String = format!("{}", row[5]);
-                                let location_lines: String = format!("{}", row[6]);
-                                entry.payload = Some(MemoryPayload {
-                                    content, user_id, memory_type: memory_type.clone(),
-                                    agent_name: Some(agent_name),
-                                    location, location_lines, metadata: metadata_val,
-                                });
+                                entry.payload = Some(payload.clone());
                             }
                             let p_rank = primary_rank_by_id
                                 .get(&primary_id)
@@ -1377,52 +1540,17 @@ async fn search_inner_with_prefilter(
                                 });
                             }
                         }
-                    }
-                    Err(e) => { tracing::warn!("query failed: {e}"); }
-                }
-                }
 
                 // Process episode-sibling query
-                // Row layout: s.id, s.content, s.user_id, s.memory_type, s.agent_name, s.location, s.location_lines, s.metadata, m.id, t.id, t.metadata
-                match conn.query(&episode_sibling_q) {
-                    Ok(rows) => {
-                    for row in rows {
-                        let row = match row.row_result() {
-                            Ok(row) => row,
-                            Err(e) => {
-                                // Disposition: mirror this query's failure handling (warn, no further rows).
-                                tracing::warn!("query failed: {e}");
-                                break;
-                            }
-                        };
+                    for row in &sibling_rows {
                         let result_id: String = format!("{}", row[0]);
-                        let content: String = format!("{}", row[1]);
-                        let user_id: String = format!("{}", row[2]);
-                        let memory_type: String = format!("{}", row[3]);
-                        let agent_name: String = format!("{}", row[4]);
-                        let location: String = format!("{}", row[5]);
-                        let location_lines: String = format!("{}", row[6]);
-                        let metadata_str: String = format!("{}", row[7]);
-                        let metadata_val: Value =
-                            parse_metadata_or_warn(&metadata_str, "metadata");
-                        if is_retired_at(&metadata_val, now) { continue; }
-                        if primary_set.contains(result_id.as_str()) { continue; }
+                        let Some(payload) = candidate_rows.get(&result_id) else { continue };
 
-                        // Row-class filters for the SIBLING (same as other expansion candidates)
-                        if !include_tasks && memory_type == "task" { continue; }
-                        if !include_code_ast && (memory_type == "code_ast" || memory_type == "doc_section") { continue; }
-                        if !include_archived && is_archived(&metadata_val) { continue; }
-                        if is_mesh_conflicting(&metadata_val) { continue; }
-                        if crate::registry::is_registry_row(&metadata_val) { continue; }
-
-                        let primary_id: String = format!("{}", row[8]); // m.id (originating primary)
-                        let t_id: String = format!("{}", row[9]);     // t.id (intermediate task)
-                        let t_metadata_str: String = format!("{}", row[10]);
-                        let t_metadata: Value =
-                            parse_metadata_or_warn(&t_metadata_str, "t_metadata");
+                        let primary_id: String = format!("{}", row[1]); // m.id (originating primary)
+                        let t_id: String = format!("{}", row[2]);     // t.id (intermediate task)
 
                         // Retired intermediate task invalidates only that path (matching two-hop rule)
-                        if is_retired_at(&t_metadata, now) { continue; }
+                        if !live_via.contains(&t_id) { continue; }
 
                         // Evidence path: primary -(EXTRACTED_FROM)-> task <-EXTRACTED_FROM- sibling
                         let edges = vec![
@@ -1441,11 +1569,7 @@ async fn search_inner_with_prefilter(
 
                         let entry = by_id.entry(result_id).or_default();
                         if entry.payload.is_none() {
-                            entry.payload = Some(MemoryPayload {
-                                content, user_id, memory_type,
-                                agent_name: Some(agent_name),
-                                location, location_lines, metadata: metadata_val,
-                            });
+                            entry.payload = Some(payload.clone());
                         }
                         // Track distinct primary sources for co-occurrence ranking
                         let p_rank = primary_rank_by_id
@@ -1469,9 +1593,6 @@ async fn search_inner_with_prefilter(
                             });
                         }
                     }
-                }
-                Err(e) => { tracing::warn!("query failed: {e}"); }
-            }
 
                 // Phase 2: Admit DISTINCT result IDs in family order — one-hop
                 // family first, then episode-sibling, then governing-only — capped at `limit` per family.
@@ -1650,7 +1771,8 @@ async fn search_inner_with_prefilter(
 // rows filtered out after LIMIT. Heuristic: if result_count == fetch_limit
 // the engine's LIMIT was hit, indicating the multiplier exhausted and pages
 // beyond remain.
-let incomplete = result_count >= fetch_limit;
+// A row lost between the two turns left a slot that no other row filled.
+let incomplete = budget_exhausted || lost_a_row;
 
             // Hybrid scoring: combine vector, graph, and symbol distances.
             // When search_mode is Hybrid, replace the default search score with the
@@ -9379,7 +9501,11 @@ impl LadybugStore {
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T> + Send + 'static,
     {
-        self.read_with_turn_within("reading the database", READ_TURN_BUDGET, f)
+        #[cfg(not(test))]
+        let budget = READ_TURN_BUDGET;
+        #[cfg(test)]
+        let budget = TURN_WAIT.try_with(|wait| *wait).unwrap_or(READ_TURN_BUDGET);
+        self.read_with_turn_within("reading the database", budget, f)
     }
 
     /// The namespace's stored registry row for plain readers and in-place
@@ -29210,6 +29336,10 @@ fn parse_write_queue_wait_ms(raw: Option<&str>) -> u64 {
 /// separately on purpose (F0578). The same short bound applies to every
 /// admitted write, not only migrations (F0568: an owner decision still open).
 fn write_queue_wait_budget() -> std::time::Duration {
+    #[cfg(test)]
+    if let Ok(wait) = TURN_WAIT.try_with(|wait| *wait) {
+        return wait;
+    }
     static BUDGET: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
         let raw = std::env::var("NEUROSTRATA_WRITE_QUEUE_WAIT_MS").ok();
@@ -55581,6 +55711,597 @@ eurostrata\src\daemon.rs",
                 .await
                 .expect("the read recovers");
             assert_eq!(value, 7);
+        }
+
+        fn search_row(memory_type: &str, content: &str, metadata: Value) -> MemoryPayload {
+            let mut payload = retired_test_payload(memory_type, "owner", metadata);
+            payload.content = content.to_string();
+            payload
+        }
+
+        /// A store that may be searched: its first embedded write, here in
+        /// another namespace, records which model its vectors belong to.
+        async fn searchable_store() -> (tempfile::TempDir, LadybugStore) {
+            let (dir, store) = fresh_store().await;
+            store.init("probe").await.unwrap();
+            let row = search_row("fact", "elsewhere", json!({}));
+            store
+                .upsert("elsewhere", "marker", vec![1.0, 0.0, 0.0, 0.0], row)
+                .await
+                .unwrap();
+            (dir, store)
+        }
+
+        /// `seed` matches the query vector and `linked` hangs off it.
+        async fn store_with_a_linked_row() -> (tempfile::TempDir, LadybugStore) {
+            let (dir, store) = fresh_store().await;
+            store.init("probe").await.unwrap();
+            for (id, vector, metadata) in [
+                ("linked", vec![-1.0, 0.0, 0.0, 0.0], json!({})),
+                ("other", vec![0.0, 1.0, 0.0, 0.0], json!({})),
+                (
+                    "seed",
+                    vec![1.0, 0.0, 0.0, 0.0],
+                    json!({"related_to": ["linked"]}),
+                ),
+            ] {
+                store
+                    .upsert("probe", id, vector, search_row("rule", id, metadata))
+                    .await
+                    .unwrap();
+            }
+            (dir, store)
+        }
+
+        /// Runs a search with a write queued directly behind its first turn.
+        /// The turn is handed out in arrival order, so a search that gives it
+        /// up before expanding must let this write in first. The search waits as
+        /// long as that takes, unless the test set its own `TURN_WAIT`.
+        async fn search_with_a_write_behind_it(
+            store: &LadybugStore,
+            limit: usize,
+            write: impl Fn(&Connection) -> Result<()> + Clone + Send + 'static,
+        ) -> (Result<DomainSearchOutcome>, Vec<&'static str>) {
+            request_with_a_write_behind_it(store, probe_search(limit), write).await
+        }
+
+        fn probe_search(limit: usize) -> SearchInnerRequest<'static> {
+            SearchInnerRequest {
+                namespace: "probe",
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                limit,
+                include_tasks: false,
+                include_archived: false,
+                include_code_ast: true,
+                domain_keys: HashSet::new(),
+                query_text: None,
+                exact: true,
+                search_mode: crate::traits::SearchMode::Default,
+            }
+        }
+
+        async fn request_with_a_write_behind_it(
+            store: &LadybugStore,
+            request: SearchInnerRequest<'_>,
+            write: impl Fn(&Connection) -> Result<()> + Clone + Send + 'static,
+        ) -> (Result<DomainSearchOutcome>, Vec<&'static str>) {
+            let patient = Duration::from_secs(60);
+            let wait = TURN_WAIT.try_with(|wait| *wait).unwrap_or(patient);
+            let (reached, go_on) = (
+                Arc::new(tokio::sync::Notify::new()),
+                Arc::new(tokio::sync::Notify::new()),
+            );
+            let search = SEARCH_PAUSE.scope(
+                (reached.clone(), go_on.clone()),
+                TURN_WAIT.scope(wait, search_inner(store, request)),
+            );
+            let finished = std::sync::Mutex::new(Vec::new());
+            let (found, ()) = tokio::join!(
+                async {
+                    let found = search.await;
+                    finished.lock().unwrap().push("search");
+                    found
+                },
+                async {
+                    tokio::time::timeout(patient, reached.notified())
+                        .await
+                        .expect("the search never came to its first turn");
+                    let held = store.hold_turn_for_tests().await;
+                    go_on.notify_one();
+                    // The search queues for its first turn, then the write.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let write = store.write_with_deadline("writing between", write);
+                    tokio::join!(
+                        async {
+                            TURN_WAIT.scope(patient, write).await.unwrap();
+                            finished.lock().unwrap().push("write");
+                        },
+                        async {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            drop(held);
+                        }
+                    );
+                }
+            );
+            (found, finished.into_inner().unwrap())
+        }
+
+        /// A code row of generation 1, the active one.
+        async fn seed_generation_row(store: &LadybugStore, vector: &'static str) {
+            store
+                .write_with_deadline("seeding", move |conn| {
+                    conn.query(&format!("CREATE (:Memory {{id: 'probe::1::src/a.rs', namespace: 'probe', content: 'needle row', user_id: 'owner', memory_type: 'code_ast', agent_name: '', location: '', location_lines: '', metadata: '{{\"source_key\": \"src\"}}', embedding: CAST({vector} AS FLOAT[4])}})"))?;
+                    conn.query("CREATE (:IngestGeneration {id: 'probe:src', namespace: 'probe', source_key: 'src', active_generation: 1})")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+
+        fn supersede_generation(conn: &Connection) -> Result<()> {
+            conn.query("MATCH (g:IngestGeneration) SET g.active_generation = 2")?;
+            Ok(())
+        }
+
+        /// The surviving row links to the dropped one, which must not return
+        /// that way.
+        #[tokio::test]
+        async fn a_superseded_row_does_not_come_back_through_a_link() {
+            let (_dir, store) = store_with_a_linked_row().await;
+            seed_generation_row(&store, "[1.0, 0.0, 0.0, 0.0]").await;
+            store
+                .write_with_deadline("linking", |conn| {
+                    conn.query("MATCH (a:Memory {id: 'seed'}), (b:Memory {id: 'probe::1::src/a.rs'}) CREATE (a)-[:RELATES_TO]->(b)")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let (found, _) = search_with_a_write_behind_it(&store, 2, |_| Ok(())).await;
+            assert!(found_ids(&found.unwrap().results).contains(&"probe::1::src/a.rs"));
+            // Dropped for its type first, then for its generation.
+            let retype = |conn: &Connection| {
+                conn.query(
+                    "MATCH (m:Memory {id: 'probe::1::src/a.rs'}) SET m.memory_type = 'guard_event'",
+                )?;
+                Ok(())
+            };
+            let (found, _) = search_with_a_write_behind_it(&store, 2, retype).await;
+            let found = found.unwrap();
+            assert_eq!(found_ids(&found.results), ["seed", "linked"]);
+            assert!(found.incomplete);
+            store
+                .write_with_deadline("restoring", |conn| {
+                    conn.query("MATCH (m:Memory {id: 'probe::1::src/a.rs'}) SET m.memory_type = 'code_ast'")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let (found, _) = search_with_a_write_behind_it(&store, 2, supersede_generation).await;
+            let found = found.unwrap();
+            assert_eq!(found_ids(&found.results), ["seed", "linked"]);
+            assert!(found.incomplete);
+        }
+
+        /// With a limit of 1 the vector part stops at `seed`, so only the link
+        /// leads to the code row: a generation published between the turns must
+        /// drop it there too. One published before the search changes nothing.
+        #[tokio::test]
+        async fn a_linked_row_the_search_never_ranked_is_dropped_when_superseded() {
+            let (_dir, store) = store_with_a_linked_row().await;
+            seed_generation_row(&store, "[-1.0, 0.0, 0.0, 0.0]").await;
+            store
+                .write_with_deadline("linking", |conn| {
+                    conn.query("MATCH (a:Memory {id: 'seed'}), (b:Memory {id: 'probe::1::src/a.rs'}) CREATE (a)-[:RELATES_TO]->(b)")?;
+                    // It would take the one place a limit of 1 leaves for links.
+                    conn.query("MATCH (m:Memory {id: 'linked'}) DETACH DELETE m")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let with_the_link = ["seed", "probe::1::src/a.rs"];
+            let (found, _) = search_with_a_write_behind_it(&store, 1, |_| Ok(())).await;
+            let found = found.unwrap();
+            assert_eq!(found_ids(&found.results), with_the_link);
+            let by_link = found.results[1].evidence.iter().flatten();
+            assert!(by_link
+                .map(|e| e.kind.clone())
+                .eq([crate::traits::EvidenceKind::OneHop]));
+            let (found, _) = search_with_a_write_behind_it(&store, 1, supersede_generation).await;
+            assert_eq!(found_ids(&found.unwrap().results), ["seed"]);
+            let (found, _) = search_with_a_write_behind_it(&store, 1, |_| Ok(())).await;
+            assert_eq!(found_ids(&found.unwrap().results), with_the_link);
+        }
+
+        /// A query that is a row's id brings that row in without ranking it.
+        #[tokio::test]
+        async fn a_superseded_row_the_query_names_does_not_come_back_through_a_link() {
+            let (_dir, store) = store_with_a_linked_row().await;
+            seed_generation_row(&store, "[-1.0, 0.0, 0.0, 0.0]").await;
+            store
+                .write_with_deadline("linking", |conn| {
+                    conn.query("MATCH (a:Memory {id: 'seed'}), (b:Memory {id: 'probe::1::src/a.rs'}) CREATE (a)-[:RELATES_TO]->(b)")?;
+                    // It would take the one place a limit of 1 leaves for links.
+                    conn.query("MATCH (m:Memory {id: 'linked'}) DETACH DELETE m")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let named = || {
+                let mut request = probe_search(1);
+                request.query_text = Some("probe::1::src/a.rs".to_string());
+                request
+            };
+            let (found, _) = request_with_a_write_behind_it(&store, named(), |_| Ok(())).await;
+            assert!(found_ids(&found.unwrap().results).contains(&"probe::1::src/a.rs"));
+            let (found, _) =
+                request_with_a_write_behind_it(&store, named(), supersede_generation).await;
+            let found = found.unwrap();
+            assert_eq!(found_ids(&found.results), ["seed"]);
+            assert!(found.incomplete);
+        }
+
+        /// A keyword hit is picked before the first turn of the vector part. A
+        /// generation published in between must drop it all the same, also when
+        /// a surviving row links to it, and also when its newer version is picked.
+        #[tokio::test]
+        async fn a_keyword_hit_superseded_before_the_first_turn_is_dropped() {
+            for (supersede, newer_row) in [(false, false), (true, false), (true, true)] {
+                let (_dir, store) = store_with_a_linked_row().await;
+                seed_generation_row(&store, "[-1.0, 0.0, 0.0, 0.0]").await;
+                store
+                    .write_with_deadline("linking", move |conn| {
+                        conn.query("MATCH (a:Memory {id: 'seed'}), (b:Memory {id: 'probe::1::src/a.rs'}) CREATE (a)-[:RELATES_TO]->(b)")?;
+                        if newer_row {
+                            conn.query("CREATE (:Memory {id: 'probe::2::src/a.rs', namespace: 'probe', content: 'newer row', user_id: 'owner', memory_type: 'code_ast', agent_name: '', location: '', location_lines: '', metadata: '{\"source_key\": \"src\"}', embedding: CAST([-1.0, 0.0, 0.0, 0.0] AS FLOAT[4])})")?;
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                let (reached, go_on) = (
+                    Arc::new(tokio::sync::Notify::new()),
+                    Arc::new(tokio::sync::Notify::new()),
+                );
+                let mut request = probe_search(5);
+                request.query_text = Some("needle".to_string());
+                request.search_mode = crate::traits::SearchMode::Hybrid;
+                let (found, ()) = tokio::join!(
+                    SEARCH_PAUSE.scope(
+                        (reached.clone(), go_on.clone()),
+                        search_inner(&store, request)
+                    ),
+                    async {
+                        tokio::time::timeout(Duration::from_secs(60), reached.notified())
+                            .await
+                            .expect("the search never came to its first turn");
+                        if supersede {
+                            store
+                                .write_with_deadline("publishing", supersede_generation)
+                                .await
+                                .unwrap();
+                        }
+                        go_on.notify_one();
+                    }
+                );
+                let found = found.unwrap();
+                assert!(found_ids(&found.results).contains(&"seed"));
+                let hit = found.results.iter().find(|r| r.id == "probe::1::src/a.rs");
+                if supersede {
+                    assert!(hit.is_none(), "newer row: {newer_row}");
+                    let newer = found_ids(&found.results).contains(&"probe::2::src/a.rs");
+                    assert_eq!(newer, newer_row);
+                    // The newer version takes the place of the one dropped.
+                    assert_eq!(found.incomplete, !newer_row);
+                } else {
+                    let by_keyword = hit.unwrap().evidence.iter().flatten().any(|e| {
+                        e.kind == crate::traits::EvidenceKind::DirectMatch
+                            && e.derivation.iter().any(|d| d == "lexical")
+                    });
+                    assert!(by_keyword, "the row must have been a keyword hit");
+                }
+            }
+        }
+
+        /// The domain filter is judged again, and a search that fell back to
+        /// other domains still drops a row for any other reason.
+        #[tokio::test]
+        async fn a_domain_search_judges_its_rows_again() {
+            let (_dir, store) = searchable_store().await;
+            for (id, vector, domain) in [
+                ("near", vec![1.0, 0.0, 0.0, 0.0], "auth"),
+                ("far", vec![0.0, 1.0, 0.0, 0.0], "auth"),
+            ] {
+                let row = search_row("fact", id, json!({"domain": domain}));
+                store.upsert("probe", id, vector, row).await.unwrap();
+            }
+            let in_domain = |domain: &str| {
+                let mut request = probe_search(2);
+                request.domain_keys = crate::domain::domain_keys(&json!({"domain": domain}))
+                    .into_iter()
+                    .collect();
+                request
+            };
+            let set = |metadata: &'static str| {
+                move |conn: &Connection| {
+                    conn.query(&format!(
+                        "MATCH (m:Memory {{id: 'near'}}) SET m.metadata = '{metadata}'"
+                    ))?;
+                    Ok(())
+                }
+            };
+            let (found, _) =
+                request_with_a_write_behind_it(&store, in_domain("auth"), |_| Ok(())).await;
+            assert_eq!(found_ids(&found.unwrap().results), ["near", "far"]);
+            let moved = set(r#"{"domain": "billing"}"#);
+            let (found, _) = request_with_a_write_behind_it(&store, in_domain("auth"), moved).await;
+            assert_eq!(found_ids(&found.unwrap().results), ["far"]);
+            let archived = set(r#"{"domain": "billing", "archived": true}"#);
+            let (found, _) =
+                request_with_a_write_behind_it(&store, in_domain("nowhere"), archived).await;
+            assert_eq!(found_ids(&found.unwrap().results), ["far"]);
+        }
+
+        fn found_ids(found: &[SearchResult]) -> Vec<&str> {
+            found.iter().map(|r| r.id.as_str()).collect()
+        }
+
+        #[tokio::test]
+        async fn a_waiting_write_runs_before_a_search_expands_the_graph() {
+            let (_dir, store) = store_with_a_linked_row().await;
+            let (found, finished) = search_with_a_write_behind_it(&store, 1, |_| {
+                std::thread::sleep(Duration::from_millis(50));
+                Ok(())
+            })
+            .await;
+            let found = found.unwrap();
+            assert_eq!(found_ids(&found.results), ["seed", "linked"]);
+            assert!(!found.incomplete, "no row was lost");
+            assert_eq!(finished, ["write", "search"]);
+        }
+
+        #[tokio::test]
+        async fn a_search_never_returns_a_row_that_stopped_matching_between_its_turns() {
+            for (change, statement) in [
+                (
+                    "deleted",
+                    "MATCH (m:Memory {id: 'seed'}) DETACH DELETE m".to_string(),
+                ),
+                (
+                    "retired",
+                    format!(
+                        "MATCH (m:Memory {{id: 'seed'}}) SET m.metadata = '{{\"valid_to\": {}}}'",
+                        chrono::Utc::now().timestamp()
+                    ),
+                ),
+                (
+                    "archived",
+                    "MATCH (m:Memory {id: 'seed'}) SET m.metadata = '{\"archived\": true}'"
+                        .to_string(),
+                ),
+                (
+                    "in conflict",
+                    "MATCH (m:Memory {id: 'seed'}) SET m.metadata = '{\"mesh\": {\"conflict\": true}}'"
+                        .to_string(),
+                ),
+                (
+                    "moved to another namespace",
+                    "MATCH (m:Memory {id: 'seed'}) SET m.namespace = 'elsewhere'".to_string(),
+                ),
+                (
+                    "turned into a task",
+                    "MATCH (m:Memory {id: 'seed'}) SET m.memory_type = 'task'".to_string(),
+                ),
+                (
+                    "turned into a structural row",
+                    "MATCH (m:Memory {id: 'seed'}) SET m.memory_type = 'guard_event'".to_string(),
+                ),
+            ] {
+                let (_dir, store) = store_with_a_linked_row().await;
+                let (found, _) = search_with_a_write_behind_it(&store, 2, move |conn| {
+                    conn.query(&statement)?;
+                    Ok(())
+                })
+                .await;
+                // `linked` was only reachable through the row that went away.
+                let found = found.unwrap();
+                assert_eq!(found_ids(&found.results), ["other"], "{change}");
+                assert!(found.incomplete, "{change}: the lost row must be reported");
+            }
+        }
+
+        /// The retirement stamp is later than the first turn's clock, so only
+        /// a clock read again in the second turn sees the row as retired.
+        #[tokio::test]
+        async fn a_row_retired_after_the_first_turn_read_the_clock_is_not_returned() {
+            let (_dir, store) = store_with_a_linked_row().await;
+            let into_second = u64::from(chrono::Utc::now().timestamp_subsec_millis());
+            tokio::time::sleep(Duration::from_millis((1850 - into_second) % 1000)).await;
+            let started = chrono::Utc::now().timestamp();
+            let (found, _) = search_with_a_write_behind_it(&store, 2, move |conn| {
+                let left = 1000 - u64::from(chrono::Utc::now().timestamp_subsec_millis());
+                std::thread::sleep(Duration::from_millis(left));
+                conn.query(&format!(
+                    "MATCH (m:Memory {{id: 'seed'}}) SET m.metadata = '{{\"valid_to\": {}}}'",
+                    chrono::Utc::now().timestamp()
+                ))?;
+                Ok(())
+            })
+            .await;
+            assert!(
+                chrono::Utc::now().timestamp() > started,
+                "the clock must move on during the search"
+            );
+            assert_eq!(found_ids(&found.unwrap().results), ["other"]);
+        }
+
+        #[tokio::test]
+        async fn a_search_drops_rows_of_a_generation_superseded_between_its_turns() {
+            let (_dir, store) = searchable_store().await;
+            seed_generation_row(&store, "[1.0, 0.0, 0.0, 0.0]").await;
+            let (found, _) = search_with_a_write_behind_it(&store, 2, supersede_generation).await;
+            assert!(found.unwrap().results.is_empty());
+            // The same row is found while its generation is the active one.
+            store
+                .write_with_deadline("restoring", |conn| {
+                    conn.query("MATCH (g:IngestGeneration) SET g.active_generation = 1")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let found = store
+                .search("probe", vec![1.0, 0.0, 0.0, 0.0], 2, false, false)
+                .await
+                .unwrap();
+            assert_eq!(found_ids(&found), ["probe::1::src/a.rs"]);
+        }
+
+        /// A lexical hit can name a legacy row by its qualified id. Rechecking
+        /// must find that row as `get` does, also when it is private.
+        #[tokio::test]
+        async fn a_recheck_finds_a_private_row_through_its_legacy_alias() {
+            let (_dir, store) = searchable_store().await;
+            store
+                .write_with_deadline("seeding", |conn| {
+                    conn.query("CREATE (:Memory {id: 'src/a.rs', namespace: 'probe', content: 'current', user_id: 'owner', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{\"eligibility\": \"private\"}'})")?;
+                    conn.query("CREATE (:LegacyIdAlias {canonical_id: 'probe::src/a.rs', id: 'src/a.rs', namespace: 'probe'})")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let picked = ["probe::src/a.rs", "probe::src/gone.rs", "gone"]
+                .map(|id| SearchResult {
+                    id: id.to_string(),
+                    score: 0.0,
+                    payload: search_row("fact", "stale", json!({})),
+                    evidence: None,
+                })
+                .to_vec();
+            let kept = store
+                .with_conn(move |conn| recheck_rows(conn, "probe", picked, |_, _| [false]))
+                .await
+                .unwrap();
+            assert_eq!(found_ids(&kept), ["probe::src/a.rs"]);
+            assert_eq!(kept[0].payload.content, "current");
+        }
+
+        /// The server checks access on the payload a search hands back, so the
+        /// payload must be the row as it stands when the search ends.
+        #[tokio::test]
+        async fn a_search_returns_the_payload_written_between_its_turns() {
+            let (_dir, store) = store_with_a_linked_row().await;
+            let (found, _) = search_with_a_write_behind_it(&store, 1, |conn| {
+                conn.query("MATCH (m:Memory {id: 'seed'}) SET m.metadata = '{\"visible_to\": []}', m.content = 'edited'")?;
+                Ok(())
+            })
+            .await;
+            let found = found.unwrap().results;
+            assert_eq!(found_ids(&found), ["seed", "linked"]);
+            assert_eq!(found[0].payload.content, "edited");
+            assert_eq!(found[0].payload.metadata, json!({"visible_to": []}));
+        }
+
+        #[tokio::test]
+        async fn a_search_whose_second_turn_is_refused_reports_busy_not_a_partial_result() {
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
+            let (_dir, store) = store_with_a_linked_row().await;
+            let refused = search_with_a_write_behind_it(&store, 1, |_| {
+                std::thread::sleep(READ_TURN_BUDGET * 3);
+                Ok(())
+            });
+            let (found, _) = TURN_WAIT.scope(READ_TURN_BUDGET, refused).await;
+            let err = found.expect_err("the graph was never read");
+            assert!(is_store_busy_pre_dispatch(&err), "{err:?}");
+            // The write runs after the first turn, so it can only refuse the second.
+            assert!(err.to_string().contains("writing between"), "{err}");
+        }
+
+        /// Filtered rows cost no slot and equally near rows come back in id
+        /// order, also past the first page of rows the scan fetches.
+        #[tokio::test]
+        async fn tied_rows_keep_id_order_across_fetched_pages() {
+            let (_dir, store) = searchable_store().await;
+            store
+                .write_with_deadline("seeding", |conn| {
+                    conn.query("UNWIND range(100, 219) AS n CREATE (:Memory {id: 'row-' + string(n), namespace: 'probe', content: 'row ' + string(n), user_id: 'owner', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: CASE WHEN n % 2 = 0 THEN '{\"archived\": true}' ELSE '{}' END, embedding: CAST([1.0, 0.0, 0.0, 0.0] AS FLOAT[4])})")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let found = store
+                .search("probe", vec![1.0, 0.0, 0.0, 0.0], 45, false, false)
+                .await
+                .unwrap();
+            let want: Vec<String> = (0..45).map(|i| format!("row-{}", 101 + 2 * i)).collect();
+            assert_eq!(found_ids(&found), want);
+            assert_eq!(found[7].payload.content, "row 115");
+        }
+
+        /// The exact-name pass leaves out the same types with and without the
+        /// escape hatches, and still finds a row that has no type at all.
+        #[tokio::test]
+        async fn exact_names_skip_the_types_a_search_never_returns() {
+            let (_dir, store) = searchable_store().await;
+            for memory_type in STRUCTURAL_MEMORY_TYPES.iter().copied().chain([
+                "task",
+                "code_ast",
+                "doc_section",
+                "fact",
+            ]) {
+                store
+                    .upsert(
+                        "probe",
+                        memory_type,
+                        vec![0.0; 4],
+                        search_row(memory_type, "Wanted Name", json!({})),
+                    )
+                    .await
+                    .unwrap();
+            }
+            store
+                .write_with_deadline("seeding", |conn| {
+                    conn.query("CREATE (:Memory {id: 'untyped', namespace: 'probe', content: 'wanted name', metadata: '{}'})")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            for (include_tasks, include_code_ast, want) in [
+                (false, false, vec!["fact", "untyped"]),
+                (true, false, vec!["fact", "task", "untyped"]),
+                (
+                    true,
+                    true,
+                    vec!["code_ast", "doc_section", "fact", "task", "untyped"],
+                ),
+            ] {
+                let found = store
+                    .search_hybrid_with_domain(HybridDomainSearchRequest {
+                        namespace: "probe",
+                        vector: vec![1.0, 0.0, 0.0, 0.0],
+                        limit: 5,
+                        include_tasks,
+                        include_archived: false,
+                        include_code_ast,
+                        domains: &[],
+                        query_text: Some("wanted name"),
+                        exact: true,
+                        search_mode: crate::traits::SearchMode::Default,
+                    })
+                    .await
+                    .unwrap();
+                let mut exact: Vec<&str> = found
+                    .results
+                    .iter()
+                    .filter(|r| {
+                        r.evidence
+                            .iter()
+                            .flatten()
+                            .any(|e| e.derivation.iter().any(|step| step == "exact-name"))
+                    })
+                    .map(|r| r.id.as_str())
+                    .collect();
+                exact.sort();
+                assert_eq!(exact, want);
+            }
         }
 
         #[tokio::test]
