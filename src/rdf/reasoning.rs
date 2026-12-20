@@ -4398,7 +4398,9 @@ impl ReasoningAdapter {
                 let mut extra = same_as;
                 extra.extend(equality);
                 if extra.is_empty() {
-                    truncated = same_as_truncated || equality_truncated;
+                    if same_as_truncated || equality_truncated {
+                        truncated = true;
+                    }
                     break;
                 }
                 inferred.extend(extra);
