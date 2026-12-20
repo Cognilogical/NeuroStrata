@@ -55851,6 +55851,8 @@ eurostrata\src\daemon.rs",
             let (found, _) = READ_TURN_WAIT.scope(READ_TURN_BUDGET, refused).await;
             let err = found.expect_err("the graph was never read");
             assert!(is_store_busy_pre_dispatch(&err), "{err:?}");
+            // The write runs after the first turn, so it can only refuse the second.
+            assert!(err.to_string().contains("writing between"), "{err}");
         }
 
         /// Filtered rows cost no slot and equally near rows come back in id
