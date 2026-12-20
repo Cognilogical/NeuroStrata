@@ -27466,6 +27466,34 @@ impl LadybugStore {
 /// the in-memory traversal applies the tighter `MAX_NODES`/`MAX_EDGES` budget).
 const RELATED_FETCH_LIMIT: usize = 500;
 
+fn related_links_query(
+    link: &str,
+    start: &str,
+    ns_filter: &str,
+    row_columns: &str,
+    limit: usize,
+) -> String {
+    format!(
+        "MATCH (a:Memory){link}(b:Memory) WHERE {start}{ns_filter} RETURN a.id, label(e), b.id, b.namespace, b.memory_type, e.valid_from, e.valid_to{row_columns} LIMIT {limit}"
+    )
+}
+
+/// The links of one row without the text of its neighbors. One start row is an
+/// index lookup; an `IN` list scans the table. `None` when there are more links
+/// than the limit: then the list decides which are kept, as it does for several
+/// start rows, because another plan would keep other links.
+fn links_by_key<'a>(
+    conn: &'a Connection,
+    link: &str,
+    start: &str,
+    ns_filter: &str,
+) -> Result<Option<lbug::QueryResult<'a>>> {
+    let start = format!("a.id = '{}'", escape_ladybug_string(start));
+    let limit = RELATED_FETCH_LIMIT + 1;
+    let found = conn.query(&related_links_query(link, &start, ns_filter, "", limit))?;
+    Ok((found.get_num_tuples() as usize <= RELATED_FETCH_LIMIT).then_some(found))
+}
+
 /// Fetch the bounded subgraph within `max_hops` of `seed`: the seed node plus
 /// its neighbours out to the hop limit, each row-class-filtered (retired /
 /// archived / mesh-conflicting / registry / superseded generation). Returns the
@@ -27659,29 +27687,20 @@ fn fetch_related_subgraph(
         };
 
         for (link, outgoing) in [("-[e]->", true), ("<-[e]-", false)] {
-            let links = |start: &str, row_columns: &str, limit: usize| {
-                conn.query(&format!(
-                    "MATCH (a:Memory){link}(b:Memory) WHERE {start}{ns_filter} RETURN a.id, label(e), b.id, b.namespace, b.memory_type, e.valid_from, e.valid_to{row_columns} LIMIT {limit}"
-                ))
+            let keyed = match frontier.as_slice() {
+                [only] => links_by_key(conn, link, only, &ns_filter)?,
+                _ => None,
             };
-            // One start node is an index lookup; an `IN` list scans the table.
-            // So its links are read first, then the rows of the new neighbors
-            // by primary key. With more links than the limit the list decides,
-            // as it does for several start nodes: another plan would keep
-            // other links.
-            let mut light = None;
-            if let [only] = frontier.as_slice() {
-                let start = format!("a.id = '{}'", escape_ladybug_string(only));
-                light = Some(links(&start, "", RELATED_FETCH_LIMIT + 1)?)
-                    .filter(|found| found.get_num_tuples() as usize <= RELATED_FETCH_LIMIT);
-            }
-            let (found, light) = match light {
-                Some(found) => (found, true),
-                None => {
-                    let start = format!("a.id IN [{id_list}]");
-                    let found = links(&start, ", b.content, b.metadata", RELATED_FETCH_LIMIT)?;
-                    (found, false)
-                }
+            let light = keyed.is_some();
+            let found = match keyed {
+                Some(found) => found,
+                None => conn.query(&related_links_query(
+                    link,
+                    &format!("a.id IN [{id_list}]"),
+                    &ns_filter,
+                    ", b.content, b.metadata",
+                    RELATED_FETCH_LIMIT,
+                ))?,
             };
             let mut unread: Vec<String> = Vec::new();
             for row in found {
@@ -31906,6 +31925,20 @@ eurostrata\src\daemon.rs",
             })
             .await
             .unwrap();
+        store
+            .with_conn(|conn| {
+                for (link, start, by_key) in [
+                    ("-[e]->", "full", true),
+                    ("-[e]->", "over", false),
+                    ("<-[e]-", "under", false),
+                ] {
+                    let found = links_by_key(conn, link, start, "")?;
+                    assert_eq!(found.is_some(), by_key, "{start}");
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
         for (seed, hops, starts) in [
             ("full", 1, vec!["full"]),
             ("over", 1, vec!["over"]),
@@ -31934,10 +31967,16 @@ eurostrata\src\daemon.rs",
                     let (mut expected, expected_rows) = one_hop_by_list_scan(conn, &starts)?;
                     expected.retain(|l| l.0.starts_with("h-") || l.2.starts_with("h-"));
                     assert_eq!(links, expected, "{seed}");
-                    for node in nodes.iter().filter(|n| n.id.starts_with("h-")) {
-                        let (_, content) = &expected_rows[&node.id];
-                        assert_eq!(&node.content, content, "{seed}");
-                    }
+                    let hub_rows = |rows: HopRows| -> HopRows {
+                        rows.into_iter()
+                            .filter(|(id, _)| id.starts_with("h-"))
+                            .collect()
+                    };
+                    let rows = nodes
+                        .into_iter()
+                        .map(|n| (n.id, (n.memory_type, n.content)))
+                        .collect::<HopRows>();
+                    assert_eq!(hub_rows(rows), hub_rows(expected_rows), "{seed}");
                     Ok(())
                 })
                 .await
