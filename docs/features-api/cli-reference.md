@@ -528,3 +528,7 @@ Tests in the CLI binary that override the process-wide `NEUROSTRATA_MODEL` varia
 ## Test-Only Environment Lock Recovery
 
 Tests in the CLI binary that mutate process environment variables share a poison-tolerant lock guard, so a panicking test cannot poison later tests. Sites using an `EnvRestore` guard or explicit restore code restore prior values; sites without one can still leak an override after a panic. No CLI command or runtime behavior changes.
+
+## Verification Note — Laya Shared Module Wiring
+
+The `src/main.rs` change in the #746 learn residual pass only wires the neutral `mod laya;` shared contract module into the crate for the judgment and learning subsystems. No CLI command, flag, output, or runtime behavior changes; the command reference above remains authoritative.
