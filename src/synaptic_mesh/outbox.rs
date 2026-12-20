@@ -224,9 +224,6 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 /// `FILE_FLAG_BACKUP_SEMANTICS`: required to obtain a handle to a directory.
 #[cfg(windows)]
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-/// `FILE_ATTRIBUTE_REPARSE_POINT`: the opened object is a link/junction.
-#[cfg(windows)]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
 /// Revalidate an already-open handle on Windows. The path check ran before
 /// the open, so only the handle can prove what was actually opened: a
