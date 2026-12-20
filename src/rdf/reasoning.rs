@@ -2657,6 +2657,7 @@ fn same_as_post_pass(
     work: &mut usize,
 ) -> Result<(Vec<oxrdf::Triple>, bool), ReasoningMaterializeError> {
     let mut out: BTreeMap<String, oxrdf::Triple> = BTreeMap::new();
+    let mut truncated = false;
     // Time-axis bound: avoid quadratic pair generation on pathological graphs.
     // The remaining inferred budget still bounds output; this bounds work.
     let max_group_values: usize = 4096;
@@ -2702,19 +2703,20 @@ fn same_as_post_pass(
                 continue;
             }
             if values.len() > max_group_values {
-                // Work cap, not a caller budget: stop with the certified prefix
-                // instead of erroring, matching the #686 truncate-not-error
-                // contract for every bound in this pass.
-                return Ok((out.into_values().collect(), true));
+                // Work cap, not a caller budget: skip this oversized group and
+                // keep the certified prefix; never present partial closure as complete.
+                truncated = truncated || true;
+                continue;
             }
             let mut pairs: usize = 0;
-            for (i, y1) in values.iter().enumerate() {
+            'pairs_fp: for (i, y1) in values.iter().enumerate() {
                 for y2 in &values[i + 1..] {
                     pairs += 1;
                     charge_same_as_work(work)?;
                     if pairs > max_pairs_per_property {
-                        // Work cap, not a caller budget: truncate, never error.
-                        return Ok((out.into_values().collect(), true));
+                        // Work cap, not a caller budget: truncate this group, keep others.
+                        truncated = truncated || true;
+                        break 'pairs_fp;
                     }
                     for (s, o) in [(y1, y2), (y2, y1)] {
                         if !push_bounded_candidate(
@@ -2723,7 +2725,8 @@ fn same_as_post_pass(
                             oxrdf::Triple::new(s.clone(), iri(OWL_SAME_AS), nb_to_term(o)),
                             remaining_budget,
                         ) {
-                            return Ok((out.into_values().collect(), true));
+                            truncated = true;
+                            return Ok((out.into_values().collect(), truncated));
                         }
                     }
                 }
@@ -2766,17 +2769,20 @@ fn same_as_post_pass(
                 continue;
             }
             if subjects.len() > max_group_values {
-                // Work cap, not a caller budget: truncate, never error.
-                return Ok((out.into_values().collect(), true));
+                // Work cap, not a caller budget: skip this oversized group and
+                // keep the certified prefix; never present partial closure as complete.
+                truncated = truncated || true;
+                continue;
             }
             let mut pairs: usize = 0;
-            for (i, s1) in subjects.iter().enumerate() {
+            'pairs_ifp: for (i, s1) in subjects.iter().enumerate() {
                 for s2 in &subjects[i + 1..] {
                     pairs += 1;
                     charge_same_as_work(work)?;
                     if pairs > max_pairs_per_property {
-                        // Work cap, not a caller budget: truncate, never error.
-                        return Ok((out.into_values().collect(), true));
+                        // Work cap, not a caller budget: truncate this group, keep others.
+                        truncated = truncated || true;
+                        break 'pairs_ifp;
                     }
                     for (s, o) in [(s1, s2), (s2, s1)] {
                         if !push_bounded_candidate(
@@ -2785,7 +2791,8 @@ fn same_as_post_pass(
                             oxrdf::Triple::new(s.clone(), iri(OWL_SAME_AS), nb_to_term(o)),
                             remaining_budget,
                         ) {
-                            return Ok((out.into_values().collect(), true));
+                            truncated = true;
+                            return Ok((out.into_values().collect(), truncated));
                         }
                     }
                 }
@@ -2793,7 +2800,7 @@ fn same_as_post_pass(
         }
     }
 
-    Ok((out.into_values().collect(), false))
+    Ok((out.into_values().collect(), truncated))
 }
 
 /// Union-find helpers for the equality post-pass.
@@ -2838,6 +2845,7 @@ fn equality_closure_post_pass(
     work: &mut usize,
 ) -> Result<(Vec<oxrdf::Triple>, bool), ReasoningMaterializeError> {
     let mut out: BTreeMap<String, oxrdf::Triple> = BTreeMap::new();
+    let mut truncated = false;
     // Time-axis bound: sameAs classes can explode quadratically (P1-2).
     let max_class_size: usize = 256;
     let max_pairs_per_class: usize = 16_384;
@@ -2904,15 +2912,15 @@ fn equality_closure_post_pass(
         let mut members = members.clone();
         members.sort_by_key(|&i| terms[i].to_string());
         if members.len() > max_class_size {
-            // Work cap, not a caller budget: stop with the certified prefix
-            // instead of erroring, matching the #686 truncate-not-error
-            // contract for every bound in this pass.
-            return Ok((out.into_values().collect(), true));
+            // Work cap, not a caller budget: skip this oversized class and
+            // keep the certified prefix; never present partial closure as complete.
+            truncated = truncated || true;
+            continue;
         }
         let mut class_pairs: usize = 0;
 
         // Equality closure: one canonical direction per unordered pair.
-        for i in 0..members.len() {
+        'eq_pairs: for i in 0..members.len() {
             for j in i + 1..members.len() {
                 let Some(s) = term_to_nb(&terms[members[i]]) else {
                     continue;
@@ -2929,11 +2937,13 @@ fn equality_closure_post_pass(
                 class_pairs += 1;
                 charge_same_as_work(work)?;
                 if class_pairs > max_pairs_per_class {
-                    // Work cap, not a caller budget: truncate, never error.
-                    return Ok((out.into_values().collect(), true));
+                    // Work cap, not a caller budget: truncate this class, keep others.
+                    truncated = truncated || true;
+                    break 'eq_pairs;
                 }
                 if !push_bounded_candidate(&mut out, existing, triple, remaining_budget) {
-                    return Ok((out.into_values().collect(), true));
+                    truncated = true;
+                    return Ok((out.into_values().collect(), truncated));
                 }
             }
         }
@@ -2974,7 +2984,8 @@ fn equality_closure_post_pass(
                             oxrdf::Triple::new(to.clone(), m.predicate, m.object),
                             &mut out,
                         ) {
-                            return Ok((out.into_values().collect(), true));
+                            truncated = true;
+                            return Ok((out.into_values().collect(), truncated));
                         }
                     }
                     // eq-rep-o: use an object index instead of scanning the
@@ -3000,7 +3011,10 @@ fn equality_closure_post_pass(
                                 ),
                                 &mut out,
                             ) {
-                                return Ok((out.into_values().collect(), true));
+                                return Ok((out.into_values().collect(), {
+                                    truncated = true;
+                                    truncated
+                                }));
                             }
                         }
                     }
@@ -3018,7 +3032,10 @@ fn equality_closure_post_pass(
                                 oxrdf::Triple::new(m.subject, pt.clone(), m.object),
                                 &mut out,
                             ) {
-                                return Ok((out.into_values().collect(), true));
+                                return Ok((out.into_values().collect(), {
+                                    truncated = true;
+                                    truncated
+                                }));
                             }
                         }
                     }
@@ -3031,14 +3048,17 @@ fn equality_closure_post_pass(
                     charge_same_as_work(work)?;
                     if rep_pairs > max_pairs_per_class {
                         // Work cap, not a caller budget: truncate, never error.
-                        return Ok((out.into_values().collect(), true));
+                        return Ok((out.into_values().collect(), {
+                            truncated = true;
+                            truncated
+                        }));
                     }
                 }
             }
         }
     }
 
-    Ok((out.into_values().collect(), false))
+    Ok((out.into_values().collect(), truncated))
 }
 
 /// Post-filter a full OWL 2 RL closure down to the RDFS profile.
@@ -5970,10 +5990,15 @@ mod tests {
             "sameAs pair generation must signal truncation at the inferred limit"
         );
         assert!(
+            !out.is_empty(),
+            "truncated sameAs pass must still emit an in-budget prefix"
+        );
+        assert!(
             out.len() <= 10,
             "sameAs pair generation must truncate at the inferred limit, got {}",
             out.len()
         );
+        assert!(out.iter().all(|t| t.predicate.as_str() == OWL_SAME_AS));
     }
 
     #[test]
@@ -6162,10 +6187,15 @@ mod tests {
             "ifp pair generation must signal truncation at the inferred limit"
         );
         assert!(
+            !out.is_empty(),
+            "truncated ifp pass must still emit an in-budget prefix"
+        );
+        assert!(
             out.len() <= 10,
             "ifp pair generation must truncate at the inferred limit, got {}",
             out.len()
         );
+        assert!(out.iter().all(|t| t.predicate.as_str() == OWL_SAME_AS));
     }
 
     /// #672 N-Q3: a 3-member equality class is transitively joined and
