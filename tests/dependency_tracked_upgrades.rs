@@ -1611,7 +1611,7 @@ fn extra_manifest_breaks_the_recorded_count() {
     assert_eq!(manifests.len(), 8);
     assert!(
         !manifest_count_matches_record(&manifests),
-        "a ninth plugin manifest must fail the 'all 7 manifests' claim in the decision record"
+        "an extra plugin manifest must fail the 'all 7 manifests' claim in the decision record"
     );
 }
 
