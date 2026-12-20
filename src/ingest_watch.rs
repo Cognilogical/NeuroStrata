@@ -931,13 +931,14 @@ impl WatchEventSource for NotifyEventSource {
             Ok::<(), String>(())
         })();
         if let Err(err) = alias_result {
-            // Roll back the live watch and the root registration: a watched-but-
-            // unaliased root is still "active" and can misattribute overlapping
-            // roots. The watcher and root-set guards are never nested.
-            if let Ok(mut watcher) = self.watcher.lock() {
-                let _ = watcher.unwatch(&normalized);
-            }
+            // Roll back only a watch this call installed. For an already-
+            // registered root (re-arm / retry), tearing down the live watch
+            // would leave the root registered but unwatched; keep the existing
+            // watch+registration intact and report the alias failure.
             if newly_registered {
+                if let Ok(mut watcher) = self.watcher.lock() {
+                    let _ = watcher.unwatch(&normalized);
+                }
                 if let Ok(mut roots) = self.watched_roots.lock() {
                     roots.remove(&normalized);
                 }
@@ -2379,6 +2380,34 @@ mod tests {
         assert!(
             !roots.contains(&normalize_watch_path(&root)),
             "alias-lock failure must not leave root registered: {roots:?}"
+        );
+    }
+
+    /// #746 P3: alias-lock poison for an already-registered root must not
+    /// unwind the existing watch/registration (only a watch this call
+    /// installed is rolled back).
+    #[test]
+    fn watch_root_keeps_existing_registration_when_alias_lock_is_poisoned() {
+        let src = NotifyEventSource::new().expect("source");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+
+        src.watch_root(&root).expect("initial watch");
+        let normalized = normalize_watch_path(&root);
+        assert!(src.watched_roots.lock().unwrap().contains(&normalized));
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = src.watch_aliases.lock().unwrap();
+            panic!("poison alias mutex");
+        }));
+
+        let err = src.watch_root(&root).unwrap_err();
+        assert!(err.contains("poisoned"), "{err}");
+        let roots = src.watched_roots.lock().unwrap();
+        assert!(
+            roots.contains(&normalized),
+            "existing watch registration must remain on alias-lock failure: {roots:?}"
         );
     }
 
