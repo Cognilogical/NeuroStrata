@@ -10597,14 +10597,31 @@ fn clear_abandoned_staging(conn: &Connection, namespace: &str, now: i64) -> Resu
 /// rows per namespace (e.g. `source_key = "docs" -> 3`, `source_key = "dirA" ->
 /// 5`); a `doc_section` row must match *its* source's active generation, not
 /// just any active generation in the namespace.
+///
+/// A failed read warns and counts as no pointers: a partial set would let
+/// generation filters hide current rows or expose superseded ones. A caller
+/// that keeps the answer uses [`checked_generations_by_source_of`].
 pub(crate) fn active_generations_by_source_of(
     conn: &Connection,
     namespace: &str,
-) -> (
+) -> GenerationsBySource {
+    checked_generations_by_source_of(conn, namespace).unwrap_or_else(|e| {
+        tracing::warn!("active_generations_by_source_of query failed: {e}");
+        GenerationsBySource::default()
+    })
+}
+
+type GenerationsBySource = (
     HashMap<String, i64>,
     std::collections::HashSet<i64>,
     Option<i64>,
-) {
+);
+
+/// [`active_generations_by_source_of`], with a failed read reported as such.
+fn checked_generations_by_source_of(
+    conn: &Connection,
+    namespace: &str,
+) -> Result<GenerationsBySource> {
     let query = format!(
         "MATCH (g:IngestGeneration) WHERE g.namespace = '{}' AND g.active_generation > 0 RETURN g.source_key, g.active_generation",
         escape_ladybug_string(namespace)
@@ -10612,37 +10629,20 @@ pub(crate) fn active_generations_by_source_of(
     let mut by_source = HashMap::new();
     let mut active_set = std::collections::HashSet::new();
     let mut max_non_doc: Option<i64> = None;
-    match conn.query(&query) {
-        Ok(rows) => {
-            for row in rows {
-                let row = match row.row_result() {
-                    Ok(row) => row,
-                    Err(e) => {
-                        // A row that fails to materialize reports the same empty
-                        // state as a failed query: a partial pointer set would
-                        // let generation filters hide current rows or expose
-                        // superseded ones.
-                        tracing::warn!("active_generations_by_source_of query failed: {e}");
-                        return (HashMap::new(), std::collections::HashSet::new(), None);
-                    }
-                };
-                let source_key = format!("{}", row[0]);
-                let gen = match format!("{}", row[1]).parse::<i64>() {
-                    Ok(g) if g > 0 => g,
-                    _ => continue,
-                };
-                by_source.insert(source_key.clone(), gen);
-                active_set.insert(gen);
-                if source_key != "docs" {
-                    max_non_doc = Some(max_non_doc.unwrap_or(0).max(gen));
-                }
-            }
-        }
-        Err(e) => {
-            tracing::warn!("active_generations_by_source_of query failed: {e}");
+    for row in conn.query(&query)? {
+        let row = row.row_result()?;
+        let source_key = format!("{}", row[0]);
+        let gen = match format!("{}", row[1]).parse::<i64>() {
+            Ok(g) if g > 0 => g,
+            _ => continue,
+        };
+        by_source.insert(source_key.clone(), gen);
+        active_set.insert(gen);
+        if source_key != "docs" {
+            max_non_doc = Some(max_non_doc.unwrap_or(0).max(gen));
         }
     }
-    (by_source, active_set, max_non_doc)
+    Ok((by_source, active_set, max_non_doc))
 }
 
 /// Row filter for generation-scoped reads (`search_inner`, `list`, SPARQL
@@ -10740,8 +10740,16 @@ pub(crate) struct ActiveGenerations {
 
 impl ActiveGenerations {
     pub(crate) fn read(conn: &Connection, namespace: &str) -> Self {
-        let (by_source, active_set, max_code_gen) =
-            active_generations_by_source_of(conn, namespace);
+        Self::of(active_generations_by_source_of(conn, namespace))
+    }
+
+    /// For a caller that keeps what it filters with the answer, as an index
+    /// load does: a failed read is an error, not "no pointers".
+    fn read_checked(conn: &Connection, namespace: &str) -> Result<Self> {
+        checked_generations_by_source_of(conn, namespace).map(Self::of)
+    }
+
+    fn of((by_source, active_set, max_code_gen): GenerationsBySource) -> Self {
         Self {
             by_source,
             active_set,
@@ -13379,7 +13387,7 @@ impl LadybugStore {
                     );
                     let rows = conn.query(&query)?;
                     // #149: load only rows the active pointers still reach.
-                    let active = ActiveGenerations::read(conn, &namespace_owned);
+                    let active = ActiveGenerations::read_checked(conn, &namespace_owned)?;
                     let mut docs = Vec::new();
                     for row in rows {
                         let row = row.row_result()?;
@@ -13423,6 +13431,8 @@ impl LadybugStore {
                     // Invalidated mid-load: fetch the active view again.
                     continue;
                 }
+                // Another search may have loaded the namespace meanwhile: rows
+                // it holds already cost nothing here.
                 for doc in docs {
                     index.add(doc);
                 }
@@ -37322,6 +37332,83 @@ eurostrata\src\daemon.rs",
             .expect("graph read succeeds");
         let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
         assert_eq!(ids, vec!["narrow", "broad"]);
+    }
+
+    /// Two searches can load a namespace at the same time. The later load must
+    /// leave the rows alone that are there already: replacing them all took
+    /// most of a minute on a real project. It still brings a newer row.
+    #[tokio::test]
+    async fn a_second_load_replaces_only_the_rows_that_changed() {
+        let dir = std::env::temp_dir().join(format!("ns-second-load-{}", uuid::Uuid::new_v4()));
+        let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        store.init("probe").await.expect("create the schema");
+        let save = |id: &'static str, content: &str| {
+            let metadata = json!({"domain": ["b", "a"], "symbol": id, "visible_to": ["owner"]});
+            let mut payload = retired_test_payload("fact", "owner", metadata);
+            payload.content = content.to_string();
+            store.upsert("probe", id, vec![1.0, 0.0, 0.0, 0.0], payload)
+        };
+        for id in ["first", "second", "third"] {
+            save(id, "shared old").await.unwrap();
+        }
+        // A replaced row goes to the end of its terms' lists.
+        let rows_with = |term: &str| {
+            let index = store.lexical.read().unwrap();
+            let postings = index.namespaces["probe"].postings.get(term);
+            postings
+                .into_iter()
+                .flatten()
+                .map(|posting| posting.doc_id.clone())
+                .collect::<Vec<_>>()
+        };
+        store.ensure_lexical_loaded("probe").await.unwrap();
+        let loaded = rows_with("shared");
+        assert_eq!(loaded.len(), 3);
+        // An order that no load gives, so a load that replaces every row shows.
+        {
+            let mut index = store.lexical.write().unwrap();
+            let first = index.namespaces["probe"].docs[&loaded[0]].clone();
+            assert!(index.remove("probe", &first.id));
+            index.add(first);
+        }
+        let [second, third, first] = <[String; 3]>::try_from(rows_with("shared")).unwrap();
+        assert_eq!(
+            [&first, &second, &third],
+            [&loaded[0], &loaded[1], &loaded[2]]
+        );
+
+        // As if this load had started before the other one was done.
+        store.lexical_loaded.write().unwrap().remove("probe");
+        store.ensure_lexical_loaded("probe").await.unwrap();
+        assert_eq!(rows_with("shared"), [second.as_str(), &third, &first]);
+
+        store.lexical_loaded.write().unwrap().remove("probe");
+        let id = ["first", "second", "third"]
+            .into_iter()
+            .find(|id| third.ends_with(*id))
+            .unwrap();
+        save(id, "shared new").await.unwrap();
+        store.ensure_lexical_loaded("probe").await.unwrap();
+        assert_eq!(rows_with("shared"), [second.as_str(), &first, &third]);
+        assert_eq!(rows_with("new"), [third.as_str()]);
+    }
+
+    /// Without the generation pointers a load cannot tell superseded rows
+    /// apart, so it must not index them and count the namespace as loaded.
+    #[tokio::test]
+    async fn a_load_that_cannot_read_the_generations_does_not_count() {
+        let dir = std::env::temp_dir().join(format!("ns-no-pointers-{}", uuid::Uuid::new_v4()));
+        let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        store.init("probe").await.expect("create the schema");
+        store
+            .write_with_deadline("dropping the pointers", |conn| {
+                conn.query("DROP TABLE IngestGeneration")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        store.ensure_lexical_loaded("probe").await.unwrap_err();
+        assert!(!store.lexical_loaded.read().unwrap().contains("probe"));
     }
 
     /// Superseded-generation targets left behind after re-ingestion do not
