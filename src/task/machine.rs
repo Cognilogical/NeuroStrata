@@ -354,6 +354,36 @@ mod tests {
         }
     }
 
+    /// Exactly one encoding of each status is admitted, so the older-plugin
+    /// exception (which keys off the parsed `in_progress`) cannot be bypassed
+    /// by an alternate spelling that silently parses to some other state.
+    #[test]
+    fn parse_admits_exactly_the_canonical_spellings() {
+        for (text, want) in [
+            ("open", Status::Open),
+            ("in_progress", Status::InProgress),
+            ("blocked", Status::Blocked),
+            ("done", Status::Done),
+        ] {
+            assert_eq!(Status::parse(text), Some(want), "{text}");
+            assert_eq!(want.as_str(), text, "as_str round-trips {text}");
+        }
+        for text in [
+            "In_Progress",
+            "IN_PROGRESS",
+            "in-progress",
+            "in progress",
+            "inprogress",
+            "Open",
+            " open",
+            "open ",
+            "canceled",
+            "",
+        ] {
+            assert_eq!(Status::parse(text), None, "{text:?} must not parse");
+        }
+    }
+
     #[test]
     fn the_table_is_exactly_the_eight_legal_edges() {
         let expected = [

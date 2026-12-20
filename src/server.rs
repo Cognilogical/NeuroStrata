@@ -788,7 +788,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_task_list",
-                        "description": "List tasks in a namespace. ready: true is the actionable backlog (open and every blocker done); done tasks are hidden unless include_done; retired rows (superseded or expired) are history and hidden unless include_retired. Each row gives the number of notes in its history as history_count; include_history: true returns the notes themselves.",
+                        "description": "List tasks in a namespace. ready: true is the actionable backlog (open and every blocker done); done tasks are hidden unless include_done; retired rows (superseded or expired) are history and hidden unless include_retired. Each row gives the number of notes in its history as history_count; include_history: true returns the notes themselves. Rows leave out the description; include_description: true returns it, or neurostrata_task_get for one task.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -796,10 +796,12 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "done"], "description": "Only tasks in this state." },
                                 "assignee": { "type": "string", "description": "Only tasks claimed by this assignee." },
                                 "ready": { "type": "boolean", "description": "Only actionable work: open (not retired), with every blocker done. A retired blocker counts as done -- it is history, unless the row at the end of its supersession chain still carries the work." },
+                                "query": { "type": "string", "description": "Only tasks whose id, title or description contains this text: a case-insensitive phrase match, not a search. It combines with the other filters and matches descriptions the rows leave out. Blank means no filter." },
+                                "include_description": { "type": "boolean", "description": "Return each task's description. Defaults to false." },
                                 "include_done": { "type": "boolean", "description": "Include finished tasks in the unfiltered listing." },
                                 "include_retired": { "type": "boolean", "description": "Include retired rows (superseded or expired) in the listing. They come back labelled retired: true -- history, not work." },
                                 "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count. Defaults to false." },
-                                "include_prompt_injection": { "type": "boolean", "description": "Defaults to true: each in_progress row carries subagent_prompt_injection, rebuilt from current memories with one search per task. Pass false when only the rows are needed (which task is active); the listing then runs no search." }
+                                "include_prompt_injection": { "type": "boolean", "description": "Defaults to false: the rows only, with no search. Only an omitted flag on a status: in_progress listing counts as true, because that is the call an older plugin sends for a subagent's Golden Rules. An explicit null is not that call: like false, it keeps the listing short. Pass true to have each in_progress row carry subagent_prompt_injection, rebuilt from current memories with one search per task: the way to get a claimed task's brief again (a new subagent, or after a compaction), since a repeat claim and task_get do not return it. Add query with the task id, or every active task's brief comes back." }
                             },
                             "required": ["namespace"]
                         }
@@ -27504,6 +27506,50 @@ mod tests {
                 "The reply's task leaves out the description; neurostrata_task_get returns it."
             ),
             "{description}"
+        );
+    }
+
+    /// The list rows leave out the description and the prompt block, so the
+    /// schema offers both, the text filter, and the one-task read.
+    #[tokio::test]
+    async fn task_list_schema_says_how_to_get_what_the_rows_leave_out() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let tool = response["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array")
+            .iter()
+            .find(|t| t["name"] == "neurostrata_task_list")
+            .expect("task_list is listed");
+        let description = tool["description"].as_str().unwrap_or("");
+        for name in ["include_description", "neurostrata_task_get"] {
+            assert!(description.contains(name), "{name}: {description}");
+        }
+        let properties = &tool["inputSchema"]["properties"];
+        assert_eq!(properties["query"]["type"], "string", "{tool}");
+        for flag in ["include_description", "include_prompt_injection"] {
+            assert_eq!(properties[flag]["type"], "boolean", "{flag}: {tool}");
+            let text = properties[flag]["description"].as_str().unwrap_or("");
+            assert!(
+                text.to_lowercase().contains("defaults to false"),
+                "{flag}: {text}"
+            );
+        }
+        let text = properties["include_prompt_injection"]["description"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            text.contains("older plugin") && text.contains("in_progress"),
+            "the exception for an older plugin's call: {text}"
         );
     }
 

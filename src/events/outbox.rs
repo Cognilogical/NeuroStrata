@@ -766,9 +766,10 @@ impl EventOutbox {
         // is kept per instance so every operation locks the same file.
         let instance_lock = std::fs::OpenOptions::new()
             .create(true)
-            .truncate(false)
             .read(true)
             .write(true)
+            // The lock file carries no content; never truncate a peer's file.
+            .truncate(false)
             .open(dir.join(INSTANCE_LOCK_FILE_NAME))?;
         lock_instance(&instance_lock)?;
         let path = dir.join(OUTBOX_FILE_NAME);
@@ -1067,6 +1068,7 @@ impl EventOutbox {
     }
 
     /// This class's unacknowledged entries, in sequence order.
+    #[cfg(test)]
     pub fn pending(&self, class: EventClass) -> Vec<OutboxEntry> {
         let inner = match self.lock() {
             Ok(inner) => inner,
@@ -1168,7 +1170,7 @@ impl EventOutbox {
         attempts: u32,
     ) -> Result<bool, EventOutboxError> {
         let Some(entry) = self
-            .pending(class)
+            .pending_limited(class, usize::MAX)
             .into_iter()
             .find(|entry| entry.seq == seq)
         else {
@@ -1677,7 +1679,10 @@ mod tests {
     /// safety check, not be skipped: skipping would let the following
     /// create/open follow a path the check could not vouch for. A regular file
     /// used as a directory yields `ENOTDIR` from `symlink_metadata`, the
-    /// deterministic non-`NotFound` error a test can produce on any Unix.
+    /// deterministic non-`NotFound` error a test can produce. Unix-only
+    /// because `ENOTDIR` is the Unix error; Windows reports a different code
+    /// for the same shape. The ancestor abort runs before the final
+    /// file/dir type check, so both `expect_dir` values must behave alike.
     #[cfg(unix)]
     #[test]
     fn reject_unsafe_path_aborts_on_a_non_not_found_ancestor_error() {
@@ -1685,15 +1690,19 @@ mod tests {
         let blocker = dir.join("blocker");
         std::fs::write(&blocker, b"not a directory").unwrap();
         let path = blocker.join("nested").join("outbox.json");
-        let err = reject_unsafe_path(&path, false)
-            .expect_err("an unreadable ancestor must abort, not pass");
-        match err {
-            EventOutboxError::Io(e) => assert_eq!(
-                e.raw_os_error(),
-                Some(libc::ENOTDIR),
-                "the metadata error surfaces unchanged: {e}"
-            ),
-            other => panic!("expected the metadata error, got {other:?}"),
+        for expect_dir in [false, true] {
+            let err = reject_unsafe_path(&path, expect_dir)
+                .expect_err("an unreadable ancestor must abort, not pass");
+            match err {
+                EventOutboxError::Io(e) => assert_eq!(
+                    e.raw_os_error(),
+                    Some(libc::ENOTDIR),
+                    "expect_dir={expect_dir}: the metadata error surfaces unchanged: {e}"
+                ),
+                other => {
+                    panic!("expect_dir={expect_dir}: expected the metadata error, got {other:?}")
+                }
+            }
         }
     }
 
