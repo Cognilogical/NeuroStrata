@@ -4593,6 +4593,107 @@ mod tests {
         );
     }
 
+    /// F0397: a removal is not just a pending-count decrement. Fire the real
+    /// ingest trigger over a temp store and assert the removed file's graph
+    /// node is gone, not merely that the path left `pending`.
+    #[tokio::test]
+    async fn removing_a_file_drops_its_graph_node_end_to_end() {
+        use crate::parser::generation::generation_scoped_id;
+        use crate::parser::ingest::{ingest_directory, source_key_for};
+        use crate::parser::schema::ParserSchema;
+
+        struct ZeroEmbedder;
+
+        #[async_trait]
+        impl crate::traits::Embedder for ZeroEmbedder {
+            async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+                Ok(vec![0.0; 4])
+            }
+
+            fn dimensions(&self) -> usize {
+                4
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.rs"), "pub fn a() {}\n").unwrap();
+        let canonical = dunce::canonicalize(&root).unwrap();
+        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(dir.path().join("db"), 4)
+                .expect("open temp database"),
+        );
+        store.init("ns").await.unwrap();
+        let schema = ParserSchema::load(include_str!("schema.json")).expect("schema parses");
+        let embedder: Arc<dyn crate::traits::Embedder> = Arc::new(ZeroEmbedder);
+        ingest_directory(
+            &canonical,
+            &schema,
+            embedder.clone(),
+            store.clone(),
+            "ns",
+            None,
+            &[],
+        )
+        .await
+        .expect("seed ingest");
+        let source = source_key_for(&canonical);
+        let seed_generation = store.active_generation("ns", &source).await.unwrap();
+        let node = generation_scoped_id("ns", seed_generation, "a.rs");
+        assert!(
+            store.get("ns", &node).await.unwrap().is_some(),
+            "seed node exists"
+        );
+        let reg_store: Arc<dyn WatchRegistrationStore> = Arc::new(JsonFileRegistrationStore::new(
+            dir.path().join("watch_registrations.json"),
+        ));
+        let trigger = Arc::new(IngestJobsTrigger::new(
+            Arc::new(crate::ingest_jobs::IngestJobs::new()),
+            schema,
+            embedder,
+            store.clone(),
+        ));
+        let service = IngestWatchService::new(
+            Box::new(TestEventSource::channel()),
+            reg_store,
+            trigger.clone(),
+            canonical.clone(),
+            Vec::new(),
+        );
+        service.register("ns", &canonical).unwrap();
+        std::fs::remove_file(root.join("a.rs")).unwrap();
+        service
+            .ingest_event(
+                source_event(&canonical, canonical.join("a.rs"), WatchEventKind::Remove),
+                tokio::time::Instant::now(),
+            )
+            .unwrap();
+        assert_eq!(
+            service.status(None).roots[0].pending_paths_count,
+            1,
+            "the watcher accepted the removal"
+        );
+        let outcome = trigger
+            .trigger("ns", canonical.to_str().unwrap())
+            .await
+            .expect("removal ingest runs");
+        assert_eq!(outcome.state, TriggerState::Finished, "{outcome:?}");
+        let after_generation = store.active_generation("ns", &source).await.unwrap();
+        assert!(
+            after_generation > seed_generation,
+            "the removal published a new generation: {seed_generation} -> {after_generation}"
+        );
+        assert!(
+            store
+                .get("ns", &generation_scoped_id("ns", after_generation, "a.rs"))
+                .await
+                .unwrap()
+                .is_none(),
+            "the removed file's node is gone from the active generation"
+        );
+    }
+
     #[tokio::test]
     async fn loop_c_ineligible_paths_never_enter_pending() {
         let dir = tempfile::tempdir().unwrap();

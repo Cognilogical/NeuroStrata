@@ -3851,6 +3851,53 @@ describe('execute.before / execute.after recall delivery', () => {
       resetModuleState()
     }
   })
+
+  it('execute.after scopes file dedup by agent: two subagents of one session each get the file', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    let afterHandler
+    try {
+      const ctx = {
+        config: {
+          namespace: 'recall-ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000,
+          intentDetection: { enabled: false, injectReminder: false }
+        },
+        tool: {
+          hook: async (name, cb) => {
+            if (name === 'execute.after') afterHandler = cb
+          }
+        },
+        hooks: {}
+      }
+      await initialize(ctx)
+      const call = (agent) =>
+        afterHandler({
+          tool: 'read',
+          input: { path: 'src/foo.ts' },
+          sessionID: 's1',
+          agent_id: agent
+        })
+      await call('sub-a')
+      await call('sub-b')
+      const looked = counters.contextPlanArgs.filter(
+        (a) => (a.files ?? []).length > 0
+      )
+      assert.equal(
+        looked.length,
+        2,
+        `each subagent of one session gets its own lookup: ${JSON.stringify(counters.contextPlanArgs)}`
+      )
+      assert.deepEqual(
+        looked.map((a) => a.agent_id),
+        ['sub-a', 'sub-b']
+      )
+    } finally {
+      server.close()
+    }
+  })
 })
 
 describe('OpenCode handlers join a relative tool path onto the ctx folder', () => {
