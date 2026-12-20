@@ -1563,7 +1563,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "candidate_shacl_turtle": { "type": "string", "description": "Replacement SHACL shapes Turtle validated against the post-image when action is 'plan_ontology_diff'." },
                                 "enforce_shacl_on_commit": { "type": "boolean", "default": true, "description": "Reject commit if staged rows have SHACL violations (default true)." },
                                 "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." },
-                                "session_id": { "type": "string", "description": "Caller session id. A task status change is refused while another session holds a live claim on the task." }
+                                "session_id": { "type": "string", "description": "Caller session id. Kept for compatibility: a scenario never stages or commits a task change; change tasks with the task tools." }
                             },
                             "required": ["namespace", "action"]
                         }

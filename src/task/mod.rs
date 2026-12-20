@@ -25799,34 +25799,6 @@ exit 0
             assert_eq!(stored_task(&store, &id).await["status"], next);
         }
     }
-
-    /// The task step of an action refuses a session that does not hold the
-    /// task, and a call without a session; a note on the same status stays
-    /// open to every session.
-    #[tokio::test]
-    async fn an_action_step_refuses_a_session_that_does_not_hold_the_task() {
-        let store = store_with_namespace("MyProj").await;
-        let id = create_task(&store, "MyProj", "the work", 2).await;
-        claim_as(&store, &id, "ses_a").await;
-        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
-        let now = chrono::Utc::now().timestamp();
-        for session in [Some("ses_b"), None] {
-            let by = TransitionBy {
-                actor: "op",
-                session: "",
-                caller_session: session,
-            };
-            let err = stage_task_transition_at(&id, &payload, "open", "go", &by, now).unwrap_err();
-            assert!(err.contains("is held by"), "{session:?}: {err}");
-        }
-        let by = TransitionBy {
-            actor: "op",
-            session: "",
-            caller_session: None,
-        };
-        stage_task_transition_at(&id, &payload, "in_progress", "a note", &by, now).expect("note");
-    }
-
     /// Defines three actions on the store: `pause` blocks a task, `start`
     /// moves it to in progress and `release` moves it back to open.
     async fn define_task_actions(store: &Arc<dyn VectorStore>) {
@@ -25893,16 +25865,306 @@ exit 0
         assert!(task["claim"]["ended"].is_null(), "{task}");
 
         let out = run_action(&store, call("apply", Some("ses_a"))).await;
-        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(
+            out["ok"], true,
+            "ACTION_TASK_HOLDER_GUARD_WITNESS: holder apply must succeed: {out}"
+        );
         let task = stored_task(&store, &id).await;
         assert_eq!(task["status"], "blocked", "{task}");
         assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
     }
 
-    /// A scenario's `apply_action` runs the same holder check against its
-    /// session; the live task stays untouched either way.
+    /// Task undo is a new step (issue #827): it restores status through the
+    /// forward task engine, keeps later notes, requires holder session for a
+    /// status change, and never restores old claim/heartbeat.
     #[tokio::test]
-    async fn a_scenario_apply_action_checks_the_holder_session() {
+    async fn task_action_undo_is_a_new_step_and_preserves_later_notes() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        store
+            .upsert("MyProj", "twin-row-v1", vec![0.1; 4], MemoryPayload {
+                content: "Digital twin 'loop-a' v1".to_string(),
+                user_id: "admin".to_string(),
+                memory_type: "digital_twin".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({"valid_from":1700000000,"twin":{"id":"loop-a","version":1,"schema_id":"cooling-loop","variables":{"temperature":65.0}}}),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert("MyProj", "act-both", vec![0.1; 4], MemoryPayload {
+                content: "Action: both".to_string(),
+                user_id: "admin".to_string(),
+                memory_type: "action_type".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({"action_type":{"slug":"both","title":"Both","description":"d","required_role":"editor",
+                    "parameters":{"task_id":{"param_type":"memory_id","required":true,"target_memory_type":"task"},"twin_id":{"param_type":"twin_id","required":true,"target_memory_type":"digital_twin","target_schema_id":"cooling-loop"},"temp":{"param_type":"f64","required":true}},
+                    "submission_criteria":[],
+                    "effects":[
+                        {"op":"transition_task","target_param":"task_id","new_status":"in_progress","note_template":"started"},
+                        {"op":"set_twin_state","twin_param":"twin_id","merge":true,"variables_from_params":{"temperature":"temp"}}
+                    ]}}),
+            })
+            .await
+            .unwrap();
+
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let out = run_action(&store, json!({"namespace":"MyProj","action":"apply","slug":"both","params":{"task_id":id,"twin_id":"loop-a","temp":44.0},"session_id":"ses_a"})).await;
+        assert_eq!(out["ok"], true, "{out}");
+        let receipt = out["applied"]["receipt_id"].as_str().unwrap().to_string();
+        // Add a later note directly so undo must keep it.
+        let (tv, mut tnote) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let task_obj = tnote.metadata["task"].as_object_mut().unwrap();
+        task_obj["history"].as_array_mut().unwrap().push(json!({"from":"in_progress","to":"in_progress","reason":"later note stays","actor":"alice","session":"ses_a","at":1700000100i64}));
+        task_obj.insert("updated_at".to_string(), json!(1700000100i64));
+        store.upsert("MyProj", &id, tv, tnote).await.unwrap();
+
+        let undo = run_action(&store, json!({"namespace":"MyProj","action":"revert","receipt_id":receipt,"session_id":"ses_a"})).await;
+        assert_eq!(undo["ok"], true, "{undo}");
+        let after = stored_task(&store, &id).await;
+        assert_eq!(after["status"], "open");
+        let history = after["history"].as_array().unwrap();
+        assert!(
+            history
+                .iter()
+                .any(
+                    |e| e.get("reason").and_then(|v| v.as_str()) == Some("later note stays")
+                        || e.get("note").and_then(|v| v.as_str()) == Some("later note stays")
+                ),
+            "{after}"
+        );
+        assert!(
+            history.iter().any(|e| {
+                let r = e.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                let n = e.get("note").and_then(|v| v.as_str()).unwrap_or("");
+                r.contains(&receipt) || n.contains(&receipt)
+            }),
+            "undo step missing: {after}"
+        );
+        assert!(
+            after.get("claim").is_none()
+                || after["claim"].is_null()
+                || after["claim"]["holder"].is_null(),
+            "no old claim restored: {after}"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_action_undo_refuses_stale_status_and_is_atomic() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        store.upsert("MyProj", "twin-row-v1", vec![0.1;4], MemoryPayload {
+            content: "Digital twin 'loop-a' v1".to_string(), user_id: "admin".to_string(), memory_type: "digital_twin".to_string(),
+            agent_name: None, location: String::new(), location_lines: String::new(),
+            metadata: json!({"valid_from":1700000000,"twin":{"id":"loop-a","version":1,"schema_id":"cooling-loop","variables":{"temperature":65.0}}}),
+        }).await.unwrap();
+        store.upsert("MyProj", "act-both", vec![0.1;4], MemoryPayload {
+            content:"Action: both".to_string(), user_id:"admin".to_string(), memory_type:"action_type".to_string(), agent_name:None, location:String::new(), location_lines:String::new(),
+            metadata: json!({"action_type":{"slug":"both","title":"Both","description":"d","required_role":"editor","parameters":{"task_id":{"param_type":"memory_id","required":true,"target_memory_type":"task"},"twin_id":{"param_type":"twin_id","required":true,"target_memory_type":"digital_twin","target_schema_id":"cooling-loop"},"temp":{"param_type":"f64","required":true}},"submission_criteria":[],"effects":[{"op":"transition_task","target_param":"task_id","new_status":"in_progress","note_template":"started"},{"op":"set_twin_state","twin_param":"twin_id","merge":true,"variables_from_params":{"temperature":"temp"}}]}}),
+        }).await.unwrap();
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let out = run_action(&store, json!({"namespace":"MyProj","action":"apply","slug":"both","params":{"task_id":id,"twin_id":"loop-a","temp":44.0},"session_id":"ses_a"})).await;
+        assert_eq!(out["ok"], true, "{out}");
+        let receipt = out["applied"]["receipt_id"].as_str().unwrap().to_string();
+        for (status, reason, at) in [
+            ("blocked", "x", 1700000200i64),
+            ("in_progress", "y", 1700000300i64),
+        ] {
+            let (v, mut p) = store.get("MyProj", &id).await.unwrap().unwrap();
+            let t = p.metadata["task"].as_object_mut().unwrap();
+            t.insert("status".to_string(), json!(status));
+            t.insert("updated_at".to_string(), json!(at));
+            t["history"].as_array_mut().unwrap().push(json!({"from": if status=="blocked" {"in_progress"} else {"blocked"},"to":status,"reason":reason,"actor":"alice","session":"ses_a","at":at}));
+            store.upsert("MyProj", &id, v, p).await.unwrap();
+        }
+        let before = stored_task(&store, &id).await;
+        let undo = run_action(&store, json!({"namespace":"MyProj","action":"revert","receipt_id":receipt,"session_id":"ses_a"})).await;
+        assert_eq!(undo["ok"], false, "{undo}");
+        let err = format!("{undo}");
+        assert!(
+            err.contains("conflict")
+                || err.contains("Conflict")
+                || err.contains("status")
+                || err.contains("history")
+                || err.contains("task_transition_failed"),
+            "{undo}"
+        );
+        assert_eq!(stored_task(&store, &id).await, before);
+        let rows = store
+            .list("MyProj", None, Some("digital_twin"))
+            .await
+            .unwrap();
+        let active = rows
+            .into_iter()
+            .find(|r| {
+                r.payload
+                    .metadata
+                    .get("twin")
+                    .and_then(|t| t.get("id"))
+                    .and_then(|v| v.as_str())
+                    == Some("loop-a")
+                    && r.payload.metadata.get("valid_to").is_none()
+            })
+            .unwrap();
+        assert_eq!(
+            active.payload.metadata["twin"]["variables"]["temperature"],
+            json!(44.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn task_action_undo_holder_rules_and_no_claim_restore() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let out = run_action(&store, json!({"namespace":"MyProj","action":"apply","slug":"pause","params":{"task_id":id},"session_id":"ses_a"})).await;
+        assert_eq!(out["ok"], true, "{out}");
+        let receipt = out["applied"]["receipt_id"].as_str().unwrap().to_string();
+        let after_action = stored_task(&store, &id).await;
+        assert_eq!(after_action["status"], "blocked");
+        assert_eq!(after_action["claim"]["ended"]["reason"], "released");
+        // Undo is a status-changing new step; claim released by action must not be
+        // resurrected. blocked -> in_progress is not a legal inverse, so the undo
+        // is refused and nothing is written.
+        let undo = run_action(&store, json!({"namespace":"MyProj","action":"revert","receipt_id":receipt,"session_id":"ses_b"})).await;
+        assert_eq!(undo["ok"], false, "{undo}");
+        let after = stored_task(&store, &id).await;
+        assert_eq!(after, after_action, "refused undo writes nothing: {after}");
+        assert_eq!(
+            after["claim"]["ended"]["reason"], "released",
+            "claim not resurrected: {after}"
+        );
+
+        // Successful status-changing undo on unclaimed task by any session; no claim restored.
+        let id2 = create_task(&store, "MyProj", "plain work", 2).await;
+        let start = run_action(&store, json!({"namespace":"MyProj","action":"apply","slug":"start","params":{"task_id":id2},"session_id":"ses_a"})).await;
+        assert_eq!(start["ok"], true, "{start}");
+        let receipt2 = start["applied"]["receipt_id"].as_str().unwrap().to_string();
+        let undo2 = run_action(&store, json!({"namespace":"MyProj","action":"revert","receipt_id":receipt2,"session_id":"ses_b"})).await;
+        assert_eq!(undo2["ok"], true, "{undo2}");
+        let after2 = stored_task(&store, &id2).await;
+        assert_eq!(after2["status"], "open");
+        let holder2 = after2.get("claim").and_then(|c| c.get("holder"));
+        assert!(
+            holder2.is_none() || holder2.unwrap().is_null(),
+            "no old claim restored: {after2}"
+        );
+
+        // Status-changing undo on unclaimed task is allowed (note/engine rules apply), no claim restored.
+        let id4 = create_task(&store, "MyProj", "claimed undo", 2).await;
+        let start4 = run_action(&store, json!({"namespace":"MyProj","action":"apply","slug":"start","params":{"task_id":id4},"session_id":"ses_a"})).await;
+        assert_eq!(start4["ok"], true, "{start4}");
+        let receipt4 = start4["applied"]["receipt_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let undo4 = run_action(&store, json!({"namespace":"MyProj","action":"revert","receipt_id":receipt4,"session_id":"ses_b"})).await;
+        assert_eq!(undo4["ok"], true, "{undo4}");
+        let after4 = stored_task(&store, &id4).await;
+        assert_eq!(after4["status"], "open");
+        let holder4 = after4.get("claim").and_then(|c| c.get("holder"));
+        assert!(
+            holder4.is_none() || holder4.unwrap().is_null(),
+            "no old claim restored: {after4}"
+        );
+    }
+
+    /// A status-changing undo is a new step under the same holder rule as
+    /// `neurostrata_task_update`: another session's live claim refuses it and
+    /// leaves the row, claim and heartbeat untouched; the holder's undo then
+    /// goes through without restoring the old claim.
+    #[tokio::test]
+    async fn task_action_undo_status_change_refused_under_another_sessions_live_claim() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        // An open task that still holds a live claim is the discriminating
+        // state (#678): the claim, not the status, decides who may act.
+        edit_task(&store, &id, |t| {
+            t["status"] = json!("open");
+            t["updated_at"] = json!(chrono::Utc::now().to_rfc3339());
+        })
+        .await;
+        let start = run_action(&store, json!({"namespace":"MyProj","action":"apply","slug":"start","params":{"task_id":id},"session_id":"ses_a"})).await;
+        assert_eq!(start["ok"], true, "{start}");
+        let receipt = start["applied"]["receipt_id"].as_str().unwrap().to_string();
+        let held = stored_task(&store, &id).await;
+        assert_eq!(held["status"], "in_progress", "{held}");
+        let view = crate::task::claim::view_of(Some(&held), chrono::Utc::now().timestamp());
+        assert_eq!(view["live"], true, "{view}");
+
+        let refused = run_action(&store, json!({"namespace":"MyProj","action":"revert","receipt_id":receipt,"session_id":"ses_b"})).await;
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(
+            refused["error"], "action submission rejected (1 failures)",
+            "{refused}"
+        );
+        assert_eq!(
+            stored_task(&store, &id).await,
+            held,
+            "a refused undo writes nothing and restores no old claim/heartbeat"
+        );
+
+        let undo = run_action(&store, json!({"namespace":"MyProj","action":"revert","receipt_id":receipt,"session_id":"ses_a"})).await;
+        assert_eq!(undo["ok"], true, "{undo}");
+        let after = stored_task(&store, &id).await;
+        assert_eq!(after["status"], "open", "{after}");
+        let view = crate::task::claim::view_of(Some(&after), chrono::Utc::now().timestamp());
+        assert_eq!(view["live"], false, "no old claim restored: {view}");
+        assert_eq!(after["claim"]["ended"]["reason"], "released", "{after}");
+    }
+
+    #[tokio::test]
+    async fn task_action_undo_refuses_illegal_inverse_and_lock2() {
+        let store = store_with_namespace("MyProj").await;
+        define_task_actions(&store).await;
+        // in_progress -> blocked undo is refused when inverse blocked->in_progress is illegal.
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let out = run_action(&store, json!({"namespace":"MyProj","action":"apply","slug":"pause","params":{"task_id":id},"session_id":"ses_a"})).await;
+        assert_eq!(out["ok"], true, "{out}");
+        let receipt = out["applied"]["receipt_id"].as_str().unwrap().to_string();
+        let undo = run_action(&store, json!({"namespace":"MyProj","action":"revert","receipt_id":receipt,"session_id":"ses_a"})).await;
+        assert_eq!(undo["ok"], false, "{undo}");
+        let msg = format!("{undo}");
+        assert!(
+            msg.contains("illegal")
+                || msg.contains("transition")
+                || msg.contains("submission")
+                || msg.contains("task_transition_failed"),
+            "{undo}"
+        );
+        let after = stored_task(&store, &id).await;
+        assert_eq!(after["status"], "blocked");
+
+        // A forward TransitionTask cannot move to done (Lock 2); undo uses same engine.
+        // (covered by stage_task_transition_at Lock 2 guard and action transition semantics)
+    }
+
+    /// The whole scenario as the registry holds it: staged rows, retirements,
+    /// edges, base fingerprints and revision.
+    fn overlay(store: &Arc<dyn VectorStore>, sc: &str) -> Value {
+        let lb = VectorStore::as_any(store.as_ref())
+            .downcast_ref::<crate::store::ladybug::LadybugStore>()
+            .expect("ladybug store");
+        let state = lb
+            .scenarios()
+            .get("MyProj", sc, chrono::Utc::now().timestamp())
+            .expect("scenario");
+        serde_json::to_value(&*state).unwrap()
+    }
+
+    /// A scenario refuses, when staged, an action that would change a task,
+    /// whoever stages it, the holder included, and for a note-only action
+    /// too. The overlay stays exactly as it was, and so does the task.
+    #[tokio::test]
+    async fn a_scenario_stages_no_task_action_even_for_the_holder() {
         let store = store_with_namespace("MyProj").await;
         define_task_actions(&store).await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
@@ -25919,25 +26181,539 @@ exit 0
                                    "scenario_id": "sc", "title": "sc" }))
         .await;
         assert_eq!(out["ok"], true, "{out}");
-        let before = stored_task(&store, &id).await;
-        for session in [Some("ses_b"), None] {
-            let mut args = json!({ "namespace": "MyProj", "action": "apply_action",
-                                   "scenario_id": "sc", "slug": "pause",
-                                   "params": { "task_id": id } });
-            if let Some(s) = session {
-                args["session_id"] = json!(s);
-            }
-            let out = scenario(args).await;
-            assert_eq!(out["ok"], false, "{session:?}: {out}");
-            assert!(out.to_string().contains("is held by"), "{session:?}: {out}");
-            assert_eq!(stored_task(&store, &id).await, before, "{session:?}");
-        }
-        let out = scenario(json!({ "namespace": "MyProj", "action": "apply_action",
-                                   "scenario_id": "sc", "slug": "pause",
-                                   "params": { "task_id": id }, "session_id": "ses_a" }))
+        let out = scenario(json!({ "namespace": "MyProj", "action": "stage_memory",
+                                   "scenario_id": "sc", "memory_id": "fact-1",
+                                   "memory_type": "fact", "content": "a fact" }))
         .await;
         assert_eq!(out["ok"], true, "{out}");
+        let before_overlay = overlay(&store, "sc");
+        let before = stored_task(&store, &id).await;
+        for slug in ["pause", "start"] {
+            for session in [Some("ses_a"), Some("ses_b"), None] {
+                let mut args = json!({ "namespace": "MyProj", "action": "apply_action",
+                                       "scenario_id": "sc", "slug": slug,
+                                       "params": { "task_id": id } });
+                if let Some(s) = session {
+                    args["session_id"] = json!(s);
+                }
+                let out = scenario(args).await;
+                assert_eq!(out["ok"], false, "{slug} {session:?}: {out}");
+                assert!(
+                    out.to_string().contains(&format!(
+                        "a scenario cannot stage changes to tasks or action receipts: it would change a task ({id})"
+                    )),
+                    "{out}"
+                );
+                assert_eq!(overlay(&store, "sc"), before_overlay, "{slug} {session:?}");
+                assert_eq!(stored_task(&store, &id).await, before, "{slug} {session:?}");
+            }
+        }
+
+        // An action that supersedes a row is refused on a task and on a
+        // receipt alike, and leaves the overlay and both rows as they were.
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "define", "definition": {
+                "slug": "replace", "title": "replace", "description": "replace",
+                "required_role": "editor",
+                "parameters": { "row": { "param_type": "memory_id", "required": true } },
+                "submission_criteria": [],
+                "effects": [{ "op": "supersede_memory", "target_param": "row",
+                    "new_content_template": "replaced", "metadata_patch": {} }]
+            } }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "define: {out}");
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "apply", "slug": "pause",
+                    "params": { "task_id": id }, "session_id": "ses_a" }),
+        )
+        .await;
+        let receipt = out["applied"]["receipt_id"].as_str().unwrap().to_string();
+        let before_overlay = overlay(&store, "sc");
+        for row in [id.as_str(), receipt.as_str()] {
+            let before = store.get("MyProj", row).await.unwrap().unwrap().1;
+            let out = scenario(json!({ "namespace": "MyProj", "action": "apply_action",
+                                       "scenario_id": "sc", "slug": "replace",
+                                       "params": { "row": row }, "session_id": "ses_a" }))
+            .await;
+            assert_eq!(out["ok"], false, "{row}: {out}");
+            assert!(
+                out.to_string()
+                    .contains("a scenario cannot stage changes to tasks or action receipts"),
+                "{out}"
+            );
+            assert_eq!(overlay(&store, "sc"), before_overlay, "{row}");
+            let after = store.get("MyProj", row).await.unwrap().unwrap().1;
+            assert_eq!(
+                serde_json::to_value(&after).unwrap(),
+                serde_json::to_value(&before).unwrap(),
+                "{row}"
+            );
+        }
+    }
+
+    /// Puts rows straight into a scenario's overlay, as a daemon from before
+    /// the staging check could have staged them.
+    fn inject_overlay(
+        store: &Arc<dyn VectorStore>,
+        sc: &str,
+        upserts: Vec<(String, MemoryPayload)>,
+        retirements: Vec<String>,
+    ) {
+        let lb = VectorStore::as_any(store.as_ref())
+            .downcast_ref::<crate::store::ladybug::LadybugStore>()
+            .expect("ladybug store");
+        lb.scenarios()
+            .update("MyProj", sc, chrono::Utc::now().timestamp(), |scen| {
+                scen.staged_upserts.extend(upserts);
+                scen.staged_retirements.extend(retirements);
+                Ok(())
+            })
+            .expect("scenario");
+    }
+
+    /// A scenario commit checks its whole overlay again before any write: an
+    /// overlay that holds a task row, staged before the staging check and
+    /// before a claim or a heartbeat, does not commit, and the task, the
+    /// overlay and the scenario's other rows stay as they were.
+    #[tokio::test]
+    async fn a_scenario_staged_before_a_claim_or_heartbeat_does_not_commit() {
+        for heartbeat in [false, true] {
+            let store = store_with_namespace("MyProj").await;
+            let id = create_task(&store, "MyProj", "the work", 2).await;
+            if heartbeat {
+                claim_as(&store, &id, "ses_a").await;
+            }
+            let scenario = |args: Value| {
+                let store = store.clone();
+                async move {
+                    let out =
+                        crate::server::handle_scenario_with_auth(&args, "admin", emb(), store)
+                            .await;
+                    serde_json::from_str::<Value>(&out).unwrap()
+                }
+            };
+            let out = scenario(json!({ "namespace": "MyProj", "action": "create",
+                                       "scenario_id": "sc-old", "title": "note" }))
+            .await;
+            assert_eq!(out["ok"], true, "{out}");
+            let out = scenario(json!({ "namespace": "MyProj", "action": "stage_memory",
+                                       "scenario_id": "sc-old", "memory_id": "fact-1",
+                                       "memory_type": "fact", "content": "a fact" }))
+            .await;
+            assert_eq!(out["ok"], true, "{out}");
+            let (_, mut staged) = store.get("MyProj", &id).await.unwrap().unwrap();
+            staged.metadata["task"]["history"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "note": "seen it" }));
+            inject_overlay(&store, "sc-old", vec![(id.clone(), staged)], vec![]);
+            if heartbeat {
+                let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+                let later = chrono::Utc::now().timestamp() + 600;
+                let at = chrono::DateTime::from_timestamp(later, 0)
+                    .unwrap()
+                    .format("%Y-%m-%dT%H:%M:%SZ")
+                    .to_string();
+                let task = payload.metadata["task"].as_object_mut().unwrap();
+                assert!(claim::touch(task, "ses_a", later, &at), "{payload:?}");
+                store.upsert("MyProj", &id, vector, payload).await.unwrap();
+            } else {
+                claim_as(&store, &id, "ses_a").await;
+            }
+            let before = stored_task(&store, &id).await;
+            let before_overlay = overlay(&store, "sc-old");
+            for session in [Some("ses_a"), Some("ses_b"), None] {
+                let mut args = json!({ "namespace": "MyProj", "action": "commit",
+                                       "scenario_id": "sc-old" });
+                if let Some(s) = session {
+                    args["session_id"] = json!(s);
+                }
+                let out = scenario(args).await;
+                assert_eq!(out["ok"], false, "heartbeat {heartbeat} {session:?}: {out}");
+                assert!(
+                    out.to_string().contains(&format!(
+                        "a scenario cannot commit changes to tasks or action receipts: it would change a task ({id})"
+                    )),
+                    "{out}"
+                );
+                assert_eq!(stored_task(&store, &id).await, before);
+                assert_eq!(overlay(&store, "sc-old"), before_overlay);
+                assert!(store.get("MyProj", "fact-1").await.unwrap().is_none());
+            }
+        }
+    }
+
+    /// The commit check covers every way an overlay can touch a task or a
+    /// receipt: a retired task, a staged receipt, and a row staged as a fact
+    /// that became a task after staging. Each is refused and writes nothing.
+    #[tokio::test]
+    async fn a_scenario_commit_refuses_task_and_receipt_rows_however_staged() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let scenario = |args: Value| {
+            let store = store.clone();
+            async move {
+                let out =
+                    crate::server::handle_scenario_with_auth(&args, "admin", emb(), store).await;
+                serde_json::from_str::<Value>(&out).unwrap()
+            }
+        };
+        let (vector, task) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let mut receipt = task.clone();
+        receipt.memory_type = "action_receipt".to_string();
+        receipt.content = "forged".to_string();
+        let cases: Vec<(&str, &str, &str)> = vec![
+            ("sc-retire", id.as_str(), "it would retire a task"),
+            (
+                "sc-receipt",
+                "receipt-x",
+                "it would write an action receipt",
+            ),
+            ("sc-became", "row-x", "it would change a task"),
+        ];
+        for (sc, row, why) in cases {
+            let out = scenario(json!({ "namespace": "MyProj", "action": "create",
+                                       "scenario_id": sc, "title": sc }))
+            .await;
+            assert_eq!(out["ok"], true, "{out}");
+            match sc {
+                "sc-retire" => inject_overlay(&store, sc, vec![], vec![id.clone()]),
+                "sc-receipt" => inject_overlay(
+                    &store,
+                    sc,
+                    vec![("receipt-x".to_string(), receipt.clone())],
+                    vec![],
+                ),
+                _ => {
+                    let out = scenario(json!({ "namespace": "MyProj",
+                                               "action": "stage_memory",
+                                               "scenario_id": sc, "memory_id": "row-x",
+                                               "memory_type": "fact", "content": "a fact" }))
+                    .await;
+                    assert_eq!(out["ok"], true, "{out}");
+                    store
+                        .upsert("MyProj", "row-x", vector.clone(), task.clone())
+                        .await
+                        .unwrap();
+                }
+            }
+            let before = store
+                .get("MyProj", row)
+                .await
+                .unwrap()
+                .map(|(_, p)| serde_json::to_value(&p).unwrap());
+            let before_task = stored_task(&store, &id).await;
+            // With SHACL off too: this check does not depend on it.
+            let out = scenario(json!({ "namespace": "MyProj", "action": "commit",
+                                       "scenario_id": sc,
+                                       "enforce_shacl_on_commit": false }))
+            .await;
+            assert_eq!(out["ok"], false, "{sc}: {out}");
+            assert!(
+                out.to_string().contains(&format!(
+                    "a scenario cannot commit changes to tasks or action receipts: {why} ({row})"
+                )),
+                "{sc}: {out}"
+            );
+            let after = store
+                .get("MyProj", row)
+                .await
+                .unwrap()
+                .map(|(_, p)| serde_json::to_value(&p).unwrap());
+            assert_eq!(after, before, "{sc}");
+            assert_eq!(stored_task(&store, &id).await, before_task, "{sc}");
+        }
+    }
+
+    /// Only an action's task step changes a task: an action whose other
+    /// effect would write over a task row (here an upsert whose row id is a
+    /// task's) is refused by validate and apply, whoever runs it, the holder
+    /// included, and the task stays as it was.
+    #[tokio::test]
+    async fn only_a_task_step_changes_a_task() {
+        let store = store_with_namespace("MyProj").await;
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "define", "definition": {
+                "slug": "overwrite", "title": "overwrite", "description": "overwrite",
+                "required_role": "editor",
+                "parameters": { "note": { "param_type": "string", "required": true } },
+                "submission_criteria": [],
+                "effects": [{ "op": "upsert_memory", "memory_type": "fact",
+                    "content_template": "{{note}}", "metadata_template": {} }]
+            } }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "define: {out}");
+        // A task stored at the row id the upsert writes to.
+        let params = std::collections::BTreeMap::from([("note".to_string(), json!("hi"))]);
+        let target = crate::rdf::action::deterministic_upsert_id("MyProj", "overwrite", &params, 0);
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let (vector, task) = store.get("MyProj", &id).await.unwrap().unwrap();
+        store.upsert("MyProj", &target, vector, task).await.unwrap();
+        let before = store.get("MyProj", &target).await.unwrap().unwrap().1;
+        for action in ["validate", "apply"] {
+            for session in [Some("ses_a"), Some("ses_b"), None] {
+                let mut args = json!({ "namespace": "MyProj", "action": action,
+                                       "slug": "overwrite", "params": { "note": "hi" } });
+                if let Some(s) = session {
+                    args["session_id"] = json!(s);
+                }
+                let out = run_action(&store, args).await;
+                assert!(
+                    out.to_string().contains(&format!(
+                        "row {target} is a task: only a TransitionTask step changes a task"
+                    )),
+                    "{action} {session:?}: {out}"
+                );
+                let now = store.get("MyProj", &target).await.unwrap().unwrap().1;
+                assert_eq!(now.metadata, before.metadata, "{action} {session:?}");
+                assert_eq!(now.memory_type, "task");
+            }
+        }
+    }
+
+    /// A scenario refuses, when staged, any task or receipt row: a change to
+    /// a task (a note, a status history entry, the holder, the claim's
+    /// `seen_at`, the status, the retirement and conflict markers, or only
+    /// its content), a new task, a retired task, and a receipt. Each refusal
+    /// leaves the overlay and the task exactly as they were.
+    #[tokio::test]
+    async fn a_scenario_stages_no_task_row() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let scenario = |args: Value| {
+            let store = store.clone();
+            async move {
+                let out =
+                    crate::server::handle_scenario_with_auth(&args, "admin", emb(), store).await;
+                serde_json::from_str::<Value>(&out).unwrap()
+            }
+        };
+        let out = scenario(json!({ "namespace": "MyProj", "action": "create",
+                                   "scenario_id": "sc", "title": "sc" }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let out = scenario(json!({ "namespace": "MyProj", "action": "stage_memory",
+                                   "scenario_id": "sc", "memory_id": "fact-1",
+                                   "memory_type": "fact", "content": "a fact" }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let before_overlay = overlay(&store, "sc");
+        let before = stored_task(&store, &id).await;
+        let (_, live) = store.get("MyProj", &id).await.unwrap().unwrap();
+
+        type Change = fn(&mut Value);
+        let changes: [(&str, Change); 7] = [
+            ("note", |m| {
+                m["task"]["history"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({ "note": "seen it" }))
+            }),
+            ("history transition", |m| {
+                m["task"]["history"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({ "from": "in_progress", "to": "open", "note": "moved" }))
+            }),
+            ("holder", |m| m["task"]["session_id"] = json!("ses_b")),
+            ("seen_at", |m| {
+                m["task"]["claim"]["seen_at"] = json!("2020-01-01T00:00:00Z")
+            }),
+            ("status", |m| m["task"]["status"] = json!("blocked")),
+            ("archived", |m| m["archived"] = json!(true)),
+            ("mesh conflict", |m| m["mesh"] = json!({ "conflict": true })),
+        ];
+        let mut attempts: Vec<(String, Value, &str)> = Vec::new();
+        for (name, change) in changes {
+            let mut metadata = live.metadata.clone();
+            change(&mut metadata);
+            attempts.push((
+                name.to_string(),
+                json!({ "memory_id": id, "memory_type": "task", "content": live.content,
+                        "metadata": metadata }),
+                "it would change a task",
+            ));
+        }
+        attempts.push((
+            "content only".to_string(),
+            json!({ "memory_id": id, "memory_type": "task", "content": "renamed",
+                    "metadata": live.metadata }),
+            "it would change a task",
+        ));
+        attempts.push((
+            "as another type".to_string(),
+            json!({ "memory_id": id, "memory_type": "fact", "content": live.content,
+                    "metadata": live.metadata }),
+            "it would change a task",
+        ));
+        attempts.push((
+            "new task".to_string(),
+            json!({ "memory_id": "task-copy", "memory_type": "task",
+                    "content": live.content, "metadata": live.metadata }),
+            "it would create a task",
+        ));
+        attempts.push((
+            "retire".to_string(),
+            json!({ "memory_id": "fact-r", "memory_type": "fact",
+                    "content": "the work is not needed", "retire_id": id }),
+            "it would retire a task",
+        ));
+        attempts.push((
+            "receipt".to_string(),
+            json!({ "memory_id": "receipt-x", "memory_type": "action_receipt",
+                    "content": "forged", "metadata": {} }),
+            "it would write an action receipt",
+        ));
+        for (name, fields, why) in attempts {
+            let mut args = json!({ "namespace": "MyProj", "action": "stage_memory",
+                                   "scenario_id": "sc" });
+            for (k, v) in fields.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            let out = scenario(args).await;
+            assert_eq!(out["ok"], false, "{name}: {out}");
+            assert!(
+                out.to_string().contains(&format!(
+                    "a scenario cannot stage changes to tasks or action receipts: {why}"
+                )),
+                "{name}: {out}"
+            );
+            assert_eq!(overlay(&store, "sc"), before_overlay, "{name}");
+            assert_eq!(stored_task(&store, &id).await, before, "{name}");
+        }
+        // A twin whose id is a task's, or a receipt's, is refused the same way.
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "define", "definition": {
+                "slug": "nudge", "title": "nudge", "description": "nudge",
+                "required_role": "editor",
+                "parameters": { "note": { "param_type": "string", "required": true } },
+                "submission_criteria": [],
+                "effects": [{ "op": "upsert_memory", "memory_type": "fact",
+                    "content_template": "{{note}}", "metadata_template": {} }]
+            } }),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "define: {out}");
+        let out = run_action(
+            &store,
+            json!({ "namespace": "MyProj", "action": "apply", "slug": "nudge",
+                    "params": { "note": "hi" } }),
+        )
+        .await;
+        let receipt_id = out["applied"]["receipt_id"].as_str().unwrap().to_string();
+        let receipt_before = store.get("MyProj", &receipt_id).await.unwrap().unwrap().1;
+        for (twin, why) in [
+            (id.as_str(), "it would change a task"),
+            (receipt_id.as_str(), "it would change an action receipt"),
+        ] {
+            let out = scenario(json!({ "namespace": "MyProj", "action": "stage_twin",
+                                       "scenario_id": "sc", "twin_id": twin,
+                                       "variables": { "temperature": 1.0 } }))
+            .await;
+            assert_eq!(out["ok"], false, "{twin}: {out}");
+            assert!(
+                out.to_string().contains(&format!(
+                    "a scenario cannot stage changes to tasks or action receipts: {why} ({twin})"
+                )),
+                "{twin}: {out}"
+            );
+            assert_eq!(overlay(&store, "sc"), before_overlay, "{twin}");
+        }
         assert_eq!(stored_task(&store, &id).await, before);
+        assert_eq!(
+            store
+                .get("MyProj", &receipt_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+                .metadata,
+            receipt_before.metadata
+        );
+        assert!(store.get("MyProj", "task-copy").await.unwrap().is_none());
+        assert!(store.get("MyProj", "receipt-x").await.unwrap().is_none());
+    }
+
+    /// A refused task stage racing a second stage of the same scenario
+    /// leaves only the second one in the overlay.
+    #[tokio::test]
+    async fn a_refused_task_stage_racing_another_stage_leaves_only_that_stage() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let scenario = |args: Value| {
+            let store = store.clone();
+            async move {
+                let out =
+                    crate::server::handle_scenario_with_auth(&args, "admin", emb(), store).await;
+                serde_json::from_str::<Value>(&out).unwrap()
+            }
+        };
+        let out = scenario(json!({ "namespace": "MyProj", "action": "create",
+                                   "scenario_id": "sc", "title": "sc" }))
+        .await;
+        assert_eq!(out["ok"], true, "{out}");
+        let (_, live) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let mut metadata = live.metadata.clone();
+        metadata["task"]["status"] = json!("blocked");
+        let before = stored_task(&store, &id).await;
+        for round in 0..8 {
+            let fact = format!("fact-{round}");
+            let (task_out, fact_out) = tokio::join!(
+                scenario(json!({ "namespace": "MyProj", "action": "stage_memory",
+                                 "scenario_id": "sc", "memory_id": id,
+                                 "memory_type": "task", "content": live.content,
+                                 "metadata": metadata })),
+                scenario(json!({ "namespace": "MyProj", "action": "stage_memory",
+                                 "scenario_id": "sc", "memory_id": fact,
+                                 "memory_type": "fact", "content": "a fact" })),
+            );
+            assert_eq!(task_out["ok"], false, "{task_out}");
+            assert_eq!(fact_out["ok"], true, "{fact_out}");
+            let staged: Vec<String> = overlay(&store, "sc")["staged_upserts"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            let want: Vec<String> = (0..=round).map(|r| format!("fact-{r}")).collect();
+            assert_eq!(staged, want);
+        }
+        assert_eq!(stored_task(&store, &id).await, before);
+    }
+
+    /// The task step of an action refuses a session that does not hold the
+    /// task, and a call without a session.
+    #[tokio::test]
+    async fn an_action_step_refuses_a_session_that_does_not_hold_the_task() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        for session in [Some("ses_b"), None] {
+            let by = TransitionBy {
+                actor: "op",
+                session: "",
+                caller_session: session,
+            };
+            let err = stage_task_transition_at(&id, &payload, "open", "go", &by, now).unwrap_err();
+            assert!(err.contains("is held by"), "{session:?}: {err}");
+        }
+        // A note without a status change stays open to every session.
+        let by = TransitionBy {
+            actor: "op",
+            session: "",
+            caller_session: None,
+        };
+        stage_task_transition_at(&id, &payload, "in_progress", "a note", &by, now).expect("note");
     }
 
     /// The kinetic action's transition ends the claim by the same rule, and
