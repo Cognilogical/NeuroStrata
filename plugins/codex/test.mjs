@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import { spawnSync } from 'node:child_process'
 import {
+  existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -978,5 +979,25 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
     }
   } finally {
     rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('Codex manifest paths resolve from the repository root', () => {
+  const repoRoot = join(dirname(CODEX_RUNNER), '..', '..')
+  const manifest = JSON.parse(
+    readFileSync(
+      join(repoRoot, '.codex', 'plugins', 'neurostrata.json'),
+      'utf8'
+    )
+  )
+  for (const key of ['cliHookRunner', 'entry']) {
+    const rel = manifest[key]
+    assert.equal(typeof rel, 'string', `${key} should be a string`)
+    assert.ok(!rel.startsWith('/'), `${key} must be repo-root-relative: ${rel}`)
+    const resolved = join(repoRoot, rel)
+    assert.ok(
+      existsSync(resolved),
+      `${key} does not resolve from repo root: ${rel} -> ${resolved}`
+    )
   }
 })

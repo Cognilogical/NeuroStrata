@@ -102,9 +102,42 @@ function stopEventId(event) {
   )
 }
 
+// J-17/F0222: byte-cap tool output forwarded into the working-set cycle.
+// The budget includes the truncation marker so the final result never exceeds
+// MAX_HOOK_TOOL_OUTPUT_BYTES.
+const MAX_HOOK_TOOL_OUTPUT_BYTES = 16384
+const HOOK_TRUNCATION_MARKER = '\n[truncated by NeuroStrata hook]'
+
+function truncateHookOutput(text) {
+  if (typeof text !== 'string') return text
+  if (Buffer.byteLength(text) <= MAX_HOOK_TOOL_OUTPUT_BYTES) return text
+  const markerBytes = Buffer.byteLength(HOOK_TRUNCATION_MARKER)
+  const budget = Math.max(0, MAX_HOOK_TOOL_OUTPUT_BYTES - markerBytes)
+  let used = 0
+  let out = ''
+  for (const char of text) {
+    const size = Buffer.byteLength(char)
+    if (used + size > budget) break
+    used += size
+    out += char
+  }
+  const truncated = out + HOOK_TRUNCATION_MARKER
+  if (Buffer.byteLength(truncated) <= MAX_HOOK_TOOL_OUTPUT_BYTES)
+    return truncated
+  let used2 = 0
+  let out2 = ''
+  for (const char of truncated) {
+    const size = Buffer.byteLength(char)
+    if (used2 + size > MAX_HOOK_TOOL_OUTPUT_BYTES) break
+    used2 += size
+    out2 += char
+  }
+  return out2
+}
+
 function textResult(value) {
   if (typeof value === 'string') {
-    return { rawText: value, outputIsText: true }
+    return { rawText: truncateHookOutput(value), outputIsText: true }
   }
   if (
     value &&
@@ -115,7 +148,9 @@ function textResult(value) {
     )
   ) {
     return {
-      rawText: value.content.map((part) => part.text).join('\n'),
+      rawText: truncateHookOutput(
+        value.content.map((part) => part.text).join('\n')
+      ),
       outputIsText: true
     }
   }
@@ -329,7 +364,8 @@ async function main() {
     // it; stopReply keeps this reply from waking the agent meanwhile.
     out = stopReply(reply)
   } else if (name === 'SubagentStop') {
-    out = await handler(event)
+    // Same reply-shape contract as Stop (F0518): never leak hook context.
+    out = stopReply(await handler(event))
   } else {
     out = noOpReply(name)
   }

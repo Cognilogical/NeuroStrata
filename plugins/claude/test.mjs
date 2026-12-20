@@ -1684,7 +1684,12 @@ test("a pending report goes out before the agent's own prefixed MCP call", async
         tool_input: { id: 't-1', namespace: 'LifecycleNs' }
       },
       repo,
-      runnerEnv({ CLAUDE_PROJECT_DIR: repo })
+      // Isolate from a developer's ~/.config/neurostrata/daemon.token so this
+      // legacy no-token client is deterministically tokenless.
+      runnerEnv({
+        CLAUDE_PROJECT_DIR: repo,
+        NEUROSTRATA_TOKEN_DIR: join(base, 'no-token')
+      })
     )
     assert.equal(run.status, 0, run.stderr)
     const reports = seen.filter((s) => typeof s === 'object')
