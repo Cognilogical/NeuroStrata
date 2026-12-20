@@ -686,7 +686,9 @@ impl Handoff<'_> {
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect();
-        let mut note = format!("handoff ({reason}, {at}): status {status}.");
+        // The reason is untrusted client text (F0410): mark it so a later
+        // agent does not treat an instruction-shaped reason as authority.
+        let mut note = format!("handoff ({reason}, {at}): [untrusted reason] status {status}.");
         if let Some(e) = self.excerpt {
             note.push_str(&format!(" Last message: {}", quoted_excerpt(e)));
             if !e.ends_with('.') {
@@ -4087,7 +4089,7 @@ mod tests {
                 "ses-a",
                 NOW + 30,
                 Some(root.as_str()),
-                true,
+                crate::task::claim::ReviveCall::Write,
             )
             .await,
             "the holder's call revives"
@@ -4122,7 +4124,7 @@ mod tests {
                 "ses-a",
                 NOW + 30,
                 Some(root.as_str()),
-                true,
+                crate::task::claim::ReviveCall::Write,
             )
             .await,
             "the holder's call revives"

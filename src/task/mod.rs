@@ -328,14 +328,17 @@ async fn ruling_search_round(
             .await?
             .results)
     } else {
-        // This backend has no hybrid search: the fallback is vector-only,
-        // unlike the Ladybug path above.
+        // This backend has no hybrid search: the fallback is vector-only and
+        // does not apply the Ladybug hybrid/domain ranking path (F0453).
         store.search(namespace, vector, fetch, false, false).await
     }
 }
 
 /// The rows a ruling note may change: up to four times
-/// [`RULING_RELATED_LIMIT`] rows of the hybrid search on the (capped) note
+/// [`RULING_RELATED_LIMIT`] rows of the hybrid search on the (capped) note.
+/// F0453 contract: when hybrid search is unavailable, this falls back to a
+/// vector-only search (no hybrid/domain ranking), so related-row ordering may
+/// differ from the Ladybug hybrid path.
 /// that [`ruling_may_name`] accepts, in the search's own order, de-duplicated
 /// across widening rounds. The surplus lets the re-read backfill rows a
 /// candidate lost after the search. The search widens until it holds that
@@ -628,9 +631,9 @@ fn ruling_nudge(task_id: &str, note: Option<&str>, related: Option<&[RulingRelat
     );
     if !related.is_empty() {
         let named: Vec<String> = related.iter().map(ruling_preview).collect();
-        // Cite an owner only when the note names one: an attribution-free
-        // note ("skip the rerun") must not invent an owner to supersede.
-        let reason = if note.is_some_and(crate::task::intent::names_an_owner) {
+        // Cite an owner only when the ruling clause names one (F0443): an
+        // owner named in a different clause must not attribute this ruling.
+        let reason = if note.is_some_and(crate::task::intent::names_an_owner_for_ruling) {
             "the owner's reason"
         } else {
             "the reason"
@@ -7721,9 +7724,17 @@ pub async fn record_tool_receipt(
                         agent_id: None,
                     };
                     let own = resolve::active_task_for(&rows, &caller, is_active);
-                    if let Some(row) = own.filter(|r| resolve::renewal_due(r, &caller, now, true)) {
+                    if let Some(row) = own
+                        .filter(|r| resolve::renewal_due(r, &caller, now, claim::ReviveCall::Write))
+                    {
                         resolve::renew_seen_at(
-                            store, &ns, &row.id, session_id, now, worktree, true,
+                            store,
+                            &ns,
+                            &row.id,
+                            session_id,
+                            now,
+                            worktree,
+                            claim::ReviveCall::Write,
                         )
                         .await;
                     }
