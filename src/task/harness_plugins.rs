@@ -2578,11 +2578,23 @@ pub fn auto_install_detected_plugins(
             "active_harness": active,
             "detected_harnesses": detected,
             "installed_plugins": [],
+            "warnings": [],
         });
     }
     let base_dir = project_root.join(".NeuroStrata/plugins");
     let mut installed = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+
+    let note_write = |path: &Path, content: &str, label: &str, warnings: &mut Vec<String>| {
+        let needs_write = std::fs::read_to_string(path)
+            .map(|existing| existing != content)
+            .unwrap_or(true);
+        if needs_write {
+            if let Err(e) = std::fs::write(path, content) {
+                warnings.push(format!("{label} {}: {e}", path.display()));
+            }
+        }
+    };
 
     // Bundle the shared plugin-core once so every harness adapter's relative
     // `../../core/dist/index.js` import resolves on disk under
@@ -2590,19 +2602,27 @@ pub fn auto_install_detected_plugins(
     if !detected.is_empty() {
         let core_dir = base_dir.join("core");
         let core_dist = core_dir.join("dist");
-        if std::fs::create_dir_all(&core_dist).is_ok() {
-            let core_index = core_dist.join("index.js");
-            let core_pkg = core_dir.join("package.json");
-            let write_if_changed = |path: &Path, content: &str| {
-                let needs_write = std::fs::read_to_string(path)
-                    .map(|existing| existing != content)
-                    .unwrap_or(true);
-                if needs_write {
-                    let _ = std::fs::write(path, content);
-                }
-            };
-            write_if_changed(&core_index, CORE_INDEX_JS);
-            write_if_changed(&core_pkg, CORE_PKG_JSON);
+        match std::fs::create_dir_all(&core_dist) {
+            Ok(()) => {
+                let core_index = core_dist.join("index.js");
+                let core_pkg = core_dir.join("package.json");
+                note_write(
+                    &core_index,
+                    CORE_INDEX_JS,
+                    "write core bundle",
+                    &mut warnings,
+                );
+                note_write(
+                    &core_pkg,
+                    CORE_PKG_JSON,
+                    "write core package",
+                    &mut warnings,
+                );
+            }
+            Err(e) => warnings.push(format!(
+                "create core plugin dir {}: {e}",
+                core_dist.display()
+            )),
         }
     }
 
@@ -2612,32 +2632,34 @@ pub fn auto_install_detected_plugins(
         };
         let plugin_dir = base_dir.join(harness);
         let dist_dir = plugin_dir.join("dist");
-        if std::fs::create_dir_all(&dist_dir).is_err() {
+        if let Err(e) = std::fs::create_dir_all(&dist_dir) {
+            warnings.push(format!("create plugin dir {}: {e}", dist_dir.display()));
             continue;
         }
         let dist_index = dist_dir.join("index.js");
         let pkg_path = plugin_dir.join("package.json");
         let runner_path = plugin_dir.join("cli-hook.mjs");
 
-        let write_if_changed = |path: &Path, content: &str| {
-            let needs_write = std::fs::read_to_string(path)
-                .map(|existing| existing != content)
-                .unwrap_or(true);
-            if needs_write {
-                let _ = std::fs::write(path, content);
-            }
-        };
-
-        write_if_changed(&dist_index, index_js);
-        write_if_changed(&pkg_path, pkg_json);
-        write_if_changed(&runner_path, cli_hook_runner_for(harness));
+        note_write(&dist_index, index_js, "write harness bundle", &mut warnings);
+        note_write(&pkg_path, pkg_json, "write harness package", &mut warnings);
+        note_write(
+            &runner_path,
+            cli_hook_runner_for(harness),
+            "write harness runner",
+            &mut warnings,
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = std::fs::metadata(&runner_path) {
-                let mut perms = meta.permissions();
-                perms.set_mode(0o755);
-                let _ = std::fs::set_permissions(&runner_path, perms);
+            match std::fs::metadata(&runner_path) {
+                Ok(meta) => {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(0o755);
+                    if let Err(e) = std::fs::set_permissions(&runner_path, perms) {
+                        warnings.push(format!("set permissions {}: {e}", runner_path.display()));
+                    }
+                }
+                Err(e) => warnings.push(format!("stat runner {}: {e}", runner_path.display())),
             }
         }
 
@@ -2664,7 +2686,7 @@ pub fn auto_install_detected_plugins(
     }
 
     let (skills_installed, patched_agents) =
-        sync_skills_and_agent_rules(project_root, active, &detected);
+        sync_skills_and_agent_rules(project_root, active, &detected, &mut warnings);
 
     json!({
         "active_harness": active,
@@ -2680,11 +2702,12 @@ fn sync_skills_and_agent_rules(
     project_root: &Path,
     active: Option<&str>,
     detected: &[&str],
+    warnings: &mut Vec<String>,
 ) -> (Vec<String>, Vec<String>) {
     let mut skills_installed = Vec::new();
     let mut patched_agents = Vec::new();
 
-    let write_file_if_changed = |path: &Path, content: &str| -> bool {
+    let write_file_if_changed = |path: &Path, content: &str, warnings: &mut Vec<String>| -> bool {
         // Home-level skills are outside the checkout; anchor the symlink
         // check at their nearest parent so a repo-controlled link is still
         // refused while the user's own install can be refreshed (#381 F3).
@@ -2693,54 +2716,66 @@ fn sync_skills_and_agent_rules(
         } else {
             path.parent().unwrap_or(path)
         };
-        if refuse_symlink_components(base, path).is_err() {
+        if let Err(e) = refuse_symlink_components(base, path) {
+            warnings.push(format!("skip symlinked path {}: {e}", path.display()));
             return false;
         }
         if let Some(parent) = path.parent() {
-            if std::fs::create_dir_all(parent).is_err() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                warnings.push(format!("create skill/agent dir {}: {e}", parent.display()));
                 return false;
             }
         }
         let needs_write = std::fs::read_to_string(path)
             .map(|existing| existing != content)
             .unwrap_or(true);
-        !(needs_write && write_atomically(path, content).is_err())
+        if needs_write {
+            if let Err(e) = write_atomically(path, content) {
+                warnings.push(format!("write skill/agent file {}: {e}", path.display()));
+                return false;
+            }
+        }
+        true
     };
 
     // 1. Always scaffold project-local .agents/skills/neurostrata/SKILL.md and .agents/agents/NeuroStrata-Task.md
     let proj_skill = project_root.join(".agents/skills/neurostrata/SKILL.md");
-    if write_file_if_changed(&proj_skill, EMBEDDED_NEUROSTRATA_SKILL_MD) {
+    if write_file_if_changed(&proj_skill, EMBEDDED_NEUROSTRATA_SKILL_MD, warnings) {
         skills_installed.push(proj_skill.to_string_lossy().to_string());
     }
     let proj_task_agent = project_root.join(".agents/agents/NeuroStrata-Task.md");
-    let _ = write_file_if_changed(&proj_task_agent, EMBEDDED_NEUROSTRATA_TASK_AGENT_MD);
+    let _ = write_file_if_changed(
+        &proj_task_agent,
+        EMBEDDED_NEUROSTRATA_TASK_AGENT_MD,
+        warnings,
+    );
 
     // 2. Sync harness-specific skill & agent directories (project-level and machine-level)
     if active == Some("opencode") || opencode_in_project(project_root) {
         let oc_skill = project_root.join(".opencode/skills/neurostrata/SKILL.md");
-        if write_file_if_changed(&oc_skill, EMBEDDED_NEUROSTRATA_SKILL_MD) {
+        if write_file_if_changed(&oc_skill, EMBEDDED_NEUROSTRATA_SKILL_MD, warnings) {
             skills_installed.push(oc_skill.to_string_lossy().to_string());
         }
     }
     if active == Some("claude") || project_root.join(".claude").exists() {
         let cl_skill = project_root.join(".claude/skills/neurostrata/SKILL.md");
-        if write_file_if_changed(&cl_skill, EMBEDDED_NEUROSTRATA_SKILL_MD) {
+        if write_file_if_changed(&cl_skill, EMBEDDED_NEUROSTRATA_SKILL_MD, warnings) {
             skills_installed.push(cl_skill.to_string_lossy().to_string());
         }
         let cl_agent = project_root.join(".claude/agents/NeuroStrata-Task.md");
-        let _ = write_file_if_changed(&cl_agent, EMBEDDED_NEUROSTRATA_TASK_AGENT_MD);
+        let _ = write_file_if_changed(&cl_agent, EMBEDDED_NEUROSTRATA_TASK_AGENT_MD, warnings);
     }
 
     if let Some(home) = home_dir() {
         if detected.contains(&"opencode") && home.join(".config/opencode").exists() {
             let global_oc_skill = home.join(".config/opencode/skills/neurostrata/SKILL.md");
-            if write_file_if_changed(&global_oc_skill, EMBEDDED_NEUROSTRATA_SKILL_MD) {
+            if write_file_if_changed(&global_oc_skill, EMBEDDED_NEUROSTRATA_SKILL_MD, warnings) {
                 skills_installed.push(global_oc_skill.to_string_lossy().to_string());
             }
         }
         if detected.contains(&"claude") && home.join(".claude").exists() {
             let global_cl_skill = home.join(".claude/skills/neurostrata/SKILL.md");
-            if write_file_if_changed(&global_cl_skill, EMBEDDED_NEUROSTRATA_SKILL_MD) {
+            if write_file_if_changed(&global_cl_skill, EMBEDDED_NEUROSTRATA_SKILL_MD, warnings) {
                 skills_installed.push(global_cl_skill.to_string_lossy().to_string());
             }
         }
@@ -2803,10 +2838,15 @@ fn sync_skills_and_agent_rules(
                 None
             };
             if let Some(updated) = updated {
-                if refuse_symlink_components(&dir, &path).is_ok()
-                    && write_atomically(&path, &updated).is_ok()
-                {
-                    patched_agents.push(path.to_string_lossy().to_string());
+                if let Err(e) = refuse_symlink_components(&dir, &path) {
+                    warnings.push(format!("skip symlinked agent file {}: {e}", path.display()));
+                } else {
+                    match write_atomically(&path, &updated) {
+                        Ok(()) => patched_agents.push(path.to_string_lossy().to_string()),
+                        Err(e) => {
+                            warnings.push(format!("patch agent file {}: {e}", path.display()))
+                        }
+                    }
                 }
             }
         }
@@ -6303,6 +6343,7 @@ export default {};
     /// `handleHookEvent`. A failed event replies in its own shape: Stop gets
     /// `{}` with exit code 2 (a block for Claude Code), PreToolUse a deny (an
     /// unnamed event counts as one), and every other event `{}`.
+    #[allow(clippy::type_complexity)]
     #[test]
     fn installed_runner_replies_in_the_shape_of_the_event() {
         let ran = json!({ "ran": "handleHookEvent" });
@@ -7375,19 +7416,15 @@ export default {};
     #[test]
     fn codex_detected_in_home_wires_a_fresh_clone() {
         let _env = no_namespace_env();
-        let old_home = std::env::var_os("HOME");
+        let _home = crate::rebac::tests::HomeGuard::empty();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let home = tmp.path().join("home");
-        std::fs::create_dir_all(home.join(".codex")).unwrap();
-        std::env::set_var("HOME", &home);
+        std::fs::create_dir_all(_home.home().join(".codex")).unwrap();
+        assert_eq!(home_dir().as_deref(), Some(_home.home()));
+        _home.assert_isolated();
         let project = tmp.path().join("fresh-clone");
         std::fs::create_dir_all(&project).unwrap();
         let report =
             auto_install_detected_plugins(&project, ConfigNamespace::Set("TestProj"), None);
-        match old_home {
-            Some(h) => std::env::set_var("HOME", h),
-            None => std::env::remove_var("HOME"),
-        }
         assert!(project.join(".codex/hooks.json").exists(), "{report}");
         let codex = report["installed_plugins"]
             .as_array()

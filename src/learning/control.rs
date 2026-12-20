@@ -71,7 +71,7 @@ pub fn load_status(root: &Path) -> LearnStatus {
 
 /// Read the active manifest from `root/active_manifest.json` if present,
 /// logging (but not failing on) a manifest that exists yet cannot be parsed.
-fn load_manifest(root: &Path) -> ActiveManifest {
+pub(crate) fn load_manifest(root: &Path) -> ActiveManifest {
     let manifest_path = root.join(MANIFEST_FILE);
     if !manifest_path.exists() {
         return ActiveManifest::default();
