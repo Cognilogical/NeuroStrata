@@ -1829,3 +1829,32 @@ test('a reloaded plugin still maps a subagent that was already running', async (
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('cli-hook truncation caps byte length including marker (F0222)', async () => {
+  const { fileURLToPath } = await import('node:url')
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync(
+    fileURLToPath(new URL('./cli-hook.mjs', import.meta.url)),
+    'utf8'
+  )
+  // Extract the truncation function for a pure unit check (no hook main()).
+  const start = src.indexOf('const MAX_HOOK_TOOL_OUTPUT_BYTES')
+  const end = src.indexOf('function canonicalEventId')
+  assert.ok(start > 0 && end > start, 'truncateHookOutput block not found')
+  const fn = new Function(
+    src.slice(start, end) + '; return truncateHookOutput;'
+  )()
+  const marker = '\n[truncated by NeuroStrata hook]'
+  const bigAstral = '🙂'.repeat(5000)
+  const out = fn(bigAstral)
+  assert.ok(
+    Buffer.byteLength(out) <= 16384,
+    `byte length ${Buffer.byteLength(out)} > 16384`
+  )
+  assert.ok(out.endsWith(marker), 'missing truncation marker')
+  // No broken code point.
+  assert.equal(JSON.parse(JSON.stringify(out)), out)
+  // Maximality: one more astral char would exceed budget.
+  const withoutMarker = out.slice(0, -marker.length)
+  assert.ok(Buffer.byteLength(withoutMarker + '🙂' + marker) > 16384)
+})

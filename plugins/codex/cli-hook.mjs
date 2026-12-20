@@ -165,9 +165,40 @@ function stopEventId(event) {
   )
 }
 
+// J-17/F0222: byte-cap tool output forwarded into the working-set cycle.
+const MAX_HOOK_TOOL_OUTPUT_BYTES = 16384
+const HOOK_TRUNCATION_MARKER = '\n[truncated by NeuroStrata hook]'
+
+function truncateHookOutput(text) {
+  if (typeof text !== 'string') return text
+  if (Buffer.byteLength(text) <= MAX_HOOK_TOOL_OUTPUT_BYTES) return text
+  const markerBytes = Buffer.byteLength(HOOK_TRUNCATION_MARKER)
+  const budget = Math.max(0, MAX_HOOK_TOOL_OUTPUT_BYTES - markerBytes)
+  let used = 0
+  let out = ''
+  for (const char of text) {
+    const size = Buffer.byteLength(char)
+    if (used + size > budget) break
+    used += size
+    out += char
+  }
+  const truncated = out + HOOK_TRUNCATION_MARKER
+  if (Buffer.byteLength(truncated) <= MAX_HOOK_TOOL_OUTPUT_BYTES)
+    return truncated
+  let used2 = 0
+  let out2 = ''
+  for (const char of truncated) {
+    const size = Buffer.byteLength(char)
+    if (used2 + size > MAX_HOOK_TOOL_OUTPUT_BYTES) break
+    used2 += size
+    out2 += char
+  }
+  return out2
+}
+
 function textResult(value) {
   if (typeof value === 'string') {
-    return { rawText: value, outputIsText: true }
+    return { rawText: truncateHookOutput(value), outputIsText: true }
   }
   if (
     value &&
@@ -178,7 +209,9 @@ function textResult(value) {
     )
   ) {
     return {
-      rawText: value.content.map((part) => part.text).join('\n'),
+      rawText: truncateHookOutput(
+        value.content.map((part) => part.text).join('\n')
+      ),
       outputIsText: true
     }
   }
@@ -323,10 +356,13 @@ async function main() {
     out = await handler(event)
     const scope = workingSetScope(projectDir, event)
     if (scope) {
+      // Discarded Stop frame: preserve fingerprints so the next tool call
+      // still carries a pending rule (F0515).
       await mod.runWorkingSetTurnBoundary(
         scope,
         stopEventId(event),
-        asString(event.turn_id ?? event.turnId)
+        asString(event.turn_id ?? event.turnId),
+        true
       )
     }
   } else {
