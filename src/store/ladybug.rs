@@ -55517,7 +55517,9 @@ eurostrata\src\daemon.rs",
                     found
                 },
                 async {
-                    reached.notified().await;
+                    tokio::time::timeout(patient, reached.notified())
+                        .await
+                        .expect("the search never came to its first turn");
                     let held = store.hold_turn_for_tests().await;
                     go_on.notify_one();
                     // The search queues for its first turn, then the write.
@@ -55602,6 +55604,8 @@ eurostrata\src\daemon.rs",
             store
                 .write_with_deadline("linking", |conn| {
                     conn.query("MATCH (a:Memory {id: 'seed'}), (b:Memory {id: 'probe::1::src/a.rs'}) CREATE (a)-[:RELATES_TO]->(b)")?;
+                    // It would take the one place a limit of 1 leaves for links.
+                    conn.query("MATCH (m:Memory {id: 'linked'}) DETACH DELETE m")?;
                     Ok(())
                 })
                 .await
@@ -55616,7 +55620,7 @@ eurostrata\src\daemon.rs",
             let (found, _) =
                 request_with_a_write_behind_it(&store, named(), supersede_generation).await;
             let found = found.unwrap();
-            assert_eq!(found_ids(&found.results), ["seed", "linked"]);
+            assert_eq!(found_ids(&found.results), ["seed"]);
             assert!(found.incomplete);
         }
 
