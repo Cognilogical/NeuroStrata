@@ -352,9 +352,9 @@ tokio::task_local! {
     /// Tests only: a search run in this scope reports when its keyword part is
     /// done, then waits before it takes its first turn for the vector part.
     static SEARCH_PAUSE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
-    /// Tests only: how long reads in this scope wait for their turn, so that a
+    /// Tests only: how long reads and writes in this scope wait for their turn, so that a
     /// slow machine cannot turn a wait the test made into a refusal.
-    static READ_TURN_WAIT: std::time::Duration;
+    static TURN_WAIT: std::time::Duration;
 }
 
 /// Arguments for [`search_inner`], grouped so the shared routine stays within
@@ -1179,21 +1179,20 @@ async fn search_inner_with_prefilter(
                     !active.reaches(&row.id, &namespace, memory_type, metadata),
                 ]
             };
+            // Stubs name no stored row, so there is nothing to look up.
+            inferred_results.retain(|row| !row.payload.content.is_empty());
             let mut lost_ids: HashSet<String> = all_primaries_with_exact
                 .iter()
+                .chain(&inferred_results)
                 .map(|r| r.id.clone())
                 .collect();
             let all_primaries_with_exact =
                 recheck_rows(conn, &namespace, all_primaries_with_exact, rejections)?;
-            for row in &all_primaries_with_exact {
+            let inferred_results = recheck_rows(conn, &namespace, inferred_results, rejections)?;
+            for row in all_primaries_with_exact.iter().chain(&inferred_results) {
                 lost_ids.remove(&row.id);
             }
-            let mut lost_a_row = lost_a_hit || !lost_ids.is_empty();
-            // Stubs name no stored row, so there is nothing to look up.
-            inferred_results.retain(|row| !row.payload.content.is_empty());
-            let inferred_count = inferred_results.len();
-            let inferred_results = recheck_rows(conn, &namespace, inferred_results, rejections)?;
-            lost_a_row |= inferred_results.len() < inferred_count;
+            let lost_a_row = lost_a_hit || !lost_ids.is_empty();
 
             let primary_rank_by_id: std::collections::HashMap<String, usize> =
                 all_primaries_with_exact
@@ -9497,9 +9496,7 @@ impl LadybugStore {
         #[cfg(not(test))]
         let budget = READ_TURN_BUDGET;
         #[cfg(test)]
-        let budget = READ_TURN_WAIT
-            .try_with(|wait| *wait)
-            .unwrap_or(READ_TURN_BUDGET);
+        let budget = TURN_WAIT.try_with(|wait| *wait).unwrap_or(READ_TURN_BUDGET);
         self.read_with_turn_within("reading the database", budget, f)
     }
 
@@ -29235,6 +29232,10 @@ fn migration_write_budget() -> std::time::Duration {
 /// This is independent of the execution budget: a migration queued behind a
 /// stuck holder must fail promptly, not after the full migration budget.
 fn write_queue_wait_budget() -> std::time::Duration {
+    #[cfg(test)]
+    if let Ok(wait) = TURN_WAIT.try_with(|wait| *wait) {
+        return wait;
+    }
     let secs = std::env::var("NEUROSTRATA_WRITE_QUEUE_WAIT_MS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -55469,7 +55470,7 @@ eurostrata\src\daemon.rs",
         /// Runs a search with a write queued directly behind its first turn.
         /// The turn is handed out in arrival order, so a search that gives it
         /// up before expanding must let this write in first. The search waits as
-        /// long as that takes, unless the test set its own `READ_TURN_WAIT`.
+        /// long as that takes, unless the test set its own `TURN_WAIT`.
         async fn search_with_a_write_behind_it(
             store: &LadybugStore,
             limit: usize,
@@ -55498,22 +55499,19 @@ eurostrata\src\daemon.rs",
             request: SearchInnerRequest<'_>,
             write: impl Fn(&Connection) -> Result<()> + Clone + Send + 'static,
         ) -> (Result<DomainSearchOutcome>, Vec<&'static str>) {
-            let wait = READ_TURN_WAIT
-                .try_with(|wait| *wait)
-                .unwrap_or(Duration::from_secs(60));
+            let patient = Duration::from_secs(60);
+            let wait = TURN_WAIT.try_with(|wait| *wait).unwrap_or(patient);
             let held = store.hold_turn_for_tests().await;
             let finished = std::sync::Mutex::new(Vec::new());
             let (found, (), ()) = tokio::join!(
                 async {
-                    let found = READ_TURN_WAIT
-                        .scope(wait, search_inner(store, request))
-                        .await;
+                    let found = TURN_WAIT.scope(wait, search_inner(store, request)).await;
                     finished.lock().unwrap().push("search");
                     found
                 },
                 async {
-                    store
-                        .write_with_deadline("writing between", write)
+                    TURN_WAIT
+                        .scope(patient, store.write_with_deadline("writing between", write))
                         .await
                         .unwrap();
                     finished.lock().unwrap().push("write");
@@ -55577,6 +55575,32 @@ eurostrata\src\daemon.rs",
                 .await
                 .unwrap();
             let (found, _) = search_with_a_write_behind_it(&store, 2, supersede_generation).await;
+            let found = found.unwrap();
+            assert_eq!(found_ids(&found.results), ["seed", "linked"]);
+            assert!(found.incomplete);
+        }
+
+        /// A query that is a row's id brings that row in without ranking it.
+        #[tokio::test]
+        async fn a_superseded_row_the_query_names_does_not_come_back_through_a_link() {
+            let (_dir, store) = store_with_a_linked_row().await;
+            seed_generation_row(&store, "[-1.0, 0.0, 0.0, 0.0]").await;
+            store
+                .write_with_deadline("linking", |conn| {
+                    conn.query("MATCH (a:Memory {id: 'seed'}), (b:Memory {id: 'probe::1::src/a.rs'}) CREATE (a)-[:RELATES_TO]->(b)")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let named = || {
+                let mut request = probe_search(1);
+                request.query_text = Some("probe::1::src/a.rs".to_string());
+                request
+            };
+            let (found, _) = request_with_a_write_behind_it(&store, named(), |_| Ok(())).await;
+            assert!(found_ids(&found.unwrap().results).contains(&"probe::1::src/a.rs"));
+            let (found, _) =
+                request_with_a_write_behind_it(&store, named(), supersede_generation).await;
             let found = found.unwrap();
             assert_eq!(found_ids(&found.results), ["seed", "linked"]);
             assert!(found.incomplete);
@@ -55848,7 +55872,7 @@ eurostrata\src\daemon.rs",
                 std::thread::sleep(READ_TURN_BUDGET * 3);
                 Ok(())
             });
-            let (found, _) = READ_TURN_WAIT.scope(READ_TURN_BUDGET, refused).await;
+            let (found, _) = TURN_WAIT.scope(READ_TURN_BUDGET, refused).await;
             let err = found.expect_err("the graph was never read");
             assert!(is_store_busy_pre_dispatch(&err), "{err:?}");
             // The write runs after the first turn, so it can only refuse the second.
