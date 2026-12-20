@@ -17908,6 +17908,28 @@ describe('session start, end and compaction reports', () => {
     }
   })
 
+  it('a resume start reports its reason and replaces nothing (F0596)', async () => {
+    const d = await recordingDaemon()
+    const root = await project(d.endpoint)
+    try {
+      const env = { CLAUDE_PID: '700' }
+      await reportSessionStart({ session_id: 'ses-r1', source: 'startup' }, env)
+      // A resume continues the same session: the reason is reported as the
+      // harness named it, and it never pairs with a clear-style ending.
+      await reportSessionStart({ session_id: 'ses-r1', source: 'resume' }, env)
+      assert.equal(d.reports.length, 2)
+      assert.equal(d.reports[1].kind, 'start')
+      assert.equal(d.reports[1].reason, 'resume')
+      assert.equal(d.reports[1].replaces, undefined)
+      await reportSessionStart({ session_id: 'ses-r2', source: 'clear' }, env)
+      assert.equal(d.reports[2].reason, 'clear')
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('session start text lists the snapshot handoffs', () => {
     assert.equal(renderHandoffs([]), '')
     assert.equal(renderHandoffs(undefined), '')
