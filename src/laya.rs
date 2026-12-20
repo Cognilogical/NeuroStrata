@@ -20,10 +20,11 @@ pub const LAYA_PAIR_FEATURE_NAMES: [&str; 6] = [
     "structural_match",
 ];
 
-/// Minimal whitespace WordLevel tokenizer JSON. Bundles must ship an explicit
-/// tokenizer.json; absent/corrupt is fail-closed (no silent whitespace
-/// downgrade). This tokenizer makes whitespace tokenization an explicit,
-/// loadable contract for the linear/whitespace feature path.
+/// Minimal whitespace WordLevel tokenizer JSON. Non-stub bundles must ship an
+/// explicit tokenizer.json; a present-but-corrupt file is always fail-closed
+/// (no silent whitespace downgrade), while the shipped stub bundle may omit it.
+/// This tokenizer makes whitespace tokenization an explicit, loadable contract
+/// for the linear/whitespace feature path.
 pub fn minimal_whitespace_tokenizer_json() -> serde_json::Value {
     serde_json::json!({
         "version": "1.0",

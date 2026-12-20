@@ -478,10 +478,12 @@ fn parse_bundle_tokenizer(path: &Path, bytes: &[u8]) -> Result<Arc<Tokenizer>> {
 /// The tokenizer a bundle supplies for pair-feature computation.
 /// One loader feeds both scoring (`judge_duplicates`) and recording (the
 /// server's pair-feature capture through `JudgmentProvider`), so the two paths
-/// cannot disagree about how content is tokenized. A missing, unreadable, or
-/// corrupt file is an error (fail closed) — never an implicit whitespace
-/// fallback that would silently change feature extraction.
-fn load_bundle_tokenizer(root: &Path) -> Result<Arc<Tokenizer>> {
+/// cannot disagree about how content is tokenized. A present-but-unreadable,
+/// oversized, or corrupt file is an error (fail closed) — never an implicit
+/// whitespace fallback that would silently change feature extraction. An absent
+/// file is `None`: the shipped stub bundle predates the tokenizer and never
+/// gates, while `load` still refuses a missing tokenizer for a non-stub bundle.
+fn load_bundle_tokenizer(root: &Path) -> Result<Option<Arc<Tokenizer>>> {
     let path = root.join("tokenizer.json");
     let bytes = match std::fs::metadata(&path) {
         Ok(meta) => {
@@ -496,12 +498,7 @@ fn load_bundle_tokenizer(root: &Path) -> Result<Arc<Tokenizer>> {
             std::fs::read(&path)
                 .map_err(|e| anyhow!("Cannot read tokenizer.json at {}: {e}", path.display()))?
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(anyhow!(
-                "Bundle missing tokenizer.json at {}",
-                path.display()
-            ));
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             return Err(anyhow!(
                 "Cannot read tokenizer.json at {}: {e}",
@@ -509,7 +506,7 @@ fn load_bundle_tokenizer(root: &Path) -> Result<Arc<Tokenizer>> {
             ))
         }
     };
-    parse_bundle_tokenizer(&path, &bytes)
+    parse_bundle_tokenizer(&path, &bytes).map(Some)
 }
 
 /// Resolve the ONE identity a bundle manifest declares. Candidate identity
@@ -562,7 +559,8 @@ struct SwapJournal {
 /// `spawn_blocking` to avoid blocking the async runtime.
 pub struct LayaOnnxProvider {
     /// Bundle tokenizer, shared by scoring (`judge_duplicates`) and the
-    /// server's pair-feature recording so both agree on tokenization.
+    /// server's pair-feature recording so both agree on tokenization. `None`
+    /// only for the shipped stub bundle, which carries no tokenizer.
     tokenizer: Option<Arc<Tokenizer>>,
     /// ONNX Runtime inference semaphore, bounding concurrent CPU inference.
     inference_semaphore: Arc<Semaphore>,
@@ -612,7 +610,9 @@ impl LayaOnnxProvider {
             tracing::warn!(?e, "could not recover interrupted Laya bundle swap");
         }
         let canonical = std::fs::canonicalize(bundle_dir)?;
-        let tokenizer = Some(load_bundle_tokenizer(&canonical)?);
+        // Present-file errors (unreadable, oversized, corrupt) fail closed here;
+        // absence is judged below once the bundle is known to be stub or real.
+        let tokenizer = load_bundle_tokenizer(&canonical)?;
         let manifest_path = canonical.join("manifest.json");
         if !manifest_path.exists() {
             return Err(anyhow!("Bundle missing manifest.json"));
@@ -742,6 +742,15 @@ impl LayaOnnxProvider {
         let stub_manifest = is_stub_manifest(&manifest);
         let stub_bytes = is_stub_onnx_bytes(&model_bytes);
         let is_stub_model = stub_manifest || stub_bytes;
+        // A stub bundle may omit tokenizer.json (the shipped artifact is a
+        // structural stub that never gates). A real bundle must carry one:
+        // feature extraction would otherwise silently downgrade to whitespace.
+        if tokenizer.is_none() && !is_stub_model {
+            return Err(anyhow!(
+                "Bundle missing tokenizer.json at {}",
+                canonical.join("tokenizer.json").display()
+            ));
+        }
         let calibration_load = load_calibration_from_bytes(calibration_bytes.as_deref())?;
         let (mut calibration, calibration_temperature_explicit) = match calibration_load {
             Some(load) => (Some(load.cal), load.temperature_explicit),
@@ -1857,21 +1866,23 @@ fn unigram_token_set(
 ) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
     if let Some(tok) = tokenizer {
-        if let Ok(enc) = tok.encode(content, false) {
-            for t in enc.get_tokens() {
-                let n = normalize_token(
-                    t.trim_start_matches("##")
-                        .trim_start_matches('Ġ')
-                        .trim_start_matches('▁'),
-                );
-                if !n.is_empty() {
-                    out.insert(n);
-                }
-            }
-            if !out.is_empty() {
-                return out;
+        // A supplied bundle tokenizer is the sole tokenization authority: a
+        // failed or empty encoding yields no tokens, never a whitespace
+        // fallback that would disagree with the recorded feature vector.
+        let Ok(enc) = tok.encode(content, false) else {
+            return out;
+        };
+        for t in enc.get_tokens() {
+            let n = normalize_token(
+                t.trim_start_matches("##")
+                    .trim_start_matches('Ġ')
+                    .trim_start_matches('▁'),
+            );
+            if !n.is_empty() {
+                out.insert(n);
             }
         }
+        return out;
     }
     for w in content.split_whitespace() {
         let n = normalize_token(w);
@@ -3327,8 +3338,8 @@ mod tests {
             serde_json::to_string(&manifest).unwrap(),
         )
         .unwrap();
-        // A valid tokenizer is required (absent is fail-closed); tests that
-        // exercise tokenizer failure modes overwrite this file.
+        // A valid tokenizer is written by default; tests that exercise
+        // tokenizer failure modes overwrite or remove this file.
         write_wordlevel_tokenizer(dir);
     }
 
@@ -3860,6 +3871,85 @@ mod tests {
         );
     }
 
+    /// A supplied bundle tokenizer is the sole tokenization authority: its
+    /// tokens are used even when they differ from (or normalize away from)
+    /// whitespace words.
+    #[test]
+    fn bundle_tokenizer_is_authoritative_over_whitespace() {
+        let dir = std::env::temp_dir().join(format!("ns-laya-tok-auth-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_wordlevel_tokenizer(&dir);
+        let tok = Tokenizer::from_bytes(&std::fs::read(dir.join("tokenizer.json")).unwrap())
+            .expect("fixture tokenizer parses");
+        let set = unigram_token_set("alpha beta", Some(&tok));
+        assert!(
+            set.contains("alpha") && set.contains("unk"),
+            "known word and <unk> are the tokenizer's tokens, got {set:?}"
+        );
+        assert!(
+            !set.contains("beta"),
+            "unknown word must not reappear from whitespace fallback, got {set:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An encode failure with a supplied tokenizer yields no tokens instead of
+    /// silently switching to whitespace tokenization.
+    #[test]
+    fn bundle_tokenizer_encode_failure_yields_no_tokens() {
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null,
+            "decoder": null,
+            // No [UNK] in the vocabulary: encoding any word errors.
+            "model": {"type": "WordLevel", "vocab": {}, "unk_token": "<unk>"}
+        });
+        let tok = Tokenizer::from_bytes(&serde_json::to_vec(&tok_json).unwrap())
+            .expect("fixture tokenizer parses");
+        assert!(
+            tok.encode("alpha", false).is_err(),
+            "fixture must actually fail to encode"
+        );
+        let set = unigram_token_set("alpha beta", Some(&tok));
+        assert!(
+            set.is_empty(),
+            "encode failure must not fall back to whitespace, got {set:?}"
+        );
+        // The same content without a tokenizer still hashes whitespace words.
+        assert!(!unigram_token_set("alpha beta", None).is_empty());
+    }
+
+    /// Tokens that normalize away leave the set empty; they are not replaced
+    /// by whitespace words.
+    #[test]
+    fn bundle_tokenizer_empty_normalized_tokens_yield_no_tokens() {
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": {"type": "Replace", "pattern": {"String": "hello"}, "content": "!!!"},
+            "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null,
+            "decoder": null,
+            "model": {"type": "WordLevel", "vocab": {"!!!": 0}, "unk_token": "!!!"}
+        });
+        let tok = Tokenizer::from_bytes(&serde_json::to_vec(&tok_json).unwrap())
+            .expect("fixture tokenizer parses");
+        let enc = tok.encode("hello", false).expect("fixture encodes");
+        assert_eq!(enc.get_tokens(), ["!!!"]);
+        let set = unigram_token_set("hello", Some(&tok));
+        assert!(
+            set.is_empty(),
+            "tokens that normalize away must not fall back to whitespace, got {set:?}"
+        );
+    }
+
     /// The seam under test is the server's recording path: a configured
     /// `DeduplicationChecker` runs scoring and then exposes the active
     /// provider tokenizer through `checker.pair_feature_tokenizer()`. A
@@ -3942,6 +4032,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Fresh checkout has only the tracked bundle files (manifest, model,
+    /// registry); tokenizer.json is a local artifact. The shipped stub bundle
+    /// must still load, and it must stay tokenizer-less rather than inventing a
+    /// degenerate tokenizer.
+    #[tokio::test]
+    async fn shipped_stub_bundle_loads_without_tokenizer_on_fresh_checkout() {
+        let dir = std::env::temp_dir().join(format!("ns-laya-shipped-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/laya-bundle");
+        for name in ["manifest.json", "model.onnx", "registry.json"] {
+            std::fs::copy(src.join(name), dir.join(name)).unwrap();
+        }
+        assert!(
+            !dir.join("tokenizer.json").exists(),
+            "fixture must mirror a fresh checkout"
+        );
+        let p = LayaOnnxProvider::load(
+            &dir,
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            &LayaTrustAnchor::default(),
+        )
+        .expect("shipped stub bundle must load without a tokenizer");
+        assert!(p.is_stub_model());
+        assert!(p.pair_feature_tokenizer().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn load_rejects_corrupt_tokenizer_json() {
         let dir = std::env::temp_dir().join(format!("ns-laya-bad-tok-{}", uuid::Uuid::new_v4()));
@@ -3994,12 +4111,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn load_rejects_absent_tokenizer_json() {
+    async fn stub_bundle_loads_without_tokenizer_json() {
         let dir = std::env::temp_dir().join(format!("ns-laya-no-tok-{}", uuid::Uuid::new_v4()));
         test_bundle(
             &dir,
             serde_json::json!({"embedder_id": "laya", "model_version": "v1"}),
             b"stub",
+            None,
+        );
+        std::fs::remove_file(dir.join("tokenizer.json")).unwrap();
+        let p = LayaOnnxProvider::load(
+            &dir,
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            &fixture_anchor(&dir),
+        )
+        .expect("a stub bundle may omit tokenizer.json");
+        assert!(p.is_stub_model());
+        assert!(
+            p.pair_feature_tokenizer().is_none(),
+            "an absent tokenizer must stay absent, not be synthesized"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn nonstub_bundle_rejects_absent_tokenizer_json() {
+        let dir =
+            std::env::temp_dir().join(format!("ns-laya-no-tok-real-{}", uuid::Uuid::new_v4()));
+        let model = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        test_bundle(
+            &dir,
+            serde_json::json!({"embedder_id": "laya", "model_version": "v1"}),
+            &model,
             None,
         );
         std::fs::remove_file(dir.join("tokenizer.json")).unwrap();
@@ -4009,7 +4152,7 @@ mod tests {
             &fixture_anchor(&dir),
         )
         .err()
-        .expect("absent tokenizer.json must fail provider load");
+        .expect("absent tokenizer.json must fail a non-stub provider load");
         let msg = format!("{err}");
         assert!(
             msg.contains("tokenizer.json") && msg.to_lowercase().contains("missing"),
