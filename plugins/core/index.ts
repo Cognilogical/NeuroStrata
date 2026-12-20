@@ -7592,6 +7592,14 @@ export async function runWorkingSetToolCycle(input: {
   }
 }
 
+/** What a working-set cycle tells the injection gate about the frame it
+ *  decided on. */
+interface WorkingSetInjectionCycle {
+  changed: boolean
+  frame?: string
+  fingerprint?: string
+  goldenFingerprint?: string
+}
 /**
  * Decide what a hook appends for the working-set frame. Golden Rule text is
  * sent whole at session start and again only when the rule lines themselves
@@ -7608,12 +7616,7 @@ export async function runWorkingSetToolCycle(input: {
  */
 export async function workingSetInjection(
   scope: WorkingSetScope,
-  cycle: {
-    changed: boolean
-    frame?: string
-    fingerprint?: string
-    goldenFingerprint?: string
-  },
+  cycle: WorkingSetInjectionCycle,
   options?: { sessionStart?: boolean; subagent?: boolean }
 ): Promise<string> {
   try {
@@ -7642,12 +7645,7 @@ export async function workingSetInjection(
 
 async function workingSetInjectionInner(
   scope: WorkingSetScope,
-  cycle: {
-    changed: boolean
-    frame?: string
-    fingerprint?: string
-    goldenFingerprint?: string
-  },
+  cycle: WorkingSetInjectionCycle,
   options?: { sessionStart?: boolean; subagent?: boolean }
 ): Promise<string> {
   const active = wsScope(scope)

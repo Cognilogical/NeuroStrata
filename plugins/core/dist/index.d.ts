@@ -857,6 +857,14 @@ export declare function runWorkingSetToolCycle(input: {
     /** @deprecated Results are never shortened; always false. */
     dehydrated: false;
 }>;
+/** What a working-set cycle tells the injection gate about the frame it
+ *  decided on. */
+interface WorkingSetInjectionCycle {
+    changed: boolean;
+    frame?: string;
+    fingerprint?: string;
+    goldenFingerprint?: string;
+}
 /**
  * Decide what a hook appends for the working-set frame. Golden Rule text is
  * sent whole at session start and again only when the rule lines themselves
@@ -871,12 +879,7 @@ export declare function runWorkingSetToolCycle(input: {
  * It never throws: a Stop hook that fails blocks the turn end, so any error
  * falls back to the cycle's own frame, rules included.
  */
-export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
-    changed: boolean;
-    frame?: string;
-    fingerprint?: string;
-    goldenFingerprint?: string;
-}, options?: {
+export declare function workingSetInjection(scope: WorkingSetScope, cycle: WorkingSetInjectionCycle, options?: {
     sessionStart?: boolean;
     subagent?: boolean;
 }): Promise<string>;
