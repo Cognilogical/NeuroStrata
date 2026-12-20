@@ -29346,9 +29346,10 @@ mod valid_to_tests {
 }
 
 /// The expiry a row's metadata actually asserts at `now`: its `valid_to`, and
-/// `now` (or the earlier stored value) when a supersede or explicit-retirement
-/// marker proves the row retired even without one. A marker-only row must not
-/// stay live forever, and an unreadable `valid_to` is fail-closed at epoch 0 by
+/// `min(valid_to, now)` when a supersede or explicit-retirement marker proves
+/// the row retired with a `valid_to` present; a marker-only row with no
+/// `valid_to` reads as epoch 0. A marker-only row must not stay live forever,
+/// and an unreadable `valid_to` is fail-closed at epoch 0 by
 /// [`parse_valid_to_epoch`].
 ///
 /// Metadata-only by design: whether a row is published at all is generation

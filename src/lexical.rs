@@ -34,8 +34,9 @@ use serde_json::Value;
 /// values index as their epoch second, a present but unreadable value as 0
 /// (retired), and an absent/null value as no expiry. A row retired by a
 /// marker (`superseded_by`, `retired`, a tombstoned lifecycle) indexes as
-/// retired too, at `min(valid_to, now)`: the index must hide what every read
-/// surface hides, or a rebuild would resurrect a marker-only row. The write
+/// retired too, at `min(valid_to, now)` when a `valid_to` is present and at
+/// epoch 0 when it is absent: the index must hide what every read surface
+/// hides, or a rebuild would resurrect a marker-only row. The write
 /// path already hands the index an integer epoch (`lexical_doc`); the rebuild
 /// path passes raw stored metadata, and a raw `as_i64().unwrap_or(0)` read
 /// there dropped every future float/RFC 3339 expiry to epoch 0, filtering

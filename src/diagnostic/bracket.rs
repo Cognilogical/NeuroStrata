@@ -12,9 +12,9 @@
 //! The callers differ in one deliberate way, expressed as [`RowReadRetry`]:
 //! the precheck is fail-fast (its error blocks completion), while the doctor
 //! retries a transient row-read error inside the same bounded bracket so a
-//! single hiccup does not lose its target section. A snapshot error is never
-//! retried: it is a store-contract failure (corrupt stamp, unsupported
-//! store), not a transient read.
+//! single hiccup does not lose its target section. A snapshot error follows
+//! the same policy: FailFast returns it immediately as terminal, while Retry
+//! retries it within the bounded backoff before surfacing it.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -55,7 +55,8 @@ pub enum RowReadRetry {
 /// a row carries an `f32` score, so identity is matched by variant in tests.
 #[derive(Debug, Clone)]
 pub enum BracketFailure {
-    /// The active-generation snapshot itself failed. Never retried.
+    /// The active-generation snapshot failed terminally: FailFast returns the
+    /// first error, and Retry returns it once the bounded attempts are spent.
     Snapshot {
         error: String,
         attempts: usize,
