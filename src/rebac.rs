@@ -55,8 +55,9 @@ pub fn check(predicate: &str, user: &str, resource: &str) -> bool {
 ///    "anonymous": strict mode is fail-closed and overrides every other source,
 ///    the NEUROSTRATA_PRINCIPAL env var included (#707 P2-3).
 /// 2. NEUROSTRATA_PRINCIPAL env var, trimmed, non-empty => exact value.
-/// 3. Config.default_principal (from ~/.config/neurostrata/config.json), trimmed,
-///    non-empty => exact value (fail-soft on missing/invalid file).
+/// 3. The config file's `default_principal` (~/.config/neurostrata/config.json),
+///    trimmed, non-empty => exact value (fail-soft on missing/invalid file;
+///    re-read on every call so a config rewrite takes effect without restart).
 /// 4. "anonymous" when nothing is configured (no implicit admin bypass).
 ///
 /// Note: `src/rebac.rs` is compiled standalone into `tests/shacl_validation_test.rs` via `#[path = "../src/rebac.rs"]`,
@@ -95,22 +96,17 @@ pub fn current_authenticated_principal() -> String {
 }
 
 fn read_default_principal_from_config_json() -> Option<String> {
-    static DEFAULT_PRINCIPAL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    DEFAULT_PRINCIPAL
-        .get_or_init(|| {
-            let home = std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(std::path::PathBuf::from)?;
-            let path = home.join(".config").join("neurostrata").join("config.json");
-            let raw = std::fs::read_to_string(path).ok()?;
-            let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-            val.get("default_principal")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
-        .clone()
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)?;
+    let path = home.join(".config").join("neurostrata").join("config.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("default_principal")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// §5.3 — principal resolution; admin honors client claim, others ignored.
@@ -496,28 +492,68 @@ pub(crate) mod tests {
         }
     }
 
-    /// Isolates `HOME`/`USERPROFILE` so tests do not read the real user config.
+    /// Isolates `HOME`/`USERPROFILE` so tests never read the real user config.
+    /// Lock-free (F0019): callers hold `ENV_LOCK` when the test mutates other
+    /// environment variables; `HomeGuard` only owns the two home variables.
     pub(crate) struct HomeGuard {
         _dir: tempfile::TempDir,
-        prev_home: Option<String>,
-        prev_userprofile: Option<String>,
+        home: std::path::PathBuf,
+        real_home: Option<std::path::PathBuf>,
+        prev_home: Option<std::ffi::OsString>,
+        prev_userprofile: Option<std::ffi::OsString>,
     }
     impl HomeGuard {
         pub(crate) fn empty() -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
-            let prev_home = std::env::var("HOME").ok();
-            let prev_userprofile = std::env::var("USERPROFILE").ok();
-            std::env::set_var("HOME", dir.path());
-            std::env::set_var("USERPROFILE", dir.path());
-            Self {
+            let home = dir.path().to_path_buf();
+            let real_home = dirs::home_dir();
+            let prev_home = std::env::var_os("HOME");
+            let prev_userprofile = std::env::var_os("USERPROFILE");
+            std::env::set_var("HOME", &home);
+            std::env::set_var("USERPROFILE", &home);
+            let guard = Self {
                 _dir: dir,
+                home,
+                real_home,
                 prev_home,
                 prev_userprofile,
+            };
+            guard.assert_isolated();
+            guard
+        }
+        /// The isolated home path tests build their fixtures under.
+        pub(crate) fn home(&self) -> &std::path::Path {
+            &self.home
+        }
+        /// F0019: prove home resolution reads only the isolated directory, not
+        /// the developer's real `HOME`/`USERPROFILE`.
+        pub(crate) fn assert_isolated(&self) {
+            assert_eq!(
+                std::env::var_os("HOME").map(std::path::PathBuf::from),
+                Some(self.home.clone()),
+                "HOME must resolve to the isolated test home"
+            );
+            assert_eq!(
+                std::env::var_os("USERPROFILE").map(std::path::PathBuf::from),
+                Some(self.home.clone()),
+                "USERPROFILE must resolve to the isolated test home"
+            );
+            assert_eq!(
+                dirs::home_dir().as_deref(),
+                Some(self.home.as_path()),
+                "home resolution must not read the real user home"
+            );
+            if let Some(real) = &self.real_home {
+                assert_ne!(
+                    self.home.as_path(),
+                    real.as_path(),
+                    "the isolated home must differ from the real user home"
+                );
             }
         }
         pub(crate) fn with_default_principal(principal: &str) -> Self {
             let g = Self::empty();
-            let cfg_dir = g._dir.path().join(".config").join("neurostrata");
+            let cfg_dir = g.home.join(".config").join("neurostrata");
             std::fs::create_dir_all(&cfg_dir).expect("mkdir config");
             std::fs::write(
                 cfg_dir.join("config.json"),
@@ -540,6 +576,24 @@ pub(crate) mod tests {
                 std::env::remove_var("USERPROFILE");
             }
         }
+    }
+
+    /// F0035: a config rewrite mid-process must be observed without restart.
+    #[test]
+    fn config_principal_rewrite_is_observed_without_restart() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = HomeGuard::with_default_principal("first-principal");
+        let _p = EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
+        let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        assert_eq!(current_authenticated_principal(), "first-principal");
+        let cfg = home
+            .home()
+            .join(".config")
+            .join("neurostrata")
+            .join("config.json");
+        std::fs::write(&cfg, r#"{"default_principal":"second-principal"}"#).unwrap();
+        assert_eq!(current_authenticated_principal(), "second-principal");
+        home.assert_isolated();
     }
 
     // Called by the ENV_LOCK poison regression test in src/server.rs.
