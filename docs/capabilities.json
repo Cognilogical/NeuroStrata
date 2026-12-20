@@ -88,6 +88,55 @@
         "expected_failure": "ONTOLOGY_CATALOG_FIXTURE_MISSING"
       },
       "docs": ["CONTRIBUTING.md", "docs/capabilities/README.md"]
+    },
+    {
+      "id": "action-task-holder-guard",
+      "claim": "Applying a kinetic action that changes a claimed task's status through the production action handler refuses a non-holder or sessionless caller and accepts the task's holder session.",
+      "entrypoints": [
+        {
+          "kind": "rust_fn",
+          "file": "src/server.rs",
+          "symbol": "handle_action_with_auth"
+        },
+        {
+          "kind": "rust_fn",
+          "file": "src/rdf/action.rs",
+          "symbol": "stage_action"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/rdf/action.rs",
+          "symbol": "stage_action"
+        },
+        {
+          "kind": "rust_fn",
+          "file": "src/task/mod.rs",
+          "symbol": "stage_task_transition_at"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/task/claim.rs",
+          "symbol": "refuse_non_holder"
+        }
+      ],
+      "witness": {
+        "runner": "rust-bin",
+        "target": "neurostrata-mcp",
+        "test": "task::tests::an_action_changes_a_claimed_task_only_from_the_holder_session"
+      },
+      "persistence": null,
+      "mutation": {
+        "patch": "tests/capability-mutations/action-task-holder-guard.patch",
+        "expected_failure": "ACTION_TASK_HOLDER_GUARD_WITNESS"
+      },
+      "docs": [
+        "docs/features-api/subsystems/kinetic-actions.md",
+        "docs/features-api/mcp-and-http-api.md"
+      ]
     }
   ]
 }
