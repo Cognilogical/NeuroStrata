@@ -285,9 +285,19 @@ function ancestorsOf(dir) {
 function pathParts(rel) {
     return rel.split(/[\\/]/).filter((part) => part !== '' && part !== '.');
 }
-/** The nearest folder at or above `dir` holding `.git` (folder or file). */
+/** The nearest folder at or above `dir` holding a real `.git` (folder or file).
+ *  A linked or otherwise non-regular marker is not a checkout: the gitdir it
+ *  names would be read and trusted through an arbitrary path (P3-8). */
 function checkoutTop(dir) {
-    return ancestorsOf(dir).find((d) => existsSync(join(d, '.git'))) ?? null;
+    return (ancestorsOf(dir).find((d) => {
+        try {
+            const st = lstatSync(join(d, '.git'));
+            return !st.isSymbolicLink() && (st.isDirectory() || st.isFile());
+        }
+        catch {
+            return false;
+        }
+    }) ?? null);
 }
 /** `rel` against `base` unless it is already absolute. */
 function joinedGitPath(base, rel) {
@@ -519,23 +529,18 @@ function sameFolder(a, b) {
 }
 /**
  * Walk up from resolve(startDir) looking for `.git` (dir or file); return the
- * directory containing it. With no `.git` above (pass 2), the nearest folder
- * holding a valid project marker (`.NeuroStrata/config.json`), else the
+ * directory containing it. A symlinked or otherwise non-regular `.git` marker
+ * is ignored (same rule as `checkoutTop`) so a planted link cannot anchor the
+ * root to an arbitrary gitdir. With no `.git` above (pass 2), the nearest
+ * folder holding a valid project marker (`.NeuroStrata/config.json`), else the
  * nearest folder holding `.NeuroStrata` other than the home folder, else
  * resolve(startDir).
  */
 export function findProjectRoot(startDir = process.cwd(), home = homedir()) {
-    // Pass 1: walk up looking for `.git` first; a `.git` anchors the project root.
-    let current = resolve(startDir);
-    while (true) {
-        if (existsSync(join(current, '.git'))) {
-            return current;
-        }
-        const next = dirname(current);
-        if (next === current)
-            break;
-        current = next;
-    }
+    // Pass 1: walk up looking for `.git` first; a real `.git` anchors the root.
+    const gitTop = checkoutTop(resolve(startDir));
+    if (gitTop !== null)
+        return gitTop;
     // Pass 2: no `.git` anywhere in the ancestor chain.
     const chain = ancestorsOf(resolve(startDir));
     const marked = chain.find((dir) => markerAt(dir)?.valid === true);
@@ -656,21 +661,25 @@ export function readHarnessConfig(harness, projectDir, runnerDir) {
 /** How many SessionStart folders the Claude runner remembers. */
 const CLAUDE_SESSION_DIRS_KEEP = 20;
 /**
- * True only when `stateDir` is a real `.NeuroStrata` directly under `root`,
- * every step a real directory (no link/junction), and `sessionPath` is absent
- * or a real file. A repo-controlled link can point into another project, so
- * SessionStart must not read or write session state through one (#378 F8).
- */
-/**
  * A preflight `lstat` may miss an entry another writer is deleting right now.
  * Windows reports that delete-pending entry as `EPERM`, the same busy state
- * the lock protocol's opens see, so it is not a refusal: acquisition waits it
- * out and re-checks the path itself. Only a real miss or a lasting denial is
- * decided here.
+ * the lock protocol's opens see. For the lock and break markers the
+ * acquisition that follows waits it out; the session file itself is read once,
+ * so tolerating the busy state here only keeps a momentary delete from
+ * refusing the session -- its bounded read still decides a lasting denial.
+ * Only a real miss or a lasting denial is decided here (D-2).
  */
 function preflightMissIsExpected(err) {
     return errnoCode(err) === 'ENOENT' || lockEntryIsBusy(err);
 }
+/**
+ * True only when `stateDir` is a real `.NeuroStrata` directly under `root`,
+ * every step a real directory (no link/junction), and `sessionPath` is absent,
+ * a real file, or momentarily busy (a delete-pending entry, which only the
+ * lock protocol can wait out). A repo-controlled link can point into another
+ * project, so SessionStart must not read or write session state through one
+ * (#378 F8).
+ */
 function safeProjectStateDir(root, stateDir, sessionPath) {
     try {
         if (lstatSync(root).isSymbolicLink())
@@ -689,6 +698,7 @@ function safeProjectStateDir(root, stateDir, sessionPath) {
         if (realState !== join(realRoot, '.NeuroStrata'))
             return false;
         try {
+            sessionLockTestHooks.beforePreflightStat?.({ path: sessionPath });
             const st = lstatSync(sessionPath);
             if (st.isSymbolicLink() || !st.isFile())
                 return false;
@@ -702,6 +712,9 @@ function safeProjectStateDir(root, stateDir, sessionPath) {
         // read/rename/unlink, so refuse it before any acquisition starts.
         for (const suffix of ['.lock', '.lock.break']) {
             try {
+                sessionLockTestHooks.beforePreflightStat?.({
+                    path: `${sessionPath}${suffix}`
+                });
                 const st = lstatSync(`${sessionPath}${suffix}`);
                 if (st.isSymbolicLink() || !st.isFile())
                     return false;
@@ -807,8 +820,14 @@ function errnoCode(err) {
  * delete-pending entry as `EPERM` too, so the daemon's separate
  * `lock_entry_is_deleting` case has no plugin counterpart.
  */
+function isWindowsBusyError(err, windowsBusy) {
+    const code = errnoCode(err);
+    // Windows reports both a delete-pending entry (`EPERM`) and a reader that
+    // does not share delete access (`EBUSY`); every loop treats them alike.
+    return windowsBusy && (code === 'EPERM' || code === 'EBUSY');
+}
 function lockEntryIsBusy(err) {
-    return process.platform === 'win32' && errnoCode(err) === 'EPERM';
+    return isWindowsBusyError(err, process.platform === 'win32' || sessionLockTestHooks.windowsBusy === true);
 }
 function safeUnlink(path) {
     try {
@@ -985,6 +1004,17 @@ function sleepLockBackoff(deadline, attempt) {
         return;
     sleepSync(Math.min(sessionLockBackoff(attempt), deadline - now));
 }
+/**
+ * One bounded wait on a busy entry. `true` means another attempt is worth
+ * making; `false` means the deadline passed. Every busy loop shares it, so
+ * they all pace and time out a busy entry the same way (D-7).
+ */
+function waitOutBusy(deadline, attempt) {
+    if (sessionLockNow() >= deadline)
+        return false;
+    sleepLockBackoff(deadline, attempt);
+    return true;
+}
 function newSessionLockToken() {
     return `${process.pid}-${Date.now()}-${sessionLockSeq++}-${Math.random()
         .toString(36)
@@ -1068,52 +1098,81 @@ function writeLockPayload(path, token) {
  * Remove an entry only while it still has this token and is still a regular
  * file (not a symlink swapped in after the read). `true` also covers an
  * already-absent entry.
+ *
+ * `callerDeadline` composes with the release's own bounded wait: a caller with
+ * a shorter deadline is honored, never stretched to the full release wait
+ * (D-5).
  */
-function releaseSessionEntry(path, token) {
-    const deadline = sessionLockNow() + SESSION_LOCK_RELEASE_WAIT_MS;
-    for (let attempt = 0;; attempt++) {
+function releaseSessionEntry(path, token, callerDeadline) {
+    const started = sessionLockNow();
+    const deadline = Math.min(callerDeadline ?? Number.POSITIVE_INFINITY, started + SESSION_LOCK_RELEASE_WAIT_MS);
+    let attempt = 0;
+    const giveUpBusy = (key, what) => {
+        warnSessionFile(`${key}:${path}`, `could not ${what} ${path} (still busy after ${Math.round(sessionLockNow() - started)}ms)`);
+        return false;
+    };
+    while (true) {
         const entry = readLockEntry(path);
         if (entry.kind === 'missing')
             return true;
         if (entry.kind === 'busy') {
             // Windows reports an entry its last holder is deleting as EPERM until
             // that handle closes. Giving up here would orphan the lock (or break
-            // marker) for every later acquirer, so retry within a short deadline.
-            if (sessionLockNow() >= deadline) {
-                warnSessionFile(`unlock-busy:${path}`, `could not remove the session file lock ${path} (still busy after ${SESSION_LOCK_RELEASE_WAIT_MS}ms)`);
-                return false;
+            // marker) for every later acquirer, so retry within the deadline.
+            if (!waitOutBusy(deadline, attempt++)) {
+                return giveUpBusy('unlock-busy', 'remove the session file lock');
             }
-            sleepLockBackoff(deadline, attempt);
             continue;
         }
         if (entry.kind !== 'file' || entry.snapshot.token !== token)
             return false;
         let st;
         try {
+            sessionLockTestHooks.beforeReleaseStat?.({ path });
             st = lstatSync(path);
         }
         catch (err) {
             if (errnoCode(err) === 'ENOENT')
                 return true;
-            if (lockEntryIsBusy(err) && sessionLockNow() < deadline) {
-                sleepLockBackoff(deadline, attempt);
+            if (lockEntryIsBusy(err)) {
+                if (!waitOutBusy(deadline, attempt++)) {
+                    // D-6: this expiry warns like the read and unlink branches.
+                    return giveUpBusy('unlock-lstat-busy', 'inspect the session file lock');
+                }
                 continue;
             }
             return false;
         }
         if (st.isSymbolicLink() || !st.isFile())
             return false;
+        // The verify above and the unlink below are not one operation: pin the
+        // entry's identity once more immediately before removing it, so a
+        // swapped-in entry is refused instead of deleted (D-4).
+        sessionLockTestHooks.beforeReleaseRecheck?.({ path });
+        const pinned = readLockEntry(path);
+        if (pinned.kind === 'busy') {
+            if (!waitOutBusy(deadline, attempt++)) {
+                return giveUpBusy('unlock-busy', 'remove the session file lock');
+            }
+            continue;
+        }
+        if (pinned.kind !== 'file' ||
+            !sameLockIdentity(entry.snapshot, pinned.snapshot)) {
+            return false;
+        }
         try {
+            sessionLockTestHooks.beforeReleaseUnlink?.({ path });
             unlinkSync(path);
             return true;
         }
         catch (err) {
             if (errnoCode(err) === 'ENOENT')
                 return true;
-            const busy = lockEntryIsBusy(err) ||
-                (process.platform === 'win32' && errnoCode(err) === 'EBUSY');
-            if (busy && sessionLockNow() < deadline) {
-                sleepLockBackoff(deadline, attempt);
+            if (lockEntryIsBusy(err)) {
+                if (!waitOutBusy(deadline, attempt++)) {
+                    warnSessionFile(`unlock-error:${path}`, `could not remove the session file lock ${path} (${String(err?.message ?? err)})`);
+                    return false;
+                }
                 continue;
             }
             warnSessionFile(`unlock-error:${path}`, `could not remove the session file lock ${path} (${String(err?.message ?? err)})`);
@@ -1131,7 +1190,7 @@ function releaseSessionEntry(path, token) {
  * `breakStaleSessionLock`. Leaving it behind would make every later
  * acquisition wait out a marker no live breaker owns.
  */
-function recoverStaleBreak(breakPath, observed) {
+function recoverStaleBreak(breakPath, observed, deadline) {
     const entry = readLockEntry(breakPath);
     if (entry.kind !== 'file')
         return false;
@@ -1140,7 +1199,7 @@ function recoverStaleBreak(breakPath, observed) {
     if (!sameLockIdentity(observed, entry.snapshot))
         return false;
     if (entry.snapshot.token !== null) {
-        return releaseSessionEntry(breakPath, entry.snapshot.token);
+        return releaseSessionEntry(breakPath, entry.snapshot.token, deadline);
     }
     // No token to verify against: recheck that the marker is still stale and
     // still tokenless as the same identity just observed, so a concurrent
@@ -1199,7 +1258,7 @@ function postAcquireBarrier(lockPath, breakPath, token, own, deadline, wait) {
         }
         if (entry.kind === 'file') {
             if (snapshotIsStale(entry.snapshot, SESSION_LOCK_BREAK_TTL_MS) &&
-                recoverStaleBreak(breakPath, entry.snapshot)) {
+                recoverStaleBreak(breakPath, entry.snapshot, deadline)) {
                 continue;
             }
             wait();
@@ -1236,7 +1295,7 @@ function breakStaleSessionLock(lockPath, breakPath, observed, deadline) {
             return false;
         if (!snapshotIsStale(entry.snapshot, SESSION_LOCK_BREAK_TTL_MS))
             return false;
-        if (!recoverStaleBreak(breakPath, entry.snapshot))
+        if (!recoverStaleBreak(breakPath, entry.snapshot, deadline))
             return false;
         if (sessionLockNow() >= deadline)
             return false;
@@ -1272,7 +1331,7 @@ function breakStaleSessionLock(lockPath, breakPath, observed, deadline) {
         return true;
     }
     finally {
-        releaseSessionEntry(breakPath, token);
+        releaseSessionEntry(breakPath, token, deadline);
     }
 }
 function acquireSessionFileLock(sessionPath, timeoutMs = SESSION_LOCK_TIMEOUT_MS) {
@@ -1302,7 +1361,7 @@ function acquireSessionFileLock(sessionPath, timeoutMs = SESSION_LOCK_TIMEOUT_MS
         }
         if (breakEntry.kind === 'file') {
             if (snapshotIsStale(breakEntry.snapshot, SESSION_LOCK_BREAK_TTL_MS) &&
-                recoverStaleBreak(breakPath, breakEntry.snapshot)) {
+                recoverStaleBreak(breakPath, breakEntry.snapshot, deadline)) {
                 continue;
             }
             sleepLockBackoff(deadline, attempt);
@@ -1317,8 +1376,8 @@ function acquireSessionFileLock(sessionPath, timeoutMs = SESSION_LOCK_TIMEOUT_MS
             if (code === 'EINTR')
                 continue;
             if (lockEntryIsBusy(err)) {
-                sleepLockBackoff(deadline, attempt);
-                attempt++;
+                if (waitOutBusy(deadline, attempt))
+                    attempt++;
                 continue;
             }
             if (code !== 'EEXIST') {
@@ -1333,8 +1392,8 @@ function acquireSessionFileLock(sessionPath, timeoutMs = SESSION_LOCK_TIMEOUT_MS
             if (entry.kind === 'missing')
                 continue;
             if (entry.kind === 'busy') {
-                sleepLockBackoff(deadline, attempt);
-                attempt++;
+                if (waitOutBusy(deadline, attempt))
+                    attempt++;
                 continue;
             }
             if (snapshotIsStale(entry.snapshot, SESSION_LOCK_STALE_AGE_MS) &&
@@ -1348,7 +1407,7 @@ function acquireSessionFileLock(sessionPath, timeoutMs = SESSION_LOCK_TIMEOUT_MS
         const ownEntry = readLockEntry(lockPath);
         if (ownEntry.kind !== 'file' || ownEntry.snapshot.token !== token) {
             // Already gone or replaced; it is not ours, so release only on a match.
-            releaseSessionEntry(lockPath, token);
+            releaseSessionEntry(lockPath, token, deadline);
             continue;
         }
         const own = ownEntry.snapshot;
@@ -1385,8 +1444,16 @@ export const __sessionFileLockTest = {
     acquire(sessionPath, timeoutMs) {
         return acquireSessionFileLock(sessionPath, timeoutMs);
     },
-    release(handle) {
-        releaseSessionFileLock(handle);
+    release(handle, deadline) {
+        releaseSessionEntry(handle.lockPath, handle.token, deadline);
+    },
+    /** Rename over an existing file with the busy retry, for busy-class tests. */
+    renameReplacing(from, to) {
+        renameReplacing(from, to);
+    },
+    /** The busy predicate with the Windows state forced on or off. */
+    busyError(code, windowsBusy) {
+        return isWindowsBusyError(Object.assign(new Error(code), { code }), windowsBusy);
     },
     /** Recover a stale marker using its current snapshot, for gate tests. */
     recoverStaleBreak(breakPath) {
@@ -1668,17 +1735,16 @@ const RENAME_REPLACE_WAIT_MS = 500;
  */
 function renameReplacing(from, to) {
     const deadline = sessionLockNow() + RENAME_REPLACE_WAIT_MS;
-    for (let attempt = 0;; attempt++) {
+    let attempt = 0;
+    while (true) {
         try {
+            sessionLockTestHooks.beforeRenameReplace?.({ from, to });
             renameSync(from, to);
             return;
         }
         catch (err) {
-            const busy = lockEntryIsBusy(err) ||
-                (process.platform === 'win32' && errnoCode(err) === 'EBUSY');
-            if (!busy || sessionLockNow() >= deadline)
+            if (!lockEntryIsBusy(err) || !waitOutBusy(deadline, attempt++))
                 throw err;
-            sleepLockBackoff(deadline, attempt);
         }
     }
 }
@@ -1725,7 +1791,9 @@ const SESSION_SCOPED_TOOLS = [
 ];
 /**
  * The NeuroStrata tools that carry the harness session id: every task-scoped
- * call plus the graph-first lookups that credit the caller's task. The id is
+ * call (actions change task status too; scenarios take it for compatibility)
+ * plus the graph-first
+ * lookups that credit the caller's task. The id is
  * the host's own, never a caller-supplied label (#517, #433 point 2).
  */
 const SESSION_STAMPED_TOOLS = [
@@ -2990,13 +3058,20 @@ function wsCanonicalProjectRoot(projectRoot) {
     }
 }
 /**
- * The working set's project id: SHA-256 of the real root written with `/`,
- * trailing slashes removed (a drive root `C:\` hashes as `C:`).
+ * The working set's project id: SHA-256 of the real root written with `/`
+ * and trailing slashes removed -- except a lone `/`, which is already the
+ * whole root (a drive root `C:\` hashes as `C:`).
  */
-export function wsProjectId(projectRoot) {
+function wsProjectId(projectRoot) {
     const canonical = wsCanonicalProjectRoot(projectRoot);
     return canonical === null ? null : wsSha(canonical);
 }
+/** Internal seams for the working-set tests in `test.mjs`. */
+export const __workingSetTest = {
+    projectId(projectRoot) {
+        return wsProjectId(projectRoot);
+    }
+};
 function wsScope(value) {
     const rec = wsRecord(value);
     if (!rec)
@@ -7026,44 +7101,68 @@ function sessionMatches(recSession, recSessionToken, activeSessionId) {
     return false;
 }
 /**
- * Resolve the active task from the daemon (fail-soft). Caches activeTaskId,
- * activeSessionId and cachedTaskInjection.
+ * Resolve the active task from the daemon (fail-soft for task identity).
+ * Caches activeTaskId, activeSessionId and cachedTaskInjection. The
+ * promptInjectionState tells a caller that asked for the block whether it is
+ * safe to launch a subagent.
  */
 export async function resolveActiveTaskFromDaemon(namespace, preferredTaskId, 
 // false: the caller needs the active task id only. The daemon builds each
 // row's prompt block with a search per in-progress task, which outlasts the
 // request limit when many tasks are in progress; the pre-edit guard does not
 // read the block. Nothing is cached then, so a later subagent call asks again.
-withPromptInjection = true) {
+// Required, not defaulted: every caller states whether it wants the block,
+// so the type checker, not a textual count, enumerates them.
+withPromptInjection) {
+    // Only an explicit false is the lean listing. A caller that omits the flag
+    // at runtime (a dynamic or un-upgraded call site TypeScript cannot see)
+    // keeps the old default: the block is required, so a daemon that cannot
+    // supply it fails the launch closed.
+    const requiresBlock = withPromptInjection !== false;
     if (!mcpClient) {
         return {
             taskId: activeTaskId,
             sessionId: activeSessionId,
-            promptInjection: null
+            promptInjection: null,
+            promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
         };
     }
     const cacheInjection = (id, block) => {
-        if (withPromptInjection)
+        if (requiresBlock)
             cachedTaskInjection.set(id, block);
     };
     try {
         const text = await mcpClient.callTool('neurostrata_task_list', {
             namespace,
             status: 'in_progress',
-            ...(withPromptInjection ? {} : { include_prompt_injection: false })
+            // The daemon builds the block only when asked.
+            include_prompt_injection: requiresBlock
         });
-        let body = {};
+        let body;
         try {
             body = asRecord(JSON.parse(text));
         }
         catch {
-            body = {};
+            return {
+                taskId: activeTaskId,
+                sessionId: activeSessionId,
+                promptInjection: null,
+                promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
+            };
         }
         const tasks = Array.isArray(body.tasks)
             ? body.tasks
             : Array.isArray(body.items)
                 ? body.items
-                : [];
+                : null;
+        if (tasks === null) {
+            return {
+                taskId: activeTaskId,
+                sessionId: activeSessionId,
+                promptInjection: null,
+                promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
+            };
+        }
         const projectRoot = effectiveProjectRoot(config);
         let target = null;
         let targetRank = -1;
@@ -7139,26 +7238,63 @@ withPromptInjection = true) {
             if (preferredTaskId && !cachedTaskInjection.has(preferredTaskId)) {
                 cacheInjection(preferredTaskId, promptInjection);
             }
+            const effectiveInjection = preferredTaskId
+                ? (cachedTaskInjection.get(preferredTaskId) ?? promptInjection)
+                : promptInjection;
             return {
                 taskId: preferredTaskId ?? taskId ?? null,
                 sessionId: sessionId ?? activeSessionId,
-                promptInjection: preferredTaskId
-                    ? (cachedTaskInjection.get(preferredTaskId) ?? promptInjection)
-                    : promptInjection
+                promptInjection: effectiveInjection,
+                // A whitespace-only block is not available: the launch guard
+                // requires a non-empty trimmed block, so the state must agree.
+                promptInjectionState: requiresBlock
+                    ? effectiveInjection?.trim()
+                        ? 'available'
+                        : 'missing'
+                    : 'not_requested'
             };
         }
         if (preferredTaskId && !cachedTaskInjection.has(preferredTaskId)) {
             cacheInjection(preferredTaskId, null);
         }
+        return {
+            taskId: activeTaskId,
+            sessionId: activeSessionId,
+            promptInjection: null,
+            promptInjectionState: requiresBlock ? 'missing' : 'not_requested'
+        };
     }
     catch {
         // fail-soft: daemon unreachable or "Unknown tool"
+        return {
+            taskId: activeTaskId,
+            sessionId: activeSessionId,
+            promptInjection: null,
+            promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
+        };
     }
-    return {
-        taskId: activeTaskId,
-        sessionId: activeSessionId,
-        promptInjection: null
-    };
+}
+/**
+ * The daemon's Golden Rules block plus the governing memories of repo file
+ * paths named in the prompt. Shared by the fail-soft enrichment and the
+ * fail-closed launch guard so both carry the same context.
+ */
+async function collectSubagentExtraContext(prompt, namespace, injection) {
+    const extraLines = [];
+    if (injection)
+        extraLines.push(injection);
+    const files = extractRepoFilePaths(prompt).slice(0, 5);
+    const seenInPrompt = new Set();
+    for (const fp of files) {
+        try {
+            const snippets = await recallMemoriesForSubagentFile(namespace, fp, seenInPrompt);
+            extraLines.push(...snippets);
+        }
+        catch {
+            // prefetch failures never block subagent injection
+        }
+    }
+    return extraLines.join('\n');
 }
 /**
  * Prefetch governing memories for repo file paths mentioned in a subagent prompt and
@@ -7173,12 +7309,12 @@ export async function enrichAndInjectSubagentPrompt(target, namespace, taskId) {
     let effectiveTaskId = taskId ?? null;
     let injection = null;
     if (!effectiveTaskId) {
-        const resolved = await resolveActiveTaskFromDaemon(namespace);
+        const resolved = await resolveActiveTaskFromDaemon(namespace, null, true);
         effectiveTaskId = resolved.taskId;
         injection = resolved.promptInjection;
     }
     else if (!cachedTaskInjection.has(effectiveTaskId)) {
-        const resolved = await resolveActiveTaskFromDaemon(namespace, effectiveTaskId);
+        const resolved = await resolveActiveTaskFromDaemon(namespace, effectiveTaskId, true);
         injection =
             cachedTaskInjection.get(effectiveTaskId) ??
                 resolved.promptInjection ??
@@ -7191,21 +7327,102 @@ export async function enrichAndInjectSubagentPrompt(target, namespace, taskId) {
         agentId: resolveSubagentAgentId(target),
         codeMode: detectCodeMode(pluginCtx, config)
     };
-    const extraLines = [];
-    if (injection)
-        extraLines.push(injection);
-    const files = extractRepoFilePaths(target.prompt).slice(0, 5);
-    const seenInPrompt = new Set();
-    for (const fp of files) {
-        try {
-            const snippets = await recallMemoriesForSubagentFile(namespace, fp, seenInPrompt);
-            extraLines.push(...snippets);
+    return injectSubagentPrompt(target, namespace, effectiveTaskId, await collectSubagentExtraContext(target.prompt, namespace, injection), headerOptions);
+}
+export async function resolveSubagentPromptInjection(namespace, preferredTaskId) {
+    const resolved = await resolveActiveTaskFromDaemon(namespace, preferredTaskId ?? null, true);
+    if (resolved.promptInjection && resolved.promptInjection.trim()) {
+        return {
+            ok: true,
+            taskId: resolved.taskId,
+            injection: resolved.promptInjection
+        };
+    }
+    const task = resolved.taskId ? ` for task \`${resolved.taskId}\`` : '';
+    if (resolved.promptInjectionState === 'malformed') {
+        return {
+            ok: false,
+            reason: `neurostrata_task_list returned a malformed response${task}; refusing to launch a subagent without the Golden Rules`
+        };
+    }
+    if (resolved.promptInjectionState === 'unavailable') {
+        return {
+            ok: false,
+            reason: `neurostrata_task_list was unavailable${task}; refusing to launch a subagent without the Golden Rules`
+        };
+    }
+    return {
+        ok: false,
+        reason: `no subagent prompt injection (Golden Rules) is available${task}; refresh the task context before launching a subagent`
+    };
+}
+/**
+ * Every prompt-carrying object a subagent call may hand us: the call itself
+ * plus its nested `input`/`args` payloads, once each by identity. Shared by
+ * the PreToolUse reply and the execute.before hook so both paths inject and
+ * deny identically.
+ */
+function collectSubagentPromptTargets(value) {
+    const targets = [];
+    const seen = new Set();
+    const add = (candidate) => {
+        if (!candidate ||
+            typeof candidate !== 'object' ||
+            Array.isArray(candidate) ||
+            seen.has(candidate)) {
+            return;
         }
-        catch {
-            // prefetch failures never block subagent injection
+        seen.add(candidate);
+        targets.push(candidate);
+    };
+    add(value);
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+        const record = value;
+        add(record.input);
+        add(record.args);
+    }
+    return targets;
+}
+/**
+ * Inject the Golden Rules into every prompt target or refuse the launch. Used
+ * by every subagent launch path (core hooks and the harness shims), so a
+ * daemon error, a malformed listing or a missing block can never degrade into
+ * "allow with the generic header".
+ */
+export async function guardSubagentPromptInjection(targets, namespace, taskId) {
+    const promptTargets = targets.filter((target) => typeof target.prompt === 'string');
+    if (promptTargets.length === 0) {
+        return {
+            ok: false,
+            reason: 'the subagent call carries no prompt; the Golden Rules cannot be injected'
+        };
+    }
+    const unmarked = promptTargets.filter((target) => !target.prompt.includes(SUBAGENT_CONTEXT_MARKER));
+    // Validate the Golden Rules on every launch, even when every prompt is
+    // already marked: a spoofed or carried-over marker must not skip the daemon.
+    const resolved = await resolveSubagentPromptInjection(namespace, taskId);
+    if (!resolved.ok)
+        return resolved;
+    // A marker alone proves nothing: the current block itself must be in the
+    // prompt. A marker-only prompt (stale, carried over, or spoofed) denies
+    // the launch instead of passing on the strength of the heading.
+    for (const target of promptTargets) {
+        const prompt = target.prompt;
+        if (prompt.includes(SUBAGENT_CONTEXT_MARKER) &&
+            !prompt.includes(resolved.injection)) {
+            return {
+                ok: false,
+                reason: 'the prompt already carries the NeuroStrata subagent marker but not the current Golden Rules block; refresh the prompt before launching a subagent'
+            };
         }
     }
-    return injectSubagentPrompt(target, namespace, effectiveTaskId, extraLines.join('\n'), headerOptions);
+    for (const target of unmarked) {
+        injectSubagentPrompt(target, namespace, resolved.taskId, await collectSubagentExtraContext(target.prompt, namespace, resolved.injection), {
+            agentId: resolveSubagentAgentId(target),
+            codeMode: detectCodeMode(pluginCtx, config)
+        });
+    }
+    return { ok: true };
 }
 // ──────────────────────────────────────────────────────────────────────
 // Session / task tracking state
@@ -8442,37 +8659,22 @@ const executeBeforeHandler = async (input) => {
     if (MEMORY_MUTATION_TOOLS.has(toolName)) {
         cachedTaskInjection.clear();
     }
-    // Enhancement 1: resolve active task from daemon before subagent injection & mutating guard.
-    if (!activeTaskId && (isSubagentTool(toolName) || isMutatingTool(toolName))) {
+    // Enhancement 1: resolve active task from daemon before the mutating guard.
+    // A subagent launch resolves strictly in its own branch below: it needs the
+    // Golden Rules block, not just the task id.
+    if (!activeTaskId && isMutatingTool(toolName)) {
         try {
-            await resolveActiveTaskFromDaemon(config.namespace, null, isSubagentTool(toolName));
+            await resolveActiveTaskFromDaemon(config.namespace, null, false);
         }
         catch {
             // fail-soft
         }
     }
-    // Enhancement 2 & 3: subagent tool prompt enrichment.
+    // Enhancement 2 & 3: subagent tool prompt enrichment, fail closed.
     if (isSubagentTool(toolName)) {
-        const targets = [];
-        if (input?.input && typeof input.input === 'object') {
-            targets.push(input.input);
-        }
-        if (input?.args && typeof input.args === 'object') {
-            targets.push(input.args);
-        }
-        if (targets.length === 0 && input && typeof input === 'object') {
-            targets.push(input);
-        }
-        for (const target of targets) {
-            try {
-                await enrichAndInjectSubagentPrompt(target, config.namespace, activeTaskId);
-            }
-            catch {
-                injectSubagentPrompt(target, config.namespace, activeTaskId, undefined, {
-                    agentId: resolveSubagentAgentId(target),
-                    codeMode: detectCodeMode(pluginCtx, config)
-                });
-            }
+        const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, activeTaskId);
+        if (!injection.ok) {
+            throw new Error(`Subagent launch blocked: ${injection.reason}`);
         }
     }
     // Bug 5: file-touch recall, for every file the call touches.
@@ -8788,9 +8990,20 @@ export async function handleHookEvent(event) {
                 cachedTaskInjection.clear();
             }
         }
-        // Subagent tools: enrich & inject subagent prompt, return allow + updatedInput.
+        // Subagent tools: inject the Golden Rules or deny the launch. A daemon
+        // error, a malformed listing or a missing block never becomes an allow
+        // with the generic header.
         if (isSubagentTool(toolNameRaw)) {
-            await enrichAndInjectSubagentPrompt(toolInput, config.namespace, activeTaskId);
+            const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, activeTaskId);
+            if (!injection.ok) {
+                return {
+                    hookSpecificOutput: {
+                        hookEventName: 'PreToolUse',
+                        permissionDecision: 'deny',
+                        permissionDecisionReason: `Subagent launch blocked: ${injection.reason}`
+                    }
+                };
+            }
             // Codex rejects `continue` on PreToolUse replies; the allow decision
             // alone is the contract. `continue` stays on Stop replies below.
             return {
@@ -9610,6 +9823,22 @@ function createOpenClawShim() {
         mkdir: 'mkdir'
     };
     const OPENCLAW_SHELL_TOOLS = ['terminal', 'bash', 'shell', 'command'];
+    // Harness-prefixed spellings of a subagent tool: `functions.Task` (OpenAI
+    // function namespace), `mcp__<server>__Task` (MCP) and `openclaw_Task`
+    // (runner prefix). Only these namespaces normalize: a plain tool such as
+    // `my_task` must not be mistaken for a subagent launch.
+    const OPENCLAW_TOOL_NAMESPACES = new Set(['functions', 'mcp', 'openclaw']);
+    function normalizeOpenClawToolName(name) {
+        if (isSubagentTool(name))
+            return name;
+        const parts = name.split(/[.:_]+/).filter(Boolean);
+        if (parts.length < 2)
+            return name;
+        const bare = parts[parts.length - 1];
+        return OPENCLAW_TOOL_NAMESPACES.has(parts[0]) && isSubagentTool(bare)
+            ? bare
+            : name;
+    }
     function guardToHookResponse(guard) {
         if (guard.verdict === 'reject') {
             return {
@@ -9641,7 +9870,7 @@ function createOpenClawShim() {
         const hookEventName = asString(event.hook_event_name) ??
             asString(event.eventName) ??
             'PreToolUse';
-        const toolName = asString(event.tool_name) ?? asString(event.toolName) ?? '';
+        const toolName = normalizeOpenClawToolName(asString(event.tool_name) ?? asString(event.toolName) ?? '');
         const rawInput = event.tool_input ?? event.input ?? event.args ?? {};
         const toolInput = asRecord(rawInput);
         if (hookEventName !== 'PreToolUse') {
@@ -9654,6 +9883,31 @@ function createOpenClawShim() {
                 }
             }
             return { continue: true };
+        }
+        if (isSubagentTool(toolName)) {
+            const targets = [toolInput];
+            for (const key of ['input', 'args']) {
+                const nested = asRecord(toolInput[key]);
+                if (Object.keys(nested).length > 0)
+                    targets.push(nested);
+            }
+            const injection = await guardSubagentPromptInjection(targets, config.namespace, activeTaskId);
+            if (!injection.ok) {
+                return {
+                    hookSpecificOutput: {
+                        hookEventName: 'PreToolUse',
+                        permissionDecision: 'deny',
+                        permissionDecisionReason: `Subagent launch blocked: ${injection.reason}`
+                    }
+                };
+            }
+            return {
+                hookSpecificOutput: {
+                    hookEventName: 'PreToolUse',
+                    permissionDecision: 'allow',
+                    updatedInput: toolInput
+                }
+            };
         }
         const fileOpType = OPENCLAW_FILE_OP_TOOLS[toolName];
         const hookOpts = {

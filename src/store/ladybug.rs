@@ -1373,20 +1373,20 @@ async fn search_inner_with_prefilter(
                 }));
                 let mut candidate_rows =
                     rows_by_id(conn, Some(&namespace), result_ids.iter().map(String::as_str))?;
+                let reaches = |active: &ActiveGenerations, id: &str, payload: &MemoryPayload| {
+                    active.reaches(id, &namespace, &payload.memory_type, &payload.metadata)
+                };
                 candidate_rows.retain(|id, payload| {
+                    let ranked = vec_rank_by_id.contains_key(id) || lex_rank_by_id.contains_key(id);
                     !primary_set.contains(id.as_str())
                         // A row dropped above does not come back through a link.
                         && !lost_ids.contains(id)
                         && !row_filter.excludes(payload, now)
-                        // Nor does one this search ranked whose generation was
-                        // superseded since: it would keep its rank.
-                        && (!(vec_rank_by_id.contains_key(id) || lex_rank_by_id.contains_key(id))
-                            || active.reaches(
-                                id,
-                                &namespace,
-                                &payload.memory_type,
-                                &payload.metadata,
-                            ))
+                        // Nor does one whose generation was superseded between
+                        // the turns, or one this search ranked: it would keep its
+                        // rank. Links do lead to rows superseded before that.
+                        && (reaches(&active, id, payload)
+                            || !(ranked || reaches(&picked_active, id, payload)))
                 });
                 // A retired node in the middle of a path invalidates only that path.
                 let live_via: std::collections::HashSet<String> =
@@ -3239,14 +3239,16 @@ fn cap_lock_path_for(local_path: &std::path::Path) -> std::path::PathBuf {
     canonical_store_path(local_path).with_extension("store-cap.lock")
 }
 
-/// The cap-lock deadline. `Instant` arithmetic panics on overflow for extreme
-/// budgets (e.g. a huge `NEUROSTRATA_WRITE_TIMEOUT_SECS`), so an unrepresentable
-/// deadline is treated as effectively unbounded (one day) rather than as
-/// already expired.
+/// The deadline a caller anchored for a cap-lock wait. `Instant` arithmetic
+/// panics on overflow for extreme budgets (e.g. a huge
+/// `NEUROSTRATA_WRITE_TIMEOUT_SECS`), so a requested wait too large for
+/// `Instant` saturates at [`MAX_CAP_LOCK_WAIT`] -- the same one-year ceiling the
+/// write budget is read with -- rather than silently shrinking to a day that
+/// the caller never asked for (P3-4).
 fn compute_cap_lock_deadline(timeout: std::time::Duration) -> std::time::Instant {
     let now = std::time::Instant::now();
-    now.checked_add(timeout)
-        .unwrap_or_else(|| now + std::time::Duration::from_secs(86_400))
+    now.checked_add(timeout.min(MAX_CAP_LOCK_WAIT))
+        .unwrap_or_else(|| now + MAX_CAP_LOCK_WAIT)
 }
 
 /// Whether a lock error is contention (someone else holds the lock) rather
@@ -10556,13 +10558,27 @@ fn active_generations_checked(
     let mut gens = std::collections::HashSet::new();
     for row in conn.query(&query)? {
         let row = row.row_result()?;
-        if let Ok(g) = format!("{}", row[0]).parse::<i64>() {
-            if g > 0 {
-                gens.insert(g as u64);
-            }
+        let generation = active_generation_pointer_of(&row[0], namespace)?;
+        if generation > 0 {
+            gens.insert(generation);
         }
     }
     Ok(gens)
+}
+
+/// One active-generation pointer. The query already filters `> 0`, so a
+/// non-numeric value is corruption, not an absent pointer: skipping it would
+/// hide a generation and make its rows look superseded. Zero means "no active
+/// pointer" and is the only non-positive value accepted.
+fn active_generation_pointer_of(value: &lbug::Value, namespace: &str) -> Result<u64> {
+    let raw = format!("{value}");
+    match raw.parse::<i64>() {
+        Ok(generation) if generation > 0 => Ok(generation as u64),
+        Ok(_) => Ok(0),
+        Err(_) => anyhow::bail!(
+            "active_generations_checked: unreadable active_generation in namespace '{namespace}': {value:?}"
+        ),
+    }
 }
 
 /// Parse one snapshot generation, failing closed on anything that is not a
@@ -10764,14 +10780,31 @@ fn clear_abandoned_staging(conn: &Connection, namespace: &str, now: i64) -> Resu
 /// rows per namespace (e.g. `source_key = "docs" -> 3`, `source_key = "dirA" ->
 /// 5`); a `doc_section` row must match *its* source's active generation, not
 /// just any active generation in the namespace.
+///
+/// A failed read warns and counts as no pointers: a partial set would let
+/// generation filters hide current rows or expose superseded ones. A caller
+/// that keeps the answer uses [`checked_generations_by_source_of`].
 pub(crate) fn active_generations_by_source_of(
     conn: &Connection,
     namespace: &str,
-) -> (
+) -> GenerationsBySource {
+    checked_generations_by_source_of(conn, namespace).unwrap_or_else(|e| {
+        tracing::warn!("active_generations_by_source_of query failed: {e}");
+        GenerationsBySource::default()
+    })
+}
+
+type GenerationsBySource = (
     HashMap<String, i64>,
     std::collections::HashSet<i64>,
     Option<i64>,
-) {
+);
+
+/// [`active_generations_by_source_of`], with a failed read reported as such.
+fn checked_generations_by_source_of(
+    conn: &Connection,
+    namespace: &str,
+) -> Result<GenerationsBySource> {
     let query = format!(
         "MATCH (g:IngestGeneration) WHERE g.namespace = '{}' AND g.active_generation > 0 RETURN g.source_key, g.active_generation",
         escape_ladybug_string(namespace)
@@ -10779,37 +10812,20 @@ pub(crate) fn active_generations_by_source_of(
     let mut by_source = HashMap::new();
     let mut active_set = std::collections::HashSet::new();
     let mut max_non_doc: Option<i64> = None;
-    match conn.query(&query) {
-        Ok(rows) => {
-            for row in rows {
-                let row = match row.row_result() {
-                    Ok(row) => row,
-                    Err(e) => {
-                        // A row that fails to materialize reports the same empty
-                        // state as a failed query: a partial pointer set would
-                        // let generation filters hide current rows or expose
-                        // superseded ones.
-                        tracing::warn!("active_generations_by_source_of query failed: {e}");
-                        return (HashMap::new(), std::collections::HashSet::new(), None);
-                    }
-                };
-                let source_key = format!("{}", row[0]);
-                let gen = match format!("{}", row[1]).parse::<i64>() {
-                    Ok(g) if g > 0 => g,
-                    _ => continue,
-                };
-                by_source.insert(source_key.clone(), gen);
-                active_set.insert(gen);
-                if source_key != "docs" {
-                    max_non_doc = Some(max_non_doc.unwrap_or(0).max(gen));
-                }
-            }
-        }
-        Err(e) => {
-            tracing::warn!("active_generations_by_source_of query failed: {e}");
+    for row in conn.query(&query)? {
+        let row = row.row_result()?;
+        let source_key = format!("{}", row[0]);
+        let gen = match format!("{}", row[1]).parse::<i64>() {
+            Ok(g) if g > 0 => g,
+            _ => continue,
+        };
+        by_source.insert(source_key.clone(), gen);
+        active_set.insert(gen);
+        if source_key != "docs" {
+            max_non_doc = Some(max_non_doc.unwrap_or(0).max(gen));
         }
     }
-    (by_source, active_set, max_non_doc)
+    Ok((by_source, active_set, max_non_doc))
 }
 
 /// Row filter for generation-scoped reads (`search_inner`, `list`, SPARQL
@@ -10907,8 +10923,16 @@ pub(crate) struct ActiveGenerations {
 
 impl ActiveGenerations {
     pub(crate) fn read(conn: &Connection, namespace: &str) -> Self {
-        let (by_source, active_set, max_code_gen) =
-            active_generations_by_source_of(conn, namespace);
+        Self::of(active_generations_by_source_of(conn, namespace))
+    }
+
+    /// For a caller that keeps what it filters with the answer, as an index
+    /// load does: a failed read is an error, not "no pointers".
+    fn read_checked(conn: &Connection, namespace: &str) -> Result<Self> {
+        checked_generations_by_source_of(conn, namespace).map(Self::of)
+    }
+
+    fn of((by_source, active_set, max_code_gen): GenerationsBySource) -> Self {
         Self {
             by_source,
             active_set,
@@ -13546,7 +13570,7 @@ impl LadybugStore {
                     );
                     let rows = conn.query(&query)?;
                     // #149: load only rows the active pointers still reach.
-                    let active = ActiveGenerations::read(conn, &namespace_owned);
+                    let active = ActiveGenerations::read_checked(conn, &namespace_owned)?;
                     let mut docs = Vec::new();
                     for row in rows {
                         let row = row.row_result()?;
@@ -13590,6 +13614,8 @@ impl LadybugStore {
                     // Invalidated mid-load: fetch the active view again.
                     continue;
                 }
+                // Another search may have loaded the namespace meanwhile: rows
+                // it holds already cost nothing here.
                 for doc in docs {
                     index.add(doc);
                 }
@@ -20204,8 +20230,13 @@ impl LadybugStore {
             // through the same alias the write path uses.
             self.resolve_legacy_alias(namespace, id).await
         };
-        let alias_error = aliased.as_ref().err().map(|error| format!("{error:#}"));
-        let aliased = aliased.ok().flatten();
+        // The error is kept whole, never flattened to a string: a read that
+        // cannot consult the alias table must report the original chain, and a
+        // direct hit that answers anyway must say the lookup failed.
+        let (aliased, alias_error) = match aliased {
+            Ok(aliased) => (aliased, None),
+            Err(error) => (None, Some(error)),
+        };
         let namespace = namespace.to_string();
         let id = id.to_string();
         let mut candidates = vec![id.clone()];
@@ -20216,12 +20247,19 @@ impl LadybugStore {
         }
         self.with_conn(move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
-            for candidate in candidates {
+            for (index, candidate) in candidates.into_iter().enumerate() {
                 let safe_id = escape_ladybug_string(&candidate);
                 let query = format!("MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id = '{}' RETURN m.embedding, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata", safe_ns, safe_id);
                 let mut result = conn.query(&query)?;
                 let Some(row) = result.next().map(|r| r.row_result()).transpose()? else { continue };
-                let vec = vector_from_value(&row[0]);
+                if index == 0 {
+                    if let Some(error) = &alias_error {
+                        tracing::warn!(
+                            "legacy alias lookup failed during read; the direct row answered: {error:#}"
+                        );
+                    }
+                }
+                let vec = vector_from_value(&row[0])?;
                 let content: String = format!("{}", row[1]);
                 let uid: String = format!("{}", row[2]);
                 let memory_type: String = format!("{}", row[3]);
@@ -20252,11 +20290,10 @@ impl LadybugStore {
                 )));
             }
             // A failed alias lookup is only forgiven when the direct row was
-            // found above: turning it into a read miss would be silent.
+            // found above: turning it into a read miss would be silent. The
+            // original error (with its source chain) is what the caller gets.
             match alias_error {
-                Some(error) => Err(anyhow::anyhow!(
-                    "legacy alias lookup failed during read: {error}"
-                )),
+                Some(error) => Err(error.context("legacy alias lookup failed during read")),
                 None => Ok(None),
             }
         })
@@ -20266,18 +20303,22 @@ impl LadybugStore {
 
 /// Read a stored embedding cell into a plain vector. The column is `FLOAT[N]`
 /// -- an ARRAY -- but older readers saw a LIST, so both shapes are accepted.
-fn vector_from_value(value: &lbug::Value) -> Vec<f32> {
+/// A non-numeric cell is corruption, not a shorter vector: it is refused
+/// rather than silently dropped.
+fn vector_from_value(value: &lbug::Value) -> Result<Vec<f32>> {
     let mut vector: Vec<f32> = Vec::new();
     if let lbug::Value::Array(_, values) | lbug::Value::List(_, values) = value {
         for value in values {
             match value {
                 lbug::Value::Float(f) => vector.push(*f),
                 lbug::Value::Double(d) => vector.push(*d as f32),
-                _ => {}
+                other => anyhow::bail!(
+                    "corrupt embedding cell: expected FLOAT or DOUBLE, found {other:?}"
+                ),
             }
         }
     }
-    vector
+    Ok(vector)
 }
 
 /// Recheck a legacy-shaped address inside the write turn. The owner check can
@@ -21894,6 +21935,7 @@ impl VectorStore for LadybugStore {
                     Some(row) => row
                         .first()
                         .map(vector_from_value)
+                        .transpose()?
                         .is_some_and(|vector| vector.iter().any(|value| *value != 0.0)),
                     None => false,
                 }
@@ -29248,6 +29290,17 @@ fn write_turn_budget() -> std::time::Duration {
     write_timeout()
 }
 
+/// The most a write budget may be: one year. Named once because the
+/// environment budget is clamped to it and an unrepresentable `Instant`
+/// deadline saturates to it, so both ends agree instead of one silently
+/// shrinking to a day (P3-4).
+const MAX_WRITE_BUDGET_SECS: u64 = 86_400 * 365;
+
+/// [`MAX_WRITE_BUDGET_SECS`] as a duration: the ceiling a cap-lock deadline
+/// saturates at when the requested wait is not representable.
+const MAX_CAP_LOCK_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(MAX_WRITE_BUDGET_SECS);
+
 /// How long a write may wait before the caller is told the database is busy.
 /// Override with NEUROSTRATA_WRITE_TIMEOUT_SECS where an unusually large
 /// database makes the default too tight.
@@ -29257,10 +29310,10 @@ fn write_timeout() -> std::time::Duration {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|s| *s > 0)
         .unwrap_or(30);
-    // MEDIUM 4822961571: cap at 1 year so downstream `Instant` arithmetic
+    // MEDIUM 4822961571: cap at one year so downstream `Instant` arithmetic
     // (compute_cap_lock_deadline) never sees an absurd budget; the helper still
     // guards overflow for any other caller.
-    std::time::Duration::from_secs(secs.min(86_400 * 365))
+    std::time::Duration::from_secs(secs.min(MAX_WRITE_BUDGET_SECS))
 }
 
 /// How long a full-store migration may wait. A migration runs the whole store
@@ -32605,6 +32658,25 @@ eurostrata\src\daemon.rs",
             elapsed < std::time::Duration::from_secs(2),
             "must not block far past the bound (old bug: indefinite): {elapsed:?}"
         );
+    }
+
+    /// P3-4: an unrepresentable wait saturates at the named one-year ceiling,
+    /// never silently at one day, and a normal budget is honoured as given.
+    #[test]
+    fn a_huge_budget_saturates_at_the_named_ceiling_not_one_day() {
+        let start = std::time::Instant::now();
+        let deadline = compute_cap_lock_deadline(std::time::Duration::from_secs(u64::MAX));
+        let waited = deadline.saturating_duration_since(start);
+        assert!(
+            waited >= std::time::Duration::from_secs(MAX_WRITE_BUDGET_SECS / 2),
+            "a huge budget must not shrink to a day: {waited:?}"
+        );
+        assert!(
+            waited <= MAX_CAP_LOCK_WAIT + std::time::Duration::from_secs(1),
+            "saturated at the named ceiling: {waited:?}"
+        );
+        let small = compute_cap_lock_deadline(std::time::Duration::from_millis(50));
+        assert!(small.saturating_duration_since(start) >= std::time::Duration::from_millis(50));
     }
 
     /// A zero budget must fail on the first contended try, not spin for one
@@ -37504,6 +37576,83 @@ eurostrata\src\daemon.rs",
         assert_eq!(ids, vec!["narrow", "broad"]);
     }
 
+    /// Two searches can load a namespace at the same time. The later load must
+    /// leave the rows alone that are there already: replacing them all took
+    /// most of a minute on a real project. It still brings a newer row.
+    #[tokio::test]
+    async fn a_second_load_replaces_only_the_rows_that_changed() {
+        let dir = std::env::temp_dir().join(format!("ns-second-load-{}", uuid::Uuid::new_v4()));
+        let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        store.init("probe").await.expect("create the schema");
+        let save = |id: &'static str, content: &str| {
+            let metadata = json!({"domain": ["b", "a"], "symbol": id, "visible_to": ["owner"]});
+            let mut payload = retired_test_payload("fact", "owner", metadata);
+            payload.content = content.to_string();
+            store.upsert("probe", id, vec![1.0, 0.0, 0.0, 0.0], payload)
+        };
+        for id in ["first", "second", "third"] {
+            save(id, "shared old").await.unwrap();
+        }
+        // A replaced row goes to the end of its terms' lists.
+        let rows_with = |term: &str| {
+            let index = store.lexical.read().unwrap();
+            let postings = index.namespaces["probe"].postings.get(term);
+            postings
+                .into_iter()
+                .flatten()
+                .map(|posting| posting.doc_id.clone())
+                .collect::<Vec<_>>()
+        };
+        store.ensure_lexical_loaded("probe").await.unwrap();
+        let loaded = rows_with("shared");
+        assert_eq!(loaded.len(), 3);
+        // An order that no load gives, so a load that replaces every row shows.
+        {
+            let mut index = store.lexical.write().unwrap();
+            let first = index.namespaces["probe"].docs[&loaded[0]].clone();
+            assert!(index.remove("probe", &first.id));
+            index.add(first);
+        }
+        let [second, third, first] = <[String; 3]>::try_from(rows_with("shared")).unwrap();
+        assert_eq!(
+            [&first, &second, &third],
+            [&loaded[0], &loaded[1], &loaded[2]]
+        );
+
+        // As if this load had started before the other one was done.
+        store.lexical_loaded.write().unwrap().remove("probe");
+        store.ensure_lexical_loaded("probe").await.unwrap();
+        assert_eq!(rows_with("shared"), [second.as_str(), &third, &first]);
+
+        store.lexical_loaded.write().unwrap().remove("probe");
+        let id = ["first", "second", "third"]
+            .into_iter()
+            .find(|id| third.ends_with(*id))
+            .unwrap();
+        save(id, "shared new").await.unwrap();
+        store.ensure_lexical_loaded("probe").await.unwrap();
+        assert_eq!(rows_with("shared"), [second.as_str(), &first, &third]);
+        assert_eq!(rows_with("new"), [third.as_str()]);
+    }
+
+    /// Without the generation pointers a load cannot tell superseded rows
+    /// apart, so it must not index them and count the namespace as loaded.
+    #[tokio::test]
+    async fn a_load_that_cannot_read_the_generations_does_not_count() {
+        let dir = std::env::temp_dir().join(format!("ns-no-pointers-{}", uuid::Uuid::new_v4()));
+        let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        store.init("probe").await.expect("create the schema");
+        store
+            .write_with_deadline("dropping the pointers", |conn| {
+                conn.query("DROP TABLE IngestGeneration")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        store.ensure_lexical_loaded("probe").await.unwrap_err();
+        assert!(!store.lexical_loaded.read().unwrap().contains("probe"));
+    }
+
     /// Superseded-generation targets left behind after re-ingestion do not
     /// inflate a rule's `linked_files` fan-out count.
     #[tokio::test]
@@ -40627,39 +40776,60 @@ eurostrata\src\daemon.rs",
         assert!(!ids.contains(&"retired-rule".to_string()), "{:?}", ids);
     }
 
-    /// #699 F5: self-mention exclusion must drop raw, namespace-canonical,
-    /// and bare-id spellings. Bare ids canonicalize unchanged (raw==canonical),
-    /// while a mis-cased qualified id yields distinct raw/canonical spellings;
-    /// both must be excluded by the retain predicate used by mention paths.
-    #[test]
-    fn mention_self_edge_exclusion_covers_raw_canonical_and_bare_spellings() {
-        let namespace = "NeuroStrata";
+    /// #699 F5: the production mention pass must exclude the writing row's own
+    /// id under every spelling that resolves to it (full id and short alias),
+    /// while still linking a different symbol (#746 J-1 F5).
+    #[tokio::test]
+    async fn mention_self_edge_exclusion_covers_raw_canonical_and_bare_spellings() {
+        let store = retired_test_store().await;
+        let x = crate::parser::ingest::generation_scoped_id("probe", 1, "src/x.rs");
+        let y = crate::parser::ingest::generation_scoped_id("probe", 1, "src/y.rs");
+        for id in [&x, &y] {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.5; 4],
+                    retired_test_payload("symbol", "auto-ingestor", json!({})),
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .publish_generation("probe", PROBE_SOURCE, 1)
+            .await
+            .unwrap();
 
-        // Bare-id spelling: canonicalize is identity for bare ids.
-        let bare_raw = "task-699-bare".to_string();
-        let bare_canonical =
-            crate::domain::canonicalize_id_for_namespace(&bare_raw, namespace).unwrap();
-        assert_eq!(bare_canonical, bare_raw);
-        let mut bare_mentions = vec![bare_raw.clone(), "NeuroStrata::other".to_string()];
-        bare_mentions.retain(|m| m != &bare_raw && m != &bare_canonical);
-        assert_eq!(bare_mentions, vec!["NeuroStrata::other".to_string()]);
+        // The writing row is x itself and mentions x by its logical path and by
+        // its short alias, plus a different symbol y.
+        let content = "self src/x.rs alias x.rs and src/y.rs";
+        let mut payload =
+            retired_test_payload("symbol", "agent", json!({ "note": "self and other" }));
+        payload.content = content.to_string();
+        store
+            .upsert("probe", &x, vec![0.5; 4], payload)
+            .await
+            .unwrap();
 
-        // Qualified mis-cased spelling: raw and namespace-canonical differ.
-        let raw_id = "neurostrata::task-699".to_string();
-        let canonical_id =
-            crate::domain::canonicalize_id_for_namespace(&raw_id, namespace).unwrap();
-        assert_eq!(canonical_id, "NeuroStrata::task-699");
-        assert_ne!(raw_id, canonical_id);
-        let mut mentions = vec![
-            raw_id.clone(),
-            canonical_id.clone(),
-            "NeuroStrata::other".to_string(),
-        ];
-        mentions.retain(|m| m != &raw_id && m != &canonical_id);
-        assert_eq!(
-            mentions,
-            vec!["NeuroStrata::other".to_string()],
-            "raw and namespace-canonical self spellings must be excluded"
+        let (_, row) = store.get("probe", &x).await.unwrap().expect("row");
+        let mentions: Vec<String> = row
+            .metadata
+            .get("mentions")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(mentions, vec![y.clone()], "only the other symbol is kept");
+        assert!(
+            !store.has_edge("probe", &x, "RELATES_TO", &x).await.unwrap(),
+            "no self-mention edge"
+        );
+        assert!(
+            store.has_edge("probe", &x, "RELATES_TO", &y).await.unwrap(),
+            "the other symbol is still linked"
         );
     }
 
@@ -55646,6 +55816,36 @@ eurostrata\src\daemon.rs",
             assert!(found.incomplete);
         }
 
+        /// With a limit of 1 the vector part stops at `seed`, so only the link
+        /// leads to the code row: a generation published between the turns must
+        /// drop it there too. One published before the search changes nothing.
+        #[tokio::test]
+        async fn a_linked_row_the_search_never_ranked_is_dropped_when_superseded() {
+            let (_dir, store) = store_with_a_linked_row().await;
+            seed_generation_row(&store, "[-1.0, 0.0, 0.0, 0.0]").await;
+            store
+                .write_with_deadline("linking", |conn| {
+                    conn.query("MATCH (a:Memory {id: 'seed'}), (b:Memory {id: 'probe::1::src/a.rs'}) CREATE (a)-[:RELATES_TO]->(b)")?;
+                    // It would take the one place a limit of 1 leaves for links.
+                    conn.query("MATCH (m:Memory {id: 'linked'}) DETACH DELETE m")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let with_the_link = ["seed", "probe::1::src/a.rs"];
+            let (found, _) = search_with_a_write_behind_it(&store, 1, |_| Ok(())).await;
+            let found = found.unwrap();
+            assert_eq!(found_ids(&found.results), with_the_link);
+            let by_link = found.results[1].evidence.iter().flatten();
+            assert!(by_link
+                .map(|e| e.kind.clone())
+                .eq([crate::traits::EvidenceKind::OneHop]));
+            let (found, _) = search_with_a_write_behind_it(&store, 1, supersede_generation).await;
+            assert_eq!(found_ids(&found.unwrap().results), ["seed"]);
+            let (found, _) = search_with_a_write_behind_it(&store, 1, |_| Ok(())).await;
+            assert_eq!(found_ids(&found.unwrap().results), with_the_link);
+        }
+
         /// A query that is a row's id brings that row in without ranking it.
         #[tokio::test]
         async fn a_superseded_row_the_query_names_does_not_come_back_through_a_link() {
@@ -68128,6 +68328,96 @@ mod store_migration {
                 .as_deref(),
             Some("src/main.rs")
         );
+    }
+
+    /// A failed alias lookup is not a read miss: with a direct hit the read
+    /// still answers (and says the lookup failed), and without one the
+    /// original error chain survives to the caller.
+    #[tokio::test]
+    async fn a_failed_alias_lookup_keeps_its_error_and_only_forgives_a_direct_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("alias-read.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row("src/main.rs", Some("alpha"), "{}")],
+        );
+        let store = open(&db);
+        store.init("alpha").await.expect("the store opens");
+        // Force the alias map to reload, and that reload to fail.
+        store.invalidate_legacy_aliases();
+        store
+            .legacy_alias_load_failures
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        let (_, payload) = store
+            .get("alpha", "src/main.rs")
+            .await
+            .expect("a direct hit is not turned into an error")
+            .expect("the direct row exists");
+        assert_eq!(payload.content, "content-src/main.rs");
+
+        // Nothing answers the read: the alias failure is the error, with its
+        // cause still attached.
+        store
+            .legacy_alias_load_failures
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        let error = store
+            .get("alpha", "alpha::no/such.rs")
+            .await
+            .expect_err("a miss plus an alias failure is an error");
+        let chain = format!("{error:#}");
+        assert!(
+            chain.contains("legacy alias lookup failed during read"),
+            "{chain}"
+        );
+        assert!(
+            chain.contains("legacy id alias load failed (injected transient failure)"),
+            "the source error is preserved: {chain}"
+        );
+    }
+
+    /// A corrupt active-generation pointer is an error, never an empty set:
+    /// skipping it would silently mark a live generation as superseded.
+    #[test]
+    fn a_corrupt_active_generation_pointer_fails_closed() {
+        assert_eq!(
+            active_generation_pointer_of(&lbug::Value::Int64(7), "ns").expect("a real pointer"),
+            7
+        );
+        assert_eq!(
+            active_generation_pointer_of(&lbug::Value::Int64(0), "ns").expect("no pointer"),
+            0
+        );
+        for corrupt in [
+            lbug::Value::String("not-a-number".to_string()),
+            lbug::Value::Null(lbug::LogicalType::Any),
+        ] {
+            let error = active_generation_pointer_of(&corrupt, "ns")
+                .expect_err("a corrupt pointer is an error");
+            assert!(
+                format!("{error:#}").contains("unreadable active_generation"),
+                "{error:#}"
+            );
+        }
+    }
+
+    /// A non-numeric embedding cell is corruption: the reader refuses it
+    /// instead of returning a silently shorter vector.
+    #[test]
+    fn a_non_numeric_embedding_cell_is_an_error_not_a_truncated_vector() {
+        let good = lbug::Value::Array(
+            lbug::LogicalType::Any,
+            vec![lbug::Value::Float(1.0), lbug::Value::Double(2.0)],
+        );
+        assert_eq!(
+            vector_from_value(&good).expect("numeric cells"),
+            vec![1.0f32, 2.0]
+        );
+        let corrupt = lbug::Value::Array(
+            lbug::LogicalType::Any,
+            vec![lbug::Value::Float(1.0), lbug::Value::Int64(2)],
+        );
+        assert!(vector_from_value(&corrupt).is_err());
     }
 
     #[tokio::test]
