@@ -561,13 +561,13 @@ pub fn extract_shacl_shapes(ttl: &str) -> Result<Vec<ExtractedShaclShape>> {
                     if constr_val.starts_with("_:") {
                         let resolved = resolve_rdf_list(
                             &by_subj,
-                            &constr_val,
+                            constr_val,
                             "http://www.w3.org/1999/02/22-rdf-syntax-ns#first",
                             "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest",
                         );
                         constraint.in_values = resolved;
                     } else {
-                        constraint.in_values = parse_shacl_in_values(&constr_val);
+                        constraint.in_values = parse_shacl_in_values(constr_val);
                     }
                 } else if p == sh_message {
                     constraint.message = Some(constr_val.clone());
