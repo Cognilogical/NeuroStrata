@@ -298,19 +298,35 @@ check_workflow_steps() {
     return 0
 }
 
+# Print every job that has a Windows or macOS runner and runs cargo before
+# RUSTC_WRAPPER= is set. Each job has its own environment, so an override in one
+# job does not cover another.
+jobs_without_override() {
+    awk '
+        { sub(/\r$/, "") }
+        /^  [A-Za-z0-9_-]+:[[:space:]]*$/ {
+            if (off_linux && bare) print job
+            job = $1; sub(/:$/, "", job); off_linux = 0; bare = 0; set = 0; next
+        }
+        /^[[:space:]]*#/ { next }
+        /windows-|macos-/ { off_linux = 1 }
+        /RUSTC_WRAPPER=/ { set = 1 }
+        /cargo (build|test|clippy|check|run|install|doc)/ { if (!set) bare = 1 }
+        END { if (off_linux && bare) print job }
+    ' "$1"
+}
+
 # Test 8: Windows override step present in all 3 matrix workflows, and build.ps1 overrides the wrapper
 test_windows_override_in_workflows_and_buildps1() {
-    local workflow file line_override line_build buildps1
+    local workflow file uncovered buildps1
     local workflows=(ci.yml nightly.yml release.yml)
     for file in "${workflows[@]}"; do
         workflow="$REPO_ROOT/.github/workflows/$file"
         [ -f "$workflow" ] || { echo "Missing $workflow"; return 1; }
         check_workflow_steps "$workflow" || { echo "$file failed step check"; return 1; }
 
-        line_override=$(grep -n 'RUSTC_WRAPPER=' "$workflow" | head -1 | cut -d: -f1)
-        line_build=$(grep -n 'cargo build' "$workflow" | head -1 | cut -d: -f1)
-        [ -n "$line_override" ] && [ -n "$line_build" ] || { echo "$file missing override or build line"; return 1; }
-        [ "$line_override" -lt "$line_build" ] || { echo "$file: RUSTC_WRAPPER= not before cargo build"; return 1; }
+        uncovered=$(jobs_without_override "$workflow")
+        [ -z "$uncovered" ] || { echo "$file: RUSTC_WRAPPER= not before cargo in: $uncovered"; return 1; }
     done
 
     # Negative proof: synthetic workflow with RUSTC_WRAPPER and non-Linux condition in

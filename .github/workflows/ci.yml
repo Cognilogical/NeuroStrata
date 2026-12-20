@@ -399,6 +399,14 @@ jobs:
           # Same lbug 0.23.1 NOMINMAX workaround as the build job (see above).
           echo "CXXFLAGS=-DNOMINMAX" >> "$GITHUB_ENV"
 
+      # Same override as the build job: without it cargo stops before it compiles
+      # anything, and this report-only job still shows as passed.
+      - name: Disable Rustc wrapper on Windows and macOS (Unix semaphore cannot execute)
+        if: startsWith(matrix.os, 'windows') || startsWith(matrix.os, 'macos')
+        shell: bash
+        run: |
+          echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+
       - name: Guard include_str targets
         shell: bash
         run: bash scripts/check-include-str-targets.sh
