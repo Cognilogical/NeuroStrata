@@ -470,7 +470,8 @@ pub struct ActionSecurityContext {
     /// The caller's session, as the harness plugin stamps it on the call. A
     /// `TransitionTask` status change uses it for the same holder check as
     /// `neurostrata_task_update`; without one, a task with a live claim is
-    /// refused. An undo never changes a task, so it does not use it.
+    /// refused. A status-changing task undo uses it for the same holder check;
+    /// a note-only undo does not require it.
     #[serde(default)]
     pub session_id: Option<String>,
 }
