@@ -234,10 +234,45 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # The Lean parity test builds proofs/ via lake, so every shard needs
+      # elan and the cached proof outputs, not only the formal job.
+      - name: Cache Lean toolchain
+        id: cache-elan
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.elan
+          key: ${{ runner.os }}-elan-${{ hashFiles('proofs/lean-toolchain') }}
+
+      - name: Cache Lean build outputs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: proofs/.lake
+          key: ${{ runner.os }}-lake-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.lean', 'proofs/lake-manifest.json', 'proofs/**/*.lean') }}
+          restore-keys: |
+            ${{ runner.os }}-lake-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.lean', 'proofs/lake-manifest.json') }}-
+
       - name: Install cargo-nextest
         uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
           tool: nextest@0.9.154
+
+      # elan is fetched by commit, not by "master": the install script is
+      # what decides which toolchain gets downloaded onto the runner, so it
+      # is verified before it runs.
+      #   leanprover/elan v4.2.4 = commit 227caca133724d5516bee25c2aeb3e609478f2d8
+      #   elan-init.sh sha256 = a620ff1641616222c8d37c54845492004bb84d6877cdbc944dd65c1aa685bf53
+      - name: Install Lean 4 toolchain (elan)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ELAN_COMMIT=227caca133724d5516bee25c2aeb3e609478f2d8
+          ELAN_SHA256=a620ff1641616222c8d37c54845492004bb84d6877cdbc944dd65c1aa685bf53
+          ELAN_SCRIPT="$RUNNER_TEMP/elan-init.sh"
+          curl -sSfL "https://raw.githubusercontent.com/leanprover/elan/${ELAN_COMMIT}/elan-init.sh" -o "$ELAN_SCRIPT"
+          echo "${ELAN_SHA256}  ${ELAN_SCRIPT}" | sha256sum -c -
+          sh "$ELAN_SCRIPT" -y --default-toolchain "$(tr -d '[:space:]' < proofs/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/lake" --dir proofs build
 
       # --test-threads=1 is deliberate (see the job comment above): without it
       # nextest may run tests concurrently and exhaust the mmap budget.
