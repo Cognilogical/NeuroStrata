@@ -87,8 +87,12 @@ pub fn classify_namespace_targets(
     // Pinned to the namespace's live generations: a superseded generation's
     // rows are history and must not count as targets, and a declaration whose
     // generation is still active must not be rebound onto another source's
-    // newer row (#632).
-    let known = KnownIds::pinned(memories.iter().map(|m| m.id.as_str()), active_generations);
+    // newer row (#632). A settled empty set is not "no pin": see
+    // `KnownIds::new` for why an empty unpinned set keeps the legacy
+    // no-filter behavior, and `KnownIds::pinned_settled` for the exact form
+    // used when the snapshot proves there are no active generations.
+    let known =
+        KnownIds::pinned_settled(memories.iter().map(|m| m.id.as_str()), active_generations);
     let mut summary = TargetClassificationSummary::default();
     // Counts stay per-edge; the reported lists are sets in first-seen order,
     // so one target declared by many rows is named once, not once per row.
@@ -167,25 +171,41 @@ pub fn classify_unmatched(
 /// active generation set between the row read and its bracket.
 pub const PIN_READ_ATTEMPTS: usize = 3;
 
-/// Read rows with the live generation set bracketed around them.
+/// Read rows with the live generation set bracketed around them, through the
+/// same shared bracket as the doctor and the AC4 precheck (one implementation,
+/// pinning `(source_key, generation, publication_version)` so an A→B→A flip is
+/// caught and flips back off instead of hot-looping).
 ///
-/// The pin is `None` when the set changed on every bounded attempt: callers may
-/// still use the rows, but must not present them as pinned (doctor skips the
-/// namespace, the daemon omits the field). Never loops unbounded (F1).
+/// The pin is `None` when the bracket never settled after its bounded attempts:
+/// callers may still use the rows, but must not present them as pinned (doctor
+/// skips the namespace, the daemon omits the field). A store-contract failure is
+/// an error, as before. Never loops unbounded (F1).
 pub async fn read_rows_with_optional_pin(
     store: &dyn VectorStore,
     namespace: &str,
 ) -> anyhow::Result<(Vec<SearchResult>, Option<std::collections::HashSet<u64>>)> {
-    let mut rows = Vec::new();
-    for _ in 0..PIN_READ_ATTEMPTS {
-        let before = store.active_generations(namespace).await?;
-        rows = store.list(namespace, None, None).await?;
-        let after = store.active_generations(namespace).await?;
-        if before == after {
-            return Ok((rows, Some(after)));
+    use crate::diagnostic::bracket::{bracket_generation_rows, BracketFailure, RowReadRetry};
+    match bracket_generation_rows(
+        store,
+        namespace,
+        PIN_READ_ATTEMPTS,
+        RowReadRetry::Retry,
+        "classify",
+        || async {
+            store
+                .list(namespace, None, None)
+                .await
+                .map_err(|e| e.to_string())
+        },
+    )
+    .await
+    {
+        Ok(bracketed) => Ok((bracketed.rows, Some(bracketed.active_generations))),
+        Err(BracketFailure::Unstable { rows, .. }) => Ok((rows, None)),
+        Err(BracketFailure::Snapshot { error, .. } | BracketFailure::RowRead { error, .. }) => {
+            Err(anyhow::anyhow!(error))
         }
     }
-    Ok((rows, None))
 }
 
 /// Fail-closed variant: a namespace whose generation set cannot be pinned is
@@ -198,7 +218,7 @@ pub async fn read_pinned_snapshot(
     match pin {
         Some(active) => Ok((rows, active)),
         None => anyhow::bail!(
-            "active generation set for '{namespace}' changed across {PIN_READ_ATTEMPTS} consecutive reads; refusing to classify a transient view"
+            "active generation set for '{namespace}' kept changing after {PIN_READ_ATTEMPTS} attempts; refusing to classify a transient view"
         ),
     }
 }
@@ -314,6 +334,34 @@ mod tests {
             ),
             TargetClass::Materialized
         );
+    }
+
+    /// Counts stay per-edge while the reported lists dedupe: one target
+    /// declared by two rows is counted twice but named once, which is the view
+    /// the AC4 precheck consumes.
+    #[test]
+    fn classify_namespace_targets_dedupes_reported_targets_but_not_counts() {
+        let memories = [
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "rule-1",
+                "agent",
+                serde_json::json!({ "governs": ["src/x.rs"] }),
+            ),
+            row(
+                "rule-2",
+                "agent",
+                serde_json::json!({ "governs": ["src/x.rs"] }),
+            ),
+        ];
+        let s = classify_namespace_targets("ns", &memories, &active(&[3]));
+        assert_eq!(s.declared, 2, "counts stay per edge");
+        assert_eq!(
+            s.declared_targets,
+            ["ns::3::src/x.rs"],
+            "the consumer sees the resolved target once"
+        );
+        assert_eq!(s.raw_declared_targets, ["src/x.rs"], "raw targets dedupe");
     }
 
     #[test]
@@ -582,12 +630,36 @@ mod tests {
         let err = read_pinned_snapshot(store, "ns")
             .await
             .expect_err("an unstable pin must fail closed");
-        assert!(err.to_string().contains("changed across"), "{err}");
+        assert!(err.to_string().contains("kept changing after"), "{err}");
 
         let mock = crate::guard::testkit::MockStore::new();
         mock.set_active_generations_sequence((1..=6).map(|g| active(&[g])).collect());
         let store: &dyn VectorStore = &mock;
         let (_, pin) = read_rows_with_optional_pin(store, "ns").await.unwrap();
         assert_eq!(pin, None, "an unsettled pin is omitted, never guessed");
+    }
+
+    /// F0311: a publication that restores the same generation number is still
+    /// a moved pin. The shared bracket compares the full snapshot rows,
+    /// publication version included, so a generation-only match must not
+    /// accept the read.
+    #[tokio::test]
+    async fn pinned_read_rejects_a_same_generation_publication_flip() {
+        let mock = crate::guard::testkit::MockStore::new();
+        // Every before/after pair differs in the publication version only, for
+        // every attempt: a generation-only comparison would call each pair
+        // stable, and a shorter script would exhaust into the unscripted
+        // fallback and settle by accident.
+        mock.set_active_generation_snapshot_seq(
+            (0..6)
+                .map(|i| vec![("k".to_string(), 1, if i % 2 == 0 { 1 } else { 2 })])
+                .collect(),
+        );
+        let store: &dyn VectorStore = &mock;
+        let (_, pin) = read_rows_with_optional_pin(store, "ns").await.unwrap();
+        assert_eq!(
+            pin, None,
+            "a version change is a moved pin, not a stable generation set"
+        );
     }
 }

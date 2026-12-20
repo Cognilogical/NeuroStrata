@@ -1882,4 +1882,48 @@ mod tests {
         let show_ns: Vec<&str> = plan_other_ns.show.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(show_ns, ["a"]);
     }
+
+    /// A `None` holder (a request-less record) keeps a key delivered when the
+    /// named request sharing it is dropped, settled or pending; a key held only
+    /// by a dropped pending request is released for resend.
+    #[test]
+    fn dropping_a_request_leaves_a_co_held_none_record_delivered() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+
+        l.record(&s, Some(e), Some("settled"), false, &keys("k#1"));
+        l.mark_delivered(&s, &keys("k#1"));
+        l.forget_request(&s, "settled");
+        assert!(
+            l.is_delivered(&s, "k#1"),
+            "the None holder keeps it delivered"
+        );
+
+        l.record(&s, Some(e), Some("pending"), true, &keys("p#1"));
+        l.mark_delivered(&s, &keys("p#1"));
+        l.inner
+            .lock()
+            .unwrap()
+            .scopes
+            .get_mut(&s)
+            .unwrap()
+            .drop_request("pending");
+        assert!(
+            l.is_delivered(&s, "p#1"),
+            "a dropped pending request does not take back a key a None holder keeps"
+        );
+
+        l.record(&s, Some(e), Some("alone"), true, &keys("q#1"));
+        l.inner
+            .lock()
+            .unwrap()
+            .scopes
+            .get_mut(&s)
+            .unwrap()
+            .drop_request("alone");
+        assert!(
+            !l.is_delivered(&s, "q#1"),
+            "a key held only by a dropped pending request is released"
+        );
+    }
 }

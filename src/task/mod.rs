@@ -10853,6 +10853,26 @@ pub async fn handle_task_complete(
     let complete_lock = claim_lock(&effective_id);
     let _complete_guard = complete_lock.lock().await;
 
+    // Refuse a non-holder BEFORE the mutating AC4 normalization (S-3): that pass
+    // rewrites stored declarations, and a completion the claim check will reject
+    // must not have changed the namespace first. This read-only check duplicates
+    // the authoritative one after the task loads; that later one stays, because
+    // it judges the exact row the completion batch is built from.
+    let early_now = chrono::Utc::now().timestamp();
+    if let Some((_, early_payload)) = store
+        .get(&namespace, &effective_id)
+        .await
+        .map_err(|e| format!("ERROR: could not load task '{}': {}", effective_id, e))?
+    {
+        if let Some(why) = claim::refuse_non_holder(
+            early_payload.metadata.get("task").unwrap_or(&Value::Null),
+            arg_str(&args, "session_id"),
+            early_now,
+        ) {
+            return Err(format!("ERROR: task {} {}", effective_id, why));
+        }
+    }
+
     let precheck_before = precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
     // The precheck is the gate; its stable-snapshot census is diagnostic here.
     // The commit-time pass below is the one the reply reports, because it is
@@ -44256,6 +44276,82 @@ exit 0
             "reply must omit related_rulings when listing fails: {read}"
         );
         assert_eq!(read["id"], b, "task_get itself still succeeds: {read}");
+    }
+
+    /// S-3 / F0166: a non-holder completion is refused BEFORE the mutating AC4
+    /// normalization, so the namespace's declarations are left untouched.
+    #[tokio::test]
+    async fn non_holder_completion_does_not_normalize_declarations() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await; // ses_a holds it
+
+        // A file row plus a rule declaring it by bare path: the AC4 pass would
+        // rewrite the declaration to the resolved id.
+        store
+            .upsert(
+                "MyProj",
+                "MyProj::src/declared.rs",
+                vec![0.0f32; 4],
+                MemoryPayload {
+                    content: "the file".to_string(),
+                    user_id: "auto-ingestor".to_string(),
+                    memory_type: "file".to_string(),
+                    agent_name: None,
+                    location: "src/declared.rs".to_string(),
+                    location_lines: String::new(),
+                    metadata: json!({}),
+                },
+            )
+            .await
+            .expect("seed the file row");
+        store
+            .upsert(
+                "MyProj",
+                "rule-declares",
+                vec![0.0f32; 4],
+                MemoryPayload {
+                    content: "the rule".to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "governs": ["src/declared.rs"] }),
+                },
+            )
+            .await
+            .expect("seed the declaring rule");
+
+        let err = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "session_id": "ses_b",
+                "memory": { "content": "should not complete" }
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect_err("non-holder complete must be refused");
+        assert!(
+            err.contains("only the holder's session may change its status or complete it"),
+            "the holder refusal comes first: {err}"
+        );
+
+        let (_, rule) = store
+            .get("MyProj", "rule-declares")
+            .await
+            .unwrap()
+            .expect("the rule row exists");
+        assert_eq!(
+            rule.metadata["governs"],
+            json!(["src/declared.rs"]),
+            "a refused completion must not rewrite stored declarations"
+        );
     }
 
     /// #678: a blocked task with a live claim refuses non-holder status change

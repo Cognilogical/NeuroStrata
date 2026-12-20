@@ -1488,7 +1488,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "pending": { "type": "boolean", "description": "file_touch only: the guard may still deny this call (a mutating tool). What it sends keeps no other call from sending the same memories until it is settled, or for 60 seconds. Requires request_id; inert with stateless." },
                                 "stateless": { "type": "boolean", "description": "file_touch only: session_id only credits the lookup; nothing is left out or recorded as delivered." },
                                 "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls the guard allowed; what they sent now counts as delivered." },
-                                "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true." },
+                                "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true unless the call is stateless or is a control-only give-back (settled/forget_request and no files to look up), which the handler enforces because JSON Schema cannot express those exceptions against the other arguments." },
                                 "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch only: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing." }
                             },
                             "required": ["namespace"]
@@ -8115,20 +8115,23 @@ async fn get_snapshot_reading_with_delivery(
                             ));
                         }
                         BracketFailure::RowRead {
-                            error, attempts, ..
+                            error,
+                            attempts,
+                            row_reads,
                         } => {
                             // A row read that never recovered inside the
                             // bracket: name it too, so a persistent failure is
                             // not a silent loss of the target section.
                             tracing::warn!("doctor pass skipped for '{namespace}': {error}");
                             bracket_skip = Some(format!(
-                                "row read failed ({error}) after {attempts} attempt(s); doctor state not advanced"
+                                "row read failed ({error}) after {attempts} attempt(s) and {row_reads} row read(s); doctor state not advanced"
                             ));
                         }
                         BracketFailure::Unstable {
                             attempts,
                             row_reads,
                             max_attempts,
+                            ..
                         } => {
                             let reason =
                                 format!("generation set unstable after {max_attempts} attempts");
@@ -8181,8 +8184,13 @@ async fn get_snapshot_reading_with_delivery(
         if let Some(reason) = bracket_skip {
             findings.push(format!("  target section skipped: {reason}"));
         }
-        // If version changed, auto-upgrade namespace hygiene.
-        if !last_run_version.is_empty() && last_run_version != current_version {
+        // If version changed, auto-upgrade namespace hygiene. Only after the
+        // generation bracket settled: the repair mutates the namespace from a
+        // read, and an unstable bracket means that read is a transient view
+        // (the doctor state advance below is gated the same way). A skipped
+        // repair is retried next snapshot because last_run_version is not
+        // advanced.
+        if doctor_ran && !last_run_version.is_empty() && last_run_version != current_version {
             if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
                 .downcast_ref::<crate::store::ladybug::LadybugStore>()
             {
@@ -12676,12 +12684,14 @@ async fn handle_supersede_memory(
         );
     }
 
-    // Capture any future expiry to transfer to the replacement.
-    let future_valid_to: Option<i64> = old_payload
+    // Capture any future expiry to transfer to the replacement, keeping the
+    // stored shape (integer, float or RFC 3339): a rewrite through as_i64
+    // would silently drop a future float/RFC expiry.
+    let future_valid_to: Option<Value> = old_payload
         .metadata
         .get("valid_to")
-        .and_then(|v| v.as_i64())
-        .filter(|vt| *vt > now);
+        .filter(|v| crate::store::ladybug::parse_valid_to_value(v).is_some_and(|vt| vt > now))
+        .cloned();
 
     let new_id = uuid::Uuid::new_v4().to_string();
 
@@ -25146,6 +25156,53 @@ mod tests {
         );
     }
 
+    /// #746: the inherited expiry keeps its stored shape. Reading it with
+    /// `as_i64` dropped a future float or RFC 3339 value, so the replacement
+    /// silently became permanently active.
+    #[tokio::test]
+    async fn future_expiry_keeps_its_stored_shape_through_supersede() {
+        let dir = std::env::temp_dir().join(format!("ns-supersede-shape-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.expect("create the schema");
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let rfc = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let float_ts = chrono::Utc::now().timestamp() as f64 + 3600.5;
+        for (label, expiry, kept) in [
+            ("rfc3339", serde_json::json!(rfc), serde_json::json!(rfc)),
+            (
+                "float",
+                serde_json::json!(float_ts),
+                serde_json::json!(float_ts),
+            ),
+        ] {
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut meta_payload = payload(label);
+            meta_payload.metadata = serde_json::json!({ "valid_to": expiry });
+            let v = StubEmbedder.embed(label).await.unwrap();
+            store.upsert("probe", &id, v, meta_payload).await.unwrap();
+            let reply = handle_supersede_memory(
+                serde_json::json!({ "id": id, "namespace": "probe", "content": format!("corrected {label}") }),
+                emb.clone(),
+                store.clone(),
+                quiet_bus(),
+            )
+            .await;
+            assert!(reply.starts_with("Superseded"), "got {}", reply);
+            let (_, new_row) = store
+                .get("probe", &new_id_from(&reply))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                new_row.metadata.get("valid_to"),
+                Some(&kept),
+                "{label} expiry must survive verbatim"
+            );
+        }
+    }
+
     /// A correction to a claimed task keeps the claim: the work continues
     /// under the new id, and the reply names the release path so the claim
     /// is released deliberately rather than by accident.
@@ -31050,6 +31107,10 @@ mod tests {
             .upsert("ns", "ns::3::src/x.rs", vec, node)
             .await
             .unwrap();
+        // A generation-scoped row is live only while its source pointer names
+        // it; a raw upsert bypasses publication. Publish it so the doctor pins
+        // generation 3 as active, as a real ingest would.
+        store.publish_generation("ns", "src/x.rs", 3).await.unwrap();
 
         // Rule points at the plain own-namespace target (stored form).
         let rule = crate::traits::MemoryPayload {
@@ -35437,6 +35498,49 @@ mod context_plan_tests {
         assert_ids(&after, "memories", &["rule:a"]);
     }
 
+    /// #746 P2: when a pending file-touch is refused for having files but no
+    /// request id, the give-back it carried has already run: the named request
+    /// is released, so a later settle of it records nothing.
+    #[tokio::test]
+    async fn file_touch_refusal_keeps_the_give_back_it_applied() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let first = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "r1", "pending": true}),
+        )
+        .await;
+        let key = first["files"][0]["memories"][0]["delivery_key"]
+            .as_str()
+            .expect("key")
+            .to_string();
+        assert!(!ledger.is_delivered(&touch_scope("s1"), &key), "pending");
+
+        let refused = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "pending": true, "forget_request": ["r1"]}),
+        )
+        .await;
+        assert_eq!(refused["ok"], false, "{refused}");
+
+        // Had the give-back not run, settling r1 would now mark the key
+        // delivered; it was forgotten, so settling is a no-op.
+        touch(
+            &store,
+            &ledger,
+            &[],
+            json!({"session_id": "s1", "settled": ["r1"]}),
+        )
+        .await;
+        assert!(
+            !ledger.is_delivered(&touch_scope("s1"), &key),
+            "the refused call's forget_request released r1"
+        );
+    }
+
     /// #746 P2: a control-only give-back (no file lookup, so no new keys) is
     /// still honored without a request id.
     #[tokio::test]
@@ -36884,6 +36988,83 @@ mod snapshot_narrow_read_tests {
             state["last_run_ts"],
             json!(last_run_ts),
             "not recorded as run"
+        );
+    }
+
+    /// F0312: the namespace hygiene repair mutates the store from a read, so an
+    /// unstable generation bracket (a transient view) must defer it exactly as
+    /// it defers the doctor state advance. The deferred repair still runs on
+    /// the next snapshot once the bracket settles.
+    #[tokio::test]
+    async fn an_unstable_bracket_defers_the_hygiene_repair() {
+        let inner = test_store().await;
+        let last_run_ts = chrono::Utc::now().timestamp() - 3_600;
+        put_registry(&inner, 19, last_run_ts).await; // 20th session triggers doctor
+        let rid = crate::registry::registry_row_id(NS);
+        let (_, mut registry) = inner.get(NS, &rid).await.unwrap().expect("the registry");
+        registry.metadata["doctor_state"]["last_run_version"] = json!("0.0.1");
+        put(&inner, &rid, registry).await;
+        // A rule with no usable source: the hygiene repair backfills one from
+        // its location, which makes the repair observable in the stored row.
+        put(
+            &inner,
+            "rule-needs-hygiene",
+            row("rule", "agent", "unhygienic rule", json!({})),
+        )
+        .await;
+
+        let store = wrap_counting(inner);
+        store.flip_generations.store(true, Ordering::SeqCst);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
+            .await
+            .expect("the snapshot answers although the bracket never settled");
+        assert!(
+            reply.contains("target section skipped:"),
+            "the unstable bracket is reported: {reply}"
+        );
+
+        let (_, row_now) = dyn_store
+            .get(NS, "rule-needs-hygiene")
+            .await
+            .unwrap()
+            .expect("the rule row");
+        assert!(
+            row_now.metadata.get("source").is_none(),
+            "no hygiene repair may run on an unstable bracket: {:?}",
+            row_now.metadata
+        );
+        let (_, registry) = dyn_store
+            .get(NS, &rid)
+            .await
+            .unwrap()
+            .expect("the registry");
+        assert_eq!(
+            registry.metadata["doctor_state"]["session_counter"],
+            json!(19),
+            "state unadvanced"
+        );
+        assert_eq!(
+            registry.metadata["doctor_state"]["last_run_ts"],
+            json!(last_run_ts),
+            "not recorded as run"
+        );
+
+        // A settled bracket on the next snapshot runs the deferred repair.
+        store.flip_generations.store(false, Ordering::SeqCst);
+        handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
+            .await
+            .expect("the second snapshot answers");
+        let (_, row_now) = dyn_store
+            .get(NS, "rule-needs-hygiene")
+            .await
+            .unwrap()
+            .expect("the rule row");
+        assert_eq!(
+            row_now.metadata.get("source").and_then(|v| v.as_str()),
+            Some("legacy-rule"),
+            "the settled bracket repairs the row: {:?}",
+            row_now.metadata
         );
     }
 

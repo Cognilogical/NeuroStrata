@@ -30,15 +30,18 @@ use serde_json::Value;
 /// The `as_u64` fallback matters: serde_json keeps values above `i64::MAX` as
 /// `u64`, so an `as_i64`-only read would treat such a tombstone as live.
 /// Indexed expiry for one payload, normalized through the store's single
-/// retirement epoch parser: integer, finite-float, and RFC 3339 `valid_to`
+/// retirement predicate: integer, finite-float, and RFC 3339 `valid_to`
 /// values index as their epoch second, a present but unreadable value as 0
-/// (retired), and an absent/null value as no expiry. The write path already
-/// hands the index an integer epoch (`lexical_doc`); the rebuild path passes
-/// raw stored metadata, and a raw `as_i64().unwrap_or(0)` read there dropped
-/// every future float/RFC 3339 expiry to epoch 0, filtering live rows as
-/// expired after a rebuild. Both index writers read expiry here instead.
+/// (retired), and an absent/null value as no expiry. A row retired by a
+/// marker (`superseded_by`, `retired`, a tombstoned lifecycle) indexes as
+/// retired too, at `min(valid_to, now)`: the index must hide what every read
+/// surface hides, or a rebuild would resurrect a marker-only row. The write
+/// path already hands the index an integer epoch (`lexical_doc`); the rebuild
+/// path passes raw stored metadata, and a raw `as_i64().unwrap_or(0)` read
+/// there dropped every future float/RFC 3339 expiry to epoch 0, filtering
+/// live rows as expired after a rebuild. Both index writers read expiry here.
 fn indexed_valid_to(metadata: &Value) -> (i64, i64) {
-    match crate::store::ladybug::parse_valid_to_epoch(metadata) {
+    match crate::store::ladybug::effective_valid_to(metadata, chrono::Utc::now().timestamp()) {
         Some(epoch) => (epoch, 1),
         None => (0, 0),
     }
@@ -1525,6 +1528,34 @@ mod tests {
         );
     }
 
+    /// The index shares the store's retirement predicate: a marker-only row
+    /// indexes as retired, and a superseded row with a future expiry is capped
+    /// at now, so a rebuild never resurrects what every read surface hides.
+    #[test]
+    fn indexed_expiry_hides_marker_only_and_superseded_rows() {
+        let now = chrono::Utc::now().timestamp();
+        assert_eq!(indexed_valid_to(&json!({})), (0, 0), "no expiry");
+        assert_eq!(
+            indexed_valid_to(&json!({"valid_to": now + 3600})),
+            (now + 3600, 1),
+            "a future expiry stays future"
+        );
+        assert_eq!(
+            indexed_valid_to(&json!({"superseded_by": "new-id"})),
+            (0, 1),
+            "a marker-only row is retired"
+        );
+        let (epoch, present) = indexed_valid_to(&json!({
+            "valid_to": now + 3600,
+            "superseded_by": "new-id",
+        }));
+        assert_eq!(present, 1);
+        assert!(
+            epoch <= now,
+            "a superseded row retires now, not at its future expiry: {epoch}"
+        );
+    }
+
     /// #127 F2 / E1: ordinary code tokens are literal, not query syntax.
     #[test]
     fn e1_code_token_breadth() {
@@ -1949,6 +1980,56 @@ mod tests {
             "past valid_to must be hidden in an ordinary search, got: {:?}",
             hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>()
         );
+    }
+
+    /// F0564: the upsert path indexes every stored `valid_to` shape, not only
+    /// an integer. A finite float and an RFC 3339 string go through the same
+    /// retirement predicate as the store, so a future one stays visible and a
+    /// past one retires.
+    #[test]
+    fn raw_float_and_rfc3339_valid_to_are_indexed_like_the_store_reads_them() {
+        let idx = TantivyLexicalIndex::open_in_ram().unwrap();
+        let now = now_unix();
+        let payload = |content: &str, valid_to: Value| MemoryPayload {
+            metadata: json!({"valid_from": 100, "valid_to": valid_to, "archived": 0}),
+            ..payload_typed(content, "memory")
+        };
+        let future_rfc = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+        let past_rfc = chrono::DateTime::<chrono::Utc>::from_timestamp(now - 86_400, 0)
+            .expect("a representable past epoch")
+            .to_rfc3339();
+        idx.upsert_memory(
+            "ns",
+            "float-future",
+            &payload("rawshape token float future", json!(now as f64 + 86_400.5)),
+        )
+        .unwrap();
+        idx.upsert_memory(
+            "ns",
+            "rfc-future",
+            &payload("rawshape token rfc future", json!(future_rfc)),
+        )
+        .unwrap();
+        idx.upsert_memory(
+            "ns",
+            "rfc-past",
+            &payload("rawshape token rfc past", json!(past_rfc)),
+        )
+        .unwrap();
+
+        let hits = idx
+            .search("ns", "rawshape token", 10, true, true, None)
+            .unwrap();
+        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert!(
+            ids.contains(&"float-future"),
+            "float future visible: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"rfc-future"),
+            "RFC 3339 future visible: {ids:?}"
+        );
+        assert!(!ids.contains(&"rfc-past"), "RFC 3339 past retired: {ids:?}");
     }
 
     #[test]
