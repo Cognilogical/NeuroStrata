@@ -1332,20 +1332,20 @@ async fn search_inner_with_prefilter(
                 }));
                 let mut candidate_rows =
                     rows_by_id(conn, Some(&namespace), result_ids.iter().map(String::as_str))?;
+                let reaches = |active: &ActiveGenerations, id: &str, payload: &MemoryPayload| {
+                    active.reaches(id, &namespace, &payload.memory_type, &payload.metadata)
+                };
                 candidate_rows.retain(|id, payload| {
+                    let ranked = vec_rank_by_id.contains_key(id) || lex_rank_by_id.contains_key(id);
                     !primary_set.contains(id.as_str())
                         // A row dropped above does not come back through a link.
                         && !lost_ids.contains(id)
                         && !row_filter.excludes(payload, now)
-                        // Nor does one this search ranked whose generation was
-                        // superseded since: it would keep its rank.
-                        && (!(vec_rank_by_id.contains_key(id) || lex_rank_by_id.contains_key(id))
-                            || active.reaches(
-                                id,
-                                &namespace,
-                                &payload.memory_type,
-                                &payload.metadata,
-                            ))
+                        // Nor does one whose generation was superseded between
+                        // the turns, or one this search ranked: it would keep its
+                        // rank. Links do lead to rows superseded before that.
+                        && (reaches(&active, id, payload)
+                            || !(ranked || reaches(&picked_active, id, payload)))
                 });
                 // A retired node in the middle of a path invalidates only that path.
                 let live_via: std::collections::HashSet<String> =
@@ -55594,6 +55594,36 @@ eurostrata\src\daemon.rs",
             let found = found.unwrap();
             assert_eq!(found_ids(&found.results), ["seed", "linked"]);
             assert!(found.incomplete);
+        }
+
+        /// With a limit of 1 the vector part stops at `seed`, so only the link
+        /// leads to the code row: a generation published between the turns must
+        /// drop it there too. One published before the search changes nothing.
+        #[tokio::test]
+        async fn a_linked_row_the_search_never_ranked_is_dropped_when_superseded() {
+            let (_dir, store) = store_with_a_linked_row().await;
+            seed_generation_row(&store, "[-1.0, 0.0, 0.0, 0.0]").await;
+            store
+                .write_with_deadline("linking", |conn| {
+                    conn.query("MATCH (a:Memory {id: 'seed'}), (b:Memory {id: 'probe::1::src/a.rs'}) CREATE (a)-[:RELATES_TO]->(b)")?;
+                    // It would take the one place a limit of 1 leaves for links.
+                    conn.query("MATCH (m:Memory {id: 'linked'}) DETACH DELETE m")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let with_the_link = ["seed", "probe::1::src/a.rs"];
+            let (found, _) = search_with_a_write_behind_it(&store, 1, |_| Ok(())).await;
+            let found = found.unwrap();
+            assert_eq!(found_ids(&found.results), with_the_link);
+            let by_link = found.results[1].evidence.iter().flatten();
+            assert!(by_link
+                .map(|e| e.kind.clone())
+                .eq([crate::traits::EvidenceKind::OneHop]));
+            let (found, _) = search_with_a_write_behind_it(&store, 1, supersede_generation).await;
+            assert_eq!(found_ids(&found.unwrap().results), ["seed"]);
+            let (found, _) = search_with_a_write_behind_it(&store, 1, |_| Ok(())).await;
+            assert_eq!(found_ids(&found.unwrap().results), with_the_link);
         }
 
         /// A query that is a row's id brings that row in without ranking it.
