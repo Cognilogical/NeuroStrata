@@ -2478,9 +2478,11 @@ fn preserved_edit_record(
         None,
         None,
         None,
-        None,
-        None,
-        &Default::default(),
+        crate::rdf::dataset_canonical::MeshOrderingMeta {
+            bus_generation: None,
+            bus_seq: None,
+            applied_origins: &Default::default(),
+        },
     );
     MeshRecord {
         schema_version: MESH_RECORD_SCHEMA_VERSION.to_string(),
@@ -4459,6 +4461,54 @@ mod tests {
         assert!(
             !violations.is_empty(),
             "the diagnostic names at least one violation"
+        );
+    }
+
+    /// F0140/J8: a v2-signed record whose per-origin `at` is tampered after
+    /// signing must be refused. The v2 whole-record signature covers
+    /// `applied_origins`, so the mutated watermark cannot pass as verified.
+    #[tokio::test]
+    async fn bundle_record_with_tampered_per_origin_at_is_rejected() {
+        use crate::synaptic_mesh::record::{AppliedOrigin, OriginWatermark};
+
+        let id = Uuid::new_v4();
+        let mut record = bundle_record(simple_rule(id, "signed per-origin record"));
+        record.bus_generation = Some(2);
+        let mut watermark = AppliedOrigin::new(5, 1_700_000_000);
+        watermark.origins.insert(
+            "node-a".to_string(),
+            OriginWatermark {
+                seq: 5,
+                at: 1_700_000_000,
+            },
+        );
+        record.applied_origins.insert(2, watermark);
+        let key_dir = scratch("tampered-origin-at-key");
+        let key_path = key_dir.join("signing.key");
+        crate::synaptic_mesh::worker::sign_record(&mut record, &key_path).expect("record signs");
+        // Tamper the per-origin event time: the aggregate and signature were
+        // computed over at=1_700_000_000, so this must not verify.
+        record
+            .applied_origins
+            .get_mut(&2)
+            .expect("generation present")
+            .origins
+            .get_mut("node-a")
+            .expect("origin present")
+            .at = 1_800_000_000;
+        let (report, store) = run_bundle_route("tampered-origin-at", record, None).await;
+        assert_eq!(report.applied, 0, "report: {report:?}");
+        assert_eq!(report.verified_signed, 0, "report: {report:?}");
+        assert_eq!(report.signature_rejected, 1, "report: {report:?}");
+        let joined = report.ignored.join(" | ");
+        assert!(
+            joined.contains("signature verification failed"),
+            "the refusal names the failed verification: {joined}"
+        );
+        assert_eq!(
+            row_count(&store, "probe").await,
+            0,
+            "tampered per-origin watermark must not be applied"
         );
     }
 

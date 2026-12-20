@@ -347,13 +347,13 @@ impl ScopeState {
     }
 
     /// Empties the context: a late give-back from the old epoch must not
-    /// take back what a new-epoch request delivered; a give-up stays, since
-    /// it can arrive before its own request opens the epoch.
+    /// take back what a new-epoch request delivered. Give-ups are also
+    /// cleared: they belong to the old epoch and must not poison a reused
+    /// request id in the new one (F0376/V14).
     fn reset(&mut self, epoch: u64) {
         self.epoch = epoch;
         self.delivered.clear();
-        self.requests
-            .retain(|_, (r, _)| matches!(r, Request::GivenUp));
+        self.requests.clear();
     }
 }
 
@@ -921,11 +921,19 @@ mod tests {
             let opened = as_principal(calls, || l.open_reply(&args, "ns").unwrap());
             assert!(opened.is_none(), "{calls} was never reported");
 
-            // A reply planned before the clear, or given up before it
-            // finished, still records nothing.
+            // A reply planned before the clear still records nothing. The
+            // give-up belonged to the old epoch and is gone with it, so a
+            // reused request id records normally in the new one (F0376/V14).
             l.record(&of(calls, None), Some(epoch), None, false, &keys("m1#a"));
+            assert!(
+                !l.is_delivered(&of(calls, None), "m1#a"),
+                "a reply planned before the clear records nothing"
+            );
             l.record(&of(calls, None), None, Some("r1"), false, &keys("m1#a"));
-            assert!(!l.is_delivered(&of(calls, None), "m1#a"));
+            assert!(
+                l.is_delivered(&of(calls, None), "m1#a"),
+                "the old epoch's give-up does not poison the reused id"
+            );
         }
     }
 
@@ -1120,6 +1128,24 @@ mod tests {
             assert_eq!(l.epoch(&s), before, "another principal stays {s:?}");
             assert!(l.suppresses_delivery(&s, "m1#a"), "{s:?} stays live");
         }
+    }
+
+    /// F0376/V14: a give-up (GivenUp) must not survive an epoch reset and
+    /// poison a reused request id in the new context.
+    #[test]
+    fn give_up_does_not_poison_a_reused_request_id_after_reset() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let e1 = l.begin_session_epoch(&s, EpochStart::Startup);
+        l.forget_request(&s, "req-1");
+        // Clear starts a new epoch; the old give-up belongs to the old context.
+        let e2 = l.begin_session_epoch(&s, EpochStart::Clear);
+        assert!(e2 > e1);
+        // Same request id in the new epoch must be recordable (old GivenUp cleared).
+        let recorded = l.record(&s, None, Some("req-1"), false, &keys("m1#a"));
+        assert!(recorded, "reused request id must record in the new epoch");
+        assert!(l.is_delivered(&s, "m1#a"));
+        // Suppression follows normal delivery rules (reported session).
+        let _ = e2;
     }
 
     #[test]

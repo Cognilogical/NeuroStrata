@@ -30,6 +30,7 @@ use super::record::{
 };
 use super::storage::MeshStorage;
 use crate::rdf::build_mesh_canonical_nquads;
+use crate::rdf::dataset_canonical::MeshOrderingMeta;
 
 /// What one drain did. Fielded so the daemon's loop can log it and the tests
 /// can assert on it without parsing a sentence.
@@ -115,10 +116,7 @@ pub fn drain_once(
     let mut committed_records: Vec<MeshRecord> = Vec::with_capacity(entries.len());
 
     for entry in &entries {
-        let (outcome, written) = match apply_one(entry, mesh, node_id, &policy, epoch) {
-            Ok(pair) => pair,
-            Err(e) => return Err(e),
-        };
+        let (outcome, written) = apply_one(entry, mesh, node_id, &policy, epoch)?;
         match outcome {
             ApplyOutcome::Applied => {
                 report.applied += 1;
@@ -407,7 +405,7 @@ fn apply_one(
             (Some(committed), Some(incoming)) if committed == incoming => existing
                 .applied_origins
                 .get(&incoming)
-                .map_or(false, |watermark| watermark.for_origin(node_id).is_some()),
+                .is_some_and(|watermark| watermark.for_origin(node_id).is_some()),
             (Some(_), Some(_)) => false,
             // A record written before the origin was recorded cannot be told
             // apart from another outbox by its number alone, so fall back to
@@ -659,7 +657,7 @@ fn build_record(
     // event, so an archived record carries the archive timestamp forward as
     // its tombstone time (the publish-time update stamp).
     let tombstoned_at = if matches!(state, LifecycleState::Archived) {
-        archived_at.clone()
+        archived_at
     } else {
         None
     };
@@ -723,7 +721,7 @@ fn build_record(
         &entry.memory_type,
         &format!("{:?}", state).to_lowercase(),
         &created_at_str,
-        &node_id,
+        node_id,
         superseded_by_str.as_deref(),
         archived_at_str.as_deref(),
         tombstoned_at_str.as_deref(),
@@ -740,9 +738,11 @@ fn build_record(
         initial_fires,
         valid_to.as_deref(),
         rehearsal_script.as_deref(),
-        entry.bus_generation(),
-        entry.bus_seq,
-        &Default::default(),
+        MeshOrderingMeta {
+            bus_generation: entry.bus_generation(),
+            bus_seq: entry.bus_seq,
+            applied_origins: &Default::default(),
+        },
     );
 
     let patch_op = if matches!(state, LifecycleState::Archived | LifecycleState::Tombstoned) {
@@ -834,7 +834,7 @@ fn sign_record_with_keypair(
     record.signature_scheme = Some(super::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2);
     let val = signing_value(record)?;
     let payload = crate::did::canonical_signing_bytes(&val)?;
-    let sig = crate::did::sign(&payload, &pkey)?;
+    let sig = crate::did::sign(&payload, pkey)?;
     record.signature = Some(crate::did::encode_base64(&sig));
     Ok(())
 }
@@ -931,10 +931,9 @@ pub(super) fn rebuild_rdf_block(record: &MeshRecord, existing: &RdfBlock) -> Opt
         record
             .lifecycle
             .archived_at
-            .clone()
-            .or_else(|| record.lifecycle.tombstoned_at.clone())
+            .or(record.lifecycle.tombstoned_at)
     } else {
-        record.lifecycle.tombstoned_at.clone()
+        record.lifecycle.tombstoned_at
     };
     let tombstoned_at_str = tombstoned_at.as_ref().map(|dt| dt.to_rfc3339());
     let content_str = match &record.content {
@@ -1010,9 +1009,11 @@ pub(super) fn rebuild_rdf_block(record: &MeshRecord, existing: &RdfBlock) -> Opt
         initial_fires,
         valid_to.as_deref(),
         rehearsal_script.as_deref(),
-        record.bus_generation,
-        record.bus_seq,
-        &record.applied_origins,
+        MeshOrderingMeta {
+            bus_generation: record.bus_generation,
+            bus_seq: record.bus_seq,
+            applied_origins: &record.applied_origins,
+        },
     );
     Some(RdfBlock {
         // The rebuilt block retains the existing block's schema/format
@@ -2142,7 +2143,7 @@ mod tests {
 
         // (a) DID-signed when local signing key exists.
         assert!(
-            record.signature.as_ref().map_or(false, |s| !s.is_empty()),
+            record.signature.as_ref().is_some_and(|s| !s.is_empty()),
             "record must carry a non-empty signature"
         );
         let did = record.signer_did.as_ref().expect("signer_did must be set");
@@ -2156,7 +2157,7 @@ mod tests {
         let bundle_path = write_compressed_bundle(
             &mesh.root().join("bundles"),
             "test-bundle",
-            &[record.clone()],
+            std::slice::from_ref(&record),
         )
         .unwrap();
         let roundtrip = crate::synaptic_mesh::import::read_compressed_bundle(&bundle_path).unwrap();
@@ -2634,7 +2635,7 @@ mod tests {
 
         let record = stored_record(&mesh, &id);
         assert!(
-            record.signature.as_ref().map_or(false, |s| !s.is_empty()),
+            record.signature.as_ref().is_some_and(|s| !s.is_empty()),
             "the fresh record carries a non-empty signature"
         );
         assert_verified(&mesh, &record);

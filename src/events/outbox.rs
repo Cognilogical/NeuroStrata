@@ -695,6 +695,7 @@ impl EventOutbox {
     /// [`EventOutbox::open`] with an explicit compaction cap. Production uses
     /// the default; tests use a small cap to exercise the size rule without
     /// writing eight megabytes.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_with_max_bytes(dir: &Path, max_bytes: u64) -> Result<Self, EventOutboxError> {
         Self::open_with_limits(dir, max_bytes, MAX_PENDING_ENTRIES_PER_CLASS)
     }
@@ -718,6 +719,7 @@ impl EventOutbox {
             .create(true)
             .read(true)
             .write(true)
+            .truncate(false)
             .open(dir.join(INSTANCE_LOCK_FILE_NAME))?;
         instance_lock.lock_exclusive()?;
         let path = dir.join(OUTBOX_FILE_NAME);
@@ -822,10 +824,7 @@ impl EventOutbox {
     ) -> Result<T, EventOutboxError> {
         use fs2::FileExt;
         self.instance_lock.lock_exclusive().map_err(|e| {
-            EventOutboxError::Io(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("outbox advisory lock: {e}"),
-            ))
+            EventOutboxError::Io(std::io::Error::other(format!("outbox advisory lock: {e}")))
         })?;
         let out = f();
         let _ = FileExt::unlock(&self.instance_lock);
@@ -886,6 +885,7 @@ impl EventOutbox {
     /// `sync_data`, and only then record it in the mirror and return its
     /// sequence. A failed append changes nothing -- no mirror entry, no
     /// sequence consumed, and no bytes (the write step rolls the file back).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn append(
         &self,
         class: EventClass,
@@ -1022,6 +1022,7 @@ impl EventOutbox {
     }
 
     /// This class's unacknowledged entries, in sequence order.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn pending(&self, class: EventClass) -> Vec<OutboxEntry> {
         let inner = match self.lock() {
             Ok(inner) => inner,
@@ -1327,6 +1328,10 @@ fn sync_dir(dir: &Path) {
 #[cfg(unix)]
 pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), std::io::Error> {
     use std::os::unix::fs::MetadataExt;
+    // Checking only the leaf is not enough: `create_dir_all` and
+    // `OpenOptions` follow symlinked ANCESTORS too. Refuse an existing
+    // symlink anywhere on the way to the outbox before creation, chmod, or
+    // an append can touch the redirected path.
     for ancestor in path.ancestors() {
         match std::fs::symlink_metadata(ancestor) {
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -1336,6 +1341,9 @@ pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), 
                 ))
             }
             Ok(_) => {}
+            // A missing ancestor is created below. Any other error means this
+            // check cannot vouch for the path, and silently skipping it would
+            // let the following create/open follow an unverified redirect.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
@@ -1363,6 +1371,9 @@ pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), 
 
 #[cfg(not(unix))]
 pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), std::io::Error> {
+    // Best-effort on non-Unix: refuse symlinks/junction-like reparse points.
+    // Checking only the leaf is not enough: `create_dir_all` and
+    // `OpenOptions` follow symlinked ANCESTORS too.
     for ancestor in path.ancestors() {
         match std::fs::symlink_metadata(ancestor) {
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -1372,6 +1383,9 @@ pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), 
                 ))
             }
             Ok(_) => {}
+            // A missing ancestor is created below. Any other error means this
+            // check cannot vouch for the path, and silently skipping it would
+            // let the following create/open follow an unverified redirect.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }

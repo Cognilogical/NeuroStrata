@@ -243,10 +243,11 @@ async function main() {
   if (!hasWorkingSet && typeof handler === 'function') {
     const reply = await handler(event);
     // SubagentStop is shaped like Stop: no wake-up context fields.
+    // Literal gate (same predicate as the standalone cli-hook.mjs): do not
+    // key this on ambient directory name/env, or differently named runner
+    // dirs diverge from the standalone hook.
     const out =
-      HARNESS === "claude" && (name === "Stop" || name === "SubagentStop")
-        ? stopReply(reply)
-        : reply;
+      name === "Stop" || name === "SubagentStop" ? stopReply(reply) : reply;
     await writeStdout(JSON.stringify(out));
     return;
   }
@@ -254,10 +255,11 @@ async function main() {
     if (typeof handler === "function") {
       const reply = await handler(event);
       // SubagentStop is shaped like Stop: no wake-up context fields.
+      // Literal gate (same predicate as the standalone cli-hook.mjs): do not
+      // key this on ambient directory name/env, or differently named runner
+      // dirs diverge from the standalone hook.
       const out =
-        HARNESS === "claude" && (name === "Stop" || name === "SubagentStop")
-          ? stopReply(reply)
-          : reply;
+        name === "Stop" || name === "SubagentStop" ? stopReply(reply) : reply;
       await writeStdout(JSON.stringify(out));
       return;
     }
@@ -6521,7 +6523,9 @@ export default {};
             (Some("PostToolUse"), None, &[], &empty, 0),
             (Some("SubagentStop"), None, &["THROW"], &empty, 0),
             (Some("Stop"), None, &["THROW"], &empty, 2),
-            (Some("Stop"), None, &[], &ran, 0),
+            // Stop/SubagentStop replies are shaped by the runner for every
+            // harness (no wake-up context fields), not only Claude-named dirs.
+            (Some("Stop"), None, &[], &json!({ "continue": true }), 0),
         ];
         for (named, copilot, flags, expected, code) in cases {
             let Some((reply, status)) = run_installed_runner(named, copilot, flags) else {

@@ -7837,8 +7837,19 @@ const settledPending = new Map<string, string[]>()
 const failedGiveBacks = new Map<string, string[]>()
 const FAILED_GIVE_BACKS_MAX = 64
 
+function boundedSessionKey(session: TouchSession): string {
+  // Bounded deterministic key (F0377/V15): never embed raw session strings.
+  const raw = `${session.session_id ?? ''}\u0000${session.agent_id ?? ''}`
+  let h = 2166136261
+  for (let i = 0; i < raw.length; i++) {
+    h ^= raw.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  return (h >>> 0).toString(16).padStart(8, '0')
+}
+
 function giveBackKey(namespace: string, session: TouchSession): string {
-  return `${namespace}\u0000${JSON.stringify(session)}`
+  return `${namespace}\u0000${boundedSessionKey(session)}`
 }
 
 /** Adds `requests` to `map`'s list for `key`, once each, newest kept. */
@@ -8291,12 +8302,18 @@ export async function prefetchMemoriesForFiles(
     // nothing found.
     const notLookedUp = asString(entry.not_looked_up)
     const error = asString(entry.error)
+    // Bounded (F0380/V19): plugin-appended error lines count against the
+    // same reply budget as rows, so a failing path cannot bloat the context.
+    const appendBoundedSnippet = (line: string) => {
+      const max = 240
+      snippets.push(line.length > max ? line.slice(0, max) + '...' : line)
+    }
     if (notLookedUp)
-      snippets.push(
+      appendBoundedSnippet(
         `[NeuroStrata] Not looked up for ${path}: ${notLookedUp}. Call neurostrata_memories_for_file for it.`
       )
     else if (error)
-      snippets.push(
+      appendBoundedSnippet(
         `[NeuroStrata] Governing-memory lookup failed for ${path}: ${error.slice(0, 200)}. Call neurostrata_memories_for_file for it.`
       )
     out.push({

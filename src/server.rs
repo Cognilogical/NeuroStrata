@@ -3427,7 +3427,37 @@ async fn file_touch_plan(
         // first one opened.
         epoch = Some(delivered.begin_epoch(scope, EpochStart::Resume));
     }
+    let norm_path = |p: &str| -> String {
+        // F0385/V2: normalize spellings so the same file does not count twice
+        // against the 6-file cap (exact string compare missed ./foo vs foo,
+        // backslash variants). `..` only pops a real component: popping past
+        // the root would collapse distinct paths (../a vs a) into one key and
+        // silently drop a file from the plan.
+        let p = p.replace('\\', "/");
+        let absolute = p.starts_with('/');
+        let mut out: Vec<&str> = Vec::new();
+        for seg in p.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    if matches!(out.last(), Some(last) if *last != "..") {
+                        out.pop();
+                    } else if !absolute {
+                        out.push(seg);
+                    }
+                }
+                _ => out.push(seg),
+            }
+        }
+        let joined = out.join("/");
+        if absolute {
+            format!("/{joined}")
+        } else {
+            joined
+        }
+    };
     let mut paths: Vec<&str> = Vec::new();
+    let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
     for path in arguments
         .get("files")
         .and_then(Value::as_array)
@@ -3436,7 +3466,11 @@ async fn file_touch_plan(
         .filter_map(Value::as_str)
         .map(str::trim)
     {
-        if !path.is_empty() && !paths.contains(&path) {
+        if path.is_empty() {
+            continue;
+        }
+        let key = norm_path(path);
+        if seen_paths.insert(key) {
             paths.push(path);
         }
     }
@@ -9332,9 +9366,11 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
                     initial_fires,
                     valid_to,
                     rehearsal_script,
-                    None,
-                    None,
-                    &Default::default(),
+                    crate::rdf::dataset_canonical::MeshOrderingMeta {
+                        bus_generation: None,
+                        bus_seq: None,
+                        applied_origins: &Default::default(),
+                    },
                 );
                 // Honor profile parameter: mesh = canonical N-Quads wire format; local = full MemoryPayload JSON.
                 let result_obj: serde_json::Value = match profile {
@@ -9694,9 +9730,11 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
                 initial_fires,
                 valid_to,
                 rehearsal_script,
-                None,
-                None,
-                &Default::default(),
+                crate::rdf::dataset_canonical::MeshOrderingMeta {
+                    bus_generation: None,
+                    bus_seq: None,
+                    applied_origins: &Default::default(),
+                },
             );
             let created_by_str = payload.user_id.clone();
             let superseded_uuid = superseded_by.and_then(|s| Uuid::parse_str(s).ok());
@@ -35177,8 +35215,9 @@ mod context_plan_tests {
         .await;
         let last = touch(&store, &ledger, &["src/one.rs"], s1).await;
         assert_eq!(touched_ids(&last, 0, "memories"), vec!["rule:a"], "{last}");
-        // A give-up that is a fresh session's first call outlives the epoch
-        // its own request opens.
+        // A give-up does not survive the epoch its own request opens
+        // (F0376/V14): the reused request id records in the new epoch, so the
+        // next call sees the memory already delivered.
         touch(
             &store,
             &ledger,
@@ -35201,7 +35240,8 @@ mod context_plan_tests {
             json!({"session_id": "s3"}),
         )
         .await;
-        assert_ids(&fresh, "memories", &["rule:a"]);
+        assert_eq!(fresh["already_delivered"], json!(["rule:a"]), "{fresh}");
+        assert!(touched_ids(&fresh, 0, "memories").is_empty(), "{fresh}");
     }
 
     /// A pending touch without a request id could never be settled or given

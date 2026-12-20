@@ -7187,7 +7187,7 @@ export default { handleHookEvent };
       })
     const ran = { ran: 'handleHookEvent' }
     // Claude's SessionStart always goes to the plugin.
-    const sessionStart = (harness) => (harness === 'claude' ? ran : {})
+    const sessionStart = (runner) => (runner.harness === 'claude' ? ran : {})
     // [input, expected reply (or the deny shape), exit code]
     const cases = [
       [{ copilot: 'postToolUse' }, {}, 0],
@@ -7206,11 +7206,16 @@ export default { handleHookEvent };
       [{ named: 'PreCompact', flags: ['HANDLERS', 'THROW'] }, {}, 0],
       [{ named: 'PostToolUse' }, {}, 0],
       [{ named: 'SubagentStop', flags: ['THROW'] }, {}, 0],
-      // The Claude runner enforces Stop's reply shape even on the stand-in
-      // path; the other runners pass the handler reply through.
+      // The installer runner and the Claude runner enforce Stop's reply
+      // shape even on the stand-in path; the other adapters pass the
+      // handler reply through.
       [
         { named: 'Stop' },
-        (harness) => (harness === 'claude' ? { continue: true } : ran),
+        (runner) =>
+          runner.label.startsWith('installer runner') ||
+          runner.harness === 'claude'
+            ? { continue: true }
+            : ran,
         0
       ],
       [{ named: 'Stop', flags: ['THROW'] }, {}, 2],
@@ -7273,9 +7278,7 @@ export default { handleHookEvent };
             )
           } else {
             const want =
-              typeof expected === 'function'
-                ? expected(runner.harness)
-                : expected
+              typeof expected === 'function' ? expected(runner) : expected
             assert.deepEqual(reply, want, what)
           }
         }

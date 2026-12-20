@@ -562,10 +562,11 @@ pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelCla
         .and_then(|t| age_of_timestamp(t, now))
     {
         // A future stamp (negative age) is clamped to zero for liveness, so it
-        // reads as Live for any amount of future skew. That would strand the
-        // claim if left unrepaired; [`seen_at_due`] treats a negative age as due
-        // so the holder's next call rewrites the stamp to the daemon clock, after
-        // which the stamp ages normally and can go stale.
+        // reads as Live. That would strand the claim if left unrepaired;
+        // [`seen_at_due`] treats a negative age as due so the holder's next call
+        // rewrites the stamp to the daemon clock, after which the stamp ages
+        // normally and can go stale. The effective bound is therefore
+        // STALE_AFTER_SECS from the repair point (not from the future stamp).
         Some(a) if a.max(0) <= STALE_AFTER_SECS => KernelClaimState::Live,
         _ => KernelClaimState::Stale,
     }
@@ -1102,6 +1103,24 @@ mod tests {
         );
     }
 
+    /// F0362: touch() must not rewrite claimed_at.
+    #[test]
+    fn touch_does_not_rewrite_claimed_at() {
+        let mut task = serde_json::Map::new();
+        task.insert("status".into(), json!("in_progress"));
+        task.insert("updated_at".into(), json!(ts(10)));
+        let mut c = claim(10);
+        let claimed_at = ts(5000);
+        c.holder = holder("ses_A");
+        c.claimed_at = Some(claimed_at.clone());
+        c.seen_at = Some(ts(2000));
+        write_claim(&mut task, &c, Some("ses_A"));
+        assert!(touch(&mut task, "ses_A", NOW, "2026-11-24T11:00:00Z"));
+        let after = read_claim(&Value::Object(task)).expect("claim");
+        assert_eq!(after.claimed_at.as_deref(), Some(claimed_at.as_str()));
+        assert_eq!(after.seen_at.as_deref(), Some("2026-11-24T11:00:00Z"));
+    }
+
     #[test]
     fn seen_at_due_repairs_a_future_stamp_and_renews_an_aged_one() {
         assert!(
@@ -1116,6 +1135,11 @@ mod tests {
         let mut missing = claim(10);
         missing.seen_at = None;
         assert!(seen_at_due(&missing, NOW), "a missing seen_at renews");
+        assert_eq!(
+            state(&missing, Some(NOW - 10), NOW),
+            KernelClaimState::Stale,
+            "missing seen_at is stale via the liveness path (not just the boolean helper)"
+        );
     }
 
     /// F0362: a future-dated seen_at must not print a negative age.

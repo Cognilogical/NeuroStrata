@@ -119,6 +119,23 @@ fn enqueue_coalesced(
 /// ingest.
 const UNLABELLED_GONE_PATH_IS_A_FILE: bool = !cfg!(windows);
 
+/// `NotFound` and (on Unix) `ENOTDIR` both mean the path is absent: ENOTDIR
+/// happens when a parent component is a file, so the named path cannot exist.
+fn is_not_found_like(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::ENOTDIR)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 /// Was a rename's old path a file? A rename moves the entry, so a regular
 /// file at the destination says yes and a folder there says no. Without
 /// this, moving `scripts/build` into `target/` would leave its node: the old
@@ -137,11 +154,9 @@ fn rename_source_was_file(destination: &Path) -> bool {
         // A file or any symlink (even dangling) is an entry: the old path had
         // something to move, so its node must drop.
         Ok(meta) => meta.is_file() || meta.file_type().is_symlink(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            UNLABELLED_GONE_PATH_IS_A_FILE
-        }
-        // Unreadable for another reason (permissions, ELOOP, ENOTDIR, race):
-        // the answer is unknown. Do not claim "file" — unknown is not proof of
+        Err(error) if is_not_found_like(&error) => UNLABELLED_GONE_PATH_IS_A_FILE,
+        // Unreadable for another reason (permissions, ELOOP, race): the answer
+        // is unknown. Do not claim "file" — unknown is not proof of
         // deletion/kind, and a false file claim could retire a live node.
         Err(error) => {
             tracing::debug!(
@@ -155,12 +170,13 @@ fn rename_source_was_file(destination: &Path) -> bool {
 }
 
 /// Whether the unlabelled side of an FSEvents/kqueue rename is gone. Only
-/// `NotFound` proves it. Any other metadata error (permissions, race, ENOTDIR)
-/// is unknown; treat as not-gone so we do not convert a live path into a removal.
+/// `NotFound` (or `ENOTDIR`) proves it. Any other metadata error (permissions,
+/// race, ELOOP) is unknown; treat as not-gone so we do not convert a live path
+/// into a removal.
 fn unlabelled_rename_side_is_gone(path: &Path) -> bool {
     match std::fs::symlink_metadata(path) {
         Ok(_) => false,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) if is_not_found_like(&error) => true,
         Err(error) => {
             tracing::debug!(
                 "unlabelled rename path {} unreadable ({}); treating as not gone",
@@ -515,22 +531,34 @@ fn translate_native_event(
             (WatchEventKind::Remove, None)
         }
         // A raced modify-then-delete can surface as Modify for a path that is
-        // already gone. Only a proven NotFound is translated to Remove; other
-        // stat errors stay Modify (unknown != deleted).
+        // already gone. Only a proven NotFound/ENOTDIR is translated to Remove;
+        // other stat errors stay Modify (unknown != deleted) and are logged.
         EventKind::Modify(_) => match std::fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                (WatchEventKind::Remove, None)
+            Err(error) if is_not_found_like(&error) => (WatchEventKind::Remove, None),
+            Err(error) => {
+                tracing::debug!(
+                    "modify path {} unreadable ({}); keeping Modify (unknown != deleted)",
+                    path.display(),
+                    error
+                );
+                (WatchEventKind::Modify, None)
             }
-            _ => (WatchEventKind::Modify, None),
+            Ok(_) => (WatchEventKind::Modify, None),
         },
         EventKind::Remove(_) => (WatchEventKind::Remove, None),
         // Unknown top-level kinds: apply the same NotFound translation as
         // Modify so a raced delete is not silently kept as Modify.
         EventKind::Any | EventKind::Other => match std::fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                (WatchEventKind::Remove, None)
+            Err(error) if is_not_found_like(&error) => (WatchEventKind::Remove, None),
+            Err(error) => {
+                tracing::debug!(
+                    "unknown-kind path {} unreadable ({}); keeping Modify (unknown != deleted)",
+                    path.display(),
+                    error
+                );
+                (WatchEventKind::Modify, None)
             }
-            _ => (WatchEventKind::Modify, None),
+            Ok(_) => (WatchEventKind::Modify, None),
         },
     };
     // notify labels removals differently by backend: Linux/inotify may label a
@@ -3143,40 +3171,70 @@ mod tests {
         assert!(!translated.removed_file);
     }
 
-    /// P3-2a: a stat error that is not `NotFound` (here ENOTDIR through a
-    /// regular file) is unknown, not proof of a file, so the answer is false.
+    /// A path whose ancestor is a symlink loop: `symlink_metadata` fails with
+    /// ELOOP, an error that proves nothing about existence.
     #[cfg(unix)]
-    #[test]
-    fn rename_source_was_file_non_not_found_error_is_false() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("file");
-        std::fs::write(&file, "x").unwrap();
-        let through_file = file.join("child");
-        assert!(!rename_source_was_file(&through_file));
+    fn eloop_path(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::symlink;
+        let a = dir.join("a");
+        let b = dir.join("b");
+        symlink(&b, &a).unwrap();
+        symlink(&a, &b).unwrap();
+        a.join("child")
     }
 
-    /// P3-2b/c: a non-`NotFound` stat error is unknown, so an unlabelled
-    /// rename side must not be read as gone (which would turn a live path
-    /// into a removal).
+    /// P3-2a: a stat error that is neither `NotFound` nor `ENOTDIR` (here
+    /// ELOOP) is unknown, not proof of a file, so the answer is false.
     #[cfg(unix)]
     #[test]
-    fn unlabelled_rename_side_non_not_found_error_is_not_gone() {
+    fn rename_source_was_file_unknown_error_is_false() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("file");
-        std::fs::write(&file, "x").unwrap();
-        let through_file = file.join("child");
-        assert!(!unlabelled_rename_side_is_gone(&through_file));
+        let looped = eloop_path(dir.path());
+        assert!(!rename_source_was_file(&looped));
+    }
+
+    /// P3-2b/c: a non-`NotFound`/`ENOTDIR` stat error is unknown, so an
+    /// unlabelled rename side must not be read as gone (which would turn a
+    /// live path into a removal).
+    #[cfg(unix)]
+    #[test]
+    fn unlabelled_rename_side_unknown_error_is_not_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let looped = eloop_path(dir.path());
+        assert!(!unlabelled_rename_side_is_gone(&looped));
     }
 
     /// P3-2c at the translation boundary: a `Modify` whose stat fails for a
-    /// reason other than `NotFound` stays a `Modify` upsert, not a removal.
+    /// reason other than `NotFound`/`ENOTDIR` stays a `Modify` upsert, not a
+    /// removal.
     #[cfg(unix)]
     #[test]
-    fn translate_native_modify_non_not_found_error_stays_modify() {
+    fn translate_native_modify_unknown_error_stays_modify() {
+        let dir = tempfile::tempdir().unwrap();
+        let looped = eloop_path(dir.path());
+        let roots = Mutex::new(HashSet::from([dir.path().to_path_buf()]));
+        let pending = Mutex::new(HashMap::new());
+        let ev = Event {
+            kind: EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content)),
+            paths: vec![looped],
+            attrs: Default::default(),
+        };
+        let translated = translate_native_event(&ev, &pending, &roots).unwrap();
+        assert_eq!(translated.kind, WatchEventKind::Modify);
+        assert!(!translated.removed_file);
+    }
+
+    /// `ENOTDIR` is absence, not an unknown error: a path through a regular
+    /// file cannot exist, so it is judged gone exactly like `NotFound`.
+    #[cfg(unix)]
+    #[test]
+    fn enotdir_path_is_judged_gone_like_not_found() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("file");
         std::fs::write(&file, "x").unwrap();
         let through_file = file.join("child");
+        assert!(rename_source_was_file(&through_file));
+        assert!(unlabelled_rename_side_is_gone(&through_file));
         let roots = Mutex::new(HashSet::from([dir.path().to_path_buf()]));
         let pending = Mutex::new(HashMap::new());
         let ev = Event {
@@ -3185,8 +3243,8 @@ mod tests {
             attrs: Default::default(),
         };
         let translated = translate_native_event(&ev, &pending, &roots).unwrap();
-        assert_eq!(translated.kind, WatchEventKind::Modify);
-        assert!(!translated.removed_file);
+        assert_eq!(translated.kind, WatchEventKind::Remove);
+        assert!(translated.removed_file);
     }
 
     /// A rename's old side seen alone (moved out of the root, or the pair was
