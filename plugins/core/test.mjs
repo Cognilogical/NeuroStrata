@@ -10568,7 +10568,15 @@ describe('working-set GC decision and strict state', () => {
       } finally {
         console.error = originalError
       }
-      assert.equal(readFileSync(path, 'utf8'), parentRecord)
+      const afterChild = JSON.parse(readFileSync(path, 'utf8'))
+      assert.deepEqual(
+        afterChild.working_set,
+        JSON.parse(parentRecord).working_set
+      )
+      const childSlot = afterChild.child_working_sets['child-session']
+      assert.equal(childSlot.turn_seq, 7)
+      assert.equal(childSlot.golden_injected_fingerprint, golden)
+      assert.equal(childSlot.tool_output_digests.length, 1)
       assert.deepEqual(childWarnings, [])
 
       // A caller with a blank session id replaces nothing.
@@ -10651,7 +10659,247 @@ describe('working-set GC decision and strict state', () => {
       const file = join(root, '.NeuroStrata', 'active_session.json')
       const parentRecord = readFileSync(file, 'utf8')
       assert.deepEqual(await call('later-child'), history)
-      assert.equal(readFileSync(file, 'utf8'), parentRecord)
+      const afterChild = JSON.parse(readFileSync(file, 'utf8'))
+      assert.deepEqual(
+        afterChild.working_set,
+        JSON.parse(parentRecord).working_set
+      )
+      assert.equal(
+        afterChild.child_working_sets['later-child'].session_id,
+        'later-child'
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('learns a missed child from the host lookup and keeps its write out of the root record', async () => {
+    const root = canonicalTempDir('ns-core-ws-host-parent-')
+    try {
+      const parentScope = wsScope(root, { sessionId: 'ses-parent' })
+      const childScope = wsScope(root, { sessionId: 'ses-child' })
+      const path = wsParent(
+        root,
+        wsState(parentScope, {
+          roots: [wsNode('task:parent-task', 'task_header')]
+        })
+      )
+      const parentBefore = JSON.parse(readFileSync(path, 'utf8')).working_set
+      const asked = []
+      await initialize({
+        location: { directory: root },
+        config: { namespace: 'NeuroStrata' },
+        session: {
+          get: async ({ sessionID }) => {
+            asked.push(sessionID)
+            return sessionID === 'ses-child'
+              ? { id: sessionID, parentID: 'ses-parent' }
+              : { id: sessionID }
+          },
+          hook: () => {}
+        }
+      })
+      await persistWorkingSet(childScope, wsState(childScope, { turn_seq: 2 }))
+      const saved = JSON.parse(readFileSync(path, 'utf8'))
+      // The child never takes the root slot, even though the event stream
+      // never said it was a child.
+      assert.deepEqual(saved.working_set, parentBefore)
+      assert.equal(saved.session_parents['ses-child'], 'ses-parent')
+      assert.equal(saved.child_working_sets['ses-child'].turn_seq, 2)
+      assert.equal((await loadWorkingSet(childScope)).turn_seq, 2)
+      const mod = await import('./dist/index.js')
+      assert.deepEqual(mod.callerSession('ses-child'), {
+        sessionId: 'ses-parent',
+        agentId: 'ses-child'
+      })
+      assert.ok(asked.includes('ses-child'), asked.join(','))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('keeps a known child in its own slot after the parent session ends', async () => {
+    const root = canonicalTempDir('ns-core-ws-child-slot-')
+    try {
+      const parentScope = wsScope(root, { sessionId: 'ses-parent-2' })
+      const childScope = wsScope(root, { sessionId: 'ses-child-2' })
+      recordSessionParent(childScope.sessionId, parentScope.sessionId)
+      const path = wsParent(
+        root,
+        wsState(parentScope, {
+          golden_rules: ['always claim first'],
+          roots: [wsNode('task:parent-task', 'task_header')]
+        })
+      )
+      const parentRecord = JSON.parse(readFileSync(path, 'utf8'))
+      const golden = 'a'.repeat(64)
+      await persistWorkingSet(childScope, wsState(childScope, { turn_seq: 1 }))
+      await persistInjectionMarks(
+        childScope,
+        golden,
+        null,
+        wsState(childScope, { turn_seq: 1 })
+      )
+      await recordReadOutput(childScope, 'read text', 'read', 'src/a.ts', [])
+      const saved = JSON.parse(readFileSync(path, 'utf8'))
+      assert.deepEqual(saved.working_set, parentRecord.working_set)
+      assert.equal(
+        saved.child_working_sets['ses-child-2'].golden_injected_fingerprint,
+        golden
+      )
+      assert.equal(
+        saved.child_working_sets['ses-child-2'].tool_output_digests.length,
+        1
+      )
+
+      // The child's own mark stops the rules from being sent again.
+      const mod = await import('./dist/index.js')
+      const first = await mod.workingSetInjection(
+        childScope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      assert.match(first, /always claim first/)
+      const second = await mod.workingSetInjection(childScope, {
+        changed: true
+      })
+      assert.ok(!second.includes('always claim first'), second)
+
+      // The parent's end is not the child's: it keeps loading and persisting.
+      mod.openCodeSessionReport(
+        {
+          type: 'session.created',
+          data: {
+            sessionID: parentScope.sessionId,
+            location: { directory: root }
+          }
+        },
+        root,
+        new Set()
+      )
+      mod.openCodeSessionReport(
+        { type: 'session.deleted', data: { sessionID: parentScope.sessionId } },
+        root,
+        new Set()
+      )
+      await persistWorkingSet(childScope, wsState(childScope, { turn_seq: 2 }))
+      assert.equal((await loadWorkingSet(childScope)).turn_seq, 2)
+      const after = JSON.parse(readFileSync(path, 'utf8'))
+      assert.deepEqual(after.working_set, parentRecord.working_set)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('refuses a stale-epoch write and an ended session replacing another record', async () => {
+    const root = canonicalTempDir('ns-core-ws-stale-')
+    try {
+      const scope = wsScope(root, { sessionId: 'ses-live' })
+      const path = wsParent(root, wsState(scope, { turn_seq: 4 }))
+      const before = readFileSync(path, 'utf8')
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        incrementSessionEpoch(scope.sessionId)
+        await persistWorkingSet(scope, wsState(scope, { turn_seq: 5 }))
+      } finally {
+        console.error = original
+      }
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) => line.includes('earlier epoch')),
+        warnings.join('\n')
+      )
+      resetModuleState()
+
+      // A session the stream saw end must not replace a live one's record.
+      const ended = wsScope(root, { sessionId: 'ses-ended' })
+      const live = wsScope(root, { sessionId: 'ses-live-2' })
+      wsParent(root, wsState(live, { turn_seq: 9 }))
+      const liveRecord = readFileSync(path, 'utf8')
+      const mod = await import('./dist/index.js')
+      const notOurs = new Set()
+      mod.openCodeSessionReport(
+        {
+          type: 'session.created',
+          data: { sessionID: 'ses-ended', location: { directory: root } }
+        },
+        root,
+        notOurs
+      )
+      mod.openCodeSessionReport(
+        { type: 'session.deleted', data: { sessionID: 'ses-ended' } },
+        root,
+        notOurs
+      )
+      await persistWorkingSet(ended, wsState(ended, { turn_seq: 1 }))
+      assert.equal(readFileSync(path, 'utf8'), liveRecord)
+
+      // A later session at epoch 0 still replaces an ended one's epoch-3 record.
+      wsParent(root, wsState(ended, { session_id: 'gone', epoch: 3 }))
+      await persistInjectionMarks(scope, 'b'.repeat(64), null, wsState(scope))
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(saved.session_id, scope.sessionId)
+      assert.equal(saved.golden_injected_fingerprint, 'b'.repeat(64))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('folds a changed frame only when the session already owned the record', async () => {
+    const root = canonicalTempDir('ns-core-ws-no-takeover-fold-')
+    try {
+      const a = wsScope(root, { sessionId: 'ses-a' })
+      const b = wsScope(root, { sessionId: 'ses-b' })
+      const path = wsParent(
+        root,
+        wsState(a, { roots: [wsNode('task:t1', 'task_header')] }),
+        { golden_rules: ['keep this rule in view'] }
+      )
+      // A first record is written like a takeover: nothing to fold yet.
+      const seeded = JSON.parse(readFileSync(path, 'utf8'))
+      delete seeded.working_set
+      writeFileSync(path, JSON.stringify(seeded, null, 2))
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const history = Array.from({ length: 30 }, (_, i) => `message ${i}`)
+      const call = async (sessionID) => {
+        const event = {
+          sessionID,
+          system: [],
+          messages: history.map((text) => ({
+            role: 'user',
+            content: [{ type: 'text', text }]
+          }))
+        }
+        await sessionContextHandler(event, config)
+        assert.ok(event.system[0].text.includes('keep this rule in view'))
+        return event.messages.slice(0, -1).map((m) => m.content[0].text)
+      }
+      assert.deepEqual(await call('ses-a'), history)
+      // Alternating takeovers never fold: the frame each session sends is
+      // all it has of this conversation.
+      assert.deepEqual(await call('ses-b'), history)
+      assert.deepEqual(await call('ses-a'), history)
+      assert.deepEqual(await call('ses-b'), history)
+
+      // A frame change on the session's own record still folds.
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.golden_rules = ['keep this rule in view', 'and this one too']
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      const folded = await call('ses-b')
+      assert.ok(folded[0].startsWith(WORKING_SET_STRIDE_MARKER), folded[0])
+      assert.ok(folded[1].startsWith(WORKING_SET_STRIDE_MARKER), folded[1])
+      assert.ok(folded.length < history.length, String(folded.length))
+      assert.deepEqual(folded.slice(2), history.slice(16))
     } finally {
       rmSync(root, { recursive: true, force: true })
       resetModuleState()
