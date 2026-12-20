@@ -2490,6 +2490,46 @@ ns:CriticalityShape a sh:NodeShape ;
         );
     }
 
+    /// #746 F0051: the local-name split is total on adversarial input: every
+    /// branch must handle missing segments without panicking on an unwrap or
+    /// a non-char-boundary slice.
+    #[test]
+    fn normalize_ontobug_field_never_panics_on_malformed_iri_inputs() {
+        let inputs = [
+            "",
+            " ",
+            "<",
+            ">",
+            "<>",
+            "http://",
+            "http:///",
+            "http://ex.org/#",
+            "http://ex.org/?",
+            "http://[::1",
+            "http://ex.org/%ZZ",
+            "urn:",
+            "a:b:c",
+            "_:",
+            "_:b0",
+            "prefix:",
+            ":local",
+            "tag:example.com,2020:foo/bar",
+            "https://example.com/vocab#group#Thing",
+            "é/𝄞",
+            "\u{0}\u{1F}\u{7F}",
+            "\\\\server\\share",
+        ];
+        for raw in inputs {
+            let plain = normalize_ontobug_field(raw);
+            let _ = normalize_ontobug_field_for_focus(raw, Some(raw));
+            let _ = normalize_ontobug_field_for_focus(raw, None);
+            assert!(
+                !plain.starts_with('<'),
+                "normalized label must not keep transport brackets: {raw:?} -> {plain:?}"
+            );
+        }
+    }
+
     #[test]
     fn validate_rdf_with_ontobug_attributes_task_status_to_focus_node() {
         let shapes = r#"
