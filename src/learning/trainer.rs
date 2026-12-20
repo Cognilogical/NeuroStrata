@@ -1458,6 +1458,11 @@ mod tests {
                 .unwrap();
         assert_eq!(tokenizer["model"]["type"], "WordLevel");
         assert_eq!(tokenizer["pre_tokenizer"]["type"], "Whitespace");
+        assert!(
+            crate::laya::is_minimal_whitespace_tokenizer_json(&tokenizer),
+            "trainer must emit the built-in minimal whitespace tokenizer contract \
+             (recognized by the loader as the whitespace path, not a degenerate <unk> encoder)"
+        );
         let model_bytes = std::fs::read(cand.join("model.onnx")).unwrap();
         assert!(model_bytes.len() > 256);
         assert_ne!(model_bytes, builtin_onnx_model_bytes());

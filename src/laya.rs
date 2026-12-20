@@ -23,8 +23,13 @@ pub const LAYA_PAIR_FEATURE_NAMES: [&str; 6] = [
 /// Minimal whitespace WordLevel tokenizer JSON. Non-stub bundles must ship an
 /// explicit tokenizer.json; a present-but-corrupt file is always fail-closed
 /// (no silent whitespace downgrade), while the shipped stub bundle may omit it.
-/// This tokenizer makes whitespace tokenization an explicit, loadable contract
-/// for the linear/whitespace feature path.
+///
+/// This tokenizer is the explicit contract for the whitespace feature path:
+/// it is intentionally degenerate as a real WordLevel vocabulary (only
+/// `<unk>`), so the loader recognizes this exact built-in artifact and uses
+/// the whitespace tokenization path as authoritative for it. That keeps
+/// ordinary words distinguishable (matching training/recording) while a real
+/// supplied tokenizer remains authoritative over whitespace.
 pub fn minimal_whitespace_tokenizer_json() -> serde_json::Value {
     serde_json::json!({
         "version": "1.0",
@@ -41,6 +46,14 @@ pub fn minimal_whitespace_tokenizer_json() -> serde_json::Value {
             "unk_token": "<unk>"
         }
     })
+}
+
+/// True when `value` is the built-in minimal whitespace tokenizer emitted by
+/// [`minimal_whitespace_tokenizer_json`]. This specific artifact is
+/// semantically "whitespace tokenization" and must not be used as a real
+/// WordLevel encoder (its only vocab entry is `<unk>`).
+pub fn is_minimal_whitespace_tokenizer_json(value: &serde_json::Value) -> bool {
+    *value == minimal_whitespace_tokenizer_json()
 }
 
 /// The local learning root: env override first, then the per-user data dir.

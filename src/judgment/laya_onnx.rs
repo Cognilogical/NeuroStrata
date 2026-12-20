@@ -475,15 +475,47 @@ fn parse_bundle_tokenizer(path: &Path, bytes: &[u8]) -> Result<Arc<Tokenizer>> {
         .map_err(|e| anyhow!("tokenizer.json at {} failed to parse: {e}", path.display()))
 }
 
+/// Outcome of reading a bundle's `tokenizer.json`.
+///
+/// A real tokenizer is authoritative for feature extraction. The built-in
+/// minimal whitespace tokenizer is a present, valid contract artifact but is
+/// intentionally degenerate as a WordLevel encoder (only `<unk>`), so it maps
+/// to the whitespace tokenization path to keep ordinary words distinguishable.
+#[derive(Clone)]
+enum BundleTokenizerLoad {
+    /// No `tokenizer.json` present (only allowed for the shipped stub bundle).
+    Absent,
+    /// The exact built-in minimal whitespace tokenizer: present and valid, but
+    /// feature extraction must use the whitespace path.
+    BuiltinWhitespace,
+    /// A real supplied tokenizer; authoritative over whitespace.
+    Real(Arc<Tokenizer>),
+}
+
+impl BundleTokenizerLoad {
+    fn tokenizer(&self) -> Option<Arc<Tokenizer>> {
+        match self {
+            Self::Real(tok) => Some(Arc::clone(tok)),
+            Self::Absent | Self::BuiltinWhitespace => None,
+        }
+    }
+
+    fn is_absent(&self) -> bool {
+        matches!(self, Self::Absent)
+    }
+}
+
 /// The tokenizer a bundle supplies for pair-feature computation.
 /// One loader feeds both scoring (`judge_duplicates`) and recording (the
 /// server's pair-feature capture through `JudgmentProvider`), so the two paths
 /// cannot disagree about how content is tokenized. A present-but-unreadable,
 /// oversized, or corrupt file is an error (fail closed) — never an implicit
 /// whitespace fallback that would silently change feature extraction. An absent
-/// file is `None`: the shipped stub bundle predates the tokenizer and never
+/// file is `Absent`: the shipped stub bundle predates the tokenizer and never
 /// gates, while `load` still refuses a missing tokenizer for a non-stub bundle.
-fn load_bundle_tokenizer(root: &Path) -> Result<Option<Arc<Tokenizer>>> {
+/// The built-in minimal whitespace tokenizer is recognized and mapped to the
+/// whitespace path so its degenerate `<unk>` vocabulary cannot collapse features.
+fn load_bundle_tokenizer(root: &Path) -> Result<BundleTokenizerLoad> {
     let path = root.join("tokenizer.json");
     let bytes = match std::fs::metadata(&path) {
         Ok(meta) => {
@@ -498,7 +530,9 @@ fn load_bundle_tokenizer(root: &Path) -> Result<Option<Arc<Tokenizer>>> {
             std::fs::read(&path)
                 .map_err(|e| anyhow!("Cannot read tokenizer.json at {}: {e}", path.display()))?
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BundleTokenizerLoad::Absent)
+        }
         Err(e) => {
             return Err(anyhow!(
                 "Cannot read tokenizer.json at {}: {e}",
@@ -506,7 +540,19 @@ fn load_bundle_tokenizer(root: &Path) -> Result<Option<Arc<Tokenizer>>> {
             ))
         }
     };
-    parse_bundle_tokenizer(&path, &bytes).map(Some)
+    // Parse first so a corrupt present file is always a hard error, even if it
+    // somehow resembled the minimal shape.
+    let parsed = parse_bundle_tokenizer(&path, &bytes)?;
+    let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+        anyhow!(
+            "tokenizer.json at {} is not valid JSON: {e}",
+            path.display()
+        )
+    })?;
+    if crate::laya::is_minimal_whitespace_tokenizer_json(&json) {
+        return Ok(BundleTokenizerLoad::BuiltinWhitespace);
+    }
+    Ok(BundleTokenizerLoad::Real(parsed))
 }
 
 /// Resolve the ONE identity a bundle manifest declares. Candidate identity
@@ -612,7 +658,10 @@ impl LayaOnnxProvider {
         let canonical = std::fs::canonicalize(bundle_dir)?;
         // Present-file errors (unreadable, oversized, corrupt) fail closed here;
         // absence is judged below once the bundle is known to be stub or real.
-        let tokenizer = load_bundle_tokenizer(&canonical)?;
+        // The built-in minimal whitespace tokenizer is present+valid but maps to
+        // the whitespace path so its degenerate `<unk>`-only vocab cannot collapse
+        // unigram features.
+        let tokenizer_load = load_bundle_tokenizer(&canonical)?;
         let manifest_path = canonical.join("manifest.json");
         if !manifest_path.exists() {
             return Err(anyhow!("Bundle missing manifest.json"));
@@ -745,12 +794,15 @@ impl LayaOnnxProvider {
         // A stub bundle may omit tokenizer.json (the shipped artifact is a
         // structural stub that never gates). A real bundle must carry one:
         // feature extraction would otherwise silently downgrade to whitespace.
-        if tokenizer.is_none() && !is_stub_model {
+        // The built-in minimal whitespace tokenizer counts as present (its file
+        // was read and validated) but is not a real encoder.
+        if tokenizer_load.is_absent() && !is_stub_model {
             return Err(anyhow!(
                 "Bundle missing tokenizer.json at {}",
                 canonical.join("tokenizer.json").display()
             ));
         }
+        let tokenizer = tokenizer_load.tokenizer();
         let calibration_load = load_calibration_from_bytes(calibration_bytes.as_deref())?;
         let (mut calibration, calibration_temperature_explicit) = match calibration_load {
             Some(load) => (Some(load.cal), load.temperature_explicit),
@@ -3922,6 +3974,69 @@ mod tests {
         );
         // The same content without a tokenizer still hashes whitespace words.
         assert!(!unigram_token_set("alpha beta", None).is_empty());
+    }
+
+    /// The generated minimal whitespace tokenizer is a present, valid contract
+    /// artifact but its WordLevel vocab is only `<unk>`. Loading must recognize
+    /// it and use the whitespace path so unrelated ordinary words remain
+    /// distinguishable (the failure mode this fixes: every word -> unk -> jaccard 1).
+    #[test]
+    fn generated_minimal_tokenizer_keeps_unrelated_unigrams_distinct() {
+        let dir =
+            std::env::temp_dir().join(format!("ns-laya-minimal-tok-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_minimal_tokenizer(&dir);
+        let loaded = load_bundle_tokenizer(&dir).expect("generated tokenizer loads");
+        assert!(
+            matches!(loaded, BundleTokenizerLoad::BuiltinWhitespace),
+            "generated minimal tokenizer must be recognized as the whitespace contract"
+        );
+        let tok = loaded.tokenizer();
+        assert!(
+            tok.is_none(),
+            "builtin whitespace tokenizer must use whitespace path, not <unk> encoding"
+        );
+        let a = unigram_token_set("alpha beta", tok.as_deref());
+        let b = unigram_token_set("gamma delta", tok.as_deref());
+        assert_eq!(
+            a,
+            ["alpha", "beta"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<std::collections::HashSet<_>>()
+        );
+        assert_eq!(
+            b,
+            ["gamma", "delta"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<std::collections::HashSet<_>>()
+        );
+        assert!(a.is_disjoint(&b));
+
+        let pa = payload("alpha beta", "fact", Some("core"));
+        let pb = payload("gamma delta", "fact", Some("core"));
+        let f = compute_pair_features(&pa, &result("c", 1.0, &pb), tok.as_deref());
+        assert!(
+            f[1] < 1.0,
+            "unigram_jaccard must distinguish unrelated texts, got {f:?}"
+        );
+        assert!(
+            f[3] < 1.0,
+            "token_containment must distinguish unrelated texts, got {f:?}"
+        );
+        assert_eq!(f[1], 0.0);
+        assert_eq!(f[3], 0.0);
+
+        // No tokens still yields 0.0 (no collapse to a shared sentinel).
+        let empty = compute_pair_features(
+            &payload("!!!", "fact", None),
+            &result("e", 1.0, &payload("???", "fact", None)),
+            tok.as_deref(),
+        );
+        assert_eq!(empty[1], 0.0);
+        assert_eq!(empty[3], 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Tokens that normalize away leave the set empty; they are not replaced
