@@ -220,7 +220,7 @@ const MAX_CHAIN: usize = 32;
 
 /// The rows a row replaced, as borrowed ids. `supersedes` is written as one
 /// id, but a hand-edited row may carry a list, and a list is read as a list.
-pub(crate) fn superseded_ids<'a>(metadata: &'a Value) -> Vec<&'a str> {
+pub(crate) fn superseded_ids(metadata: &Value) -> Vec<&str> {
     match metadata.get("supersedes") {
         Some(Value::String(s)) => vec![s.as_str()],
         Some(Value::Array(items)) => items.iter().filter_map(|v| v.as_str()).collect(),
@@ -323,34 +323,6 @@ pub fn extraction_exists(memories: &[SearchResult], task_id: &str, now: i64) -> 
     })
 }
 
-/// The id of the LIVE lesson row that discharges `task_id`: the memory that
-/// declares `metadata.extracted_from` naming any id in the task's work
-/// lineage. This is the authoritative target of the extraction edge -- the
-/// completion pulse must announce the row the edge actually points at, never
-/// an id guessed from the write path. `None` when no live lesson exists.
-pub fn extraction_target(memories: &[SearchResult], task_id: &str, now: i64) -> Option<String> {
-    let lineage = work_lineage(memories, task_id);
-    memories
-        .iter()
-        .find(|m| {
-            m.id != task_id
-                && !is_retired(&m.payload.metadata, now)
-                && m.payload
-                    .metadata
-                    .get("extracted_from")
-                    .and_then(|v| v.as_array())
-                    .is_some_and(|arr| {
-                        arr.iter().any(|target| {
-                            target
-                                .as_str()
-                                .is_some_and(|t| lineage.iter().any(|id| id == t))
-                        })
-                    })
-        })
-        .map(|m| m.id.clone())
-        .filter(|id| !id.is_empty())
-}
-
 /// Whether a retired row's lesson is carried by a live successor: the row
 /// that replaced it is itself a completed task whose own inbound extraction
 /// edge exists.
@@ -421,8 +393,12 @@ pub(crate) fn age_secs(meta: Option<&Value>, keys: &[&str], now: i64) -> Option<
 /// Seconds since the RFC 3339 stamp `ts`; `None` (logged) when it is malformed.
 /// Corrupt clocks can be arbitrarily far from `now`, so the age saturates
 /// instead of overflowing the i64 on a debug build. A future-dated stamp
-/// yields a **negative** age (never clamped to 0): callers that accept an
-/// age range must exclude negatives, as `revive_due`/`handover_allowed` do.
+/// yields a **negative** age (never clamped to 0): callers that need the raw
+/// age must exclude negatives (as `revive_due`/`handover_allowed` do).
+/// `seen_at_due` treats a negative age as due so the holder's next call
+/// repairs the stored stamp, and `state()` clamps negative ages to zero so a
+/// future stamp reads as Live for any future skew until repaired (after repair
+/// the stamp ages normally and can go stale).
 pub(crate) fn age_of_timestamp(ts: &str, now: i64) -> Option<i64> {
     match chrono::DateTime::parse_from_rfc3339(ts) {
         Ok(stamp) => Some(now.saturating_sub(stamp.timestamp())),
@@ -912,7 +888,7 @@ pub fn self_test_with(expected_kinds: &[&'static str]) -> SelfTestReport {
         .collect();
     let extra: Vec<String> = actual
         .iter()
-        .filter(|a| !expected_kinds.iter().any(|e| *e == a.as_str()))
+        .filter(|a| !expected_kinds.contains(&a.as_str()))
         .cloned()
         .collect();
     SelfTestReport {

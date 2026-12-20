@@ -3355,6 +3355,48 @@ const FILE_TOUCH_MAX_FILES: usize = 6;
 /// The room kept for the one line naming what a file-touch reply left out.
 const FILE_TOUCH_OVERFLOW_CHARS: usize = 400;
 
+/// The file-touch dedup key of a path: two spellings of one file share a key,
+/// so it counts once against the 6-file cap (F0385). Backslash is a separator
+/// only on Windows; on Unix `src\one.rs` is a filename, not `src/one.rs`.
+/// `.` and empty segments vanish, and `..` pops a real component only:
+/// popping past the root would collapse distinct paths (`../a` vs `a`) into
+/// one key and silently drop a file from the plan. On Windows a leading `\\`
+/// or `//` stays a UNC root: `\\server\share\file` is a share while
+/// `/server/share/file` is rooted on the current drive, and mapping both to
+/// `/server/share/file` dropped one of them before the lookup (#852). Off
+/// Windows a leading `//` is the POSIX root, which Linux and macOS read as `/`.
+fn file_touch_path_key(path: &str) -> String {
+    let p = if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    };
+    let unc = cfg!(windows) && p.starts_with("//");
+    let absolute = unc || p.starts_with('/');
+    let mut out: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if matches!(out.last(), Some(last) if *last != "..") {
+                    out.pop();
+                } else if !absolute {
+                    out.push(seg);
+                }
+            }
+            _ => out.push(seg),
+        }
+    }
+    let joined = out.join("/");
+    if unc {
+        format!("//{joined}")
+    } else if absolute {
+        format!("/{joined}")
+    } else {
+        joined
+    }
+}
+
 /// `neurostrata_context_plan` with `trigger: "file_touch"`: the governing
 /// memories of the files one tool call touches. Each file is looked up as
 /// `neurostrata_memories_for_file` looks up a path (default types, limit 5,
@@ -3468,6 +3510,7 @@ async fn file_touch_plan(
         );
     }
     let mut paths: Vec<&str> = Vec::new();
+    let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
     for path in arguments
         .get("files")
         .and_then(Value::as_array)
@@ -3476,7 +3519,11 @@ async fn file_touch_plan(
         .filter_map(Value::as_str)
         .map(str::trim)
     {
-        if !path.is_empty() && !paths.contains(&path) {
+        if path.is_empty() {
+            continue;
+        }
+        let key = file_touch_path_key(path);
+        if seen_paths.insert(key) {
             paths.push(path);
         }
     }
@@ -3574,7 +3621,9 @@ async fn file_touch_plan(
     let max_chars = arguments
         .get("max_bytes")
         .and_then(Value::as_u64)
-        .map_or(FILE_TOUCH_MAX_CHARS, |n| n as usize);
+        .map_or(FILE_TOUCH_MAX_CHARS, |n| {
+            (n as usize).min(FILE_TOUCH_MAX_CHARS)
+        });
     let (mut reply, sent) = file_touch_render(
         &files,
         &per_file,
@@ -9385,9 +9434,11 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
                     initial_fires,
                     valid_to,
                     rehearsal_script,
-                    None,
-                    None,
-                    &Default::default(),
+                    crate::rdf::dataset_canonical::MeshOrderingMeta {
+                        bus_generation: None,
+                        bus_seq: None,
+                        applied_origins: &Default::default(),
+                    },
                 );
                 // Honor profile parameter: mesh = canonical N-Quads wire format; local = full MemoryPayload JSON.
                 let result_obj: serde_json::Value = match profile {
@@ -9747,9 +9798,11 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
                 initial_fires,
                 valid_to,
                 rehearsal_script,
-                None,
-                None,
-                &Default::default(),
+                crate::rdf::dataset_canonical::MeshOrderingMeta {
+                    bus_generation: None,
+                    bus_seq: None,
+                    applied_origins: &Default::default(),
+                },
             );
             let created_by_str = payload.user_id.clone();
             let superseded_uuid = superseded_by.and_then(|s| Uuid::parse_str(s).ok());
@@ -35092,6 +35145,167 @@ mod context_plan_tests {
             .collect()
     }
 
+    /// One file, several spellings: the plan looks it up once, not once per
+    /// spelling (F0385). Exact-string dedup would count four files against
+    /// the 6-file cap and repeat the same memories four times.
+    #[tokio::test]
+    async fn file_touch_dedups_path_spellings_before_the_cap() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let reply = touch(
+            &store,
+            &ledger,
+            &["src/one.rs", "./src/one.rs", "src//one.rs", "src/./one.rs"],
+            json!({}),
+        )
+        .await;
+        assert_eq!(
+            reply["files"].as_array().map(Vec::len),
+            Some(1),
+            "one file per normalized path: {reply}"
+        );
+        assert_ids(&reply, "memories", &["rule:a"]);
+        assert!(reply.get("not_looked_up").is_none(), "{reply}");
+    }
+
+    /// Slash spellings fold and `..` stays honest on every host.
+    #[test]
+    fn file_touch_path_key_folds_slash_spellings() {
+        assert_eq!(
+            file_touch_path_key("./src//one.rs"),
+            file_touch_path_key("src/one.rs")
+        );
+        assert_eq!(
+            file_touch_path_key("/a/b/../c"),
+            file_touch_path_key("/a/c")
+        );
+        assert_ne!(file_touch_path_key("../a"), file_touch_path_key("a"));
+    }
+
+    /// On Unix a backslash is a filename character: `src\one.rs` is not
+    /// `src/one.rs`, and `\\server\share` is no UNC root (#852).
+    #[cfg(unix)]
+    #[test]
+    fn file_touch_path_key_keeps_backslash_names_apart_on_unix() {
+        assert_eq!(file_touch_path_key(r"src\one.rs"), r"src\one.rs");
+        assert_ne!(
+            file_touch_path_key(r"src\one.rs"),
+            file_touch_path_key("src/one.rs")
+        );
+        assert_ne!(
+            file_touch_path_key(r"\\server\share\file"),
+            file_touch_path_key("//server/share/file")
+        );
+        // `//` is the POSIX root here: it reads as `/`.
+        assert_eq!(
+            file_touch_path_key("//server/share/file"),
+            file_touch_path_key("/server/share/file")
+        );
+    }
+
+    /// On Windows the dedup key folds separator spellings of one file but
+    /// never a UNC path into a rooted one: `\\server\share\file` names a
+    /// share and `/server/share/file` the current drive (#852).
+    #[cfg(windows)]
+    #[test]
+    fn file_touch_path_key_keeps_unc_apart_from_rooted() {
+        let unc = file_touch_path_key(r"\\server\share\file");
+        assert_eq!(unc, "//server/share/file");
+        assert_eq!(unc, file_touch_path_key("//server/share/file"));
+        assert_eq!(unc, file_touch_path_key(r"\\server\share\.\file"));
+        assert_ne!(unc, file_touch_path_key("/server/share/file"));
+        assert_ne!(unc, file_touch_path_key(r"\server\share\file"));
+        assert_eq!(
+            file_touch_path_key("./src//one.rs"),
+            file_touch_path_key(r"src\one.rs")
+        );
+    }
+
+    /// On Unix a literal-backslash filename is another file: a touch naming
+    /// it and its slash spelling looks up both.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_touch_keeps_a_backslash_filename_apart_on_unix() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let reply = touch(&store, &ledger, &["src/one.rs", r"src\one.rs"], json!({})).await;
+        assert_eq!(
+            reply["files"].as_array().map(Vec::len),
+            Some(2),
+            "a backslash is a filename character on Unix: {reply}"
+        );
+        assert_ids(&reply, "memories", &["rule:a"]);
+        assert!(touched_ids(&reply, 1, "memories").is_empty(), "{reply}");
+    }
+
+    /// On Windows the two separator spellings are one file.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn file_touch_dedups_windows_separator_spellings() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let reply = touch(&store, &ledger, &["src/one.rs", r"src\one.rs"], json!({})).await;
+        assert_eq!(
+            reply["files"].as_array().map(Vec::len),
+            Some(1),
+            "one file per normalized path: {reply}"
+        );
+        assert_ids(&reply, "memories", &["rule:a"]);
+    }
+
+    /// A touch naming a backslash UNC-looking path and a rooted path with
+    /// the same remainder looks up both: on Windows the first is a share, on
+    /// Unix a literal filename. The `//` spelling folds into whichever root
+    /// its host reads it as (the share on Windows, `/` on Unix), so it adds
+    /// no third file (#852).
+    #[tokio::test]
+    async fn file_touch_keeps_unc_and_rooted_paths_apart() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let reply = touch(
+            &store,
+            &ledger,
+            &[
+                r"\\server\share\file",
+                "/server/share/file",
+                "//server/share/file",
+            ],
+            json!({}),
+        )
+        .await;
+        let paths: Vec<&str> = reply["files"]
+            .as_array()
+            .unwrap_or_else(|| panic!("files: {reply}"))
+            .iter()
+            .filter_map(|file| file["path"].as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![r"\\server\share\file", "/server/share/file"],
+            "{reply}"
+        );
+    }
+
+    /// `max_bytes` is a request, not a bypass of the reply ceiling (F0384):
+    /// a huge value renders exactly like the default, and a tiny one only
+    /// shrinks the reply.
+    #[tokio::test]
+    async fn file_touch_clamps_max_bytes_to_the_reply_ceiling() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let long = format!("rule long {}", "x".repeat(FILE_TOUCH_MAX_CHARS * 2));
+        seed_rule(&store, "rule:long", vec![0.1f32; 4], "src/one.rs", &long).await;
+        let default = touch(&store, &ledger, &["src/one.rs"], json!({})).await;
+        let huge = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"max_bytes": u64::MAX}),
+        )
+        .await;
+        assert_eq!(huge, default, "u64::MAX is clamped to the default ceiling");
+        let tiny = touch(&store, &ledger, &["src/one.rs"], json!({"max_bytes": 1})).await;
+        assert!(
+            tiny.to_string().len() < default.to_string().len(),
+            "a tiny budget shrinks the reply: {tiny}"
+        );
+    }
+
     /// For one file a file touch serves what the file-touch lookup on main
     /// served: memories_for_file with limit 5 and max_chars 6,500, whole or
     /// as pointers, with no AST neighborhood.
@@ -35340,8 +35554,9 @@ mod context_plan_tests {
         .await;
         let last = touch(&store, &ledger, &["src/one.rs"], s1).await;
         assert_eq!(touched_ids(&last, 0, "memories"), vec!["rule:a"], "{last}");
-        // A give-up that is a fresh session's first call outlives the epoch
-        // its own request opens.
+        // A give-up does not survive the epoch its own request opens
+        // (F0376/V14): the reused request id records in the new epoch, so the
+        // next call sees the memory already delivered.
         touch(
             &store,
             &ledger,
@@ -35364,7 +35579,8 @@ mod context_plan_tests {
             json!({"session_id": "s3"}),
         )
         .await;
-        assert_ids(&fresh, "memories", &["rule:a"]);
+        assert_eq!(fresh["already_delivered"], json!(["rule:a"]), "{fresh}");
+        assert!(touched_ids(&fresh, 0, "memories").is_empty(), "{fresh}");
     }
 
     /// A pending touch without a request id could never be settled or given
