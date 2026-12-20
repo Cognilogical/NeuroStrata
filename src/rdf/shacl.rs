@@ -2292,6 +2292,30 @@ ns:CriticalityShape a sh:NodeShape ;
         assert!(found > 0, "the payloads must break some shapes");
     }
 
+    /// The speedup itself: the shapes are compiled once, and a plain memory is
+    /// checked only against the files for memories.
+    #[test]
+    fn a_plain_memory_is_checked_against_the_memory_shapes_only() {
+        assert!(std::ptr::eq(
+            compiled_embedded_shapes(),
+            compiled_embedded_shapes()
+        ));
+        let mut fact = payload_with_metadata(json!({"domain": "a"}));
+        fact.memory_type = "fact".to_string();
+        let data = project_memory_payload_to_turtle(&fact);
+        let data = ontobug::validate::DataGraph::from_turtle(&data).expect("data parses");
+        let checked: Vec<&str> = compiled_embedded_shapes()
+            .iter()
+            .filter(|(_, shapes)| {
+                shapes
+                    .as_ref()
+                    .is_ok_and(|shapes| data.may_be_targeted_by(shapes))
+            })
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(checked, ["memory-shapes.v1.ttl", "fact.ttl"]);
+    }
+
     /// Skipping shapes that target no class in the data must never change an
     /// answer: also for a class reached through a subclass, and for shapes
     /// that find their nodes another way.

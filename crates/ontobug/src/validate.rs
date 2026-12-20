@@ -313,17 +313,17 @@ impl DataGraph {
         Ok(Self { data, classes })
     }
 
-    /// Whether no node here is of a class the shapes are for, so that there is
-    /// nothing to check. Unsure counts as no.
-    fn has_no_target_of(&self, shapes: &CompiledShapes) -> bool {
+    /// Whether the shapes may have something to check here. No only when no
+    /// node is of a class they target; unsure counts as yes.
+    pub fn may_be_targeted_by(&self, shapes: &CompiledShapes) -> bool {
         match (&self.classes, &shapes.target_classes) {
-            (Some(classes), Some(targets)) => classes.is_disjoint(targets),
-            _ => false,
+            (Some(classes), Some(targets)) => !classes.is_disjoint(targets),
+            _ => true,
         }
     }
 
     pub fn validate(&self, shapes: &CompiledShapes, mode: &Mode) -> Result<Report> {
-        if self.has_no_target_of(shapes) {
+        if !self.may_be_targeted_by(shapes) {
             return Ok(Report {
                 conforms: true,
                 results: Vec::new(),
