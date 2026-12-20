@@ -14630,6 +14630,29 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
+  it('golden: a later session gets the rules at its start, not on each tool call', async () => {
+    const { root, scope: ended } = setup('ns-gr-later-')
+    try {
+      const mod = await import('./dist/index.js')
+      const start = { sessionStart: true }
+      await mod.workingSetInjection(ended, { changed: true }, start)
+      const later = { ...ended, sessionId: 'later-session' }
+      const first = await mod.workingSetInjection(
+        later,
+        { changed: true },
+        start
+      )
+      assert.match(first, /always claim first/)
+      for (const id of ['call-1', 'call-2', 'call-3']) {
+        const cycle = await toolCycle(later, id)
+        const reply = await mod.workingSetInjection(later, cycle)
+        assert.ok(!reply.includes('always claim first'), `${id}: ${reply}`)
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('golden: resends the rules when their text changes', async () => {
     const { root, scope, path } = setup('ns-gr-change-')
     try {
