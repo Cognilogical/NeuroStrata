@@ -307,36 +307,13 @@ fn legacy_alias_for_read(conn: &Connection, namespace: &str, id: &str) -> Result
     exact_prefixed_bare_row(conn, namespace, id)
 }
 
-/// `rows_by_id`, also finding a legacy row by the qualified id it is known by,
-/// as a lexical hit can carry. Keyed by the id asked for.
-fn rows_by_known_id<'a>(
-    conn: &Connection,
-    namespace: &str,
-    ids: impl Iterator<Item = &'a str> + Clone,
-) -> Result<HashMap<String, MemoryPayload>> {
-    let mut rows = rows_by_id(conn, Some(namespace), ids.clone())?;
-    for id in ids {
-        if rows.contains_key(id) {
-            continue;
-        }
-        let Some(stored_id) = legacy_alias_for_read(conn, namespace, id)? else {
-            continue;
-        };
-        if let Some(payload) =
-            rows_by_id(conn, Some(namespace), [stored_id.as_str()])?.remove(&stored_id)
-        {
-            rows.insert(id.to_string(), payload);
-        }
-    }
-    Ok(rows)
-}
-
 /// Rows read per store turn while a lexical search loads its hits, so a
 /// waiting writer gets in between.
 const LEXICAL_ROWS_PER_TURN: usize = 128;
 
 /// The current rows of lexical hits, keyed by hit id; a hit without a row is
-/// absent.
+/// absent. An id no row carries is asked for alone, as `get` also finds a
+/// legacy row by the id it is known by and repairs the list of those ids.
 async fn lexical_rows<'a>(
     store: &LadybugStore,
     namespace: &str,
@@ -345,14 +322,21 @@ async fn lexical_rows<'a>(
     let ids: Vec<String> = ids.map(str::to_string).collect();
     let mut rows = HashMap::with_capacity(ids.len());
     for turn in ids.chunks(LEXICAL_ROWS_PER_TURN) {
-        let (namespace, turn) = (namespace.to_string(), turn.to_vec());
+        let (in_namespace, wanted) = (namespace.to_string(), turn.to_vec());
         rows.extend(
             store
                 .with_conn(move |conn| {
-                    rows_by_known_id(conn, &namespace, turn.iter().map(String::as_str))
+                    rows_by_id(conn, Some(&in_namespace), wanted.iter().map(String::as_str))
                 })
                 .await?,
         );
+        for id in turn {
+            if !rows.contains_key(id) {
+                if let Some((_, row)) = store.get(namespace, id).await? {
+                    rows.insert(id.clone(), row);
+                }
+            }
+        }
     }
     Ok(rows)
 }
@@ -369,12 +353,24 @@ fn recheck_rows<const N: usize>(
     picked: Vec<SearchResult>,
     rejections: impl Fn(&SearchResult, bool) -> [bool; N],
 ) -> Result<Vec<SearchResult>> {
-    let mut current = rows_by_known_id(conn, namespace, picked.iter().map(|r| r.id.as_str()))?;
+    let mut current = rows_by_id(conn, Some(namespace), picked.iter().map(|r| r.id.as_str()))?;
     let mut kept = Vec::with_capacity(picked.len());
     for mut row in picked {
         let before = rejections(&row, true);
-        let Some(payload) = current.remove(&row.id) else {
-            continue;
+        let payload = match current.remove(&row.id) {
+            Some(payload) => payload,
+            // A lexical hit can carry the id a legacy row is known by.
+            None => {
+                let Some(stored_id) = legacy_alias_for_read(conn, namespace, &row.id)? else {
+                    continue;
+                };
+                let Some(payload) =
+                    rows_by_id(conn, Some(namespace), [stored_id.as_str()])?.remove(&stored_id)
+                else {
+                    continue;
+                };
+                payload
+            }
         };
         row.payload = payload;
         let now_rejected = rejections(&row, false);
@@ -55940,9 +55936,18 @@ eurostrata\src\daemon.rs",
             ids.extend(
                 ["probe::src/a.rs", "probe::src/gone.rs", "gone", "elsewhere"].map(String::from),
             );
-            let rows = lexical_rows(&store, "probe", ids.iter().map(String::as_str))
-                .await
-                .unwrap();
+            let mut rows = HashMap::new();
+            // The map of legacy ids is not kept when a test running beside this
+            // one publishes a generation while it loads: then ask again.
+            store.invalidate_legacy_aliases();
+            for _ in 0..20 {
+                rows = lexical_rows(&store, "probe", ids.iter().map(String::as_str))
+                    .await
+                    .unwrap();
+                if rows.contains_key("probe::src/a.rs") {
+                    break;
+                }
+            }
             // Not the legacy id: `get` finds it through a cache that tests
             // running beside this one reset. Its row is checked below.
             for id in ids.iter().filter(|id| *id != "probe::src/a.rs") {
@@ -55955,6 +55960,21 @@ eurostrata\src\daemon.rs",
             }
             assert_eq!(rows.len(), LEXICAL_ROWS_PER_TURN + 2);
             assert_eq!(rows["probe::src/a.rs"].content, "legacy");
+
+            // One turn for each batch, not for each row.
+            let stored = &ids[..=LEXICAL_ROWS_PER_TURN];
+            store
+                .read_attempts
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            lexical_rows(&store, "probe", stored.iter().map(String::as_str))
+                .await
+                .unwrap();
+            assert_eq!(
+                store
+                    .read_attempts
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                2
+            );
 
             // A writer waiting since the first batch gets in before the second.
             let held = store.hold_turn_for_tests().await;
@@ -56017,6 +56037,55 @@ eurostrata\src\daemon.rs",
             .unwrap();
             assert_eq!(found_ids(&kept), ["row-127", "row-128", "probe::src/a.rs"]);
             assert_eq!(examined, ids.len());
+        }
+
+        /// A batch that gets no turn fails the whole read; the rows of the
+        /// batches before it are not passed off as the result.
+        #[tokio::test]
+        async fn a_refused_batch_of_lexical_rows_is_an_error() {
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
+            let (_dir, store) = searchable_store().await;
+            store
+                .write_with_deadline("seeding", |conn| {
+                    conn.query(&format!("UNWIND range(0, {LEXICAL_ROWS_PER_TURN}) AS n CREATE (:Memory {{id: 'row-' + string(n), namespace: 'probe', content: 'text', user_id: 'owner', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{{}}'}})"))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let hits = (0..=LEXICAL_ROWS_PER_TURN)
+                .map(|n| crate::fts::LexicalHit {
+                    id: format!("row-{n}"),
+                    score: 1.0,
+                })
+                .collect();
+            let active = store
+                .with_conn(|conn| Ok(ActiveGenerations::read(conn, "probe")))
+                .await
+                .unwrap();
+            let (options, skip, mut seen) = (
+                crate::fts::SearchOptions::default(),
+                HashSet::new(),
+                HashSet::new(),
+            );
+            let held = store.hold_turn_for_tests().await;
+            let write = store.write_with_deadline("writing between", |_| {
+                std::thread::sleep(READ_TURN_BUDGET * 3);
+                Ok(())
+            });
+            let (found, written, ()) = tokio::join!(
+                hydrate_lexical_hits(
+                    &store, "probe", hits, &options, &active, false, &skip, &mut seen, 1000,
+                ),
+                TURN_WAIT.scope(Duration::from_secs(60), write),
+                async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    drop(held);
+                }
+            );
+            written.unwrap();
+            let err = found.err().expect("the second batch was refused");
+            assert!(is_store_busy_pre_dispatch(&err), "{err:?}");
+            assert!(err.to_string().contains("writing between"), "{err}");
         }
 
         /// The server checks access on the payload a search hands back, so the
