@@ -5452,6 +5452,7 @@ mod tests {
 
     fn sec(principal: &str) -> ActionSecurityContext {
         ActionSecurityContext {
+            session_id: None,
             authenticated_principal: principal.to_string(),
             requested_principal: Some(principal.to_string()),
         }

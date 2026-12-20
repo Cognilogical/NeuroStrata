@@ -221,7 +221,8 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
 /// `claim` ended at the first release or completion among the task's moves
 /// after it was claimed: this daemon ends a live object on both, so one
 /// found beside a live object was an older daemon's, which leaves the object
-/// as it was.
+/// as it was. A move to blocked is not read as an end: older versions kept
+/// the claim through it, and such a row stays held until it goes stale.
 fn ended_since(task: &Value, mut claim: Claim) -> Claim {
     if claim.ended.is_some() {
         return claim;
@@ -486,9 +487,9 @@ fn end_object(task: &mut Map<String, Value>, reason: EndReason, at: &str, by: Op
 
 /// Takes the holder off the row: a live `claim` object is ended with
 /// `reason` (and `by`, the caller taking over), and `assignee` and
-/// `session_id` go. `branch` and `worktree` go too when `drop_scope`; the
-/// machine's InProgress -> Open edge keeps them, as on main, and the release
-/// handlers drop them. A row without a `claim` object only loses the fields.
+/// `session_id` go. `branch` and `worktree` go too when `drop_scope`; the ended
+/// claim keeps its own record of them ([`scope_of`]). A row without a `claim`
+/// object only loses the fields.
 pub fn clear_holder(
     task: &mut Map<String, Value>,
     reason: EndReason,
@@ -1424,6 +1425,22 @@ mod tests {
         assert!(!read.legacy);
         assert!(read.ended.is_none());
         assert!(read.history.is_empty());
+    }
+
+    /// A version before blocking released the claim left it live on the
+    /// blocked row: it still protects the task until it goes stale.
+    #[test]
+    fn a_claim_an_older_version_left_on_a_blocked_row_stays_live() {
+        let mut task = Map::new();
+        moved(&mut task, "open", "in_progress", 60);
+        write_claim(&mut task, &claim(60), Some("me"));
+        moved(&mut task, "in_progress", "blocked", 30);
+        task.insert("status".into(), json!("blocked"));
+        let task = Value::Object(task);
+        assert!(read_claim(&task).unwrap().ended.is_none());
+        assert!(refuse_non_holder(&task, Some("B"), NOW).is_some());
+        assert!(refuse_non_holder(&task, Some("A"), NOW).is_none());
+        assert!(refuse_non_holder(&task, Some("B"), NOW + STALE_AFTER_SECS).is_none());
     }
 
     /// An older daemon replaced A with B through the fields: ending the

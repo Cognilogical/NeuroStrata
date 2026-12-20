@@ -42,7 +42,6 @@ pub enum KernelGuard {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelTaskStepOutcome {
     pub next_status: KernelTaskStatus,
-    pub clear_claim: bool,
 }
 
 /// Error from a task step.
@@ -71,15 +70,28 @@ pub const fn task_edge_guard(from: KernelTaskStatus, to: KernelTaskStatus) -> Op
     }
 }
 
+/// Whether the step ends the task's claim: leaving InProgress for Open or
+/// Blocked always does, and blocking an Open task does when it still holds one.
+pub const fn task_step_ends_claim(
+    from: KernelTaskStatus,
+    to: KernelTaskStatus,
+    holds_claim: bool,
+) -> bool {
+    use KernelTaskStatus::*;
+    match (from, to) {
+        (InProgress, Open | Blocked) => true,
+        (Open, Blocked) => holds_claim,
+        _ => false,
+    }
+}
+
 /// Executes a task step, returning the outcome or an error.
-/// `clear_claim` is true exactly for the InProgress -> Open edge.
 pub const fn task_step(
     from: KernelTaskStatus,
     to: KernelTaskStatus,
     has_reason: bool,
     extraction_edge_exists: bool,
 ) -> Result<KernelTaskStepOutcome, KernelTaskStepError> {
-    use KernelTaskStatus::*;
     use KernelTaskStepError::*;
 
     let guard = match task_edge_guard(from, to) {
@@ -96,11 +108,7 @@ pub const fn task_step(
         KernelGuard::RequireReason | KernelGuard::ExtractionRequired => {}
     }
 
-    let clear_claim = matches!((from, to), (InProgress, Open));
-    Ok(KernelTaskStepOutcome {
-        next_status: to,
-        clear_claim,
-    })
+    Ok(KernelTaskStepOutcome { next_status: to })
 }
 
 /// Tag string for a task step result: "ok", "err_illegal", "err_missing_reason", "err_extraction_required".
