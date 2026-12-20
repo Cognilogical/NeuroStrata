@@ -4024,6 +4024,44 @@ function wsScope(value: WorkingSetScope): WorkingSetScope | null {
 function wsEmptyFingerprint(): string {
   return '0'.repeat(64)
 }
+/** The mark of a frame carrying no Golden Rules at all: an empty rule set. */
+function wsNoRulesFingerprint(): string {
+  return wsSha('')
+}
+/** The mark of "rules exist but the frame could not carry them" (oversize
+ *  fallback). It is deliberately not the empty-set mark, so a suppressed
+ *  frame never reads as "there are no rules" (F0469/F0528/F0592). */
+function wsSuppressedFingerprint(): string {
+  return wsSha('working-set:golden-rules-suppressed')
+}
+/** Never let a stale snapshot's never-injected sentinel erase a mark another
+ *  writer already delivered: the file's mark is the newer one (F0523/F0586).
+ *  A non-empty incoming mark always wins -- it names the current frame. */
+function wsKeepDeliveredMark(
+  incoming: string,
+  held: string | undefined
+): string {
+  const existing = held ?? wsEmptyFingerprint()
+  return incoming === wsEmptyFingerprint() && existing !== wsEmptyFingerprint()
+    ? existing
+    : incoming
+}
+function wsMergeDeliveredMarks(
+  next: WorkingSetState,
+  held: WorkingSetState
+): WorkingSetState {
+  return {
+    ...next,
+    golden_injected_fingerprint: wsKeepDeliveredMark(
+      next.golden_injected_fingerprint,
+      held.golden_injected_fingerprint
+    ),
+    last_injected_fingerprint: wsKeepDeliveredMark(
+      next.last_injected_fingerprint,
+      held.last_injected_fingerprint
+    )
+  }
+}
 function wsBlankState(scope: WorkingSetScope): WorkingSetState {
   return {
     version: 1,
@@ -4999,7 +5037,7 @@ export async function persistWorkingSet(
         )
         if (held === null) return undefined
         wsSetChildWorkingSet(parent, scope.sessionId, {
-          ...state,
+          ...wsMergeDeliveredMarks(state, held),
           tool_output_stubs: held.tool_output_stubs,
           tool_output_digests: held.tool_output_digests
         })
@@ -5013,7 +5051,7 @@ export async function persistWorkingSet(
       const held = wsWritableWorkingSet(sessionPath, scope, parent.working_set)
       if (held === null) return undefined
       parent.working_set = {
-        ...state,
+        ...wsMergeDeliveredMarks(state, held),
         tool_output_stubs: held.tool_output_stubs,
         tool_output_digests: held.tool_output_digests
       }
@@ -6249,16 +6287,26 @@ export function renderWorkingSetFrame(
   }
   const assemble = (golden: string): string =>
     header + handoff + golden + workingHeading + workingLines.join('') + close
-  const fullGolden = goldenHeading + goldenLines.join('')
+  // A heading over an empty rule section would name rules that are not there
+  // (F0599): the heading exists only when a rule line does.
+  const fullGolden =
+    goldenLines.length > 0 ? goldenHeading + goldenLines.join('') : ''
   let fullText = assemble(fullGolden)
-  let goldenFingerprint = wsSha(goldenMarkLines.join(''))
+  let goldenFingerprint =
+    goldenMarkLines.length > 0
+      ? wsSha(goldenMarkLines.join(''))
+      : wsNoRulesFingerprint()
   let text = options?.omitGoldenRules ? assemble('') : fullText
   if (Buffer.byteLength(fullText) > WORKING_SET_MAX_FRAME_BYTES) {
-    // Oversize fallback: the frame carries no rules at all.
+    // Oversize fallback: the frame carries no rules at all. If rules exist
+    // they were suppressed, not absent: say so with a mark of its own.
+    const suppressed = golden.length > 0
     const fallback = (golden: string): string =>
       `${WORKING_SET_FRAME_OPEN}\n${handoff}${golden}${workingHeading}${close}`
-    fullText = fallback(goldenHeading)
-    goldenFingerprint = wsSha('')
+    fullText = fallback(suppressed ? goldenHeading : '')
+    goldenFingerprint = suppressed
+      ? wsSuppressedFingerprint()
+      : wsNoRulesFingerprint()
     text = options?.omitGoldenRules ? fallback('') : fullText
   }
   return {
@@ -7448,7 +7496,6 @@ export async function runWorkingSetToolCycle(input: {
       dehydrated: false
     }
   const current = await loadWorkingSet(scope)
-  const beforeFingerprint = current.frame_fingerprint
   const beforeInjected = current.last_injected_fingerprint
   if (
     input.eventId &&
@@ -7456,12 +7503,22 @@ export async function runWorkingSetToolCycle(input: {
     !isSyntheticFallbackEventId(input.eventId) &&
     current.recent_event_ids.includes(input.eventId)
   ) {
-    const rendered = renderWorkingSetFrame(current, wsActiveParent(scope))
+    // A replayed event must not defer a frame the first call left pending:
+    // finalize and persist here, and report "changed" from the same
+    // not-injected rule the live path uses (F0521).
+    const parent = wsActiveParent(scope)
+    const final = wsFinalize(current, scope, parent)
+    const changed = final.fingerprint !== beforeInjected
+    if (changed && !input.advanceTurn && !input.subagent) {
+      final.state.last_injected_fingerprint = final.fingerprint
+      rememberWorkingSetInjection(scope, final.fingerprint)
+    }
+    await persistWorkingSet(scope, final.state)
     return {
-      frame: rendered.text,
-      fingerprint: rendered.fingerprint,
-      goldenFingerprint: rendered.goldenFingerprint,
-      changed: false,
+      frame: final.frame,
+      fingerprint: final.fingerprint,
+      goldenFingerprint: final.goldenFingerprint,
+      changed,
       replacementText: null,
       dehydrated: false
     }
@@ -7510,11 +7567,12 @@ export async function runWorkingSetToolCycle(input: {
     state.rule_window_seq =
       state.rule_window_seq === U32_MAX ? 0 : state.rule_window_seq + 1
   const final = wsFinalize(state, scope, parent)
-  const changed = input.advanceTurn
-    ? final.fingerprint !== beforeFingerprint &&
-      final.fingerprint !== beforeInjected
-    : final.fingerprint !== beforeInjected ||
-      final.fingerprint !== beforeFingerprint
+  // The send decision is "this frame was never injected", nothing else: a
+  // stale frame_fingerprint leg must not resend an already-injected frame
+  // (F0471), and an unsent frame must go out even when the frame itself is
+  // unchanged from the last render (F0474). wsFinalize has already refreshed
+  // frame_fingerprint to this frame, so the stale leg self-heals on persist.
+  const changed = final.fingerprint !== beforeInjected
   // A subagent shares its parent's session file: recording the mark here
   // would tell the main agent that its still-owed rule was already sent.
   if (changed && !input.advanceTurn && !input.subagent) {
@@ -7558,9 +7616,25 @@ export async function workingSetInjection(
 ): Promise<string> {
   try {
     return await workingSetInjectionInner(scope, cycle, options)
-  } catch {
-    const send = cycle.changed || !!options?.sessionStart
-    return send && typeof cycle.frame === 'string' ? cycle.frame : ''
+  } catch (error) {
+    // Never lose an owed rule to a failed state read: when the cycle names a
+    // non-empty Golden Rule mark, send its frame even if `changed` is false
+    // (a duplicate beats a lost rule). Both silent outcomes are logged, one
+    // flattened bounded line each (F0593).
+    const hasRules =
+      typeof cycle.goldenFingerprint === 'string' &&
+      cycle.goldenFingerprint !== wsNoRulesFingerprint()
+    const send = cycle.changed || !!options?.sessionStart || hasRules
+    const text = send && typeof cycle.frame === 'string' ? cycle.frame : ''
+    const detail = String(
+      (error as { message?: unknown })?.message ?? error ?? 'unknown error'
+    )
+      .replace(/[\r\n]+/gu, ' ')
+      .slice(0, 200)
+    console.error(
+      `[NeuroStrata] warning: working-set injection failed (${detail}); ${text ? 'sending the cycle frame' : 'no frame to send'}`
+    )
+    return text
   }
 }
 
@@ -7603,7 +7677,8 @@ async function workingSetInjectionInner(
   if (
     !sessionStart &&
     !cycle.changed &&
-    (golden === state.golden_injected_fingerprint || golden === wsSha(''))
+    (golden === state.golden_injected_fingerprint ||
+      golden === wsNoRulesFingerprint())
   )
     return ''
   if (subagent) return fullText
@@ -7663,7 +7738,6 @@ export async function persistInjectionMarks(
       ran = true
       const parent = current ?? {}
       let base: WorkingSetState
-      let baseScope = active
       const raw = childSlot
         ? wsChildWorkingSetRaw(parent, active.sessionId)
         : Object.hasOwn(parent, 'working_set')
@@ -7679,25 +7753,22 @@ export async function persistInjectionMarks(
         }
         base = held
       } else {
-        const fallbackScope = {
-          ...active,
-          epoch: wsU32(fallback.epoch) ? fallback.epoch : active.epoch
-        }
-        const validFallback = wsValidateState(fallback, fallbackScope)
-        if (validFallback !== null) {
-          base = validFallback
-          baseScope = fallbackScope
-        } else {
-          base = wsBlankState(active)
-        }
+        // Absent at lock time: another writer removed or replaced the record
+        // since this call loaded its snapshot. Write only the fields this mark
+        // owns onto a fresh state -- never the stale snapshot wholesale, or a
+        // deleted record is resurrected (F0594).
+        base = wsBlankState(active)
       }
       const next = wsValidateState(
-        {
-          ...base,
-          golden_injected_fingerprint: golden,
-          ...(last === null ? {} : { last_injected_fingerprint: last })
-        },
-        baseScope
+        wsMergeDeliveredMarks(
+          {
+            ...base,
+            golden_injected_fingerprint: golden,
+            ...(last === null ? {} : { last_injected_fingerprint: last })
+          },
+          base
+        ),
+        active
       )
       if (next === null) return parent
       validated = true
@@ -8780,7 +8851,13 @@ export async function prefetchMemoriesForFiles(
     const projectRoot = opts?.projectRoot ?? opts?.recordLedgerDir
     if (projectRoot) {
       try {
-        const bridges = extractConceptualBridges(memories)
+        // Bridges arrive both per hit and, from the planner, at the top level
+        // of the reply: persist both or an out-of-band bridge set is dropped
+        // (F0604).
+        const bridges = extractConceptualBridges([
+          ...(Array.isArray(body.conceptual_bridges) ? [body] : []),
+          ...memories
+        ])
         if (bridges.length > 0) persistConceptualBridges(projectRoot, bridges)
       } catch {
         // bridge persistence is best-effort
@@ -10053,7 +10130,7 @@ export interface SessionEpochState {
   seenFiles: Set<string>
 }
 
-const sessionEpochs = new Map<string, SessionEpochState>()
+const sessionEpochs = new Map<PendingSessionKey, SessionEpochState>()
 const workingSetInjectionFingerprints = new Map<string, string>()
 
 function workingSetInjectionKey(scope: WorkingSetScope): string {
@@ -10084,17 +10161,22 @@ function rememberWorkingSetInjection(
 function forgetWorkingSetInjections(
   sessionId: string | null | undefined
 ): void {
-  const sid = sessionId ?? '__default__'
+  // Injection keys are only ever written for a real session id (the scope
+  // rejects an empty one), so a sessionless call has nothing to forget. It
+  // must not match a real session literally named '__default__' (F0467).
+  if (!sessionId) return
   for (const key of workingSetInjectionFingerprints.keys()) {
     const scope = JSON.parse(key) as [string, string, string, number]
-    if (scope[2] === sid) workingSetInjectionFingerprints.delete(key)
+    if (scope[2] === sessionId) workingSetInjectionFingerprints.delete(key)
   }
 }
 
 function sessionEpochState(
   sessionId: string | null | undefined
 ): SessionEpochState {
-  const sid = sessionId ?? '__default__'
+  // One key type for "no session": a unique symbol can never collide with a
+  // real session id, not even one literally named '__default__' (F0467).
+  const sid = sessionId ?? SESSIONLESS_PENDING_KEY
   let state = sessionEpochs.get(sid)
   if (!state) {
     state = { epoch: 0, baselineInjectedEpoch: -1, seenFiles: new Set() }
@@ -10131,7 +10213,7 @@ export function sessionSeenFiles(
 }
 
 export function resetSessionEpoch(sessionId: string | null | undefined): void {
-  sessionEpochs.delete(sessionId ?? '__default__')
+  sessionEpochs.delete(sessionId ?? SESSIONLESS_PENDING_KEY)
   forgetWorkingSetInjections(sessionId)
   clearPendingPrefetchForSession(sessionId)
 }

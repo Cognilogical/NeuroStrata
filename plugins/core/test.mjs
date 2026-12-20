@@ -271,7 +271,8 @@ function createMockDaemonServer({
   root = process.cwd(),
   ledger = null,
   oldPlanner = false,
-  taskListMode = 'ok'
+  taskListMode = 'ok',
+  conceptualBridges = null
 } = {}) {
   const counters = {
     memoriesForFile: 0,
@@ -359,9 +360,14 @@ function createMockDaemonServer({
                       ? bodyFor(args.path)
                       : oldPlanner
                         ? { items: [] }
-                        : ledger
-                          ? mockLedgerReply(ledger, args, bodyFor)
-                          : fileTouchReply(args, bodyFor)
+                        : {
+                            ...(ledger
+                              ? mockLedgerReply(ledger, args, bodyFor)
+                              : fileTouchReply(args, bodyFor)),
+                            ...(conceptualBridges
+                              ? { conceptual_bridges: conceptualBridges }
+                              : {})
+                          }
                   )
                 }
               ]
@@ -2391,6 +2397,37 @@ describe('file touch through context_plan', () => {
     }
   })
 
+  it('persists top-level conceptual bridges from the planner reply (F0604)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ns-core-top-bridge-'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    const bridge = {
+      path: 's -> v -> t',
+      source_id: 's',
+      via_id: 'v',
+      target_id: 't',
+      target_summary: 'a bridge only at the top level'
+    }
+    const { server } = await touchDaemon({ conceptualBridges: [bridge] }, root)
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+        sessionId: 's-bridge',
+        projectRoot: root
+      })
+      const active = JSON.parse(
+        readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+      )
+      assert.equal(active.conceptual_bridges[0].target_id, 't')
+      assert.equal(
+        active.conceptual_bridges[0].target_summary,
+        'a bridge only at the top level'
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('gives back the keys of a recall the guard denied', async () => {
     const { server, counters } = await touchDaemon({ ledger: new Map() })
     try {
@@ -2751,6 +2788,36 @@ describe('file touch through context_plan', () => {
       incrementSessionEpoch('__default__')
       server.close()
       resetModuleState()
+    }
+  })
+
+  it('keeps a real __default__ session out of the sessionless epoch bucket', async () => {
+    try {
+      incrementSessionEpoch('__default__')
+      assert.equal(currentSessionEpoch('__default__'), 1)
+      assert.equal(
+        currentSessionEpoch(undefined),
+        0,
+        'the sessionless bucket is a separate key'
+      )
+      incrementSessionEpoch(undefined)
+      assert.equal(
+        currentSessionEpoch('__default__'),
+        1,
+        'a sessionless increment must not advance a real __default__ session'
+      )
+      resetSessionEpoch(undefined)
+      assert.equal(
+        currentSessionEpoch('__default__'),
+        1,
+        'a sessionless reset must not clear a real __default__ session'
+      )
+      resetSessionEpoch('__default__')
+      assert.equal(currentSessionEpoch('__default__'), 0)
+      resetSessionEpoch(undefined)
+    } finally {
+      resetSessionEpoch('__default__')
+      resetSessionEpoch(undefined)
     }
   })
 
@@ -12969,6 +13036,9 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         ).length,
         1
       )
+      const goldenAfterChange = (await loadWorkingSet(scope))
+        .golden_injected_fingerprint
+      assert.notEqual(goldenAfterChange, '0'.repeat(64))
 
       const beforeMissing = readFileSync(parentPath, 'utf8')
       const missing = { context: ['host context'] }
@@ -13505,6 +13575,38 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     }
   })
 
+  it('a stale whole-state persist cannot clear a delivered mark (F0523/F0586)', async () => {
+    const root = canonicalTempDir('ns-core-ws-mark-monotonic-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      // A hook loads the record before any mark exists...
+      const stale = await loadWorkingSet(scope)
+      // ...a parallel hook delivers and marks a frame...
+      await persistInjectionMarks(scope, 'a'.repeat(64), 'b'.repeat(64), stale)
+      // ...and the first hook persists its stale whole-state snapshot.
+      await persistWorkingSet(scope, stale)
+      const saved = await loadWorkingSet(scope)
+      assert.equal(saved.golden_injected_fingerprint, 'a'.repeat(64))
+      assert.equal(saved.last_injected_fingerprint, 'b'.repeat(64))
+      // The never-injected sentinel from a stale snapshot never wins, while a
+      // real new mark always does.
+      await persistInjectionMarks(scope, '0'.repeat(64), null, saved)
+      assert.equal(
+        (await loadWorkingSet(scope)).golden_injected_fingerprint,
+        'a'.repeat(64)
+      )
+      await persistInjectionMarks(scope, 'c'.repeat(64), null, saved)
+      assert.equal(
+        (await loadWorkingSet(scope)).golden_injected_fingerprint,
+        'c'.repeat(64)
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
   it('reports lock/state failure (not validation) when persistInjectionMarks cannot run', async () => {
     const root = canonicalTempDir('ns-core-ws-mark-lock-fail-')
     try {
@@ -13654,6 +13756,40 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     }
   })
 
+  it('warns once per warning key and again for a different key (F0464/F0466)', async () => {
+    const roots = [
+      canonicalTempDir('ns-core-warn-once-a-'),
+      canonicalTempDir('ns-core-warn-once-b-')
+    ]
+    const original = console.error
+    const warnings = []
+    console.error = (...args) => warnings.push(args.join(' '))
+    try {
+      for (const root of roots) {
+        const scope = wsScope(root)
+        wsParent(root, wsState(scope, { epoch: 1, roots: 'not-an-array' }))
+      }
+      const [first, second] = roots.map((root) => wsScope(root))
+      // Same warning key twice: one line.
+      await persistInjectionMarks(first, 'a'.repeat(64), null, wsState(first))
+      await persistInjectionMarks(first, 'a'.repeat(64), null, wsState(first))
+      assert.equal(
+        warnings.filter((line) => line.includes('newer epoch')).length,
+        1
+      )
+      // A different key is a different warning.
+      await persistInjectionMarks(second, 'a'.repeat(64), null, wsState(second))
+      assert.equal(
+        warnings.filter((line) => line.includes('newer epoch')).length,
+        2
+      )
+    } finally {
+      console.error = original
+      for (const root of roots) rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
   it('persistInjectionMarks restarts a malformed same-epoch working set as blank', async () => {
     const root = canonicalTempDir('ns-core-ws-mark-same-malformed-')
     try {
@@ -13679,6 +13815,38 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         ),
         `same-epoch malformed state is ours to restart: ${warnings.join('\n')}`
       )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('persistInjectionMarks writes only its marks when the record vanished at lock time (F0594)', async () => {
+    const root = canonicalTempDir('ns-core-ws-mark-absent-')
+    try {
+      const scope = wsScope(root)
+      const dir = join(root, '.NeuroStrata')
+      mkdirSync(dir, { recursive: true })
+      const path = join(dir, 'active_session.json')
+      writeFileSync(
+        path,
+        JSON.stringify({
+          namespace: scope.namespace,
+          session_id: scope.sessionId
+        })
+      )
+      // A snapshot loaded earlier still carries roots and a turn counter; it
+      // must not be resurrected wholesale over a record that no longer exists.
+      const stale = wsState(scope, {
+        turn_seq: 3,
+        roots: [wsNode('file:stale.ts', 'file', { path: 'stale.ts' })]
+      })
+      const golden = 'a'.repeat(64)
+      await persistInjectionMarks(scope, golden, null, stale)
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(saved.golden_injected_fingerprint, golden)
+      assert.deepEqual(saved.roots, [])
+      assert.equal(saved.turn_seq, 0)
     } finally {
       rmSync(root, { recursive: true, force: true })
       resetModuleState()
@@ -14737,7 +14905,79 @@ describe('PR #435 regression tests', () => {
     }
   })
 
-  it('runWorkingSetToolCycle changed discriminates OR-vs-AND when frame_fingerprint is stale but final matches last_injected (C-N1)', async () => {
+  it('a duplicate tool event still delivers a frame changed since the first call (F0521)', async () => {
+    const root = canonicalTempDir('ns-core-ws-dup-frame-')
+    try {
+      const scope = wsScope(root)
+      const parentPath = wsParent(
+        root,
+        wsState(scope, {
+          roots: [
+            wsNode('rule:abc', 'golden_rule', { summary: 'first rule text' })
+          ]
+        })
+      )
+      const call = (eventId) =>
+        runWorkingSetToolCycle({
+          scope,
+          eventId,
+          toolName: 'Bash',
+          toolInput: { command: 'true' },
+          rawText: 'ok\n',
+          outputIsText: true,
+          isError: false,
+          advanceTurn: false
+        })
+      const first = await call('dup-1')
+      assert.equal(first.changed, true)
+      const parent = JSON.parse(readFileSync(parentPath, 'utf8'))
+      parent.working_set.roots[0].summary = 'second rule text'
+      writeFileSync(parentPath, JSON.stringify(parent))
+      // The replay must not defer the changed rule by one more call.
+      const duplicate = await call('dup-1')
+      assert.equal(duplicate.changed, true)
+      assert.notEqual(duplicate.fingerprint, first.fingerprint)
+      assert.equal(
+        (await loadWorkingSet(scope)).last_injected_fingerprint,
+        duplicate.fingerprint
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('an advanceTurn tool cycle sends an unchanged frame that was never injected (F0474)', async () => {
+    const root = canonicalTempDir('ns-core-ws-and-unsent-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope, { turn_seq: 0 }))
+      let n = 0
+      const call = () =>
+        runWorkingSetToolCycle({
+          scope,
+          turnId: 't1',
+          eventId: `and-${++n}`,
+          toolName: 'Bash',
+          toolInput: { command: 'true' },
+          rawText: 'ok\n',
+          outputIsText: true,
+          isError: false,
+          advanceTurn: true
+        })
+      const first = await call()
+      assert.equal(first.changed, true)
+      // Nothing injected the identical frame since: frame_fingerprint matches
+      // the next render, last_injected does not. "Not injected" must win over
+      // the identical-frame leg, or an unsent frame is suppressed forever.
+      const second = await call()
+      assert.equal(second.fingerprint, first.fingerprint)
+      assert.equal(second.changed, true)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('runWorkingSetToolCycle changed follows "not injected" when frame_fingerprint is stale but final matches last_injected (C-N1)', async () => {
     const root = canonicalTempDir('ns-core-ws-or-and-')
     try {
       const scope = wsScope(root)
@@ -14781,10 +15021,16 @@ describe('PR #435 regression tests', () => {
         isError: false,
         advanceTurn: false
       })
-      // OR: changed (frame_fingerprint stale) -> true. AND would wrongly
-      // return false because final == last_injected.
-      assert.equal(second.changed, true)
+      // Not injected is the only send rule: frame_fingerprint being stale must
+      // not resend a frame last_injected already names (F0471), and the
+      // persist below refreshes frame_fingerprint so the stale leg self-heals.
+      assert.equal(second.changed, false)
       assert.equal(second.fingerprint, injected)
+      assert.equal(
+        (await loadWorkingSet(scope)).frame_fingerprint,
+        injected,
+        'the stale frame_fingerprint is refreshed on persist'
+      )
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -15812,6 +16058,28 @@ describe('golden rules once per epoch: frame option and state key', () => {
     assert.equal(lean.usedBytes, Buffer.byteLength(lean.text))
   })
 
+  it('a zero-rule frame has no golden heading and the empty-set mark', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(mkdtempSync(join(tmpdir(), 'ns-gr-zero-')))
+    try {
+      const parent = { namespace: scope.namespace }
+      const rendered = core.renderWorkingSetFrame(wsState(scope), parent)
+      assert.ok(!rendered.text.includes('Golden Rules'))
+      assert.equal(rendered.goldenFingerprint, wsHash(''))
+      // The heading exists only when a rule line does (F0599).
+      const withRule = core.renderWorkingSetFrame(
+        wsState(scope, {
+          roots: [wsNode('rule:abc', 'golden_rule', { summary: 'claim' })]
+        }),
+        parent
+      )
+      assert.match(withRule.text, /Golden Rules/)
+      assert.notEqual(withRule.goldenFingerprint, rendered.goldenFingerprint)
+    } finally {
+      rmSync(scope.projectRoot, { recursive: true, force: true })
+    }
+  })
+
   it('loads a state file written before golden_injected_fingerprint existed', async () => {
     const root = canonicalTempDir('ns-core-gr-legacy-')
     try {
@@ -16369,8 +16637,18 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         omitGoldenRules: true
       })
       assert.ok(!full.text.includes('claim first'))
-      assert.equal(full.goldenFingerprint, wsHash(''))
-      assert.equal(lean.goldenFingerprint, wsHash(''))
+      // Suppressed is not absent: the oversize fallback carries a mark of its
+      // own, never the empty-rule-set mark (F0469/F0528/F0592).
+      assert.notEqual(full.goldenFingerprint, wsHash(''))
+      assert.equal(full.goldenFingerprint, lean.goldenFingerprint)
+      const noRules = core.renderWorkingSetFrame(wsState(scope), parent)
+      assert.notEqual(full.goldenFingerprint, noRules.goldenFingerprint)
+      // The mark is stable across renders, so the injection decision does not
+      // flip between calls.
+      assert.equal(
+        core.renderWorkingSetFrame(state, parent).goldenFingerprint,
+        full.goldenFingerprint
+      )
       assert.equal(lean.fingerprint, full.fingerprint)
     } finally {
       rmSync(scope.projectRoot, { recursive: true, force: true })
