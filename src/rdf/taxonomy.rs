@@ -4246,12 +4246,19 @@ fn migration_source_head(
                     "conflict {target_id}: sovereign source {source_id} is foreign/restricted; refusing inbound edge move"
                 ));
             }
+            // A retired stored row is guarded by its stored-content
+            // fingerprint: `commit_action_batch` compares inactive rows against
+            // `fingerprint_stored_row`, never the absent sentinel. Using the
+            // live fingerprint here would hash `ABSENT_FINGERPRINT` and every
+            // later migration citing this source would conflict.
+            let expected_fingerprint = if is_active_payload(source_payload, now_ts) {
+                crate::rdf::scenario::fingerprint_live_row(Some(source_payload), now_ts)
+            } else {
+                crate::rdf::scenario::fingerprint_stored_row(source_payload)
+            };
             Ok(ExpectedHead::RowFingerprint {
                 row_id: source_id.to_string(),
-                expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(
-                    Some(source_payload),
-                    now_ts,
-                ),
+                expected_fingerprint,
             })
         }
         None => Ok(ExpectedHead::RowFingerprint {
@@ -5899,13 +5906,17 @@ mod tests {
 
         let legacy_head =
             migration_source_head("target", legacy_id, &row_state, now).expect("legacy head");
+        let stored_retired = row_state
+            .get(legacy_id)
+            .and_then(|payload| payload.as_ref())
+            .expect("retired payload is tracked");
         assert_eq!(
             legacy_head,
             ExpectedHead::RowFingerprint {
                 row_id: legacy_id.to_string(),
-                expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(None, now),
+                expected_fingerprint: crate::rdf::scenario::fingerprint_stored_row(stored_retired),
             },
-            "dry-run retirement must update tracked state to an absent live head"
+            "a present retired row is guarded by its stored fingerprint, not the absent sentinel"
         );
         let materialized_canonical = materialize_staged_write_payload(&writes[0], &ontology, now);
         let canonical_head = migration_source_head("target", &canonical_id, &row_state, now)
@@ -5935,7 +5946,7 @@ mod tests {
         let private = test_payload_with_metadata(json!({"eligibility": "PRIVATE"}));
         let mut state: MigrationRowState = BTreeMap::new();
         state.insert("active-src".to_string(), Some(active.clone()));
-        state.insert("inactive-src".to_string(), Some(inactive));
+        state.insert("inactive-src".to_string(), Some(inactive.clone()));
         state.insert("foreign-src".to_string(), Some(foreign));
         state.insert("private-src".to_string(), Some(private));
         state.insert("gone-src".to_string(), None);
@@ -5958,8 +5969,9 @@ mod tests {
             inactive_head,
             ExpectedHead::RowFingerprint {
                 row_id: "inactive-src".to_string(),
-                expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(None, now),
-            }
+                expected_fingerprint: crate::rdf::scenario::fingerprint_stored_row(&inactive),
+            },
+            "a present retired row is guarded by its stored fingerprint, not the absent sentinel"
         );
         let missing_head = migration_source_head("target-legacy", "missing-src", &state, now)
             .expect("missing source head");

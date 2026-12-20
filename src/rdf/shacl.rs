@@ -364,11 +364,33 @@ pub fn normalize_ontobug_field(raw_field: &str) -> String {
 }
 
 fn field_local_name(raw: &str) -> &str {
+    // One strip can expose another (e.g. the fragment `a:b` still looks
+    // prefixed), while a preserved local name may legitimately contain '/',
+    // '#' or ':'. Repeat to a fixed point so the documented idempotence holds
+    // for every input: each pass returns the same slice or a strict suffix, so
+    // this terminates.
+    let mut current = raw;
+    loop {
+        let next = field_local_name_once(current);
+        if next == current {
+            return current;
+        }
+        current = next;
+    }
+}
+
+fn field_local_name_once(raw: &str) -> &str {
     let trimmed = raw.trim().trim_start_matches('<').trim_end_matches('>');
     // Full IRI: the fragment starts at the first '#', and everything after it
     // is the local name, including any '/' or '#' characters it contains.
-    if let Some((_, fragment)) = trimmed.split_once('#') {
-        if !fragment.is_empty() {
+    // A '#' only separates a fragment when what precedes it is IRI-like (or
+    // empty); otherwise it is part of an already-preserved local name.
+    if let Some((prefix, fragment)) = trimmed.split_once('#') {
+        let prefix_is_iri = prefix.is_empty()
+            || prefix.contains("://")
+            || prefix.contains(':')
+            || prefix.starts_with('/');
+        if !fragment.is_empty() && prefix_is_iri {
             return fragment;
         }
     }
@@ -380,7 +402,12 @@ fn field_local_name(raw: &str) -> &str {
             return rest.rsplit(':').next().unwrap_or(rest);
         }
     }
-    trimmed.rsplit('/').next().unwrap_or(trimmed)
+    // Only a hierarchical IRI has a path to strip; an opaque label keeps its
+    // '/' characters so re-normalization is a no-op.
+    if trimmed.contains("://") {
+        return trimmed.rsplit('/').next().unwrap_or(trimmed);
+    }
+    trimmed
 }
 
 /// Context-aware form of [`normalize_ontobug_field`]. `focus` is the SHACL
@@ -2337,6 +2364,30 @@ ns:CriticalityShape a sh:NodeShape ;
         );
     }
 
+    /// #849 P3: a preserved local name (fragment containing '/') must survive
+    /// re-normalization, so the AND dedup still recognizes the same violation
+    /// when the stored copy is already normalized and the incoming one is raw.
+    #[test]
+    fn merge_w3c_violations_dedups_renormalized_preserved_labels() {
+        let mut out = vec![ShaclViolation {
+            field: "group/customThing".to_string(),
+            why: "shared reason".to_string(),
+        }];
+        merge_w3c_violations(
+            &mut out,
+            vec![ShaclViolation {
+                field: "<https://example.com/vocab#group/customThing>".to_string(),
+                why: "shared reason".to_string(),
+            }],
+        );
+        assert_eq!(
+            out.len(),
+            1,
+            "re-normalized preserved label must dedup: {out:?}"
+        );
+        assert_eq!(out[0].field, "group/customThing");
+    }
+
     #[test]
     fn validate_memory_w3c_catches_shape_violation_missing_rule_source() {
         // #685 F5: W3C-only catch. Legacy accepts trigger strings that merely
@@ -2478,16 +2529,27 @@ ns:CriticalityShape a sh:NodeShape ;
 
     #[test]
     fn normalize_ontobug_field_preserves_iri_local_name_with_path_or_hash() {
-        assert_eq!(
-            normalize_ontobug_field("<https://example.com/vocab#group/customThing>"),
-            "group/customThing",
-            "local name containing '/' must not be truncated at the last slash"
-        );
-        assert_eq!(
-            normalize_ontobug_field("https://example.com/vocab#group#customThing"),
-            "group#customThing",
-            "local name containing '#' must not be truncated at the last hash"
-        );
+        for (raw, want) in [
+            (
+                "<https://example.com/vocab#group/customThing>",
+                "group/customThing",
+            ),
+            (
+                "https://example.com/vocab#group#customThing",
+                "group#customThing",
+            ),
+        ] {
+            let once = normalize_ontobug_field(raw);
+            assert_eq!(
+                once, want,
+                "local name containing '/' or '#' must not be truncated"
+            );
+            assert_eq!(
+                normalize_ontobug_field(&once),
+                once,
+                "normalized label {once:?} must be a fixed point"
+            );
+        }
     }
 
     /// #746 F0051: the local-name split is total on adversarial input: every

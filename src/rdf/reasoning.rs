@@ -900,17 +900,29 @@ fn parse_nt_triple(line: &str) -> Option<oxrdf::Triple> {
     }
 }
 
-/// Canonical material hashed into `certificate_sha256`. Covers the profile and
-/// every step (derivations and disjointness violations), in DAG order.
+/// Canonical material hashed into `certificate_sha256`. Covers the profile,
+/// the truncation marker and every step (derivations and disjointness
+/// violations), in DAG order.
+///
+/// A set truncation flag is committed: the certified prefix is incomplete, so
+/// a verifier must not accept the certificate after the flag is cleared.
+/// Unset is the historical pre-field format, so certificates persisted before
+/// the field existed keep verifying (a cleared flag still changes the material
+/// of a truncated certificate, and setting it changes the material of a
+/// complete one, so tampering in either direction is rejected).
 fn canonical_certificate_material(
     profile: ReasoningProfile,
     steps: &[DerivationStep],
     violations: &[DerivationStep],
+    truncated: bool,
 ) -> String {
     let mut out = String::new();
     out.push_str("profile:");
     out.push_str(profile.as_str());
     out.push('\n');
+    if truncated {
+        out.push_str("truncated:true\n");
+    }
     let mut push_step = |tag: &str, st: &DerivationStep| {
         out.push_str(tag);
         out.push('|');
@@ -2976,6 +2988,7 @@ fn equality_closure_post_pass(
             continue;
         }
         let mut class_pairs: usize = 0;
+        let mut class_pair_capped = false;
 
         // Equality closure: one canonical direction per unordered pair.
         'eq_pairs: for i in 0..members.len() {
@@ -2997,6 +3010,7 @@ fn equality_closure_post_pass(
                 if class_pairs > policy.max_pairs_per_class {
                     // Work cap, not a caller budget: truncate this class, keep others.
                     truncated = true;
+                    class_pair_capped = true;
                     break 'eq_pairs;
                 }
                 if !push_bounded_candidate(&mut out, existing, triple, remaining_budget) {
@@ -3004,6 +3018,13 @@ fn equality_closure_post_pass(
                     return Ok((out.into_values().collect(), truncated));
                 }
             }
+        }
+        if class_pair_capped {
+            // A capped class must not get replacement consequences: they would
+            // cite sameAs pairs that were never emitted, so the reconstruction
+            // audit fails with ProofUnavailable instead of returning the
+            // certified truncated prefix.
+            continue;
         }
 
         // Replacement consequences for every unordered pair, applied in both
@@ -3412,6 +3433,7 @@ pub fn verify_persisted_certificate(
         certificate.profile,
         &certificate.steps,
         &certificate.disjointness_violations,
+        certificate.truncated,
     );
     let recomputed = certificate_digest(&material);
     let digest_matches = recomputed == certificate.certificate_sha256;
@@ -4422,7 +4444,7 @@ impl ReasoningAdapter {
         // Build the digest from canonical material, then verify the assembled
         // certificate through the independent entry point. No constant kernel
         // booleans and no u64 self-comparison of the same digest (I2).
-        let material = canonical_certificate_material(profile, &steps, &violations);
+        let material = canonical_certificate_material(profile, &steps, &violations, truncated);
         let certificate_sha256 = certificate_digest(&material);
         let certificate = DerivationCertificate {
             namespace: namespace.to_string(),
@@ -6202,6 +6224,54 @@ mod tests {
         );
     }
 
+    /// #849 P2: a class that hits `max_pairs_per_class` must be skipped for
+    /// replacement consequences. Emitting eq-rep steps for equality pairs that
+    /// were never emitted makes the reconstruction audit fail with
+    /// `ProofUnavailable` instead of returning the certified truncated prefix.
+    #[test]
+    fn equality_pair_cap_skips_replacement_consequences_for_capped_class() {
+        let p = "http://ex.org/p";
+        let iri = |i: usize| format!("http://ex.org/m{i}");
+        // A base chain unions four members; a generated (non-base) reverse edge
+        // makes the class active, and three canonical pairs are still missing.
+        let base = vec![
+            ex_tb(&iri(0), OWL_SAME_AS, &iri(1)),
+            ex_tb(&iri(1), OWL_SAME_AS, &iri(2)),
+            ex_tb(&iri(2), OWL_SAME_AS, &iri(3)),
+            ex_tb(&iri(0), p, "http://ex.org/value"),
+        ];
+        let mut triples = base.clone();
+        triples.push(ex_tb(&iri(3), OWL_SAME_AS, &iri(0)));
+        let graph = AuditGraph::new_with_base(triples.clone(), base.clone());
+        let existing: HashSet<String> = triples.iter().map(nt_triple).collect();
+        let policy = SameAsWorkPolicy {
+            max_pairs_per_class: 1,
+            ..SAME_AS_WORK_POLICY
+        };
+        let mut work = 0usize;
+        let (out, truncated) =
+            equality_closure_post_pass(&graph, &existing, 50_000, &policy, &mut work)
+                .expect("a capped class is a truncation, not an error");
+        assert!(truncated, "the pair cap must flag the result truncated");
+        assert!(
+            out.iter().all(|t| t.predicate.as_str() == OWL_SAME_AS),
+            "no replacement consequence may escape for a capped class: {:?}",
+            out.iter().map(nt_triple).collect::<Vec<_>>()
+        );
+        // The in-cap prefix stays certifiable by the same audit the
+        // materializer runs over base ∪ inferred.
+        let mut full = graph.all.clone();
+        full.extend(out.iter().cloned());
+        let audit = AuditGraph::new_with_base(full, base);
+        for t in &out {
+            assert!(
+                audit_step(&audit, t).is_some(),
+                "in-cap equality consequence must be certifiable: {}",
+                nt_triple(t)
+            );
+        }
+    }
+
     /// #746 F0010: pairs already closed in both directions are no work and
     /// must not consume the per-property pair cap.
     #[test]
@@ -6451,6 +6521,7 @@ mod tests {
             forged.profile,
             &forged.steps,
             &forged.disjointness_violations,
+            forged.truncated,
         );
         forged.certificate_sha256 = certificate_digest(&material);
         let err = verify_persisted_certificate(&forged, &out.inferred_triples, &base)
@@ -6578,6 +6649,33 @@ mod tests {
         );
     }
 
+    /// #849 P3: the truncation marker is part of the committed material.
+    /// Setting it on a complete certificate and clearing it on a truncated one
+    /// must both fail verification: a cleared flag would present an incomplete
+    /// closure as complete.
+    #[test]
+    fn verify_persisted_certificate_rejects_tampered_truncated_flag() {
+        let (_profile, base, mut out) = persisted_fixture();
+        assert!(!out.certificate.truncated);
+        out.certificate.truncated = true;
+        assert!(
+            verify_persisted_certificate(&out.certificate, &out.inferred_triples, &base).is_err(),
+            "setting the truncated flag must change the committed digest"
+        );
+
+        let base = vec![ex_tb("http://ex.org/A", EX_SCO, "http://ex.org/B")];
+        let mut capped = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 0, ReasoningProfile::OwlRl)
+            .expect("over-budget materialization returns a certified truncated prefix");
+        assert!(capped.certificate.truncated);
+        capped.certificate.truncated = false;
+        assert!(
+            verify_persisted_certificate(&capped.certificate, &capped.inferred_triples, &base)
+                .is_err(),
+            "clearing the truncated flag must fail verification"
+        );
+    }
+
     #[test]
     fn verify_persisted_certificate_rejects_missing_proof() {
         let (profile, base, mut out) = persisted_fixture();
@@ -6586,6 +6684,7 @@ mod tests {
             profile,
             &out.certificate.steps,
             &out.certificate.disjointness_violations,
+            out.certificate.truncated,
         ));
         assert!(
             verify_persisted_certificate(&out.certificate, &out.inferred_triples, &base).is_err()
@@ -6613,6 +6712,7 @@ mod tests {
             profile,
             &out.certificate.steps,
             &out.certificate.disjointness_violations,
+            out.certificate.truncated,
         ));
         assert!(
             verify_persisted_certificate(&out.certificate, &out.inferred_triples, &base).is_err()
@@ -6647,6 +6747,7 @@ mod tests {
             profile,
             &out.certificate.steps,
             &out.certificate.disjointness_violations,
+            out.certificate.truncated,
         ));
         assert!(
             verify_persisted_certificate(&out.certificate, &out.inferred_triples, &base).is_err(),
@@ -7155,6 +7256,7 @@ mod tests {
             profile,
             &out.certificate.steps,
             &out.certificate.disjointness_violations,
+            out.certificate.truncated,
         ));
         assert!(
             verify_persisted_certificate(&out.certificate, &out.inferred_triples, &base).is_err(),
@@ -8150,7 +8252,7 @@ mod tests {
             [2, 0, 1],
             [2, 1, 0],
         ];
-        let all = vec![s0, s1, s2];
+        let all = [s0, s1, s2];
         for p in perms {
             let steps = vec![all[p[0]].clone(), all[p[1]].clone(), all[p[2]].clone()];
             let ordered = topo_order_steps(steps, &base_nt).expect("cycle fallback must not error");
