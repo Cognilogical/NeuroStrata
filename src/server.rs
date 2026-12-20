@@ -16038,9 +16038,7 @@ mod tests {
     // Moved here from rebac.rs tests because integration-test shims compile rebac.rs without mod server.
     #[test]
     fn resolve_request_principal_uses_env_principal() {
-        let _lock = crate::rebac::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::test_support::env_test_lock();
         let _home = crate::rebac::tests::HomeGuard::empty();
         {
             let _p = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
@@ -16092,9 +16090,7 @@ mod tests {
     /// #683/#672 P1-1: strict mode overrides a config-file default principal.
     #[test]
     fn strict_mode_overrides_config_default_principal() {
-        let _lock = crate::rebac::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::test_support::env_test_lock();
         let _home = crate::rebac::tests::HomeGuard::with_default_principal("config-admin");
         let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
         let _s = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
@@ -16122,9 +16118,7 @@ mod tests {
         resolve_request_principal_uses_env_principal();
         strict_mode_overrides_config_default_principal();
         // And the request-path resolver itself still answers.
-        let _lock = crate::rebac::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::test_support::env_test_lock();
         let _home = crate::rebac::tests::HomeGuard::empty();
         let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
         let _s = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");

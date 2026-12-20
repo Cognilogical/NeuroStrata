@@ -35,6 +35,7 @@ use machine::{annotate, apply, Ctx, Status, Task};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
+use unicode_segmentation::UnicodeSegmentation;
 
 static TASK_RECEIPTS: std::sync::LazyLock<std::sync::Mutex<crate::receipts::store::ReceiptStore>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(crate::receipts::store::ReceiptStore::new()));
@@ -2380,6 +2381,11 @@ const RELATED_RULINGS_MAX: usize = 5;
 /// How far past now a note's stamp may lie and still count (clock skew); a
 /// later stamp would sort first and hold a slot until the clock caught up.
 const RELATED_RULINGS_SKEW_SECS: i64 = 300;
+/// The longest `title` or `note` a related ruling returns, in bytes.
+const RELATED_RULINGS_TEXT_MAX_BYTES: usize = 2048;
+/// How long `related_rulings` may spend on one stage (the store listing and
+/// the assembly) before the reply gives up on it.
+const RELATED_RULINGS_TIMEOUT_SECS: u64 = 5;
 
 /// Whether a principal is one of the trusted administrative identities. One
 /// predicate so the gates that exempt admin/owner cannot drift apart (#746).
@@ -2432,35 +2438,78 @@ fn history_entry_time(entry: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
     }
 }
 
-/// `related_rulings` for `task_claim` and `task_get`: notes that
-/// [`crate::task::intent::detect_ruling_signals`] flags, written in the last
-/// [`RELATED_RULINGS_DAYS`] days (a note stamped more than
-/// [`RELATED_RULINGS_SKEW_SECS`] past now is skipped) on other tasks that share a label or a
-/// parent with `task_id`, or are its parent or child. Retired and archived
-/// task rows are skipped: archiving withdraws the row. A done task's notes
-/// stay: finishing the work does not withdraw a ruling made during it, and
-/// each entry carries `task_status` so the reader can weigh it. Newest
-/// first, at most [`RELATED_RULINGS_MAX`]; title and note are bounded, and a
-/// cut field carries `title_truncated`/`note_truncated: true`. Notes are not
-/// searched, so a ruling made under a sibling task would otherwise not reach
-/// the session that picks this one up.
-async fn related_rulings(
-    store: &Arc<dyn VectorStore>,
+/// Cuts `text` to at most `max` bytes without splitting a grapheme cluster,
+/// returning the kept slice and whether anything was cut. A byte bound alone
+/// can land inside a cluster (a combining mark, a ZWJ emoji, a flag), leaving
+/// text that renders as a different character, so the cut backs off to the
+/// last cluster start at or before `max`.
+fn truncate_on_grapheme_boundary(text: &str, max: usize) -> (&str, bool) {
+    if text.len() <= max {
+        return (text, false);
+    }
+    let end = text
+        .grapheme_indices(true)
+        .map(|(start, _)| start)
+        .take_while(|start| *start <= max)
+        .last()
+        .unwrap_or(0);
+    (&text[..end], true)
+}
+
+/// One related ruling before its reply fields are built: the stamp the reader
+/// sees (second precision; sort and display must agree), the owning task id,
+/// the whole note (the sort key and dedupe input, never the truncated display
+/// form), and the row it came from (its title is truncated once per kept row).
+struct RulingCandidate {
+    at: chrono::DateTime<chrono::Utc>,
+    task_id: String,
+    note: String,
+    row_index: usize,
+}
+
+/// Total order for related rulings: newest first, then task id, then the
+/// whole note. Truncation can map two different notes to the same displayed
+/// text, so sorting on the display form would leave their order to chance.
+fn compare_rulings(a: &RulingCandidate, b: &RulingCandidate) -> std::cmp::Ordering {
+    b.at.cmp(&a.at)
+        .then_with(|| a.task_id.cmp(&b.task_id))
+        .then_with(|| a.note.cmp(&b.note))
+}
+
+/// Runs `work` on the blocking pool and gives up waiting on it after
+/// `budget`, returning a labelled error. The blocking thread cannot be
+/// cancelled: it finishes in the background, but the caller is no longer held
+/// by it (a scan loop with no await point could not be timed out in place).
+async fn bounded_blocking<T, F>(
+    budget: std::time::Duration,
+    label: &str,
+    work: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    match tokio::time::timeout(budget, tokio::task::spawn_blocking(work)).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(join)) => Err(format!("{label} task failed: {join}")),
+        Err(_) => Err(format!("timed out after {budget:?} {label}")),
+    }
+}
+
+/// The scan and assembly half of [`related_rulings`], split out so the async
+/// wrapper can bound it with a timeout: the loop never awaits, so only moving
+/// it off the async runtime lets the timeout actually fire.
+fn assemble_related_rulings(
+    rows: &[SearchResult],
     namespace: &str,
     task_id: &str,
 ) -> Result<Vec<Value>, String> {
-    // P2-8: bounded await so a stuck store read cannot stall get/claim replies.
-    let rows = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        store.list(namespace, None, Some("task")),
-    )
-    .await
-    .map_err(|_| "timed out listing tasks for related_rulings".to_string())?
-    .map_err(|e| e.to_string())?;
     let Some(this) = rows.iter().find(|r| r.id == task_id) else {
-        // P2-9: missing task is a lookup failure, not an empty ruling set.
+        // P2-9: missing task is a lookup failure, not an empty ruling set. The
+        // row count says what the scan had to work with.
         return Err(format!(
-            "task not found while building related_rulings: {task_id}"
+            "task not found while building related_rulings: {task_id} (listed {} task rows)",
+            rows.len()
         ));
     };
     let labels = task_labels(&this.payload);
@@ -2468,12 +2517,10 @@ async fn related_rulings(
     let now = chrono::Utc::now();
     let since = now - chrono::Duration::days(RELATED_RULINGS_DAYS);
     let until = now + chrono::Duration::seconds(RELATED_RULINGS_SKEW_SECS);
-    let mut found: Vec<(chrono::DateTime<chrono::Utc>, String, String, Value)> = Vec::new();
-    let mut seen: std::collections::HashSet<(String, String, String)> =
-        std::collections::HashSet::new();
+    let mut found: Vec<RulingCandidate> = Vec::new();
+    let mut seen: HashSet<(String, i64, u32, String)> = HashSet::new();
     let mut dropped_unparsed_at: usize = 0;
-    const RELATED_RULINGS_TEXT_MAX_BYTES: usize = 2048;
-    for row in &rows {
+    for (row_index, row) in rows.iter().enumerate() {
         if row.id == task_id
             || !gate::is_task(row)
             || gate::is_retired(&row.payload.metadata, now.timestamp())
@@ -2511,76 +2558,141 @@ async fn related_rulings(
             {
                 continue;
             }
-            let at_rfc3339 = at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-            // P2-2: dedupe identical ruling notes.
-            let dedupe_key = (row.id.clone(), at_rfc3339.clone(), note.to_string());
+            // P2-2: dedupe identical ruling notes. The whole stamp is the key:
+            // two notes in the same displayed second are still distinct.
+            let dedupe_key = (
+                row.id.clone(),
+                at.timestamp(),
+                at.timestamp_subsec_nanos(),
+                note.to_string(),
+            );
             if !seen.insert(dedupe_key) {
                 continue;
             }
-            let title_raw = row.payload.content.as_str();
-            let title_truncated = title_raw.len() > RELATED_RULINGS_TEXT_MAX_BYTES;
-            let title = if title_truncated {
-                let mut end = RELATED_RULINGS_TEXT_MAX_BYTES;
-                while end > 0 && !title_raw.is_char_boundary(end) {
-                    end -= 1;
-                }
-                title_raw[..end].to_string()
-            } else {
-                title_raw.to_string()
-            };
-            let note_truncated = note.len() > RELATED_RULINGS_TEXT_MAX_BYTES;
-            let note_text = if note_truncated {
-                let mut end = RELATED_RULINGS_TEXT_MAX_BYTES;
-                while end > 0 && !note.is_char_boundary(end) {
-                    end -= 1;
-                }
-                note[..end].to_string()
-            } else {
-                note.to_string()
-            };
-            // P3-2: normalize `at` to RFC3339 regardless of source form.
-            let mut entry = serde_json::Map::new();
-            entry.insert("task_id".to_string(), json!(row.id.clone()));
-            entry.insert("title".to_string(), json!(title));
-            entry.insert(
-                "task_status".to_string(),
-                json!(gate::task_status(row).as_str()),
-            );
-            entry.insert("at".to_string(), json!(at_rfc3339));
-            entry.insert("note".to_string(), json!(note_text.clone()));
-            // A bounded field that silently lost text reads as complete; flag it
-            // so the reader knows the ruling was cut. The entry is a Map by
-            // construction, so a flag can never be silently dropped (#746 D-P3-1).
-            if title_truncated {
-                entry.insert("title_truncated".to_string(), json!(true));
-            }
-            if note_truncated {
-                entry.insert("note_truncated".to_string(), json!(true));
-            }
-            found.push((at, row.id.clone(), note_text, Value::Object(entry)));
+            // The displayed stamp is second precision, and the order below
+            // sorts on the same value: a reader never sees two different
+            // times as equal while their order disagrees with the display.
+            let at_secs = chrono::DateTime::from_timestamp(at.timestamp(), 0).unwrap_or(at);
+            found.push(RulingCandidate {
+                at: at_secs,
+                task_id: row.id.clone(),
+                note: note.to_string(),
+                row_index,
+            });
         }
     }
     if dropped_unparsed_at > 0 {
         tracing::debug!(
             task = task_id,
-            namespace = namespace,
+            namespace,
             dropped_unparsed_at,
             "related_rulings: skipped notes with unparseable timestamps"
         );
     }
-    // P2-3: deterministic tie-break (newest first, then task_id, then note).
-    found.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
+    found.sort_by(compare_rulings);
     found.truncate(RELATED_RULINGS_MAX);
-    Ok(found.into_iter().map(|(_, _, _, v)| v).collect())
+    // Build the reply fields only for the rulings that survive the cap: flag
+    // work for a discarded candidate is wasted, and a title is truncated once
+    // per kept row, not once per history entry.
+    let mut titles: HashMap<usize, (String, bool)> = HashMap::new();
+    let mut out = Vec::with_capacity(found.len());
+    for candidate in found {
+        let row = &rows[candidate.row_index];
+        let (title, title_truncated) = titles
+            .entry(candidate.row_index)
+            .or_insert_with(|| {
+                let (text, cut) = truncate_on_grapheme_boundary(
+                    row.payload.content.as_str(),
+                    RELATED_RULINGS_TEXT_MAX_BYTES,
+                );
+                // Logged where the cut is made, so a cached title is not
+                // reported twice for two rulings from the same row.
+                if cut {
+                    tracing::debug!(
+                        task = row.id.as_str(),
+                        namespace,
+                        field = "title",
+                        kept_bytes = text.len(),
+                        "related_rulings: title truncated"
+                    );
+                }
+                (text.to_string(), cut)
+            })
+            .clone();
+        let (note_text, note_truncated) =
+            truncate_on_grapheme_boundary(&candidate.note, RELATED_RULINGS_TEXT_MAX_BYTES);
+        let at_rfc3339 = candidate
+            .at
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut entry = serde_json::Map::new();
+        entry.insert("task_id".to_string(), json!(candidate.task_id.clone()));
+        entry.insert("title".to_string(), json!(title));
+        entry.insert(
+            "task_status".to_string(),
+            json!(gate::task_status(row).as_str()),
+        );
+        entry.insert("at".to_string(), json!(at_rfc3339));
+        entry.insert("note".to_string(), json!(note_text));
+        // A bounded field that silently lost text reads as complete; flag it
+        // so the reader knows the ruling was cut, and log the cut so a
+        // surprising reply is diagnosable. The entry is a Map by construction,
+        // so a flag can never be silently dropped (#746 D-P3-1).
+        if title_truncated {
+            entry.insert("title_truncated".to_string(), json!(true));
+        }
+        if note_truncated {
+            tracing::debug!(
+                task = candidate.task_id.as_str(),
+                namespace,
+                field = "note",
+                kept_bytes = note_text.len(),
+                "related_rulings: note truncated"
+            );
+            entry.insert("note_truncated".to_string(), json!(true));
+        }
+        out.push(Value::Object(entry));
+    }
+    Ok(out)
+}
+
+/// `related_rulings` for `task_claim` and `task_get`: notes that
+/// [`crate::task::intent::detect_ruling_signals`] flags, written in the last
+/// [`RELATED_RULINGS_DAYS`] days (a note stamped more than
+/// [`RELATED_RULINGS_SKEW_SECS`] past now is skipped) on other tasks that share a label or a
+/// parent with `task_id`, or are its parent or child. Retired and archived
+/// task rows are skipped: archiving withdraws the row. A done task's notes
+/// stay: finishing the work does not withdraw a ruling made during it, and
+/// each entry carries `task_status` so the reader can weigh it. Newest
+/// first, at most [`RELATED_RULINGS_MAX`]; title and note are bounded, and a
+/// cut field carries `title_truncated`/`note_truncated: true` and a debug log.
+/// Notes are not searched, so a ruling made under a sibling task would
+/// otherwise not reach the session that picks this one up.
+///
+/// Both the listing and the assembly are bounded: the assembly runs on the
+/// blocking pool, since its scan loop has no await point a timeout could
+/// interrupt in place.
+async fn related_rulings(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+) -> Result<Vec<Value>, String> {
+    let budget = std::time::Duration::from_secs(RELATED_RULINGS_TIMEOUT_SECS);
+    // P2-8: bounded await so a stuck store read cannot stall get/claim replies.
+    let rows = tokio::time::timeout(budget, store.list(namespace, None, Some("task")))
+        .await
+        .map_err(|_| format!("timed out after {budget:?} listing tasks for related_rulings"))?
+        .map_err(|e| format!("could not list tasks for related_rulings: {e}"))?;
+    let namespace = namespace.to_string();
+    let task_id = task_id.to_string();
+    bounded_blocking(budget, "assembling related_rulings", move || {
+        assemble_related_rulings(&rows, &namespace, &task_id)
+    })
+    .await
 }
 
 /// Puts `related_rulings` on a claim or get reply: present (`[]` when none)
-/// when the task rows could be read; left out, with a warning logged, when
-/// they could not, so the reply itself never fails on it.
+/// when the task rows could be read; on a failed read it is left out and
+/// `related_rulings_error` says why, so the reply itself never fails on it.
 async fn add_related_rulings(
     reply: &mut Value,
     store: &Arc<dyn VectorStore>,
@@ -2604,8 +2716,14 @@ async fn add_related_rulings(
                 task = task_id,
                 namespace = namespace,
                 error = %e,
-                "related_rulings: could not list tasks"
+                "related_rulings: could not be built"
             );
+            if let Some(obj) = reply.as_object_mut() {
+                obj.insert(
+                    "related_rulings_error".to_string(),
+                    json!(format!("could not read related rulings: {e}")),
+                );
+            }
         }
     }
 }
@@ -8220,8 +8338,11 @@ pub async fn replay_pending_completion_events(
                 continue;
             }
             if lesson_missing {
-                // The lesson read returned Ok(None): retain for retry rather
-                // than destroying the only pulse record (#672 F8).
+                // The row passed the trust anchors above and the lesson read
+                // returned Ok(None): retain it for retry rather than
+                // destroying the only pulse record (#672 F8). Retention is
+                // for trusted rows only -- an untrusted row was handled
+                // before this branch.
                 pending = true;
                 continue;
             }
@@ -8812,7 +8933,8 @@ pub(crate) fn strip_host_session_env(cmd: &mut std::process::Command) {
 
 /// The session a call names: its own `session_id`, trimmed, or none. The
 /// daemon's environment is never consulted: one daemon serves every session,
-/// and the harness plugin stamps the caller's real id on the call.
+/// and the harness plugin stamps the caller's real id on the call only when
+/// it resolves the host session.
 pub(crate) fn caller_session_id(supplied: Option<&str>) -> Option<String> {
     supplied
         .map(str::trim)
@@ -8850,7 +8972,8 @@ pub async fn task_claim_with_delivery(
     // with: refuse before any state is read or written, and never persist
     // an empty session_id. The id is the caller's own: one daemon serves every
     // session, so its environment cannot name the caller, and the harness
-    // plugin stamps the real id between the agent and the daemon.
+    // plugin stamps the real id between the agent and the daemon only when it
+    // resolves the host session.
     let session = match required_str(&args, "session_id") {
         Ok(v) => v.trim().to_string(),
         Err(e) => return e,
@@ -9556,6 +9679,10 @@ pub async fn handle_task_update(
         || !add_labels.is_empty()
         || has_blocked_by;
     if status_change || non_status_change {
+        // The trust basis is the caller-supplied `session_id`, as on
+        // task_claim: a harness plugin overwrites it with the host session id
+        // only when that session resolves, and otherwise the caller's value
+        // stands. The gate binds that id; it authenticates nothing itself.
         let now = chrono::Utc::now().timestamp();
         let row = task
             .payload
@@ -10903,7 +11030,8 @@ pub async fn handle_task_complete(
     // returns early without one) and only for the tools in SESSION_STAMPED_TOOLS
     // (plugins/core/index.ts, kept equal to SESSION_SCOPE_MATCHER in
     // harness_plugins.rs); otherwise the caller's value stands. The gate trusts
-    // that id and binds nothing itself, exactly as on task_update.
+    // that id and binds nothing itself, on the same trust basis as the widened
+    // gate on task_update.
     if let Some(why) = claim::refuse_non_holder(
         task.payload.metadata.get("task").unwrap_or(&Value::Null),
         arg_str(&args, "session_id"),
@@ -20811,9 +20939,7 @@ exit 0
 
     #[test]
     fn claim_stamps_the_current_branch_and_worktree() {
-        let _env_guard = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env_guard = crate::daemon::project_root_env_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let store = store_with_namespace("MyProj").await;
@@ -22164,9 +22290,7 @@ exit 0
     /// neither root resolution nor a session writer may adopt it.
     #[test]
     fn markerless_scratch_under_home_gets_no_session_state() {
-        let _env_guard = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env_guard = crate::daemon::project_root_env_test_lock();
         let (_tmp, home, _top, _nowhere) = home_test_layout();
         let _home = override_home_dir_for_test(&home);
         let scratch = home.join("scratch");
@@ -23012,9 +23136,7 @@ exit 0
 
     #[test]
     fn task_update_claim_stamps_scope_for_the_strict_gate() {
-        let _env_guard = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env_guard = crate::daemon::project_root_env_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let store = store_with_namespace("MyProj").await;
@@ -23322,9 +23444,7 @@ exit 0
 
     #[test]
     fn same_session_reclaim_backfills_missing_legacy_attribution_and_preserves_existing() {
-        let _env_guard = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env_guard = crate::daemon::project_root_env_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let store = store_with_namespace("MyProj").await;
@@ -24774,6 +24894,346 @@ exit 0
         assert_eq!(cut["title_truncated"], true, "{cut}");
         assert_eq!(cut["note"].as_str().unwrap().len(), 2047, "{cut}");
         assert_eq!(cut["note_truncated"], true, "{cut}");
+    }
+
+    /// The truncation bound applies per field: a cut title and a whole note
+    /// (or the reverse) are flagged independently (#746 F0350).
+    #[tokio::test]
+    async fn related_rulings_flags_only_the_cut_field() {
+        let store = store_with_namespace("MyProj").await;
+        let reader = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        let title_cut = create_related_task(&store, "title cut", json!({ "labels": ["y"] })).await;
+        let note_cut = create_related_task(&store, "note cut", json!({ "labels": ["y"] })).await;
+        let (vector, mut payload) = store.get("MyProj", &title_cut).await.unwrap().unwrap();
+        payload.content = "t".repeat(3000);
+        store
+            .upsert("MyProj", &title_cut, vector, payload)
+            .await
+            .unwrap();
+        add_dated_note(&store, &title_cut, "Owner: decided short", 1).await;
+        add_dated_note(
+            &store,
+            &note_cut,
+            &format!("Owner: decided {}", "n".repeat(3000)),
+            1,
+        )
+        .await;
+        let read: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": reader, "namespace": "MyProj" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        let entry = |id: &str| {
+            read["related_rulings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["task_id"] == json!(id))
+                .cloned()
+                .unwrap_or_else(|| panic!("no ruling for {id}: {read}"))
+        };
+        let cut_title = entry(&title_cut);
+        assert_eq!(cut_title["title_truncated"], true, "{cut_title}");
+        assert!(
+            cut_title.get("note_truncated").is_none(),
+            "a whole note must not be flagged: {cut_title}"
+        );
+        let cut_note = entry(&note_cut);
+        assert_eq!(cut_note["note_truncated"], true, "{cut_note}");
+        assert!(
+            cut_note.get("title_truncated").is_none(),
+            "a whole title must not be flagged: {cut_note}"
+        );
+    }
+
+    /// A cut never splits a grapheme cluster: a byte bound alone can land
+    /// between a base char and its combining mark, or inside a ZWJ emoji
+    /// (#746 F0355).
+    #[tokio::test]
+    async fn related_rulings_never_splits_a_grapheme_cluster() {
+        let store = store_with_namespace("MyProj").await;
+        let reader = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        let prefix = "Owner: decided ";
+        // 2047 bytes then "e" + combining acute: a char cut at 2048 keeps the
+        // "e" and drops its mark, changing the rendered character.
+        let combining = format!("{prefix}{}e\u{301}", "x".repeat(2047 - prefix.len()));
+        assert!(combining.len() > 2048);
+        // 2044 bytes then a ZWJ family: a char cut at 2048 keeps a lone "man".
+        let zwj = format!("{prefix}{}👨\u{200D}👩", "x".repeat(2044 - prefix.len()));
+        assert!(zwj.len() > 2048);
+        let a = create_related_task(&store, "combining", json!({ "labels": ["y"] })).await;
+        let b = create_related_task(&store, "zwj", json!({ "labels": ["y"] })).await;
+        add_dated_note(&store, &a, &combining, 2).await;
+        add_dated_note(&store, &b, &zwj, 1).await;
+        let read: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": reader, "namespace": "MyProj" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        let entry = |id: &str| {
+            read["related_rulings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["task_id"] == json!(id))
+                .cloned()
+                .unwrap_or_else(|| panic!("no ruling for {id}: {read}"))
+        };
+        let cut = entry(&a);
+        assert_eq!(
+            cut["note"].as_str().unwrap(),
+            format!("{prefix}{}", "x".repeat(2047 - prefix.len())),
+            "{cut}"
+        );
+        assert_eq!(cut["note_truncated"], true, "{cut}");
+        let cut = entry(&b);
+        assert_eq!(
+            cut["note"].as_str().unwrap(),
+            format!("{prefix}{}", "x".repeat(2044 - prefix.len())),
+            "{cut}"
+        );
+        assert_eq!(cut["note_truncated"], true, "{cut}");
+    }
+
+    /// Two notes in the same displayed second are distinct rulings: the
+    /// dedupe key keeps the whole stamp (#746 F0345).
+    #[tokio::test]
+    async fn related_rulings_dedupe_keeps_distinct_subsecond_stamps() {
+        let store = store_with_namespace("MyProj").await;
+        let reader = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        let a = create_related_task(&store, "a", json!({ "labels": ["y"] })).await;
+        let base = chrono::Utc::now() - chrono::Duration::days(1);
+        let at = |millis: i64| {
+            (base + chrono::Duration::milliseconds(millis))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        };
+        let (vector, mut payload) = store.get("MyProj", &a).await.unwrap().unwrap();
+        let history = payload.metadata["task"]["history"].as_array_mut().unwrap();
+        for stamp in [at(100), at(200)] {
+            history.push(json!({ "at": stamp, "note": SLOW_CI_RULING }));
+        }
+        store.upsert("MyProj", &a, vector, payload).await.unwrap();
+        let read: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": reader, "namespace": "MyProj" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        let rulings = read["related_rulings"].as_array().unwrap();
+        assert_eq!(
+            rulings.len(),
+            2,
+            "same-second stamps must not collapse: {read}"
+        );
+        assert_eq!(
+            rulings[0]["at"], rulings[1]["at"],
+            "the displayed stamp is second precision"
+        );
+    }
+
+    /// Order follows the timestamp the reader sees: two stamps in one second
+    /// tie on display, so the task id breaks the tie, not the hidden subsecond
+    /// (#746 F0347).
+    #[tokio::test]
+    async fn related_rulings_order_matches_the_displayed_second() {
+        let store = store_with_namespace("MyProj").await;
+        let reader = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        let a = create_related_task(&store, "a", json!({ "labels": ["y"] })).await;
+        let b = create_related_task(&store, "b", json!({ "labels": ["y"] })).await;
+        // The lexicographically smaller id gets the earlier subsecond stamp:
+        // sorting on the full stamp would put it last, sorting on the displayed
+        // second puts it first.
+        let (first, second) = if a < b { (&a, &b) } else { (&b, &a) };
+        // A whole-second base so both subsecond stamps fall in one displayed
+        // second.
+        let now = chrono::Utc::now() - chrono::Duration::days(1);
+        let base = chrono::DateTime::from_timestamp(now.timestamp(), 0).unwrap();
+        for (id, millis) in [(first, 100), (second, 900)] {
+            let (vector, mut payload) = store.get("MyProj", id).await.unwrap().unwrap();
+            let stamp = (base + chrono::Duration::milliseconds(millis))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            payload.metadata["task"]["history"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "at": stamp, "note": SLOW_CI_RULING }));
+            store.upsert("MyProj", id, vector, payload).await.unwrap();
+        }
+        let read: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": reader, "namespace": "MyProj" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        let ids: Vec<&str> = read["related_rulings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["task_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, [first.as_str(), second.as_str()], "{read}");
+        assert_eq!(
+            read["related_rulings"][0]["at"], read["related_rulings"][1]["at"],
+            "both stamps display the same second"
+        );
+    }
+
+    /// The sort key is the whole note: two notes that truncate to the same
+    /// displayed text still order deterministically (#746 F0346).
+    #[test]
+    fn compare_rulings_orders_on_the_whole_note_not_the_cut_text() {
+        let at = chrono::Utc::now();
+        let shared = format!("Owner: decided {}", "a".repeat(3000));
+        let a = RulingCandidate {
+            at,
+            task_id: "t".into(),
+            note: format!("{shared}b"),
+            row_index: 0,
+        };
+        let b = RulingCandidate {
+            at,
+            task_id: "t".into(),
+            note: format!("{shared}c"),
+            row_index: 0,
+        };
+        assert_eq!(
+            truncate_on_grapheme_boundary(&a.note, RELATED_RULINGS_TEXT_MAX_BYTES),
+            truncate_on_grapheme_boundary(&b.note, RELATED_RULINGS_TEXT_MAX_BYTES),
+            "the displayed forms must tie, or the test is not discriminating"
+        );
+        assert_eq!(compare_rulings(&a, &b), std::cmp::Ordering::Less);
+        assert_eq!(compare_rulings(&b, &a), std::cmp::Ordering::Greater);
+    }
+
+    /// The cut helper keeps exact-length text whole and backs a straddling
+    /// multibyte char or grapheme off its start (#746 F0349).
+    #[test]
+    fn truncate_on_grapheme_boundary_cuts_only_on_a_cluster_start() {
+        assert_eq!(truncate_on_grapheme_boundary("abc", 3), ("abc", false));
+        assert_eq!(truncate_on_grapheme_boundary("abcd", 3), ("abc", true));
+        // "é" is two bytes: a 2-byte bound lands inside the char.
+        assert_eq!(truncate_on_grapheme_boundary("aé", 2), ("a", true));
+        // "e" + combining acute is one grapheme: the cut backs off the "e".
+        assert_eq!(truncate_on_grapheme_boundary("ae\u{301}", 2), ("a", true));
+        assert_eq!(truncate_on_grapheme_boundary("abc", 0), ("", true));
+    }
+
+    /// A cut field is flagged and logged; a title is truncated once per kept
+    /// row, not once per history entry (#746 F0348, F0353, F0354).
+    #[tokio::test]
+    async fn related_rulings_logs_a_cut_field_once_per_kept_row() {
+        let store = store_with_namespace("MyProj").await;
+        let reader = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        let a = create_related_task(&store, "a", json!({ "labels": ["y"] })).await;
+        let (vector, mut payload) = store.get("MyProj", &a).await.unwrap().unwrap();
+        payload.content = "t".repeat(3000);
+        store.upsert("MyProj", &a, vector, payload).await.unwrap();
+        add_dated_note(
+            &store,
+            &a,
+            &format!("Owner: decided {}", "n".repeat(3000)),
+            2,
+        )
+        .await;
+        add_dated_note(
+            &store,
+            &a,
+            &format!("Owner: decided {}", "m".repeat(3000)),
+            1,
+        )
+        .await;
+        let rows = store.list("MyProj", None, Some("task")).await.unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let out = {
+            let _g = tracing::subscriber::set_default(sub);
+            assemble_related_rulings(&rows, "MyProj", &reader).unwrap()
+        };
+        assert_eq!(out.len(), 2);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert_eq!(logs.matches("title truncated").count(), 1, "{logs}");
+        assert_eq!(logs.matches("note truncated").count(), 2, "{logs}");
+    }
+
+    /// Flag work is paid only for the rulings the reply keeps: six oversized
+    /// titles, five slots, five title cuts logged (#746 F0358).
+    #[tokio::test]
+    async fn related_rulings_flags_only_the_kept_rulings() {
+        let store = store_with_namespace("MyProj").await;
+        let reader = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        let stamp = (chrono::Utc::now() - chrono::Duration::days(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        for i in 0..6 {
+            let id =
+                create_related_task(&store, &format!("task {i}"), json!({ "labels": ["y"] })).await;
+            let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+            payload.content = "t".repeat(3000);
+            payload.metadata["task"]["history"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "at": stamp, "note": SLOW_CI_RULING }));
+            store.upsert("MyProj", &id, vector, payload).await.unwrap();
+        }
+        let rows = store.list("MyProj", None, Some("task")).await.unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let out = {
+            let _g = tracing::subscriber::set_default(sub);
+            assemble_related_rulings(&rows, "MyProj", &reader).unwrap()
+        };
+        assert_eq!(out.len(), RELATED_RULINGS_MAX);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert_eq!(
+            logs.matches("title truncated").count(),
+            RELATED_RULINGS_MAX,
+            "only kept rulings may pay for flag work: {logs}"
+        );
+    }
+
+    /// The blocking assembly is bounded: a slow scan returns a timeout error
+    /// instead of holding the reply, and inner errors keep their source text
+    /// (#746 F0343, F0356).
+    #[tokio::test]
+    async fn bounded_blocking_times_out_and_propagates_the_source_error() {
+        let quick =
+            bounded_blocking(std::time::Duration::from_secs(5), "test work", || Ok(7)).await;
+        assert_eq!(quick, Ok(7));
+        let slow = bounded_blocking(
+            std::time::Duration::from_millis(20),
+            "test slow work",
+            || {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                Ok(1)
+            },
+        )
+        .await;
+        let err = slow.expect_err("a slow scan must time out");
+        assert!(err.contains("timed out after"), "{err}");
+        assert!(err.contains("test slow work"), "{err}");
+        let failed = bounded_blocking(
+            std::time::Duration::from_secs(5),
+            "test failing work",
+            || Err::<i32, _>("the store said no".to_string()),
+        )
+        .await;
+        assert_eq!(failed, Err("the store said no".to_string()));
     }
 
     /// A conflict marker left in a shipped doc is debris, not content: fail
@@ -36414,9 +36874,7 @@ exit 0
     /// zero rows, and creates a missing `.NeuroStrata/plugins` tree.
     #[test]
     fn older_plugin_task_list_refreshes_even_when_zero_rows() {
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::daemon::project_root_env_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let prev_home = std::env::var_os("HOME");
         let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
@@ -36649,9 +37107,7 @@ exit 0
             }
         }
 
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::daemon::project_root_env_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let prev_home = std::env::var_os("HOME");
         let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
@@ -36736,9 +37192,7 @@ exit 0
     /// Missing registry row: directory row root is discovered and refreshed.
     #[test]
     fn older_plugin_task_list_refreshes_directory_row_root_without_registry() {
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::daemon::project_root_env_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let prev_home = std::env::var_os("HOME");
         let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
@@ -36819,9 +37273,7 @@ exit 0
     /// namespace differs is skipped, so no plugin or config files are written.
     #[test]
     fn older_plugin_task_list_skips_directory_row_root_with_different_namespace() {
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::daemon::project_root_env_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let prev_home = std::env::var_os("HOME");
         let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
@@ -36910,9 +37362,7 @@ exit 0
     /// the root marker namespace matches the target.
     #[test]
     fn older_plugin_task_list_refreshes_config_project_context_without_registry() {
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::daemon::project_root_env_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let prev_home = std::env::var_os("HOME");
         let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
@@ -36985,9 +37435,7 @@ exit 0
     /// Non-in_progress old-shaped calls must not refresh.
     #[test]
     fn older_plugin_refresh_does_not_run_for_non_in_progress_or_explicit_flag() {
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::daemon::project_root_env_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let prev_home = std::env::var_os("HOME");
         let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
@@ -37072,9 +37520,7 @@ exit 0
     /// Failed refresh is not silent: bundle write failures surface as warnings.
     #[test]
     fn older_plugin_refresh_reports_warnings_when_plugin_write_fails() {
-        let _env = crate::daemon::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _env = crate::daemon::project_root_env_test_lock();
         let prev_home = std::env::var_os("HOME");
         let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
         let dir = tempfile::tempdir().unwrap();
@@ -43635,69 +44081,108 @@ exit 0
         );
     }
 
-    /// #699: a forged/untrusted outbox row (wrong id, non-system author,
-    /// wrong content) must never be emitted from.
+    /// #699/J-7: a forged/untrusted outbox row must never be emitted from.
+    /// Each defect is isolated -- only one of id, author, content is wrong --
+    /// so the case defending each anchor is identifiable, and the row is
+    /// asserted untouched (retained while fresh, never rewritten).
     #[tokio::test]
     async fn replay_ignores_forged_outbox_row_without_emission() {
-        let store = store_with_namespace("MyProj").await;
-        let task_id = "task-forged";
-        let lesson_id = "lesson-real";
-        // Real lesson that names the task (anchor would be true if row were trusted).
-        let lesson_payload = MemoryPayload {
-            content: "real lesson".to_string(),
-            user_id: "u".to_string(),
-            memory_type: "fact".to_string(),
-            agent_name: None,
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: json!({"extracted_from": [task_id]}),
-        };
-        store
-            .upsert(
-                "MyProj",
-                lesson_id,
-                emb().embed("real lesson").await.unwrap(),
-                lesson_payload,
-            )
-            .await
-            .unwrap();
-        // Forged outbox row: wrong id, wrong user, wrong content.
-        let forged = MemoryPayload {
-            content: "not-the-lesson".to_string(),
-            user_id: "attacker".to_string(),
-            memory_type: "event_outbox".to_string(),
-            agent_name: None,
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: json!({
-                "event_outbox": {
-                    "task_id": task_id,
-                    "lesson_id": lesson_id,
-                    "namespace": "MyProj",
-                    "staged_at": chrono::Utc::now().timestamp(),
-                },
-                "eligibility": "private"
-            }),
-        };
-        store
-            .upsert(
-                "MyProj",
-                "forged-outbox-id",
-                emb().embed("forged").await.unwrap(),
-                forged,
-            )
-            .await
-            .unwrap();
+        #[derive(Clone, Copy, Debug)]
+        enum Defect {
+            WrongId,
+            NonSystemAuthor,
+            WrongContent,
+        }
+        for defect in [
+            Defect::WrongId,
+            Defect::NonSystemAuthor,
+            Defect::WrongContent,
+        ] {
+            let store = store_with_namespace("MyProj").await;
+            let task_id = "task-forged";
+            let lesson_id = "lesson-real";
+            // Real lesson that names the task (anchor would be true if the
+            // row were trusted).
+            let lesson_payload = MemoryPayload {
+                content: "real lesson".to_string(),
+                user_id: "u".to_string(),
+                memory_type: "fact".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({"extracted_from": [task_id]}),
+            };
+            store
+                .upsert(
+                    "MyProj",
+                    lesson_id,
+                    emb().embed("real lesson").await.unwrap(),
+                    lesson_payload,
+                )
+                .await
+                .unwrap();
+            let row_id = match defect {
+                Defect::WrongId => "forged-outbox-id".to_string(),
+                _ => completion_event_outbox_id(task_id),
+            };
+            let forged = MemoryPayload {
+                content: match defect {
+                    Defect::WrongContent => "not-the-lesson",
+                    _ => lesson_id,
+                }
+                .to_string(),
+                user_id: match defect {
+                    Defect::NonSystemAuthor => "attacker",
+                    _ => "system",
+                }
+                .to_string(),
+                memory_type: "event_outbox".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({
+                    "event_outbox": {
+                        "task_id": task_id,
+                        "lesson_id": lesson_id,
+                        "namespace": "MyProj",
+                        "staged_at": chrono::Utc::now().timestamp(),
+                    },
+                    "eligibility": "private"
+                }),
+            };
+            store
+                .upsert(
+                    "MyProj",
+                    &row_id,
+                    emb().embed("forged").await.unwrap(),
+                    forged,
+                )
+                .await
+                .unwrap();
+            let before = store.get("MyProj", &row_id).await.unwrap().unwrap().1;
 
-        let (bus, seen) = recording_bus();
-        let pass = replay_pending_completion_events(&store, &bus).await;
-        assert!(
-            pass.emitted.is_empty(),
-            "forged row must not emit: {:?}",
-            pass.emitted
-        );
-        let pulses = seen.lock().unwrap().clone();
-        assert!(pulses.is_empty(), "no pulses: {pulses:?}");
+            let (bus, seen) = recording_bus();
+            let pass = replay_pending_completion_events(&store, &bus).await;
+            assert!(
+                pass.emitted.is_empty(),
+                "{defect:?}: forged row must not emit: {:?}",
+                pass.emitted
+            );
+            assert!(
+                pass.pending,
+                "{defect:?}: a fresh untrusted row is retained, not deleted"
+            );
+            let pulses = seen.lock().unwrap().clone();
+            assert!(pulses.is_empty(), "{defect:?}: no pulses: {pulses:?}");
+            let (_, after) = store
+                .get("MyProj", &row_id)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("{defect:?}: the retained row must not be deleted"));
+            assert_eq!(after.content, before.content, "{defect:?}");
+            assert_eq!(after.user_id, before.user_id, "{defect:?}");
+            assert_eq!(after.metadata, before.metadata, "{defect:?}");
+        }
     }
 
     /// #746 J-P2-5: the shared admin/owner predicate is exact: no other
@@ -43840,6 +44325,7 @@ exit 0
                 "eligibility": "private"
             }),
         };
+        let retry_payload = outbox_payload.clone();
         store
             .upsert(
                 "MyProj",
@@ -43867,6 +44353,71 @@ exit 0
             .await
             .unwrap();
         assert!(row.is_none(), "stale reopened outbox row must be deleted");
+
+        // Isolating cell: the same reopened parent and lesson anchor with a
+        // FRESH row is retained as possibly in-flight, still never emitted --
+        // so the no-emit rule is the status, not the age.
+        let fresh = MemoryPayload {
+            metadata: {
+                let mut metadata = retry_payload.metadata.clone();
+                metadata["event_outbox"]["staged_at"] = json!(chrono::Utc::now().timestamp());
+                metadata
+            },
+            ..retry_payload.clone()
+        };
+        store
+            .upsert(
+                "MyProj",
+                &completion_event_outbox_id(task_id),
+                emb().embed("o").await.unwrap(),
+                fresh,
+            )
+            .await
+            .unwrap();
+        let pass = replay_pending_completion_events(&store, &bus).await;
+        assert!(
+            pass.emitted.is_empty(),
+            "a fresh reopened row must not emit either: {:?}",
+            pass.emitted
+        );
+        assert!(
+            pass.pending,
+            "a fresh reopened row may be in flight and is retained"
+        );
+        assert!(
+            store
+                .get("MyProj", &completion_event_outbox_id(task_id))
+                .await
+                .unwrap()
+                .is_some(),
+            "the fresh row must not be deleted"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "still no pulses");
+
+        // Re-completion pin: discarding the stale row does not poison the
+        // task's next completion -- a done parent stages a new row that
+        // pulses once.
+        let (vector, mut payload) = store.get("MyProj", task_id).await.unwrap().unwrap();
+        payload.metadata["task"]["status"] = json!("done");
+        store
+            .upsert("MyProj", task_id, vector, payload)
+            .await
+            .unwrap();
+        store
+            .upsert(
+                "MyProj",
+                &completion_event_outbox_id(task_id),
+                emb().embed("o").await.unwrap(),
+                retry_payload,
+            )
+            .await
+            .unwrap();
+        let pass = replay_pending_completion_events(&store, &bus).await;
+        assert_eq!(
+            pass.emitted,
+            [task_id.to_string()],
+            "a re-completed task must pulse once"
+        );
     }
     /// #699(c): handle_task_complete registry leg rebuilds from fresh read and
     /// retries when commit_action_batch returns a CAS conflict on the registry row.
@@ -44274,6 +44825,17 @@ exit 0
         assert!(
             read.get("related_rulings").is_none(),
             "reply must omit related_rulings when listing fails: {read}"
+        );
+        let err = read["related_rulings_error"]
+            .as_str()
+            .expect("a failed listing must be named on the reply, not only logged");
+        assert!(
+            err.contains("could not list tasks for related_rulings"),
+            "the marker names the stage: {err}"
+        );
+        assert!(
+            err.contains("injected list failure"),
+            "the marker keeps the store's source error: {err}"
         );
         assert_eq!(read["id"], b, "task_get itself still succeeds: {read}");
     }
