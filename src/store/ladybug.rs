@@ -19827,9 +19827,6 @@ async fn revalidate_lexical_results(
         check_domain,
     } = request;
     let mut rows = lexical_rows(store, namespace, results.iter().map(|r| r.id.as_str())).await?;
-    // Fresh at the seam: a row that expires while hydration is in flight must
-    // not be admitted against a timestamp captured before that work.
-    let now = chrono::Utc::now().timestamp();
     let mut kept = Vec::with_capacity(results.len());
     for mut result in results {
         let Some(payload) = take_lexical_row(store, namespace, &mut rows, &result.id).await? else {
@@ -19857,7 +19854,9 @@ async fn revalidate_lexical_results(
         if is_registry_row(&payload.metadata) || is_mesh_conflicting(&payload.metadata) {
             continue;
         }
-        if is_retired_at(&payload.metadata, now) {
+        // Fresh here: a row that expires while others are read must not be
+        // admitted against a timestamp captured before that work.
+        if is_retired_at(&payload.metadata, chrono::Utc::now().timestamp()) {
             continue;
         }
         // The refreshed payload is authoritative: a row that changed domain
@@ -55959,9 +55958,7 @@ eurostrata\src\daemon.rs",
                 );
             }
 
-            // The legacy row goes the way of `get`, with its repairs and its
-            // errors. The map of legacy ids is not kept when a test running
-            // beside this one publishes while it loads: then ask again.
+            // The legacy row goes the way of `get`, with its repairs and errors.
             store.invalidate_legacy_aliases();
             store
                 .legacy_alias_load_failures
@@ -55969,15 +55966,9 @@ eurostrata\src\daemon.rs",
             take_lexical_row(&store, "probe", &mut rows, "probe::src/a.rs")
                 .await
                 .unwrap_err();
-            let mut legacy = None;
-            for _ in 0..20 {
-                legacy = take_lexical_row(&store, "probe", &mut rows, "probe::src/a.rs")
-                    .await
-                    .unwrap();
-                if legacy.is_some() {
-                    break;
-                }
-            }
+            let legacy = take_lexical_row(&store, "probe", &mut rows, "probe::src/a.rs")
+                .await
+                .unwrap();
             assert_eq!(legacy.unwrap().content, "legacy");
 
             // One turn for each batch, not for each row.
