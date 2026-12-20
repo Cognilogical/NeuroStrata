@@ -1411,6 +1411,7 @@ mod tests {
         let project_root = tmp_dir("revert-project-root");
         let learning_dir = tmp_dir("revert-learning-dir");
         std::fs::create_dir_all(&project_root).unwrap();
+        std::fs::create_dir_all(&learning_dir).unwrap();
         let _env = RootEnvGuard {
             _lock: crate::daemon::project_root_env_test_lock_blocking(),
             previous: [
@@ -1426,6 +1427,15 @@ mod tests {
         };
         std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &project_root);
         std::env::set_var("NEUROSTRATA_LEARNING_DIR", &learning_dir);
+        // Pre-existing legacy queue files: the hook must neither append to
+        // them nor delete them. Nothing in production consumes the queue any
+        // more, but deleting an operator's file is a purge decision, not a
+        // side effect of a revert; the sentinel contents make this test
+        // detect a pre-existing file instead of only asserting post-run
+        // absence (which a deletion would also pass).
+        for root in [&project_root, &learning_dir] {
+            std::fs::write(root.join("contradiction_queue.jsonl"), b"sentinel").unwrap();
+        }
 
         let rep = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1481,10 +1491,15 @@ mod tests {
         );
         assert_eq!(rep.negative_reflections, 1);
         for root in [&project_root, &learning_dir] {
+            assert_eq!(
+                std::fs::read(root.join("contradiction_queue.jsonl")).unwrap_or_default(),
+                b"sentinel",
+                "the revert hook must neither append to nor remove the legacy queue under {}",
+                root.display()
+            );
             assert!(
-                !root.join("contradiction_queue.jsonl").exists()
-                    && !root.join("contradiction_queue.lock").exists(),
-                "the revert hook must write no contradiction queue under {}",
+                !root.join("contradiction_queue.lock").exists(),
+                "the revert hook must not create the contradiction queue's lock under {}",
                 root.display()
             );
         }

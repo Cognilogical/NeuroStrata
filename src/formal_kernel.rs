@@ -453,11 +453,13 @@ pub const fn handover_allowed(
 /// behavior. A sessionless caller is NOT allowed to bypass a live claim held by
 /// another session (#672 P1/F2): the holder gate requires a session match.
 ///
-/// The status→state forcing (`in_progress` uses the claim's liveness; every
-/// other status forces `Stale`) lives in `task::claim::refuse_non_holder`,
-/// not here: this function takes the state as an input, so the Lean parity
-/// surface verifies the holder rule but not that mapping. The split is
-/// deliberate; the mapping has its own review in the separate P2 issue.
+/// The status→state mapping (a row with a claim object uses the claim's
+/// liveness whatever its status; an unclaimed row uses main's rule:
+/// `in_progress` the task's last update, every other status `Stale`) lives in
+/// `task::claim::refuse_non_holder`, not here: this function takes the state
+/// as an input, so the Lean parity surface verifies the holder rule but not
+/// that mapping. The split is deliberate; the mapping has its own review in
+/// the separate P2 issue.
 pub const fn may_change_status(
     _caller_has_session: bool,
     has_claim_object: bool,
