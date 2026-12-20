@@ -55501,24 +55501,38 @@ eurostrata\src\daemon.rs",
         ) -> (Result<DomainSearchOutcome>, Vec<&'static str>) {
             let patient = Duration::from_secs(60);
             let wait = TURN_WAIT.try_with(|wait| *wait).unwrap_or(patient);
-            let held = store.hold_turn_for_tests().await;
+            let (reached, go_on) = (
+                Arc::new(tokio::sync::Notify::new()),
+                Arc::new(tokio::sync::Notify::new()),
+            );
+            let search = SEARCH_PAUSE.scope(
+                (reached.clone(), go_on.clone()),
+                TURN_WAIT.scope(wait, search_inner(store, request)),
+            );
             let finished = std::sync::Mutex::new(Vec::new());
-            let (found, (), ()) = tokio::join!(
+            let (found, ()) = tokio::join!(
                 async {
-                    let found = TURN_WAIT.scope(wait, search_inner(store, request)).await;
+                    let found = search.await;
                     finished.lock().unwrap().push("search");
                     found
                 },
                 async {
-                    TURN_WAIT
-                        .scope(patient, store.write_with_deadline("writing between", write))
-                        .await
-                        .unwrap();
-                    finished.lock().unwrap().push("write");
-                },
-                async {
+                    reached.notified().await;
+                    let held = store.hold_turn_for_tests().await;
+                    go_on.notify_one();
+                    // The search queues for its first turn, then the write.
                     tokio::time::sleep(Duration::from_millis(20)).await;
-                    drop(held);
+                    let write = store.write_with_deadline("writing between", write);
+                    tokio::join!(
+                        async {
+                            TURN_WAIT.scope(patient, write).await.unwrap();
+                            finished.lock().unwrap().push("write");
+                        },
+                        async {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            drop(held);
+                        }
+                    );
                 }
             );
             (found, finished.into_inner().unwrap())
