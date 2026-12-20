@@ -773,6 +773,35 @@ async function registerOpenClawGc(root) {
   return { mod, hooks }
 }
 
+test('working-set onTurnEnd writes only a frame the boundary marks as sent (F0595)', async () => {
+  const root = markerTempDir('ns-openclaw-ws-turn-gate-')
+  try {
+    writeOpenClawWorkingSetParent(root)
+    const { mod, hooks } = await registerOpenClawGc(root)
+    const first = {
+      role: 'assistant',
+      content: 'host text',
+      turnId: 'turn-gate-1',
+      sessionId: 'ses-openclaw-gc'
+    }
+    await hooks.onTurnEnd(first)
+    assert.match(first.content, /\[NeuroStrata Active Context\]/)
+    // A replayed turn changes nothing, so nothing is rewritten: a sink the
+    // host handed over without the frame keeps exactly what it had.
+    const replay = {
+      role: 'assistant',
+      content: 'host text',
+      turnId: 'turn-gate-1',
+      sessionId: 'ses-openclaw-gc'
+    }
+    await hooks.onTurnEnd(replay)
+    assert.equal(replay.content, 'host text')
+    mod.resetState()
+  } finally {
+    removeTree(root, { recursive: true, force: true })
+  }
+})
+
 test('working-set GC keeps host registration and marks file/tool touches', async () => {
   const root = markerTempDir('ns-openclaw-ws-touch-')
   try {

@@ -6098,6 +6098,8 @@ export async function runWorkingSetToolCycle(input) {
     // (F0471), and an unsent frame must go out even when the frame itself is
     // unchanged from the last render (F0474). wsFinalize has already refreshed
     // frame_fingerprint to this frame, so the stale leg self-heals on persist.
+    // The full composite invariant (changed, marks, subagent, sessionStart):
+    // docs/extend/harness-plugins.md#composite-delivery-invariant.
     const changed = final.fingerprint !== beforeInjected;
     // A subagent shares its parent's session file: recording the mark here
     // would tell the main agent that its still-owed rule was already sent.
