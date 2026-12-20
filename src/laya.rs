@@ -20,6 +20,28 @@ pub const LAYA_PAIR_FEATURE_NAMES: [&str; 6] = [
     "structural_match",
 ];
 
+/// Minimal whitespace WordLevel tokenizer JSON. Bundles must ship an explicit
+/// tokenizer.json; absent/corrupt is fail-closed (no silent whitespace
+/// downgrade). This tokenizer makes whitespace tokenization an explicit,
+/// loadable contract for the linear/whitespace feature path.
+pub fn minimal_whitespace_tokenizer_json() -> serde_json::Value {
+    serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [],
+        "normalizer": null,
+        "pre_tokenizer": {"type": "Whitespace"},
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "WordLevel",
+            "vocab": {"<unk>": 0},
+            "unk_token": "<unk>"
+        }
+    })
+}
+
 /// The local learning root: env override first, then the per-user data dir.
 pub fn default_learning_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("NEUROSTRATA_LEARNING_DIR") {
@@ -39,24 +61,28 @@ pub fn default_learning_dir() -> PathBuf {
 pub fn read_active_version() -> Option<String> {
     let root = default_learning_dir();
     let path = root.join("active_manifest.json");
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(raw) => raw,
+    const MAX_ACTIVE_MANIFEST_BYTES: u64 = 1024 * 1024;
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.len() > MAX_ACTIVE_MANIFEST_BYTES => {
+            tracing::warn!(
+                "refusing to read {} ({} bytes exceeds {} byte cap)",
+                path.display(),
+                meta.len(),
+                MAX_ACTIVE_MANIFEST_BYTES
+            );
+            return None;
+        }
+        Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
-            tracing::warn!("failed to read {} ({e})", path.display());
+            tracing::warn!("failed to stat {} ({e})", path.display());
             return None;
         }
-    };
-    let manifest: serde_json::Value = match serde_json::from_str(&raw) {
-        Ok(manifest) => manifest,
-        Err(e) => {
-            tracing::warn!("failed to parse {} ({e})", path.display());
-            return None;
-        }
-    };
+    }
+    let manifest = crate::learning::control::load_manifest(&root);
     manifest
-        .get("active_version")
-        .and_then(|v| v.as_str())
+        .active_version
+        .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_string)
@@ -273,8 +299,18 @@ fn read_varint(buf: &[u8]) -> Option<(u64, &[u8])> {
     let mut val: u64 = 0;
     for i in 0..10 {
         let b = *buf.get(i)?;
-        val |= ((b & 0x7f) as u64) << (i * 7);
+        let payload = (b & 0x7f) as u64;
+        // 10th byte carries only bit 63 of u64; higher payload bits overflow.
+        if i == 9 && (payload & !0x01) != 0 {
+            return None;
+        }
+        val |= payload << (i * 7);
         if b & 0x80 == 0 {
+            // Reject non-canonical overlong encodings: a terminal 0x00 after a
+            // continuation byte means the value fit in fewer bytes.
+            if i > 0 && payload == 0 {
+                return None;
+            }
             return Some((val, &buf[i + 1..]));
         }
     }
@@ -282,8 +318,12 @@ fn read_varint(buf: &[u8]) -> Option<(u64, &[u8])> {
 }
 
 fn scan_proto_fields(mut buf: &[u8]) -> std::result::Result<ProtoFields<'_>, String> {
+    const MAX_PROTO_FIELDS: usize = 100_000;
     let mut out = ProtoFields::default();
     while !buf.is_empty() {
+        if out.varint_fields.len() + out.len_fields.len() >= MAX_PROTO_FIELDS {
+            return Err("too many proto fields".to_string());
+        }
         let (tag, rest) = read_varint(buf).ok_or_else(|| "truncated tag".to_string())?;
         buf = rest;
         let field = (tag >> 3) as u32;
@@ -430,7 +470,7 @@ pub fn validate_laya_onnx_graph_structure(bytes: &[u8]) -> Result<()> {
     }
 
     let mut single_node_op: Option<String> = None;
-    let mut single_node_inputs = 0usize;
+    let mut single_node_input_names: Vec<String> = Vec::new();
     for node_bytes in graph.all_len_fields(1) {
         let node = scan_proto_fields(node_bytes)
             .map_err(|e| anyhow!("invalid ONNX node protobuf: {e}"))?;
@@ -444,7 +484,30 @@ pub fn validate_laya_onnx_graph_structure(bytes: &[u8]) -> Result<()> {
         }
         if node_count == 1 {
             single_node_op = Some(op_type.to_string());
-            single_node_inputs = node.count_len_field(1);
+            single_node_input_names = node
+                .all_len_fields(1)
+                .map(|b| {
+                    std::str::from_utf8(b)
+                        .map(str::to_string)
+                        .map_err(|_| anyhow!("ONNX node input name is not valid UTF-8"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+        }
+    }
+
+    let mut initializer_names: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    for init_bytes in graph.all_len_fields(5) {
+        let init = scan_proto_fields(init_bytes)
+            .map_err(|e| anyhow!("invalid ONNX initializer protobuf: {e}"))?;
+        // TensorProto: dims (1) and float_data (4) are repeated; only
+        // data_type (2), name (8) and raw_data (9) are singular.
+        reject_duplicate_singular(&init, &[2], &[8, 9], "ONNX initializer")?;
+        if let Some(name) = utf8_field(&init, 8, "ONNX initializer name")? {
+            let name = name.trim();
+            if !name.is_empty() {
+                initializer_names.insert(name.to_string());
+            }
         }
     }
 
@@ -483,14 +546,27 @@ pub fn validate_laya_onnx_graph_structure(bytes: &[u8]) -> Result<()> {
                 "single-node ONNX graph op must be Gemm, got {op_type:?}"
             ));
         }
-        if single_node_inputs < 3 {
+        if single_node_input_names.len() < 3 {
             return Err(anyhow!(
                 "single-node Gemm must declare data, weight, and bias inputs"
             ));
         }
-        if graph.count_len_field(5) < 2 {
+        let w_name = single_node_input_names
+            .get(1)
+            .map(String::as_str)
+            .unwrap_or("");
+        let b_name = single_node_input_names
+            .get(2)
+            .map(String::as_str)
+            .unwrap_or("");
+        if w_name.trim().is_empty() || b_name.trim().is_empty() {
             return Err(anyhow!(
-                "single-node Gemm requires weight and bias initializers"
+                "single-node Gemm weight/bias input names must be non-empty"
+            ));
+        }
+        if !initializer_names.contains(w_name) || !initializer_names.contains(b_name) {
+            return Err(anyhow!(
+                "single-node Gemm weight/bias inputs must reference graph initializers by name (weight={w_name:?}, bias={b_name:?})"
             ));
         }
         if feature_schema.is_none() {
@@ -735,5 +811,135 @@ mod tests {
             err.to_string().contains("duplicate singular"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn read_varint_rejects_non_canonical_overlong_encodings() {
+        // value 0 encoded as 0x80 0x00 (overlong)
+        assert!(
+            read_varint(&[0x80, 0x00]).is_none(),
+            "overlong zero must be rejected"
+        );
+        // value 1 encoded as 0x81 0x00
+        assert!(
+            read_varint(&[0x81, 0x00]).is_none(),
+            "overlong 1 must be rejected"
+        );
+        // value 127 canonical
+        assert_eq!(read_varint(&[0x7f]).unwrap().0, 127);
+        // value 128 canonical (0x80 0x01)
+        assert_eq!(read_varint(&[0x80, 0x01]).unwrap().0, 128);
+        // 10th byte with overflow payload bits must be rejected
+        let overflow = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02];
+        assert!(
+            read_varint(&overflow).is_none(),
+            "overflow 10th byte must be rejected"
+        );
+    }
+
+    #[test]
+    fn single_node_gemm_rejects_initializer_name_mismatch() {
+        // Build a Gemm whose inputs name W/B but initializers are named X/Y.
+        let w_tensor = onnx_tensor_proto("X", &[6, 1], &[0.0; 6]);
+        let b_tensor = onnx_tensor_proto("Y", &[1], &[0.0]);
+        let input_info = onnx_value_info("input", &[1, 6]);
+        let output_info = onnx_value_info("output", &[1, 1]);
+
+        let mut node = Vec::new();
+        pb_str(&mut node, 1, "input");
+        pb_str(&mut node, 1, "W");
+        pb_str(&mut node, 1, "B");
+        pb_str(&mut node, 2, "output");
+        pb_str(&mut node, 3, "gemm");
+        pb_str(&mut node, 4, "Gemm");
+
+        let mut graph = Vec::new();
+        pb_msg(&mut graph, 1, &node);
+        pb_msg(&mut graph, 5, &w_tensor);
+        pb_msg(&mut graph, 5, &b_tensor);
+        pb_msg(&mut graph, 11, &input_info);
+        pb_msg(&mut graph, 12, &output_info);
+
+        let mut opset = Vec::new();
+        pb_int(&mut opset, 2, 13);
+        let mut model = Vec::new();
+        pb_int(&mut model, 1, 7);
+        pb_msg(&mut model, 8, &opset);
+        pb_msg(&mut model, 7, &graph);
+        pb_msg(
+            &mut model,
+            14,
+            &onnx_metadata_prop("feature_schema", LAYA_PAIR_FEATURE_SCHEMA_V1),
+        );
+        pb_msg(
+            &mut model,
+            14,
+            &onnx_metadata_prop("feature_names", &LAYA_PAIR_FEATURE_NAMES.join(",")),
+        );
+
+        let err = validate_laya_onnx_graph_structure(&model)
+            .expect_err("Gemm with unlinked initializer names must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("reference graph initializers by name"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn validator_rejects_missing_op_type_missing_output_and_bad_metadata() {
+        let graph_with_node = |node: &[u8]| {
+            let mut graph = Vec::new();
+            pb_msg(&mut graph, 1, node);
+            pb_msg(&mut graph, 11, &onnx_value_info("input", &[1, 6]));
+            pb_msg(&mut graph, 12, &onnx_value_info("output", &[1, 6]));
+            let mut opset = Vec::new();
+            pb_int(&mut opset, 2, 13);
+            let mut model = Vec::new();
+            pb_int(&mut model, 1, 7);
+            pb_msg(&mut model, 8, &opset);
+            pb_msg(&mut model, 7, &graph);
+            model
+        };
+        // missing op_type
+        let mut node = Vec::new();
+        pb_str(&mut node, 1, "input");
+        pb_str(&mut node, 2, "output");
+        let err = validate_laya_onnx_graph_structure(&graph_with_node(&node))
+            .expect_err("missing op_type must reject");
+        assert!(err.to_string().contains("missing op_type"), "{err}");
+
+        // missing output
+        let mut node = Vec::new();
+        pb_str(&mut node, 1, "input");
+        pb_str(&mut node, 4, "Identity");
+        let err = validate_laya_onnx_graph_structure(&graph_with_node(&node))
+            .expect_err("missing output must reject");
+        assert!(err.to_string().contains("missing output"), "{err}");
+
+        // Gemm missing metadata schema
+        let w = onnx_tensor_proto("W", &[6, 1], &[0.0; 6]);
+        let b = onnx_tensor_proto("B", &[1], &[0.0]);
+        let mut node = Vec::new();
+        pb_str(&mut node, 1, "input");
+        pb_str(&mut node, 1, "W");
+        pb_str(&mut node, 1, "B");
+        pb_str(&mut node, 2, "output");
+        pb_str(&mut node, 4, "Gemm");
+        let mut graph = Vec::new();
+        pb_msg(&mut graph, 1, &node);
+        pb_msg(&mut graph, 5, &w);
+        pb_msg(&mut graph, 5, &b);
+        pb_msg(&mut graph, 11, &onnx_value_info("input", &[1, 6]));
+        pb_msg(&mut graph, 12, &onnx_value_info("output", &[1, 1]));
+        let mut opset = Vec::new();
+        pb_int(&mut opset, 2, 13);
+        let mut model = Vec::new();
+        pb_int(&mut model, 1, 7);
+        pb_msg(&mut model, 8, &opset);
+        pb_msg(&mut model, 7, &graph);
+        let err = validate_laya_onnx_graph_structure(&model)
+            .expect_err("missing feature_schema metadata must reject");
+        assert!(err.to_string().contains("feature_schema"), "{err}");
     }
 }

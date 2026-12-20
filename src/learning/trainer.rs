@@ -93,19 +93,37 @@ pub fn parse_pair_training_example(value: &serde_json::Value) -> Option<PairTrai
                 .or_else(|| value.get("outcome").and_then(|v| v.as_str()))
                 .and_then(duplicate_label_from_wording)
         })?;
-    let parse_features = |key: &str| -> Option<[f32; 6]> {
-        value.get(key).and_then(|v| v.as_array()).and_then(|arr| {
-            if arr.len() != 6 {
-                return None;
-            }
-            let mut out = [0.0f32; 6];
-            for (i, x) in arr.iter().enumerate() {
-                out[i] = x.as_f64()? as f32;
-            }
-            pair_features_are_valid(&out).then_some(out)
-        })
+    let parse_features = |key: &str| -> (bool, Option<[f32; 6]>) {
+        let Some(v) = value.get(key) else {
+            return (false, None);
+        };
+        let Some(arr) = v.as_array() else {
+            return (true, None);
+        };
+        if arr.len() != 6 {
+            return (true, None);
+        }
+        let mut out = [0.0f32; 6];
+        for (i, x) in arr.iter().enumerate() {
+            let Some(f) = x.as_f64() else {
+                return (true, None);
+            };
+            out[i] = f as f32;
+        }
+        if !pair_features_are_valid(&out) {
+            return (true, None);
+        }
+        (true, Some(out))
     };
-    let features = parse_features("features").or_else(|| parse_features("pair_features"));
+    let (features_present, features) = {
+        let (p1, v1) = parse_features("features");
+        if p1 {
+            (true, v1)
+        } else {
+            let (p2, v2) = parse_features("pair_features");
+            (p2, v2)
+        }
+    };
     let score = value
         .get("score")
         .and_then(|v| v.as_f64())
@@ -114,6 +132,12 @@ pub fn parse_pair_training_example(value: &serde_json::Value) -> Option<PairTrai
         .or_else(|| similarity_from_observation_row(value))
         .map(|v| v as f32)
         .filter(|v| v.is_finite());
+    if features_present && features.is_none() {
+        // Invalid declared feature array: fail closed. Do not silently degrade
+        // to a legacy score row, which would mislabel the feature contract.
+        tracing::warn!("rejecting training row with invalid declared feature array");
+        return None;
+    }
     if features.is_none() && score.is_none() {
         return None;
     }
@@ -596,6 +620,12 @@ impl Trainer {
             let mut cal_hasher = Sha256::new();
             cal_hasher.update(calibration_json.as_bytes());
             let calibration_sha256 = hex::encode(cal_hasher.finalize());
+
+            // Explicit tokenizer contract: loader fails closed on absent/corrupt
+            // tokenizer.json so feature extraction cannot silently downgrade.
+            let tokenizer_json =
+                serde_json::to_string_pretty(&crate::laya::minimal_whitespace_tokenizer_json())?;
+            std::fs::write(cand_dir.join("tokenizer.json"), &tokenizer_json)?;
 
             let manifest = serde_json::json!({
                 "embedder_id": "laya",
@@ -1371,6 +1401,30 @@ mod tests {
         assert!(examples[2].label);
     }
 
+    #[test]
+    fn read_training_examples_rejects_invalid_feature_arrays_without_legacy_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("pairs.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"features\":[1,2,3],\"score\":0.9,\"label\":true}\n",
+                "{\"features\":[\"oops\",0,0,0,0,0],\"score\":0.8,\"label\":false}\n",
+                "{\"features\":[999.0,0,0,0,0,0],\"score\":0.7,\"label\":true}\n",
+                "{\"score\":0.6,\"label\":true}\n"
+            ),
+        )
+        .unwrap();
+        let examples = read_training_examples(&path);
+        assert_eq!(
+            examples.len(),
+            1,
+            "invalid declared feature arrays must be rejected, not degraded to legacy score rows"
+        );
+        assert_eq!(examples[0].score, Some(0.6));
+        assert!(examples[0].features.is_none());
+    }
+
     #[tokio::test]
     async fn builtin_fallback_writes_real_calibrated_bundle() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1393,11 +1447,17 @@ mod tests {
         for artifact in [
             "model.onnx",
             "calibration.json",
+            "tokenizer.json",
             "manifest.json",
             "eval_report.json",
         ] {
             assert!(cand.join(artifact).exists(), "{artifact} must be written");
         }
+        let tokenizer: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(cand.join("tokenizer.json")).unwrap())
+                .unwrap();
+        assert_eq!(tokenizer["model"]["type"], "WordLevel");
+        assert_eq!(tokenizer["pre_tokenizer"]["type"], "Whitespace");
         let model_bytes = std::fs::read(cand.join("model.onnx")).unwrap();
         assert!(model_bytes.len() > 256);
         assert_ne!(model_bytes, builtin_onnx_model_bytes());

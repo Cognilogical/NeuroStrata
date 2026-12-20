@@ -4000,26 +4000,7 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
 
     // Promote in the active manifest and persist it.
     let manifest_path = paths.root_dir().join("active_manifest.json");
-    let mut manifest: crate::learning::trainer::ActiveManifest = if manifest_path.exists() {
-        match std::fs::read_to_string(&manifest_path)
-            .map_err(|e| e.to_string())
-            .and_then(|raw| {
-                serde_json::from_str::<crate::learning::trainer::ActiveManifest>(&raw)
-                    .map_err(|e| e.to_string())
-            }) {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!(
-                    "active manifest at {} unreadable or unparseable, using defaults: {e}",
-                    manifest_path.display()
-                );
-                crate::learning::trainer::ActiveManifest::default()
-            }
-        }
-    } else {
-        crate::learning::trainer::ActiveManifest::default()
-    };
-    crate::learning::trainer::normalize_manifest_versions(&mut manifest);
+    let mut manifest = crate::learning::control::load_manifest(&paths.root_dir());
     trainer.promote(&mut manifest, &version, score)?;
     job_state = trainer.transition(
         &job_state,
