@@ -148,14 +148,6 @@ pub(crate) fn as_principal<R>(principal: &str, f: impl FnOnce() -> R) -> R {
     REQUEST_AUTHENTICATED_PRINCIPAL.sync_scope(principal.to_string(), f)
 }
 
-/// Production MCP/HTTP request-path principal resolver.
-///
-/// Uses the request-scoped authenticated principal (`current_authenticated_principal`)
-/// plus `rebac::resolve_principal` for delegation rules. This is distinct from
-/// `rebac::current_authenticated_principal()`'s config/env fallback (used when no
-/// request context is installed, e.g. CLI/tests): server request auth is the
-/// source of truth for request handling; rebac config fallback is only for
-/// non-request contexts.
 /// Test-only seam for the delegated request principal. Production code enters
 /// this same scope inside `process_mcp_request_with_watch_and_principal`, so a
 /// test that needs a delegated identity uses the same path the daemon uses.
@@ -181,6 +173,14 @@ where
     with_authenticated_principal(principal, future).await
 }
 
+/// Production MCP/HTTP request-path principal resolver.
+///
+/// Uses the request-scoped authenticated principal (`current_authenticated_principal`)
+/// plus `rebac::resolve_principal` for delegation rules. This is distinct from
+/// `rebac::current_authenticated_principal()`'s config/env fallback (used when no
+/// request context is installed, e.g. CLI/tests): server request auth is the
+/// source of truth for request handling; rebac config fallback is only for
+/// non-request contexts.
 pub(crate) fn resolve_request_principal(client_requested_principal: Option<&str>) -> String {
     let auth = current_authenticated_principal();
     crate::rebac::resolve_principal(
@@ -15955,6 +15955,30 @@ mod tests {
         }
     }
 
+    /// #746 N-P3-B: the request-scoped identity installed by the production
+    /// scope entry is what the resolver reads, and delegation passes through
+    /// only when the authenticated principal is admin.
+    #[tokio::test]
+    async fn resolve_request_principal_joins_the_request_scope_to_the_gate() {
+        let (delegated, blank, scoped_principal) =
+            with_authenticated_principal_for_test("admin", async {
+                (
+                    resolve_request_principal(Some("  alice  ")),
+                    resolve_request_principal(Some("   ")),
+                    current_authenticated_principal(),
+                )
+            })
+            .await;
+        assert_eq!(delegated, "alice", "admin delegates the trimmed name");
+        assert_eq!(blank, "admin", "a blank request falls back to the scope");
+        assert_eq!(scoped_principal, "admin");
+        let not_delegated = with_authenticated_principal_for_test("bob", async {
+            resolve_request_principal(Some("admin"))
+        })
+        .await;
+        assert_eq!(not_delegated, "bob", "a non-admin cannot delegate");
+    }
+
     /// #683/#672 P1-1: strict mode overrides a config-file default principal.
     #[test]
     fn strict_mode_overrides_config_default_principal() {
@@ -27414,8 +27438,10 @@ mod tests {
 
     /// A subagent identifies itself with `agent_id` beside its session on
     /// every task mutation. Completion's holder check is session-only, so the
-    /// field is accepted and secret-scanned there for symmetry, not for
-    /// attribution.
+    /// field is accepted there for symmetry, not for attribution; this test
+    /// pins only the schema declaration, while
+    /// `a_secret_agent_id_is_refused_on_completion` pins that completion
+    /// secret-scans the value like claim and update do.
     #[tokio::test]
     async fn task_mutation_schemas_declare_agent_id() {
         let (store, _) = store_with_one_rule("probe").await;

@@ -2282,6 +2282,14 @@ const RELATED_RULINGS_MAX: usize = 5;
 /// later stamp would sort first and hold a slot until the clock caught up.
 const RELATED_RULINGS_SKEW_SECS: i64 = 300;
 
+/// Whether a principal is one of the trusted administrative identities. One
+/// predicate so the gates that exempt admin/owner cannot drift apart (#746).
+/// Exact match: callers trim where the request boundary is, so whitespace is
+/// never part of an identity here.
+pub(crate) fn is_admin_or_owner(principal: &str) -> bool {
+    matches!(principal, "admin" | "owner")
+}
+
 /// The ids a task row names as its container (`contained_by`, one id or a list).
 fn task_parents(payload: &MemoryPayload) -> Vec<&str> {
     match payload.metadata.get("contained_by") {
@@ -2432,24 +2440,25 @@ async fn related_rulings(
                 note.to_string()
             };
             // P3-2: normalize `at` to RFC3339 regardless of source form.
-            let mut entry = json!({
-                "task_id": row.id.clone(),
-                "title": title,
-                "task_status": gate::task_status(row).as_str(),
-                "at": at_rfc3339,
-                "note": note_text.clone(),
-            });
+            let mut entry = serde_json::Map::new();
+            entry.insert("task_id".to_string(), json!(row.id.clone()));
+            entry.insert("title".to_string(), json!(title));
+            entry.insert(
+                "task_status".to_string(),
+                json!(gate::task_status(row).as_str()),
+            );
+            entry.insert("at".to_string(), json!(at_rfc3339));
+            entry.insert("note".to_string(), json!(note_text.clone()));
             // A bounded field that silently lost text reads as complete; flag it
-            // so the reader knows the ruling was cut.
-            if let Some(obj) = entry.as_object_mut() {
-                if title_truncated {
-                    obj.insert("title_truncated".to_string(), json!(true));
-                }
-                if note_truncated {
-                    obj.insert("note_truncated".to_string(), json!(true));
-                }
+            // so the reader knows the ruling was cut. The entry is a Map by
+            // construction, so a flag can never be silently dropped (#746 D-P3-1).
+            if title_truncated {
+                entry.insert("title_truncated".to_string(), json!(true));
             }
-            found.push((at, row.id.clone(), note_text, entry));
+            if note_truncated {
+                entry.insert("note_truncated".to_string(), json!(true));
+            }
+            found.push((at, row.id.clone(), note_text, Value::Object(entry)));
         }
     }
     if dropped_unparsed_at > 0 {
@@ -7867,6 +7876,11 @@ pub struct ReplayPass {
     pub pending: bool,
 }
 
+/// How long a completion outbox row stays eligible for replay, in seconds: an
+/// older row is presumed already handled and is left for the audit, not
+/// re-emitted.
+const OUTBOX_FRESHNESS_SECS: i64 = 60;
+
 /// Dispatches pulses whose parent committed but whose emit was lost to a
 /// process stop, and discards pulses whose parent never committed. At-least-
 /// once delivery is intentional: the mesh outbox already deduplicates by id.
@@ -7954,7 +7968,6 @@ pub async fn replay_pending_completion_events(
             // ago); a legacy row without one falls back to the parent stamp.
             // A future stamp reads as fresh rather than negative age.
             let now = chrono::Utc::now().timestamp();
-            const OUTBOX_FRESHNESS_SECS: i64 = 60;
             let fresh = outbox
                 .get("staged_at")
                 .and_then(Value::as_i64)
@@ -8334,7 +8347,7 @@ pub(crate) async fn claim_into(
             if explicit {
                 let p = crate::server::current_authenticated_principal();
                 let p = p.trim();
-                if p != "admin" && p != "owner" {
+                if !is_admin_or_owner(p) {
                     return Ok(ClaimOutcome::Refused(format!(
                         "ERROR: task {} has a live holder and takeover requires authenticated admin/owner authority (caller-supplied takeover args are not sufficient).",
                         task.id
@@ -10550,20 +10563,29 @@ fn committed_completion_row(id: &str, payload: &MemoryPayload) -> SearchResult {
 
 /// Merge the committed completion rows into a listing so the reply reflects
 /// this commit even when the listing is stale or came from a pre-commit read.
-/// Replaces any existing rows for the completed task and its committed writes.
+/// Order-preserving and deterministic: a row the listing already has is
+/// updated in place, a missing one is appended in batch order, and the
+/// completed task is updated in place when present (else appended last). No
+/// id appears twice and untouched rows keep their positions (#746 J-4).
 fn merge_committed_rows(
     mut rows: Vec<SearchResult>,
     batch: &crate::rdf::action::ActionWriteSet,
     completed_id: &str,
     completed_payload: &MemoryPayload,
 ) -> Vec<SearchResult> {
-    rows.retain(|m| m.id != completed_id && !batch.writes.iter().any(|w| w.id == m.id));
     for w in &batch.writes {
-        if w.id != completed_id {
-            rows.push(committed_completion_row(&w.id, &w.payload));
+        if w.id == completed_id {
+            continue;
+        }
+        match rows.iter_mut().find(|m| m.id == w.id) {
+            Some(row) => row.payload = w.payload.clone(),
+            None => rows.push(committed_completion_row(&w.id, &w.payload)),
         }
     }
-    rows.push(committed_completion_row(completed_id, completed_payload));
+    match rows.iter_mut().find(|m| m.id == completed_id) {
+        Some(row) => row.payload = completed_payload.clone(),
+        None => rows.push(committed_completion_row(completed_id, completed_payload)),
+    }
     rows
 }
 
@@ -10670,11 +10692,12 @@ pub async fn handle_task_complete(
             id
         ));
     }
-    // `session_id` is caller-supplied, but every harness plugin stamps its own
-    // session id over it before the call leaves the host (the tools in
-    // SESSION_STAMPED_TOOLS, plugins/core/index.ts, kept equal to
-    // SESSION_SCOPE_MATCHER in harness_plugins.rs). The gate trusts that stamp
-    // and binds nothing itself, exactly as on task_update.
+    // `session_id` is caller-supplied. A harness plugin overwrites it with the
+    // host session id only when that session resolves (stampHarnessSessionId
+    // returns early without one) and only for the tools in SESSION_STAMPED_TOOLS
+    // (plugins/core/index.ts, kept equal to SESSION_SCOPE_MATCHER in
+    // harness_plugins.rs); otherwise the caller's value stands. The gate trusts
+    // that id and binds nothing itself, exactly as on task_update.
     if let Some(why) = claim::refuse_non_holder(
         task.payload.metadata.get("task").unwrap_or(&Value::Null),
         arg_str(&args, "session_id"),
@@ -24599,6 +24622,10 @@ exit 0
     }
 
     /// The notes in the task's history, oldest first.
+    /// The `history[].note` strings, in order. A missing `history` and a
+    /// present non-array one both read as no notes: this is a read-only reply
+    /// helper and a malformed row must not panic it (#746 J-8). Both cases
+    /// are pinned in `history_notes_reads_missing_and_malformed_history_as_empty`.
     fn history_notes(task: &Value) -> Vec<String> {
         task["history"]
             .as_array()
@@ -24606,6 +24633,21 @@ exit 0
             .flatten()
             .filter_map(|h| h["note"].as_str().map(String::from))
             .collect()
+    }
+
+    #[test]
+    fn history_notes_reads_missing_and_malformed_history_as_empty() {
+        assert_eq!(history_notes(&json!({})), Vec::<String>::new());
+        assert_eq!(
+            history_notes(&json!({ "history": "nope" })),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            history_notes(&json!({
+                "history": [{ "note": "a" }, { "no_note": 1 }, { "note": "b" }]
+            })),
+            vec!["a".to_string(), "b".to_string()]
+        );
     }
 
     /// Ages the claim past the staleness window: the task's last update and
@@ -25165,6 +25207,24 @@ exit 0
         .await;
         assert!(!blocked.starts_with("ERROR"), "expected non-ERROR reply");
         assert_eq!(stored_task(&store, &other).await["status"], "blocked");
+    }
+
+    /// A secret-shaped `agent_id` is refused on completion before any write,
+    /// the same scan `task_claim` and `task_update` apply.
+    #[tokio::test]
+    async fn a_secret_agent_id_is_refused_on_completion() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let refused = complete_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_a", "agent_id": scanner_fixture() }),
+        )
+        .await
+        .expect_err("a secret in agent_id must be refused");
+        assert_security_refusal(&refused);
+        assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
     }
 
     #[tokio::test]
@@ -43224,6 +43284,82 @@ exit 0
         );
         let pulses = seen.lock().unwrap().clone();
         assert!(pulses.is_empty(), "no pulses: {pulses:?}");
+    }
+
+    /// #746 J-P2-5: the shared admin/owner predicate is exact: no other
+    /// string is privileged, and surrounding whitespace is not an identity
+    /// (each caller trims at the request boundary before asking).
+    #[test]
+    fn admin_or_owner_predicate_matches_only_the_trusted_identities() {
+        for p in ["admin", "owner"] {
+            assert!(is_admin_or_owner(p), "{p:?}");
+        }
+        for p in [
+            "",
+            "anonymous",
+            "Admin",
+            "administrator",
+            "owner2",
+            "ses-1",
+            " admin ",
+            "owner\n",
+            "\tadmin",
+        ] {
+            assert!(!is_admin_or_owner(p), "{p:?}");
+        }
+    }
+
+    /// #746 J-4: the merge is order-preserving and idempotent. A row the
+    /// listing already has is updated in place, a missing one is appended,
+    /// and a second merge changes nothing.
+    #[test]
+    fn merge_committed_rows_updates_in_place_without_duplicates() {
+        use crate::rdf::action::{ActionWriteSet, StagedMemoryWrite};
+        let payload = |content: &str| MemoryPayload {
+            content: content.to_string(),
+            user_id: "agent".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let row = |id: &str, content: &str| SearchResult {
+            id: id.to_string(),
+            score: 0.0,
+            payload: payload(content),
+            evidence: None,
+        };
+        let batch = ActionWriteSet {
+            expected_heads: vec![],
+            writes: vec![
+                StagedMemoryWrite {
+                    id: "b".to_string(),
+                    vector: vec![],
+                    payload: payload("b-committed"),
+                },
+                StagedMemoryWrite {
+                    id: "new".to_string(),
+                    vector: vec![],
+                    payload: payload("new-committed"),
+                },
+            ],
+            edge_deltas: vec![],
+        };
+        let merged = merge_committed_rows(
+            vec![row("a", "a"), row("completed", "old"), row("b", "b-stale")],
+            &batch,
+            "completed",
+            &payload("done"),
+        );
+        let ids: Vec<&str> = merged.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["a", "completed", "b", "new"]);
+        assert_eq!(merged[1].payload.content, "done");
+        assert_eq!(merged[2].payload.content, "b-committed");
+        let again = merge_committed_rows(merged, &batch, "completed", &payload("done"));
+        let again_ids: Vec<&str> = again.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(again_ids, ["a", "completed", "b", "new"]);
+        assert_eq!(again[2].payload.content, "b-committed");
     }
 
     /// #699(b)/F10: a reopened parent (not done) must NOT re-pulse, even when
