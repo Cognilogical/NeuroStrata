@@ -7972,8 +7972,19 @@ const settledPending = new Map<string, string[]>()
 const failedGiveBacks = new Map<string, string[]>()
 const FAILED_GIVE_BACKS_MAX = 64
 
+function boundedSessionKey(session: TouchSession): string {
+  // Bounded deterministic key (F0377/V15): never embed raw session strings.
+  // SHA-256 of the tuple, truncated to 64 bits: collisions are far below the
+  // number of live sessions, and the map key stays short.
+  const raw = JSON.stringify([
+    session.session_id ?? null,
+    session.agent_id ?? null
+  ])
+  return createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 16)
+}
+
 function giveBackKey(namespace: string, session: TouchSession): string {
-  return `${namespace}\u0000${JSON.stringify(session)}`
+  return `${namespace}\u0000${boundedSessionKey(session)}`
 }
 
 /** Adds `requests` to `map`'s list for `key`, once each, newest kept. */
@@ -7982,8 +7993,22 @@ function appendBounded(
   key: string,
   requests: string[]
 ): void {
+  // Merge and dedupe before the cap: a retried request keeps its newest
+  // position instead of appearing twice. The cap drops the oldest requests;
+  // that is safe because the daemon's own settle window releases an
+  // unsettled pending request's keys anyway (SETTLE_AFTER), so a lost
+  // give-back cannot keep a rule marked as sent forever.
   const kept = [...(map.get(key) ?? []), ...requests]
   map.set(key, [...new Set(kept)].slice(-FAILED_GIVE_BACKS_MAX))
+}
+
+/** Test handle for the bounded give-back bookkeeping (F0377/F0382). */
+export const __giveBackTest = {
+  sessionKey: boundedSessionKey,
+  giveBackKey,
+  appendBounded,
+  failed: (): Map<string, string[]> => failedGiveBacks,
+  max: FAILED_GIVE_BACKS_MAX
 }
 
 /** Gives `requests` back; on failure they are kept for the next call. */
@@ -8027,10 +8052,31 @@ async function settleRequests(
 }
 
 /**
- * `namespace:path` of files the OpenCode before-handler looked up for a call
- * it let run; its after-handler skips their lookup.
+ * Files the before-handler looked up for a call it let run, by
+ * `namespace\0absolute path`, with the time it was recorded. The
+ * after-handler consumes an entry once within [`TOUCH_PAIR_TTL_MS`].
+ *
+ * The pair belongs to one tool call, and hosts report the session on only
+ * one side (the before event often has none while the after event names
+ * one), so a session- or memory-keyed entry could never match. Memory-level
+ * dedup is the daemon's delivery-key ledger; this only avoids repeating the
+ * lookup, and the TTL keeps a stale entry from suppressing a later call.
  */
-const beforeHandledTouches = new Set<string>()
+const beforeHandledTouches = new Map<string, number>()
+
+/** How long a before-handler record may suppress one after-handler lookup. */
+const TOUCH_PAIR_TTL_MS = 60_000
+
+/** Key of one file-touch lookup pair (F0372). */
+function beforeHandledKey(namespace: string, path: string): string {
+  return `${namespace}\u0000${path}`
+}
+
+/** Test handle for the file-touch pair bookkeeping. */
+export const __fileTouchDedupTest = {
+  key: beforeHandledKey,
+  ttlMs: TOUCH_PAIR_TTL_MS
+}
 
 export interface FileMemoryHit {
   id: string
@@ -8426,12 +8472,18 @@ export async function prefetchMemoriesForFiles(
     // nothing found.
     const notLookedUp = asString(entry.not_looked_up)
     const error = asString(entry.error)
+    // Bounded (F0380/V19): plugin-appended error lines count against the
+    // same reply budget as rows, so a failing path cannot bloat the context.
+    const appendBoundedSnippet = (line: string) => {
+      const max = 240
+      snippets.push(line.length > max ? line.slice(0, max) + '...' : line)
+    }
     if (notLookedUp)
-      snippets.push(
+      appendBoundedSnippet(
         `[NeuroStrata] Not looked up for ${path}: ${notLookedUp}. Call neurostrata_memories_for_file for it.`
       )
     else if (error)
-      snippets.push(
+      appendBoundedSnippet(
         `[NeuroStrata] Governing-memory lookup failed for ${path}: ${error.slice(0, 200)}. Call neurostrata_memories_for_file for it.`
       )
     out.push({
@@ -10488,7 +10540,15 @@ const executeAfterHandler = async (
       const resolved: { path?: string } = {}
       const dedupKey = `${sessionId ?? '__no_session__'}:${epoch}:${fp}`
       const seen = sessionSeenFiles(sessionId)
-      if (beforeHandledTouches.delete(`${config.namespace}:${fp}`)) {
+      // A before-handler record for this path, still fresh, means the lookup
+      // for this call already happened: consume it once (F0372).
+      const pairKey = beforeHandledKey(config.namespace, fp)
+      const pairedAt = beforeHandledTouches.get(pairKey)
+      if (pairedAt !== undefined) beforeHandledTouches.delete(pairKey)
+      if (
+        pairedAt !== undefined &&
+        Date.now() - pairedAt <= TOUCH_PAIR_TTL_MS
+      ) {
         // The before-handler already looked this file up for the call.
       } else if (!seen.has(dedupKey)) {
         let snippets: string[] = []
@@ -10724,8 +10784,16 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   const delivered = async () => {
     if (beforeHandledTouches.size > 256) beforeHandledTouches.clear()
     await confirmPrefetchDelivery(config.namespace, recalls)
+    // Keyed by absolute path (F0372): the after event may name a session the
+    // before event did not, so a session-scoped key could never match. The
+    // entry is consumed once and expires.
+    const now = Date.now()
     for (const r of recalls)
-      if (r.path) beforeHandledTouches.add(`${config.namespace}:${r.path}`)
+      if (r.path)
+        beforeHandledTouches.set(
+          beforeHandledKey(config.namespace, r.path),
+          now
+        )
   }
   if (block) {
     input.additionalContext = block

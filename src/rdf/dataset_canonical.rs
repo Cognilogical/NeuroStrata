@@ -4,6 +4,32 @@ use crate::synaptic_mesh::record::AppliedOrigin;
 
 pub const NS_PREFIX: &str = "urn:neurostrata:ns#";
 
+/// Escape a namespace for use inside a URN graph token (K7).
+///
+/// `%` is escaped first-class so an already-escaped sequence in the input
+/// cannot be confused with an escape this function emitted (injectivity).
+fn escape_graph_token(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '%' | '>' | '<' | '"' | '{' | '}' | '|' | '^' | '\\' | '`' | ' ' | '\n' | '\r'
+            | '\t' => {
+                out.push_str(&format!("%{:02X}", ch as u32));
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+/// Ordering metadata grouped to prevent positional `Option<u64>` transposition
+/// (bus_generation vs bus_seq) at call sites (F0142/K13).
+#[derive(Clone, Copy)]
+pub struct MeshOrderingMeta<'a> {
+    pub bus_generation: Option<u64>,
+    pub bus_seq: Option<u64>,
+    pub applied_origins: &'a std::collections::BTreeMap<u64, AppliedOrigin>,
+}
+
 /// The canonical N-Quad lines that bind a record's ordering metadata
 /// (`bus_generation`, every applied-origin watermark, and the latest revision's
 /// `bus_seq`) into the mesh wire payload.
@@ -28,31 +54,16 @@ pub const NS_PREFIX: &str = "urn:neurostrata:ns#";
 /// `%` itself is escaped to `%25`, so the mapping is injective. Before that, a
 /// namespace containing a literal `%3E` collided with an escaped `>` from a
 /// different namespace.
-
-/// Escape a namespace for use inside a URN graph token (K7).
-///
-/// `%` is escaped first-class so an already-escaped sequence in the input
-/// cannot be confused with an escape this function emitted (injectivity).
-fn escape_graph_token(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '%' | '>' | '<' | '"' | '{' | '}' | '|' | '^' | '\\' | '`' | ' ' | '\n' | '\r'
-            | '\t' => {
-                out.push_str(&format!("%{:02X}", ch as u32));
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
-}
 pub fn mesh_ordering_quad_lines(
     id: &str,
     namespace: &str,
-    bus_generation: Option<u64>,
-    bus_seq: Option<u64>,
-    applied_origins: &std::collections::BTreeMap<u64, AppliedOrigin>,
+    ordering: MeshOrderingMeta<'_>,
 ) -> Vec<String> {
+    let MeshOrderingMeta {
+        bus_generation,
+        bus_seq,
+        applied_origins,
+    } = ordering;
     let graph = format!(
         "urn:neurostrata:graph:{}:domain:gen:0",
         escape_graph_token(namespace)
@@ -145,9 +156,11 @@ pub fn rdf_authenticates_ordering(
     let expected = mesh_ordering_quad_lines(
         &record.id.to_string(),
         &record.namespace,
-        record.bus_generation,
-        record.bus_seq,
-        &record.applied_origins,
+        MeshOrderingMeta {
+            bus_generation: record.bus_generation,
+            bus_seq: record.bus_seq,
+            applied_origins: &record.applied_origins,
+        },
     );
     let (present, present_errors) = canonical_quads(quads);
     let (expected_set, expected_errors) = canonical_quads(&expected.join("\n"));
@@ -189,6 +202,7 @@ pub fn rdf_authenticates_ordering(
 
 /// Canonical mesh wire N-Quads builder (spec 770f: §5.2, §5.3 Phase 1).
 /// Produces deterministic sorted N-Quads + sha256 digest.
+#[allow(clippy::too_many_arguments)]
 pub fn build_mesh_canonical_nquads(
     id: &str,
     namespace: &str,
@@ -212,10 +226,13 @@ pub fn build_mesh_canonical_nquads(
     initial_fires: Option<i64>,
     valid_to: Option<&str>,
     rehearsal_script: Option<&str>,
-    bus_generation: Option<u64>,
-    bus_seq: Option<u64>,
-    applied_origins: &std::collections::BTreeMap<u64, AppliedOrigin>,
+    ordering: MeshOrderingMeta<'_>,
 ) -> (String, String) {
+    let MeshOrderingMeta {
+        bus_generation,
+        bus_seq,
+        applied_origins,
+    } = ordering;
     let graph = format!(
         "urn:neurostrata:graph:{}:domain:gen:0",
         escape_graph_token(namespace)
@@ -444,7 +461,15 @@ pub fn build_mesh_canonical_nquads(
     // Ordering metadata is part of the signed projection: the per-origin
     // watermarks decide which revision wins, so leaving them out would let a
     // tampered generation or sequence ride along under a valid RDF signature.
-    for line in mesh_ordering_quad_lines(id, namespace, bus_generation, bus_seq, applied_origins) {
+    for line in mesh_ordering_quad_lines(
+        id,
+        namespace,
+        MeshOrderingMeta {
+            bus_generation,
+            bus_seq,
+            applied_origins,
+        },
+    ) {
         push(line);
     }
 
@@ -552,9 +577,11 @@ fn rebuild_canonical_nquads(record: &crate::synaptic_mesh::record::MeshRecord) -
         initial_fires,
         valid_to.as_deref(),
         rehearsal_script.as_deref(),
-        record.bus_generation,
-        record.bus_seq,
-        &record.applied_origins,
+        MeshOrderingMeta {
+            bus_generation: record.bus_generation,
+            bus_seq: record.bus_seq,
+            applied_origins: &record.applied_origins,
+        },
     );
     canonical
 }
@@ -833,9 +860,11 @@ mod tests {
             None,
             None,
             None,
-            None,
-            None,
-            &Default::default(),
+            MeshOrderingMeta {
+                bus_generation: None,
+                bus_seq: None,
+                applied_origins: &Default::default(),
+            },
         );
         let (b, db) = build_mesh_canonical_nquads(
             "11111111-1111-1111-1111-111111111111",
@@ -863,9 +892,11 @@ mod tests {
             None,
             None,
             None,
-            None,
-            None,
-            &Default::default(),
+            MeshOrderingMeta {
+                bus_generation: None,
+                bus_seq: None,
+                applied_origins: &Default::default(),
+            },
         );
         assert_eq!(a, b, "N-Quads must be byte-identical");
         assert_eq!(da, db, "SHA-256 must match");
@@ -895,16 +926,18 @@ mod tests {
                 "supersedes".to_string(),
                 "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a13".to_string(),
             )],
-            &update_id_val,
+            update_id_val,
             3,
             "trusted", // origin_mesh_epoch=3 matches MeshRecord
             None,
             None,
             None,
             None,
-            None,
-            None,
-            &Default::default(),
+            MeshOrderingMeta {
+                bus_generation: None,
+                bus_seq: None,
+                applied_origins: &Default::default(),
+            },
         );
         use crate::synaptic_mesh::record::{LifecycleState, MeshRecord, RdfBlock};
         use chrono::{DateTime, Utc};
@@ -997,9 +1030,11 @@ mod tests {
         let quads = mesh_ordering_quad_lines(
             &record.id.to_string(),
             &record.namespace,
-            record.bus_generation,
-            record.bus_seq,
-            &record.applied_origins,
+            MeshOrderingMeta {
+                bus_generation: record.bus_generation,
+                bus_seq: record.bus_seq,
+                applied_origins: &record.applied_origins,
+            },
         )
         .join("\n");
         assert!(
@@ -1044,7 +1079,15 @@ mod tests {
             map.insert(0, watermark);
             map
         };
-        let colon = mesh_ordering_quad_lines("id-1", "ns", None, None, &make("a:1", 2, 100));
+        let colon = mesh_ordering_quad_lines(
+            "id-1",
+            "ns",
+            MeshOrderingMeta {
+                bus_generation: None,
+                bus_seq: None,
+                applied_origins: &make("a:1", 2, 100),
+            },
+        );
         let joined = colon.join("\n");
         assert!(
             joined.contains("%3A"),
@@ -1054,7 +1097,15 @@ mod tests {
             !joined.contains("@a:1:"),
             "raw delimiter shape must not appear (K11): {joined}"
         );
-        let plain = mesh_ordering_quad_lines("id-1", "ns", None, None, &make("a", 1, 2));
+        let plain = mesh_ordering_quad_lines(
+            "id-1",
+            "ns",
+            MeshOrderingMeta {
+                bus_generation: None,
+                bus_seq: None,
+                applied_origins: &make("a", 1, 2),
+            },
+        );
         assert_ne!(
             colon, plain,
             "distinct (origin, seq, at) tuples must not collide (K11)"
@@ -1062,8 +1113,15 @@ mod tests {
         // Isolate the escaping: same seq/at, only the origin differs. An
         // origin that is already an escape sequence must not collide with an
         // origin that escapes to it (this is why `%` is escaped too).
-        let literal_percent =
-            mesh_ordering_quad_lines("id-1", "ns", None, None, &make("a%3A1", 2, 100));
+        let literal_percent = mesh_ordering_quad_lines(
+            "id-1",
+            "ns",
+            MeshOrderingMeta {
+                bus_generation: None,
+                bus_seq: None,
+                applied_origins: &make("a%3A1", 2, 100),
+            },
+        );
         assert_ne!(
             colon, literal_percent,
             "origin 'a:1' and origin 'a%3A1' must not collide at equal seq/at (K11)"

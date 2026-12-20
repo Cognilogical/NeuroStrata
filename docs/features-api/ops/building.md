@@ -212,8 +212,9 @@ Cross-compilation is impractical for releases — vendored OpenSSL, `cxx-build`,
 and ONNX via `fastembed` — so each target builds on its own native runner.
 
 CI pins `Swatinem/rust-cache` (Rust dependency artifacts, not workspace crates)
-for the `build`, `test`, and `test-report` jobs, and pins `actions/cache` for
-`~/.elan`, `proofs/.lake`, and Kani install artifacts in `test`. The Kani step
+for the `build`, `test-shards`, `capability-ledger`, `remediation-evals`, and
+`test-report` jobs, and pins `actions/cache` for `~/.elan` and `proofs/.lake` in
+`test-shards` and `formal`, plus Kani install artifacts in `formal`. The Kani step
 reuses restored install artifacts when the driver/toolchain-version/wrapper are
 valid for the pinned version and only downloads/extracts on cache miss or
 invalid artifacts; it still ensures the pinned Kani Rust toolchain/component is
