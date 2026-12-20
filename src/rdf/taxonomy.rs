@@ -4623,11 +4623,13 @@ fn plan_legacy_taxonomy_migration(
 
     // Inactive legacy rows only map onto a canonical that exists after this
     // plan: one created by an active sibling (in any inventory order) or a real
-    // row. Conflicted targets were already pruned above, matching the conflict
-    // arm that would have removed them during the old single-pass planning.
+    // row. A conflicted canonical is ambiguous only while no real row owns it;
+    // once one does, it is that row (the prune above kept it known-existing),
+    // so an inactive sibling maps onto it exactly as when no conflict exists.
     for (legacy_id, canonical) in pending_inactive_legacy {
         if plan.conflicting_legacy_ids.contains(&legacy_id)
-            || plan.conflicting_canonical_ids.contains(&canonical)
+            || (plan.conflicting_canonical_ids.contains(&canonical)
+                && !plan.known_existing_row_ids.contains(&canonical))
         {
             continue;
         }
@@ -4663,6 +4665,11 @@ fn metadata_target_strings(value: &Value) -> Vec<&str> {
 
 /// Canonical metadata reference keys whose string values are row IDs/refs.
 /// Unified source of truth (P2-3/P3-9) for edge extraction and metadata rewrite.
+/// A top-level `ref` is deliberately absent (#746 F0614): `ref` names
+/// provenance inside `source` objects (a connector pointer URI, certificate
+/// id, owner name) and no reader treats a top-level `ref` as a row id, so
+/// rewriting it would corrupt non-row references. Object-shaped row refs still
+/// use `ref` through [`OBJECT_REF_POINTER_KEYS`] below, beside `memory_id`/`id`.
 const METADATA_REF_FIELDS: &[&str] = &[
     "governs",
     "depends_on",
@@ -11580,6 +11587,55 @@ mod tests {
         assert_eq!(plan.latest_thesis_version, Some(2));
     }
 
+    /// #746 F0614: a top-level `ref` names provenance, not a row, so it is not
+    /// a metadata ref field and must never be rewritten. An object-shaped
+    /// `ref` under a known ref field is a row pointer and still is. This pins
+    /// the scope decision: adding `ref` to `METADATA_REF_FIELDS` would corrupt
+    /// connector/certificate/owner references.
+    #[tokio::test]
+    async fn migrate_legacy_ids_does_not_rewrite_top_level_ref_but_rewrites_object_ref() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        let legacy = "concept-team~2eproj--core-concept-v1";
+        seed_raw_taxonomy_row(&store, ns, legacy, "concept", Some("core-concept")).await;
+        seed_raw_taxonomy_row_with_metadata(
+            &store,
+            ns,
+            "fact-ref-scope",
+            "fact",
+            json!({
+                "ref": legacy,
+                "governs": [{"ref": legacy}],
+                "valid_from": 0
+            }),
+        )
+        .await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migrate");
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+        let canonical = concept_row_id(ns, "core-concept", 1);
+        let (_, fact) = store
+            .get(ns, "fact-ref-scope")
+            .await
+            .unwrap()
+            .expect("fact");
+        assert_eq!(
+            fact.metadata["ref"].as_str(),
+            Some(legacy),
+            "a top-level ref is provenance, never a row reference: {fact:?}"
+        );
+        assert_eq!(
+            fact.metadata["governs"][0]["ref"].as_str(),
+            Some(canonical.as_str()),
+            "an object-shaped ref under a known ref field is a row pointer: {fact:?}"
+        );
+    }
+
     /// #632 P2-4: object-shaped refs (`{ "memory_id": ... }`, `{ "target": ... }`)
     /// inside a known ref field must be rewritten too, not silently skipped.
     #[tokio::test]
@@ -11641,6 +11697,52 @@ mod tests {
                 .iter()
                 .any(|item| item.get("other_pointer").and_then(|v| v.as_str()) == Some(legacy)),
             "unknown pointer keys must stay untouched: {governs:?}"
+        );
+    }
+
+    /// #746 F0611: a canonical that active legacy siblings conflict over but
+    /// that a real row already owns is not ambiguous: the real row is the
+    /// target. An inactive sibling must be mapped onto it (as it is when no
+    /// conflict exists) instead of being refused only because the conflict set
+    /// names the canonical. A conflicted canonical with no real row stays
+    /// refused, which the uncreated-inactive test above pins.
+    #[test]
+    fn plan_legacy_taxonomy_migration_maps_inactive_sibling_onto_a_real_conflicted_canonical() {
+        let ns = "team.proj";
+        let now = chrono::Utc::now().timestamp();
+        let canonical = thesis_row_id(ns, 2);
+        let meta = json!({"thesis_version": 2, "valid_from": 0});
+        let mut retired_meta = meta.clone();
+        retired_meta["valid_to"] = json!(1);
+        let real = taxonomy_search_row(&canonical, "thesis", meta.clone());
+        let active_a = taxonomy_search_row("thesis-team~2eproj--v2", "thesis", meta.clone());
+        let active_b = taxonomy_search_row("thesis-team~2eprojx--v2", "thesis", meta.clone());
+        let inactive = taxonomy_search_row("thesis-team~2eprojold--v2", "thesis", retired_meta);
+        let rows = vec![real, active_a.clone(), active_b.clone(), inactive.clone()];
+        let plan = plan_legacy_taxonomy_migration(&rows, ns, now);
+        assert!(plan.conflicting_canonical_ids.contains(&canonical));
+        assert!(
+            plan.known_existing_row_ids.contains(&canonical),
+            "a real row owning the canonical id stays known-existing"
+        );
+        assert_eq!(
+            plan.canonical_by_legacy.get(&inactive.id),
+            Some(&canonical),
+            "an inactive sibling maps onto the real row, not refused by the conflict set"
+        );
+        for conflicted in [&active_a.id, &active_b.id] {
+            assert!(
+                !plan.canonical_by_legacy.contains_key(conflicted),
+                "a conflicting active legacy row is still never migrated"
+            );
+        }
+        // Inventory order must not decide it: the pending loop runs last.
+        let mut reversed = rows;
+        reversed.reverse();
+        let plan_reversed = plan_legacy_taxonomy_migration(&reversed, ns, now);
+        assert_eq!(
+            plan_reversed.canonical_by_legacy.get(&inactive.id),
+            Some(&canonical)
         );
     }
 

@@ -4398,7 +4398,9 @@ impl ReasoningAdapter {
                 let mut extra = same_as;
                 extra.extend(equality);
                 if extra.is_empty() {
-                    truncated = same_as_truncated || equality_truncated;
+                    if same_as_truncated || equality_truncated {
+                        truncated = true;
+                    }
                     break;
                 }
                 inferred.extend(extra);
@@ -5900,6 +5902,19 @@ mod tests {
     }
 
     #[test]
+    fn rdfs_profile_rule_predicate_matches_constant() {
+        // F0425: is_rdfs_profile_rule must stay in lockstep with RDFS_PROFILE_RULES.
+        for rule in Owl2RlRuleId::ALL {
+            assert_eq!(
+                is_rdfs_profile_rule(&rule),
+                RDFS_PROFILE_RULES.contains(&rule),
+                "is_rdfs_profile_rule drift for {rule:?}"
+            );
+        }
+        assert_eq!(RDFS_PROFILE_RULES.len(), 7, "RDFS profile size is pinned");
+    }
+
+    #[test]
     fn rdfs_profile_restricts_closure_and_summary_is_honest() {
         let p = "http://ex.org/q";
         let base = vec![
@@ -6364,6 +6379,16 @@ mod tests {
                 .expect("over the class cap is a truncation, not an error");
         assert!(truncated, "a class over the cap must be flagged");
         assert!(out.is_empty(), "the oversized class is skipped: {out:?}");
+    }
+
+    #[test]
+    fn same_as_work_policy_default_boundaries_are_pinned() {
+        // F0014: pin named policy defaults so boundary changes are explicit.
+        assert_eq!(SAME_AS_WORK_POLICY.max_work_ops, 250_000);
+        assert_eq!(SAME_AS_WORK_POLICY.max_group_values, 4_096);
+        assert_eq!(SAME_AS_WORK_POLICY.max_pairs_per_property, 65_536);
+        assert_eq!(SAME_AS_WORK_POLICY.max_class_size, 256);
+        assert_eq!(SAME_AS_WORK_POLICY.max_pairs_per_class, 16_384);
     }
 
     /// #746 F0010: the pair cap is per property across subject groups, not
