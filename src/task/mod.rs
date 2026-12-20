@@ -494,7 +494,26 @@ fn ruling_nudge(task_id: &str, note: Option<&str>, related: Option<&[RulingRelat
                 let mut preview: String = r
                     .content
                     .chars()
-                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .map(|c| {
+                        // Cc/Cf/Zl/Zp and bidi/zero-width/tag controls can spoof or
+                        // restructure the instruction prose (F0439/F0440). Reuse
+                        // the shared Unicode format/directional coverage so omitted
+                        // Cf ranges (e.g. U+0600-0605, U+06DD, U+13430-1343F) are
+                        // filtered too.
+                        let unsafe_preview = c.is_control()
+                            || crate::root_marker::is_format_or_directional(c)
+                            || matches!(
+                                c,
+                                '\u{034F}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
+                                    | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FFA0}'
+                                    | '\u{FFF0}'..='\u{FFF8}' | '\u{E0000}'..='\u{E0FFF}'
+                            );
+                        if unsafe_preview {
+                            ' '
+                        } else {
+                            c
+                        }
+                    })
                     .take(RULING_RULE_PREVIEW_CHARS)
                     .collect();
                 if r.content.chars().count() > RULING_RULE_PREVIEW_CHARS {
@@ -18260,6 +18279,35 @@ exit 0
             .as_str()
             .expect("an owner-said note carries a nudge");
         assert!(nudge.contains("neurostrata_add_memory"), "{nudge}");
+    }
+
+    #[test]
+    fn ruling_nudge_preview_strips_unsafe_unicode_and_parens() {
+        // F0439/F0440/F0448: preview must not leak Zl/Zp/Cf/bidi controls or raw parens.
+        let related = vec![RulingRelated {
+            id: "id-1".to_string(),
+            memory_type: "rule".to_string(),
+            content: "keep\u{2028}line\u{2029}sep \u{200B}zw \u{202E}bidi \u{0600}\u{0605}\u{06DD}\u{13430}\u{1343F}cf (inner) tail".to_string(),
+        }];
+        let nudge = ruling_nudge("task-1", Some("owner: skip it"), Some(&related));
+        let s = nudge.as_str().expect("string");
+        for ch in [
+            '\u{2028}',
+            '\u{2029}',
+            '\u{200B}',
+            '\u{202E}',
+            '\u{0600}',
+            '\u{0605}',
+            '\u{06DD}',
+            '\u{13430}',
+            '\u{1343F}',
+        ] {
+            assert!(!s.contains(ch), "unsafe char leaked: {ch:?} in {s}");
+        }
+        assert!(s.contains("[inner]"), "parens must be inert: {s}");
+        assert!(!s.contains("(inner)"), "raw parens must not survive: {s}");
+        // Flattened controls become spaces (content remains readable).
+        assert!(s.contains("keep line sep"), "{s}");
     }
 
     #[tokio::test]
