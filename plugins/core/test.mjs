@@ -701,6 +701,33 @@ describe('project root marker and namespace order', () => {
     assert.equal(findRootMarker('.'), null)
   })
 
+  it('a linked .git is not a checkout boundary for the marker walk', (t) => {
+    const base = tempDir()
+    const parent = join(base, 'parent')
+    const child = join(parent, 'child')
+    mkdirSync(join(parent, '.NeuroStrata'), { recursive: true })
+    writeFileSync(
+      join(parent, '.NeuroStrata', 'config.json'),
+      JSON.stringify({ version: 1, namespace: 'parent-ns' })
+    )
+    mkdirSync(child, { recursive: true })
+    const elsewhere = join(base, 'elsewhere')
+    mkdirSync(elsewhere, { recursive: true })
+    try {
+      symlinkSync(
+        elsewhere,
+        join(child, '.git'),
+        process.platform === 'win32' ? 'junction' : 'dir'
+      )
+    } catch (err) {
+      t.skip(`symlink creation not permitted: ${err.message}`)
+      return
+    }
+    // A linked `.git` used to make `child` its own checkout top, so the walk
+    // stopped there and lost the marker above it.
+    assert.equal(findRootMarker(child)?.namespace, 'parent-ns')
+  })
+
   it('the main-checkout walk stops at a directory symlink', async (t) => {
     const base = tempDir()
     buildLayout(base, [
@@ -1068,6 +1095,20 @@ describe('project root marker and namespace order', () => {
     const file = join(repo, '.NeuroStrata', 'config.json')
     assert.equal(lines.length, 1, JSON.stringify(lines))
     assert.ok(lines[0].includes(file), lines[0])
+  })
+})
+
+describe('session id on calls that change task status', () => {
+  it('stamps actions and scenarios, as it does task updates', () => {
+    for (const name of [
+      'neurostrata_task_update',
+      'mcp__neurostrata__neurostrata_action',
+      'neurostrata_neurostrata_scenario'
+    ]) {
+      const args = { namespace: 'example-project', session_id: 'made-up' }
+      assert.equal(stampHarnessSessionId(name, args, 'ses-1'), true, name)
+      assert.equal(args.session_id, 'ses-1', name)
+    }
   })
 })
 
@@ -5157,6 +5198,10 @@ describe('session file lock protocol', () => {
     Object.assign(new Error(`EPERM: operation not permitted, open '${path}'`), {
       code: 'EPERM'
     })
+  const ebusy = (path) =>
+    Object.assign(new Error(`EBUSY: resource busy or locked, '${path}'`), {
+      code: 'EBUSY'
+    })
 
   it(
     'waits out a lock that is being deleted instead of skipping the update',
@@ -5275,6 +5320,239 @@ describe('session file lock protocol', () => {
       )
       assert.ok(!existsSync(f.lockPath), 'no lock was taken past the breaker')
       assert.ok(existsSync(f.breakPath), 'the break marker is untouched')
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  // The Windows delete-pending EPERM is injected on any host through the
+  // windowsBusy seam, so these branches are executable off Windows too.
+  it('waits out a delete-pending EPERM at preflight instead of refusing', () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      const statDenied = {
+        beforePreflightStat: ({ path }) => {
+          if (path === f.lockPath) throw eperm(path)
+        }
+      }
+      __sessionFileLockTest.setHooks({ ...statDenied, windowsBusy: true })
+      assert.equal(
+        mutateSessionFileLocked(f.root, f.sessionPath, (current) => ({
+          ...(current ?? {}),
+          task_id: 'task-preflight'
+        })),
+        true,
+        'a delete-pending preflight stat does not refuse the update'
+      )
+      assert.equal(
+        JSON.parse(readFileSync(f.sessionPath, 'utf8')).task_id,
+        'task-preflight'
+      )
+      // Without the Windows busy state the same EPERM is a real denial.
+      __sessionFileLockTest.setHooks(statDenied)
+      assert.equal(
+        mutateSessionFileLocked(f.root, f.sessionPath, () => ({})),
+        process.platform === 'win32',
+        'a real preflight denial is decided before acquisition'
+      )
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('retries a release unlink that is delete-pending', () => {
+    const f = fixture()
+    try {
+      const handle = __sessionFileLockTest.acquire(f.sessionPath, 500)
+      assert.ok(handle, 'the lock was acquired')
+      let attempts = 0
+      __sessionFileLockTest.setHooks({
+        windowsBusy: true,
+        beforeReleaseUnlink: ({ path }) => {
+          if (path === f.lockPath && attempts++ === 0) throw eperm(path)
+        }
+      })
+      __sessionFileLockTest.release(handle)
+      assert.equal(attempts, 2, 'the busy unlink was retried, not abandoned')
+      assert.ok(
+        !existsSync(f.lockPath),
+        'the lock is removed once the delete passes'
+      )
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('warns and keeps the entry when a release unlink stays denied', () => {
+    const f = fixture()
+    try {
+      const handle = __sessionFileLockTest.acquire(f.sessionPath, 500)
+      assert.ok(handle, 'the lock was acquired')
+      __sessionFileLockTest.setHooks({
+        windowsBusy: true,
+        beforeReleaseUnlink: ({ path }) => {
+          if (path === f.lockPath) throw eperm(path)
+        }
+      })
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      const started = Date.now()
+      try {
+        __sessionFileLockTest.release(handle)
+      } finally {
+        console.error = original
+      }
+      const elapsed = Date.now() - started
+      assert.ok(elapsed >= 400, `waited out the release deadline: ${elapsed}ms`)
+      assert.ok(
+        existsSync(f.lockPath),
+        'a lasting denial never removes the entry'
+      )
+      assert.ok(
+        warnings.some(
+          (line) =>
+            line.includes('could not remove the session file lock') &&
+            line.includes(f.lockPath)
+        ),
+        `expected a release warning, got ${JSON.stringify(warnings)}`
+      )
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses to unlink an entry swapped in after verification', () => {
+    const f = fixture()
+    try {
+      const handle = __sessionFileLockTest.acquire(f.sessionPath, 500)
+      assert.ok(handle, 'the lock was acquired')
+      __sessionFileLockTest.setHooks({
+        beforeReleaseRecheck: ({ path }) => {
+          if (path !== f.lockPath) return
+          const swapped = join(f.base, 'swapped')
+          writeFileSync(
+            swapped,
+            JSON.stringify({
+              pid: process.pid,
+              token: 'swapped',
+              created_ms: Date.now()
+            })
+          )
+          renameSync(swapped, path)
+        }
+      })
+      __sessionFileLockTest.release(handle)
+      assert.ok(existsSync(f.lockPath), 'the swapped entry is not deleted')
+      assert.equal(
+        JSON.parse(readFileSync(f.lockPath, 'utf8')).token,
+        'swapped'
+      )
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('honors a caller deadline shorter than the release wait', () => {
+    const f = fixture()
+    try {
+      const handle = __sessionFileLockTest.acquire(f.sessionPath, 500)
+      assert.ok(handle, 'the lock was acquired')
+      __sessionFileLockTest.setHooks({
+        windowsBusy: true,
+        beforeReleaseUnlink: ({ path }) => {
+          if (path === f.lockPath) throw eperm(path)
+        }
+      })
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      const started = performance.now()
+      try {
+        __sessionFileLockTest.release(handle, performance.now() + 100)
+      } finally {
+        console.error = original
+      }
+      const elapsed = performance.now() - started
+      assert.ok(elapsed < 400, `honored the caller deadline: ${elapsed}ms`)
+      assert.ok(existsSync(f.lockPath), 'the entry stays when release gives up')
+      assert.ok(warnings.length > 0, 'giving up is not silent')
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('warns when the release stat stays busy past the deadline', () => {
+    const f = fixture()
+    try {
+      const handle = __sessionFileLockTest.acquire(f.sessionPath, 500)
+      assert.ok(handle, 'the lock was acquired')
+      __sessionFileLockTest.setHooks({
+        windowsBusy: true,
+        beforeReleaseStat: ({ path }) => {
+          if (path === f.lockPath) throw eperm(path)
+        }
+      })
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        __sessionFileLockTest.release(handle)
+      } finally {
+        console.error = original
+      }
+      assert.ok(
+        warnings.some(
+          (line) =>
+            line.includes('could not inspect the session file lock') &&
+            line.includes(f.lockPath)
+        ),
+        `expected a stat-busy warning, got ${JSON.stringify(warnings)}`
+      )
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('classifies EPERM and EBUSY alike in every busy loop', () => {
+    const f = fixture()
+    try {
+      assert.equal(
+        __sessionFileLockTest.busyError('EPERM', true),
+        __sessionFileLockTest.busyError('EBUSY', true)
+      )
+      assert.equal(
+        __sessionFileLockTest.busyError('EPERM', false),
+        __sessionFileLockTest.busyError('EBUSY', false)
+      )
+
+      const handle = __sessionFileLockTest.acquire(f.sessionPath, 500)
+      assert.ok(handle, 'the lock was acquired')
+      let unlinks = 0
+      __sessionFileLockTest.setHooks({
+        windowsBusy: true,
+        beforeReleaseUnlink: ({ path }) => {
+          if (path === f.lockPath && unlinks++ === 0) throw ebusy(path)
+        }
+      })
+      __sessionFileLockTest.release(handle)
+      assert.equal(unlinks, 2, 'the release loop retried EBUSY like EPERM')
+
+      const from = join(f.base, 'from.json')
+      const to = join(f.base, 'to.json')
+      writeFileSync(from, '{"n":1}')
+      writeFileSync(to, '{"n":0}')
+      let renames = 0
+      __sessionFileLockTest.setHooks({
+        windowsBusy: true,
+        beforeRenameReplace: ({ from: a, to: b }) => {
+          if (a === from && b === to && renames++ === 0) throw ebusy(b)
+        }
+      })
+      __sessionFileLockTest.renameReplacing(from, to)
+      assert.equal(renames, 2, 'the rename loop retried EBUSY like EPERM')
+      assert.equal(readFileSync(to, 'utf8'), '{"n":1}')
     } finally {
       rmSync(f.base, { recursive: true, force: true })
     }
@@ -16204,18 +16482,6 @@ describe("two sessions in one project folder: each frame shows its session's own
 })
 
 describe("task claims carry the harness's own session id", () => {
-  it('stamps actions and scenarios, as it does task updates', () => {
-    for (const name of [
-      'neurostrata_task_update',
-      'mcp__neurostrata__neurostrata_action',
-      'neurostrata_neurostrata_scenario'
-    ]) {
-      const args = { namespace: 'example-project', session_id: 'made-up' }
-      assert.equal(stampHarnessSessionId(name, args, 'ses-1'), true, name)
-      assert.equal(args.session_id, 'ses-1', name)
-    }
-  })
-
   const claimArgs = () => ({
     id: 'task-sid',
     namespace: 'NeuroStrata',
@@ -16434,6 +16700,12 @@ describe('opencode plugin package hygiene (#627)', () => {
         `${name} must be overridden`
       )
       const minimum = (override.match(/\d+(?:\.\d+)*/) ?? [''])[0]
+      // No upper bound, explicit or implicit: `<`, `<=` or a hyphen range
+      // would cap the override below future patches.
+      assert.ok(
+        !/<=?\s*\d/.test(override) && !/\s-\s/.test(override),
+        `${name} override ${override} must not carry an upper bound`
+      )
       const minParts = minimum.split('.').map(Number)
       const floorParts = floor.split('.').map(Number)
       for (let i = 0; i < floorParts.length; i++) {
@@ -17334,7 +17606,7 @@ describe('issue #672 PR #655: bounds and canonical project id', () => {
   })
 
   it('wsProjectId is the SHA-256 of the canonical root, pinned independently (NP3-3)', async () => {
-    const { wsProjectId } = await import('./dist/index.js')
+    const { __workingSetTest } = await import('./dist/index.js')
     const { createHash } = await import('node:crypto')
     const root = canonicalTempDir('ns-core-project-id-')
     try {
@@ -17343,9 +17615,9 @@ describe('issue #672 PR #655: bounds and canonical project id', () => {
         .replace(/\\/g, '/')
         .replace(/(.)\/$/, '$1')
       const expected = createHash('sha256').update(canonical).digest('hex')
-      assert.equal(wsProjectId(root), expected)
+      assert.equal(__workingSetTest.projectId(root), expected)
       assert.equal(
-        wsProjectId(root + '/'),
+        __workingSetTest.projectId(root + '/'),
         expected,
         'a trailing separator does not change the id'
       )

@@ -148,22 +148,12 @@ pub(crate) fn as_principal<R>(principal: &str, f: impl FnOnce() -> R) -> R {
     REQUEST_AUTHENTICATED_PRINCIPAL.sync_scope(principal.to_string(), f)
 }
 
-/// Production MCP/HTTP request-path principal resolver.
-///
-/// Uses the request-scoped authenticated principal (`current_authenticated_principal`)
-/// plus `rebac::resolve_principal` for delegation rules. This is distinct from
-/// `rebac::current_authenticated_principal()`'s config/env fallback (used when no
-/// request context is installed, e.g. CLI/tests): server request auth is the
-/// source of truth for request handling; rebac config fallback is only for
-/// non-request contexts.
 /// Test-only seam for the delegated request principal. Production code enters
 /// this same scope inside `process_mcp_request_with_watch_and_principal`, so a
 /// test that needs a delegated identity uses the same path the daemon uses.
-#[cfg(test)]
-pub(crate) async fn with_authenticated_principal_for_test<F>(
-    principal: &str,
-    future: F,
-) -> F::Output
+/// Runs `future` as `principal` for a route that resolves its principal from
+/// request headers outside the MCP dispatcher (HTTP `/chat/ask`).
+pub(crate) async fn with_authenticated_principal<F>(principal: &str, future: F) -> F::Output
 where
     F: std::future::Future,
 {
@@ -172,6 +162,25 @@ where
         .await
 }
 
+#[cfg(test)]
+pub(crate) async fn with_authenticated_principal_for_test<F>(
+    principal: &str,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    with_authenticated_principal(principal, future).await
+}
+
+/// Production MCP/HTTP request-path principal resolver.
+///
+/// Uses the request-scoped authenticated principal (`current_authenticated_principal`)
+/// plus `rebac::resolve_principal` for delegation rules. This is distinct from
+/// `rebac::current_authenticated_principal()`'s config/env fallback (used when no
+/// request context is installed, e.g. CLI/tests): server request auth is the
+/// source of truth for request handling; rebac config fallback is only for
+/// non-request contexts.
 pub(crate) fn resolve_request_principal(client_requested_principal: Option<&str>) -> String {
     let auth = current_authenticated_principal();
     crate::rebac::resolve_principal(
@@ -1554,7 +1563,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "candidate_shacl_turtle": { "type": "string", "description": "Replacement SHACL shapes Turtle validated against the post-image when action is 'plan_ontology_diff'." },
                                 "enforce_shacl_on_commit": { "type": "boolean", "default": true, "description": "Reject commit if staged rows have SHACL violations (default true)." },
                                 "principal": { "type": "string", "description": "Optional requested principal (honored only for admin callers)." },
-                                "session_id": { "type": "string", "description": "Caller session id. A task status change is refused while another session holds a live claim on the task." }
+                                "session_id": { "type": "string", "description": "Caller session id. Kept for compatibility: a scenario never stages or commits a task change; change tasks with the task tools." }
                             },
                             "required": ["namespace", "action"]
                         }
@@ -3378,6 +3387,7 @@ async fn file_touch_plan(
         arguments
             .get(key)
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|s| !s.is_empty())
     };
     // A non-boolean `pending` is not "false": dropping the flag would deliver
@@ -3395,16 +3405,6 @@ async fn file_touch_plan(
     // A stateless call names its session only to credit the lookup: the
     // ledger is neither read nor written.
     let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
-    // A pending touch holds its memories back from other touches; without a
-    // request id nothing could ever settle or give it back, so it would
-    // silently become a settled record (#702). Refuse instead -- except when
-    // stateless: nothing is recorded, so `pending` is inert there (#716 P2-1).
-    if pending && !stateless && request.is_none() {
-        return refuse(
-            "pending requires request_id: a pending touch holds its memories back, and only a request id lets them be settled or given back"
-                .to_string(),
-        );
-    }
     let scope = text_arg("session_id")
         .filter(|_| !stateless)
         .map(|session_id| SessionScope::new(namespace, session_id, text_arg("agent_id")));
@@ -3417,19 +3417,55 @@ async fn file_touch_plan(
             Some(Value::Array(rs)) => rs.iter().filter_map(Value::as_str).collect(),
             _ => Vec::new(),
         };
-        for request in given_back.into_iter().filter(|r| !r.is_empty()) {
+        for request in given_back
+            .into_iter()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
             delivered.forget_request(scope, request);
         }
         // Pending calls the guard allowed: their keys now count.
-        if let Some(Value::Array(settled)) = arguments.get("settled") {
-            for request in settled.iter().filter_map(Value::as_str) {
-                delivered.settle(scope, request);
+        match arguments.get("settled") {
+            Some(Value::String(r)) if !r.trim().is_empty() => delivered.settle(scope, r.trim()),
+            Some(Value::Array(settled)) => {
+                for request in settled
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                {
+                    delivered.settle(scope, request);
+                }
             }
+            _ => {}
         }
         // A new epoch begins with the session's lifecycle report
         // (POST /session/event); here the epoch is kept, or a session's
         // first one opened.
         epoch = Some(delivered.begin_epoch(scope, EpochStart::Resume));
+    }
+    // A pending touch holds its memories back from other touches; without a
+    // request id nothing could ever settle or give it back, so it would
+    // silently become a settled record (#702). Refuse only when the call
+    // would actually record: no scope records nothing (stateless included),
+    // and a control-only give-back call (settle/forget only, no file lookup
+    // that could record new keys) is honored as a give-back (#716 P2-1, #746).
+    let has_give_back =
+        arguments.get("forget_request").is_some() || arguments.get("settled").is_some();
+    let has_files = arguments
+        .get("files")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        });
+    let control_only_give_back = has_give_back && !has_files;
+    if pending && request.is_none() && scope.is_some() && !control_only_give_back {
+        return refuse(
+            "pending requires request_id: a pending touch holds its memories back, and without a request id those memories could never be settled or given back"
+                .to_string(),
+        );
     }
     let mut paths: Vec<&str> = Vec::new();
     for path in arguments
@@ -3551,8 +3587,9 @@ async fn file_touch_plan(
         // A caller that gives up waiting names this request in
         // forget_request, so a reply that never arrived is not recorded.
         // A call the guard may still deny (pending) holds its keys back
-        // from suppressing other calls until it is settled; it always has
-        // a request id (checked above).
+        // from suppressing other calls until it is settled. pending and
+        // recorded implies a non-blank request id, enforced above; the
+        // invariant holds at this call site, not for every caller.
         if delivered.record(scope, Some(epoch), request, pending, &sent) {
             reply["already_delivered"] = serde_json::json!(already_delivered);
         } else {
@@ -7271,7 +7308,21 @@ fn active_task_graph_tool_names(
 /// The memory types the snapshot does not read in bulk: the ingested code
 /// graph and the guard event log. They are most of an ingested namespace (on
 /// one store 40k of 42k rows) and almost never feed the snapshot.
-const SNAPSHOT_BULK_TYPES: &[&str] = &["code_ast", "symbol", "file", "doc_section", "guard_event"];
+const SNAPSHOT_BULK_TYPES: &[&str] = &[
+    "code_ast",
+    "symbol",
+    "file",
+    "doc_section",
+    "guard_event",
+    "guard_event_drop",
+    "guard_event_quarantine",
+];
+
+/// Audit-trail row types. They are evidence for the guard log, never knowledge
+/// a snapshot (or its doctor pass) may read or render as a memory -- in any
+/// read mode, narrow or whole-namespace.
+const SNAPSHOT_AUDIT_ONLY_TYPES: &[&str] =
+    &["guard_event", "guard_event_drop", "guard_event_quarantine"];
 
 /// Metadata keys that let a row of `SNAPSHOT_BULK_TYPES` change the snapshot
 /// text: Golden Rules (pinned), stale warnings (stale_after), the top five
@@ -7294,6 +7345,10 @@ enum SnapshotRead {
 /// row's domains: drop archived rows (unless asked for), mesh-conflicting rows
 /// and the registry row. Shared by every read so they all filter alike.
 fn snapshot_visible_rows(rows: &mut Vec<SearchResult>, include_archived: bool) -> Vec<String> {
+    // Audit-trail rows are not knowledge, whatever read mode produced them:
+    // the whole-namespace fallback must not turn a guard event into a memory
+    // line just because the narrow read is not the one running.
+    rows.retain(|r| !SNAPSHOT_AUDIT_ONLY_TYPES.contains(&r.payload.memory_type.as_str()));
     if !include_archived {
         rows.retain(|r| !crate::handlers::archive_memory::is_archived(&r.payload));
     }
@@ -8497,11 +8552,7 @@ async fn get_snapshot_reading_with_delivery(
         5,
     );
     #[cfg(test)]
-    if let Some(hook) = crate::task::TASK_DELIVERY_AFTER_PLAN_HOOK
-        .lock()
-        .unwrap()
-        .take()
-    {
+    if let Some(hook) = crate::task::take_task_delivery_after_plan_hook() {
         hook();
     }
     stale_epoch = stale_epoch
@@ -12116,19 +12167,15 @@ pub(crate) async fn handle_chat_ask(
         .unwrap_or(5)
         .clamp(1, 20) as usize;
     let system = arguments.get("system").and_then(|v| v.as_str());
-    let cfg = crate::config::Config::from_default_path()
+    let cfg = crate::config::Config::load()
         .map(|c| c.rag_chat)
         .unwrap_or_else(|e| {
-            tracing::warn!("Config::from_default_path failed in chat_ask, using defaults: {e}");
+            tracing::warn!("Config::load failed in chat_ask, using defaults: {e}");
             Default::default()
         });
-    // Chat endpoint uses Config.default_principal (server config source) when no
-    // explicit principal argument is supplied; request-path MCP tool auth uses
-    // resolve_request_principal/current_authenticated_principal (F12 split, documented).
-    let principal = arguments
-        .get("principal")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&cfg.default_principal);
+    // Every entry path (MCP tool dispatch, HTTP /chat/ask, CLI chat) resolves
+    // its principal through the shared request resolver.
+    let principal = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
     if let Err(e) = check_namespace_arg(ns_raw) {
         return e;
     }
@@ -12159,7 +12206,7 @@ pub(crate) async fn handle_chat_ask(
         store,
         emb,
         &namespace,
-        principal,
+        &principal,
         question,
         crate::rag_chat::AskOptions {
             limit: top_k,
@@ -15948,6 +15995,30 @@ mod tests {
             );
             assert_eq!(principal, "anonymous");
         }
+    }
+
+    /// #746 N-P3-B: the request-scoped identity installed by the production
+    /// scope entry is what the resolver reads, and delegation passes through
+    /// only when the authenticated principal is admin.
+    #[tokio::test]
+    async fn resolve_request_principal_joins_the_request_scope_to_the_gate() {
+        let (delegated, blank, scoped_principal) =
+            with_authenticated_principal_for_test("admin", async {
+                (
+                    resolve_request_principal(Some("  alice  ")),
+                    resolve_request_principal(Some("   ")),
+                    current_authenticated_principal(),
+                )
+            })
+            .await;
+        assert_eq!(delegated, "alice", "admin delegates the trimmed name");
+        assert_eq!(blank, "admin", "a blank request falls back to the scope");
+        assert_eq!(scoped_principal, "admin");
+        let not_delegated = with_authenticated_principal_for_test("bob", async {
+            resolve_request_principal(Some("admin"))
+        })
+        .await;
+        assert_eq!(not_delegated, "bob", "a non-admin cannot delegate");
     }
 
     /// #683/#672 P1-1: strict mode overrides a config-file default principal.
@@ -26057,18 +26128,9 @@ mod tests {
         // the first snapshot has planned under the reply turn, so `entered`
         // proves the turn is held; the hook then parks until `release`, so the
         // first snapshot stays inside the turn while the second is observed.
-        struct ClearHookOnDrop;
-        impl Drop for ClearHookOnDrop {
-            fn drop(&mut self) {
-                *crate::task::TASK_DELIVERY_AFTER_PLAN_HOOK
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
-            }
-        }
-        let _clear_hook = ClearHookOnDrop;
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        crate::task::set_task_delivery_after_plan_hook(move || {
+        let _hook = crate::task::set_task_delivery_after_plan_hook(move || {
             let _ = entered_tx.send(());
             let _ = release_rx.recv();
         });
@@ -26177,7 +26239,7 @@ mod tests {
         let scope = crate::context::delivered::SessionScope::new("probe", "sess-a", None);
         let hook_ledger = delivered.clone();
         let hook_scope = scope.clone();
-        crate::task::set_task_delivery_after_plan_hook(move || {
+        let _hook = crate::task::set_task_delivery_after_plan_hook(move || {
             hook_ledger.end_session(&hook_scope);
             hook_ledger
                 .begin_session_epoch(&hook_scope, crate::context::delivered::EpochStart::Resume);
@@ -27409,8 +27471,10 @@ mod tests {
 
     /// A subagent identifies itself with `agent_id` beside its session on
     /// every task mutation. Completion's holder check is session-only, so the
-    /// field is accepted and secret-scanned there for symmetry, not for
-    /// attribution.
+    /// field is accepted there for symmetry, not for attribution; this test
+    /// pins only the schema declaration, while
+    /// `a_secret_agent_id_is_refused_on_completion` pins that completion
+    /// secret-scans the value like claim and update do.
     #[tokio::test]
     async fn task_mutation_schemas_declare_agent_id() {
         let (store, _) = store_with_one_rule("probe").await;
@@ -32019,6 +32083,56 @@ mod tests {
             .expect("receipt_id")
             .to_string();
 
+        // 4b. Anonymous dispatch must be denied outright (F0023 restored
+        // negative leg): the same apply request without a principal role
+        // cannot act and leaves no receipt behind.
+        let anon_req = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(40)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "neurostrata_action",
+                "arguments": {
+                    "namespace": ns,
+                    "action": "apply",
+                    "slug": "recalibrate-cooling-loop",
+                    "params": { "twin_id": "loop-a", "target_temp": 42.5 }
+                }
+            })),
+        };
+        let anon_resp = dispatch_as(
+            "anonymous",
+            anon_req,
+            Arc::new(StubEmbedder),
+            store.clone(),
+            ingests.clone(),
+            bus.clone(),
+        )
+        .await;
+        let anon_json: Value =
+            serde_json::from_str(anon_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .expect("anonymous apply returns JSON");
+        assert_eq!(
+            anon_json["ok"],
+            serde_json::json!(false),
+            "anonymous apply must be denied: {anon_json}"
+        );
+        assert_eq!(
+            anon_json["outcome"],
+            serde_json::json!("rejected"),
+            "anonymous apply must be rejected: {anon_json}"
+        );
+        assert!(
+            anon_json["submission_failures"]
+                .as_array()
+                .is_some_and(|failures| failures.iter().any(|f| f["code"] == "rebac_denied")),
+            "anonymous denial must record rebac_denied: {anon_json}"
+        );
+        assert!(
+            anon_json["applied"].is_null(),
+            "anonymous apply must not report an applied receipt: {anon_json}"
+        );
+
         // 5. Dispatch "revert"
         let rev_req = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
@@ -35273,11 +35387,11 @@ mod context_plan_tests {
         )
         .await;
         assert_eq!(refused["ok"], false, "{refused}");
-        assert!(
-            refused["error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("request_id"),
+        assert_eq!(
+            refused["error"],
+            json!(
+                "pending requires request_id: a pending touch holds its memories back, and without a request id those memories could never be settled or given back"
+            ),
             "{refused}"
         );
         // Nothing was recorded: the next touch still sends the rule.
@@ -35289,6 +35403,70 @@ mod context_plan_tests {
         )
         .await;
         assert_ids(&after, "memories", &["rule:a"]);
+    }
+
+    /// #746 P2: a give-back arg does not exempt a file-touch that also looks
+    /// up files and would record new keys under no request id (None holder =
+    /// delivered forever).
+    #[tokio::test]
+    async fn file_touch_refuses_pending_file_touch_without_request_id_even_with_settled() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let refused = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "pending": true, "settled": []}),
+        )
+        .await;
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(
+            refused["error"],
+            json!(
+                "pending requires request_id: a pending touch holds its memories back, and without a request id those memories could never be settled or given back"
+            ),
+            "{refused}"
+        );
+        // Nothing was recorded: the next touch still sends the rule.
+        let after = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert_ids(&after, "memories", &["rule:a"]);
+    }
+
+    /// #746 P2: a control-only give-back (no file lookup, so no new keys) is
+    /// still honored without a request id.
+    #[tokio::test]
+    async fn file_touch_allows_control_only_pending_give_back_without_request_id() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let first = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "r1", "pending": true}),
+        )
+        .await;
+        let key = first["files"][0]["memories"][0]["delivery_key"]
+            .as_str()
+            .expect("key")
+            .to_string();
+        assert!(!ledger.is_delivered(&touch_scope("s1"), &key), "pending");
+
+        let settled = touch(
+            &store,
+            &ledger,
+            &[],
+            json!({"session_id": "s1", "pending": true, "settled": ["r1"]}),
+        )
+        .await;
+        assert_ne!(settled["ok"], json!(false), "{settled}");
+        assert!(
+            ledger.is_delivered(&touch_scope("s1"), &key),
+            "control-only settled was applied: {settled}"
+        );
     }
 
     /// #716 P2-1: a stateless touch records nothing, so `pending` is inert
@@ -35388,6 +35566,115 @@ mod context_plan_tests {
         )
         .await;
         assert_ids(&after, "memories", &["rule:a"]);
+    }
+
+    /// #716 P2-1: a pending call that carries a give-back is honored as a
+    /// give-back, not vetoed for lacking a request id: settled applies.
+    #[tokio::test]
+    async fn file_touch_applies_settled_on_a_pending_call() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let first = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "r1", "pending": true}),
+        )
+        .await;
+        let key = first["files"][0]["memories"][0]["delivery_key"]
+            .as_str()
+            .expect("key")
+            .to_string();
+        assert!(!ledger.is_delivered(&touch_scope("s1"), &key), "pending");
+
+        // Settled as a bare string, the same form forget_request accepts.
+        let settled = touch(
+            &store,
+            &ledger,
+            &[],
+            json!({"session_id": "s1", "pending": true, "settled": "r1"}),
+        )
+        .await;
+        assert_ne!(settled["ok"], json!(false), "{settled}");
+        assert!(
+            ledger.is_delivered(&touch_scope("s1"), &key),
+            "settled was applied before any refusal: {settled}"
+        );
+    }
+
+    /// #716 P2-1: a given-back request is gone, so settling it later is a
+    /// no-op rather than a delivery.
+    #[tokio::test]
+    async fn file_touch_applies_forget_on_a_pending_call() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let first = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "r2", "pending": true}),
+        )
+        .await;
+        let key = first["files"][0]["memories"][0]["delivery_key"]
+            .as_str()
+            .expect("key")
+            .to_string();
+        let given_back = touch(
+            &store,
+            &ledger,
+            &[],
+            json!({"session_id": "s1", "pending": true, "forget_request": "r2"}),
+        )
+        .await;
+        assert_ne!(given_back["ok"], json!(false), "{given_back}");
+        touch(
+            &store,
+            &ledger,
+            &[],
+            json!({"session_id": "s1", "settled": ["r2"]}),
+        )
+        .await;
+        assert!(
+            !ledger.is_delivered(&touch_scope("s1"), &key),
+            "the give-back removed r2, so settling it cannot deliver"
+        );
+    }
+
+    /// #716 P3-2: request ids are trimmed, and a blank one names no request:
+    /// with pending it is refused instead of opening a key.
+    #[tokio::test]
+    async fn file_touch_trims_and_rejects_a_blank_request_id() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let refused = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "   ", "pending": true}),
+        )
+        .await;
+        assert_eq!(refused["ok"], false, "{refused}");
+
+        // A padded id is the same request as the bare one.
+        let first = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": " r1 ", "pending": true}),
+        )
+        .await;
+        let key = first["files"][0]["memories"][0]["delivery_key"]
+            .as_str()
+            .expect("key")
+            .to_string();
+        touch(
+            &store,
+            &ledger,
+            &[],
+            json!({"session_id": "s1", "settled": ["r1"]}),
+        )
+        .await;
+        assert!(
+            ledger.is_delivered(&touch_scope("s1"), &key),
+            "the padded id settled the request"
+        );
     }
 
     /// A patch that touches several files gets every file's memories, dealt
@@ -36871,6 +37158,40 @@ mod snapshot_narrow_read_tests {
                 .await
                 .expect("snapshot");
             assert!(!reply.contains(&old_id), "{read:?}: {reply}");
+            replies.push(reply);
+        }
+        assert_eq!(replies[1], replies[0]);
+    }
+
+    /// A quarantine row is audit evidence, not knowledge: even carrying the
+    /// metadata that makes the narrow read keep a bulk row (a huge access
+    /// count, a pin), neither read renders it.
+    #[tokio::test]
+    async fn a_quarantine_row_is_never_rendered_as_a_memory() {
+        let mut replies = Vec::new();
+        for read in [SnapshotRead::Full, SnapshotRead::Narrow] {
+            let store = test_store().await;
+            put_fresh_registry(&store).await;
+            seed_mixed(&store, 6).await;
+            put(
+                &store,
+                &format!("{NS}::guard_event_quarantine::9::9"),
+                row(
+                    "guard_event_quarantine",
+                    "thalamic_bus",
+                    "guard_event quarantine: durable id holds a row that does not record the delivered call",
+                    json!({ "access_count": 100_000, "pinned": true, "generation": 9, "seq": 9 }),
+                ),
+            )
+            .await;
+            let store: Arc<dyn VectorStore> = Arc::new(store);
+            let reply = get_snapshot_reading(json!({ "namespace": NS }), store, read)
+                .await
+                .expect("snapshot");
+            assert!(
+                !reply.contains("guard_event quarantine"),
+                "{read:?}: {reply}"
+            );
             replies.push(reply);
         }
         assert_eq!(replies[1], replies[0]);

@@ -7,7 +7,7 @@
 //! Three contracts:
 //! 1. the kernel compiles standalone with zero `--extern` flags (Aeneas/Charon
 //!    extractability precondition);
-//! 2. the exhaustive 4,451-row truth table produced by the Rust kernel equals the
+//! 2. the exhaustive 4,427-row truth table produced by the Rust kernel equals the
 //!    one emitted by `lake --dir proofs exe neurostrata-proofs`;
 //! 3. no Lean proof source carries a `sorry` placeholder or an `axiom`.
 
@@ -153,12 +153,13 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// The canonical truth table's line count: the same total the live parity test
-/// asserts, so the pre-allocation and the assertion cannot drift apart.
-/// 1,681 existing rows + 2,560 working-set GC rows + 8 cache-tier rows + 128
-/// quantized stride-fold rows + 20 OWL-RL rule rows + 2 CERT_FULL rows + 20
-/// HANDOVER rows + 32 TASK_ENDS_CLAIM rows.
-const CANONICAL_TRUTH_TABLE_LINES: usize = 4451;
+/// Pre-allocation hint for the canonical truth table, in `proofs/Main.lean`
+/// order. It is a capacity hint only: the live parity test asserts this count
+/// for the Rust table and compares that table line by line with the Lean
+/// executable's output, and its per-section asserts pin each section. So a
+/// drift shows up as a failed assertion, not as a silently wrong capacity;
+/// keep this number in sync when a section is added.
+const CANONICAL_TRUTH_TABLE_LINES: usize = 4427;
 
 /// Generates the canonical truth table in `proofs/Main.lean` order.
 fn generate_rust_truth_table() -> Vec<String> {
@@ -291,32 +292,25 @@ fn generate_rust_truth_table() -> Vec<String> {
         }
     }
 
-    // HOLDER_STATUS: 48 rows (caller has a session × claim object × 3 holder
-    // relations × 4 claim states). The status→state mapping (a row with a
-    // claim object uses the claim's liveness whatever its status; an
-    // unclaimed row uses main's rule: in_progress the task's last update,
-    // every other status Stale) lives in Rust task::claim::refuse_non_holder
-    // and is outside the kernel/Lean parity surface, which verifies the
-    // holder rule; no row below covers that mapping.
-    for &has_session in [false, true].iter() {
-        for &has_object in [false, true].iter() {
-            for &(relation_label, relation) in relations.iter() {
-                for &(state_label, state) in claim_states.iter() {
-                    let tag = holder_status_tag(may_change_status(
-                        has_session,
-                        has_object,
-                        relation,
-                        state,
-                    ));
-                    lines.push(format!(
-                        "HOLDER_STATUS|{}|{}|{}|{}|{}",
-                        bool_str(has_session),
-                        bool_str(has_object),
-                        relation_label,
-                        state_label,
-                        tag
-                    ));
-                }
+    // HOLDER_STATUS: 24 rows (claim object × 3 holder relations × 4 claim
+    // states); the session dimension is the adapter's mapping, not a kernel
+    // input. The status→state mapping (a row with a claim object uses the
+    // claim's liveness whatever its status; an unclaimed row uses main's
+    // rule: in_progress the task's last update, every other status Stale)
+    // lives in Rust task::claim::refuse_non_holder and is outside the
+    // kernel/Lean parity surface, which verifies the holder rule; no row
+    // below covers that mapping.
+    for &has_object in [false, true].iter() {
+        for &(relation_label, relation) in relations.iter() {
+            for &(state_label, state) in claim_states.iter() {
+                let tag = holder_status_tag(may_change_status(has_object, relation, state));
+                lines.push(format!(
+                    "HOLDER_STATUS|{}|{}|{}|{}",
+                    bool_str(has_object),
+                    relation_label,
+                    state_label,
+                    tag
+                ));
             }
         }
     }
@@ -1632,13 +1626,13 @@ fn ci_kani_wrapper_dispatches_standalone_file_to_driver() {
 #[cfg_attr(windows, ignore = "needs Lean (lake); Linux CI runs it")]
 fn rust_formal_kernel_truth_table_matches_lean_cli() {
     let rust_lines = generate_rust_truth_table();
-    // Single source of truth for total: top-level CANONICAL_TRUTH_TABLE_LINES
-    // (also used for Vec capacity). Section-count assertions below pin the
-    // authoritative breakdown.
+    // The expected total is a literal, independent of the capacity hint above:
+    // a drift in either one is visible, and the line-for-line Lean comparison
+    // below is the real check. Section-count assertions pin the breakdown.
     assert_eq!(
         rust_lines.len(),
-        CANONICAL_TRUTH_TABLE_LINES,
-        "expected {CANONICAL_TRUTH_TABLE_LINES} canonical lines (1681 existing + 2560 WORKING_SET_GC + 8 cache-tier + 128 stride-fold + 20 OWL-RL rule rows + 2 new CERT_FULL rows + 20 HANDOVER + 32 TASK_ENDS_CLAIM); section asserts below are authoritative"
+        4427,
+        "expected 4427 canonical lines; section asserts below are authoritative"
     );
 
     // Section-count verification (authoritative breakdown; matches generation
@@ -1679,8 +1673,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     );
     assert_eq!(
         *section_counts.get("HOLDER_STATUS").unwrap_or(&0),
-        48,
-        "expected 48 HOLDER_STATUS rows"
+        24,
+        "expected 24 HOLDER_STATUS rows"
     );
     assert_eq!(
         *section_counts.get("HANDOVER").unwrap_or(&0),
@@ -1832,6 +1826,60 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         128,
         "expected 128 WORKING_SET_STRIDE_FOLD rows"
     );
+    assert_eq!(
+        *section_counts
+            .get("CONNECTOR_RESOLVE_POST_BOUNDED")
+            .unwrap_or(&0),
+        4,
+        "expected 4 CONNECTOR_RESOLVE_POST_BOUNDED rows"
+    );
+    assert_eq!(
+        *section_counts
+            .get("CONNECTOR_WRITEBACK_POST_BOUNDED")
+            .unwrap_or(&0),
+        4,
+        "expected 4 CONNECTOR_WRITEBACK_POST_BOUNDED rows"
+    );
+    assert_eq!(
+        *section_counts.get("PROCEDURE_NEXT_DUE").unwrap_or(&0),
+        9,
+        "expected 9 PROCEDURE_NEXT_DUE rows"
+    );
+    assert_eq!(
+        *section_counts.get("TAXONOMY_CLASSIFY").unwrap_or(&0),
+        16,
+        "expected 16 TAXONOMY_CLASSIFY rows"
+    );
+    assert_eq!(
+        *section_counts.get("TAXONOMY_COVERAGE").unwrap_or(&0),
+        7,
+        "expected 7 TAXONOMY_COVERAGE rows"
+    );
+    assert_eq!(
+        *section_counts.get("TAXONOMY_DAG").unwrap_or(&0),
+        9,
+        "expected 9 TAXONOMY_DAG rows"
+    );
+    assert_eq!(
+        *section_counts.get("TAXONOMY_DAG_3NODE").unwrap_or(&0),
+        64,
+        "expected 64 TAXONOMY_DAG_3NODE rows"
+    );
+    assert_eq!(
+        *section_counts.get("TAXONOMY_FRONTIER").unwrap_or(&0),
+        6,
+        "expected 6 TAXONOMY_FRONTIER rows"
+    );
+    assert_eq!(
+        *section_counts.get("TAXONOMY_REALIZATION").unwrap_or(&0),
+        6,
+        "expected 6 TAXONOMY_REALIZATION rows"
+    );
+    assert_eq!(
+        *section_counts.get("TAXONOMY_SKOS").unwrap_or(&0),
+        12,
+        "expected 12 TAXONOMY_SKOS rows"
+    );
 
     let lake = find_lake().expect(
         "lake not found on PATH or ~/.elan/bin/lake; install elan to run Lean parity tests",
@@ -1913,11 +1961,11 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         "HANDOVER|ended_by_holder_session|-1|60|false",
         "HANDOVER|ended_other|0|60|false",
         "HANDOVER|stale|0|60|false",
-        "HOLDER_STATUS|true|true|other|live|refuse_not_holder",
-        "HOLDER_STATUS|true|true|caller|live|allow",
-        "HOLDER_STATUS|true|true|other|stale|allow",
-        "HOLDER_STATUS|true|false|other|live|allow",
-        "HOLDER_STATUS|false|true|other|live|refuse_not_holder",
+        "HOLDER_STATUS|true|other|live|refuse_not_holder",
+        "HOLDER_STATUS|true|caller|live|allow",
+        "HOLDER_STATUS|true|other|stale|allow",
+        "HOLDER_STATUS|false|other|live|allow",
+        "HOLDER_STATUS|true|unheld|live|allow",
         "SOVEREIGNTY_GATE|true|false|false|true|true|not_shareable",
         "SOVEREIGNTY_GATE|true|true|true|true|true|forbidden_runtime_counter",
         "IMPORT_PRECHECK|true|false|false|refuse_private_sovereign",

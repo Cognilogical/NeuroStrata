@@ -31,7 +31,7 @@ import plugin, {
   SUBAGENT_CONTEXT_MARKER,
   buildSubagentContextHeader,
   injectSubagentPrompt,
-  wsProjectId
+  __workingSetTest
 } from './dist/index.js'
 
 function resetModuleState() {
@@ -835,7 +835,7 @@ test('UserPromptSubmit preserves typed edges in the working set', () => {
     )
     parent.working_set = {
       version: 1,
-      project_id: wsProjectId(root),
+      project_id: __workingSetTest.projectId(root),
       namespace: 'gc-codex',
       session_id: 'ses-codex-gc',
       epoch: 0,
