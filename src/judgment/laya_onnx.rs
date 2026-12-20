@@ -17,10 +17,6 @@ use tokenizers::Tokenizer;
 use crate::judgment::{CalibrationTier, DuplicateJudgment, JudgmentProvider};
 use crate::traits::{MemoryPayload, SearchResult};
 
-/// Size cap below which ONNX bytes cannot be a real exported Laya graph.
-pub const LAYA_MAX_STUB_BYTES: usize = 256;
-/// Marker embedded in the legacy compact validation stub graph.
-pub const LAYA_STUB_MARKER: &[u8] = b"builtin-graph";
 /// Maximum absolute value allowed for a calibration weight or bias.
 pub const MAX_CALIBRATION_ABS: f32 = 1_000.0;
 /// Maximum allowed calibration temperature (must also be finite and > 0).
@@ -172,30 +168,12 @@ pub(crate) fn fixture_anchor(bundle_dir: &std::path::Path) -> LayaTrustAnchor {
     }
 }
 
-/// Legacy compact stub graph (128 bytes, `builtin-graph` marker) kept only
-/// for stub detection and tests. It lives here, not in `learning`, so the
-/// production dependency stays one-way (`learning` -> `judgment`);
-/// `learning::trainer` re-exports it for its fixtures.
-pub fn builtin_onnx_model_bytes() -> Vec<u8> {
-    vec![
-        0x08, 0x07, 0x3a, 0x7b, 0x0a, 0x1a, 0x0a, 0x05, 0x69, 0x6e, 0x70, 0x75, 0x74, 0x0a, 0x01,
-        0x57, 0x12, 0x06, 0x6f, 0x75, 0x74, 0x70, 0x75, 0x74, 0x22, 0x06, 0x4d, 0x61, 0x74, 0x4d,
-        0x75, 0x6c, 0x12, 0x0d, 0x62, 0x75, 0x69, 0x6c, 0x74, 0x69, 0x6e, 0x2d, 0x67, 0x72, 0x61,
-        0x70, 0x68, 0x2a, 0x1b, 0x08, 0x02, 0x08, 0x02, 0x10, 0x01, 0x22, 0x10, 0x00, 0x00, 0x00,
-        0xc0, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0xc0, 0x42, 0x01,
-        0x57, 0x5a, 0x17, 0x0a, 0x05, 0x69, 0x6e, 0x70, 0x75, 0x74, 0x12, 0x0e, 0x0a, 0x0c, 0x08,
-        0x01, 0x12, 0x08, 0x0a, 0x02, 0x08, 0x01, 0x0a, 0x02, 0x08, 0x02, 0x62, 0x18, 0x0a, 0x06,
-        0x6f, 0x75, 0x74, 0x70, 0x75, 0x74, 0x12, 0x0e, 0x0a, 0x0c, 0x08, 0x01, 0x12, 0x08, 0x0a,
-        0x02, 0x08, 0x01, 0x0a, 0x02, 0x08, 0x02, 0x42, 0x04, 0x0a, 0x00, 0x10, 0x0d,
-    ]
-}
-
 fn default_temperature() -> f32 {
     1.0
 }
 
 fn default_feature_schema_v1() -> String {
-    "laya_pair_v1".to_string()
+    LAYA_PAIR_FEATURE_SCHEMA_V1.to_string()
 }
 
 /// Explicit linear pair scorer loaded from `calibration.json`: the honest
@@ -213,18 +191,10 @@ pub struct LinearCalibration {
     pub feature_schema: String,
 }
 
-/// Returns true when ONNX bytes are the known compact validation stub / too
-/// small to be a real exported Laya graph.
+/// Returns true when ONNX bytes fail structural graph validation (compact
+/// stub, malformed, truncated, random, or missing the Laya graph contract).
 pub fn is_stub_onnx_bytes(bytes: &[u8]) -> bool {
-    if bytes.len() <= LAYA_MAX_STUB_BYTES {
-        return true;
-    }
-    if bytes == builtin_onnx_model_bytes().as_slice() {
-        return true;
-    }
-    bytes
-        .windows(LAYA_STUB_MARKER.len())
-        .any(|w| w == LAYA_STUB_MARKER)
+    crate::laya::is_stub_onnx_bytes(bytes)
 }
 
 /// Returns true when a bundle manifest declares (or phrases) a stub export.
@@ -357,12 +327,13 @@ fn validate_calibration_anchor(
 fn parse_calibration(bytes: &[u8]) -> Result<CalibrationLoad> {
     let v: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| anyhow!("Bad calibration.json JSON: {e}"))?;
-    let (weights_v, bias_v, temp_v, schema_v) = if let Some(lin) = v.get("linear") {
+    let (weights_v, bias_v, temp_v, schema_v, names_v) = if let Some(lin) = v.get("linear") {
         (
             lin.get("weights"),
             lin.get("bias"),
             lin.get("temperature").or(v.get("temperature")),
             lin.get("feature_schema").or(v.get("feature_schema")),
+            lin.get("feature_names").or(v.get("feature_names")),
         )
     } else {
         (
@@ -370,6 +341,7 @@ fn parse_calibration(bytes: &[u8]) -> Result<CalibrationLoad> {
             v.get("bias"),
             v.get("temperature"),
             v.get("feature_schema"),
+            v.get("feature_names"),
         )
     };
     let arr = weights_v
@@ -431,6 +403,26 @@ fn parse_calibration(bytes: &[u8]) -> Result<CalibrationLoad> {
             "calibration.json feature_schema must be {LAYA_PAIR_FEATURE_SCHEMA_V1}"
         ));
     }
+    if let Some(names) = names_v {
+        let array = names
+            .as_array()
+            .ok_or_else(|| anyhow!("calibration.json feature_names must be an array of strings"))?;
+        let declared: Vec<&str> = array
+            .iter()
+            .map(|name| {
+                name.as_str().ok_or_else(|| {
+                    anyhow!("calibration.json feature_names must be an array of strings")
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if declared.as_slice() != crate::laya::LAYA_PAIR_FEATURE_NAMES.as_slice() {
+            return Err(anyhow!(
+                "calibration.json feature_names must match {:?}, got {:?}",
+                crate::laya::LAYA_PAIR_FEATURE_NAMES,
+                declared
+            ));
+        }
+    }
     Ok(CalibrationLoad {
         cal: LinearCalibration {
             weights,
@@ -442,16 +434,32 @@ fn parse_calibration(bytes: &[u8]) -> Result<CalibrationLoad> {
     })
 }
 
+/// Parse a bundle tokenizer from already-read bytes, surfacing a corrupt or
+/// invalid tokenizer instead of silently falling back to whitespace.
+fn parse_bundle_tokenizer(path: &Path, bytes: &[u8]) -> Result<Arc<Tokenizer>> {
+    Tokenizer::from_bytes(bytes)
+        .map(Arc::new)
+        .map_err(|e| anyhow!("tokenizer.json at {} failed to parse: {e}", path.display()))
+}
+
 /// The tokenizer a bundle supplies for pair-feature computation, when present.
 /// One loader feeds both scoring (`judge_duplicates`) and recording (the
 /// server's pair-feature capture through `JudgmentProvider`), so the two paths
-/// cannot disagree about how content is tokenized.
-fn load_bundle_tokenizer(root: &Path) -> Option<Arc<Tokenizer>> {
+/// cannot disagree about how content is tokenized. A present but unreadable or
+/// corrupt file is an error, never an implicit whitespace fallback.
+fn load_bundle_tokenizer(root: &Path) -> Result<Option<Arc<Tokenizer>>> {
     let path = root.join("tokenizer.json");
-    if !path.exists() {
-        return None;
-    }
-    Tokenizer::from_file(&path).ok().map(Arc::new)
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(anyhow!(
+                "Cannot read tokenizer.json at {}: {e}",
+                path.display()
+            ))
+        }
+    };
+    parse_bundle_tokenizer(&path, &bytes).map(Some)
 }
 
 /// Resolve the ONE identity a bundle manifest declares. Candidate identity
@@ -554,7 +562,7 @@ impl LayaOnnxProvider {
             tracing::warn!(?e, "could not recover interrupted Laya bundle swap");
         }
         let canonical = std::fs::canonicalize(bundle_dir)?;
-        let tokenizer = load_bundle_tokenizer(&canonical);
+        let tokenizer = load_bundle_tokenizer(&canonical)?;
         let manifest_path = canonical.join("manifest.json");
         if !manifest_path.exists() {
             return Err(anyhow!("Bundle missing manifest.json"));
@@ -1571,7 +1579,7 @@ impl JudgmentProvider for LayaOnnxProvider {
             .and_then(|v| v.as_array())
             .map(|a| !a.is_empty())
             .unwrap_or(false);
-        let active_version = crate::learning::control::read_active_version();
+        let active_version = crate::laya::read_active_version();
         let gating = self.may_block(active_version.as_deref(), !inline_extraction);
         let verdict_mode = if gating { "gating" } else { "shadow" };
         let model_meta = format!(
@@ -1770,18 +1778,8 @@ fn temperature_scaled_sigmoid(logit: f32, temperature: f32) -> f32 {
     1.0 / (1.0 + (-logit / temp).exp())
 }
 
-/// Canonical 6-feature pairwise schema shared with `learning::trainer`.
-pub const LAYA_PAIR_FEATURE_SCHEMA_V1: &str = "laya_pair_v1";
-/// Feature names in schema order; only the schema-parity test reads them.
-#[cfg(test)]
-pub const LAYA_PAIR_FEATURE_NAMES: [&str; 6] = [
-    "vector_similarity",
-    "unigram_jaccard",
-    "char_trigram_jaccard",
-    "token_containment",
-    "length_ratio",
-    "structural_match",
-];
+/// Canonical 6-feature pairwise schema shared with training via `crate::laya`.
+pub use crate::laya::LAYA_PAIR_FEATURE_SCHEMA_V1;
 
 fn normalize_token(s: &str) -> String {
     s.chars()
@@ -1933,6 +1931,7 @@ pub fn laya_input_width(session: &Session) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::laya::{builtin_onnx_model_bytes, LAYA_PAIR_FEATURE_NAMES};
 
     #[test]
     fn laya_logit_extraction_computes_different_confidences_for_different_slices() {
@@ -2113,7 +2112,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.join("model.onnx"),
-            crate::learning::trainer::build_linear_onnx(&[1.0, 2.0, 3.0], 0.0),
+            crate::laya::build_linear_onnx(&[1.0, 2.0, 3.0], 0.0),
         )
         .unwrap();
         let res = LayaOnnxProvider::load(&dir, sem, &fixture_anchor(&dir));
@@ -2137,7 +2136,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         // Promotion records `model_version` as active; a different declared
         // bundle_version must not leave the promoted bundle shadow-only.
-        let model = crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        let model = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
         let manifest = serde_json::json!({
             "embedder_id": "laya",
             "bundle_version": "0.4.14-bridge",
@@ -2185,7 +2184,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("model.onnx"),
-            crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0),
+            crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0),
         )
         .unwrap();
         std::fs::write(
@@ -2206,7 +2205,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("model.onnx"),
-            crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0),
+            crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0),
         )
         .unwrap();
         std::fs::write(dir.join("manifest.json"), r#"{"version":"v1"}"#).unwrap();
@@ -2336,7 +2335,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("model.onnx"),
-            crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0),
+            crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0),
         )
         .unwrap();
         std::fs::write(
@@ -2578,7 +2577,7 @@ mod tests {
         use flate2::Compression;
         use sha2::{Digest, Sha256};
         use tar::Builder;
-        let model_bytes = crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        let model_bytes = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
         let mut manifest_value: serde_json::Value = serde_json::from_str(manifest).unwrap();
         if let Some(obj) = manifest_value.as_object_mut() {
             obj.insert(
@@ -2638,7 +2637,7 @@ mod tests {
         model_version: &str,
         calibration_tier: CalibrationTier,
     ) -> LayaTrustAnchor {
-        let model = crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        let model = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
         LayaTrustAnchor {
             model_sha256: sha256_hex(&model),
             calibration_sha256: None,
@@ -2714,7 +2713,7 @@ mod tests {
         // manifest: the downloaded model bytes have to be present and loadable.
         assert_eq!(
             std::fs::read(target.join("model.onnx")).unwrap(),
-            crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0)
+            crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0)
         );
         assert!(
             std::fs::symlink_metadata(&target)
@@ -3157,7 +3156,7 @@ mod tests {
         let dir = std::env::temp_dir().join("ns-laya-may-block");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let model = crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        let model = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
         let manifest = serde_json::json!({
             "embedder_id": "laya",
             "model_version": "v1",
@@ -3286,14 +3285,56 @@ mod tests {
     }
 
     #[test]
-    fn is_stub_onnx_bytes_detects_small_and_builtin_and_marker() {
-        assert!(is_stub_onnx_bytes(&[]));
-        assert!(is_stub_onnx_bytes(&[0u8; 100]));
-        assert!(is_stub_onnx_bytes(&builtin_onnx_model_bytes()));
-        let mut marker = vec![0u8; 300];
-        marker[10..10 + LAYA_STUB_MARKER.len()].copy_from_slice(LAYA_STUB_MARKER);
-        assert!(is_stub_onnx_bytes(&marker));
-        assert!(!is_stub_onnx_bytes(&[0xABu8; 1024]));
+    fn is_stub_onnx_bytes_uses_graph_structure_not_size_or_marker() {
+        assert!(is_stub_onnx_bytes(&[]), "empty bytes are not a graph");
+        assert!(
+            is_stub_onnx_bytes(&[0u8; 100]),
+            "zero bytes are not a graph"
+        );
+        assert!(
+            is_stub_onnx_bytes(&[0xABu8; 1024]),
+            "random bytes are not a graph"
+        );
+        assert!(
+            is_stub_onnx_bytes(&builtin_onnx_model_bytes()),
+            "legacy compact stub must be rejected"
+        );
+
+        // Removing the marker substring must not smuggle the legacy stub past
+        // validation; the graph itself is structurally invalid.
+        let mut stripped = builtin_onnx_model_bytes();
+        let marker = b"builtin-graph";
+        let pos = stripped
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .expect("legacy stub carries the marker");
+        stripped[pos..pos + marker.len()].copy_from_slice(b"xxxxxxxxxxxxx");
+        assert!(!stripped.windows(marker.len()).any(|w| w == marker));
+        assert!(
+            is_stub_onnx_bytes(&stripped),
+            "marker-stripped legacy stub must still be rejected"
+        );
+
+        // A small real ONNX graph without the marker is accepted: detection is
+        // structural, not size- or substring-based.
+        let small = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        assert!(!small.windows(marker.len()).any(|w| w == marker));
+        assert!(
+            !is_stub_onnx_bytes(&small),
+            "small real ONNX graph must be accepted"
+        );
+
+        // The shipped exported graph has no schema metadata; validation still
+        // accepts it while rejecting the compact stub.
+        let shipped = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/artifacts/laya-bundle/model.onnx"
+        ))
+        .expect("shipped model artifact");
+        assert!(
+            !is_stub_onnx_bytes(&shipped),
+            "shipped ONNX graph must pass structural validation"
+        );
     }
 
     #[test]
@@ -3315,7 +3356,7 @@ mod tests {
             load_calibration_from_bytes(Some(&bytes))
         };
 
-        // Absent temperature/feature_schema take the documented defaults.
+        // Absent optional fields take the documented defaults.
         let cal = load(serde_json::json!({"weights": weights(), "bias": 0.0}))
             .expect("absent optional fields use defaults")
             .expect("calibration present");
@@ -3323,43 +3364,110 @@ mod tests {
         assert_eq!(cal.cal.feature_schema, "laya_pair_v1");
         assert!(!cal.temperature_explicit);
 
-        // Wrong-typed temperature is refused (fail closed).
-        assert!(
-            load(serde_json::json!({"weights": weights(), "bias": 0.0, "temperature": "1.0"}))
-                .is_err(),
-            "string temperature refused"
+        let mut base = serde_json::Map::new();
+        base.insert("weights".to_string(), weights());
+        base.insert("bias".to_string(), serde_json::json!(0.0));
+        base.insert("temperature".to_string(), serde_json::json!(1.0));
+        base.insert(
+            "feature_schema".to_string(),
+            serde_json::json!(LAYA_PAIR_FEATURE_SCHEMA_V1),
         );
-        // Wrong-typed feature_schema is refused.
-        assert!(
-            load(serde_json::json!({"weights": weights(), "bias": 0.0, "feature_schema": 3}))
-                .is_err(),
-            "numeric schema refused"
-        );
-        // Unknown schema is not interpretable.
-        assert!(
-            load(serde_json::json!({"weights": weights(), "bias": 0.0, "feature_schema": "other"}))
-                .is_err(),
-            "unknown schema refused"
-        );
-        // Non-positive temperature is not a calibration.
-        assert!(
-            load(serde_json::json!({"weights": weights(), "bias": 0.0, "temperature": 0.0}))
-                .is_err(),
-            "zero temperature refused"
-        );
-        // Wrong weight width is refused.
-        assert!(
-            load(serde_json::json!({"weights": [1.0, 2.0], "bias": 0.0})).is_err(),
-            "wrong width refused"
+        base.insert(
+            "feature_names".to_string(),
+            serde_json::json!(LAYA_PAIR_FEATURE_NAMES),
         );
 
-        // Nested layout is accepted and its fields win.
+        // Table-driven across every calibration field, in both the flat and
+        // nested `linear` object layouts.
+        let cases: Vec<(&str, &str, serde_json::Value)> = vec![
+            (
+                "weights string",
+                "weights",
+                serde_json::json!("not-an-array"),
+            ),
+            (
+                "weight element string",
+                "weights",
+                serde_json::json!([0.1, "bad", 0.3, 0.4, 0.5, 0.6]),
+            ),
+            (
+                "weights wrong width",
+                "weights",
+                serde_json::json!([1.0, 2.0]),
+            ),
+            (
+                "weight out of range",
+                "weights",
+                serde_json::json!([1001.0, 0.2, 0.3, 0.4, 0.5, 0.6]),
+            ),
+            ("bias string", "bias", serde_json::json!("0.0")),
+            ("bias out of range", "bias", serde_json::json!(1001.0)),
+            (
+                "temperature string",
+                "temperature",
+                serde_json::json!("1.0"),
+            ),
+            ("temperature zero", "temperature", serde_json::json!(0.0)),
+            (
+                "temperature out of range",
+                "temperature",
+                serde_json::json!(101.0),
+            ),
+            ("schema number", "feature_schema", serde_json::json!(3)),
+            (
+                "schema unknown string",
+                "feature_schema",
+                serde_json::json!("other"),
+            ),
+            (
+                "feature_names string",
+                "feature_names",
+                serde_json::json!("not-an-array"),
+            ),
+            (
+                "feature_names wrong list",
+                "feature_names",
+                serde_json::json!(["wrong"]),
+            ),
+            (
+                "feature_names element number",
+                "feature_names",
+                serde_json::json!([
+                    "vector_similarity",
+                    2,
+                    "char_trigram_jaccard",
+                    "token_containment",
+                    "length_ratio",
+                    "structural_match"
+                ]),
+            ),
+        ];
+        for (label, field, bad) in &cases {
+            for nested in [false, true] {
+                let mut doc = base.clone();
+                doc.insert((*field).to_string(), bad.clone());
+                let value = if nested {
+                    let mut outer = serde_json::Map::new();
+                    outer.insert("linear".to_string(), serde_json::Value::Object(doc));
+                    serde_json::Value::Object(outer)
+                } else {
+                    serde_json::Value::Object(doc)
+                };
+                assert!(
+                    load(value).is_err(),
+                    "{label} must be refused (nested={nested})"
+                );
+            }
+        }
+
+        // Valid nested layout wins and explicit feature_names are accepted.
         let cal = load(serde_json::json!({
             "linear": {
                 "weights": weights(),
                 "bias": 0.5,
                 "temperature": 2.0,
-                "feature_schema": "laya_pair_v1"
+                "feature_schema": "laya_pair_v1",
+                "feature_names": LAYA_PAIR_FEATURE_NAMES
             }
         }))
         .expect("nested layout accepted")
@@ -3636,59 +3744,159 @@ mod tests {
         );
     }
 
-    /// The recording path and the scoring path must tokenize identically. Both
-    /// now read the provider's one bundle tokenizer; this pins that the
-    /// tokenizer-present branch is what they get (and differs from fallback).
+    /// The seam under test is the server's recording path: a configured
+    /// `DeduplicationChecker` runs scoring and then exposes the active
+    /// provider tokenizer through `checker.pair_feature_tokenizer()`. A
+    /// calibration that weights only `unigram_jaccard` proves the recorded
+    /// features correspond to the scoring path, and differ from fallback.
     #[tokio::test]
     async fn recorded_and_scored_pair_features_share_the_bundle_tokenizer() {
         let dir = std::env::temp_dir().join(format!("ns-laya-tokenizer-{}", uuid::Uuid::new_v4()));
+        let calibration = serde_json::json!({
+            "weights": [0.0, 2.0, 0.0, 0.0, 0.0, 0.0],
+            "bias": 0.0,
+            "temperature": 1.0,
+            "feature_schema": LAYA_PAIR_FEATURE_SCHEMA_V1
+        });
+        let manifest = manifest_with_calibration(
+            serde_json::json!({"embedder_id": "laya", "model_version": "v1"}),
+            &calibration,
+        );
+        test_bundle(&dir, manifest, b"stub", Some(calibration));
+        write_wordlevel_tokenizer(&dir);
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let p = std::sync::Arc::new(
+            LayaOnnxProvider::load(&dir, sem, &fixture_anchor(&dir))
+                .expect("bundle with tokenizer loads"),
+        );
+        let new = payload("alpha beta", "fact", None);
+        let cand = payload("alpha gamma", "fact", None);
+        let candidates = vec![result("c1", 0.0, &cand)];
+
+        let mut config = crate::config::DeduplicationConfig::default();
+        config.confidence_threshold = 0.0;
+        let checker = crate::judgment::DeduplicationChecker::new_with_provider(config, p.clone());
+        let verdicts = checker
+            .check_duplicates(&new, &candidates)
+            .await
+            .expect("checker records a verdict for the bundle tokenizer");
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(verdicts[0].existing_memory_id, "c1");
+
+        // This is exactly how the server recording site resolves features:
+        // through the checker's active-provider accessor.
+        let pair_tokenizer = checker.pair_feature_tokenizer();
+        let recorded = compute_pair_features(&new, &candidates[0], pair_tokenizer.as_deref());
+
+        // Scoring path confidence equals sigmoid(2 * recorded.unigram_jaccard),
+        // so its features are the recorded features.
+        let from_recorded_conf = temperature_scaled_sigmoid(2.0 * recorded[1], 1.0);
+        assert!(
+            (verdicts[0].confidence - from_recorded_conf).abs() < 1e-5,
+            "scoring confidence {} must match recorded features {} (conf {})",
+            verdicts[0].confidence,
+            recorded[1],
+            from_recorded_conf
+        );
+        let direct = p
+            .judge_duplicates(&new, &candidates)
+            .await
+            .expect("direct scoring path");
+        assert_eq!(direct.len(), 1);
+        assert!(
+            (direct[0].confidence - verdicts[0].confidence).abs() < 1e-6,
+            "checker and direct scoring paths must agree"
+        );
+
+        // The tokenizer branch maps unknown words to <unk>, so it cannot
+        // coincide with whitespace hashing here.
+        let fallback = compute_pair_features(&new, &candidates[0], None);
+        assert_ne!(
+            recorded[1], fallback[1],
+            "tokenizer-present unigram_jaccard must differ from the fallback"
+        );
+        let fallback_conf = temperature_scaled_sigmoid(2.0 * fallback[1], 1.0);
+        assert!(
+            (verdicts[0].confidence - fallback_conf).abs() > 1e-3,
+            "scoring must not have used the whitespace fallback"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn load_rejects_corrupt_tokenizer_json() {
+        let dir = std::env::temp_dir().join(format!("ns-laya-bad-tok-{}", uuid::Uuid::new_v4()));
         test_bundle(
             &dir,
             serde_json::json!({"embedder_id": "laya", "model_version": "v1"}),
             b"stub",
             None,
         );
-        write_wordlevel_tokenizer(&dir);
-        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-        let p = LayaOnnxProvider::load(&dir, sem, &fixture_anchor(&dir))
-            .expect("bundle with tokenizer loads");
-
-        let tokenizer = p
-            .pair_feature_tokenizer()
-            .expect("bundle tokenizer is exposed to the recorder");
-        let new = payload("alpha beta", "fact", None);
-        let cand = payload("alpha gamma", "fact", None);
-        let cand_result = result("c1", 0.0, &cand);
-
-        // recording path (server) and scoring path (judge_duplicates) both
-        // resolve through this accessor.
-        let recorded = compute_pair_features(&new, &cand_result, Some(tokenizer.as_ref()));
-        let scored =
-            compute_pair_features(&new, &cand_result, p.pair_feature_tokenizer().as_deref());
-        assert_eq!(recorded, scored);
-
-        // The tokenizer branch maps unknown words to <unk>, so it cannot
-        // coincide with whitespace hashing here.
-        let fallback = compute_pair_features(&new, &cand_result, None);
-        assert_ne!(
-            recorded[1], fallback[1],
-            "tokenizer-present unigram_jaccard must differ from the fallback"
+        std::fs::write(dir.join("tokenizer.json"), b"{not a tokenizer").unwrap();
+        let err = LayaOnnxProvider::load(
+            &dir,
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            &fixture_anchor(&dir),
+        )
+        .err()
+        .expect("corrupt tokenizer.json must fail provider load");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("tokenizer.json") && msg.contains("failed to parse"),
+            "error must name the tokenizer parse failure, got {msg}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The schema and its feature-name vector are declared in both the
-    /// judgment and learning modules; if one list is edited the other must
-    /// fail here instead of letting training and scoring drift apart.
+    #[tokio::test]
+    async fn load_rejects_unreadable_tokenizer_json() {
+        let dir = std::env::temp_dir().join(format!("ns-laya-unread-tok-{}", uuid::Uuid::new_v4()));
+        test_bundle(
+            &dir,
+            serde_json::json!({"embedder_id": "laya", "model_version": "v1"}),
+            b"stub",
+            None,
+        );
+        std::fs::create_dir(dir.join("tokenizer.json")).unwrap();
+        let err = LayaOnnxProvider::load(
+            &dir,
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            &fixture_anchor(&dir),
+        )
+        .err()
+        .expect("unreadable tokenizer.json must fail provider load");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("tokenizer.json"),
+            "error must name the unreadable tokenizer, got {msg}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The schema and feature names live in the neutral `crate::laya` contract
+    /// imported by both serving and training; no duplicate declaration exists
+    /// to drift, and the production calibration loader enforces the names.
     #[test]
-    fn pair_feature_schema_matches_the_trainer_declaration() {
+    fn pair_feature_schema_names_come_from_the_neutral_contract() {
         assert_eq!(
             LAYA_PAIR_FEATURE_SCHEMA_V1,
-            crate::learning::trainer::LAYA_PAIR_FEATURE_SCHEMA_V1
+            crate::laya::LAYA_PAIR_FEATURE_SCHEMA_V1
+        );
+        assert_eq!(LAYA_PAIR_FEATURE_SCHEMA_V1, "laya_pair_v1");
+        assert_eq!(
+            LAYA_PAIR_FEATURE_NAMES,
+            crate::laya::LAYA_PAIR_FEATURE_NAMES
         );
         assert_eq!(
             LAYA_PAIR_FEATURE_NAMES,
-            crate::learning::trainer::LAYA_PAIR_FEATURE_NAMES
+            [
+                "vector_similarity",
+                "unigram_jaccard",
+                "char_trigram_jaccard",
+                "token_containment",
+                "length_ratio",
+                "structural_match",
+            ]
         );
     }
 
@@ -3742,7 +3950,7 @@ mod tests {
             std::env::temp_dir().join(format!("ns-laya-judge-legacy-{}", uuid::Uuid::new_v4()));
         // Weight the SECOND slot so a wrong feature order cannot pass: the
         // legacy graph must receive [unigram_jaccard, vector_similarity].
-        let model = crate::learning::trainer::build_legacy_two_feature_onnx([0.0, 1.0], 0.0);
+        let model = crate::laya::build_legacy_two_feature_onnx([0.0, 1.0], 0.0);
         test_bundle(
             &dir,
             serde_json::json!({"embedder_id": "laya", "model_version": "legacy"}),
@@ -3780,10 +3988,7 @@ mod tests {
     async fn judge_duplicates_refuses_an_unsupported_model_width() {
         let dir =
             std::env::temp_dir().join(format!("ns-laya-judge-width-{}", uuid::Uuid::new_v4()));
-        let model = crate::learning::trainer::build_calibrated_linear_onnx(
-            &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            0.0,
-        );
+        let model = crate::laya::build_calibrated_linear_onnx(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0.0);
         test_bundle(
             &dir,
             serde_json::json!({"embedder_id": "laya", "model_version": "width"}),
@@ -3793,7 +3998,7 @@ mod tests {
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let mut p = LayaOnnxProvider::load(&dir, sem, &fixture_anchor(&dir))
             .expect("6-feature bundle loads");
-        let bad_model = crate::learning::trainer::build_linear_onnx(&[1.0, 2.0, 3.0], 0.0);
+        let bad_model = crate::laya::build_linear_onnx(&[1.0, 2.0, 3.0], 0.0);
         let env = crate::embed::shared_ort_environment().unwrap();
         let mut builder = Session::builder(env).unwrap();
         let bad_session = builder.commit_from_memory(&bad_model).unwrap();
@@ -3815,10 +4020,7 @@ mod tests {
     #[tokio::test]
     async fn judge_duplicates_supports_6_feature_onnx_input() {
         let dir = std::env::temp_dir().join(format!("ns-laya-judge-six-{}", uuid::Uuid::new_v4()));
-        let model = crate::learning::trainer::build_calibrated_linear_onnx(
-            &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            0.0,
-        );
+        let model = crate::laya::build_calibrated_linear_onnx(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0.0);
         test_bundle(
             &dir,
             serde_json::json!({"embedder_id": "laya", "model_version": "six"}),
@@ -4220,6 +4422,30 @@ impl LearningRuntimeManager {
                 }
             }
         };
+        let tokenizer_path = runtime.model_cache.join("tokenizer.json");
+        let tokenizer_bytes = match std::fs::read(&tokenizer_path) {
+            Ok(tokenizer_bytes) => Some(tokenizer_bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return LayaReadiness::Degraded {
+                    reason: format!(
+                        "cannot read tokenizer artifact {}: {}",
+                        tokenizer_path.display(),
+                        e
+                    ),
+                }
+            }
+        };
+        if let Some(tokenizer_bytes) = tokenizer_bytes.as_deref() {
+            if let Err(e) = parse_bundle_tokenizer(&tokenizer_path, tokenizer_bytes) {
+                return LayaReadiness::Degraded {
+                    reason: format!(
+                        "tokenizer.json validation failed at {}: {e}",
+                        tokenizer_path.display()
+                    ),
+                };
+            }
+        }
         let model_artifact = runtime.model_cache.join("model.onnx");
         if model_artifact.exists() {
             match std::fs::read(&model_artifact) {
@@ -4231,23 +4457,27 @@ impl LearningRuntimeManager {
                             // trainer can replace it; still degraded until replaced/validated by training flow
                             return LayaReadiness::Degraded {
                                 reason: format!(
-                                    "model.onnx is a compact validation stub and laya-train binary is present but model has not been promoted: {}",
+                                    "model.onnx is a compact validation stub or not loadable as a valid Laya ONNX graph and laya-train binary is present but model has not been promoted: {}",
                                     model_artifact.display()
                                 ),
                             };
                         }
                         return LayaReadiness::Degraded {
-                            reason: "model.onnx is a compact validation stub and laya-train binary is not installed".to_string(),
+                            reason: "model.onnx is a compact validation stub or not loadable as a valid Laya ONNX graph and laya-train binary is not installed".to_string(),
                         };
                     }
                     // Non-stub bytes still prove nothing: readiness must rest
                     // on semantic validity, so actually open the artifact with
-                    // ORT. The probe is cached per artifact content identity: a
-                    // full session load is the cost, not the stat.
+                    // ORT. The probe is cached per artifact+tokenizer content
+                    // identity: a full session load is the cost, not the stat.
                     let identity = {
                         use sha2::{Digest, Sha256};
                         let mut hasher = Sha256::new();
                         hasher.update(&bytes);
+                        if let Some(tokenizer_bytes) = tokenizer_bytes.as_deref() {
+                            hasher.update(b"\0tokenizer:");
+                            hasher.update(tokenizer_bytes);
+                        }
                         hex::encode(hasher.finalize())
                     };
                     let probe_bytes = bytes;
@@ -4463,7 +4693,7 @@ mod ensure_ready_tests {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path().join(".cache").join("laya");
         std::fs::create_dir_all(&cache).unwrap();
-        let model = crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        let model = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
         std::fs::write(cache.join("model.onnx"), model).unwrap();
         let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
         assert_eq!(mgr.ensure_ready().await, Ready);
@@ -4476,7 +4706,7 @@ mod ensure_ready_tests {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path().join(".cache").join("laya");
         std::fs::create_dir_all(&cache).unwrap();
-        let model = crate::learning::trainer::build_linear_onnx(&[1.0, 2.0, 3.0], 0.0);
+        let model = crate::laya::build_linear_onnx(&[1.0, 2.0, 3.0], 0.0);
         std::fs::write(cache.join("model.onnx"), model).unwrap();
         let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
         match mgr.ensure_ready().await {
@@ -4501,7 +4731,7 @@ mod ensure_ready_tests {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path().join(".cache").join("laya");
         std::fs::create_dir_all(&cache).unwrap();
-        let model = crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        let model = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
         let artifact = cache.join("model.onnx");
         std::fs::write(&artifact, model).unwrap();
         let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
@@ -4514,6 +4744,32 @@ mod ensure_ready_tests {
         );
     }
 
+    /// Corrupt tokenizer bytes must surface as Degraded readiness rather than
+    /// letting serving proceed with the whitespace fallback tokenizer.
+    #[tokio::test]
+    async fn learning_runtime_manager_ensure_ready_degrades_on_corrupt_tokenizer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join(".cache").join("laya");
+        std::fs::create_dir_all(&cache).unwrap();
+        let model = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        std::fs::write(cache.join("model.onnx"), model).unwrap();
+        std::fs::write(cache.join("tokenizer.json"), b"{not a tokenizer").unwrap();
+        let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
+        match mgr.ensure_ready().await {
+            Degraded { reason } => {
+                assert!(
+                    reason.contains("tokenizer.json validation failed"),
+                    "reason must name the tokenizer validation failure, got {reason}"
+                );
+                assert!(
+                    reason.contains("failed to parse"),
+                    "reason must carry the tokenizer parse error, got {reason}"
+                );
+            }
+            Ready => panic!("corrupt tokenizer.json must never report Ready"),
+        }
+    }
+
     /// A failed probe is a transient verdict, never cached: the next readiness
     /// check must try again rather than believe the old failure forever.
     #[tokio::test]
@@ -4522,7 +4778,10 @@ mod ensure_ready_tests {
         let cache = tmp.path().join(".cache").join("laya");
         std::fs::create_dir_all(&cache).unwrap();
         let artifact = cache.join("model.onnx");
-        std::fs::write(&artifact, vec![0xABu8; 512]).unwrap();
+        // Structurally valid graph so it reaches the ORT probe, but its width
+        // is unsupported and the probe fails every time.
+        let model = crate::laya::build_linear_onnx(&[1.0, 2.0, 3.0], 0.0);
+        std::fs::write(&artifact, model).unwrap();
         let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
         assert!(matches!(mgr.ensure_ready().await, Degraded { .. }));
         assert!(matches!(mgr.ensure_ready().await, Degraded { .. }));
@@ -4591,15 +4850,21 @@ mod ensure_ready_tests {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path().join(".cache").join("laya");
         std::fs::create_dir_all(&cache).unwrap();
-        let model = crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        let model = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
         let artifact = cache.join("model.onnx");
         std::fs::write(&artifact, model).unwrap();
         let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
         assert_eq!(mgr.ensure_ready().await, Ready);
-        std::fs::write(&artifact, vec![0xABu8; 512]).unwrap();
+        let replaced = crate::laya::build_linear_onnx(&[1.0, 2.0, 3.0], 0.0);
+        std::fs::write(&artifact, replaced).unwrap();
         assert!(
             matches!(mgr.ensure_ready().await, Degraded { .. }),
             "a replaced artifact must be probed again, not served from cache"
+        );
+        assert_eq!(
+            ensure_ready_probe_count(&artifact),
+            2,
+            "the replacement must have run a fresh ORT probe"
         );
     }
 
@@ -4628,7 +4893,7 @@ mod ensure_ready_tests {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path().join(".cache").join("laya");
         std::fs::create_dir_all(&cache).unwrap();
-        let model = crate::learning::trainer::build_linear_onnx(&[1.0, 2.0, 3.0], 0.0);
+        let model = crate::laya::build_linear_onnx(&[1.0, 2.0, 3.0], 0.0);
         std::fs::write(cache.join("model.onnx"), model).unwrap();
         let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
         match mgr.ensure_ready().await {
@@ -5014,7 +5279,7 @@ mod ensure_ready_tests {
     fn anchored_policy_metadata_cannot_flip_may_block() {
         let dir =
             std::env::temp_dir().join(format!("ns-laya-anchor-block-{}", uuid::Uuid::new_v4()));
-        let model = crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        let model = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
         let anchor = LayaTrustAnchor {
             model_sha256: sha256_hex(&model),
             calibration_sha256: None,

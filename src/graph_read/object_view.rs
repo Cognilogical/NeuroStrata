@@ -292,10 +292,11 @@ pub async fn hydrate_object_view(
     let max_bytes = req.max_bytes.unwrap_or(DEFAULT_MAX_BYTES).max(512);
 
     // 1. Collect active rows & edges (scenario-aware when scenario_id is provided).
-    let (active_rows, active_edges): (
+    type ActiveRowsAndEdges = (
         Vec<(String, MemoryPayload)>,
         Vec<(String, String, String, Option<crate::rdf::EdgeProvenance>)>,
-    ) = if let Some(scen_id) = req
+    );
+    let (active_rows, active_edges): ActiveRowsAndEdges = if let Some(scen_id) = req
         .scenario_id
         .as_deref()
         .map(str::trim)
@@ -338,9 +339,10 @@ pub async fn hydrate_object_view(
                 let tid = extract_twin_id(rid, pl);
                 if tid == query_id {
                     let ver = extract_twin_version(pl);
-                    if best_twin.as_ref().map_or(true, |(bv, brid, _)| {
-                        (ver, rid.as_str()) > (*bv, brid.as_str())
-                    }) {
+                    if best_twin
+                        .as_ref()
+                        .is_none_or(|(bv, brid, _)| (ver, rid.as_str()) > (*bv, brid.as_str()))
+                    {
                         best_twin = Some((ver, rid.clone(), pl.clone()));
                     }
                 }
@@ -369,7 +371,7 @@ pub async fn hydrate_object_view(
                                 .unwrap_or(0);
                             if best_concept_or_thesis
                                 .as_ref()
-                                .map_or(true, |(bv, bvf, brid, _)| {
+                                .is_none_or(|(bv, bvf, brid, _)| {
                                     (ver, vf, rid.as_str()) > (*bv, *bvf, brid.as_str())
                                 })
                             {
@@ -390,7 +392,7 @@ pub async fn hydrate_object_view(
                         .unwrap_or(0);
                     if best_concept_or_thesis
                         .as_ref()
-                        .map_or(true, |(bv, bvf, brid, _)| {
+                        .is_none_or(|(bv, bvf, brid, _)| {
                             (ver, vf, rid.as_str()) > (*bv, *bvf, brid.as_str())
                         })
                     {
@@ -1140,7 +1142,7 @@ fn find_matching_target_param<'a>(
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map_or(true, |expected| payload.memory_type == expected);
+                    .is_none_or(|expected| payload.memory_type == expected);
                 if mt_ok && matches_schema_filter(spec.target_schema_id.as_deref()) {
                     return Some((param_name.clone(), spec));
                 }
@@ -1175,7 +1177,7 @@ mod tests {
     #[tokio::test]
     async fn object_view_hydrates_twin_reducers_interfaces_links_metrics_and_actions_with_rebac() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::new(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
         let ns = "obj-view-test";
         store.init(ns).await.expect("init");
@@ -1416,6 +1418,7 @@ mod tests {
             &store,
             ns,
             &ActionSecurityContext {
+                session_id: None,
                 authenticated_principal: "admin".to_string(),
                 requested_principal: Some("alice".to_string()),
             },
@@ -1492,12 +1495,13 @@ mod tests {
         use crate::rdf::taxonomy::{execute_taxonomy, TaxonomyRequest};
 
         let tmp = tempfile::tempdir().expect("tempdir");
-        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let store = LadybugStore::new(tmp.path().join("db"), 4).expect("store");
         let embedder = DummyEmbedder(4);
         let ns = "obj-view-tax-test";
         store.init(ns).await.expect("init");
 
         let sec = ActionSecurityContext {
+            session_id: None,
             authenticated_principal: "alice".to_string(),
             requested_principal: Some("alice".to_string()),
         };
