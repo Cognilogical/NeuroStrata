@@ -1,6 +1,5 @@
 [workspace]
 members = ["crates/neurostrata-wasm", "crates/ontobug"]
-exclude = ["src-tauri"]
 
 [package]
 name = "neurostrata-mcp"
@@ -236,12 +235,6 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
-
-# Dependency-advisory eval contract: offline lockfile assertions for the
-# pinned desktop and web-ui dependency graphs (#426–#429).
-[[test]]
-name = "dependency_integrity"
-path = "tests/dependency_integrity.rs"
 
 # Tracked-upgrade eval contract: offline drift gate for the four deferred or
 # already-landed upgrade decisions recorded under #339.

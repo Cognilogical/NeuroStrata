@@ -355,11 +355,11 @@ test('witness runs node command from typed fields', () => {
   const ledger = baseLedger()
   ledger.capabilities[0].witness = {
     runner: 'node-test',
-    target: 'web-ui',
+    target: 'plugins/core',
     test: 'cap fixture'
   }
   ledger.capabilities[0].persistence = null
-  fs.mkdirSync(path.join(repo.dir, 'web-ui'), { recursive: true })
+  fs.mkdirSync(path.join(repo.dir, 'plugins/core'), { recursive: true })
   writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)
   repo.runGit('add', '.')
   repo.runGit('commit', '-m', 'node')
@@ -385,7 +385,7 @@ test('witness runs node command from typed fields', () => {
   const logged = fs.readFileSync(log, 'utf8')
   assert.match(
     logged,
-    /--prefix web-ui test -- --test-name-pattern cap fixture/
+    /--prefix plugins\/core test -- --test-name-pattern cap fixture/
   )
 })
 

@@ -54,7 +54,6 @@ Formatting and lint enforcement is staged and non-destructive: the pre-commit ho
 ### Setup
 
 - Install root Node dependencies: `npm ci`
-- Install web-UI Node dependencies: `npm --prefix web-ui ci`
 - Install Rust components: `rustup component add rustfmt clippy`
 - Install ShellCheck for `scripts/*.sh` validation (platform package manager or from https://www.shellcheck.net)
 - Install the hook into `.git/hooks/pre-commit`: `bash scripts/install-hooks.sh`
@@ -63,7 +62,7 @@ Formatting and lint enforcement is staged and non-destructive: the pre-commit ho
 
 - Rust staged files: `rustfmt --edition <crate edition> --config skip_children=true --check`; Clippy with staged-file diagnostics filtered by `scripts/clippy-staged-diagnostics.mjs`.
 - Shell staged files: `bash -n` and `shellcheck`.
-- JS/TS staged files: Prettier via local `node_modules/.bin/prettier` (and web-ui ESLint via `web-ui/node_modules/.bin/eslint`).
+- JS/TS staged files: Prettier via local `node_modules/.bin/prettier`.
 - Full runner: `scripts/check-staged-quality.sh`; all checks use local, repo-locked tools. The hook is fail-closed: if a required tool is absent, the gate reports what is missing and exits nonzero.
 
 ### Repair workflow
@@ -76,7 +75,7 @@ npm run fix:staged
 ```
 
 The opt-in fixer materializes the full staged index in a temporary checkout,
-runs rustfmt, Clippy `--fix`, Prettier `--write`, and web-ui ESLint `--fix`,
+runs rustfmt, Clippy `--fix`, and Prettier `--write`,
 then copies back and restages only paths you already staged. It reruns the
 read-only quality gate afterward. Non-auto-fixable diagnostics leave the
 applied fixes staged and exit nonzero (`neurostrata-f5bz`); repair them manually,
@@ -92,8 +91,7 @@ imported from the temporary checkout. The command does not install dependencies.
 For manual diagnosis, use the same local tools as the gate:
 
 - `bash -n scripts/*.sh` and `shellcheck scripts/*.sh`
-- `./node_modules/.bin/prettier --check <paths>` and
-  `./node_modules/.bin/eslint <paths>`
+- `./node_modules/.bin/prettier --check <paths>`
 - `rustfmt --edition <crate edition> --config skip_children=true --check <paths>`
 - `node scripts/clippy-staged-diagnostics.mjs --root "$PWD" --staged src/task/mod.rs`
 

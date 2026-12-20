@@ -47,7 +47,7 @@ TOOL_PATTERN='neurostrata_[a-z0-9_]+'
 ROUTE_PATTERN='(POST|GET) /[a-z0-9][a-z0-9/_-]*'
 CLI_PATTERN='neurostrata-mcp [a-z][a-z0-9-]*'
 # A token names a tree path only when it starts with one of these prefixes.
-PATH_DIR_PATTERN='^(src|proofs|docs|tests|scripts|plugins|eval|web-ui|src-tauri|\.github)/'
+PATH_DIR_PATTERN='^(src|proofs|docs|tests|scripts|plugins|eval|\.github)/'
 # Root-level manifests the narrative may name; each is checked at the root.
 ROOT_MANIFESTS='Cargo.toml Cargo.lock'
 
