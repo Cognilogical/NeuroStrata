@@ -81,7 +81,9 @@ def evaluateClaim (status : Status) (relation : HolderRelation) (state : ClaimSt
 /-- Whether a caller may change the task's status or complete it: only the
 holder's session while its claim object is live. A sessionless caller may not
 bypass a live claim held by another session; a legacy claim (no claim object),
-an unheld row and a claim that is not live keep main's rule.
+an unheld row and a claim that is not live keep main's rule. The caller's
+session is not an input: the adapter resolves it into `relation` (no session
+against a holder is `.other`).
 
 The status→state mapping (a row with a claim object uses the claim's liveness
 whatever its status; an unclaimed row uses main's rule: `in_progress` the
@@ -90,7 +92,7 @@ task's last update, every other status `Stale`) lives in Rust
 an input, so the Lean parity surface verifies the holder rule but not that
 mapping. -/
 @[simp]
-def mayChangeStatus (_callerHasSession : Bool) (hasClaimObject : Bool)
+def mayChangeStatus (hasClaimObject : Bool)
     (relation : HolderRelation) (state : ClaimState) : Bool :=
   !hasClaimObject || relation != .other || state != .live
 
@@ -208,23 +210,23 @@ theorem revive_only_for_holder_session :
 /-- A sessionless caller may not bypass a live claim held by another session
 (#672 F2). -/
 theorem no_session_cannot_bypass_live_holder :
-    mayChangeStatus false true .other .live = false := by
+    mayChangeStatus true .other .live = false := by
   rfl
 
 /-- For a live claim held by another session, a caller passes only when there
 is no claim object (legacy row). Session is no longer a bypass. -/
 theorem live_holder_other_session_needs_no_claim_object :
-    ∀ (callerHasSession hasClaimObject : Bool),
-      mayChangeStatus callerHasSession hasClaimObject .other .live = true ↔
+    ∀ (hasClaimObject : Bool),
+      mayChangeStatus hasClaimObject .other .live = true ↔
         !hasClaimObject := by
-  intro callerHasSession hasClaimObject
-  cases callerHasSession <;> cases hasClaimObject <;> simp
+  intro hasClaimObject
+  cases hasClaimObject <;> simp
 
 /-- On a live claim object, a caller with a session changes the status only
 when it is the holder's session (or the row has no holder). -/
 theorem only_holder_session_changes_a_live_claimed_status :
     ∀ (relation : HolderRelation),
-      mayChangeStatus true true relation .live = true ↔ relation ≠ .other := by
+      mayChangeStatus true relation .live = true ↔ relation ≠ .other := by
   intro relation
   cases relation <;> simp
 
