@@ -3931,7 +3931,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ns-laya-tok-auth-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         write_wordlevel_tokenizer(&dir);
-        let tok = Tokenizer::from_bytes(&std::fs::read(dir.join("tokenizer.json")).unwrap())
+        let tok = Tokenizer::from_bytes(std::fs::read(dir.join("tokenizer.json")).unwrap())
             .expect("fixture tokenizer parses");
         let set = unigram_token_set("alpha beta", Some(&tok));
         assert!(
@@ -3961,7 +3961,7 @@ mod tests {
             // No [UNK] in the vocabulary: encoding any word errors.
             "model": {"type": "WordLevel", "vocab": {}, "unk_token": "<unk>"}
         });
-        let tok = Tokenizer::from_bytes(&serde_json::to_vec(&tok_json).unwrap())
+        let tok = Tokenizer::from_bytes(serde_json::to_vec(&tok_json).unwrap())
             .expect("fixture tokenizer parses");
         assert!(
             tok.encode("alpha", false).is_err(),
@@ -4054,7 +4054,7 @@ mod tests {
             "decoder": null,
             "model": {"type": "WordLevel", "vocab": {"!!!": 0}, "unk_token": "!!!"}
         });
-        let tok = Tokenizer::from_bytes(&serde_json::to_vec(&tok_json).unwrap())
+        let tok = Tokenizer::from_bytes(serde_json::to_vec(&tok_json).unwrap())
             .expect("fixture tokenizer parses");
         let enc = tok.encode("hello", false).expect("fixture encodes");
         assert_eq!(enc.get_tokens(), ["!!!"]);
