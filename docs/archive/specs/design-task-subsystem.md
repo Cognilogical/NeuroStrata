@@ -621,8 +621,10 @@ and the parity rows prove the holder rule only, while the status→state forcing
 lives in `task::claim::refuse_non_holder` outside the verified surface). The
 refusal names the holder,
 when it was last seen, and both ways forward. Notes and other field changes
-stay open to every session. A caller with no session id, a legacy claim and a
-claim that is not live are not checked, as before. This finishes R04 of the
+stay open to every session. A legacy claim (no claim object) and a claim that
+is not live are not checked. A caller with no session id is not exempt: the
+adapter resolves no session against a holder to the `Other` relation, so the
+kernel refuses it while the claim is live. This finishes R04 of the
 2026-10-24 deep-dive verdict.
 
 **How a claim ends.** Release ends it `released`. Completion ends it

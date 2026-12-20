@@ -2275,8 +2275,10 @@ const RELATED_RULINGS_SKEW_SECS: i64 = 300;
 
 /// Whether a principal is one of the trusted administrative identities. One
 /// predicate so the gates that exempt admin/owner cannot drift apart (#746).
+/// Exact match: callers trim where the request boundary is, so whitespace is
+/// never part of an identity here.
 pub(crate) fn is_admin_or_owner(principal: &str) -> bool {
-    matches!(principal.trim(), "admin" | "owner")
+    matches!(principal, "admin" | "owner")
 }
 
 /// The ids a task row names as its container (`contained_by`, one id or a list).
@@ -40086,13 +40088,24 @@ exit 0
     }
 
     /// #746 J-P2-5: the shared admin/owner predicate is exact: no other
-    /// string is privileged, and surrounding whitespace is not an identity.
+    /// string is privileged, and surrounding whitespace is not an identity
+    /// (each caller trims at the request boundary before asking).
     #[test]
     fn admin_or_owner_predicate_matches_only_the_trusted_identities() {
-        for p in ["admin", "owner", " admin ", "owner\n"] {
+        for p in ["admin", "owner"] {
             assert!(is_admin_or_owner(p), "{p:?}");
         }
-        for p in ["", "anonymous", "Admin", "administrator", "owner2", "ses-1"] {
+        for p in [
+            "",
+            "anonymous",
+            "Admin",
+            "administrator",
+            "owner2",
+            "ses-1",
+            " admin ",
+            "owner\n",
+            "\tadmin",
+        ] {
             assert!(!is_admin_or_owner(p), "{p:?}");
         }
     }
