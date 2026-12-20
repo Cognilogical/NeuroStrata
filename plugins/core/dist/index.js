@@ -7516,9 +7516,15 @@ function trackNativeTaskToolCall(toolName, payloadArgs, outerInput, worktreeHint
         cachedTaskInjection.clear();
         // The memories a pending touch would re-deliver may be gone: start over
         // for the mutating session only. Another session's pending touches belong
-        // to its own context and must survive this reset (F0465).
-        if (resetSessionId)
-            clearPendingPrefetchForSession(resetSessionId);
+        // to its own context and must survive this reset (F0465). Pending touches
+        // are keyed by the caller's top-level session (handleHookEvent prefetches
+        // under callerSession), so a child session's mutation must clear its
+        // parent's entries, not the child-keyed ones none exist under.
+        const prefetchSessionId = resetSessionId
+            ? callerSession(resetSessionId).sessionId
+            : null;
+        if (prefetchSessionId)
+            clearPendingPrefetchForSession(prefetchSessionId);
         else
             clearPendingPrefetch();
         return;

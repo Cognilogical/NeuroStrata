@@ -2510,6 +2510,32 @@ describe('file touch through context_plan', () => {
     }
   })
 
+  it('a child session memory mutation clears the parent pending touches', async () => {
+    const { server } = await touchDaemon({ ledger: new Map() })
+    try {
+      recordSessionParent('ses-child', 'ses-parent')
+      await prefetchMemoriesForFiles('pref-ns', ['src/parent.ts'], {
+        sessionId: 'ses-parent'
+      })
+      assert.equal(pendingPrefetchCountForTesting(), 1)
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'neurostrata_add_memory',
+        session_id: 'ses-child',
+        tool_input: { namespace: 'pref-ns', content: 'a fact' }
+      })
+      assert.equal(
+        pendingPrefetchCountForTesting(),
+        0,
+        "the child's mutation clears the parent-keyed pending entry"
+      )
+      assert.equal(pendingPrefetchCountForSessionForTesting('ses-parent'), 0)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('bounds the pending pool per session, never evicting another session', async () => {
     const { server, counters } = await touchDaemon({ ledger: new Map() })
     try {
