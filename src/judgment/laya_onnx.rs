@@ -21,6 +21,35 @@ use crate::traits::{MemoryPayload, SearchResult};
 pub const MAX_CALIBRATION_ABS: f32 = 1_000.0;
 /// Maximum allowed calibration temperature (must also be finite and > 0).
 pub const MAX_CALIBRATION_TEMPERATURE: f32 = 100.0;
+/// Maximum artifact sizes (fail closed on oversized reads/field accumulation).
+pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+pub const MAX_CALIBRATION_BYTES: u64 = 1024 * 1024;
+pub const MAX_TOKENIZER_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_MODEL_BYTES: u64 = 512 * 1024 * 1024;
+
+fn read_capped(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| anyhow!("Cannot read {label} at {}: {e}", path.display()))?;
+    if meta.len() > max_bytes {
+        return Err(anyhow!(
+            "{label} at {} exceeds size cap ({} > {} bytes)",
+            path.display(),
+            meta.len(),
+            max_bytes
+        ));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| anyhow!("Cannot read {label} at {}: {e}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(anyhow!(
+            "{label} at {} exceeds size cap after read ({} > {} bytes)",
+            path.display(),
+            bytes.len(),
+            max_bytes
+        ));
+    }
+    Ok(bytes)
+}
 /// Compiled-in SHA-256 of the shipped `artifacts/laya-bundle/model.onnx`.
 /// Loads of the default shipped bundle trust this anchor instead of any
 /// declaration inside the bundle.
@@ -374,8 +403,9 @@ fn parse_calibration(bytes: &[u8]) -> Result<CalibrationLoad> {
             "calibration.json bias out of range (finite, abs <= {MAX_CALIBRATION_ABS} required)"
         ));
     }
-    // Absence means the documented default; presence with the wrong type or
-    // out-of-range value is refused (fail closed, no silent repair).
+    // Absence means the documented default for temperature only; presence with
+    // the wrong type or out-of-range value is refused (fail closed, no silent
+    // repair). feature_schema and feature_names are mandatory contract fields.
     let (temperature, temperature_explicit) = match temp_v {
         None => (default_temperature(), false),
         Some(x) => {
@@ -392,7 +422,11 @@ fn parse_calibration(bytes: &[u8]) -> Result<CalibrationLoad> {
         }
     };
     let feature_schema = match schema_v {
-        None => default_feature_schema_v1(),
+        None => {
+            return Err(anyhow!(
+                "calibration.json missing feature_schema (expected {LAYA_PAIR_FEATURE_SCHEMA_V1})"
+            ))
+        }
         Some(x) => x
             .as_str()
             .ok_or_else(|| anyhow!("calibration.json feature_schema is not a string"))?
@@ -403,25 +437,24 @@ fn parse_calibration(bytes: &[u8]) -> Result<CalibrationLoad> {
             "calibration.json feature_schema must be {LAYA_PAIR_FEATURE_SCHEMA_V1}"
         ));
     }
-    if let Some(names) = names_v {
-        let array = names
-            .as_array()
-            .ok_or_else(|| anyhow!("calibration.json feature_names must be an array of strings"))?;
-        let declared: Vec<&str> = array
-            .iter()
-            .map(|name| {
-                name.as_str().ok_or_else(|| {
-                    anyhow!("calibration.json feature_names must be an array of strings")
-                })
+    let names = names_v.ok_or_else(|| anyhow!("calibration.json missing feature_names"))?;
+    let array = names
+        .as_array()
+        .ok_or_else(|| anyhow!("calibration.json feature_names must be an array of strings"))?;
+    let declared: Vec<&str> = array
+        .iter()
+        .map(|name| {
+            name.as_str().ok_or_else(|| {
+                anyhow!("calibration.json feature_names must be an array of strings")
             })
-            .collect::<Result<Vec<_>>>()?;
-        if declared.as_slice() != crate::laya::LAYA_PAIR_FEATURE_NAMES.as_slice() {
-            return Err(anyhow!(
-                "calibration.json feature_names must match {:?}, got {:?}",
-                crate::laya::LAYA_PAIR_FEATURE_NAMES,
-                declared
-            ));
-        }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if declared.as_slice() != crate::laya::LAYA_PAIR_FEATURE_NAMES.as_slice() {
+        return Err(anyhow!(
+            "calibration.json feature_names must match {:?}, got {:?}",
+            crate::laya::LAYA_PAIR_FEATURE_NAMES,
+            declared
+        ));
     }
     Ok(CalibrationLoad {
         cal: LinearCalibration {
@@ -442,16 +475,64 @@ fn parse_bundle_tokenizer(path: &Path, bytes: &[u8]) -> Result<Arc<Tokenizer>> {
         .map_err(|e| anyhow!("tokenizer.json at {} failed to parse: {e}", path.display()))
 }
 
-/// The tokenizer a bundle supplies for pair-feature computation, when present.
+/// Outcome of reading a bundle's `tokenizer.json`.
+///
+/// A real tokenizer is authoritative for feature extraction. The built-in
+/// minimal whitespace tokenizer is a present, valid contract artifact but is
+/// intentionally degenerate as a WordLevel encoder (only `<unk>`), so it maps
+/// to the whitespace tokenization path to keep ordinary words distinguishable.
+#[derive(Clone)]
+enum BundleTokenizerLoad {
+    /// No `tokenizer.json` present (only allowed for the shipped stub bundle).
+    Absent,
+    /// The exact built-in minimal whitespace tokenizer: present and valid, but
+    /// feature extraction must use the whitespace path.
+    BuiltinWhitespace,
+    /// A real supplied tokenizer; authoritative over whitespace.
+    Real(Arc<Tokenizer>),
+}
+
+impl BundleTokenizerLoad {
+    fn tokenizer(&self) -> Option<Arc<Tokenizer>> {
+        match self {
+            Self::Real(tok) => Some(Arc::clone(tok)),
+            Self::Absent | Self::BuiltinWhitespace => None,
+        }
+    }
+
+    fn is_absent(&self) -> bool {
+        matches!(self, Self::Absent)
+    }
+}
+
+/// The tokenizer a bundle supplies for pair-feature computation.
 /// One loader feeds both scoring (`judge_duplicates`) and recording (the
 /// server's pair-feature capture through `JudgmentProvider`), so the two paths
-/// cannot disagree about how content is tokenized. A present but unreadable or
-/// corrupt file is an error, never an implicit whitespace fallback.
-fn load_bundle_tokenizer(root: &Path) -> Result<Option<Arc<Tokenizer>>> {
+/// cannot disagree about how content is tokenized. A present-but-unreadable,
+/// oversized, or corrupt file is an error (fail closed) — never an implicit
+/// whitespace fallback that would silently change feature extraction. An absent
+/// file is `Absent`: the shipped stub bundle predates the tokenizer and never
+/// gates, while `load` still refuses a missing tokenizer for a non-stub bundle.
+/// The built-in minimal whitespace tokenizer is recognized and mapped to the
+/// whitespace path so its degenerate `<unk>` vocabulary cannot collapse features.
+fn load_bundle_tokenizer(root: &Path) -> Result<BundleTokenizerLoad> {
     let path = root.join("tokenizer.json");
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    let bytes = match std::fs::metadata(&path) {
+        Ok(meta) => {
+            if meta.len() > MAX_TOKENIZER_BYTES {
+                return Err(anyhow!(
+                    "tokenizer.json at {} exceeds size cap ({} > {} bytes)",
+                    path.display(),
+                    meta.len(),
+                    MAX_TOKENIZER_BYTES
+                ));
+            }
+            std::fs::read(&path)
+                .map_err(|e| anyhow!("Cannot read tokenizer.json at {}: {e}", path.display()))?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BundleTokenizerLoad::Absent)
+        }
         Err(e) => {
             return Err(anyhow!(
                 "Cannot read tokenizer.json at {}: {e}",
@@ -459,7 +540,19 @@ fn load_bundle_tokenizer(root: &Path) -> Result<Option<Arc<Tokenizer>>> {
             ))
         }
     };
-    parse_bundle_tokenizer(&path, &bytes).map(Some)
+    // Parse first so a corrupt present file is always a hard error, even if it
+    // somehow resembled the minimal shape.
+    let parsed = parse_bundle_tokenizer(&path, &bytes)?;
+    let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+        anyhow!(
+            "tokenizer.json at {} is not valid JSON: {e}",
+            path.display()
+        )
+    })?;
+    if crate::laya::is_minimal_whitespace_tokenizer_json(&json) {
+        return Ok(BundleTokenizerLoad::BuiltinWhitespace);
+    }
+    Ok(BundleTokenizerLoad::Real(parsed))
 }
 
 /// Resolve the ONE identity a bundle manifest declares. Candidate identity
@@ -512,7 +605,8 @@ struct SwapJournal {
 /// `spawn_blocking` to avoid blocking the async runtime.
 pub struct LayaOnnxProvider {
     /// Bundle tokenizer, shared by scoring (`judge_duplicates`) and the
-    /// server's pair-feature recording so both agree on tokenization.
+    /// server's pair-feature recording so both agree on tokenization. `None`
+    /// only for the shipped stub bundle, which carries no tokenizer.
     tokenizer: Option<Arc<Tokenizer>>,
     /// ONNX Runtime inference semaphore, bounding concurrent CPU inference.
     inference_semaphore: Arc<Semaphore>,
@@ -562,7 +656,12 @@ impl LayaOnnxProvider {
             tracing::warn!(?e, "could not recover interrupted Laya bundle swap");
         }
         let canonical = std::fs::canonicalize(bundle_dir)?;
-        let tokenizer = load_bundle_tokenizer(&canonical)?;
+        // Present-file errors (unreadable, oversized, corrupt) fail closed here;
+        // absence is judged below once the bundle is known to be stub or real.
+        // The built-in minimal whitespace tokenizer is present+valid but maps to
+        // the whitespace path so its degenerate `<unk>`-only vocab cannot collapse
+        // unigram features.
+        let tokenizer_load = load_bundle_tokenizer(&canonical)?;
         let manifest_path = canonical.join("manifest.json");
         if !manifest_path.exists() {
             return Err(anyhow!("Bundle missing manifest.json"));
@@ -572,8 +671,9 @@ impl LayaOnnxProvider {
             return Err(anyhow!("Bundle missing model.onnx"));
         }
         // Read manifest to validate embedder identity and extract version/temperature/tier
-        let manifest_text = std::fs::read_to_string(&manifest_path)
-            .map_err(|e| anyhow!(format!("Cannot read manifest: {e}")))?;
+        let manifest_bytes = read_capped(&manifest_path, MAX_MANIFEST_BYTES, "manifest.json")?;
+        let manifest_text = String::from_utf8(manifest_bytes)
+            .map_err(|e| anyhow!("Manifest at {} is not UTF-8: {e}", manifest_path.display()))?;
         let manifest: serde_json::Value = serde_json::from_str(&manifest_text)
             .map_err(|e| anyhow!(format!("Bad manifest JSON: {e}")))?;
 
@@ -618,8 +718,7 @@ impl LayaOnnxProvider {
 
         // Read model bytes once: SHA-256 verification against the external
         // anchor and stub detection both judge the same artifact.
-        let model_bytes =
-            std::fs::read(&model_path).map_err(|e| anyhow!(format!("Cannot read model: {e}")))?;
+        let model_bytes = read_capped(&model_path, MAX_MODEL_BYTES, "model.onnx")?;
         let actual_model_sha = {
             use sha2::{Digest, Sha256};
             hex::encode(Sha256::digest(&model_bytes))
@@ -656,8 +755,21 @@ impl LayaOnnxProvider {
         // declare calibration_sha256 and match, and the external anchor must
         // pin the calibration bytes (fail closed).
         let calibration_path = canonical.join("calibration.json");
-        let calibration_bytes = match std::fs::read(&calibration_path) {
-            Ok(b) => Some(b),
+        let calibration_bytes = match std::fs::metadata(&calibration_path) {
+            Ok(meta) => {
+                if meta.len() > MAX_CALIBRATION_BYTES {
+                    return Err(anyhow!(
+                        "calibration.json at {} exceeds size cap ({} > {} bytes)",
+                        calibration_path.display(),
+                        meta.len(),
+                        MAX_CALIBRATION_BYTES
+                    ));
+                }
+                Some(
+                    std::fs::read(&calibration_path)
+                        .map_err(|e| anyhow!("Cannot read calibration.json: {e}"))?,
+                )
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(anyhow!("Cannot read calibration.json: {e}")),
         };
@@ -679,6 +791,18 @@ impl LayaOnnxProvider {
         let stub_manifest = is_stub_manifest(&manifest);
         let stub_bytes = is_stub_onnx_bytes(&model_bytes);
         let is_stub_model = stub_manifest || stub_bytes;
+        // A stub bundle may omit tokenizer.json (the shipped artifact is a
+        // structural stub that never gates). A real bundle must carry one:
+        // feature extraction would otherwise silently downgrade to whitespace.
+        // The built-in minimal whitespace tokenizer counts as present (its file
+        // was read and validated) but is not a real encoder.
+        if tokenizer_load.is_absent() && !is_stub_model {
+            return Err(anyhow!(
+                "Bundle missing tokenizer.json at {}",
+                canonical.join("tokenizer.json").display()
+            ));
+        }
+        let tokenizer = tokenizer_load.tokenizer();
         let calibration_load = load_calibration_from_bytes(calibration_bytes.as_deref())?;
         let (mut calibration, calibration_temperature_explicit) = match calibration_load {
             Some(load) => (Some(load.cal), load.temperature_explicit),
@@ -1794,21 +1918,23 @@ fn unigram_token_set(
 ) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
     if let Some(tok) = tokenizer {
-        if let Ok(enc) = tok.encode(content, false) {
-            for t in enc.get_tokens() {
-                let n = normalize_token(
-                    t.trim_start_matches("##")
-                        .trim_start_matches('Ġ')
-                        .trim_start_matches('▁'),
-                );
-                if !n.is_empty() {
-                    out.insert(n);
-                }
-            }
-            if !out.is_empty() {
-                return out;
+        // A supplied bundle tokenizer is the sole tokenization authority: a
+        // failed or empty encoding yields no tokens, never a whitespace
+        // fallback that would disagree with the recorded feature vector.
+        let Ok(enc) = tok.encode(content, false) else {
+            return out;
+        };
+        for t in enc.get_tokens() {
+            let n = normalize_token(
+                t.trim_start_matches("##")
+                    .trim_start_matches('Ġ')
+                    .trim_start_matches('▁'),
+            );
+            if !n.is_empty() {
+                out.insert(n);
             }
         }
+        return out;
     }
     for w in content.split_whitespace() {
         let n = normalize_token(w);
@@ -1933,6 +2059,17 @@ mod tests {
     use super::*;
     use crate::laya::{builtin_onnx_model_bytes, LAYA_PAIR_FEATURE_NAMES};
 
+    /// Write the explicit whitespace tokenizer a bundle must carry now that
+    /// `load()` fails closed on an absent tokenizer.json.
+    fn write_minimal_tokenizer(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            serde_json::to_vec(&crate::laya::minimal_whitespace_tokenizer_json()).unwrap(),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn laya_logit_extraction_computes_different_confidences_for_different_slices() {
         let conf = |slice: &[f32]| {
@@ -2007,6 +2144,7 @@ mod tests {
             let dir = std::env::temp_dir().join("ns-laya-health-check");
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
+            write_minimal_tokenizer(&dir);
             let manifest = serde_json::json!({"embedder_id": "laya", "model_version": "v1"});
             std::fs::write(
                 dir.join("manifest.json"),
@@ -2030,6 +2168,7 @@ mod tests {
             let dir = std::env::temp_dir().join("ns-laya-ready");
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
+            write_minimal_tokenizer(&dir);
             let manifest = serde_json::json!({"embedder_id": "laya", "model_version": "v1"});
             std::fs::write(
                 dir.join("manifest.json"),
@@ -2088,6 +2227,11 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("model.onnx"), b"fake").unwrap();
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            serde_json::to_vec(&crate::laya::minimal_whitespace_tokenizer_json()).unwrap(),
+        )
+        .unwrap();
         let p = LayaOnnxProvider::load(&dir, sem, &fixture_anchor(&dir))
             .expect("bundle with declared bundle_version loads");
         assert_eq!(
@@ -2104,6 +2248,7 @@ mod tests {
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let dir = std::env::temp_dir().join(format!("ns-laya-width3-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
+        write_minimal_tokenizer(&dir);
         let manifest = serde_json::json!({"embedder_id": "laya", "model_version": "v-width3"});
         std::fs::write(
             dir.join("manifest.json"),
@@ -2134,6 +2279,7 @@ mod tests {
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let dir = std::env::temp_dir().join(format!("ns-laya-promoted-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
+        write_minimal_tokenizer(&dir);
         // Promotion records `model_version` as active; a different declared
         // bundle_version must not leave the promoted bundle shadow-only.
         let model = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
@@ -2182,6 +2328,7 @@ mod tests {
     fn fetch_validation_accepts_versioned_bundle() {
         let dir = std::env::temp_dir().join(format!("ns-laya-fetch-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
+        write_minimal_tokenizer(&dir);
         std::fs::write(
             dir.join("model.onnx"),
             crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0),
@@ -2203,6 +2350,7 @@ mod tests {
         // restored must be. This pins the fetchable set to the loadable set.
         let dir = std::env::temp_dir().join(format!("ns-laya-fetch-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
+        write_minimal_tokenizer(&dir);
         std::fs::write(
             dir.join("model.onnx"),
             crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0),
@@ -2234,6 +2382,7 @@ mod tests {
         // the provider happens before any swap/destructive step.
         let dir = std::env::temp_dir().join(format!("ns-laya-fetch-fake-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
+        write_minimal_tokenizer(&dir);
         // >256 bytes, no stub marker => treated as a real (non-stub) model.
         std::fs::write(dir.join("model.onnx"), vec![b'X'; 512]).unwrap();
         std::fs::write(
@@ -2261,6 +2410,7 @@ mod tests {
         std::fs::create_dir_all(&target).unwrap();
         std::fs::create_dir_all(&staging).unwrap();
         std::fs::create_dir_all(&backup).unwrap();
+        write_minimal_tokenizer(&staging);
         // Existing installed bundle sentinel.
         std::fs::write(target.join("sentinel.txt"), b"keep").unwrap();
         std::fs::write(
@@ -2304,6 +2454,7 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        write_minimal_tokenizer(&dir);
         std::fs::write(dir.join("model.onnx"), b"fake").unwrap();
         std::fs::write(
             dir.join("manifest.json"),
@@ -2333,6 +2484,7 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        write_minimal_tokenizer(&dir);
         std::fs::write(
             dir.join("model.onnx"),
             crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0),
@@ -2361,6 +2513,7 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        write_minimal_tokenizer(&dir);
         std::fs::write(dir.join("model.onnx"), b"fake").unwrap();
         std::fs::write(
             dir.join("manifest.json"),
@@ -2592,6 +2745,10 @@ mod tests {
             for (name, bytes) in [
                 ("manifest.json", manifest.as_bytes().to_vec()),
                 ("model.onnx", model_bytes.clone()),
+                (
+                    "tokenizer.json",
+                    serde_json::to_vec(&crate::laya::minimal_whitespace_tokenizer_json()).unwrap(),
+                ),
             ] {
                 let mut header = tar::Header::new_gnu();
                 header.set_size(bytes.len() as u64);
@@ -2614,7 +2771,7 @@ mod tests {
                 "url": format!("file://{}", archive_path.display()),
                 "sha256": hash,
                 "path": "model.onnx",
-                "files": ["manifest.json", "model.onnx"]
+                "files": ["manifest.json", "model.onnx", "tokenizer.json"]
             }]
         });
         std::fs::write(root.join("registry.json"), registry.to_string()).unwrap();
@@ -3156,6 +3313,7 @@ mod tests {
         let dir = std::env::temp_dir().join("ns-laya-may-block");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        write_minimal_tokenizer(&dir);
         let model = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
         let manifest = serde_json::json!({
             "embedder_id": "laya",
@@ -3232,6 +3390,9 @@ mod tests {
             serde_json::to_string(&manifest).unwrap(),
         )
         .unwrap();
+        // A valid tokenizer is written by default; tests that exercise
+        // tokenizer failure modes overwrite or remove this file.
+        write_wordlevel_tokenizer(dir);
     }
 
     /// Minimal WordLevel tokenizer: whitespace split, one known word, `<unk>`
@@ -3356,10 +3517,16 @@ mod tests {
             load_calibration_from_bytes(Some(&bytes))
         };
 
-        // Absent optional fields take the documented defaults.
-        let cal = load(serde_json::json!({"weights": weights(), "bias": 0.0}))
-            .expect("absent optional fields use defaults")
-            .expect("calibration present");
+        // Absent temperature takes the documented default; the schema and
+        // feature-name contract fields are mandatory.
+        let cal = load(serde_json::json!({
+            "weights": weights(),
+            "bias": 0.0,
+            "feature_schema": LAYA_PAIR_FEATURE_SCHEMA_V1,
+            "feature_names": LAYA_PAIR_FEATURE_NAMES,
+        }))
+        .expect("absent temperature uses the default")
+        .expect("calibration present");
         assert_eq!(cal.cal.temperature, 1.0);
         assert_eq!(cal.cal.feature_schema, "laya_pair_v1");
         assert!(!cal.temperature_explicit);
@@ -3488,12 +3655,16 @@ mod tests {
             "linear": {
                 "weights": [1.0, 0.5, 0.25, 0.25, 0.1, 0.1],
                 "bias": -0.2,
-                "temperature": 1.5
+                "temperature": 1.5,
+                "feature_schema": "laya_pair_v1",
+                "feature_names": LAYA_PAIR_FEATURE_NAMES
             }
         });
         let competing = serde_json::json!({
             "weights": [9.0, 9.0, 9.0, 9.0, 9.0, 9.0],
-            "bias": 9.0
+            "bias": 9.0,
+            "feature_schema": "laya_pair_v1",
+            "feature_names": LAYA_PAIR_FEATURE_NAMES
         });
         test_bundle(
             &dir,
@@ -3529,7 +3700,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ns-laya-cal-delete-{}", uuid::Uuid::new_v4()));
         let embedded = serde_json::json!({
             "weights": [1.0, 0.5, 0.25, 0.25, 0.1, 0.1],
-            "bias": -0.2
+            "bias": -0.2,
+            "feature_schema": "laya_pair_v1",
+            "feature_names": LAYA_PAIR_FEATURE_NAMES
         });
         test_bundle(
             &dir,
@@ -3589,7 +3762,9 @@ mod tests {
         let calibration = serde_json::json!({
             "weights": [1.0, 0.5, 0.25, 0.25, 0.1, 0.1],
             "bias": -0.2,
-            "temperature": 1.5
+            "temperature": 1.5,
+            "feature_schema": "laya_pair_v1",
+            "feature_names": LAYA_PAIR_FEATURE_NAMES
         });
         test_bundle(
             &dir,
@@ -3623,7 +3798,9 @@ mod tests {
         let calibration = serde_json::json!({
             "weights": [1.0, 0.5, 0.25, 0.25, 0.1, 0.1],
             "bias": -0.2,
-            "temperature": 1.0
+            "temperature": 1.0,
+            "feature_schema": "laya_pair_v1",
+            "feature_names": LAYA_PAIR_FEATURE_NAMES
         });
         test_bundle(
             &dir,
@@ -3664,7 +3841,9 @@ mod tests {
         let calibration = serde_json::json!({
             "weights": [1.0, 0.5, 0.25, 0.25, 0.1, 0.1],
             "bias": -0.2,
-            "temperature": 1.0
+            "temperature": 1.0,
+            "feature_schema": "laya_pair_v1",
+            "feature_names": LAYA_PAIR_FEATURE_NAMES
         });
         test_bundle(
             &dir,
@@ -3744,6 +3923,148 @@ mod tests {
         );
     }
 
+    /// A supplied bundle tokenizer is the sole tokenization authority: its
+    /// tokens are used even when they differ from (or normalize away from)
+    /// whitespace words.
+    #[test]
+    fn bundle_tokenizer_is_authoritative_over_whitespace() {
+        let dir = std::env::temp_dir().join(format!("ns-laya-tok-auth-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_wordlevel_tokenizer(&dir);
+        let tok = Tokenizer::from_bytes(&std::fs::read(dir.join("tokenizer.json")).unwrap())
+            .expect("fixture tokenizer parses");
+        let set = unigram_token_set("alpha beta", Some(&tok));
+        assert!(
+            set.contains("alpha") && set.contains("unk"),
+            "known word and <unk> are the tokenizer's tokens, got {set:?}"
+        );
+        assert!(
+            !set.contains("beta"),
+            "unknown word must not reappear from whitespace fallback, got {set:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An encode failure with a supplied tokenizer yields no tokens instead of
+    /// silently switching to whitespace tokenization.
+    #[test]
+    fn bundle_tokenizer_encode_failure_yields_no_tokens() {
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null,
+            "decoder": null,
+            // No [UNK] in the vocabulary: encoding any word errors.
+            "model": {"type": "WordLevel", "vocab": {}, "unk_token": "<unk>"}
+        });
+        let tok = Tokenizer::from_bytes(&serde_json::to_vec(&tok_json).unwrap())
+            .expect("fixture tokenizer parses");
+        assert!(
+            tok.encode("alpha", false).is_err(),
+            "fixture must actually fail to encode"
+        );
+        let set = unigram_token_set("alpha beta", Some(&tok));
+        assert!(
+            set.is_empty(),
+            "encode failure must not fall back to whitespace, got {set:?}"
+        );
+        // The same content without a tokenizer still hashes whitespace words.
+        assert!(!unigram_token_set("alpha beta", None).is_empty());
+    }
+
+    /// The generated minimal whitespace tokenizer is a present, valid contract
+    /// artifact but its WordLevel vocab is only `<unk>`. Loading must recognize
+    /// it and use the whitespace path so unrelated ordinary words remain
+    /// distinguishable (the failure mode this fixes: every word -> unk -> jaccard 1).
+    #[test]
+    fn generated_minimal_tokenizer_keeps_unrelated_unigrams_distinct() {
+        let dir =
+            std::env::temp_dir().join(format!("ns-laya-minimal-tok-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_minimal_tokenizer(&dir);
+        let loaded = load_bundle_tokenizer(&dir).expect("generated tokenizer loads");
+        assert!(
+            matches!(loaded, BundleTokenizerLoad::BuiltinWhitespace),
+            "generated minimal tokenizer must be recognized as the whitespace contract"
+        );
+        let tok = loaded.tokenizer();
+        assert!(
+            tok.is_none(),
+            "builtin whitespace tokenizer must use whitespace path, not <unk> encoding"
+        );
+        let a = unigram_token_set("alpha beta", tok.as_deref());
+        let b = unigram_token_set("gamma delta", tok.as_deref());
+        assert_eq!(
+            a,
+            ["alpha", "beta"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<std::collections::HashSet<_>>()
+        );
+        assert_eq!(
+            b,
+            ["gamma", "delta"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<std::collections::HashSet<_>>()
+        );
+        assert!(a.is_disjoint(&b));
+
+        let pa = payload("alpha beta", "fact", Some("core"));
+        let pb = payload("gamma delta", "fact", Some("core"));
+        let f = compute_pair_features(&pa, &result("c", 1.0, &pb), tok.as_deref());
+        assert!(
+            f[1] < 1.0,
+            "unigram_jaccard must distinguish unrelated texts, got {f:?}"
+        );
+        assert!(
+            f[3] < 1.0,
+            "token_containment must distinguish unrelated texts, got {f:?}"
+        );
+        assert_eq!(f[1], 0.0);
+        assert_eq!(f[3], 0.0);
+
+        // No tokens still yields 0.0 (no collapse to a shared sentinel).
+        let empty = compute_pair_features(
+            &payload("!!!", "fact", None),
+            &result("e", 1.0, &payload("???", "fact", None)),
+            tok.as_deref(),
+        );
+        assert_eq!(empty[1], 0.0);
+        assert_eq!(empty[3], 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Tokens that normalize away leave the set empty; they are not replaced
+    /// by whitespace words.
+    #[test]
+    fn bundle_tokenizer_empty_normalized_tokens_yield_no_tokens() {
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": {"type": "Replace", "pattern": {"String": "hello"}, "content": "!!!"},
+            "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null,
+            "decoder": null,
+            "model": {"type": "WordLevel", "vocab": {"!!!": 0}, "unk_token": "!!!"}
+        });
+        let tok = Tokenizer::from_bytes(&serde_json::to_vec(&tok_json).unwrap())
+            .expect("fixture tokenizer parses");
+        let enc = tok.encode("hello", false).expect("fixture encodes");
+        assert_eq!(enc.get_tokens(), ["!!!"]);
+        let set = unigram_token_set("hello", Some(&tok));
+        assert!(
+            set.is_empty(),
+            "tokens that normalize away must not fall back to whitespace, got {set:?}"
+        );
+    }
+
     /// The seam under test is the server's recording path: a configured
     /// `DeduplicationChecker` runs scoring and then exposes the active
     /// provider tokenizer through `checker.pair_feature_tokenizer()`. A
@@ -3756,7 +4077,8 @@ mod tests {
             "weights": [0.0, 2.0, 0.0, 0.0, 0.0, 0.0],
             "bias": 0.0,
             "temperature": 1.0,
-            "feature_schema": LAYA_PAIR_FEATURE_SCHEMA_V1
+            "feature_schema": LAYA_PAIR_FEATURE_SCHEMA_V1,
+            "feature_names": LAYA_PAIR_FEATURE_NAMES
         });
         let manifest = manifest_with_calibration(
             serde_json::json!({"embedder_id": "laya", "model_version": "v1"}),
@@ -3773,8 +4095,10 @@ mod tests {
         let cand = payload("alpha gamma", "fact", None);
         let candidates = vec![result("c1", 0.0, &cand)];
 
-        let mut config = crate::config::DeduplicationConfig::default();
-        config.confidence_threshold = 0.0;
+        let config = crate::config::DeduplicationConfig {
+            confidence_threshold: 0.0,
+            ..Default::default()
+        };
         let checker = crate::judgment::DeduplicationChecker::new_with_provider(config, p.clone());
         let verdicts = checker
             .check_duplicates(&new, &candidates)
@@ -3823,6 +4147,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Fresh checkout has only the tracked bundle files (manifest, model,
+    /// registry); tokenizer.json is a local artifact. The shipped stub bundle
+    /// must still load, and it must stay tokenizer-less rather than inventing a
+    /// degenerate tokenizer.
+    #[tokio::test]
+    async fn shipped_stub_bundle_loads_without_tokenizer_on_fresh_checkout() {
+        let dir = std::env::temp_dir().join(format!("ns-laya-shipped-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/laya-bundle");
+        for name in ["manifest.json", "model.onnx", "registry.json"] {
+            std::fs::copy(src.join(name), dir.join(name)).unwrap();
+        }
+        assert!(
+            !dir.join("tokenizer.json").exists(),
+            "fixture must mirror a fresh checkout"
+        );
+        let p = LayaOnnxProvider::load(
+            &dir,
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            &LayaTrustAnchor::default(),
+        )
+        .expect("shipped stub bundle must load without a tokenizer");
+        assert!(p.is_stub_model());
+        assert!(p.pair_feature_tokenizer().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn load_rejects_corrupt_tokenizer_json() {
         let dir = std::env::temp_dir().join(format!("ns-laya-bad-tok-{}", uuid::Uuid::new_v4()));
@@ -3857,6 +4208,7 @@ mod tests {
             b"stub",
             None,
         );
+        std::fs::remove_file(dir.join("tokenizer.json")).unwrap();
         std::fs::create_dir(dir.join("tokenizer.json")).unwrap();
         let err = LayaOnnxProvider::load(
             &dir,
@@ -3869,6 +4221,57 @@ mod tests {
         assert!(
             msg.contains("tokenizer.json"),
             "error must name the unreadable tokenizer, got {msg}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stub_bundle_loads_without_tokenizer_json() {
+        let dir = std::env::temp_dir().join(format!("ns-laya-no-tok-{}", uuid::Uuid::new_v4()));
+        test_bundle(
+            &dir,
+            serde_json::json!({"embedder_id": "laya", "model_version": "v1"}),
+            b"stub",
+            None,
+        );
+        std::fs::remove_file(dir.join("tokenizer.json")).unwrap();
+        let p = LayaOnnxProvider::load(
+            &dir,
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            &fixture_anchor(&dir),
+        )
+        .expect("a stub bundle may omit tokenizer.json");
+        assert!(p.is_stub_model());
+        assert!(
+            p.pair_feature_tokenizer().is_none(),
+            "an absent tokenizer must stay absent, not be synthesized"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn nonstub_bundle_rejects_absent_tokenizer_json() {
+        let dir =
+            std::env::temp_dir().join(format!("ns-laya-no-tok-real-{}", uuid::Uuid::new_v4()));
+        let model = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        test_bundle(
+            &dir,
+            serde_json::json!({"embedder_id": "laya", "model_version": "v1"}),
+            &model,
+            None,
+        );
+        std::fs::remove_file(dir.join("tokenizer.json")).unwrap();
+        let err = LayaOnnxProvider::load(
+            &dir,
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            &fixture_anchor(&dir),
+        )
+        .err()
+        .expect("absent tokenizer.json must fail a non-stub provider load");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("tokenizer.json") && msg.to_lowercase().contains("missing"),
+            "error must name missing tokenizer, got {msg}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3906,7 +4309,9 @@ mod tests {
         let calibration = serde_json::json!({
             "weights": [2.0, 2.0, 1.0, 1.0, 0.5, 0.5],
             "bias": -1.0,
-            "temperature": 1.0
+            "temperature": 1.0,
+            "feature_schema": "laya_pair_v1",
+            "feature_names": LAYA_PAIR_FEATURE_NAMES
         });
         test_bundle(
             &dir,
@@ -4423,9 +4828,34 @@ impl LearningRuntimeManager {
             }
         };
         let tokenizer_path = runtime.model_cache.join("tokenizer.json");
-        let tokenizer_bytes = match std::fs::read(&tokenizer_path) {
-            Ok(tokenizer_bytes) => Some(tokenizer_bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        let tokenizer_bytes = match std::fs::metadata(&tokenizer_path) {
+            Ok(meta) if meta.len() > MAX_TOKENIZER_BYTES => {
+                return LayaReadiness::Degraded {
+                    reason: format!(
+                        "tokenizer artifact exceeds size cap at {} ({} > {} bytes)",
+                        tokenizer_path.display(),
+                        meta.len(),
+                        MAX_TOKENIZER_BYTES
+                    ),
+                }
+            }
+            Ok(_) => match std::fs::read(&tokenizer_path) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return LayaReadiness::Degraded {
+                        reason: format!(
+                            "cannot read tokenizer artifact {}: {}",
+                            tokenizer_path.display(),
+                            e
+                        ),
+                    }
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return LayaReadiness::Degraded {
+                    reason: format!("tokenizer artifact missing: {}", tokenizer_path.display()),
+                }
+            }
             Err(e) => {
                 return LayaReadiness::Degraded {
                     reason: format!(
@@ -4436,18 +4866,37 @@ impl LearningRuntimeManager {
                 }
             }
         };
-        if let Some(tokenizer_bytes) = tokenizer_bytes.as_deref() {
-            if let Err(e) = parse_bundle_tokenizer(&tokenizer_path, tokenizer_bytes) {
-                return LayaReadiness::Degraded {
-                    reason: format!(
-                        "tokenizer.json validation failed at {}: {e}",
-                        tokenizer_path.display()
-                    ),
-                };
-            }
+        if let Err(e) = parse_bundle_tokenizer(&tokenizer_path, &tokenizer_bytes) {
+            return LayaReadiness::Degraded {
+                reason: format!(
+                    "tokenizer.json validation failed at {}: {e}",
+                    tokenizer_path.display()
+                ),
+            };
         }
         let model_artifact = runtime.model_cache.join("model.onnx");
         if model_artifact.exists() {
+            match std::fs::metadata(&model_artifact) {
+                Ok(meta) if meta.len() > MAX_MODEL_BYTES => {
+                    return LayaReadiness::Degraded {
+                        reason: format!(
+                            "model.onnx exceeds size cap at {} ({} > {} bytes)",
+                            model_artifact.display(),
+                            meta.len(),
+                            MAX_MODEL_BYTES
+                        ),
+                    };
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    return LayaReadiness::Degraded {
+                        reason: format!(
+                            "cannot stat model artifact {}: {e}",
+                            model_artifact.display()
+                        ),
+                    };
+                }
+            }
             match std::fs::read(&model_artifact) {
                 Ok(bytes) => {
                     let stub = is_stub_onnx_bytes(&bytes);
@@ -4474,10 +4923,8 @@ impl LearningRuntimeManager {
                         use sha2::{Digest, Sha256};
                         let mut hasher = Sha256::new();
                         hasher.update(&bytes);
-                        if let Some(tokenizer_bytes) = tokenizer_bytes.as_deref() {
-                            hasher.update(b"\0tokenizer:");
-                            hasher.update(tokenizer_bytes);
-                        }
+                        hasher.update(b"\0tokenizer:");
+                        hasher.update(&tokenizer_bytes);
                         hex::encode(hasher.finalize())
                     };
                     let probe_bytes = bytes;
@@ -4657,6 +5104,11 @@ mod ensure_ready_tests {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path().join(".cache").join("laya");
         std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            cache.join("tokenizer.json"),
+            serde_json::to_vec(&crate::laya::minimal_whitespace_tokenizer_json()).unwrap(),
+        )
+        .unwrap();
         std::fs::write(cache.join("model.onnx"), b"stub model artifact").unwrap();
         let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
         let state = mgr.ensure_ready().await;
@@ -4675,6 +5127,11 @@ mod ensure_ready_tests {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path().join(".cache").join("laya");
         std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            cache.join("tokenizer.json"),
+            serde_json::to_vec(&crate::laya::minimal_whitespace_tokenizer_json()).unwrap(),
+        )
+        .unwrap();
         std::fs::write(cache.join("model.onnx"), b"stub model artifact").unwrap();
         std::fs::write(tmp.path().join("laya-train"), b"#!/bin/sh\n").unwrap();
         let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
@@ -4693,6 +5150,11 @@ mod ensure_ready_tests {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path().join(".cache").join("laya");
         std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            cache.join("tokenizer.json"),
+            serde_json::to_vec(&crate::laya::minimal_whitespace_tokenizer_json()).unwrap(),
+        )
+        .unwrap();
         let model = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
         std::fs::write(cache.join("model.onnx"), model).unwrap();
         let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
@@ -4706,6 +5168,11 @@ mod ensure_ready_tests {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path().join(".cache").join("laya");
         std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            cache.join("tokenizer.json"),
+            serde_json::to_vec(&crate::laya::minimal_whitespace_tokenizer_json()).unwrap(),
+        )
+        .unwrap();
         let model = crate::laya::build_linear_onnx(&[1.0, 2.0, 3.0], 0.0);
         std::fs::write(cache.join("model.onnx"), model).unwrap();
         let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
@@ -4731,6 +5198,11 @@ mod ensure_ready_tests {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path().join(".cache").join("laya");
         std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            cache.join("tokenizer.json"),
+            serde_json::to_vec(&crate::laya::minimal_whitespace_tokenizer_json()).unwrap(),
+        )
+        .unwrap();
         let model = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
         let artifact = cache.join("model.onnx");
         std::fs::write(&artifact, model).unwrap();
@@ -4751,6 +5223,11 @@ mod ensure_ready_tests {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path().join(".cache").join("laya");
         std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            cache.join("tokenizer.json"),
+            serde_json::to_vec(&crate::laya::minimal_whitespace_tokenizer_json()).unwrap(),
+        )
+        .unwrap();
         let model = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
         std::fs::write(cache.join("model.onnx"), model).unwrap();
         std::fs::write(cache.join("tokenizer.json"), b"{not a tokenizer").unwrap();
@@ -4777,6 +5254,11 @@ mod ensure_ready_tests {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path().join(".cache").join("laya");
         std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            cache.join("tokenizer.json"),
+            serde_json::to_vec(&crate::laya::minimal_whitespace_tokenizer_json()).unwrap(),
+        )
+        .unwrap();
         let artifact = cache.join("model.onnx");
         // Structurally valid graph so it reaches the ORT probe, but its width
         // is unsupported and the probe fails every time.
@@ -4850,6 +5332,11 @@ mod ensure_ready_tests {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path().join(".cache").join("laya");
         std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            cache.join("tokenizer.json"),
+            serde_json::to_vec(&crate::laya::minimal_whitespace_tokenizer_json()).unwrap(),
+        )
+        .unwrap();
         let model = crate::laya::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
         let artifact = cache.join("model.onnx");
         std::fs::write(&artifact, model).unwrap();
@@ -4875,6 +5362,11 @@ mod ensure_ready_tests {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path().join(".cache").join("laya");
         std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            cache.join("tokenizer.json"),
+            serde_json::to_vec(&crate::laya::minimal_whitespace_tokenizer_json()).unwrap(),
+        )
+        .unwrap();
         std::fs::write(cache.join("model.onnx"), vec![0xABu8; 512]).unwrap();
         let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
         match mgr.ensure_ready().await {
@@ -4893,6 +5385,11 @@ mod ensure_ready_tests {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path().join(".cache").join("laya");
         std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            cache.join("tokenizer.json"),
+            serde_json::to_vec(&crate::laya::minimal_whitespace_tokenizer_json()).unwrap(),
+        )
+        .unwrap();
         let model = crate::laya::build_linear_onnx(&[1.0, 2.0, 3.0], 0.0);
         std::fs::write(cache.join("model.onnx"), model).unwrap();
         let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
@@ -4912,16 +5409,19 @@ mod ensure_ready_tests {
     }
 
     #[tokio::test]
-    async fn learning_runtime_manager_ensure_ready_ready_when_trainer_binary_present() {
+    async fn learning_runtime_manager_ensure_ready_degrades_when_trainer_present_but_tokenizer_missing(
+    ) {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("laya-train"), b"#!/bin/sh\n").unwrap();
         let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
         let state = mgr.ensure_ready().await;
-        assert_eq!(
-            state, Ready,
-            "laya-train binary present must report Ready, got {:?}",
-            state
-        );
+        match state {
+            Degraded { reason } => assert!(
+                reason.contains("tokenizer artifact missing"),
+                "missing tokenizer must fail closed even with trainer present, got {reason}"
+            ),
+            Ready => panic!("missing tokenizer must fail closed, got Ready"),
+        }
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {
@@ -4945,6 +5445,12 @@ mod ensure_ready_tests {
         if let Some(cal) = calibration {
             std::fs::write(dir.join("calibration.json"), cal).unwrap();
         }
+        // Required by load() fail-closed tokenizer contract.
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            serde_json::to_vec(&crate::laya::minimal_whitespace_tokenizer_json()).unwrap(),
+        )
+        .unwrap();
     }
 
     fn base_manifest(model_bytes: &[u8]) -> serde_json::Value {
@@ -4959,7 +5465,7 @@ mod ensure_ready_tests {
     fn load_calibration_rejects_out_of_range_weight() {
         let dir = std::env::temp_dir().join(format!("ns-laya-cal-w-{}", uuid::Uuid::new_v4()));
         let model = b"fake";
-        let cal = r#"{"weights":[1001.0,0,0,0,0,0],"bias":0.0,"temperature":1.0,"feature_schema":"laya_pair_v1"}"#;
+        let cal = r#"{"weights":[1001.0,0,0,0,0,0],"bias":0.0,"temperature":1.0,"feature_schema":"laya_pair_v1","feature_names":["vector_similarity","unigram_jaccard","char_trigram_jaccard","token_containment","length_ratio","structural_match"]}"#;
         let mut manifest = base_manifest(model);
         manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(cal.as_bytes()));
         write_laya_bundle(&dir, manifest, model, Some(cal));
@@ -4978,7 +5484,7 @@ mod ensure_ready_tests {
     fn load_calibration_rejects_out_of_range_bias() {
         let dir = std::env::temp_dir().join(format!("ns-laya-cal-b-{}", uuid::Uuid::new_v4()));
         let model = b"fake";
-        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":-1001.0,"temperature":1.0,"feature_schema":"laya_pair_v1"}"#;
+        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":-1001.0,"temperature":1.0,"feature_schema":"laya_pair_v1","feature_names":["vector_similarity","unigram_jaccard","char_trigram_jaccard","token_containment","length_ratio","structural_match"]}"#;
         let mut manifest = base_manifest(model);
         manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(cal.as_bytes()));
         write_laya_bundle(&dir, manifest, model, Some(cal));
@@ -4997,7 +5503,7 @@ mod ensure_ready_tests {
     fn load_calibration_rejects_out_of_range_temperature() {
         let dir = std::env::temp_dir().join(format!("ns-laya-cal-t-{}", uuid::Uuid::new_v4()));
         let model = b"fake";
-        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":101.0,"feature_schema":"laya_pair_v1"}"#;
+        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":101.0,"feature_schema":"laya_pair_v1","feature_names":["vector_similarity","unigram_jaccard","char_trigram_jaccard","token_containment","length_ratio","structural_match"]}"#;
         let mut manifest = base_manifest(model);
         manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(cal.as_bytes()));
         write_laya_bundle(&dir, manifest, model, Some(cal));
@@ -5019,7 +5525,7 @@ mod ensure_ready_tests {
     fn load_rejects_calibration_without_manifest_hash() {
         let dir = std::env::temp_dir().join(format!("ns-laya-cal-nohash-{}", uuid::Uuid::new_v4()));
         let model = b"fake";
-        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":1.0,"feature_schema":"laya_pair_v1"}"#;
+        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":1.0,"feature_schema":"laya_pair_v1","feature_names":["vector_similarity","unigram_jaccard","char_trigram_jaccard","token_containment","length_ratio","structural_match"]}"#;
         let manifest = base_manifest(model); // no calibration_sha256
         write_laya_bundle(&dir, manifest, model, Some(cal));
         let err = LayaOnnxProvider::load(
@@ -5042,7 +5548,7 @@ mod ensure_ready_tests {
         let dir =
             std::env::temp_dir().join(format!("ns-laya-cal-badhash-{}", uuid::Uuid::new_v4()));
         let model = b"fake";
-        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":1.0,"feature_schema":"laya_pair_v1"}"#;
+        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":1.0,"feature_schema":"laya_pair_v1","feature_names":["vector_similarity","unigram_jaccard","char_trigram_jaccard","token_containment","length_ratio","structural_match"]}"#;
         let mut manifest = base_manifest(model);
         manifest["calibration_sha256"] = serde_json::Value::String("00".repeat(32));
         write_laya_bundle(&dir, manifest, model, Some(cal));
@@ -5070,7 +5576,7 @@ mod ensure_ready_tests {
             uuid::Uuid::new_v4()
         ));
         let model = b"fake";
-        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":1.0,"feature_schema":"laya_pair_v1"}"#;
+        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":1.0,"feature_schema":"laya_pair_v1","feature_names":["vector_similarity","unigram_jaccard","char_trigram_jaccard","token_containment","length_ratio","structural_match"]}"#;
         let mut manifest = base_manifest(model);
         manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(cal.as_bytes()));
         write_laya_bundle(&dir, manifest, model, None);
@@ -5121,7 +5627,7 @@ mod ensure_ready_tests {
         let dir =
             std::env::temp_dir().join(format!("ns-laya-cal-mismatch-{}", uuid::Uuid::new_v4()));
         let model = b"fake";
-        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":2.0,"feature_schema":"laya_pair_v1"}"#;
+        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":2.0,"feature_schema":"laya_pair_v1","feature_names":["vector_similarity","unigram_jaccard","char_trigram_jaccard","token_containment","length_ratio","structural_match"]}"#;
         let mut manifest = base_manifest(model);
         manifest["temperature"] = serde_json::json!(1.0);
         manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(cal.as_bytes()));
@@ -5144,7 +5650,7 @@ mod ensure_ready_tests {
     fn load_accepts_consistent_manifest_and_calibration_temperature() {
         let dir = std::env::temp_dir().join(format!("ns-laya-cal-ok-{}", uuid::Uuid::new_v4()));
         let model = b"fake";
-        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":1.5,"feature_schema":"laya_pair_v1"}"#;
+        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":1.5,"feature_schema":"laya_pair_v1","feature_names":["vector_similarity","unigram_jaccard","char_trigram_jaccard","token_containment","length_ratio","structural_match"]}"#;
         let mut manifest = base_manifest(model);
         manifest["temperature"] = serde_json::json!(1.5);
         manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(cal.as_bytes()));
@@ -5365,7 +5871,7 @@ mod ensure_ready_tests {
     fn load_rejects_unanchored_calibration_self_consistent_with_manifest() {
         let dir = std::env::temp_dir().join(format!("ns-laya-anchor-cal-{}", uuid::Uuid::new_v4()));
         let model = b"fake";
-        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":1.0,"feature_schema":"laya_pair_v1"}"#;
+        let cal = r#"{"weights":[0,0,0,0,0,0],"bias":0.0,"temperature":1.0,"feature_schema":"laya_pair_v1","feature_names":["vector_similarity","unigram_jaccard","char_trigram_jaccard","token_containment","length_ratio","structural_match"]}"#;
         let mut manifest = base_manifest(model);
         manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(cal.as_bytes()));
         write_laya_bundle(&dir, manifest, model, Some(cal));
