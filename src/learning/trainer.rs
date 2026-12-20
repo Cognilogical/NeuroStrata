@@ -8,22 +8,17 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::judgment::laya_onnx::{LocalTrainingRuntime, ModelVersion};
+use crate::laya::{
+    build_calibrated_linear_onnx, LAYA_PAIR_FEATURE_NAMES, LAYA_PAIR_FEATURE_SCHEMA_V1,
+};
 
-/// Canonical name of the 6-feature pairwise schema shared with
-/// `judgment::laya_onnx`. A calibration file that declares any other schema is
-/// not interpretable and is refused by the loader.
-pub const LAYA_PAIR_FEATURE_SCHEMA_V1: &str = "laya_pair_v1";
-
-/// Feature names in schema order; the trainer writes them into
-/// `calibration.json` so a consumer never has to guess the vector layout.
-pub const LAYA_PAIR_FEATURE_NAMES: [&str; 6] = [
-    "vector_similarity",
-    "unigram_jaccard",
-    "char_trigram_jaccard",
-    "token_containment",
-    "length_ratio",
-    "structural_match",
-];
+/// Every `laya_pair_v1` feature is a similarity or ratio in [0, 1]. Out-of-range
+/// or non-finite vectors are not "real" schema observations.
+pub fn pair_features_are_valid(features: &[f32; 6]) -> bool {
+    features
+        .iter()
+        .all(|value| value.is_finite() && (0.0..=1.0).contains(value))
+}
 
 /// One labeled training row: either a real 6-feature pair vector or the legacy
 /// scalar score (mapped deterministically by `legacy_score_to_features`).
@@ -35,6 +30,15 @@ pub struct PairTrainingExample {
     #[serde(default)]
     pub score: Option<f32>,
     pub label: bool,
+}
+
+impl PairTrainingExample {
+    /// True only for a valid full-schema feature vector, never a legacy scalar
+    /// or an out-of-range array.
+    pub fn has_real_features(&self) -> bool {
+        self.features
+            .is_some_and(|features| pair_features_are_valid(&features))
+    }
 }
 
 /// Fitted linear scorer over the 6-feature pair vector.
@@ -97,11 +101,8 @@ pub fn parse_pair_training_example(value: &serde_json::Value) -> Option<PairTrai
             let mut out = [0.0f32; 6];
             for (i, x) in arr.iter().enumerate() {
                 out[i] = x.as_f64()? as f32;
-                if !out[i].is_finite() {
-                    return None;
-                }
             }
-            Some(out)
+            pair_features_are_valid(&out).then_some(out)
         })
     };
     let features = parse_features("features").or_else(|| parse_features("pair_features"));
@@ -197,165 +198,6 @@ pub fn fit_logistic_regression(
         weights: w,
         bias: b,
     }
-}
-
-// ── Hand-rolled ONNX protobuf encoding ────────────────────────────────────────
-//
-// The calibrated linear graph is a single `Gemm` node:
-//   output[1,1] = input[1,6] * W[6,1] + B[1]
-// Encoding protobuf primitives directly keeps the ONNX dependency surface at
-// zero (no `prost`/`onnx` crate) while producing a real, ORT-loadable graph.
-
-fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
-    loop {
-        let mut byte = (v & 0x7f) as u8;
-        v >>= 7;
-        if v != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if v == 0 {
-            break;
-        }
-    }
-}
-
-fn pb_key(out: &mut Vec<u8>, field: u32, wire: u32) {
-    pb_varint(out, ((field << 3) | wire) as u64);
-}
-
-fn pb_int(out: &mut Vec<u8>, field: u32, v: i64) {
-    pb_key(out, field, 0);
-    pb_varint(out, v as u64);
-}
-
-fn pb_bytes(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
-    pb_key(out, field, 2);
-    pb_varint(out, bytes.len() as u64);
-    out.extend_from_slice(bytes);
-}
-
-fn pb_str(out: &mut Vec<u8>, field: u32, s: &str) {
-    pb_bytes(out, field, s.as_bytes());
-}
-
-fn pb_msg(out: &mut Vec<u8>, field: u32, msg: &[u8]) {
-    pb_bytes(out, field, msg);
-}
-
-/// TensorProto with float raw_data (field 9), dims packed (field 1).
-fn onnx_tensor_proto(name: &str, dims: &[i64], data: &[f32]) -> Vec<u8> {
-    let mut t = Vec::new();
-    let mut packed_dims = Vec::new();
-    for d in dims {
-        pb_varint(&mut packed_dims, *d as u64);
-    }
-    pb_bytes(&mut t, 1, &packed_dims);
-    pb_int(&mut t, 2, 1); // TensorProto.DataType.FLOAT
-    pb_str(&mut t, 8, name);
-    let mut raw = Vec::with_capacity(data.len() * 4);
-    for f in data {
-        raw.extend_from_slice(&f.to_le_bytes());
-    }
-    pb_bytes(&mut t, 9, &raw);
-    t
-}
-
-/// ValueInfoProto for a float tensor with concrete dimensions.
-fn onnx_value_info(name: &str, dims: &[i64]) -> Vec<u8> {
-    let mut shape = Vec::new();
-    for d in dims {
-        let mut dim = Vec::new();
-        pb_int(&mut dim, 1, *d);
-        pb_msg(&mut shape, 1, &dim);
-    }
-    let mut tensor = Vec::new();
-    pb_int(&mut tensor, 1, 1); // TensorProto.DataType.FLOAT
-    pb_msg(&mut tensor, 2, &shape);
-    let mut ty = Vec::new();
-    pb_msg(&mut ty, 1, &tensor);
-    let mut vi = Vec::new();
-    pb_str(&mut vi, 1, name);
-    pb_msg(&mut vi, 2, &ty);
-    vi
-}
-
-/// Build real ONNX ModelProto bytes for `output = input * W + B`:
-/// input `[1,6]` float, output `[1,1]` float, opset 13, IR version 7.
-/// Deterministic for the same weights/bias; never the legacy stub matrix.
-///
-/// The model carries standard ONNX metadata (producer, doc string, feature
-/// schema/names) so the graph exceeds `LAYA_MAX_STUB_BYTES` honestly instead of
-/// tripping the compact-stub heuristic on size alone.
-pub fn build_calibrated_linear_onnx(weights: &[f32; 6], bias: f32) -> Vec<u8> {
-    build_linear_onnx(weights, bias)
-}
-
-/// Test-only 2-feature legacy graph (`input [1,2]`), used to prove the runtime
-/// still accepts pre-schema bundles.
-#[cfg(test)]
-pub fn build_legacy_two_feature_onnx(weights: [f32; 2], bias: f32) -> Vec<u8> {
-    build_linear_onnx(&weights, bias)
-}
-
-/// Width-generic linear graph: `output[1,1] = input[1,width] * W[width,1] + B[1]`.
-pub(crate) fn build_linear_onnx(weights: &[f32], bias: f32) -> Vec<u8> {
-    let width = weights.len() as i64;
-    let w_tensor = onnx_tensor_proto("W", &[width, 1], weights);
-    let b_tensor = onnx_tensor_proto("B", &[1], &[bias]);
-    let input_info = onnx_value_info("input", &[1, width]);
-    let output_info = onnx_value_info("output", &[1, 1]);
-
-    let mut node = Vec::new();
-    pb_str(&mut node, 1, "input");
-    pb_str(&mut node, 1, "W");
-    pb_str(&mut node, 1, "B");
-    pb_str(&mut node, 2, "output");
-    pb_str(&mut node, 3, "gemm");
-    pb_str(&mut node, 4, "Gemm");
-
-    let mut graph = Vec::new();
-    pb_msg(&mut graph, 1, &node);
-    pb_str(&mut graph, 2, "laya_pair_v1");
-    pb_msg(&mut graph, 5, &w_tensor);
-    pb_msg(&mut graph, 5, &b_tensor);
-    pb_msg(&mut graph, 11, &input_info);
-    pb_msg(&mut graph, 12, &output_info);
-
-    let mut opset = Vec::new();
-    pb_int(&mut opset, 2, 13);
-
-    let mut model = Vec::new();
-    pb_int(&mut model, 1, 7); // ir_version
-    pb_str(&mut model, 2, "neurostrata");
-    pb_str(&mut model, 3, "1.0.0"); // producer_version
-    pb_str(&mut model, 4, "ai.neurostrata"); // domain
-    pb_str(
-        &mut model,
-        6,
-        "NeuroStrata calibrated linear pair scorer over the laya_pair_v1 feature schema.",
-    );
-    pb_msg(&mut model, 8, &opset);
-    pb_msg(&mut model, 7, &graph);
-    pb_msg(
-        &mut model,
-        14,
-        &onnx_metadata_prop("feature_schema", LAYA_PAIR_FEATURE_SCHEMA_V1),
-    );
-    pb_msg(
-        &mut model,
-        14,
-        &onnx_metadata_prop("feature_names", &LAYA_PAIR_FEATURE_NAMES.join(",")),
-    );
-    model
-}
-
-/// MetadataPropsEntry `{key: 1, value: 2}` carried by ModelProto field 14.
-fn onnx_metadata_prop(key: &str, value: &str) -> Vec<u8> {
-    let mut entry = Vec::new();
-    pb_str(&mut entry, 1, key);
-    pb_str(&mut entry, 2, value);
-    entry
 }
 
 /// Training job state machine.
@@ -643,8 +485,9 @@ impl Trainer {
             // record the excluded count.
             let real_training_rows = training_examples
                 .iter()
-                .filter(|ex| ex.features.is_some())
+                .filter(|ex| ex.has_real_features())
                 .count();
+            let training_uses_real_features = from_dataset && real_training_rows > 0;
             let mixed_training_schema = from_dataset
                 && real_training_rows > 0
                 && real_training_rows < training_examples.len();
@@ -653,18 +496,42 @@ impl Trainer {
             } else {
                 0
             };
-            // A dataset calibration needs a held-out eval partition: without
-            // one there is no evidence the fitted model generalizes, so the
-            // tier must stay proxy. `unwrap_or(true)` granted it blind.
-            let all_rows_have_real_features = from_dataset
-                && training_examples.iter().all(|ex| ex.features.is_some())
+            // Held-out eval rows must match the schema the model was fitted on.
+            // A legacy scalar row evaluated against a six-feature model would
+            // be scored as five fabricated zeros, so drop it (and count it)
+            // instead of letting it into the report. If nothing matching remains,
+            // treat the partition as absent.
+            let mut legacy_eval_rows_excluded = 0usize;
+            let held_out_eval_filtered: Option<Vec<PairTrainingExample>> = held_out_eval_raw
+                .as_ref()
+                .map(|rows| {
+                    if training_uses_real_features {
+                        let total = rows.len();
+                        let kept: Vec<PairTrainingExample> = rows
+                            .iter()
+                            .filter(|ex| ex.has_real_features())
+                            .cloned()
+                            .collect();
+                        legacy_eval_rows_excluded = total - kept.len();
+                        kept
+                    } else {
+                        rows.clone()
+                    }
+                })
+                .filter(|rows| !rows.is_empty());
+            // A dataset calibration needs a held-out eval partition whose rows
+            // are all valid real features: without one there is no evidence
+            // the fitted model generalizes, so the tier must stay proxy.
+            let real_calibration_evidence = from_dataset
+                && !training_examples.is_empty()
+                && training_examples.iter().all(|ex| ex.has_real_features())
                 && held_out_eval_raw.as_ref().is_some_and(|rows| {
-                    !rows.is_empty() && rows.iter().all(|ex| ex.features.is_some())
+                    !rows.is_empty() && rows.iter().all(|ex| ex.has_real_features())
                 });
             let effective_examples: Vec<([f32; 6], bool)> = if from_dataset {
                 training_examples
                     .iter()
-                    .filter(|ex| !mixed_training_schema || ex.features.is_some())
+                    .filter(|ex| !training_uses_real_features || ex.has_real_features())
                     .map(|ex| (example_to_features(ex), ex.label))
                     .collect()
             } else {
@@ -694,6 +561,10 @@ impl Trainer {
                 .collect();
             let fitted_temp =
                 crate::learning::calibration::TemperatureFitter::new().fit(&temp_pairs)?;
+            // A temperature fit is part of the certificate: without a finite
+            // positive fitted temperature no dataset tier is granted.
+            let temperature_fitted = fitted_temp.is_finite() && fitted_temp > 0.0;
+            let dataset_calibrated = real_calibration_evidence && temperature_fitted;
             let model_bytes = build_calibrated_linear_onnx(&model.weights, model.bias);
             std::fs::write(cand_dir.join("model.onnx"), &model_bytes)?;
             use sha2::{Digest, Sha256};
@@ -708,16 +579,17 @@ impl Trainer {
                 "bias": model.bias,
                 "temperature": fitted_temp,
                 "pair_count": effective_examples.len(),
-                "source": if all_rows_have_real_features {
-                    "builtin_logistic_regression_v1"
-                } else if mixed_training_schema {
-                    "builtin_logistic_regression_v1_real_rows_only"
-                } else if from_dataset {
-                    "builtin_scalar_similarity_proxy"
-                } else {
+                "source": if !from_dataset {
                     "builtin_proxy_fixture"
+                } else if !training_uses_real_features {
+                    "builtin_scalar_similarity_proxy"
+                } else if legacy_rows_excluded > 0 {
+                    "builtin_logistic_regression_v1_real_rows_only"
+                } else {
+                    "builtin_logistic_regression_v1"
                 },
                 "legacy_rows_excluded": legacy_rows_excluded,
+                "legacy_eval_rows_excluded": legacy_eval_rows_excluded,
             });
             let calibration_json = serde_json::to_string_pretty(&calibration)?;
             std::fs::write(cand_dir.join("calibration.json"), &calibration_json)?;
@@ -728,8 +600,9 @@ impl Trainer {
             let manifest = serde_json::json!({
                 "embedder_id": "laya",
                 "model_version": version,
-                "calibration_tier": if all_rows_have_real_features { "DatasetCalibrated" } else { "ProxyInternal" },
+                "calibration_tier": if dataset_calibrated { "DatasetCalibrated" } else { "ProxyInternal" },
                 "legacy_rows_excluded": legacy_rows_excluded,
+                "legacy_eval_rows_excluded": legacy_eval_rows_excluded,
                 "temperature": fitted_temp,
                 "pair_count": effective_examples.len(),
                 "model_sha256": model_sha256,
@@ -746,7 +619,7 @@ impl Trainer {
             // Every held-out row is projected through the fitted model first so
             // the report measures the deployed scoring path.
             let held_out_eval_examples: Option<Vec<([f32; 6], bool)>> =
-                held_out_eval_raw.as_ref().map(|rows| {
+                held_out_eval_filtered.as_ref().map(|rows| {
                     rows.iter()
                         .map(|ex| (example_to_features(ex), ex.label))
                         .collect()
@@ -940,14 +813,15 @@ fn similarity_from_observation_row(value: &serde_json::Value) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::judgment::laya_onnx::builtin_onnx_model_bytes;
+    use crate::laya::builtin_onnx_model_bytes;
     use std::path::PathBuf;
 
     #[test]
     fn temperature_fit_probability_clamps_saturated_logits() {
-        // A saturated logit would hand the fitter an exact 0/1 target.
-        assert!(temperature_fit_probability(1000.0) < 1.0);
-        assert!(temperature_fit_probability(-1000.0) > 0.0);
+        // A saturated logit would hand the fitter an exact 0/1 target; pin the
+        // actual clamp bounds, not mere saturation.
+        assert_eq!(temperature_fit_probability(1000.0), 1.0 - 1e-6);
+        assert_eq!(temperature_fit_probability(-1000.0), 1e-6);
         assert_eq!(temperature_fit_probability(0.0), 0.5);
     }
 
@@ -1203,6 +1077,10 @@ mod tests {
             .map(|w| w.as_f64().unwrap())
             .collect();
         assert_eq!(weights.len(), 6);
+        assert_eq!(
+            calibration["source"], "builtin_scalar_similarity_proxy",
+            "score-only rows must be labelled as the scalar proxy"
+        );
         assert!(
             weights[0].abs() > 0.0,
             "the observed similarity feature carries the fit: {weights:?}"
@@ -1335,6 +1213,11 @@ mod tests {
         let manifest_json: serde_json::Value = serde_json::from_str(&manifest_text).unwrap();
         assert_eq!(manifest_json["embedder_id"], "laya");
         assert_eq!(manifest_json["calibration_tier"], "ProxyInternal");
+        let calibration: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(cand_dir.join("calibration.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(calibration["source"], "builtin_proxy_fixture");
         // eval_report.json must be measurable and parseable by learn train.
         let eval: EvaluationReport = serde_json::from_str(
             &std::fs::read_to_string(cand_dir.join("eval_report.json")).unwrap(),
@@ -1531,10 +1414,15 @@ mod tests {
         let calibration: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(cand.join("calibration.json")).unwrap())
                 .unwrap();
+        assert_eq!(
+            calibration["source"], "builtin_logistic_regression_v1",
+            "real feature rows must be labelled as the real-feature fit"
+        );
         assert_eq!(calibration["weights"].as_array().unwrap().len(), 6);
         assert!(calibration["bias"].as_f64().is_some());
         let temperature = calibration["temperature"].as_f64().unwrap();
         assert!(temperature > 0.0);
+        assert_eq!(manifest["legacy_eval_rows_excluded"], 0);
     }
 
     /// A held-out eval partition is the evidence that makes a dataset
@@ -1598,6 +1486,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(manifest["calibration_tier"], "DatasetCalibrated");
+        let calibration: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(model_cache.join("candidates/v7.0.0/calibration.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            calibration["source"], "builtin_logistic_regression_v1",
+            "a fully real dataset labels its source as the real-feature fit"
+        );
     }
 
     /// A mixed dataset must not train legacy scalar rows as six-feature
@@ -1635,5 +1532,124 @@ mod tests {
             "legacy scalar rows must not be trained as fabricated six-feature zeros"
         );
         assert_eq!(manifest["legacy_rows_excluded"], 1);
+        let calibration: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(model_cache.join("candidates/v8.0.0/calibration.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            calibration["source"],
+            "builtin_logistic_regression_v1_real_rows_only"
+        );
+        assert_eq!(calibration["legacy_rows_excluded"], 1);
+    }
+
+    #[test]
+    fn out_of_range_feature_vectors_are_not_real_schema_rows() {
+        assert!(pair_features_are_valid(&[0.0, 0.5, 1.0, 0.2, 0.3, 0.4]));
+        assert!(!pair_features_are_valid(&[999.0; 6]));
+        assert!(
+            parse_pair_training_example(&serde_json::json!({
+                "features": [999.0, 999.0, 999.0, 999.0, 999.0, 999.0],
+                "label": true
+            }))
+            .is_none(),
+            "out-of-range arrays are not valid six-feature rows"
+        );
+        let parsed = parse_pair_training_example(&serde_json::json!({
+            "features": [0.9, 0.8, 0.7, 0.6, 0.5, 1.0],
+            "label": true
+        }))
+        .expect("in-range six-feature row parses");
+        assert!(parsed.has_real_features());
+    }
+
+    /// Held-out eval rows must match the schema the model was fitted on: a
+    /// legacy scalar row must be dropped (and counted), not scored as five
+    /// fabricated zero features.
+    #[tokio::test]
+    async fn held_out_eval_drops_legacy_rows_instead_of_scoring_them_as_zeros() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model_cache = tmp.path().join(".cache").join("laya");
+        std::fs::create_dir_all(&model_cache).unwrap();
+        let dataset = tmp.path().join("dataset").join("v9.0.0");
+        std::fs::create_dir_all(&dataset).unwrap();
+        std::fs::write(
+            dataset.join("train.jsonl"),
+            "{\"features\":[0.9,0.9,0.8,0.9,0.9,1.0],\"label\":true}\n{\"features\":[0.1,0.05,0.02,0.1,0.4,0.0],\"label\":false}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dataset.join("eval.jsonl"),
+            "{\"features\":[0.8,0.8,0.7,0.8,0.8,1.0],\"label\":true}\n{\"features\":[0.2,0.1,0.1,0.2,0.5,0.0],\"label\":false}\n{\"score\":0.5,\"label\":true}\n",
+        )
+        .unwrap();
+        let t = Trainer::new(Arc::new(LocalTrainingRuntime {
+            python: PathBuf::from("/nonexistent/python"),
+            laya_train: PathBuf::from("/nonexistent/laya-train"),
+            model_cache: model_cache.clone(),
+        }));
+        t.train_candidate(&"v9.0.0".to_string()).await.unwrap();
+        let cand = model_cache.join("candidates/v9.0.0");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(cand.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["pair_count"], 2);
+        assert_eq!(manifest["legacy_eval_rows_excluded"], 1);
+        assert_eq!(
+            manifest["calibration_tier"], "ProxyInternal",
+            "a legacy held-out row means the partition is not all real features"
+        );
+        let calibration: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(cand.join("calibration.json")).unwrap())
+                .unwrap();
+        assert_eq!(calibration["source"], "builtin_logistic_regression_v1");
+        assert_eq!(calibration["legacy_eval_rows_excluded"], 1);
+        let eval: EvaluationReport =
+            serde_json::from_str(&std::fs::read_to_string(cand.join("eval_report.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            eval.suites[0].metrics["pair_count"], 2,
+            "the legacy eval row must not be scored as a six-feature zero vector"
+        );
+    }
+
+    /// An out-of-range feature array is not "real" evidence: with no valid
+    /// feature rows the bundle must not claim DatasetCalibrated.
+    #[tokio::test]
+    async fn out_of_range_feature_rows_cannot_certify_dataset_tier() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model_cache = tmp.path().join(".cache").join("laya");
+        std::fs::create_dir_all(&model_cache).unwrap();
+        let dataset = tmp.path().join("dataset").join("v10.0.0");
+        std::fs::create_dir_all(&dataset).unwrap();
+        std::fs::write(
+            dataset.join("train.jsonl"),
+            "{\"features\":[999.0,999.0,999.0,999.0,999.0,999.0],\"label\":true}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dataset.join("eval.jsonl"),
+            "{\"features\":[0.8,0.8,0.7,0.8,0.8,1.0],\"label\":true}\n{\"features\":[0.2,0.1,0.1,0.2,0.5,0.0],\"label\":false}\n",
+        )
+        .unwrap();
+        let t = Trainer::new(Arc::new(LocalTrainingRuntime {
+            python: PathBuf::from("/nonexistent/python"),
+            laya_train: PathBuf::from("/nonexistent/laya-train"),
+            model_cache: model_cache.clone(),
+        }));
+        t.train_candidate(&"v10.0.0".to_string()).await.unwrap();
+        let cand = model_cache.join("candidates/v10.0.0");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(cand.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            manifest["calibration_tier"], "ProxyInternal",
+            "out-of-range feature arrays must never certify DatasetCalibrated"
+        );
+        let calibration: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(cand.join("calibration.json")).unwrap())
+                .unwrap();
+        assert_eq!(calibration["source"], "builtin_proxy_fixture");
     }
 }
