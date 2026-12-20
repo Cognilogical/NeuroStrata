@@ -10537,7 +10537,7 @@ const executeAfterHandler = async (
     }
   }
 
-  // 3. JIT file-touch recall (deduplicated per sessionId:epoch:absolutePath).
+  // 3. JIT file-touch recall (deduplicated per sessionId:agentId:epoch:absolutePath).
   if (toolName !== '' && isFileTouchTool(toolName)) {
     const filePath =
       event?.args?.path ??
@@ -10547,7 +10547,15 @@ const executeAfterHandler = async (
     if (filePath) {
       const fp = absoluteToolPath(String(filePath), agentDirFromCtx(pluginCtx))
       const resolved: { path?: string } = {}
-      const dedupKey = `${sessionId ?? '__no_session__'}:${epoch}:${fp}`
+      const agentId =
+        asString((event as Record<string, unknown>)?.agent_id) ??
+        asString((event as Record<string, unknown>)?.agentId) ??
+        (sessionId ? callerSession(sessionId).agentId : undefined)
+      // The daemon scopes a subagent's context by (top-level session,
+      // agent): a parent lifecycle reset must clear its child's ledger, and
+      // two subagents of one session must not suppress each other's files
+      // (F0388/F0390).
+      const dedupKey = `${sessionId ?? '__no_session__'}:${agentId ?? ''}:${epoch}:${fp}`
       const seen = sessionSeenFiles(sessionId)
       // A before-handler record for this path, still fresh, means the lookup
       // for this call already happened: consume it once (F0372).
@@ -10562,12 +10570,6 @@ const executeAfterHandler = async (
       } else if (!seen.has(dedupKey)) {
         let snippets: string[] = []
         try {
-          const agentId =
-            asString((event as Record<string, unknown>)?.agent_id) ??
-            asString((event as Record<string, unknown>)?.agentId) ??
-            (sessionId ? callerSession(sessionId).agentId : undefined)
-          // The daemon scopes a subagent's context by (top-level session,
-          // agent): a parent lifecycle reset must clear its child's ledger.
           const prefetchSessionId = sessionId
             ? callerSession(sessionId).sessionId
             : sessionId

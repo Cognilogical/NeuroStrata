@@ -8542,7 +8542,7 @@ const executeAfterHandler = async (output, secondArg) => {
             suffixParts.push(`[NeuroStrata Plugin — TASK INTENT DETECTED]\nDetected intent markers: ${markerList} — consider creating a task to track this work.`);
         }
     }
-    // 3. JIT file-touch recall (deduplicated per sessionId:epoch:absolutePath).
+    // 3. JIT file-touch recall (deduplicated per sessionId:agentId:epoch:absolutePath).
     if (toolName !== '' && isFileTouchTool(toolName)) {
         const filePath = event?.args?.path ??
             event?.args?.filePath ??
@@ -8551,7 +8551,14 @@ const executeAfterHandler = async (output, secondArg) => {
         if (filePath) {
             const fp = absoluteToolPath(String(filePath), agentDirFromCtx(pluginCtx));
             const resolved = {};
-            const dedupKey = `${sessionId ?? '__no_session__'}:${epoch}:${fp}`;
+            const agentId = asString(event?.agent_id) ??
+                asString(event?.agentId) ??
+                (sessionId ? callerSession(sessionId).agentId : undefined);
+            // The daemon scopes a subagent's context by (top-level session,
+            // agent): a parent lifecycle reset must clear its child's ledger, and
+            // two subagents of one session must not suppress each other's files
+            // (F0388/F0390).
+            const dedupKey = `${sessionId ?? '__no_session__'}:${agentId ?? ''}:${epoch}:${fp}`;
             const seen = sessionSeenFiles(sessionId);
             // A before-handler record for this path, still fresh, means the lookup
             // for this call already happened: consume it once (F0372).
@@ -8566,11 +8573,6 @@ const executeAfterHandler = async (output, secondArg) => {
             else if (!seen.has(dedupKey)) {
                 let snippets = [];
                 try {
-                    const agentId = asString(event?.agent_id) ??
-                        asString(event?.agentId) ??
-                        (sessionId ? callerSession(sessionId).agentId : undefined);
-                    // The daemon scopes a subagent's context by (top-level session,
-                    // agent): a parent lifecycle reset must clear its child's ledger.
                     const prefetchSessionId = sessionId
                         ? callerSession(sessionId).sessionId
                         : sessionId;
@@ -10050,11 +10052,18 @@ function createOpenClawShim() {
                     sessionId: activeSessionId
                 });
                 const snippets = recalls.flatMap((r) => r.snippets);
+                const recalled = recalls.filter((r) => r.snippets.length > 0);
                 if (snippets.length > 0) {
                     const conversation = requireCtx().conversation;
-                    if (typeof conversation?.injectSystemMessage !== 'function')
-                        throw new Error('conversation.injectSystemMessage is unavailable');
-                    await conversation.injectSystemMessage(`[NeuroStrata] Governing memories for ${op.path}:\n${snippets.join('\n')}`);
+                    if (typeof conversation?.injectSystemMessage !== 'function') {
+                        // The recall happened but cannot reach the agent: say so as the
+                        // injection failure it is, with how many recalls were lost, not
+                        // as a prefetch error (F0383).
+                        requireCtx().logger?.warn?.(`File-touch recall not injected: conversation.injectSystemMessage is unavailable (${recalled.length} recall(s) lost)`, { path: op.path, lost: recalled.length });
+                    }
+                    else {
+                        await conversation.injectSystemMessage(`[NeuroStrata] Governing memories for ${op.path}:\n${snippets.join('\n')}`);
+                    }
                 }
             }
             catch (error) {

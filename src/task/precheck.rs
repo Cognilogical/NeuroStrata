@@ -450,4 +450,61 @@ mod tests {
             "a same-count source change must still change the fingerprint"
         );
     }
+
+    /// F0561: the summary carries both the resolved target a normalization
+    /// pass would write and the raw target as stored. The gate refuses while a
+    /// declared target exists, so the blocking error is where the precheck can
+    /// observe the classification; the Ok path always has both lists empty.
+    #[tokio::test]
+    async fn precheck_blocks_a_raw_target_that_resolves_to_a_materialized_id() {
+        let mock = crate::guard::testkit::MockStore::new();
+        for (id, metadata) in [
+            ("ns::3::src/x.rs", serde_json::json!({})),
+            ("rule-1", serde_json::json!({ "governs": ["src/x.rs"] })),
+        ] {
+            crate::traits::VectorStore::upsert(
+                &mock,
+                "ns",
+                id,
+                vec![0.0; 4],
+                crate::traits::MemoryPayload {
+                    content: String::new(),
+                    user_id: "auto-ingestor".into(),
+                    memory_type: "file".into(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let snapshot = vec![("src".to_string(), 3_u64, 1_u64)];
+        mock.set_active_generation_snapshot_seq(vec![snapshot.clone(), snapshot]);
+        let store: &dyn crate::traits::VectorStore = &mock;
+        let error = normalize_and_precheck_namespace(store, "ns")
+            .await
+            .expect_err("a resolvable but not materialized target is fixable and blocks");
+        assert!(
+            error.contains("AC4 blocked: 1 resolvable targets dirty"),
+            "the raw target classified as one declared target: {error}"
+        );
+    }
+
+    /// The fingerprint census test above counts; this one pins the summary
+    /// fields a caller consumes: with no declared targets both lists are
+    /// empty, so a later change that starts leaking raw spellings into the
+    /// Ok path is caught.
+    #[tokio::test]
+    async fn precheck_ok_summary_carries_no_declared_or_raw_targets() {
+        let mock = crate::guard::testkit::MockStore::new();
+        mock.set_active_generation_snapshot_seq(vec![Vec::new(), Vec::new()]);
+        let store: &dyn crate::traits::VectorStore = &mock;
+        let summary = normalize_and_precheck_namespace(store, "ns")
+            .await
+            .expect("an empty snapshot is an answer");
+        assert!(summary.declared_targets.is_empty());
+        assert!(summary.raw_declared_targets.is_empty());
+    }
 }
