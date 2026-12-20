@@ -57,7 +57,7 @@ const MAX_FUZZY_EXPANSIONS: usize = 50;
 
 /// A document as the lexical index sees it. The store derives the filter flags
 /// from metadata when it builds the document; the engine never parses JSON.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LexicalDoc {
     pub id: String,
     pub namespace: String,
@@ -162,13 +162,6 @@ pub struct NamespaceIndex {
 }
 
 impl NamespaceIndex {
-    pub fn new() -> Self {
-        Self {
-            field_weights: DEFAULT_FIELD_WEIGHTS,
-            ..Self::default()
-        }
-    }
-
     pub fn len(&self) -> usize {
         self.docs.len()
     }
@@ -179,8 +172,15 @@ impl NamespaceIndex {
 
     fn add(&mut self, doc: LexicalDoc) {
         let key = doc.key();
-        if self.docs.contains_key(&key) {
-            self.remove_key(&key);
+        match self.docs.get(&key) {
+            // Replacing a row walks all postings. A second load of a whole
+            // project did that for every row and kept a thread busy for a
+            // minute.
+            Some(current) if *current == doc => return,
+            Some(_) => {
+                self.remove_key(&key);
+            }
+            None => {}
         }
 
         let mut terms: BTreeSet<String> = BTreeSet::new();
@@ -285,10 +285,7 @@ impl LexicalIndex {
             return;
         }
         let namespace = doc.namespace.clone();
-        self.namespaces
-            .entry(namespace)
-            .or_insert_with(NamespaceIndex::new)
-            .add(doc);
+        self.namespaces.entry(namespace).or_default().add(doc);
     }
 
     /// Insert or replace a document, returning whether it replaced one.
@@ -593,7 +590,7 @@ pub fn tokenize_whitespace(text: &str) -> Vec<String> {
 /// boundaries, lowercase, and strip punctuation from the edges.
 pub fn tokenize_code(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for segment in text.split(|c: char| matches!(c, '/' | '\\' | '.' | ':' | '_' | '-')) {
+    for segment in text.split(['/', '\\', '.', ':', '_', '-']) {
         let segment = segment.trim_matches(|c: char| !c.is_alphanumeric());
         if segment.is_empty() {
             continue;
@@ -672,8 +669,8 @@ fn retirement_visible(doc: &LexicalDoc, now: i64, as_of: Option<i64>) -> bool {
     // Tantivy index mirrors it with its `has_valid_to` field, so the query
     // filter and the per-hit veto cannot disagree and starve a page slot.
     match as_of {
-        None => doc.valid_to.map_or(true, |v| v > now),
-        Some(ts) => doc.valid_from.unwrap_or(0) <= ts && doc.valid_to.map_or(true, |v| ts < v),
+        None => doc.valid_to.is_none_or(|v| v > now),
+        Some(ts) => doc.valid_from.unwrap_or(0) <= ts && doc.valid_to.is_none_or(|v| ts < v),
     }
 }
 

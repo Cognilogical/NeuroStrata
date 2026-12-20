@@ -438,6 +438,12 @@ pub struct OutboxConfig {
     /// a later start; the cap exists so an unexpectedly large outbox cannot
     /// balloon startup memory in one go.
     pub replay_limit: usize,
+    /// Consecutive failed deliveries after which an entry is retired to the
+    /// dead-letter log instead of retried forever. `0` disables the cap.
+    /// Retiring acknowledges the entry only after its dead-letter line is
+    /// durable, so a permanently failing subscriber cannot wedge a class's
+    /// offset for the life of the file.
+    pub dead_letter_after: u32,
 }
 
 impl Default for OutboxConfig {
@@ -447,6 +453,9 @@ impl Default for OutboxConfig {
             // replayed in later batches; startup never tries to materialise an
             // unbounded file in memory.
             replay_limit: 10_000,
+            // With the 5 s backoff ceiling this is a few minutes of retries
+            // before the entry is set aside for an operator.
+            dead_letter_after: 8,
         }
     }
 }
@@ -497,6 +506,9 @@ pub struct ThalamicBus {
     /// Consecutive failures per durable delivery, driving bounded exponential
     /// backoff. A successful ack clears the entry.
     retry_backoff: RetryBackoff,
+    /// Failed attempts after which a durable entry is dead-lettered. `0`
+    /// keeps the retry loop unbounded.
+    dead_letter_after: u32,
 }
 
 /// Log a poisoned subscriber-registry acquisition once per bus (#470).
@@ -531,7 +543,8 @@ impl ThalamicBus {
     /// entry keeps its original place in the class's sequence.
     pub fn with_outbox(capacity: usize, outbox: EventOutbox, config: OutboxConfig) -> Self {
         let outbox = Arc::new(outbox);
-        let bus = Self::assemble(capacity, Some(outbox.clone()));
+        let mut bus = Self::assemble(capacity, Some(outbox.clone()));
+        bus.dead_letter_after = config.dead_letter_after;
         let generation = outbox.generation();
         let mut replayed = 0u64;
         for class in EventClass::all() {
@@ -596,6 +609,7 @@ impl ThalamicBus {
             mesh_binding: Mutex::new(None),
             checked_acks: Arc::new(Mutex::new(HashMap::new())),
             retry_backoff: Arc::new(Mutex::new(HashMap::new())),
+            dead_letter_after: OutboxConfig::default().dead_letter_after,
         }
     }
 
@@ -617,6 +631,7 @@ impl ThalamicBus {
                         publish_lock: self.publish_lock.clone(),
                         checked_acks: self.checked_acks.clone(),
                         retry_backoff: self.retry_backoff.clone(),
+                        dead_letter_after: self.dead_letter_after,
                         capacity: self.capacity,
                     }),
                 ));
@@ -1368,6 +1383,8 @@ struct DispatchContext {
     publish_lock: Arc<Mutex<()>>,
     checked_acks: CheckedAcks,
     retry_backoff: RetryBackoff,
+    /// Failed attempts after which a durable entry is dead-lettered.
+    dead_letter_after: u32,
     capacity: usize,
 }
 
@@ -1385,6 +1402,7 @@ async fn dispatch(context: DispatchContext) {
         publish_lock,
         checked_acks,
         retry_backoff,
+        dead_letter_after,
         capacity,
     } = context;
     let deps = DeliveryDeps {
@@ -1680,10 +1698,40 @@ async fn dispatch(context: DispatchContext) {
                     attempts,
                 });
                 let shift = attempts.min(6);
-                let pause = RETRY_PAUSE
-                    .saturating_mul(1u32 << shift)
-                    .min(MAX_RETRY_PAUSE);
-                tokio::time::sleep(pause).await;
+                // A permanently failing entry is retired instead of retried
+                // forever: its dead-letter line is synced before the sequence
+                // is acknowledged, so the entry is set aside, never lost.
+                let mut retired = false;
+                if dead_letter_after > 0 && attempts >= dead_letter_after {
+                    if let Some(outbox) = deps.outbox.as_ref() {
+                        match outbox.dead_letter(identity.class, identity.seq, attempts) {
+                            Ok(_) => {
+                                deps.retry_backoff
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&key);
+                                tracing::error!(
+                                    class = identity.class.as_str(),
+                                    seq = identity.seq,
+                                    attempts,
+                                    "durable entry dead-lettered after repeated delivery failures"
+                                );
+                                retired = true;
+                            }
+                            Err(err) => tracing::error!(
+                                class = identity.class.as_str(),
+                                seq = identity.seq,
+                                "dead-lettering the durable entry failed: {err}; it stays pending"
+                            ),
+                        }
+                    }
+                }
+                if !retired {
+                    let pause = RETRY_PAUSE
+                        .saturating_mul(1u32 << shift)
+                        .min(MAX_RETRY_PAUSE);
+                    tokio::time::sleep(pause).await;
+                }
             }
         }
         // The pulse is done: every registered subscriber got an invocation or
@@ -3291,6 +3339,59 @@ mod tests {
         );
     }
 
+    /// The attempt bound end to end: an entry whose subscriber always fails is
+    /// retired to the dead-letter log after the configured attempts instead of
+    /// being retried forever, and the retirement is durable (the pending entry
+    /// is acknowledged only after its log line exists).
+    #[tokio::test]
+    async fn a_permanently_failing_entry_is_dead_lettered_after_the_attempt_cap() {
+        let dir = outbox_dir("bus-dead-letter");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let outbox = EventOutbox::open(&dir).expect("the outbox opens");
+        let bus = ThalamicBus::with_outbox(
+            8,
+            outbox,
+            OutboxConfig {
+                dead_letter_after: 2,
+                ..OutboxConfig::default()
+            },
+        );
+        bus.register(Box::new(AlwaysFailMesh { seen: seen.clone() }));
+
+        let token = RecursionToken::root();
+        bus.emit_checked(created_pulse("dl1"), &token)
+            .await
+            .expect("seq 1 appends");
+        wait_until("both attempts ran", || {
+            seen.lock().expect("always-fail log poisoned").len() >= 2
+        })
+        .await;
+        wait_until("the entry is retired", || {
+            bus.outbox()
+                .expect("outbox attached")
+                .pending(EventClass::Mesh)
+                .is_empty()
+        })
+        .await;
+
+        let dead_letter_path = dir.join(EventOutbox::DEAD_LETTER_FILE);
+        let text = std::fs::read_to_string(&dead_letter_path).expect("the dead-letter log exists");
+        assert_eq!(text.lines().count(), 1, "one retired entry: {text}");
+        assert!(text.contains("\"dl1\""), "the entry is kept: {text}");
+        assert!(
+            text.contains("\"attempts\":2"),
+            "the attempts are kept: {text}"
+        );
+
+        // No third attempt: past the next backoff window the counter is still 2.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            seen.lock().expect("always-fail log poisoned").len(),
+            2,
+            "a retired entry is never delivered again"
+        );
+    }
+
     /// A single push can evict several lossy pulses when the queue already
     /// holds durable entries above the lossy bound. Every evicted pulse must
     /// be counted, so the metrics invariant still holds.
@@ -3489,8 +3590,14 @@ mod tests {
                 .expect("seed a pending entry");
         }
         drop(seeded);
-        let bus =
-            ThalamicBus::with_outbox(16, seeded_outbox(&dir), OutboxConfig { replay_limit: 1 });
+        let bus = ThalamicBus::with_outbox(
+            16,
+            seeded_outbox(&dir),
+            OutboxConfig {
+                replay_limit: 1,
+                ..OutboxConfig::default()
+            },
+        );
         let seen = Arc::new(Mutex::new(Vec::new()));
         bus.register(Box::new(DurableSpy::new("mesh_outbox", seen.clone())));
         bus.emit_checked(created_pulse("m4"), &RecursionToken::root())

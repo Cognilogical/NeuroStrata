@@ -85,7 +85,7 @@ fn enqueue_coalesced(
     let registered: HashSet<PathBuf> = watched_roots
         .lock()
         .map(|roots| roots.clone())
-        .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+        .unwrap_or_else(|poisoned| recover_poisoned(poisoned).clone());
     let mut overflow_roots: Vec<PathBuf> = Vec::new();
     if registered.contains(&event.root) {
         overflow_roots.push(event.root.clone());
@@ -198,19 +198,43 @@ fn removed_file_for(kind: WatchEventKind, native: &EventKind, new_path: Option<&
     }
 }
 
-type PendingRenameMap = HashMap<(PathBuf, usize), (PathBuf, tokio::time::Instant)>;
+/// One pending rename half, keyed by everything that identifies it: the
+/// watched root it was attributed to, the tracker cookie, and the From-side
+/// path. The From path in the key keeps a reused cookie from overwriting an
+/// earlier pending rename in the same root (P3-1); the root is a dedicated
+/// field instead of the wire-level sentinel spelling (D-P2-1).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct PendingRenameKey {
+    root: PathBuf,
+    cookie: usize,
+    from: PathBuf,
+}
+
+/// When one pending half was inserted.
+#[derive(Clone, Copy, Debug)]
+struct PendingRename {
+    at: tokio::time::Instant,
+}
+
+type PendingRenameMap = HashMap<PendingRenameKey, PendingRename>;
 
 /// Least recently inserted pending key. Equal instants break on the full key
 /// so eviction never depends on HashMap iteration order (P3-8).
-fn oldest_pending_key(pending: &PendingRenameMap) -> Option<(PathBuf, usize)> {
+fn oldest_pending_key(pending: &PendingRenameMap) -> Option<PendingRenameKey> {
     pending
         .iter()
-        .min_by(|a, b| {
-            a.1 .1
-                .cmp(&b.1 .1)
-                .then_with(|| a.0 .0.cmp(&b.0 .0))
-                .then_with(|| a.0 .1.cmp(&b.0 .1))
-        })
+        .min_by(|a, b| a.1.at.cmp(&b.1.at).then_with(|| a.0.cmp(b.0)))
+        .map(|(key, _)| key.clone())
+}
+
+/// Least recently inserted pending key attributed to `root`, if that root
+/// has any: the per-root victim that keeps one busy root from evicting
+/// another root's fresh entry (D-P3-3).
+fn oldest_pending_key_in_root(pending: &PendingRenameMap, root: &Path) -> Option<PendingRenameKey> {
+    pending
+        .iter()
+        .filter(|(key, _)| key.root == root)
+        .min_by(|a, b| a.1.at.cmp(&b.1.at).then_with(|| a.0.cmp(b.0)))
         .map(|(key, _)| key.clone())
 }
 
@@ -219,19 +243,43 @@ fn oldest_pending_key(pending: &PendingRenameMap) -> Option<(PathBuf, usize)> {
 /// existing key must never evict an unrelated pending rename.
 fn insert_pending_rename(
     pending: &mut PendingRenameMap,
-    key: (PathBuf, usize),
-    path: PathBuf,
+    root: PathBuf,
+    cookie: usize,
+    from: PathBuf,
     at: tokio::time::Instant,
 ) {
     // Prune orphaned cookies first: both halves of a rename arrive together,
     // so an entry older than the TTL can no longer pair (P3-4).
-    pending.retain(|_, (_, inserted)| at.saturating_duration_since(*inserted) <= RENAME_COOKIE_TTL);
+    pending.retain(|_, half| at.saturating_duration_since(half.at) <= RENAME_COOKIE_TTL);
+    let key = PendingRenameKey { root, cookie, from };
     if !pending.contains_key(&key) && pending.len() >= MAX_RENAME_COOKIES {
-        if let Some(old_key) = oldest_pending_key(pending) {
+        // The cap is global, but the victim comes from the incoming key's
+        // own root whenever that root has one: a busy root then recycles
+        // its own oldest half instead of evicting a fresh entry another
+        // root just inserted (D-P3-3). Only a root with nothing pending
+        // falls back to the global oldest.
+        let victim =
+            oldest_pending_key_in_root(pending, &key.root).or_else(|| oldest_pending_key(pending));
+        if let Some(old_key) = victim {
             pending.remove(&old_key);
         }
     }
-    pending.insert(key, (path, at));
+    pending.insert(key, PendingRename { at });
+}
+
+/// The most recently inserted pending half in `root` for `cookie`: a reused
+/// tracker id consumes its newest From first, and the full-key tiebreak
+/// makes the choice independent of map order (P3-1).
+fn newest_pending_in_root(
+    pending: &PendingRenameMap,
+    root: &Path,
+    cookie: usize,
+) -> Option<PendingRenameKey> {
+    pending
+        .keys()
+        .filter(|key| key.root == root && key.cookie == cookie)
+        .max_by(|a, b| pending[a].at.cmp(&pending[b].at).then_with(|| b.cmp(a)))
+        .cloned()
 }
 
 /// Normalize a path for identity/comparison by resolving the longest existing
@@ -286,6 +334,20 @@ fn normalize_watch_path(path: &Path) -> PathBuf {
     }
 }
 
+/// Recover a poisoned lock's data, warning once per process: a poison means a
+/// holder panicked, and silently carrying on hides that from the operator
+/// (N-D3). Once, because a poisoned lock stays poisoned -- every later
+/// acquisition would otherwise repeat the same warning.
+fn recover_poisoned<T>(poisoned: std::sync::PoisonError<T>) -> T {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            "recovered a poisoned lock after a holder panicked; using its last written state"
+        );
+    }
+    poisoned.into_inner()
+}
+
 /// Wire-level root field: the containing root, or `/` as the no-match
 /// sentinel. The sentinel is a display convention only -- internal decisions
 /// carry `Option<PathBuf>`, so a genuinely registered `/` root is never
@@ -302,8 +364,9 @@ fn root_or_sentinel(root: Option<&PathBuf>) -> PathBuf {
 /// Matching is the union of two arms (R4): the canonicalized path against a
 /// stored canonical root, and the raw path against the stored spelling. The
 /// raw arm keeps best-effort attribution for gone sources; it never widens
-/// what is *registered*, only what an event is attributed to. The longest
-/// match wins; on equal length a normalized-arm match beats a raw-only one
+/// what is *registered*, only what an event is attributed to. The deepest
+/// match wins -- component depth, not byte length, so a spelling cannot skew
+/// identity (P3-5); on equal depth a normalized-arm match beats a raw-only one
 /// (R5), then the lexicographically smallest root decides (N2). Set iteration
 /// order never decides.
 fn containing_watched_root_in(path: &Path, roots: &HashSet<PathBuf>) -> Option<PathBuf> {
@@ -317,10 +380,10 @@ fn containing_watched_root_in(path: &Path, roots: &HashSet<PathBuf>) -> Option<P
         let better = match best {
             None => true,
             Some((candidate, candidate_normalized)) => {
-                root.as_os_str()
-                    .len()
-                    .cmp(&candidate.as_os_str().len())
-                    // Equal length: the canonical arm names the physical
+                root.components()
+                    .count()
+                    .cmp(&candidate.components().count())
+                    // Equal depth: the canonical arm names the physical
                     // container, the raw arm only a spelling.
                     .then_with(|| normalized_match.cmp(&candidate_normalized))
                     .then_with(|| candidate.cmp(root))
@@ -343,9 +406,7 @@ fn containing_watched_root_in(path: &Path, roots: &HashSet<PathBuf>) -> Option<P
 /// lock (N1).
 #[cfg(test)]
 fn containing_watched_root(path: &Path, watched_roots: &Mutex<HashSet<PathBuf>>) -> PathBuf {
-    let roots = watched_roots
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let roots = watched_roots.lock().unwrap_or_else(recover_poisoned);
     let matched = containing_watched_root_in(path, &roots);
     root_or_sentinel(matched.as_ref())
 }
@@ -359,23 +420,24 @@ fn roots_overlap(a: &Path, b: &Path) -> bool {
 }
 
 /// Total order over pending-rename candidates: larger is better. Most
-/// specific root first (byte length; for canonical prefix-related roots this
-/// equals component depth, P3-1), then most recent insertion, then the
-/// lexicographically smallest root.
+/// specific root first by component depth -- a byte length is a proxy that a
+/// spelling can skew, while depth is the containment property that matters
+/// (P3-5) -- then most recent insertion, then the lexicographically smallest
+/// root.
 ///
 /// Extracted so every leg has a direct oracle (NF1): two distinct overlapping
-/// roots can never tie on length, so recency and lexicographic legs are
+/// roots can never tie on depth, so recency and lexicographic legs are
 /// unreachable through the filter alone.
 fn pending_candidate_cmp(
-    a: (&(PathBuf, usize), &(PathBuf, tokio::time::Instant)),
-    b: (&(PathBuf, usize), &(PathBuf, tokio::time::Instant)),
+    a: (&PendingRenameKey, &PendingRename),
+    b: (&PendingRenameKey, &PendingRename),
 ) -> std::cmp::Ordering {
-    a.0 .0
-        .as_os_str()
-        .len()
-        .cmp(&b.0 .0.as_os_str().len())
-        .then_with(|| a.1 .1.cmp(&b.1 .1))
-        .then_with(|| b.0 .0.cmp(&a.0 .0))
+    a.0.root
+        .components()
+        .count()
+        .cmp(&b.0.root.components().count())
+        .then_with(|| a.1.at.cmp(&b.1.at))
+        .then_with(|| b.0.cmp(a.0))
 }
 
 /// Choose which pending rename a reused tracker id consumes when its exact
@@ -391,18 +453,18 @@ fn most_specific_overlapping_pending<'a, I>(
     cookie: usize,
     watch_root: Option<&Path>,
     registered: &HashSet<PathBuf>,
-) -> Option<(PathBuf, usize)>
+) -> Option<PendingRenameKey>
 where
-    I: IntoIterator<Item = (&'a (PathBuf, usize), &'a (PathBuf, tokio::time::Instant))>,
+    I: IntoIterator<Item = (&'a PendingRenameKey, &'a PendingRename)>,
 {
     candidates
         .into_iter()
-        .filter(|((root, pending_cookie), _)| {
-            *pending_cookie == cookie
+        .filter(|(key, _)| {
+            key.cookie == cookie
                 && watch_root.is_some_and(|destination| {
-                    roots_overlap(root, destination) && registered.contains(destination)
+                    roots_overlap(&key.root, destination) && registered.contains(destination)
                 })
-                && registered.contains(root)
+                && registered.contains(&key.root)
         })
         .max_by(|a, b| pending_candidate_cmp(*a, *b))
         .map(|(key, _)| key.clone())
@@ -424,7 +486,7 @@ fn translate_native_event(
     let registered: HashSet<PathBuf> = watched_roots
         .lock()
         .map(|roots| roots.clone())
-        .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+        .unwrap_or_else(|poisoned| recover_poisoned(poisoned).clone());
     let watch_root = containing_watched_root_in(&path, &registered);
     let (kind, new_path) = match &event.kind {
         EventKind::Access(_) => return None,
@@ -445,15 +507,15 @@ fn translate_native_event(
             // no-match sentinel is not a root, and admitting it would let it
             // occupy (and evict from) the bounded map (P2-5).
             if let (Some(root), Some(cookie)) = (watch_root.as_ref(), event.tracker()) {
-                let mut pending = pending_renames
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut pending = pending_renames.lock().unwrap_or_else(recover_poisoned);
                 // Bounded insertion: oldest evicted first, deterministic on a
-                // tie (P3-8), and a re-insert of an existing key evicts
-                // nothing (P3-9).
+                // tie (P3-8), a re-insert of an existing key evicts nothing
+                // (P3-9), and a busy root recycles its own oldest half before
+                // any other root's (D-P3-3).
                 insert_pending_rename(
                     &mut pending,
-                    (root.clone(), cookie),
+                    root.clone(),
+                    cookie,
                     path.clone(),
                     tokio::time::Instant::now(),
                 );
@@ -463,18 +525,18 @@ fn translate_native_event(
         EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
             let resolved_new = path.clone();
             let paired = {
-                let mut pending = pending_renames
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut pending = pending_renames.lock().unwrap_or_else(recover_poisoned);
                 event.tracker().and_then(|cookie| {
                     // The snapshot above is authoritative for this event:
                     // `watch_root` is always a root from it, so an exact key
                     // can never name a root that is no longer registered
                     // (P2-2). Fallback candidates were inserted by earlier
                     // events, so both of their sides are re-checked (NF2).
+                    // A reused cookie consumes its newest half in this root,
+                    // never an older From that would mis-pair (P3-1).
                     if let Some(root) = watch_root.as_ref() {
-                        if let Some(pair) = pending.remove(&(root.clone(), cookie)) {
-                            return Some(pair);
+                        if let Some(key) = newest_pending_in_root(&pending, root, cookie) {
+                            return pending.remove(&key).map(|half| (key.from, half.at));
                         }
                     }
                     // A move across a watched-root boundary (outer <-> nested)
@@ -489,7 +551,7 @@ fn translate_native_event(
                         watch_root.as_deref(),
                         &registered,
                     );
-                    related.and_then(|key| pending.remove(&key))
+                    related.and_then(|key| pending.remove(&key).map(|half| (key.from, half.at)))
                 })
             };
             if let Some((old, _)) = paired {
@@ -829,28 +891,60 @@ impl WatchEventSource for NotifyEventSource {
         // watching the raw spelling and recording the canonical one let a
         // pathname swap between the two name different objects.
         let normalized = normalize_watch_path(root);
-        {
+        // Register before watching, not after (P3-19): an event delivered the
+        // instant the watch starts must already find its root, or it is
+        // attributed to the no-match sentinel and lost. A root we cannot
+        // watch is rolled back, so the fail-closed invariant holds: only a
+        // successfully watched root stays recorded. The watcher and root-set
+        // guards are still never nested.
+        let newly_registered = {
+            let mut roots = self
+                .watched_roots
+                .lock()
+                .map_err(|_| "watch roots mutex poisoned".to_string())?;
+            roots.insert(normalized.clone())
+        };
+        let watch_result = (|| {
             let mut watcher = self
                 .watcher
                 .lock()
                 .map_err(|_| "watch watcher mutex poisoned".to_string())?;
             watcher
                 .watch(&normalized, notify::RecursiveMode::Recursive)
-                .map_err(|err| format!("could not watch {}: {err}", normalized.display()))?;
+                .map_err(|err| format!("could not watch {}: {err}", normalized.display()))
+        })();
+        if let Err(err) = watch_result {
+            if newly_registered {
+                if let Ok(mut roots) = self.watched_roots.lock() {
+                    roots.remove(&normalized);
+                }
+            }
+            return Err(err);
         }
-        {
-            let mut roots = self
-                .watched_roots
+        let alias_result = (|| {
+            let mut aliases = self
+                .watch_aliases
                 .lock()
-                .map_err(|_| "watch roots mutex poisoned".to_string())?;
-            roots.insert(normalized.clone());
+                .map_err(|_| "watch aliases mutex poisoned".to_string())?;
+            aliases.insert(normalized.clone(), normalized.clone());
+            aliases.insert(root.to_path_buf(), normalized.clone());
+            Ok::<(), String>(())
+        })();
+        if let Err(err) = alias_result {
+            // Roll back only a watch this call installed. For an already-
+            // registered root (re-arm / retry), tearing down the live watch
+            // would leave the root registered but unwatched; keep the existing
+            // watch+registration intact and report the alias failure.
+            if newly_registered {
+                if let Ok(mut watcher) = self.watcher.lock() {
+                    let _ = watcher.unwatch(&normalized);
+                }
+                if let Ok(mut roots) = self.watched_roots.lock() {
+                    roots.remove(&normalized);
+                }
+            }
+            return Err(err);
         }
-        let mut aliases = self
-            .watch_aliases
-            .lock()
-            .map_err(|_| "watch aliases mutex poisoned".to_string())?;
-        aliases.insert(normalized.clone(), normalized.clone());
-        aliases.insert(root.to_path_buf(), normalized);
         Ok(())
     }
 
@@ -1676,10 +1770,10 @@ impl IngestWatchService {
         // (retry_at, then bursts) is shared with `fire` and checked by the
         // ranked guards.
         self.lock_retry_at()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(recover_poisoned)
             .remove(&key);
         self.lock_bursts()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(recover_poisoned)
             .remove(&key);
         drop(state);
         Ok(true)
@@ -2242,6 +2336,81 @@ mod tests {
         }
     }
 
+    /// #746 P2: a watcher-lock failure must not leave the root registered as
+    /// active (fail closed), and must not nest the root-set lock under the
+    /// watcher guard.
+    #[test]
+    fn watch_root_rolls_back_registration_when_watcher_lock_is_poisoned() {
+        let src = NotifyEventSource::new().expect("source");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = src.watcher.lock().unwrap();
+            panic!("poison watcher mutex");
+        }));
+
+        let err = src.watch_root(&root).unwrap_err();
+        assert!(err.contains("poisoned"), "{err}");
+        let roots = src.watched_roots.lock().unwrap();
+        assert!(
+            !roots.contains(&normalize_watch_path(&root)),
+            "failed watch must not leave root registered: {roots:?}"
+        );
+    }
+
+    /// #746 P2: an alias-map lock failure after a successful watch must roll
+    /// the registration back so a stale root cannot misattribute events.
+    #[test]
+    fn watch_root_rolls_back_registration_when_alias_lock_is_poisoned() {
+        let src = NotifyEventSource::new().expect("source");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = src.watch_aliases.lock().unwrap();
+            panic!("poison alias mutex");
+        }));
+
+        let err = src.watch_root(&root).unwrap_err();
+        assert!(err.contains("poisoned"), "{err}");
+        let roots = src.watched_roots.lock().unwrap();
+        assert!(
+            !roots.contains(&normalize_watch_path(&root)),
+            "alias-lock failure must not leave root registered: {roots:?}"
+        );
+    }
+
+    /// #746 P3: alias-lock poison for an already-registered root must not
+    /// unwind the existing watch/registration (only a watch this call
+    /// installed is rolled back).
+    #[test]
+    fn watch_root_keeps_existing_registration_when_alias_lock_is_poisoned() {
+        let src = NotifyEventSource::new().expect("source");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+
+        src.watch_root(&root).expect("initial watch");
+        let normalized = normalize_watch_path(&root);
+        assert!(src.watched_roots.lock().unwrap().contains(&normalized));
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = src.watch_aliases.lock().unwrap();
+            panic!("poison alias mutex");
+        }));
+
+        let err = src.watch_root(&root).unwrap_err();
+        assert!(err.contains("poisoned"), "{err}");
+        let roots = src.watched_roots.lock().unwrap();
+        assert!(
+            roots.contains(&normalized),
+            "existing watch registration must remain on alias-lock failure: {roots:?}"
+        );
+    }
+
     /// Regression for #384: a channel-full drop must leave a durable marker for
     /// the dropped event's root instead of silently discarding it.
     #[test]
@@ -2692,12 +2861,38 @@ mod tests {
         let deeper = inner.join("deep");
         let registered = HashSet::from([outer.clone(), inner.clone(), deeper.clone()]);
         let at = tokio::time::Instant::now();
+        let half = PendingRename { at };
         let candidates = [
-            ((outer.clone(), 7), (outer.join("old-outer.rs"), at)),
-            ((inner.clone(), 7), (inner.join("old-inner.rs"), at)),
-            ((deeper.clone(), 7), (deeper.join("old-deep.rs"), at)),
+            (
+                PendingRenameKey {
+                    root: outer.clone(),
+                    cookie: 7,
+                    from: outer.join("old-outer.rs"),
+                },
+                half,
+            ),
+            (
+                PendingRenameKey {
+                    root: inner.clone(),
+                    cookie: 7,
+                    from: inner.join("old-inner.rs"),
+                },
+                half,
+            ),
+            (
+                PendingRenameKey {
+                    root: deeper.clone(),
+                    cookie: 7,
+                    from: deeper.join("old-deep.rs"),
+                },
+                half,
+            ),
         ];
-        let expected = Some((deeper, 7));
+        let expected = Some(PendingRenameKey {
+            root: deeper.clone(),
+            cookie: 7,
+            from: deeper.join("old-deep.rs"),
+        });
         // Every visitation order must agree; least-specific-first is the one a
         // first-match implementation would fail.
         for order in [[0usize, 1, 2], [2, 1, 0], [1, 0, 2], [0, 2, 1]] {
@@ -2783,7 +2978,11 @@ mod tests {
             .add_path(root.join("old.rs"))
             .set_tracker(41);
         assert!(translate_native_event(&from, &pending, &roots).is_some());
-        assert!(pending.lock().unwrap().contains_key(&(root.clone(), 41)));
+        assert!(pending.lock().unwrap().contains_key(&pending_key(
+            "/tmp/watch-race",
+            41,
+            "/tmp/watch-race/old.rs"
+        )));
 
         roots.lock().unwrap().clear();
         let to = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
@@ -2802,10 +3001,7 @@ mod tests {
             .set_tracker(42);
         assert!(translate_native_event(&from_outside, &pending, &roots).is_some());
         assert!(
-            !pending
-                .lock()
-                .unwrap()
-                .contains_key(&(PathBuf::from("/"), 42)),
+            !pending.lock().unwrap().keys().any(|key| key.cookie == 42),
             "the no-match sentinel must not enter the pending map"
         );
         let to_outside = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
@@ -2815,12 +3011,12 @@ mod tests {
         assert_eq!(translated.kind, WatchEventKind::Create);
     }
 
-    /// R5: on equal root length the canonical arm beats a raw-only spelling,
+    /// R5: on equal root depth the canonical arm beats a raw-only spelling,
     /// even though the raw root sorts first lexicographically. Without the arm
     /// tie-break the lexicographic leg would pick the link spelling.
     #[cfg(unix)]
     #[test]
-    fn containing_watched_root_prefers_the_normalized_arm_on_equal_length() {
+    fn containing_watched_root_prefers_the_normalized_arm_on_equal_depth() {
         let dir = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(dir.path()).unwrap();
         let real = base.join("real");
@@ -2829,12 +3025,61 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let path = link.join("file.rs");
         assert_eq!(
-            real.as_os_str().len(),
-            link.as_os_str().len(),
-            "fixture must tie on length"
+            real.components().count(),
+            link.components().count(),
+            "fixture must tie on depth"
         );
         let roots = HashSet::from([real.clone(), link.clone()]);
         assert_eq!(containing_watched_root_in(&path, &roots), Some(real));
+    }
+
+    /// N-D3: a poisoned lock is recovered with its last written state (the
+    /// same policy on every lock), not treated as empty or as a hard error.
+    #[test]
+    fn a_poisoned_lock_recovers_its_last_written_state() {
+        let lock = std::sync::Arc::new(Mutex::new(41));
+        let held = std::sync::Arc::clone(&lock);
+        let _ = std::thread::spawn(move || {
+            let _guard = held.lock().unwrap();
+            panic!("holder panics");
+        })
+        .join();
+        assert!(lock.lock().is_err(), "the lock is poisoned");
+        assert_eq!(*lock.lock().unwrap_or_else(recover_poisoned), 41);
+    }
+
+    /// P3-19: the root is registered before the watch starts, so no event can
+    /// land in the window between; a failed watch rolls that registration
+    /// back and records nothing.
+    #[test]
+    fn a_failed_watch_records_no_root() {
+        let source = NotifyEventSource::new().expect("watcher");
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        assert!(source.watch_root(&missing).is_err());
+        assert!(
+            !source
+                .watched_roots
+                .lock()
+                .unwrap()
+                .contains(&normalize_watch_path(&missing)),
+            "a root we cannot watch must never be recorded as active"
+        );
+        source.watch_root(dir.path()).expect("a real root watches");
+        assert!(source
+            .watched_roots
+            .lock()
+            .unwrap()
+            .contains(&normalize_watch_path(dir.path())));
+        source.unwatch_root(dir.path()).expect("unwatch");
+    }
+
+    fn pending_key(root: &str, cookie: usize, from: &str) -> PendingRenameKey {
+        PendingRenameKey {
+            root: PathBuf::from(root),
+            cookie,
+            from: PathBuf::from(from),
+        }
     }
 
     /// P3-8: equal insertion instants are broken by the full key, never by
@@ -2843,12 +3088,65 @@ mod tests {
     fn oldest_pending_key_breaks_instant_ties_on_the_key() {
         let at = tokio::time::Instant::now();
         let mut pending: PendingRenameMap = HashMap::new();
-        pending.insert((PathBuf::from("/b"), 2), (PathBuf::from("/b/x"), at));
-        pending.insert((PathBuf::from("/a"), 9), (PathBuf::from("/a/x"), at));
-        assert_eq!(oldest_pending_key(&pending), Some((PathBuf::from("/a"), 9)));
+        pending.insert(pending_key("/b", 2, "/b/x"), PendingRename { at });
+        pending.insert(pending_key("/a", 9, "/a/x"), PendingRename { at });
+        assert_eq!(
+            oldest_pending_key(&pending),
+            Some(pending_key("/a", 9, "/a/x"))
+        );
         let later = at + Duration::from_millis(1);
-        pending.insert((PathBuf::from("/0"), 1), (PathBuf::from("/0/x"), later));
-        assert_eq!(oldest_pending_key(&pending), Some((PathBuf::from("/a"), 9)));
+        pending.insert(pending_key("/0", 1, "/0/x"), PendingRename { at: later });
+        assert_eq!(
+            oldest_pending_key(&pending),
+            Some(pending_key("/a", 9, "/a/x"))
+        );
+    }
+
+    /// D-P3-3: the cap is global, but a busy root recycles its own oldest
+    /// pending half; another root's newer entry is never the victim.
+    #[test]
+    fn insert_pending_rename_evicts_within_the_busy_root_first() {
+        let at = tokio::time::Instant::now();
+        let mut pending: PendingRenameMap = HashMap::new();
+        pending.insert(
+            pending_key("/busy", 1, "/busy/old"),
+            PendingRename {
+                at: at + Duration::from_millis(1),
+            },
+        );
+        pending.insert(
+            pending_key("/quiet", 2, "/quiet/fresh"),
+            PendingRename {
+                at: at + Duration::from_millis(2),
+            },
+        );
+        // Fill the rest of the map with the busy root, so the global oldest
+        // is the quiet root's entry while the busy root has its own victim.
+        for i in 0..MAX_RENAME_COOKIES - 2 {
+            pending.insert(
+                pending_key("/busy", 100 + i, "/busy/filler"),
+                PendingRename {
+                    at: at + Duration::from_millis(10 + i as u64),
+                },
+            );
+        }
+        assert_eq!(pending.len(), MAX_RENAME_COOKIES);
+        insert_pending_rename(
+            &mut pending,
+            PathBuf::from("/busy"),
+            999,
+            PathBuf::from("/busy/new"),
+            at + Duration::from_secs(1),
+        );
+        assert_eq!(pending.len(), MAX_RENAME_COOKIES);
+        assert!(
+            pending.contains_key(&pending_key("/quiet", 2, "/quiet/fresh")),
+            "another root's fresh entry survives a busy root's insert"
+        );
+        assert!(
+            !pending.contains_key(&pending_key("/busy", 1, "/busy/old")),
+            "the busy root evicted its own oldest"
+        );
     }
 
     /// P3-9: at capacity, re-inserting an existing key evicts nothing.
@@ -2861,16 +3159,18 @@ mod tests {
         let mut pending: PendingRenameMap = (0..MAX_RENAME_COOKIES)
             .map(|i| {
                 (
-                    (PathBuf::from(format!("/r{i}")), i),
-                    (PathBuf::from("/p"), at + Duration::from_millis(i as u64)),
+                    pending_key(&format!("/r{i}"), i, "/p"),
+                    PendingRename {
+                        at: at + Duration::from_millis(i as u64),
+                    },
                 )
             })
             .collect();
-        let original: HashSet<(PathBuf, usize)> = pending.keys().cloned().collect();
-        let key = (PathBuf::from("/r5"), 5);
+        let original: HashSet<PendingRenameKey> = pending.keys().cloned().collect();
         insert_pending_rename(
             &mut pending,
-            key,
+            PathBuf::from("/r5"),
+            5,
             PathBuf::from("/p"),
             at + Duration::from_millis(MAX_RENAME_COOKIES as u64),
         );
@@ -2888,23 +3188,63 @@ mod tests {
     fn insert_pending_rename_prunes_orphaned_cookies() {
         let at = tokio::time::Instant::now();
         let mut pending: PendingRenameMap = HashMap::new();
-        pending.insert((PathBuf::from("/old"), 1), (PathBuf::from("/old/x"), at));
+        pending.insert(pending_key("/old", 1, "/old/x"), PendingRename { at });
         pending.insert(
-            (PathBuf::from("/fresh"), 2),
-            (PathBuf::from("/fresh/x"), at + RENAME_COOKIE_TTL),
+            pending_key("/fresh", 2, "/fresh/x"),
+            PendingRename {
+                at: at + RENAME_COOKIE_TTL,
+            },
         );
         insert_pending_rename(
             &mut pending,
-            (PathBuf::from("/new"), 3),
+            PathBuf::from("/new"),
+            3,
             PathBuf::from("/new/x"),
             at + RENAME_COOKIE_TTL + Duration::from_millis(1),
         );
         assert!(
-            !pending.contains_key(&(PathBuf::from("/old"), 1)),
+            !pending.contains_key(&pending_key("/old", 1, "/old/x")),
             "an entry past the TTL must be pruned"
         );
-        assert!(pending.contains_key(&(PathBuf::from("/fresh"), 2)));
-        assert!(pending.contains_key(&(PathBuf::from("/new"), 3)));
+        assert!(pending.contains_key(&pending_key("/fresh", 2, "/fresh/x")));
+        assert!(pending.contains_key(&pending_key("/new", 3, "/new/x")));
+    }
+
+    /// P3-1: a reused tracker id in one root keeps both pending halves, and
+    /// the `To` consumes the newest deterministically -- the older From is
+    /// never overwritten and never mis-paired.
+    #[test]
+    fn a_reused_cookie_in_one_root_pairs_the_newest_and_keeps_the_older() {
+        let at = tokio::time::Instant::now();
+        let mut pending: PendingRenameMap = HashMap::new();
+        insert_pending_rename(
+            &mut pending,
+            PathBuf::from("/root"),
+            7,
+            PathBuf::from("/root/first"),
+            at,
+        );
+        insert_pending_rename(
+            &mut pending,
+            PathBuf::from("/root"),
+            7,
+            PathBuf::from("/root/second"),
+            at + Duration::from_millis(1),
+        );
+        assert_eq!(
+            pending.len(),
+            2,
+            "the reused cookie must not overwrite the first half"
+        );
+        let newest = newest_pending_in_root(&pending, Path::new("/root"), 7)
+            .expect("a pending half for the cookie");
+        assert_eq!(newest.from, PathBuf::from("/root/second"));
+        pending.remove(&newest);
+        assert_eq!(
+            newest_pending_in_root(&pending, Path::new("/root"), 7).map(|key| key.from),
+            Some(PathBuf::from("/root/first")),
+            "the older half is still pairable"
+        );
     }
 
     /// NF1 direct oracle: every leg of the pending-candidate order is decided
@@ -2920,13 +3260,19 @@ mod tests {
         let long = PathBuf::from("/tmp/a/b");
         let left = PathBuf::from("/tmp/r-left");
 
-        let cmp =
-            |(k_a, v_a): (&(PathBuf, usize), &(PathBuf, tokio::time::Instant)),
-             (k_b, v_b): (&(PathBuf, usize), &(PathBuf, tokio::time::Instant))| {
-                pending_candidate_cmp((k_a, v_a), (k_b, v_b))
-            };
+        let cmp = |(k_a, v_a): (&PendingRenameKey, &PendingRename),
+                   (k_b, v_b): (&PendingRenameKey, &PendingRename)| {
+            pending_candidate_cmp((k_a, v_a), (k_b, v_b))
+        };
         let entry = |root: &PathBuf, cookie: usize, time| {
-            ((root.clone(), cookie), (root.join("old.rs"), time))
+            (
+                PendingRenameKey {
+                    root: root.clone(),
+                    cookie,
+                    from: root.join("old.rs"),
+                },
+                PendingRename { at: time },
+            )
         };
 
         // Length dominates recency: the older, more specific root wins.
@@ -4827,12 +5173,12 @@ mod tests {
         assert!(service
             .bursts
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(recover_poisoned)
             .is_empty());
         assert!(service
             .retry_at
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(recover_poisoned)
             .is_empty());
     }
 
