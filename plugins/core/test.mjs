@@ -2481,6 +2481,35 @@ describe('file touch through context_plan', () => {
     }
   })
 
+  it('a memory mutation clears only the mutating session pending touches (F0465)', async () => {
+    const { server } = await touchDaemon({ ledger: new Map() })
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 's1'
+      })
+      await prefetchMemoriesForFiles('pref-ns', ['src/b.ts'], {
+        sessionId: 's2'
+      })
+      assert.equal(pendingPrefetchCountForTesting(), 2)
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'neurostrata_add_memory',
+        session_id: 's1',
+        tool_input: { namespace: 'pref-ns', content: 'a fact' }
+      })
+      assert.equal(
+        pendingPrefetchCountForTesting(),
+        1,
+        "s1's touches are gone, s2's survive"
+      )
+      assert.equal(pendingPrefetchCountForSessionForTesting('s2'), 1)
+      assert.equal(pendingPrefetchCountForSessionForTesting('s1'), 0)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('bounds the pending pool per session, never evicting another session', async () => {
     const { server, counters } = await touchDaemon({ ledger: new Map() })
     try {
@@ -16837,6 +16866,42 @@ describe('session start, end and compaction reports', () => {
       assert.equal(starts[1].replaces, undefined, JSON.stringify(starts[1]))
       assert.equal(d.reports[0].kind, 'end')
       assert.equal(d.reports[0].reason, 'clear')
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a clear end records an ending session only under a real PID (F0417)', async () => {
+    const d = await recordingDaemon()
+    const root = await project(d.endpoint)
+    const state = () => {
+      try {
+        return JSON.parse(
+          readFileSync(
+            join(root, '.NeuroStrata', 'active_session.json'),
+            'utf8'
+          )
+        )
+      } catch {
+        return {}
+      }
+    }
+    try {
+      // The writer, not only the reader: a non-PID env value must not mint an
+      // ending_sessions key the start could never pair with.
+      await writeSessionHandoff(
+        { hook_event_name: 'SessionEnd', session_id: 'ses-a', reason: 'clear' },
+        { CLAUDE_PID: 'not-a-pid' }
+      )
+      assert.equal(state().ending_sessions, undefined)
+      // The positive control: a decimal PID is recorded under itself.
+      await writeSessionHandoff(
+        { hook_event_name: 'SessionEnd', session_id: 'ses-b', reason: 'clear' },
+        { CLAUDE_PID: '100' }
+      )
+      assert.equal(state().ending_sessions['100'].session_id, 'ses-b')
     } finally {
       d.server.close()
       lifecycleReset()
