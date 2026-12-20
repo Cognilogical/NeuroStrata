@@ -142,17 +142,65 @@ jobs:
             exit 1
           fi
 
-  # The build job proves compilation; this proves behavior. Single test
-  # thread because the suite's per-test temp databases exhaust the mmap
-  # budget when run in parallel (intermittent "Mmap for size ... failed").
+  # The build job proves compilation; this proves behavior. The work itself
+  # runs in the parallel jobs below, and this aggregator keeps the required
+  # "test (ubuntu)" check: it passes only when every one of them passed.
   test:
     name: test (ubuntu)
+    if: always()
+    needs:
+      [
+        test-shards,
+        formal,
+        capability-ledger,
+        staged-production,
+        remediation-evals
+      ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify every required test job passed
+        shell: bash
+        env:
+          # Job ids contain dashes, so their results are read with bracket
+          # syntax: needs.test-shards would parse as a subtraction.
+          TEST_SHARDS: ${{ needs['test-shards'].result }}
+          FORMAL: ${{ needs.formal.result }}
+          CAPABILITY_LEDGER: ${{ needs['capability-ledger'].result }}
+          STAGED_PRODUCTION: ${{ needs['staged-production'].result }}
+          REMEDIATION_EVALS: ${{ needs['remediation-evals'].result }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for entry in \
+            "test-shards=$TEST_SHARDS" \
+            "formal=$FORMAL" \
+            "capability-ledger=$CAPABILITY_LEDGER" \
+            "staged-production=$STAGED_PRODUCTION" \
+            "remediation-evals=$REMEDIATION_EVALS"; do
+            job="${entry%%=*}"
+            result="${entry#*=}"
+            if [ "$result" != "success" ]; then
+              echo "::error::required job '$job' finished with result '$result', not success"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+  # The suite is split into nextest partitions across four runners. One test
+  # thread per shard: the suite's per-test temp databases exhaust the mmap
+  # budget when tests run in parallel (intermittent "Mmap for size ... failed"),
+  # and each shard runner has its own mmap budget.
+  test-shards:
+    name: test (ubuntu, shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
     env:
       # LBUG_VERSION pins the engine archive the lbug build script
       # downloads; keep it equal to the lbug crate version in Cargo.toml
       # and move it whenever that version changes.
       LBUG_VERSION: '0.23.1'
+    strategy:
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -185,6 +233,53 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+        with:
+          tool: nextest@0.9.154
+
+      # --test-threads=1 is deliberate (see the job comment above): without it
+      # nextest may run tests concurrently and exhaust the mmap budget.
+      - name: Test
+        shell: bash
+        run: cargo nextest run --locked -p neurostrata-mcp --partition slice:${{ matrix.shard }}/4 --test-threads=1
+
+      # nextest does not run doctests, so the first shard covers them.
+      - name: Test doctests
+        if: matrix.shard == 1
+        shell: bash
+        run: cargo test --locked --doc -- --test-threads=1
+
+      # The wasm crate is path-locked to the same workspace but builds its own
+      # dep set (wasm-bindgen, tracing); run its unit tests explicitly so a
+      # broken --locked resolution or a wasm-only test regression fails CI.
+      - name: Test wasm crate
+        if: matrix.shard == 1
+        shell: bash
+        run: cargo test -p neurostrata-wasm --locked -- --test-threads=1
+
+  # Lean and Kani proofs, independent of the Rust test suite.
+  formal:
+    name: formal (ubuntu)
+    runs-on: ubuntu-latest
+    env:
+      # LBUG_VERSION pins the engine archive the lbug build script
+      # downloads; keep it equal to the lbug crate version in Cargo.toml
+      # and move it whenever that version changes.
+      LBUG_VERSION: '0.23.1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Toolchain versions
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+
+      # No Rust dependency cache here: extract-aeneas compiles the standalone
+      # formal kernel with rustc and Kani, not the workspace cargo graph.
 
       - name: Cache Lean toolchain
         id: cache-elan
@@ -269,16 +364,95 @@ jobs:
         shell: bash
         run: NEUROSTRATA_REQUIRE_KANI=1 bash scripts/kani-mutation-check.sh
 
-      - name: Test
-        shell: bash
-        run: cargo test --locked -- --test-threads=1
+  # The witness and mutation runs compile the crate in disposable worktrees;
+  # one job keeps them sharing this runner's target directory instead of
+  # paying for a fresh compile per capability.
+  capability-ledger:
+    name: capability-ledger
+    runs-on: ubuntu-latest
+    env:
+      # LBUG_VERSION pins the engine archive the lbug build script
+      # downloads; keep it equal to the lbug crate version in Cargo.toml
+      # and move it whenever that version changes.
+      LBUG_VERSION: '0.23.1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The wasm crate is path-locked to the same workspace but builds its own
-      # dep set (wasm-bindgen, tracing); run its unit tests explicitly so a
-      # broken --locked resolution or a wasm-only test regression fails CI.
-      - name: Test wasm crate
+      - name: Toolchain versions
         shell: bash
-        run: cargo test -p neurostrata-wasm --locked -- --test-threads=1
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Verify build prerequisites
+        shell: bash
+        run: |
+          cmake --version || {
+            echo "::error::CMake is required to build lbug (LadybugDB) but was not found on this runner."
+            exit 1
+          }
+
+      # Diagnostic only, as in the build job: fails in seconds, before
+      # cargo compiles, if any include_str! target is missing from the
+      # checkout. A local pass is not acceptance; only a fresh-checkout
+      # CI run proves the bundle is tracked.
+      - name: Guard include_str targets
+        shell: bash
+        run: bash scripts/check-include-str-targets.sh
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Capability ledger validate
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            node scripts/check-capability-ledger.mjs validate --root . --base "${{ github.event.pull_request.base.sha }}" --head HEAD
+          else
+            node scripts/check-capability-ledger.mjs validate --root .
+          fi
+
+      - name: Capability witness
+        shell: bash
+        run: node scripts/check-capability-ledger.mjs witness --root .
+
+      # The mutation worktrees are detached checkouts at HEAD, so pointing
+      # cargo at this job's target reuses the dependencies the witness step
+      # already built instead of compiling them once per capability.
+      - name: Capability mutation
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: node scripts/check-capability-ledger.mjs mutate --root .
+
+  # This job runs on every event (the step itself is PR-only) so the
+  # aggregator's needs list is never skipped on push.
+  staged-production:
+    name: staged-production
+    runs-on: ubuntu-latest
+    env:
+      # LBUG_VERSION pins the engine archive the lbug build script
+      # downloads; keep it equal to the lbug crate version in Cargo.toml
+      # and move it whenever that version changes.
+      LBUG_VERSION: '0.23.1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Toolchain versions
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Verify build prerequisites
+        shell: bash
+        run: |
+          cmake --version || {
+            echo "::error::CMake is required to build lbug (LadybugDB) but was not found on this runner."
+            exit 1
+          }
 
       # The production-only gate re-runs Clippy over the PR's changed Rust and
       # Cargo files against the PR base, so a warning that only appears in
@@ -324,25 +498,46 @@ jobs:
           git diff --cached --name-only
           bash scripts/check-staged-quality.sh --production-only
 
-      - name: Capability ledger validate
+  # Remediation evals exercise the binary and the registered advisory suites.
+  remediation-evals:
+    name: remediation-evals
+    runs-on: ubuntu-latest
+    env:
+      # LBUG_VERSION pins the engine archive the lbug build script
+      # downloads; keep it equal to the lbug crate version in Cargo.toml
+      # and move it whenever that version changes.
+      LBUG_VERSION: '0.23.1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Toolchain versions
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            node scripts/check-capability-ledger.mjs validate --root . --base "${{ github.event.pull_request.base.sha }}" --head HEAD
-          else
-            node scripts/check-capability-ledger.mjs validate --root .
-          fi
+          rustc --version
+          cargo --version
 
-      - name: Capability witness
+      - name: Verify build prerequisites
         shell: bash
-        run: node scripts/check-capability-ledger.mjs witness --root .
+        run: |
+          cmake --version || {
+            echo "::error::CMake is required to build lbug (LadybugDB) but was not found on this runner."
+            exit 1
+          }
 
-      - name: Capability mutation
+      # Diagnostic only, as in the build job: fails in seconds, before
+      # cargo compiles, if any include_str! target is missing from the
+      # checkout. A local pass is not acceptance; only a fresh-checkout
+      # CI run proves the bundle is tracked.
+      - name: Guard include_str targets
         shell: bash
-        run: node scripts/check-capability-ledger.mjs mutate --root .
+        run: bash scripts/check-include-str-targets.sh
 
-      # The self-test runs the binary tests, so it belongs where the target is
-      # already built rather than in a fresh job that would compile it again.
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # The self-test runs the binary tests; the Rust cache above keeps this
+      # job from recompiling the tree from scratch.
       - name: Remediation eval self-test
         shell: bash
         run: bash scripts/test-remediation-eval.sh
