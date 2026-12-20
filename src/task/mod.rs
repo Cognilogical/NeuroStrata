@@ -2694,7 +2694,7 @@ fn leave_out_and_record_rulings(
     let before = ruling_sections(reply);
     let keys = leave_out_delivered_rulings(reply, delivered, &rc.scope);
     #[cfg(test)]
-    if let Some(hook) = TASK_DELIVERY_BEFORE_RECORD_HOOK.lock().unwrap().take() {
+    if let Some(hook) = take_task_delivery_before_record_hook() {
         hook();
     }
     if delivered.record(
@@ -6413,33 +6413,113 @@ const ALREADY_DELIVERED_NOTE: &str = "Memories in already_delivered were sent ea
 /// content or metadata change makes it miss and resend. Snippet, short and
 /// full-form keys are recorded too, for the file-touch consumer.
 #[cfg(test)]
-pub(crate) static TASK_DELIVERY_AFTER_PLAN_HOOK: std::sync::Mutex<
-    Option<Box<dyn FnOnce() + Send>>,
-> = std::sync::Mutex::new(None);
+pub(crate) type TaskHook = Box<dyn FnOnce() + Send>;
+
+/// Test-only hooks keyed by the Tokio runtime that installed them. The suite
+/// runs tests in parallel and some runtimes are multi-threaded (the hook runs
+/// on a worker thread), so neither a plain global nor a thread-local can scope
+/// a hook to its test. Every `#[tokio::test]` owns a distinct runtime, so the
+/// runtime id is the per-test scope.
+#[cfg(test)]
+type TaskHooks = Vec<(tokio::runtime::Id, TaskHook)>;
 
 #[cfg(test)]
-pub(crate) fn set_task_delivery_after_plan_hook(f: impl FnOnce() + Send + 'static) {
-    *TASK_DELIVERY_AFTER_PLAN_HOOK.lock().unwrap() = Some(Box::new(f));
+static TASK_DELIVERY_AFTER_PLAN_HOOKS: std::sync::Mutex<TaskHooks> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+static TASK_DELIVERY_BEFORE_RECORD_HOOKS: std::sync::Mutex<TaskHooks> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+static TASK_CLAIM_AFTER_DECISIONS_HOOKS: std::sync::Mutex<TaskHooks> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn current_runtime_id() -> tokio::runtime::Id {
+    tokio::runtime::Handle::current().id()
+}
+
+/// Takes the pending hook installed by the current runtime, leaving every
+/// other test's hook untouched.
+#[cfg(test)]
+fn take_task_hook(hooks: &std::sync::Mutex<TaskHooks>) -> Option<TaskHook> {
+    let runtime = current_runtime_id();
+    let mut pending = hooks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let index = pending.iter().position(|(owner, _)| *owner == runtime)?;
+    Some(pending.remove(index).1)
+}
+
+/// Removes this runtime's pending hook on drop, panic included: a hook that
+/// was installed but never reached must not outlive its test.
+#[cfg(test)]
+pub(crate) struct TaskHookGuard {
+    hooks: &'static std::sync::Mutex<TaskHooks>,
+    runtime: tokio::runtime::Id,
 }
 
 #[cfg(test)]
-pub(crate) static TASK_DELIVERY_BEFORE_RECORD_HOOK: std::sync::Mutex<
-    Option<Box<dyn FnOnce() + Send>>,
-> = std::sync::Mutex::new(None);
-
-#[cfg(test)]
-pub(crate) fn set_task_delivery_before_record_hook(f: impl FnOnce() + Send + 'static) {
-    *TASK_DELIVERY_BEFORE_RECORD_HOOK.lock().unwrap() = Some(Box::new(f));
+impl Drop for TaskHookGuard {
+    fn drop(&mut self) {
+        let mut pending = self
+            .hooks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(index) = pending.iter().position(|(owner, _)| *owner == self.runtime) {
+            // The hook is deliberately dropped, not run.
+            drop(pending.remove(index));
+        }
+    }
 }
 
 #[cfg(test)]
-pub(crate) static TASK_CLAIM_AFTER_DECISIONS_HOOK: std::sync::Mutex<
-    Option<Box<dyn FnOnce() + Send>>,
-> = std::sync::Mutex::new(None);
+fn set_task_hook(hooks: &'static std::sync::Mutex<TaskHooks>, hook: TaskHook) -> TaskHookGuard {
+    let runtime = current_runtime_id();
+    let mut pending = hooks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    pending.retain(|(owner, _)| *owner != runtime);
+    pending.push((runtime, hook));
+    drop(pending);
+    TaskHookGuard { hooks, runtime }
+}
 
 #[cfg(test)]
-pub(crate) fn set_task_claim_after_decisions_hook(f: impl FnOnce() + Send + 'static) {
-    *TASK_CLAIM_AFTER_DECISIONS_HOOK.lock().unwrap() = Some(Box::new(f));
+pub(crate) fn set_task_delivery_after_plan_hook(
+    f: impl FnOnce() + Send + 'static,
+) -> TaskHookGuard {
+    set_task_hook(&TASK_DELIVERY_AFTER_PLAN_HOOKS, Box::new(f))
+}
+
+#[cfg(test)]
+pub(crate) fn take_task_delivery_after_plan_hook() -> Option<TaskHook> {
+    take_task_hook(&TASK_DELIVERY_AFTER_PLAN_HOOKS)
+}
+
+#[cfg(test)]
+pub(crate) fn set_task_delivery_before_record_hook(
+    f: impl FnOnce() + Send + 'static,
+) -> TaskHookGuard {
+    set_task_hook(&TASK_DELIVERY_BEFORE_RECORD_HOOKS, Box::new(f))
+}
+
+#[cfg(test)]
+pub(crate) fn take_task_delivery_before_record_hook() -> Option<TaskHook> {
+    take_task_hook(&TASK_DELIVERY_BEFORE_RECORD_HOOKS)
+}
+
+#[cfg(test)]
+pub(crate) fn set_task_claim_after_decisions_hook(
+    f: impl FnOnce() + Send + 'static,
+) -> TaskHookGuard {
+    set_task_hook(&TASK_CLAIM_AFTER_DECISIONS_HOOKS, Box::new(f))
+}
+
+#[cfg(test)]
+pub(crate) fn take_task_claim_after_decisions_hook() -> Option<TaskHook> {
+    take_task_hook(&TASK_CLAIM_AFTER_DECISIONS_HOOKS)
 }
 
 fn leave_out_delivered(
@@ -7664,7 +7744,7 @@ pub async fn task_create_with_delivery(
                 .as_ref()
                 .map(|rc| leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope));
             #[cfg(test)]
-            if let Some(hook) = TASK_DELIVERY_AFTER_PLAN_HOOK.lock().unwrap().take() {
+            if let Some(hook) = take_task_delivery_after_plan_hook() {
                 hook();
             }
             let stale_epoch = reply_scope
@@ -7776,7 +7856,7 @@ pub async fn task_create_with_delivery(
             if !stale_epoch {
                 if let Some((rc, keys)) = reply_scope.zip(keys) {
                     #[cfg(test)]
-                    if let Some(hook) = TASK_DELIVERY_BEFORE_RECORD_HOOK.lock().unwrap().take() {
+                    if let Some(hook) = take_task_delivery_before_record_hook() {
                         hook();
                     }
                     if !delivered.record(
@@ -9053,7 +9133,7 @@ pub async fn task_claim_with_delivery(
         reply["root_hint"] = json!(hint);
     }
     #[cfg(test)]
-    if let Some(hook) = TASK_CLAIM_AFTER_DECISIONS_HOOK.lock().unwrap().take() {
+    if let Some(hook) = take_task_claim_after_decisions_hook() {
         hook();
     }
     // Recheck after awaits: a clear/compact during them must restore full context.
@@ -9067,7 +9147,7 @@ pub async fn task_claim_with_delivery(
         .as_ref()
         .map(|rc| leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope));
     #[cfg(test)]
-    if let Some(hook) = TASK_DELIVERY_AFTER_PLAN_HOOK.lock().unwrap().take() {
+    if let Some(hook) = take_task_delivery_after_plan_hook() {
         hook();
     }
     stale_epoch = stale_epoch
@@ -9188,7 +9268,7 @@ pub async fn task_claim_with_delivery(
     if !stale_epoch {
         if let Some((rc, keys)) = reply_scope.zip(keys) {
             #[cfg(test)]
-            if let Some(hook) = TASK_DELIVERY_BEFORE_RECORD_HOOK.lock().unwrap().take() {
+            if let Some(hook) = take_task_delivery_before_record_hook() {
                 hook();
             }
             if !delivered.record(
@@ -18593,6 +18673,86 @@ exit 0
         );
     }
 
+    /// The preview composes the task-local format set with the shared Unicode
+    /// coverage: Cf ranges known only to the shared set must not leak, and
+    /// content cut past the cap is still marked when unsafe characters trail.
+    #[test]
+    fn ruling_preview_strips_shared_cf_ranges_and_marks_truncation() {
+        let cf = "\u{0600}\u{0605}\u{06DD}\u{13430}\u{1343F}";
+        let row = RulingRelated {
+            id: "rule::cf".to_string(),
+            memory_type: "rule".to_string(),
+            content: format!("keep{cf}tail"),
+        };
+        let preview = ruling_preview(&row);
+        for ch in cf.chars() {
+            assert!(
+                !preview.contains(ch),
+                "Cf range leaked: {ch:?} in {preview}"
+            );
+        }
+        assert!(
+            preview.contains("keep") && preview.contains("tail"),
+            "readable text survives: {preview}"
+        );
+
+        let row = RulingRelated {
+            id: "rule::long".to_string(),
+            memory_type: "rule".to_string(),
+            content: format!("{}\u{202E}\u{0600}", "a".repeat(RULING_RULE_PREVIEW_CHARS)),
+        };
+        let preview = ruling_preview(&row);
+        assert!(
+            preview.contains("..."),
+            "content past the cap is marked cut: {preview}"
+        );
+        assert!(
+            !preview.contains('\u{202E}') && !preview.contains('\u{0600}'),
+            "trailing unsafe characters never reach the preview: {preview}"
+        );
+    }
+
+    /// Hooks are scoped to the runtime that installed them: two tests running
+    /// at once on their own runtimes each see only their own hook.
+    #[test]
+    fn task_delivery_hooks_are_scoped_to_their_runtime() {
+        use std::sync::{Arc, Barrier, Mutex as StdMutex};
+
+        let barrier = Arc::new(Barrier::new(2));
+        let workers: Vec<_> = ["first", "second"]
+            .into_iter()
+            .map(|label| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .expect("test runtime");
+                    runtime.block_on(async move {
+                        let ran = Arc::new(StdMutex::new(Vec::new()));
+                        let hook_ran = ran.clone();
+                        let _hook = set_task_delivery_after_plan_hook(move || {
+                            hook_ran.lock().unwrap().push(label);
+                        });
+                        // Both runtimes install before either takes: the old
+                        // single-slot hook lost one of them here.
+                        barrier.wait();
+                        let hook =
+                            take_task_delivery_after_plan_hook().expect("this runtime's hook");
+                        hook();
+                        assert!(
+                            take_task_delivery_after_plan_hook().is_none(),
+                            "another runtime's hook must not be visible"
+                        );
+                        assert_eq!(*ran.lock().unwrap(), [label]);
+                    });
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("hook worker");
+        }
+    }
+
     #[tokio::test]
     async fn ruling_nudge_falls_back_when_the_embedder_fails() {
         let store = store_with_namespace("MyProj").await;
@@ -23371,7 +23531,7 @@ exit 0
         // empties the context, so it must be restored whole and not recorded.
         let hook_ledger = ledger.clone();
         let hook_scope = scope.clone();
-        set_task_delivery_after_plan_hook(move || {
+        let _hook = set_task_delivery_after_plan_hook(move || {
             hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
         });
         let stale = claim(store.clone(), ledger.clone()).await;
@@ -23390,14 +23550,10 @@ exit 0
         assert_eq!(ruling_notes(&fresh), [SLOW_CI_RULING], "{fresh}");
     }
 
-    /// Serializes the tests that install the process-wide before-record hook.
-    static BEFORE_RECORD_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     /// A clear/compact after the final epoch recheck but before the record
     /// must restore the context and rulings whole too.
     #[tokio::test]
     async fn claim_restores_context_and_rulings_when_epoch_changes_after_recheck() {
-        let _serial = BEFORE_RECORD_TEST_LOCK.lock().await;
         let store = store_with_namespace("MyProj").await;
         let pinned = "pinned-restore-1";
         store
@@ -23471,7 +23627,7 @@ exit 0
         // the record is refused, so the reply must send everything again.
         let hook_ledger = ledger.clone();
         let hook_scope = scope.clone();
-        set_task_delivery_before_record_hook(move || {
+        let _hook = set_task_delivery_before_record_hook(move || {
             hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
         });
         let stale = claim(store.clone(), ledger.clone()).await;
@@ -23498,7 +23654,6 @@ exit 0
     /// must restore the ruling whole: the new context never got it.
     #[tokio::test]
     async fn repeat_claim_restores_rulings_when_epoch_changes_before_record() {
-        let _serial = BEFORE_RECORD_TEST_LOCK.lock().await;
         let store = store_with_namespace("MyProj").await;
         let a = create_related_task(&store, "ruling source", json!({ "labels": ["y"] })).await;
         let b = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
@@ -23529,7 +23684,7 @@ exit 0
         // the ruling must come back whole instead of leaving only a marker.
         let hook_ledger = ledger.clone();
         let hook_scope = scope.clone();
-        set_task_delivery_before_record_hook(move || {
+        let _hook = set_task_delivery_before_record_hook(move || {
             hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
         });
         let repeat = claim(store.clone(), ledger.clone()).await;
@@ -23548,7 +23703,6 @@ exit 0
     /// its record lands.
     #[tokio::test]
     async fn task_get_restores_rulings_when_epoch_changes_before_record() {
-        let _serial = BEFORE_RECORD_TEST_LOCK.lock().await;
         let store = store_with_namespace("MyProj").await;
         let a = create_related_task(&store, "ruling source", json!({ "labels": ["y"] })).await;
         let b = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
@@ -23578,7 +23732,7 @@ exit 0
         // The next read prunes it, then a compact lands before the record.
         let hook_ledger = ledger.clone();
         let hook_scope = scope.clone();
-        set_task_delivery_before_record_hook(move || {
+        let _hook = set_task_delivery_before_record_hook(move || {
             hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
         });
         let second = read(store.clone(), ledger.clone()).await;
@@ -23597,7 +23751,6 @@ exit 0
     /// record lands.
     #[tokio::test]
     async fn task_create_restores_context_when_epoch_changes_before_record() {
-        let _serial = BEFORE_RECORD_TEST_LOCK.lock().await;
         let store = store_with_namespace("MyProj").await;
         let pinned = "pinned-create-1";
         store
@@ -23649,7 +23802,7 @@ exit 0
         // The next create would omit it; a compact lands before the record.
         let hook_ledger = ledger.clone();
         let hook_scope = scope.clone();
-        set_task_delivery_before_record_hook(move || {
+        let _hook = set_task_delivery_before_record_hook(move || {
             hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
         });
         let second = create(store.clone(), ledger.clone()).await;
@@ -37876,7 +38029,7 @@ exit 0
         // restore the full context and record nothing for the stale epoch.
         let hook_ledger = ledger.clone();
         let hook_scope = scope.clone();
-        set_task_delivery_after_plan_hook(move || {
+        let _hook = set_task_delivery_after_plan_hook(move || {
             hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
         });
         let stale = once_call(&store, &ledger, None, main.clone()).await;
@@ -37920,7 +38073,7 @@ exit 0
 
         let hook_ledger = ledger.clone();
         let hook_scope = scope.clone();
-        set_task_delivery_after_plan_hook(move || {
+        let _hook = set_task_delivery_after_plan_hook(move || {
             hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
         });
         let stale = once_call(&store, &ledger, Some(&task_id), main.clone()).await;
@@ -37959,7 +38112,7 @@ exit 0
 
         let hook_ledger = ledger.clone();
         let hook_scope = scope.clone();
-        set_task_claim_after_decisions_hook(move || {
+        let _hook = set_task_claim_after_decisions_hook(move || {
             hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
         });
         let stale = once_call(&store, &ledger, Some(&task_id), main.clone()).await;
@@ -37983,7 +38136,7 @@ exit 0
         assert_eq!(sent_and_held(&created), (BOTH.to_vec(), vec![]));
         let hook_ledger = ledger.clone();
         let hook_scope = scope.clone();
-        set_task_delivery_after_plan_hook(move || {
+        let _hook = set_task_delivery_after_plan_hook(move || {
             hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
         });
         let stale = once_call(&store, &ledger, None, main.clone()).await;
@@ -38015,7 +38168,7 @@ exit 0
         release_for_real_claim(&store, &task_id).await;
         let hook_ledger = ledger.clone();
         let hook_scope = scope.clone();
-        set_task_delivery_after_plan_hook(move || {
+        let _hook = set_task_delivery_after_plan_hook(move || {
             hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
         });
         let stale = once_call(&store, &ledger, Some(&task_id), main.clone()).await;
@@ -38181,7 +38334,7 @@ exit 0
             .to_string();
         release_for_real_claim(&store, &task_id).await;
 
-        set_task_delivery_after_plan_hook(|| {
+        let _hook = set_task_delivery_after_plan_hook(|| {
             std::thread::sleep(std::time::Duration::from_millis(100));
         });
         let store1 = store.clone();

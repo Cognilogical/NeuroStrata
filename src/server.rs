@@ -8531,11 +8531,7 @@ async fn get_snapshot_reading_with_delivery(
         5,
     );
     #[cfg(test)]
-    if let Some(hook) = crate::task::TASK_DELIVERY_AFTER_PLAN_HOOK
-        .lock()
-        .unwrap()
-        .take()
-    {
+    if let Some(hook) = crate::task::take_task_delivery_after_plan_hook() {
         hook();
     }
     stale_epoch = stale_epoch
@@ -26091,18 +26087,9 @@ mod tests {
         // the first snapshot has planned under the reply turn, so `entered`
         // proves the turn is held; the hook then parks until `release`, so the
         // first snapshot stays inside the turn while the second is observed.
-        struct ClearHookOnDrop;
-        impl Drop for ClearHookOnDrop {
-            fn drop(&mut self) {
-                *crate::task::TASK_DELIVERY_AFTER_PLAN_HOOK
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
-            }
-        }
-        let _clear_hook = ClearHookOnDrop;
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        crate::task::set_task_delivery_after_plan_hook(move || {
+        let _hook = crate::task::set_task_delivery_after_plan_hook(move || {
             let _ = entered_tx.send(());
             let _ = release_rx.recv();
         });
@@ -26211,7 +26198,7 @@ mod tests {
         let scope = crate::context::delivered::SessionScope::new("probe", "sess-a", None);
         let hook_ledger = delivered.clone();
         let hook_scope = scope.clone();
-        crate::task::set_task_delivery_after_plan_hook(move || {
+        let _hook = crate::task::set_task_delivery_after_plan_hook(move || {
             hook_ledger.end_session(&hook_scope);
             hook_ledger
                 .begin_session_epoch(&hook_scope, crate::context::delivered::EpochStart::Resume);

@@ -110,6 +110,56 @@ pub const OFFSETS_FILE_NAME: &str = "event-outbox.offsets.json";
 /// directory, so only one of them can allocate sequences and rewrite offsets.
 pub const INSTANCE_LOCK_FILE_NAME: &str = "event-outbox.instance.lock";
 
+/// How long a caller waits for [`INSTANCE_LOCK_FILE_NAME`] before failing.
+/// A live holder releases the lock per operation; a wedged holder must fail
+/// the caller with a clear timeout instead of hanging it forever.
+#[cfg(not(test))]
+const INSTANCE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Tests exercise the timeout with a short bound so the suite stays fast.
+#[cfg(test)]
+const INSTANCE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Backoff between non-blocking attempts at the instance lock.
+const INSTANCE_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Take the outbox instance lock, waiting at most [`INSTANCE_LOCK_TIMEOUT`].
+fn lock_instance(lock: &std::fs::File) -> Result<(), EventOutboxError> {
+    use fs2::FileExt;
+    let deadline = std::time::Instant::now() + INSTANCE_LOCK_TIMEOUT;
+    loop {
+        match lock.try_lock_exclusive() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(EventOutboxError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("outbox advisory lock: still held after {INSTANCE_LOCK_TIMEOUT:?}"),
+                    )));
+                }
+                std::thread::sleep(INSTANCE_LOCK_RETRY);
+            }
+            Err(e) => {
+                return Err(EventOutboxError::Io(std::io::Error::other(format!(
+                    "outbox advisory lock: {e}"
+                ))))
+            }
+        }
+    }
+}
+
+/// Releases the instance lock on drop -- including when the guarded work
+/// panics. The lock lives on the descriptor owned by the outbox, so a missed
+/// unlock would keep the OS lock until the outbox itself is dropped.
+struct InstanceLockGuard<'a>(&'a std::fs::File);
+
+impl Drop for InstanceLockGuard<'_> {
+    fn drop(&mut self) {
+        // Nothing actionable on failure: closing the descriptor (with the
+        // outbox) releases the lock anyway.
+        let _ = fs2::FileExt::unlock(self.0);
+    }
+}
+
 /// The format version stamped on every entry and on the offsets file.
 pub const FORMAT_VERSION: u32 = 1;
 
@@ -714,14 +764,13 @@ impl EventOutbox {
         // handle while the previous bus's dispatcher still holds the first,
         // and a lifetime lock would deadlock that legitimate recovery. The fd
         // is kept per instance so every operation locks the same file.
-        use fs2::FileExt;
         let instance_lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
             .open(dir.join(INSTANCE_LOCK_FILE_NAME))?;
-        instance_lock.lock_exclusive()?;
+        lock_instance(&instance_lock)?;
         let path = dir.join(OUTBOX_FILE_NAME);
         // Create (and tighten) the entries file now so no reader ever races a
         // missing file and no old world-readable mode survives an upgrade.
@@ -822,13 +871,9 @@ impl EventOutbox {
         &self,
         f: impl FnOnce() -> Result<T, EventOutboxError>,
     ) -> Result<T, EventOutboxError> {
-        use fs2::FileExt;
-        self.instance_lock.lock_exclusive().map_err(|e| {
-            EventOutboxError::Io(std::io::Error::other(format!("outbox advisory lock: {e}")))
-        })?;
-        let out = f();
-        let _ = FileExt::unlock(&self.instance_lock);
-        out
+        lock_instance(&self.instance_lock)?;
+        let _unlock = InstanceLockGuard(&self.instance_lock);
+        f()
     }
 
     /// Merge the on-disk sequence and offsets into this instance while the
@@ -1675,6 +1720,58 @@ mod tests {
         );
         assert_eq!(reopened.pending(EventClass::Mesh).len(), 1);
         assert_eq!(reopened.pending(EventClass::Mesh)[0].seq, s2);
+    }
+
+    /// A held instance lock must fail the caller after the bounded wait, not
+    /// hang it: open is the first place a wedged holder would be met.
+    #[test]
+    fn open_times_out_when_the_instance_lock_is_held() {
+        let dir = scratch("lock-timeout");
+        let holder = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join(INSTANCE_LOCK_FILE_NAME))
+            .expect("lock file");
+        fs2::FileExt::lock_exclusive(&holder).expect("hold the instance lock");
+
+        let started = std::time::Instant::now();
+        let err = EventOutbox::open(&dir)
+            .err()
+            .expect("a held lock must not be waited on forever");
+        assert!(
+            matches!(err, EventOutboxError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut),
+            "the timeout is a clear error: {err:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the wait is bounded"
+        );
+
+        fs2::FileExt::unlock(&holder).expect("release the instance lock");
+    }
+
+    /// The unlock guard releases the OS lock during unwinding: the outbox
+    /// keeps its descriptor, so an unlock skipped on panic would deadlock
+    /// every later operation on this directory.
+    #[test]
+    fn with_instance_lock_releases_the_lock_after_a_panic() {
+        let dir = scratch("lock-panic");
+        let outbox = EventOutbox::open(&dir).expect("the outbox opens");
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            outbox.with_instance_lock(|| -> Result<(), EventOutboxError> { panic!("boom") })
+        }));
+        assert!(panicked.is_err(), "the simulated work must panic");
+
+        let second = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join(INSTANCE_LOCK_FILE_NAME))
+            .expect("lock file");
+        fs2::FileExt::try_lock_exclusive(&second)
+            .expect("the panic must not leak the OS instance lock");
+        fs2::FileExt::unlock(&second).expect("release");
     }
 
     #[test]
