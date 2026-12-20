@@ -1719,6 +1719,79 @@ mod tests {
         );
     }
 
+    /// F0560: the whole supersession chain is exercised, not only the one-link
+    /// characterisation: a two-link chain follows to the live row, while a
+    /// cycle, a missing row and a retired tail carry nothing.
+    #[test]
+    fn live_successor_follows_the_chain_and_gives_up_on_bad_lineage() {
+        let memories = vec![
+            row(
+                "a",
+                "task",
+                "first",
+                json!({ "valid_to": NOW - 3, "superseded_by": "b" }),
+            ),
+            row(
+                "b",
+                "task",
+                "second",
+                json!({ "valid_to": NOW - 2, "superseded_by": "c" }),
+            ),
+            row(
+                "c",
+                "task",
+                "live",
+                json!({ "task": { "status": "in_progress" } }),
+            ),
+            row(
+                "cycle-1",
+                "task",
+                "x",
+                json!({ "valid_to": NOW - 1, "superseded_by": "cycle-2" }),
+            ),
+            row(
+                "cycle-2",
+                "task",
+                "y",
+                json!({ "valid_to": NOW - 1, "superseded_by": "cycle-1" }),
+            ),
+            row(
+                "dangling",
+                "task",
+                "z",
+                json!({ "valid_to": NOW - 1, "superseded_by": "absent" }),
+            ),
+            row("retired-tail", "task", "w", json!({ "valid_to": NOW - 1 })),
+            row(
+                "to-retired-tail",
+                "task",
+                "v",
+                json!({ "valid_to": NOW - 1, "superseded_by": "retired-tail" }),
+            ),
+        ];
+        let successor = |id: &str| {
+            let metadata = &memories
+                .iter()
+                .find(|m| m.id == id)
+                .expect("fixture row")
+                .payload
+                .metadata;
+            live_successor(metadata, &memories, NOW).map(|m| m.id.as_str())
+        };
+        assert_eq!(
+            successor("a"),
+            Some("c"),
+            "a two-link chain resolves to the row that carries the work now"
+        );
+        assert_eq!(successor("cycle-1"), None, "a cycle carries nothing");
+        assert_eq!(successor("dangling"), None, "a missing row carries nothing");
+        assert_eq!(
+            successor("to-retired-tail"),
+            None,
+            "a chain ending in a retired row with no successor carries nothing"
+        );
+    }
+
     #[test]
     fn any_in_progress_task_blocks_the_gate() {
         let memories = vec![task(
