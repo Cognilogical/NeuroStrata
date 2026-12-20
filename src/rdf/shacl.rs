@@ -136,7 +136,7 @@ const TOPOLOGY_KEYS: [&str; 5] = [
 /// Metadata keys with a dedicated projection in
 /// `project_memory_payload_to_turtle`. The generic projection must not
 /// duplicate them or re-interpret their structured values.
-const FIXED_METADATA_KEYS: [&str; 26] = [
+const FIXED_METADATA_KEYS: [&str; 29] = [
     "domain",
     "mentions",
     "facets",
@@ -157,6 +157,11 @@ const FIXED_METADATA_KEYS: [&str; 26] = [
     "topology",
     "attempt",
     "attachments",
+    // Marker predicates have dedicated emitters; a metadata key with one of
+    // these names must not spoof a marker triple (#731 N-731-1).
+    "projectionDropped",
+    "metadataRaw",
+    "attachment",
     // Core payload predicates already have a dedicated projection above; a
     // metadata key with one of these names must not emit a colliding `ns:<key>`
     // triple that could spoof the core field (#672 N-C2).
@@ -222,12 +227,79 @@ fn emit_str(triples: &mut Vec<String>, pred: &str, value: &str) {
 fn emit_i64(triples: &mut Vec<String>, pred: &str, value: i64) {
     triples.push(format!("ns:focus ns:{} \"{}\"^^xsd:integer .", pred, value));
 }
+/// Expand shortest scientific notation into plain `xsd:decimal` lexical form.
+///
+/// `xsd:decimal` has no exponent component, so a magnitude whose shortest
+/// round-trip form is scientific must have its exponent folded into explicit
+/// leading/trailing zeros instead of shedding the growth component.
+fn expand_scientific_decimal(s: &str) -> String {
+    let (mantissa, exp_str) = match s.split_once('e').or_else(|| s.split_once('E')) {
+        Some(parts) => parts,
+        None => (s, "0"),
+    };
+    let exp: i32 = exp_str
+        .parse()
+        .expect("scientific exponent must be an integer");
+    let (negative, mantissa) = match mantissa.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, mantissa.strip_prefix('+').unwrap_or(mantissa)),
+    };
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut digits: String = format!("{int_part}{frac_part}");
+    let mut decimal_pos: i32 = int_part.len() as i32 + exp;
+    let leading_zeros = digits.chars().take_while(|c| *c == '0').count();
+    if leading_zeros == digits.len() {
+        return if negative {
+            "-0".to_string()
+        } else {
+            "0".to_string()
+        };
+    }
+    digits.drain(..leading_zeros);
+    decimal_pos -= leading_zeros as i32;
+    while digits.ends_with('0') {
+        digits.pop();
+    }
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+    if decimal_pos <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-decimal_pos) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else if decimal_pos >= digits.len() as i32 {
+        out.push_str(&digits);
+        for _ in 0..(decimal_pos - digits.len() as i32) {
+            out.push('0');
+        }
+    } else {
+        let split = decimal_pos as usize;
+        out.push_str(&digits[..split]);
+        out.push('.');
+        out.push_str(&digits[split..]);
+    }
+    out
+}
+
+/// Format a finite f64 as the shortest plain round-trip `xsd:decimal` literal.
+fn format_xsd_decimal(value: f64) -> String {
+    debug_assert!(value.is_finite());
+    expand_scientific_decimal(&format!("{:e}", value))
+}
+
 fn emit_f64(triples: &mut Vec<String>, pred: &str, value: f64) {
     if value.is_finite() {
-        // Shortest round-trip form (Rust's f64 Display), not a fixed
-        // six-decimal truncation: a fixed width silently rounds custom values
-        // and makes the projected graph disagree with the payload (#672 P3-7).
-        triples.push(format!("ns:focus ns:{} \"{}\"^^xsd:decimal .", pred, value));
+        // Shortest round-trip decimal, not a fixed six-decimal truncation: a
+        // fixed width silently rounds custom values (#672 P3-7), and an
+        // exponent must be expanded explicitly for xsd:decimal (#731 P3-8).
+        triples.push(format!(
+            "ns:focus ns:{} \"{}\"^^xsd:decimal .",
+            pred,
+            format_xsd_decimal(value)
+        ));
     }
 }
 fn emit_bool(triples: &mut Vec<String>, pred: &str, value: bool) {
@@ -253,7 +325,12 @@ fn emit_node_number(
         triples.push(format!("{} ns:{} \"{}\"^^xsd:integer .", subject, pred, u));
     } else if let Some(f) = value.as_f64() {
         if f.is_finite() {
-            triples.push(format!("{} ns:{} \"{}\"^^xsd:decimal .", subject, pred, f));
+            triples.push(format!(
+                "{} ns:{} \"{}\"^^xsd:decimal .",
+                subject,
+                pred,
+                format_xsd_decimal(f)
+            ));
         } else {
             triples.push(format!(
                 "{} ns:projectionDropped {} .",
@@ -287,8 +364,50 @@ pub fn normalize_ontobug_field(raw_field: &str) -> String {
 }
 
 fn field_local_name(raw: &str) -> &str {
+    // One strip can expose another (e.g. the fragment `a:b` still looks
+    // prefixed), while a preserved local name may legitimately contain '/',
+    // '#' or ':'. Repeat to a fixed point so the documented idempotence holds
+    // for every input: each pass returns the same slice or a strict suffix, so
+    // this terminates.
+    let mut current = raw;
+    loop {
+        let next = field_local_name_once(current);
+        if next == current {
+            return current;
+        }
+        current = next;
+    }
+}
+
+fn field_local_name_once(raw: &str) -> &str {
     let trimmed = raw.trim().trim_start_matches('<').trim_end_matches('>');
-    trimmed.rsplit(['#', '/', ':']).next().unwrap_or(trimmed)
+    // Full IRI: the fragment starts at the first '#', and everything after it
+    // is the local name, including any '/' or '#' characters it contains.
+    // A '#' only separates a fragment when what precedes it is IRI-like (or
+    // empty); otherwise it is part of an already-preserved local name.
+    if let Some((prefix, fragment)) = trimmed.split_once('#') {
+        let prefix_is_iri = prefix.is_empty()
+            || prefix.contains("://")
+            || prefix.contains(':')
+            || prefix.starts_with('/');
+        if !fragment.is_empty() && prefix_is_iri {
+            return fragment;
+        }
+    }
+    // Prefixed name (prefix:local) or non-hierarchical IRI (urn:...): the
+    // local segment follows the final ':'. Hierarchical IRIs without a
+    // fragment take the final path segment.
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        if !rest.starts_with("//") && !prefix.contains('/') {
+            return rest.rsplit(':').next().unwrap_or(rest);
+        }
+    }
+    // Only a hierarchical IRI has a path to strip; an opaque label keeps its
+    // '/' characters so re-normalization is a no-op.
+    if trimmed.contains("://") {
+        return trimmed.rsplit('/').next().unwrap_or(trimmed);
+    }
+    trimmed
 }
 
 /// Context-aware form of [`normalize_ontobug_field`]. `focus` is the SHACL
@@ -360,11 +479,14 @@ pub fn normalize_ontobug_field_for_focus(raw_field: &str, focus: Option<&str>) -
 /// Field OR message matching would suppress a distinct violation that merely
 /// shares one axis (see #672 P2-3 / #687 N2-A); field OR why dedup would drop
 /// distinct violations that share only one axis, and ontology custom-shape
-/// merges use the same AND rule.
-fn merge_w3c_violations(out: &mut Vec<ShaclViolation>, violations: Vec<ShaclViolation>) {
+/// merges share this helper so both paths apply the identical AND rule.
+pub(crate) fn merge_w3c_violations(out: &mut Vec<ShaclViolation>, violations: Vec<ShaclViolation>) {
     for v in violations {
         let field = normalize_ontobug_field(&v.field);
-        if !out.iter().any(|e| e.field == field && e.why == v.why) {
+        if !out
+            .iter()
+            .any(|e| normalize_ontobug_field(&e.field) == field && e.why == v.why)
+        {
             out.push(ShaclViolation { field, why: v.why });
         }
     }
@@ -372,6 +494,11 @@ fn merge_w3c_violations(out: &mut Vec<ShaclViolation>, violations: Vec<ShaclViol
 
 /// Deterministically project a MemoryPayload into Turtle using the NeuroStrata vocab
 /// (ns: = https://neurostrata.org/vocab#). Emits only fields consumed by embedded/custom SHACL shapes.
+///
+/// Lossy projections are recorded as `ns:projectionDropped "<key>"` triples on
+/// the affected node. The marker is visibility-only and intentionally
+/// non-enforcing: structured custom metadata is valid, so no embedded shape
+/// rejects it. Custom shapes may still constrain `ns:projectionDropped`.
 pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
     let mut triples: Vec<String> = Vec::new();
     triples.push("@prefix ns: <https://neurostrata.org/vocab#> .".to_string());
@@ -658,7 +785,12 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
                         // Non-integral numbers are contract-invalid; project as
                         // decimal so the shape rejects them instead of the value
                         // vanishing from the validation input (#672 P3-8).
-                        triples.push(format!("{} ns:{} \"{}\"^^xsd:decimal .", node, pred, n));
+                        triples.push(format!(
+                            "{} ns:{} \"{}\"^^xsd:decimal .",
+                            node,
+                            pred,
+                            format_xsd_decimal(n)
+                        ));
                     } else if o.get(k).is_some() {
                         triples.push(format!("{} ns:projectionDropped {} .", node, ttl_string(k)));
                     }
@@ -672,7 +804,9 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
         // fixed list above does not know about (e.g. ns:criticality). A key or
         // value that cannot be projected emits an explicit
         // `ns:projectionDropped "<key>"` marker so the loss is visible to
-        // shapes (and tests) instead of silent (#672 P2-1).
+        // shapes (and tests) instead of silent (#672 P2-1). The marker is
+        // visibility-only: embedded shapes do not reject it because valid
+        // payloads carry structured custom metadata, while custom shapes can.
         for (key, value) in meta {
             if FIXED_METADATA_KEYS.contains(&key.as_str()) {
                 continue;
@@ -1926,6 +2060,45 @@ ns:CriticalityShape a sh:NodeShape ;
     }
 
     #[test]
+    fn xsd_decimal_formatter_handles_exponent_growth_and_round_trips_extremes() {
+        assert_eq!(expand_scientific_decimal("1.5e3"), "1500");
+        assert_eq!(
+            expand_scientific_decimal("5e-324"),
+            format!("0.{}5", "0".repeat(323))
+        );
+        assert_eq!(expand_scientific_decimal("-2.5e-2"), "-0.025");
+
+        for value in [f64::MAX, f64::MIN_POSITIVE, 5e-324, 1e30, 1e-30, 0.1] {
+            let mut emitted = Vec::new();
+            emit_f64(&mut emitted, "stale_after", value);
+            assert_eq!(emitted.len(), 1);
+            let literal = emitted[0].split('"').nth(1).expect("quoted literal");
+            assert!(
+                !literal.contains(['e', 'E']),
+                "xsd:decimal must not contain exponent syntax: {literal}"
+            );
+            let parsed: f64 = literal.parse().expect("plain decimal must parse");
+            assert_eq!(
+                parsed.to_bits(),
+                value.to_bits(),
+                "decimal {literal} must round-trip {value:e}"
+            );
+        }
+
+        // A JSON number outside i64/u64 also reaches emit_f64 via generic metadata.
+        let payload = payload_with_metadata(json!({"retry.budget": 1e308}));
+        let ttl = project_memory_payload_to_turtle(&payload);
+        let literal = ttl
+            .split("ns:retry.budget \"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("retry.budget decimal literal");
+        assert!(!literal.contains(['e', 'E']), "{literal}");
+        let parsed: f64 = literal.parse().expect("plain decimal must parse");
+        assert_eq!(parsed.to_bits(), 1e308f64.to_bits());
+    }
+
+    #[test]
     fn finite_f64_stale_after_is_rejected_not_dropped() {
         // The honest claim: a finite f64 is projected as xsd:decimal so the
         // stale_after validator rejects it, instead of silently dropping it.
@@ -2145,6 +2318,77 @@ ns:CriticalityShape a sh:NodeShape ;
     }
 
     #[test]
+    fn merge_w3c_violations_keeps_same_message_on_different_fields() {
+        let mut out = vec![ShaclViolation {
+            field: "metadata.domain".to_string(),
+            why: "shared msg".to_string(),
+        }];
+        let incoming = ShaclViolation {
+            field: "metadata.trigger".to_string(),
+            why: "shared msg".to_string(),
+        };
+        merge_w3c_violations(&mut out, vec![incoming.clone()]);
+        assert_eq!(
+            out,
+            vec![
+                ShaclViolation {
+                    field: "metadata.domain".to_string(),
+                    why: "shared msg".to_string(),
+                },
+                incoming
+            ],
+            "same message on different fields must both survive dedup"
+        );
+    }
+
+    #[test]
+    fn merge_w3c_violations_normalizes_stored_and_incoming_fields() {
+        let mut out = vec![ShaclViolation {
+            field: "ns:source".to_string(),
+            why: "reason A".to_string(),
+        }];
+        merge_w3c_violations(
+            &mut out,
+            vec![ShaclViolation {
+                field: "metadata.source".to_string(),
+                why: "reason A".to_string(),
+            }],
+        );
+        assert_eq!(
+            out,
+            vec![ShaclViolation {
+                field: "ns:source".to_string(),
+                why: "reason A".to_string(),
+            }],
+            "stored unnormalized field must dedup against normalized incoming"
+        );
+    }
+
+    /// #849 P3: a preserved local name (fragment containing '/') must survive
+    /// re-normalization, so the AND dedup still recognizes the same violation
+    /// when the stored copy is already normalized and the incoming one is raw.
+    #[test]
+    fn merge_w3c_violations_dedups_renormalized_preserved_labels() {
+        let mut out = vec![ShaclViolation {
+            field: "group/customThing".to_string(),
+            why: "shared reason".to_string(),
+        }];
+        merge_w3c_violations(
+            &mut out,
+            vec![ShaclViolation {
+                field: "<https://example.com/vocab#group/customThing>".to_string(),
+                why: "shared reason".to_string(),
+            }],
+        );
+        assert_eq!(
+            out.len(),
+            1,
+            "re-normalized preserved label must dedup: {out:?}"
+        );
+        assert_eq!(out[0].field, "group/customThing");
+    }
+
+    #[test]
     fn validate_memory_w3c_catches_shape_violation_missing_rule_source() {
         // #685 F5: W3C-only catch. Legacy accepts trigger strings that merely
         // start with the recognized prefix; W3C ProcedureShape enforces \d+1
@@ -2154,11 +2398,14 @@ ns:CriticalityShape a sh:NodeShape ;
         payload.memory_type = "procedure".to_string();
         let v = validate_memory(&payload);
         assert!(
-            v.iter().any(|x| x.field == "metadata.trigger"
-                && (x.why
-                    == "trigger must be a valid enum or every-n-sessions:N / every-n-days:N"
-                    || x.why == "OR not satisfied")),
-            "W3C-only: malformed every-n-sessions suffix must be reported, got {v:?}"
+            !v.iter().any(|x| x.field == "metadata.trigger"
+                && x.why == "trigger must be a valid enum or every-n-sessions:N / every-n-days:N"),
+            "legacy prefix check must accept the malformed suffix, got {v:?}"
+        );
+        assert!(
+            v.iter()
+                .any(|x| x.field == "metadata.trigger" && x.why == "OR not satisfied"),
+            "W3C ProcedureShape OR violation must be reported exactly, got {v:?}"
         );
         assert!(
             !v.iter()
@@ -2281,6 +2528,71 @@ ns:CriticalityShape a sh:NodeShape ;
     }
 
     #[test]
+    fn normalize_ontobug_field_preserves_iri_local_name_with_path_or_hash() {
+        for (raw, want) in [
+            (
+                "<https://example.com/vocab#group/customThing>",
+                "group/customThing",
+            ),
+            (
+                "https://example.com/vocab#group#customThing",
+                "group#customThing",
+            ),
+        ] {
+            let once = normalize_ontobug_field(raw);
+            assert_eq!(
+                once, want,
+                "local name containing '/' or '#' must not be truncated"
+            );
+            assert_eq!(
+                normalize_ontobug_field(&once),
+                once,
+                "normalized label {once:?} must be a fixed point"
+            );
+        }
+    }
+
+    /// #746 F0051: the local-name split is total on adversarial input: every
+    /// branch must handle missing segments without panicking on an unwrap or
+    /// a non-char-boundary slice.
+    #[test]
+    fn normalize_ontobug_field_never_panics_on_malformed_iri_inputs() {
+        let inputs = [
+            "",
+            " ",
+            "<",
+            ">",
+            "<>",
+            "http://",
+            "http:///",
+            "http://ex.org/#",
+            "http://ex.org/?",
+            "http://[::1",
+            "http://ex.org/%ZZ",
+            "urn:",
+            "a:b:c",
+            "_:",
+            "_:b0",
+            "prefix:",
+            ":local",
+            "tag:example.com,2020:foo/bar",
+            "https://example.com/vocab#group#Thing",
+            "é/𝄞",
+            "\u{0}\u{1F}\u{7F}",
+            "\\\\server\\share",
+        ];
+        for raw in inputs {
+            let plain = normalize_ontobug_field(raw);
+            let _ = normalize_ontobug_field_for_focus(raw, Some(raw));
+            let _ = normalize_ontobug_field_for_focus(raw, None);
+            assert!(
+                !plain.starts_with('<'),
+                "normalized label must not keep transport brackets: {raw:?} -> {plain:?}"
+            );
+        }
+    }
+
+    #[test]
     fn validate_rdf_with_ontobug_attributes_task_status_to_focus_node() {
         let shapes = r#"
 @prefix sh: <http://www.w3.org/ns/shacl#> .
@@ -2347,6 +2659,27 @@ ns:task_node ns:status "bogus" .
     }
 
     #[test]
+    fn project_memory_payload_to_turtle_marker_metadata_keys_cannot_spoof_markers() {
+        let payload = payload_with_metadata(json!({
+            "projectionDropped": "spoof",
+            "metadataRaw": "spoof",
+            "attachment": "spoof",
+            "safeKey": "ok",
+        }));
+        let ttl = project_memory_payload_to_turtle(&payload);
+        for forbidden in ["ns:projectionDropped", "ns:metadataRaw", "ns:attachment"] {
+            assert!(
+                !ttl.contains(forbidden),
+                "reserved metadata key must not emit {forbidden}: {ttl}"
+            );
+        }
+        assert!(
+            ttl.contains("ns:safeKey \"ok\""),
+            "non-reserved key must still project: {ttl}"
+        );
+    }
+
+    #[test]
     fn project_memory_payload_to_turtle_marks_unprojectable_values() {
         let payload = payload_with_metadata(json!({
             "obj": {"a": 1},
@@ -2362,6 +2695,55 @@ ns:task_node ns:status "bogus" .
         ] {
             assert!(ttl.contains(needle), "projection missing {needle}: {ttl}");
         }
+    }
+
+    #[test]
+    fn projection_dropped_marker_is_shape_visible_but_non_enforcing() {
+        let payload = payload_with_metadata(json!({
+            "customObj": {"nested": true},
+            "trailing.dot.": "drop",
+        }));
+        let ttl = project_memory_payload_to_turtle(&payload);
+        assert!(
+            ttl.contains("ns:focus ns:projectionDropped \"customObj\" ."),
+            "object-valued custom metadata must record its key: {ttl}"
+        );
+        assert!(
+            ttl.contains("ns:focus ns:projectionDropped \"trailing.dot.\" ."),
+            "unprojectable key must record its key: {ttl}"
+        );
+
+        // Documented contract: the marker is visibility-only. Structured custom
+        // metadata is valid, so no embedded shape rejects projectionDropped.
+        let embedded = validate_memory(&payload);
+        assert!(
+            !embedded
+                .iter()
+                .any(|v| v.field.contains("projectionDropped")),
+            "embedded shapes must not reject the diagnostic marker: {embedded:?}"
+        );
+
+        // A custom shape can inspect the marker in the projected graph.
+        let shapes = r#"
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ns: <https://neurostrata.org/vocab#> .
+ns:DroppedShape a sh:NodeShape ;
+    sh:targetClass ns:Memory ;
+    sh:property [
+        sh:path ns:projectionDropped ;
+        sh:maxCount 0 ;
+        sh:message "projection drop recorded" ;
+    ] .
+"#;
+        let marker_violations =
+            validate_rdf_with_ontobug(&ttl, shapes).expect("projected graph and shape must parse");
+        assert!(
+            !marker_violations.is_empty()
+                && marker_violations
+                    .iter()
+                    .all(|v| v.why == "projection drop recorded"),
+            "custom shape must see the recorded marker: {marker_violations:?}"
+        );
     }
 
     #[test]
