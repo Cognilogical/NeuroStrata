@@ -14,12 +14,12 @@ Four upgrades were surfaced while closing the dependency and CI advisories.
 They are not defects today, but each would silently rot without a recorded
 decision and a check that fails when the surrounding state moves:
 
-| Item              | Current state                                                         | Disposition                      | Owner surface                                   |
-| ----------------- | --------------------------------------------------------------------- | -------------------------------- | ----------------------------------------------- |
-| `oxiri`           | root pin `0.2`, `spareval 0.2.10` edge `0.2.11`                       | **Blocked** by `spareval 0.2.10` | `Cargo.toml`, `Cargo.lock`                      |
-| `Dockerfile.base` | `ubuntu:24.04` + `libicu74`                                           | **Deferred** to Ubuntu 26.04 LTS | `Dockerfile.base`                               |
-| `TypeScript`      | `~6.0.3` in all 8 manifests                                           | **Deferred** to TypeScript 7.1   | `plugins/*/package.json`, `web-ui/package.json` |
-| artifact actions  | upload `v7.0.2`, download `v8.0.2`, checkout `v7.0.1`, all SHA-pinned | **Landed** in #340               | `.github/workflows/*.yml`                       |
+| Item              | Current state                                                         | Disposition                      | Owner surface              |
+| ----------------- | --------------------------------------------------------------------- | -------------------------------- | -------------------------- |
+| `oxiri`           | root pin `0.2`, `spareval 0.2.10` edge `0.2.11`                       | **Blocked** by `spareval 0.2.10` | `Cargo.toml`, `Cargo.lock` |
+| `Dockerfile.base` | `ubuntu:24.04` + `libicu74`                                           | **Deferred** to Ubuntu 26.04 LTS | `Dockerfile.base`          |
+| `TypeScript`      | `~6.0.3` in all 7 manifests                                           | **Deferred** to TypeScript 7.1   | `plugins/*/package.json`   |
+| artifact actions  | upload `v7.0.2`, download `v8.0.2`, checkout `v7.0.1`, all SHA-pinned | **Landed** in #340               | `.github/workflows/*.yml`  |
 
 The gate is intentionally offline: it reads committed files only, performs no
 network I/O, and runs no package manager. That keeps the decision reproducible
@@ -97,7 +97,7 @@ grep -n 'Dockerfile' scripts/build.sh
 
 ## 4. `TypeScript ~6.0.3` — deferred to 7.1
 
-All eight TypeScript manifests pin `~6.0.3`:
+All seven TypeScript manifests pin `~6.0.3`:
 
 - `plugins/core/package.json`
 - `plugins/claude/package.json`
@@ -106,11 +106,10 @@ All eight TypeScript manifests pin `~6.0.3`:
 - `plugins/opencode/package.json`
 - `plugins/github-cli/package.json`
 - `plugins/openclaw/package.json`
-- `web-ui/package.json`
 
 A partial bump is the failure mode this gate prevents: one manifest on
 TypeScript 7 while the others stay on 6 produces inconsistent plugin builds and
-lets the web UI and the plugin SDK disagree about the compiler. TypeScript 7.1
+lets the plugin packages disagree about the compiler. TypeScript 7.1
 is the target because it is the first 7.x line the toolchain will adopt; 7.0 is
 deliberately skipped rather than tracked as an intermediate step.
 
@@ -118,24 +117,24 @@ deliberately skipped rather than tracked as an intermediate step.
 unblock trigger below is not met: it requires TypeScript 7.1 to be released
 and the pinned `typescript-eslint`/`vite`/plugin build toolchain to support
 it, and this record does not record either condition as satisfied. Until both
-hold, there is no supported path to 7.x and all eight manifests stay on
+hold, there is no supported path to 7.x and all seven manifests stay on
 `~6.0.3`.
 
 **Unblock trigger (all must hold):**
 
 1. TypeScript 7.1 is released and the pinned `typescript-eslint`/`vite`/plugin
    build toolchain supports it.
-2. All eight manifests move to the same 7.1 range in one change; no manifest
+2. All seven manifests move to the same 7.1 range in one change; no manifest
    is left on `~6.0.3` and none selects `7.x` alone.
-3. `npm run build` (or the per-plugin equivalent) passes for the web UI and
-   every plugin package with the new compiler.
-4. The `typescript_pins_are_6_0_3_across_plugins_and_web_ui` test is updated
+3. `npm run build` (or the per-plugin equivalent) passes for every plugin
+   package with the new compiler.
+4. The `typescript_pins_are_6_0_3_across_plugins` test is updated
    in the same change.
 
 **Evidence commands:**
 
 ```bash
-for f in plugins/*/package.json web-ui/package.json; do
+for f in plugins/*/package.json; do
   printf '%s: ' "$f"
   jq -r '.devDependencies.typescript // .dependencies.typescript' "$f"
 done

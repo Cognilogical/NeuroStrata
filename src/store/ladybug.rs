@@ -7971,16 +7971,9 @@ impl LadybugStore {
             .legacy_alias_epoch
             .load(std::sync::atomic::Ordering::Acquire);
 
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        struct AliasLoadDecision {
-            alias_table_exists: bool,
-            alias_complete: bool,
-            has_null_namespace: bool,
-        }
-
         enum AliasLoadPlan {
             Ready(HashMap<String, String>),
-            NeedsMigration(AliasLoadDecision),
+            NeedsMigration,
         }
 
         let plan: AliasLoadPlan = self
@@ -8051,11 +8044,6 @@ impl LadybugStore {
                         .query("MATCH (m:Memory) WHERE m.namespace IS NULL RETURN m.id LIMIT 1")?
                         .next()
                         .is_some();
-                let decision = AliasLoadDecision {
-                    alias_table_exists,
-                    alias_complete,
-                    has_null_namespace,
-                };
                 if !has_null_namespace && alias_complete {
                     // No migration work needed; read aliases in this short
                     // read turn.
@@ -8063,35 +8051,50 @@ impl LadybugStore {
                         read_legacy_alias_pairs(conn)?.into_iter().collect(),
                     ));
                 }
-                Ok(AliasLoadPlan::NeedsMigration(decision))
+                Ok(AliasLoadPlan::NeedsMigration)
             })
             .await?;
 
         let loaded: HashMap<String, String> = match plan {
             AliasLoadPlan::Ready(pairs) => pairs,
-            AliasLoadPlan::NeedsMigration(decision) => {
+            AliasLoadPlan::NeedsMigration => {
                 // Run needed migration work under the migration budget (600s)
                 // in ONE writer turn. Combining recovery + alias refresh avoids
                 // a race where a concurrent upsert sees recovered namespaces but
                 // a stale complete alias ledger and caches a missing alias.
-                self.write_with_deadline_migration("migrate_legacy_aliases", move |conn| {
-                    let mut alias_refresh_needed = !decision.alias_complete;
-                    if decision.has_null_namespace {
-                        // Recover eligible NULL namespaces BEFORE recording
-                        // aliases: a recovered row's namespace is what its
-                        // canonical identity is built from, so the reverse
-                        // order would alias a row that is about to move (or be
-                        // quarantined) under its old, unknown owner.
+                //
+                // No explicit BEGIN/COMMIT spans this work: both legs may run
+                // DDL (ALTER TABLE / CREATE NODE TABLE), which the engine does
+                // not roll back as one transaction, and a 600 s transaction
+                // would pin the WAL. Atomicity is instead the ledger's: the
+                // alias pass marks `in_progress` before its first insert and
+                // `complete` only at the end, and namespace recovery records
+                // its own resumable state, so a failure leaves a store that
+                // refuses to publish partial aliases and finishes on retry
+                // (F0567).
+                self.write_with_deadline_migration(
+                    "migrate_legacy_aliases_and_namespaces",
+                    move |conn| {
+                        // Revalidate inside the writer turn: the read-turn decision
+                        // is a hint, and another process may have finished the
+                        // migration while this one queued (F0570). Alias
+                        // completeness is re-read rather than trusted, and namespace
+                        // recovery reports what it actually did.
+                        let mut alias_refresh_needed =
+                            !(table_exists_checked(conn, "LegacyIdAlias")?
+                                && alias_migration_complete(conn)?);
+                        // Repairs schema and settles an interrupted ledger even
+                        // with nothing pending, so it runs unconditionally.
                         let (recovered, quarantined) = migrate_null_namespaces(conn)?;
                         if recovered > 0 || quarantined > 0 {
                             alias_refresh_needed = true;
                         }
-                    }
-                    if alias_refresh_needed {
-                        migrate_legacy_id_aliases(conn)?;
-                    }
-                    Ok(())
-                })
+                        if alias_refresh_needed {
+                            migrate_legacy_id_aliases(conn)?;
+                        }
+                        Ok(())
+                    },
+                )
                 .await?;
 
                 // Re-read aliases in a short read turn after migration.
@@ -9175,7 +9178,6 @@ impl LadybugStore {
         // The turn guard stays alive across both phases; no statement is
         // started before the turn is acquired.
         let queue_wait_budget = write_queue_wait_budget();
-        write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let guard = wait_for_turn(
             write_lock,
             &self.turn_holder,
@@ -9188,6 +9190,10 @@ impl LadybugStore {
             HolderMark::claim(&self.turn_holder, what, site, caller.clone()),
             guard,
         );
+        // #579: exactly one bump per admitted write turn, after acquisition.
+        // A queued write that times out performs no mutation, so it must not
+        // move the generation witness the row-identity audit samples; bumping
+        // before the wait left an unpaired increment on timeout.
         write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         // MEDIUM 4822961524: pass the *remaining* time from the execution
@@ -11313,14 +11319,30 @@ pub struct KnownIds<'a> {
     /// that namespace. A path held by two nodes of one namespace (two
     /// generations) is ambiguous and resolves to neither.
     by_ns_path: std::collections::HashMap<(&'a str, &'a str), Option<&'a str>>,
-    /// Generations known to be active, when the caller pinned them. A
-    /// generation-scoped id of any other generation is treated as history:
-    /// not indexed, and never a remap destination for a still-active
-    /// declaration (#632).
-    pinned_generations: Option<&'a std::collections::HashSet<u64>>,
+    /// The generation scope the caller asked for. One enum, so "active" and
+    /// "pinned" can never disagree: the shapes are mutually exclusive by
+    /// construction rather than by a debug assertion.
+    pinned_generations: GenerationPin<'a>,
     /// The mention candidate map, derived once on first use. Rebuilding it
     /// per memory was O(memories x ids) on the edge-replay pass.
     candidates_cache: std::sync::OnceLock<std::collections::HashMap<String, String>>,
+}
+
+/// How [`KnownIds`] scopes generation numbers.
+#[derive(Clone, Copy)]
+enum GenerationPin<'a> {
+    /// No filter: tests and callers that already narrowed their ids.
+    Unpinned,
+    /// Only this published generation is reachable; unscoped ids are not.
+    Active(u64),
+    /// Only generations in the set are reachable. `settled` says the set is
+    /// the complete truth: an empty settled set filters every
+    /// generation-scoped id, while an empty unsettled set keeps the legacy
+    /// no-filter behavior (the caller had no pin to give).
+    Pinned {
+        generations: &'a std::collections::HashSet<u64>,
+        settled: bool,
+    },
 }
 
 impl crate::mention::SymbolIndex for KnownIds<'_> {
@@ -11336,7 +11358,7 @@ impl<'a> KnownIds<'a> {
     /// generation-scoped id is reachable by its logical path. No generation
     /// filter: used by tests and by callers that have already narrowed the set.
     pub fn new(ids: impl IntoIterator<Item = &'a str>) -> Self {
-        Self::build(ids, None, None)
+        Self::build(ids, GenerationPin::Unpinned)
     }
 
     /// Index only the active generation's nodes. A generation-scoped id whose
@@ -11344,7 +11366,7 @@ impl<'a> KnownIds<'a> {
     /// generation-scoped at all (a rule/task UUID, or a pre-generation
     /// qualified id) -- only the published generation is reachable.
     pub fn active(ids: impl IntoIterator<Item = &'a str>, active_gen: u64) -> Self {
-        Self::build(ids, Some(active_gen), None)
+        Self::build(ids, GenerationPin::Active(active_gen))
     }
 
     /// Index every id except a generation-scoped id whose generation is not in
@@ -11358,26 +11380,25 @@ impl<'a> KnownIds<'a> {
     /// are per source, so a higher number alone proves nothing (#632).
     ///
     /// Non-scoped ids (rules, tasks, UUIDs, legacy qualified ids) are indexed
-    /// exactly as [`KnownIds::new`] indexes them. When `active_generations` is
-    /// empty, no generation-scoped id can match it; this method then behaves
-    /// like [`KnownIds::new`] (no generation filter) to avoid misclassifying
-    /// live rows when the caller has no pinned set.
-    pub fn pinned(
+    /// exactly as [`KnownIds::new`] indexes them. This is the settled form, so
+    /// an empty set really means "no active generations" and every
+    /// generation-scoped id is history. Use it only after a bracketed
+    /// snapshot: a caller with no pin must use [`KnownIds::new`], whose empty
+    /// set keeps the legacy no-filter behavior.
+    pub fn pinned_settled(
         ids: impl IntoIterator<Item = &'a str>,
         active_generations: &'a std::collections::HashSet<u64>,
     ) -> Self {
-        Self::build(ids, None, Some(active_generations))
+        Self::build(
+            ids,
+            GenerationPin::Pinned {
+                generations: active_generations,
+                settled: true,
+            },
+        )
     }
 
-    fn build(
-        ids: impl IntoIterator<Item = &'a str>,
-        active_gen: Option<u64>,
-        pinned_generations: Option<&'a std::collections::HashSet<u64>>,
-    ) -> Self {
-        debug_assert!(
-            !(active_gen.is_some() && pinned_generations.is_some()),
-            "KnownIds::build: active_gen and pinned_generations are mutually exclusive"
-        );
+    fn build(ids: impl IntoIterator<Item = &'a str>, pin: GenerationPin<'a>) -> Self {
         let mut id_set: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
         let mut by_path: std::collections::HashMap<&'a str, Option<&'a str>> =
             std::collections::HashMap::new();
@@ -11385,8 +11406,8 @@ impl<'a> KnownIds<'a> {
             std::collections::HashMap::new();
 
         for id in ids.into_iter().filter(|id| !id.is_empty()) {
-            match (active_gen, pinned_generations) {
-                (Some(active), None) => match crate::parser::ingest::split_scoped_id(id) {
+            match pin {
+                GenerationPin::Active(active) => match crate::parser::ingest::split_scoped_id(id) {
                     Some((_, gen, _)) => {
                         if gen != active {
                             continue; // a stale generation is not reachable
@@ -11395,22 +11416,19 @@ impl<'a> KnownIds<'a> {
                     // Not generation-scoped: not part of any active generation.
                     None => continue,
                 },
-                (None, Some(pinned)) => {
-                    if !pinned.is_empty() {
+                GenerationPin::Pinned {
+                    generations,
+                    settled,
+                } => {
+                    if settled || !generations.is_empty() {
                         if let Some((_, gen, _)) = crate::parser::ingest::split_scoped_id(id) {
-                            if !pinned.contains(&gen) {
+                            if !generations.contains(&gen) {
                                 continue; // history, not a live target
                             }
                         }
                     }
                 }
-                (None, None) => {}
-                (Some(_), Some(_)) => {
-                    debug_assert!(
-                        false,
-                        "KnownIds::build: active_gen and pinned_generations are mutually exclusive"
-                    );
-                }
+                GenerationPin::Unpinned => {}
             }
 
             id_set.insert(id);
@@ -11441,7 +11459,7 @@ impl<'a> KnownIds<'a> {
             ids: id_set,
             by_path,
             by_ns_path,
-            pinned_generations,
+            pinned_generations: pin,
             candidates_cache: std::sync::OnceLock::new(),
         }
     }
@@ -11508,10 +11526,13 @@ impl<'a> KnownIds<'a> {
                             // source, so a higher one may belong to another
                             // source entirely. Rebinding would point this
                             // source's edge at that source's row (#632).
-                            if self
-                                .pinned_generations
-                                .is_some_and(|pinned| pinned.contains(&declared_gen))
-                            {
+                            let declaration_is_pinned = match self.pinned_generations {
+                                GenerationPin::Pinned { generations, .. } => {
+                                    generations.contains(&declared_gen)
+                                }
+                                _ => false,
+                            };
+                            if declaration_is_pinned {
                                 return None;
                             }
                             // `None` means the indexed row predates generation
@@ -29331,20 +29352,49 @@ fn migration_write_budget() -> std::time::Duration {
     std::time::Duration::from_secs(secs.min(u32::MAX as u64))
 }
 
+/// The queue-wait default, and the hard cap on any configured value.
+const WRITE_QUEUE_WAIT_DEFAULT_MS: u64 = 250;
+const WRITE_QUEUE_WAIT_CAP_MS: u64 = 60_000;
+
+/// Parse one `NEUROSTRATA_WRITE_QUEUE_WAIT_MS` value (milliseconds). A
+/// malformed, zero, or negative value falls back to the default with a
+/// warning instead of silently changing the contract; a huge value is capped.
+/// Split out so a test can exercise every shape without touching the process
+/// environment.
+fn parse_write_queue_wait_ms(raw: Option<&str>) -> u64 {
+    match raw {
+        None => WRITE_QUEUE_WAIT_DEFAULT_MS,
+        Some(value) => match value.trim().parse::<u64>() {
+            Ok(ms) if ms > 0 => ms.min(WRITE_QUEUE_WAIT_CAP_MS),
+            _ => {
+                tracing::warn!(
+                    value,
+                    "NEUROSTRATA_WRITE_QUEUE_WAIT_MS must be a positive integer of milliseconds; using the default"
+                );
+                WRITE_QUEUE_WAIT_DEFAULT_MS
+            }
+        },
+    }
+}
+
 /// How long a writer may wait for the write turn before reporting store-busy.
-/// This is independent of the execution budget: a migration queued behind a
-/// stuck holder must fail promptly, not after the full migration budget.
+/// Read once per process. The wait is independent of the execution budget: a
+/// migration queued behind a stuck holder must fail promptly, not after the
+/// full 600 s migration budget. Any configured value is capped at 60 s, so one
+/// admitted write waits at most 60 s for the turn plus its own execution
+/// budget -- up to 660 s for a migration, since the two phases are budgeted
+/// separately on purpose (F0578). The same short bound applies to every
+/// admitted write, not only migrations (F0568: an owner decision still open).
 fn write_queue_wait_budget() -> std::time::Duration {
     #[cfg(test)]
     if let Ok(wait) = TURN_WAIT.try_with(|wait| *wait) {
         return wait;
     }
-    let secs = std::env::var("NEUROSTRATA_WRITE_QUEUE_WAIT_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|ms| *ms > 0)
-        .unwrap_or(250);
-    std::time::Duration::from_millis(secs.min(60_000))
+    static BUDGET: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let raw = std::env::var("NEUROSTRATA_WRITE_QUEUE_WAIT_MS").ok();
+        std::time::Duration::from_millis(parse_write_queue_wait_ms(raw.as_deref()))
+    })
 }
 
 /// How many times a write retries after being refused the write transaction.
@@ -29403,12 +29453,13 @@ fn explicit_retirement_marker(metadata: &Value) -> bool {
     retired || lifecycle
 }
 
-/// A present `valid_to` as an epoch second, in whichever shape a writer
-/// chose: integer, finite float (truncated), or RFC 3339 string. A present
-/// but unreadable value reads as 0 (retired): an expiry nobody can parse
-/// must not keep a row live on any surface.
-pub(crate) fn parse_valid_to_epoch(metadata: &Value) -> Option<i64> {
-    let value = metadata.get("valid_to").filter(|v| !v.is_null())?;
+/// A present `valid_to` value as an epoch second, in whichever shape a writer
+/// chose: integer, finite float (truncated), or RFC 3339 string. A present but
+/// unreadable value reads as 0 (retired); `null` reads as absent.
+pub(crate) fn parse_valid_to_value(value: &Value) -> Option<i64> {
+    if value.is_null() {
+        return None;
+    }
     if let Some(i) = value.as_i64() {
         return Some(i);
     }
@@ -29423,6 +29474,14 @@ pub(crate) fn parse_valid_to_epoch(metadata: &Value) -> Option<i64> {
         return Some(epoch);
     }
     Some(0)
+}
+
+/// A present `valid_to` as an epoch second, in whichever shape a writer
+/// chose: integer, finite float (truncated), or RFC 3339 string. A present
+/// but unreadable value reads as 0 (retired): an expiry nobody can parse
+/// must not keep a row live on any surface.
+pub(crate) fn parse_valid_to_epoch(metadata: &Value) -> Option<i64> {
+    parse_valid_to_value(metadata.get("valid_to")?)
 }
 
 /// When a row stops being live, as every retirement reader sees it at `now`
@@ -29466,6 +29525,16 @@ mod valid_to_tests {
     }
 }
 
+/// The expiry a row's metadata actually asserts at `now`: its `valid_to`, and
+/// `min(valid_to, now)` when a supersede or explicit-retirement marker proves
+/// the row retired with a `valid_to` present; a marker-only row with no
+/// `valid_to` reads as epoch 0. A marker-only row must not stay live forever,
+/// and an unreadable `valid_to` is fail-closed at epoch 0 by
+/// [`parse_valid_to_epoch`].
+///
+/// Metadata-only by design: whether a row is published at all is generation
+/// state, decided by the callers that pin generations, not by rewriting the
+/// expiry this predicate reports.
 pub(crate) fn effective_valid_to(metadata: &Value, now: i64) -> Option<i64> {
     let valid_to = parse_valid_to_epoch(metadata);
     if is_superseded(metadata) || explicit_retirement_marker(metadata) {
@@ -38641,6 +38710,53 @@ eurostrata\src\daemon.rs",
         assert_eq!(two_ns.resolve("b::x.rs").as_deref(), Some("b::1::x.rs"));
         let two_gens = KnownIds::new(["a::1::x.rs", "a::2::x.rs", "b::1::x.rs"]);
         assert_eq!(two_gens.resolve("a::x.rs"), None);
+    }
+
+    /// A pinned set drops superseded generation rows; the settled form also
+    /// drops them when the set is empty, while the legacy form keeps its
+    /// no-filter behavior.
+    #[test]
+    fn known_ids_pinned_scopes_generations_and_settled_empty_filters_all() {
+        let ids = ["ns::2::src/a.rs", "ns::3::src/b.rs", "rule-1"];
+        let live = std::collections::HashSet::from([3u64]);
+        let pinned = KnownIds::pinned_settled(ids, &live);
+        assert!(pinned.contains("ns::3::src/b.rs"));
+        assert!(
+            !pinned.contains("ns::2::src/a.rs"),
+            "a superseded row is history"
+        );
+        assert!(pinned.contains("rule-1"), "unscoped ids stay reachable");
+        // A declaration of another generation is never rebound onto a live row
+        // of a different source generation (#632).
+        assert_eq!(pinned.resolve("ns::2::src/a.rs"), None);
+
+        let empty = std::collections::HashSet::new();
+        let legacy = KnownIds::new(ids);
+        assert!(
+            legacy.contains("ns::2::src/a.rs"),
+            "no pin given keeps the legacy no-filter behavior"
+        );
+
+        let settled = KnownIds::pinned_settled(ids, &empty);
+        assert!(
+            !settled.contains("ns::2::src/a.rs"),
+            "a settled empty set means no generation is active"
+        );
+        assert!(!settled.contains("ns::3::src/b.rs"));
+        assert!(settled.contains("rule-1"));
+    }
+
+    /// Every shape of the queue-wait setting is decided without touching the
+    /// process environment: absent, malformed, zero and negative keep the
+    /// default, a real value is honored, and a huge one is capped.
+    #[test]
+    fn write_queue_wait_parses_every_shape() {
+        assert_eq!(parse_write_queue_wait_ms(None), 250);
+        assert_eq!(parse_write_queue_wait_ms(Some("0")), 250);
+        assert_eq!(parse_write_queue_wait_ms(Some("-5")), 250);
+        assert_eq!(parse_write_queue_wait_ms(Some("soon")), 250);
+        assert_eq!(parse_write_queue_wait_ms(Some(" 750 ")), 750);
+        assert_eq!(parse_write_queue_wait_ms(Some("999999999")), 60_000);
     }
 
     /// A qualified declaration names one path in one namespace. When that
@@ -68570,7 +68686,17 @@ mod store_migration {
         seed(
             &db,
             &memory_ddl("id"),
-            &[&insert_row("src/main.rs", None, r#"{"namespace":"alpha"}"#)],
+            &[
+                &insert_row("src/main.rs", None, r#"{"namespace":"alpha"}"#),
+                // One row per migration branch: an unproven row is quarantined,
+                // and a protected import keeps its NULL namespace and metadata.
+                &insert_row("orphan-legacy", None, "{}"),
+                &insert_row(
+                    "protected-legacy",
+                    None,
+                    r#"{"mesh":{"origin":"foreign"},"kept":"yes"}"#,
+                ),
+            ],
         );
         let store = open(&db);
         assert_eq!(
@@ -68580,6 +68706,9 @@ mod store_migration {
             0
         );
 
+        let epoch_before = store
+            .legacy_alias_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
         store
             .load_legacy_aliases()
             .await
@@ -68591,6 +68720,17 @@ mod store_migration {
             // A publication on this database bumped its alias epoch while this
             // load was in flight, so it refused to publish a map that may be
             // stale. The migration work already ran; reload to publish.
+            //
+            // Assert the cause before retrying: an unloaded cache after a
+            // successful load is only excusable as a publication race, and a
+            // blind retry would hide any other failure behind a second load.
+            assert_ne!(
+                store
+                    .legacy_alias_epoch
+                    .load(std::sync::atomic::Ordering::Acquire),
+                epoch_before,
+                "an unloaded cache after a successful load must be an epoch bump, not an arbitrary failure"
+            );
             store
                 .load_legacy_aliases()
                 .await
@@ -68615,6 +68755,28 @@ mod store_migration {
             Some("src/main.rs"),
             "recovered row must be present in published alias map"
         );
+        assert_eq!(
+            count_memory(
+                &store,
+                &format!(
+                    "m.id = 'orphan-legacy' AND m.namespace = '{}'",
+                    QUARANTINE_NAMESPACE
+                )
+            )
+            .await,
+            1,
+            "an unproven legacy row is quarantined, not left unowned"
+        );
+        assert_eq!(
+            count_memory(&store, "m.id = 'protected-legacy' AND m.namespace IS NULL").await,
+            1,
+            "a protected import is never quarantined or given a namespace"
+        );
+        assert_eq!(
+            alias_target(&store, "protected-legacy").await,
+            None,
+            "a protected row is not aliased without corroboration"
+        );
     }
 
     /// Finding 2 (#590): a writer queued behind a held turn must report busy
@@ -68638,9 +68800,19 @@ mod store_migration {
             is_store_busy(&err),
             "expected store-busy error, got: {err:#}"
         );
+        // The wait bound is 250 ms. Assert it actually waited (not an instant
+        // refusal) and stayed near the bound rather than stretching to the
+        // migration budget: a 1 s ceiling leaves scheduling margin without
+        // accepting an 8x drift. The raised-env variant cannot run in-process
+        // because the budget is read once per process; its value is covered by
+        // `write_queue_wait_parses_every_shape`.
         assert!(
-            elapsed < std::time::Duration::from_secs(2),
-            "queue wait must be short, not migration budget; elapsed={elapsed:?}"
+            elapsed >= std::time::Duration::from_millis(200),
+            "the writer must really wait for the held turn; elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "queue wait must be the short bound, not migration budget; elapsed={elapsed:?}"
         );
 
         drop(_held);
@@ -68661,14 +68833,15 @@ mod store_migration {
 
         let held = store.write_lock.clone().lock_owned().await;
         let releaser = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
             drop(held);
         });
 
-        // Budget is 500ms. Old code anchored deadline before 150ms queue wait,
-        // leaving ~350ms for execution, so a 420ms statement times out.
-        // New code starts execution deadline after acquiring the turn, so the
-        // full 500ms execution budget remains.
+        // Budget is 500ms. Old code anchored the deadline before the 180ms
+        // queue wait, leaving ~320ms for execution, so a 400ms statement times
+        // out. New code starts the execution deadline after acquiring the
+        // turn, so 100ms of the full 500ms budget remains spare. The queue
+        // wait stays well under its own 250ms bound.
         let start = std::time::Instant::now();
         store
             .write_with_deadline_admitted(
@@ -68678,7 +68851,7 @@ mod store_migration {
                 std::time::Duration::from_millis(500),
                 std::panic::Location::caller(),
                 |_conn| {
-                    std::thread::sleep(std::time::Duration::from_millis(420));
+                    std::thread::sleep(std::time::Duration::from_millis(400));
                     Ok(())
                 },
             )
@@ -68688,7 +68861,7 @@ mod store_migration {
         releaser.await.expect("releaser");
 
         assert!(
-            elapsed >= std::time::Duration::from_millis(550),
+            elapsed >= std::time::Duration::from_millis(580),
             "test must actually wait in queue then execute: {elapsed:?}"
         );
     }

@@ -20,7 +20,7 @@ pub enum EpochStart {
 
 impl EpochStart {
     pub fn parse(s: &str) -> Option<Self> {
-        match s {
+        match s.trim().to_ascii_lowercase().as_str() {
             "startup" => Some(Self::Startup),
             "clear" => Some(Self::Clear),
             "compact" => Some(Self::Compact),
@@ -57,10 +57,10 @@ impl SessionScope {
     }
 }
 
-/// `"{id}#{first 12 hex chars of sha256(content)}"`: the content revision.
+/// `"{id}#{first 32 hex chars of sha256(content)}"`: the content revision.
 pub fn delivery_key(id: &str, content: &str) -> String {
     let digest = hex::encode(Sha256::digest(content.as_bytes()));
-    format!("{id}#{}", &digest[..12])
+    format!("{id}#{}", &digest[..32])
 }
 
 /// One item the planner may show once per context epoch.
@@ -380,13 +380,13 @@ impl ScopeState {
     }
 
     /// Empties the context: a late give-back from the old epoch must not
-    /// take back what a new-epoch request delivered; a give-up stays, since
-    /// it can arrive before its own request opens the epoch.
+    /// take back what a new-epoch request delivered. Give-ups are also
+    /// cleared: they belong to the old epoch and must not poison a reused
+    /// request id in the new one (F0376/V14).
     fn reset(&mut self, epoch: u64) {
         self.epoch = epoch;
         self.delivered.clear();
-        self.requests
-            .retain(|_, record| matches!(record.what, Request::GivenUp));
+        self.requests.clear();
     }
 }
 
@@ -874,6 +874,15 @@ mod tests {
         assert_eq!(EpochStart::parse("nope"), None);
     }
 
+    /// F0375: parse is case/whitespace tolerant.
+    #[test]
+    fn epoch_start_parse_is_case_and_whitespace_tolerant() {
+        assert_eq!(EpochStart::parse("Clear"), Some(EpochStart::Clear));
+        assert_eq!(EpochStart::parse(" compact "), Some(EpochStart::Compact));
+        assert_eq!(EpochStart::parse("RESUME"), Some(EpochStart::Resume));
+        assert_eq!(EpochStart::parse("startup"), Some(EpochStart::Startup));
+    }
+
     #[test]
     fn a_reply_planned_before_a_clear_records_nothing_in_the_new_epoch() {
         let (l, s) = (settled_at_once(), scope("s1", None));
@@ -907,7 +916,10 @@ mod tests {
         assert_eq!(delivery_key("m1", "a"), delivery_key("m1", "a"));
         let k = delivery_key("m1", "a");
         assert!(k.starts_with("m1#"));
-        assert_eq!(k.len(), "m1#".len() + 12);
+        // F0389: 32 hex chars (128 bits) to avoid truncation collisions.
+        assert_eq!(k.len(), "m1#".len() + 32);
+        let suffix = k.strip_prefix("m1#").unwrap();
+        assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
     #[test]
@@ -987,11 +999,19 @@ mod tests {
             let opened = as_principal(calls, || l.open_reply(&args, "ns").unwrap());
             assert!(opened.is_none(), "{calls} was never reported");
 
-            // A reply planned before the clear, or given up before it
-            // finished, still records nothing.
+            // A reply planned before the clear still records nothing. The
+            // give-up belonged to the old epoch and is gone with it, so a
+            // reused request id records normally in the new one (F0376/V14).
             l.record(&of(calls, None), Some(epoch), None, false, &keys("m1#a"));
+            assert!(
+                !l.is_delivered(&of(calls, None), "m1#a"),
+                "a reply planned before the clear records nothing"
+            );
             l.record(&of(calls, None), None, Some("r1"), false, &keys("m1#a"));
-            assert!(!l.is_delivered(&of(calls, None), "m1#a"));
+            assert!(
+                l.is_delivered(&of(calls, None), "m1#a"),
+                "the old epoch's give-up does not poison the reused id"
+            );
         }
     }
 
@@ -1186,6 +1206,24 @@ mod tests {
             assert_eq!(l.epoch(&s), before, "another principal stays {s:?}");
             assert!(l.suppresses_delivery(&s, "m1#a"), "{s:?} stays live");
         }
+    }
+
+    /// F0376/V14: a give-up (GivenUp) must not survive an epoch reset and
+    /// poison a reused request id in the new context.
+    #[test]
+    fn give_up_does_not_poison_a_reused_request_id_after_reset() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let e1 = l.begin_session_epoch(&s, EpochStart::Startup);
+        l.forget_request(&s, "req-1");
+        // Clear starts a new epoch; the old give-up belongs to the old context.
+        let e2 = l.begin_session_epoch(&s, EpochStart::Clear);
+        assert!(e2 > e1);
+        // Same request id in the new epoch must be recordable (old GivenUp cleared).
+        let recorded = l.record(&s, None, Some("req-1"), false, &keys("m1#a"));
+        assert!(recorded, "reused request id must record in the new epoch");
+        assert!(l.is_delivered(&s, "m1#a"));
+        // Suppression follows normal delivery rules (reported session).
+        let _ = e2;
     }
 
     #[test]
@@ -1881,5 +1919,49 @@ mod tests {
         let plan_other_ns = plan_once(&l, Some(&other_ns), &items, 5);
         let show_ns: Vec<&str> = plan_other_ns.show.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(show_ns, ["a"]);
+    }
+
+    /// A `None` holder (a request-less record) keeps a key delivered when the
+    /// named request sharing it is dropped, settled or pending; a key held only
+    /// by a dropped pending request is released for resend.
+    #[test]
+    fn dropping_a_request_leaves_a_co_held_none_record_delivered() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+
+        l.record(&s, Some(e), Some("settled"), false, &keys("k#1"));
+        l.mark_delivered(&s, &keys("k#1"));
+        l.forget_request(&s, "settled");
+        assert!(
+            l.is_delivered(&s, "k#1"),
+            "the None holder keeps it delivered"
+        );
+
+        l.record(&s, Some(e), Some("pending"), true, &keys("p#1"));
+        l.mark_delivered(&s, &keys("p#1"));
+        l.inner
+            .lock()
+            .unwrap()
+            .scopes
+            .get_mut(&s)
+            .unwrap()
+            .drop_request("pending");
+        assert!(
+            l.is_delivered(&s, "p#1"),
+            "a dropped pending request does not take back a key a None holder keeps"
+        );
+
+        l.record(&s, Some(e), Some("alone"), true, &keys("q#1"));
+        l.inner
+            .lock()
+            .unwrap()
+            .scopes
+            .get_mut(&s)
+            .unwrap()
+            .drop_request("alone");
+        assert!(
+            !l.is_delivered(&s, "q#1"),
+            "a key held only by a dropped pending request is released"
+        );
     }
 }

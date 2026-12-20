@@ -24,6 +24,9 @@ pub struct MemoryWriteReport {
     pub decision: DedupDecision,
     pub dedup_hint: Option<DedupHint>,
     pub linked_existing_id: Option<String>,
+    /// The embedding of the content that was offered, so a caller can look up
+    /// its nearest neighbours without embedding the text a second time.
+    pub vector: Vec<f32>,
 }
 
 // `EmbedderDistancePolicy`/`DedupDecisionPolicy` were removed: the policy in
@@ -52,10 +55,7 @@ pub fn model_may_block(
     if !matches!(calibration_tier, CalibrationTier::Gold) {
         return false;
     }
-    match active_version {
-        Some(av) if av == model_version => true,
-        _ => false,
-    }
+    active_version == Some(model_version)
 }
 
 #[cfg(test)]

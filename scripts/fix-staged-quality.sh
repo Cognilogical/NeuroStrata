@@ -119,7 +119,6 @@ RustFiles=()
 ShellFiles=()
 BashFiles=()
 JsTsFiles=()
-JsTsStaged=()
 OtherFiles=()
 ClippyStaged=()
 
@@ -140,12 +139,6 @@ for file in "${StagedFiles[@]}"; do
                 esac
             fi
             ;;
-    esac
-done
-
-for file in "${StagedFiles[@]}"; do
-    case "$file" in
-        web-ui/*.ts|web-ui/*.tsx) JsTsStaged+=("$file") ;;
     esac
 done
 
@@ -230,25 +223,6 @@ if [ ${#PRETTIER_FILES[@]} -gt 0 ]; then
     fi
     (cd "$CHECK_ROOT" && "$ROOT/node_modules/.bin/prettier" --write "${PRETTIER_FILES[@]}") || {
         echo "error: prettier --write failed" >&2
-        exit 1
-    }
-fi
-
-# ── Fix 4: ESLint for Web UI TypeScript (web-ui-relative args) ───────────────
-WEB_UI_FILES=()
-for file in ${JsTsStaged[@]+"${JsTsStaged[@]}"}; do
-    WEB_UI_FILES+=("${file#web-ui/}")
-done
-
-if [ ${#WEB_UI_FILES[@]} -gt 0 ]; then
-    if [ ! -x "$ROOT/web-ui/node_modules/.bin/eslint" ]; then
-        missing_tool eslint "npm --prefix web-ui ci"
-    fi
-    if [ -d "$ROOT/web-ui/node_modules" ] && [ ! -e "$CHECK_ROOT/web-ui/node_modules" ]; then
-        ln -s "$ROOT/web-ui/node_modules" "$CHECK_ROOT/web-ui/node_modules"
-    fi
-    (cd "$CHECK_ROOT/web-ui" && "$ROOT/web-ui/node_modules/.bin/eslint" --fix "${WEB_UI_FILES[@]}") || {
-        echo "error: eslint --fix failed" >&2
         exit 1
     }
 fi
@@ -354,7 +328,7 @@ if ! bash "$GATE"; then
     echo "  Fixes that could be applied are staged. Manual repair is required" >&2
     echo "  for the remaining diagnostics; repair by hand, then restage:" >&2
     echo "    git diff --cached" >&2
-    echo "    cargo fmt / cargo clippy --fix, npm run format, npm --prefix web-ui run lint -- --fix" >&2
+    echo "    cargo fmt / cargo clippy --fix, npm run format" >&2
     echo "    git add -- <repaired paths>" >&2
     echo "    bash scripts/check-staged-quality.sh" >&2
     exit 1

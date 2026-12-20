@@ -136,7 +136,7 @@ Namespaces that begin with `__neurostrata_ingest_stage__` are reserved for inter
 
 ### `project-context` & `export-graph`
 
-Binds stable source identifiers to `.NeuroStrata` project markers and exports the relational memory graph as JSON for the Web UI and Obsidian canvas.
+Binds stable source identifiers to `.NeuroStrata` project markers and exports the relational memory graph as JSON for the Obsidian canvas.
 
 ```bash
 neurostrata-mcp project-context bind <source-id> <marker-path>

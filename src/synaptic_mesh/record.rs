@@ -88,17 +88,30 @@ impl AppliedOrigin {
         }
     }
 
-    /// What `origin` has already delivered under this generation, if known. A
-    /// legacy record (no attribution) answers with its aggregate, because that
-    /// is the only history it can vouch for.
+    /// What `origin` has already delivered under this generation, if known.
+    ///
+    /// A legacy record (no per-origin attribution, `origins` empty) returns
+    /// `None`: its aggregate cannot be attributed to `origin`, so callers must
+    /// not use it to suppress a different origin's first delivery (K5). Use
+    /// [`Self::legacy_aggregate`] when the unattributed aggregate is needed.
     pub fn for_origin(&self, origin: &str) -> Option<OriginWatermark> {
-        match self.origins.get(origin) {
-            Some(watermark) => Some(*watermark),
-            None if self.origins.is_empty() => Some(OriginWatermark {
+        self.origins.get(origin).copied()
+    }
+
+    /// The unattributed aggregate watermark carried by a legacy record (one
+    /// with no per-origin attribution). `None` when per-origin attribution is
+    /// present, because the aggregate must not stand in for a named origin.
+    // Only the K5 regression test reads it today; the explicit API (rather
+    // than reaching into the fields) is kept so a future caller can opt in.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn legacy_aggregate(&self) -> Option<OriginWatermark> {
+        if self.origins.is_empty() {
+            Some(OriginWatermark {
                 seq: self.seq,
                 at: self.at,
-            }),
-            None => None,
+            })
+        } else {
+            None
         }
     }
 
@@ -271,6 +284,7 @@ pub struct Relationship {
 impl LifecycleState {
     /// Returns true iff `self -> next` is an allowed transition per the spec
     /// §"Lifecycle state machine" rules. Delegates to the pure kernel function.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn can_transition_to(self, next: LifecycleState) -> bool {
         let self_kernel = self.to_kernel();
         let next_kernel = next.to_kernel();
@@ -280,6 +294,7 @@ impl LifecycleState {
     /// Returns true iff this state is terminal (no further forward
     /// transitions allowed except tombstoning, which is the only escape).
     /// Delegates to the pure kernel function.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_terminal(self) -> bool {
         crate::formal_kernel::lifecycle_is_terminal(self.to_kernel())
     }
@@ -332,6 +347,31 @@ mod tests {
             signature_scheme: None,
             patch: None,
         }
+    }
+
+    /// F0139/K5: a legacy aggregate (no per-origin attribution) must not
+    /// suppress a new origin's first delivery. `for_origin` returns None so
+    /// callers cannot mistake the unattributed aggregate for that origin's
+    /// history; `legacy_aggregate` exposes the aggregate explicitly.
+    #[test]
+    fn legacy_aggregate_does_not_impersonate_a_new_origin() {
+        let legacy = AppliedOrigin::new(42, 1_700_000_000);
+        assert!(
+            legacy.for_origin("node-a").is_none(),
+            "legacy aggregate must not suppress a new origin's first delivery"
+        );
+        let agg = legacy.legacy_aggregate().expect("legacy aggregate present");
+        assert_eq!(agg.seq, 42);
+        assert_eq!(agg.at, 1_700_000_000);
+
+        let mut attributed = AppliedOrigin::new(42, 1_700_000_000);
+        attributed.record("node-a", 7, 1_700_000_100);
+        assert!(attributed.for_origin("node-a").is_some());
+        assert!(attributed.for_origin("node-b").is_none());
+        assert!(
+            attributed.legacy_aggregate().is_none(),
+            "attributed watermark must not expose a legacy aggregate"
+        );
     }
 
     #[test]
