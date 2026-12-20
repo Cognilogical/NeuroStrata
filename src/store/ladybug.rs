@@ -311,9 +311,8 @@ fn legacy_alias_for_read(conn: &Connection, namespace: &str, id: &str) -> Result
 /// waiting writer gets in between.
 const LEXICAL_ROWS_PER_TURN: usize = 128;
 
-/// The current rows of lexical hits, keyed by hit id; a hit without a row is
-/// absent. An id no row carries is asked for alone, as `get` also finds a
-/// legacy row by the id it is known by and repairs the list of those ids.
+/// The rows stored under the ids of lexical hits, read in batches. Take them
+/// out with [`take_lexical_row`], which also finds the others.
 async fn lexical_rows<'a>(
     store: &LadybugStore,
     namespace: &str,
@@ -322,23 +321,31 @@ async fn lexical_rows<'a>(
     let ids: Vec<String> = ids.map(str::to_string).collect();
     let mut rows = HashMap::with_capacity(ids.len());
     for turn in ids.chunks(LEXICAL_ROWS_PER_TURN) {
-        let (in_namespace, wanted) = (namespace.to_string(), turn.to_vec());
+        let (namespace, turn) = (namespace.to_string(), turn.to_vec());
         rows.extend(
             store
                 .with_conn(move |conn| {
-                    rows_by_id(conn, Some(&in_namespace), wanted.iter().map(String::as_str))
+                    rows_by_id(conn, Some(&namespace), turn.iter().map(String::as_str))
                 })
                 .await?,
         );
-        for id in turn {
-            if !rows.contains_key(id) {
-                if let Some((_, row)) = store.get(namespace, id).await? {
-                    rows.insert(id.clone(), row);
-                }
-            }
-        }
     }
     Ok(rows)
+}
+
+/// The row of one hit. An id no row carries is asked for alone, and only once
+/// the search needs it: `get` also finds a legacy row by the id it is known by
+/// and repairs the list of those ids.
+async fn take_lexical_row(
+    store: &LadybugStore,
+    namespace: &str,
+    rows: &mut HashMap<String, MemoryPayload>,
+    id: &str,
+) -> Result<Option<MemoryPayload>> {
+    match rows.remove(id) {
+        Some(row) => Ok(Some(row)),
+        None => Ok(store.get(namespace, id).await?.map(|(_, row)| row)),
+    }
 }
 
 /// Brings rows picked in an earlier store turn up to date: each gets its
@@ -13808,7 +13815,7 @@ impl LadybugStore {
             lexical_rows(self, namespace, hits.clone().map(|hit| hit.id.as_str())).await?;
         let mut candidates = Vec::new();
         for hit in hits {
-            let Some(payload) = rows.remove(&hit.id) else {
+            let Some(payload) = take_lexical_row(self, namespace, &mut rows, &hit.id).await? else {
                 continue;
             };
             // #149 C2.4: a superseded or still-staged row must not surface
@@ -19677,7 +19684,7 @@ async fn hydrate_lexical_hits(
         if skip.contains(&hit.id) || !seen.insert(hit.id.clone()) {
             continue;
         }
-        let Some(payload) = rows.remove(&hit.id) else {
+        let Some(payload) = take_lexical_row(store, namespace, &mut rows, &hit.id).await? else {
             continue;
         };
         if !active.reaches_source(
@@ -19825,7 +19832,7 @@ async fn revalidate_lexical_results(
     let now = chrono::Utc::now().timestamp();
     let mut kept = Vec::with_capacity(results.len());
     for mut result in results {
-        let Some(payload) = rows.remove(&result.id) else {
+        let Some(payload) = take_lexical_row(store, namespace, &mut rows, &result.id).await? else {
             continue;
         };
         if !active.reaches_source(
@@ -55936,30 +55943,42 @@ eurostrata\src\daemon.rs",
             ids.extend(
                 ["probe::src/a.rs", "probe::src/gone.rs", "gone", "elsewhere"].map(String::from),
             );
-            let mut rows = HashMap::new();
-            // The map of legacy ids is not kept when a test running beside this
-            // one publishes a generation while it loads: then ask again.
-            store.invalidate_legacy_aliases();
-            for _ in 0..20 {
-                rows = lexical_rows(&store, "probe", ids.iter().map(String::as_str))
+            let mut rows = lexical_rows(&store, "probe", ids.iter().map(String::as_str))
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), LEXICAL_ROWS_PER_TURN + 1);
+            for id in ids.iter().filter(|id| *id != "probe::src/a.rs") {
+                let row = take_lexical_row(&store, "probe", &mut rows, id)
                     .await
                     .unwrap();
-                if rows.contains_key("probe::src/a.rs") {
-                    break;
-                }
-            }
-            // Not the legacy id: `get` finds it through a cache that tests
-            // running beside this one reset. Its row is checked below.
-            for id in ids.iter().filter(|id| *id != "probe::src/a.rs") {
                 let alone = store.get("probe", id).await.unwrap().map(|(_, row)| row);
                 assert_eq!(
-                    serde_json::to_value(rows.get(id)).unwrap(),
+                    serde_json::to_value(row).unwrap(),
                     serde_json::to_value(alone).unwrap(),
                     "{id}"
                 );
             }
-            assert_eq!(rows.len(), LEXICAL_ROWS_PER_TURN + 2);
-            assert_eq!(rows["probe::src/a.rs"].content, "legacy");
+
+            // The legacy row goes the way of `get`, with its repairs and its
+            // errors. The map of legacy ids is not kept when a test running
+            // beside this one publishes while it loads: then ask again.
+            store.invalidate_legacy_aliases();
+            store
+                .legacy_alias_load_failures
+                .store(1, std::sync::atomic::Ordering::Relaxed);
+            take_lexical_row(&store, "probe", &mut rows, "probe::src/a.rs")
+                .await
+                .unwrap_err();
+            let mut legacy = None;
+            for _ in 0..20 {
+                legacy = take_lexical_row(&store, "probe", &mut rows, "probe::src/a.rs")
+                    .await
+                    .unwrap();
+                if legacy.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(legacy.unwrap().content, "legacy");
 
             // One turn for each batch, not for each row.
             let stored = &ids[..=LEXICAL_ROWS_PER_TURN];
@@ -56037,6 +56056,37 @@ eurostrata\src\daemon.rs",
             .unwrap();
             assert_eq!(found_ids(&kept), ["row-127", "row-128", "probe::src/a.rs"]);
             assert_eq!(examined, ids.len());
+
+            // Missing hits behind a full page are not looked up.
+            let hits = ["row-0", "gone", "probe::src/gone.rs"]
+                .map(|id| crate::fts::LexicalHit {
+                    id: id.to_string(),
+                    score: 1.0,
+                })
+                .to_vec();
+            store
+                .read_attempts
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            let (kept, _, _) = hydrate_lexical_hits(
+                &store,
+                "probe",
+                hits,
+                &crate::fts::SearchOptions::default(),
+                &active,
+                false,
+                &HashSet::new(),
+                &mut HashSet::new(),
+                1,
+            )
+            .await
+            .unwrap();
+            assert_eq!(found_ids(&kept), ["row-0"]);
+            assert_eq!(
+                store
+                    .read_attempts
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
         }
 
         /// A batch that gets no turn fails the whole read; the rows of the
@@ -56083,7 +56133,9 @@ eurostrata\src\daemon.rs",
                 }
             );
             written.unwrap();
-            let err = found.err().expect("the second batch was refused");
+            let Err(err) = found else {
+                panic!("the second batch was refused");
+            };
             assert!(is_store_busy_pre_dispatch(&err), "{err:?}");
             assert!(err.to_string().contains("writing between"), "{err}");
         }
