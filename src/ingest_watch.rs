@@ -158,8 +158,10 @@ fn rename_source_was_file(destination: &Path) -> bool {
         // Unreadable for another reason (permissions, ELOOP, race): the answer
         // is unknown. Do not claim "file" — unknown is not proof of
         // deletion/kind, and a false file claim could retire a live node.
+        // Warn, not debug: the default log level must show a path whose kind
+        // could not be read, since the consequence is a possibly stale node.
         Err(error) => {
-            tracing::debug!(
+            tracing::warn!(
                 "rename destination {} unreadable ({}); treating kind as unknown",
                 destination.display(),
                 error
@@ -177,8 +179,9 @@ fn unlabelled_rename_side_is_gone(path: &Path) -> bool {
     match std::fs::symlink_metadata(path) {
         Ok(_) => false,
         Err(error) if is_not_found_like(&error) => true,
+        // Warn, not debug: same reason as `rename_source_was_file` above.
         Err(error) => {
-            tracing::debug!(
+            tracing::warn!(
                 "unlabelled rename path {} unreadable ({}); treating as not gone",
                 path.display(),
                 error
@@ -3272,7 +3275,16 @@ mod tests {
     fn rename_source_was_file_unknown_error_is_false() {
         let dir = tempfile::tempdir().unwrap();
         let looped = eloop_path(dir.path());
-        assert!(!rename_source_was_file(&looped));
+        let logs = crate::util::CapturedLogs::default();
+        let out = tracing::dispatcher::with_default(&logs.warn_dispatch(), || {
+            rename_source_was_file(&looped)
+        });
+        assert!(!out);
+        let text = logs.text();
+        assert!(
+            text.contains("treating kind as unknown"),
+            "the unreadable destination is warned about, not only debugged: {text}"
+        );
     }
 
     /// P3-2b/c: a non-`NotFound`/`ENOTDIR` stat error is unknown, so an
@@ -3283,7 +3295,16 @@ mod tests {
     fn unlabelled_rename_side_unknown_error_is_not_gone() {
         let dir = tempfile::tempdir().unwrap();
         let looped = eloop_path(dir.path());
-        assert!(!unlabelled_rename_side_is_gone(&looped));
+        let logs = crate::util::CapturedLogs::default();
+        let out = tracing::dispatcher::with_default(&logs.warn_dispatch(), || {
+            unlabelled_rename_side_is_gone(&looped)
+        });
+        assert!(!out);
+        let text = logs.text();
+        assert!(
+            text.contains("treating as not gone"),
+            "the unreadable path is warned about, not only debugged: {text}"
+        );
     }
 
     /// P3-2c at the translation boundary: a `Modify` whose stat fails for a

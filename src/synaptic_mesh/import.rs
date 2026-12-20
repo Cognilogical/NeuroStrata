@@ -1124,11 +1124,13 @@ fn pre_apply_gate(
         }
         SignatureDisposition::VerifiedLegacyV1 => {
             report.legacy_v1_verified += 1;
-            // The v1 payload never covered these fields, so they are hints at
-            // best: disregard them before apply rather than letting an
-            // unauthenticated generation or watermark steer ordering.
+            // The v1 payload never covered the generation or the watermark, so
+            // they are hints at best: disregard them before apply rather than
+            // letting unauthenticated ordering metadata steer decisions.
+            // `bus_seq` stays: the v1 reconstruction (`legacy_signing_value`)
+            // includes it, so a verified v1 signature covers it and stripping
+            // it would discard authenticated data.
             record.bus_generation = None;
-            record.bus_seq = None;
             record.applied_origins.clear();
             if let Some(existing_rdf) = record.rdf.clone() {
                 if let Some(new_rdf) = super::worker::rebuild_rdf_block(&record, &existing_rdf) {
@@ -4898,18 +4900,19 @@ mod tests {
         );
     }
 
-    /// #698 F2: the legacy-v1 strip is enforced at the gate, not only in the
-    /// disposition. A record carrying ordering metadata under a v1 signature
-    /// (the payload never covered those fields) must reach apply with both
-    /// fields gone; deleting the two strip lines leaves this test red.
+    /// #698 F2 / #746 C6: the legacy-v1 gate strips only what the v1 payload
+    /// never covered (generation, watermark), and KEEPS `bus_seq`, which the
+    /// v1 reconstruction includes: a verified v1 signature authenticates it.
+    /// Restoring the old `bus_seq` strip line turns this test red.
     #[test]
     fn pre_apply_gate_strips_unauthenticated_ordering_metadata_from_a_legacy_v1_record() {
         use crate::synaptic_mesh::record::AppliedOrigin;
 
         /// The v1 payload as an older peer reconstructed it: the record minus
-        /// the ordering fields (and the scheme stamp, which did not exist
-        /// then). Deliberately local, so the test pins the legacy definition
-        /// instead of trusting the helper that implements it.
+        /// the fields v1 never covered (and the scheme stamp, which did not
+        /// exist then). It keeps `bus_seq`, so the signature below covers it.
+        /// Deliberately local, so the test pins the legacy definition instead
+        /// of trusting the helper that implements it.
         fn stripped(record: &MeshRecord) -> Value {
             let mut value = serde_json::to_value(record).unwrap();
             let object = value.as_object_mut().unwrap();
@@ -4924,6 +4927,7 @@ mod tests {
         // Ordering metadata a peer could attach: the v1 payload strips it, so
         // the signature says nothing about it.
         record.bus_generation = Some(7);
+        record.bus_seq = Some(9);
         record
             .applied_origins
             .insert(7, AppliedOrigin::new(42, 1_700_000_000));
@@ -4970,6 +4974,11 @@ mod tests {
         assert!(
             gated.bus_generation.is_none(),
             "the unauthenticated generation is disregarded"
+        );
+        assert_eq!(
+            gated.bus_seq,
+            Some(9),
+            "the v1 signature covered the sequence, so it is kept, not stripped"
         );
         assert!(
             gated.applied_origins.is_empty(),

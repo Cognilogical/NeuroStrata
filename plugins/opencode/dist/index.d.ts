@@ -1007,13 +1007,23 @@ export declare function extractRepoFilePaths(promptText: string): string[];
 export declare const cachedTaskInjection: Map<string, string | null>;
 export declare const cachedSubagentPromptByTask: Map<string, string | null>;
 /**
- * Resolve the active task from the daemon (fail-soft). Caches activeTaskId,
- * activeSessionId and cachedTaskInjection.
+ * How the requested prompt block fared. `not_requested` is the lean listing
+ * (`include_prompt_injection: false`); every other value answers a caller that
+ * asked for the block. Subagent launch treats anything but `available` as a
+ * denial: the Golden Rules are not optional context.
  */
-export declare function resolveActiveTaskFromDaemon(namespace: string, preferredTaskId?: string | null, withPromptInjection?: boolean): Promise<{
+export type PromptInjectionState = 'not_requested' | 'available' | 'missing' | 'malformed' | 'unavailable';
+/**
+ * Resolve the active task from the daemon (fail-soft for task identity).
+ * Caches activeTaskId, activeSessionId and cachedTaskInjection. The
+ * promptInjectionState tells a caller that asked for the block whether it is
+ * safe to launch a subagent.
+ */
+export declare function resolveActiveTaskFromDaemon(namespace: string, preferredTaskId: string | null, withPromptInjection: boolean): Promise<{
     taskId: string | null;
     sessionId: string | null;
     promptInjection: string | null;
+    promptInjectionState: PromptInjectionState;
 }>;
 /**
  * Prefetch governing memories for repo file paths mentioned in a subagent prompt and
@@ -1021,6 +1031,30 @@ export declare function resolveActiveTaskFromDaemon(namespace: string, preferred
  * target prompt. Idempotent.
  */
 export declare function enrichAndInjectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId?: string | null): Promise<boolean>;
+/**
+ * Strict counterpart of the fail-soft resolution: a caller about to launch a
+ * subagent gets either the daemon-built Golden Rules block or a reason to
+ * deny. It never falls back to the generic header.
+ */
+export type SubagentPromptInjectionResult = {
+    ok: true;
+    taskId: string | null;
+    injection: string;
+} | {
+    ok: false;
+    reason: string;
+};
+export declare function resolveSubagentPromptInjection(namespace: string, preferredTaskId?: string | null): Promise<SubagentPromptInjectionResult>;
+/**
+ * Inject the Golden Rules into every prompt target or refuse the launch. Used
+ * by every subagent launch path (core hooks and the harness shims), so a
+ * daemon error, a malformed listing or a missing block can never degrade into
+ * "allow with the generic header".
+ */
+export declare function guardSubagentPromptInjection(targets: Record<string, unknown>[], namespace: string, taskId?: string | null): Promise<{
+    ok: boolean;
+    reason?: string;
+}>;
 export declare let activeSessionId: string | null;
 export declare let activeTaskId: string | null;
 export declare let mutationsSinceNote: number;

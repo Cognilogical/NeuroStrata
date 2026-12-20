@@ -695,7 +695,7 @@ impl EventOutbox {
     /// [`EventOutbox::open`] with an explicit compaction cap. Production uses
     /// the default; tests use a small cap to exercise the size rule without
     /// writing eight megabytes.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn open_with_max_bytes(dir: &Path, max_bytes: u64) -> Result<Self, EventOutboxError> {
         Self::open_with_limits(dir, max_bytes, MAX_PENDING_ENTRIES_PER_CLASS)
     }
@@ -719,6 +719,7 @@ impl EventOutbox {
             .create(true)
             .read(true)
             .write(true)
+            // The lock file carries no content; never truncate a peer's file.
             .truncate(false)
             .open(dir.join(INSTANCE_LOCK_FILE_NAME))?;
         instance_lock.lock_exclusive()?;
@@ -885,7 +886,7 @@ impl EventOutbox {
     /// `sync_data`, and only then record it in the mirror and return its
     /// sequence. A failed append changes nothing -- no mirror entry, no
     /// sequence consumed, and no bytes (the write step rolls the file back).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn append(
         &self,
         class: EventClass,
@@ -1022,7 +1023,7 @@ impl EventOutbox {
     }
 
     /// This class's unacknowledged entries, in sequence order.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn pending(&self, class: EventClass) -> Vec<OutboxEntry> {
         let inner = match self.lock() {
             Ok(inner) => inner,
@@ -1601,7 +1602,10 @@ mod tests {
     /// safety check, not be skipped: skipping would let the following
     /// create/open follow a path the check could not vouch for. A regular file
     /// used as a directory yields `ENOTDIR` from `symlink_metadata`, the
-    /// deterministic non-`NotFound` error a test can produce on any Unix.
+    /// deterministic non-`NotFound` error a test can produce. Unix-only
+    /// because `ENOTDIR` is the Unix error; Windows reports a different code
+    /// for the same shape. The ancestor abort runs before the final
+    /// file/dir type check, so both `expect_dir` values must behave alike.
     #[cfg(unix)]
     #[test]
     fn reject_unsafe_path_aborts_on_a_non_not_found_ancestor_error() {
@@ -1609,15 +1613,19 @@ mod tests {
         let blocker = dir.join("blocker");
         std::fs::write(&blocker, b"not a directory").unwrap();
         let path = blocker.join("nested").join("outbox.json");
-        let err = reject_unsafe_path(&path, false)
-            .expect_err("an unreadable ancestor must abort, not pass");
-        match err {
-            EventOutboxError::Io(e) => assert_eq!(
-                e.raw_os_error(),
-                Some(libc::ENOTDIR),
-                "the metadata error surfaces unchanged: {e}"
-            ),
-            other => panic!("expected the metadata error, got {other:?}"),
+        for expect_dir in [false, true] {
+            let err = reject_unsafe_path(&path, expect_dir)
+                .expect_err("an unreadable ancestor must abort, not pass");
+            match err {
+                EventOutboxError::Io(e) => assert_eq!(
+                    e.raw_os_error(),
+                    Some(libc::ENOTDIR),
+                    "expect_dir={expect_dir}: the metadata error surfaces unchanged: {e}"
+                ),
+                other => {
+                    panic!("expect_dir={expect_dir}: expected the metadata error, got {other:?}")
+                }
+            }
         }
     }
 
