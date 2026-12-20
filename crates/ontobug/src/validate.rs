@@ -4,17 +4,20 @@
 //! validation report into plain strings so callers need not depend on rudof's types.
 
 use crate::error::{Error, Result};
+use oxrdf::vocab::{rdf, rdfs};
 use oxrdf::{NamedOrBlankNode, Term};
 use oxrdfio::{RdfFormat, RdfParser};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 // The rudof SHACL engine types; underlying rudof::ir::IRSchema etc.
 use rudof_iri::IriS;
+use rudof_rdf::rdf_core::term::Object;
 pub use rudof_rdf::rdf_core::RDFFormat;
 use rudof_rdf::rdf_impl::{OxigraphInMemory, ReaderMode};
 use shacl::ir::IRSchema;
 use shacl::rdf::ShaclParser;
+use shacl::types::Target;
 use shacl::validator::engine::{Engine, NativeEngine, SparqlEngine};
 use shacl::validator::processor::ShaclProcessor;
 use shacl::validator::report::ValidationReport;
@@ -152,15 +155,17 @@ impl ShaclProcessor<OxigraphInMemory> for Processor {
     }
 }
 
+fn check(data: OxigraphInMemory, schema: &IRSchema, mode: &Mode) -> Result<Report> {
+    let report = Processor { data }
+        .validate(schema, mode, &ShaclConfig::default())
+        .map_err(|e| Error::Validation(e.to_string()))?;
+    Ok(Report::from_rudof(&report))
+}
+
 /// Validates N-Triples data against N-Triples (or Turtle) shapes.
 pub fn shacl(data: &str, shapes: &str, shapes_format: &RDFFormat, mode: &Mode) -> Result<Report> {
     let schema = shacl_schema(shapes, shapes_format)?;
-    let report = Processor {
-        data: graph(data, &RDFFormat::NTriples)?,
-    }
-    .validate(&schema, mode, &ShaclConfig::default())
-    .map_err(|e| Error::Validation(e.to_string()))?;
-    Ok(Report::from_rudof(&report))
+    check(graph(data, &RDFFormat::NTriples)?, &schema, mode)
 }
 
 /// Parses and compiles a ShEx schema (ShExC).
@@ -252,12 +257,81 @@ pub struct ExtractedShaclProperty {
 /// Validate data as Turtle against shapes as Turtle.
 pub fn shacl_turtle(data_ttl: &str, shapes_ttl: &str, mode: &Mode) -> Result<Report> {
     let schema = shacl_schema(shapes_ttl, &RDFFormat::Turtle)?;
-    let report = Processor {
-        data: graph(data_ttl, &RDFFormat::Turtle)?,
+    check(graph(data_ttl, &RDFFormat::Turtle)?, &schema, mode)
+}
+
+/// A shapes graph that is parsed and compiled once and used for many checks.
+/// Compiling costs far more than checking one small data graph.
+pub struct CompiledShapes {
+    schema: IRSchema,
+    /// The classes the shapes are for, when classes are all they target.
+    target_classes: Option<HashSet<String>>,
+}
+
+impl CompiledShapes {
+    pub fn from_turtle(shapes_ttl: &str) -> Result<Self> {
+        let schema = shacl_schema(shapes_ttl, &RDFFormat::Turtle)?;
+        let target_classes = schema
+            .iter_with_targets()
+            .flat_map(|(_, shape)| shape.targets())
+            .map(|target| match target {
+                Target::Class(Object::Iri(class)) => Some(class.as_str().to_owned()),
+                _ => None,
+            })
+            .collect();
+        Ok(Self {
+            schema,
+            target_classes,
+        })
     }
-    .validate(&schema, mode, &ShaclConfig::default())
-    .map_err(|e| Error::Validation(e.to_string()))?;
-    Ok(Report::from_rudof(&report))
+}
+
+/// A data graph that is parsed once and checked against several shapes graphs.
+pub struct DataGraph {
+    data: OxigraphInMemory,
+    /// The classes its nodes have, unless it also declares subclasses.
+    classes: Option<HashSet<String>>,
+}
+
+impl DataGraph {
+    pub fn from_turtle(data_ttl: &str) -> Result<Self> {
+        let data = graph(data_ttl, &RDFFormat::Turtle)?;
+        let mut classes = Some(HashSet::new());
+        for quad in data.quads() {
+            if quad.predicate.as_ref() == rdfs::SUB_CLASS_OF {
+                classes = None;
+                break;
+            }
+            if let (true, Term::NamedNode(class), Some(classes)) = (
+                quad.predicate.as_ref() == rdf::TYPE,
+                quad.object,
+                classes.as_mut(),
+            ) {
+                classes.insert(class.into_string());
+            }
+        }
+        Ok(Self { data, classes })
+    }
+
+    /// Whether no node here is of a class the shapes are for, so that there is
+    /// nothing to check. Unsure counts as no.
+    fn has_no_target_of(&self, shapes: &CompiledShapes) -> bool {
+        match (&self.classes, &shapes.target_classes) {
+            (Some(classes), Some(targets)) => classes.is_disjoint(targets),
+            _ => false,
+        }
+    }
+
+    pub fn validate(&self, shapes: &CompiledShapes, mode: &Mode) -> Result<Report> {
+        if self.has_no_target_of(shapes) {
+            return Ok(Report {
+                conforms: true,
+                results: Vec::new(),
+            });
+        }
+        // A clone shares the parsed triples.
+        check(self.data.clone(), &shapes.schema, mode)
+    }
 }
 
 /// One RDF triple from a parsed Turtle document.
