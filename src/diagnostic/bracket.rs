@@ -12,9 +12,9 @@
 //! The callers differ in one deliberate way, expressed as [`RowReadRetry`]:
 //! the precheck is fail-fast (its error blocks completion), while the doctor
 //! retries a transient row-read error inside the same bounded bracket so a
-//! single hiccup does not lose its target section. A snapshot error is never
-//! retried: it is a store-contract failure (corrupt stamp, unsupported
-//! store), not a transient read.
+//! single hiccup does not lose its target section. A snapshot error follows
+//! the same policy: FailFast returns it immediately as terminal, while Retry
+//! retries it within the bounded backoff before surfacing it.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -50,9 +50,13 @@ pub enum RowReadRetry {
 }
 
 /// Why a bracket produced no consistent row set.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Not `PartialEq`: [`BracketFailure::Unstable`] carries the rows it read, and
+/// a row carries an `f32` score, so identity is matched by variant in tests.
+#[derive(Debug, Clone)]
 pub enum BracketFailure {
-    /// The active-generation snapshot itself failed. Never retried.
+    /// The active-generation snapshot failed terminally: FailFast returns the
+    /// first error, and Retry returns it once the bounded attempts are spent.
     Snapshot {
         error: String,
         attempts: usize,
@@ -66,7 +70,10 @@ pub enum BracketFailure {
         row_reads: usize,
     },
     /// Every attempt saw the generation state move across the row read.
+    /// Carries the last rows that were read, so a caller that may still show
+    /// them (unpinned) does not lose a whole namespace read to a flip.
     Unstable {
+        rows: Vec<SearchResult>,
         attempts: usize,
         row_reads: usize,
         max_attempts: usize,
@@ -82,6 +89,43 @@ pub struct BracketedRows {
     pub active_generations: HashSet<u64>,
     /// The full pinned `(source_key, generation, version)` rows, sorted.
     pub pinned: Vec<(String, u64, u64)>,
+}
+
+/// One active-generation snapshot, sorted for order-independent equality.
+///
+/// `Ok(None)` means the read failed but another attempt will follow (retry
+/// policy only); the caller just starts the next attempt. A terminal failure is
+/// returned as [`BracketFailure::Snapshot`] -- a store-contract failure, not a
+/// row-read error, so it keeps its own variant.
+async fn read_snapshot(
+    store: &dyn VectorStore,
+    namespace: &str,
+    row_read_retry: RowReadRetry,
+    attempts: usize,
+    max_attempts: usize,
+    row_reads: usize,
+    context: &str,
+) -> Result<Option<Vec<(String, u64, u64)>>, BracketFailure> {
+    match store.active_generation_snapshot(namespace).await {
+        Ok(mut snapshot) => {
+            snapshot.sort();
+            Ok(Some(snapshot))
+        }
+        Err(error) if row_read_retry == RowReadRetry::Retry && attempts < max_attempts => {
+            if !context.is_empty() {
+                tracing::debug!(
+                    "{context} bracket attempt {attempts}/{max_attempts} for '{namespace}': generation snapshot failed: {error}; retrying"
+                );
+            }
+            tokio::time::sleep(row_read_retry_delay(attempts)).await;
+            Ok(None)
+        }
+        Err(error) => Err(BracketFailure::Snapshot {
+            error: error.to_string(),
+            attempts,
+            row_reads,
+        }),
+    }
 }
 
 /// Read rows between two equal active-generation snapshots, retrying the whole
@@ -105,21 +149,25 @@ where
     let mut attempts = 0usize;
     let mut row_reads = 0usize;
     let mut last_row_error: Option<String> = None;
+    let mut last_rows: Option<Vec<SearchResult>> = None;
     for _ in 0..max_attempts {
         attempts += 1;
-        // The store sorts snapshot rows; sort defensively so equality stays
-        // order-independent rather than depending on the engine's row order.
-        let mut before = match store.active_generation_snapshot(namespace).await {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                return Err(BracketFailure::Snapshot {
-                    error: error.to_string(),
-                    attempts,
-                    row_reads,
-                });
-            }
+        // The store sorts snapshot rows; the helper sorts defensively so
+        // equality stays order-independent rather than depending on the
+        // engine's row order.
+        let Some(before) = read_snapshot(
+            store,
+            namespace,
+            row_read_retry,
+            attempts,
+            max_attempts,
+            row_reads,
+            context,
+        )
+        .await?
+        else {
+            continue;
         };
-        before.sort();
         row_reads += 1;
         let rows = match read_rows().await {
             Ok(rows) => {
@@ -150,17 +198,19 @@ where
                 continue;
             }
         };
-        let mut after = match store.active_generation_snapshot(namespace).await {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                return Err(BracketFailure::Snapshot {
-                    error: error.to_string(),
-                    attempts,
-                    row_reads,
-                });
-            }
+        let Some(after) = read_snapshot(
+            store,
+            namespace,
+            row_read_retry,
+            attempts,
+            max_attempts,
+            row_reads,
+            context,
+        )
+        .await?
+        else {
+            continue;
         };
-        after.sort();
         if before == after {
             return Ok(BracketedRows {
                 rows,
@@ -168,10 +218,16 @@ where
                 pinned: after,
             });
         }
+        last_rows = Some(rows);
         if !context.is_empty() {
             tracing::debug!(
                 "{context} bracket attempt {attempts}/{max_attempts} for '{namespace}': generation state moved during the row read; retrying"
             );
+        }
+        // A flip must not hot-loop the whole namespace read: back off like a
+        // row-read retry, and never sleep after the final attempt.
+        if attempts < max_attempts {
+            tokio::time::sleep(row_read_retry_delay(attempts)).await;
         }
     }
     if let Some(error) = last_row_error {
@@ -182,6 +238,7 @@ where
         });
     }
     Err(BracketFailure::Unstable {
+        rows: last_rows.unwrap_or_default(),
         attempts,
         row_reads,
         max_attempts,
@@ -326,5 +383,86 @@ mod tests {
             }
             other => panic!("expected RowRead, got {other:?}"),
         }
+    }
+
+    /// A generation flip on every attempt backs off like a row-read retry
+    /// instead of hot-looping the whole namespace read, and the final attempt
+    /// never sleeps.
+    #[tokio::test(start_paused = true)]
+    async fn unstable_bracket_backs_off_between_attempts() {
+        let store = crate::guard::testkit::MockStore::new();
+        store.set_active_generation_snapshot_seq(vec![
+            vec![("k".to_string(), 1, 1)],
+            vec![("k".to_string(), 2, 2)],
+            vec![("k".to_string(), 3, 3)],
+            vec![("k".to_string(), 4, 4)],
+            vec![("k".to_string(), 5, 5)],
+            vec![("k".to_string(), 6, 6)],
+        ]);
+        let started = tokio::time::Instant::now();
+        let err =
+            bracket_generation_rows(&store, "ns", 3, RowReadRetry::FailFast, "test", || async {
+                Ok::<Vec<crate::traits::SearchResult>, String>(Vec::new())
+            })
+            .await
+            .expect_err("a flip on every attempt is unstable");
+        assert_eq!(
+            started.elapsed(),
+            row_read_retry_delay(1) + row_read_retry_delay(2),
+            "only the two retried attempts sleep"
+        );
+        match err {
+            BracketFailure::Unstable {
+                attempts,
+                row_reads,
+                max_attempts,
+                ..
+            } => {
+                assert_eq!((attempts, row_reads, max_attempts), (3, 3, 3));
+            }
+            other => panic!("expected Unstable, got {other:?}"),
+        }
+    }
+
+    /// A snapshot fault that clears retries under the retry policy, and the
+    /// retry sleeps the same bounded backoff as a row-read retry.
+    #[tokio::test(start_paused = true)]
+    async fn transient_snapshot_error_retries_then_recovers() {
+        let store = crate::guard::testkit::MockStore::new();
+        store.set_active_sources(vec![("src/a.rs".to_string(), 1)]);
+        store.fail_active_generation_snapshot_times(1);
+        let started = tokio::time::Instant::now();
+        let out = bracket_generation_rows(&store, "ns", 3, RowReadRetry::Retry, "test", || async {
+            Ok::<Vec<crate::traits::SearchResult>, String>(Vec::new())
+        })
+        .await
+        .expect("a transient snapshot fault clears on retry");
+        assert_eq!(out.rows.len(), 0);
+        assert_eq!(
+            started.elapsed(),
+            row_read_retry_delay(1),
+            "the snapshot retry backs off like a row-read retry"
+        );
+    }
+
+    /// Under fail-fast a snapshot fault is terminal: no retry and no sleep.
+    #[tokio::test(start_paused = true)]
+    async fn fail_fast_snapshot_error_is_terminal_without_retry() {
+        let store = crate::guard::testkit::MockStore::new();
+        store.set_active_sources(vec![("src/a.rs".to_string(), 1)]);
+        store.fail_active_generation_snapshot_times(1);
+        let started = tokio::time::Instant::now();
+        let err =
+            bracket_generation_rows(&store, "ns", 3, RowReadRetry::FailFast, "test", || async {
+                Ok::<Vec<crate::traits::SearchResult>, String>(Vec::new())
+            })
+            .await
+            .expect_err("fail-fast surfaces the snapshot error");
+        assert!(matches!(err, BracketFailure::Snapshot { .. }), "{err:?}");
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "fail-fast must not sleep"
+        );
     }
 }
