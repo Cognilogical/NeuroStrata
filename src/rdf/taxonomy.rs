@@ -14,6 +14,9 @@
 //! 7. `advise` — principal-filtered SME Opportunity & Frontier Advisor joining external research/comparables with
 //!    canonical project ontology entities, ranked by `formal_kernel::compute_frontier_leverage_bps`.
 
+// Ordered containers, not the nondeterministic `HashSet`/`HashMap` the
+// determinism census looks for: a grep hit on `BTreeSet` here is a false
+// friend (#746 M3).
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
@@ -1299,6 +1302,10 @@ async fn load_active_rows_and_edges(
         map.entry(namespace.to_string()).or_default().full_reads += 1;
     }
     let active_rows = load_active_rows(store, namespace, now_ts).await?;
+    // Caller audit (#746 P2-1): this and the migration's incoming-edge read
+    // are the only production `list_edges` readers in this module, and both
+    // propagate the error. A tolerant `unwrap_or_default` here would render
+    // a partial graph as "no edges", which is worse than failing.
     let active_edges = store
         .list_edges(namespace)
         .await
@@ -1561,6 +1568,9 @@ async fn execute_set_thesis(
         .await
         .map_err(|e| format!("failed to init store for '{namespace}': {e}"))?;
 
+    // The wall clock is an input to activity checks, not a source of
+    // nondeterministic persisted values: the census's `Utc::now` hit here is
+    // a reviewed false friend (#746 M3).
     let now_ts = chrono::Utc::now().timestamp();
     let records = store
         .list(namespace, None, Some("thesis"))
@@ -4735,20 +4745,27 @@ pub async fn migrate_legacy_taxonomy_row_ids(
     // avoid synthesizing edges to skipped sovereign tilde IDs.
     let row_by_id: BTreeMap<String, &SearchResult> =
         rows.iter().map(|r| (r.id.clone(), r)).collect();
-    let incoming_edges: BTreeMap<String, Vec<(String, String)>> = {
-        let mut map: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-        // Fail closed: retiring legacy rows without moving their incoming edges
-        // silently orphans every graft the migration promised. A store read
-        // failure aborts before anything is written.
-        let edges = store
-            .list_edges(namespace)
-            .await
-            .map_err(|e| format!("list_edges failed: {e}"))?;
-        for (source, relation, target, _) in edges {
-            map.entry(target).or_default().push((source, relation));
-        }
-        map
-    };
+    // Only an active legacy row that is about to be retired can move an
+    // incoming edge. With none, skipping the read keeps a dry run (or a
+    // no-op namespace) from aborting on an unrelated edge-table failure
+    // (#746 P3-13); a namespace with work still fails closed.
+    let incoming_edges: BTreeMap<String, Vec<(String, String)>> =
+        if plan.canonical_by_legacy.is_empty() {
+            BTreeMap::new()
+        } else {
+            let mut map: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+            // Fail closed: retiring legacy rows without moving their incoming
+            // edges silently orphans every graft the migration promised. A
+            // store read failure aborts before anything is written.
+            let edges = store
+                .list_edges(namespace)
+                .await
+                .map_err(|e| format!("list_edges failed: {e}"))?;
+            for (source, relation, target, _) in edges {
+                map.entry(target).or_default().push((source, relation));
+            }
+            map
+        };
 
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut migrated_legacy_ids: BTreeSet<String> = BTreeSet::new();
@@ -5678,6 +5695,15 @@ mod tests {
         assert_eq!(report.migrated, 3, "{:?}", report.details);
         assert_eq!(report.conflicts, 0, "{:?}", report.details);
         assert_eq!(report.failed, 0, "{:?}", report.details);
+        // Presence, not activity (#746 P2-2): migrated rows are retired, never
+        // deleted, so even a fully successful migration still counts them and
+        // can never report 0. An operator reads this as "what the census
+        // still holds", not "what still runs".
+        assert_eq!(
+            report.legacy_ids_remaining, 3,
+            "successful migration still sees the retired legacy rows: {:?}",
+            report.details
+        );
 
         let thesis_id = thesis_row_id(ns, 1);
         let concept_a = concept_row_id(ns, "core-concept", 1);
@@ -5718,6 +5744,10 @@ mod tests {
         assert_eq!(report2.migrated, 0, "{:?}", report2.details);
         assert_eq!(report2.conflicts, 0, "{:?}", report2.details);
         assert_eq!(report2.failed, 0, "{:?}", report2.details);
+        assert_eq!(
+            report2.legacy_ids_remaining, 3,
+            "presence is stable across a rerun: retirement never removes"
+        );
         assert!(report2.skipped >= 3, "{:?}", report2.details);
     }
 
@@ -10239,6 +10269,28 @@ mod tests {
         assert_eq!(a.canonical_by_legacy, b.canonical_by_legacy);
         assert_eq!(a.thesis_target, b.thesis_target);
         assert_eq!(a.concept_target, b.concept_target);
+        // Every rotation, not only the two orders above, and every field the
+        // plan derives (the conflict sets included), so a future reorder-
+        // sensitive insertion cannot hide behind a two-order test.
+        for shift in 0..forward.len() {
+            let mut order = forward.clone();
+            order.rotate_left(shift);
+            let p = plan_legacy_taxonomy_migration(&order, ns, now);
+            assert_eq!(
+                p.canonical_by_legacy, a.canonical_by_legacy,
+                "shift {shift}"
+            );
+            assert_eq!(p.thesis_target, a.thesis_target, "shift {shift}");
+            assert_eq!(p.concept_target, a.concept_target, "shift {shift}");
+            assert_eq!(
+                p.conflicting_legacy_ids, a.conflicting_legacy_ids,
+                "shift {shift}"
+            );
+            assert_eq!(
+                p.conflicting_canonical_ids, a.conflicting_canonical_ids,
+                "shift {shift}"
+            );
+        }
         let thesis_canonical = thesis_row_id(ns, 1);
         let concept_canonical = concept_row_id(ns, "core-concept", 1);
         assert_eq!(
@@ -10254,6 +10306,38 @@ mod tests {
             a.resolve_edge_target("thesis-team~2eproj--v1", "unrelated"),
             Some(thesis_canonical)
         );
+    }
+
+    /// #746 P2-4: the slug branch of `resolve_edge_target` is its own rule (a
+    /// slug resolves only to a row that will exist afterwards), so pin it
+    /// directly instead of only through a migration call.
+    #[test]
+    fn resolve_edge_target_resolves_a_slug_only_to_a_row_that_will_exist() {
+        let mut plan = LegacyTaxonomyMigrationPlan::default();
+        plan.concept_target
+            .insert("core".to_string(), "concept-ns--core-v1".to_string());
+        assert_eq!(
+            plan.resolve_edge_target(" core ", "unrelated"),
+            None,
+            "a slug with no known row after the run is dropped, not guessed"
+        );
+        plan.known_existing_row_ids
+            .insert("concept-ns--core-v1".to_string());
+        assert_eq!(
+            plan.resolve_edge_target("core", "unrelated"),
+            Some("concept-ns--core-v1".to_string())
+        );
+        // The canonical row being written is allowed without the inventory:
+        // it exists by the time the batch commits.
+        let mut writing = LegacyTaxonomyMigrationPlan::default();
+        writing
+            .concept_target
+            .insert("core".to_string(), "concept-ns--core-v1".to_string());
+        assert_eq!(
+            writing.resolve_edge_target("core", "concept-ns--core-v1"),
+            Some("concept-ns--core-v1".to_string())
+        );
+        assert_eq!(writing.resolve_edge_target("   ", "unrelated"), None);
     }
 
     /// #672 Q1: the duplicate-legacy-ID conflict path must be pinned
@@ -10346,15 +10430,16 @@ mod tests {
         );
     }
 
-    /// #707 P2-1: an edge-table scan failure must reach the caller, never be
-    /// folded into an empty edge list (a partial graph silently rendered as
-    /// if the namespace had no edges).
+    /// #746 P3-13: with nothing to retire there is no incoming edge to move,
+    /// so the migration must not abort on an unrelated edge-table failure; a
+    /// dry run over an already-migrated namespace reports instead of failing.
     #[tokio::test]
-    async fn load_active_rows_and_edges_propagates_list_edges_failure() {
+    async fn migrate_legacy_taxonomy_row_ids_reads_no_edges_when_nothing_will_be_retired() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
         let ns = "team.proj";
         store.init(ns).await.expect("init");
+        seed_raw_taxonomy_row(&store, ns, &thesis_row_id(ns, 1), "thesis", None).await;
         store
             .with_conn(|conn| {
                 conn.query("DROP TABLE RELATES_TO")?;
@@ -10363,13 +10448,48 @@ mod tests {
             .await
             .expect("drop relation table");
 
-        let err = load_active_rows_and_edges(&store, ns, chrono::Utc::now().timestamp())
-            .await
-            .expect_err("a failed edge scan must not degrade to an empty edge list");
-        assert!(
-            err.contains("failed to list edges"),
-            "error should identify the edge scan failure: {err}"
-        );
+        for dry_run in [true, false] {
+            let report = migrate_legacy_taxonomy_row_ids(&store, ns, dry_run)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("dry_run={dry_run}: no edge read is needed, so no abort: {e}")
+                });
+            assert_eq!(report.migrated, 0, "dry_run={dry_run}");
+            assert_eq!(report.failed, 0, "dry_run={dry_run}: {:?}", report.details);
+        }
+    }
+
+    /// #707 P2-1: an edge-table scan failure must reach the caller, never be
+    /// folded into an empty edge list (a partial graph silently rendered as
+    /// if the namespace had no edges). Two relation tables, not one: the scan
+    /// walks every edge table, and a fix that special-cases one relation
+    /// would still hide the failure for the other. The error is asserted by
+    /// its `list_edges` context because the function returns a stringified
+    /// error; the store's own error type is not in its signature.
+    #[tokio::test]
+    async fn load_active_rows_and_edges_propagates_list_edges_failure() {
+        for table in ["RELATES_TO", "GOVERNS"] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
+            let ns = "team.proj";
+            store.init(ns).await.expect("init");
+            let drop_sql = format!("DROP TABLE {table}");
+            store
+                .with_conn(move |conn| {
+                    conn.query(&drop_sql)?;
+                    Ok(())
+                })
+                .await
+                .expect("drop relation table");
+
+            let err = load_active_rows_and_edges(&store, ns, chrono::Utc::now().timestamp())
+                .await
+                .expect_err("a failed edge scan must not degrade to an empty edge list");
+            assert!(
+                err.contains("failed to list edges"),
+                "{table}: error should identify the edge scan failure: {err}"
+            );
+        }
     }
 
     /// #746 P2: post-commit hydration failure must not be reported as a write
