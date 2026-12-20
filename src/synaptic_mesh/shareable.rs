@@ -23,3 +23,20 @@ pub const SHAREABLE_MEMORY_TYPES: &[&str] = &[
 pub fn is_shareable_memory_type(memory_type: &str) -> bool {
     SHAREABLE_MEMORY_TYPES.contains(&memory_type)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ontology rows carry namespace-local projections and source documents:
+    /// no metadata claim can make them mesh-shareable because the predicate is
+    /// type-only and `ontology` is absent from the allowlist.
+    #[test]
+    fn ontology_memory_type_is_never_mesh_shareable() {
+        assert!(!is_shareable_memory_type("ontology"));
+        assert!(!SHAREABLE_MEMORY_TYPES.contains(&"ontology"));
+        for memory_type in SHAREABLE_MEMORY_TYPES {
+            assert_ne!(*memory_type, "ontology");
+        }
+    }
+}

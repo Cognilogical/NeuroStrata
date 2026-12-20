@@ -13,6 +13,7 @@ type Memory {
   metadata: JSON
   mentions: [String!]
   edges(first: Int = 20, after: String): EdgeConnection!
+  ontology: JSON
 }
 
 type Edge {

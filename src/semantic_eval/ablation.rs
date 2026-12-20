@@ -21,6 +21,7 @@ use crate::semantic_eval::metrics::{
     recall_at, relative_gain, summarize_arm, validate_arm_metrics, ArmMetrics, GateReport,
     QueryCategory, QueryMetrics, RelevanceLabel, RetrievalArm,
 };
+
 use crate::store::LadybugStore;
 use crate::traits::{Embedder, MemoryPayload, SearchMode, VectorStore};
 

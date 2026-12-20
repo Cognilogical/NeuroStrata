@@ -26,7 +26,7 @@ same slice.
 - Write `handoff_note` and the budgeted `golden_rules` in
   `persist_session_file_dropping_stale`; remove a stale `handoff_note`.
 - Render `[NeuroStrata Handoff]` before the Golden Rules in the plugin frame
-  and tier-0 prefix.
+  and, on OpenCode, in the tier-2 delta frame, never in the tier-0 prefix.
 
 **GREEN:** `cargo test --bin neurostrata-mcp session_start_section_tests`,
 `first_sentence`, and `claim_writes_active_session` pass; core tests for the
