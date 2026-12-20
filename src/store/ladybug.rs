@@ -3088,27 +3088,6 @@ fn compute_cap_lock_deadline(timeout: std::time::Duration) -> std::time::Instant
         .unwrap_or_else(|| now + MAX_CAP_LOCK_WAIT)
 }
 
-/// Whether a lock error is contention (someone else holds the lock) rather
-/// than a real I/O failure. A permission error, a vanished directory or a full
-/// disk must surface as itself: reporting it as "busy" sends the caller to
-/// retry a condition retrying cannot fix.
-fn is_lock_contention(error: &std::io::Error) -> bool {
-    if error.kind() == std::io::ErrorKind::WouldBlock {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        matches!(
-            error.raw_os_error(),
-            Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK
-        )
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
-}
-
 /// Acquire the cross-process cap lock before `deadline`. Uses a try-lock loop
 /// so a bounded caller cannot leak a stuck blocking thread when the lock is
 /// held by another process/handle (#515). The deadline is anchored by the
@@ -3140,7 +3119,7 @@ fn acquire_cap_lock_exclusive(
     loop {
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => return Ok(file),
-            Err(e) if is_lock_contention(&e) => {
+            Err(e) if crate::util::is_lock_contention(&e) => {
                 // Retrying after the deadline would turn a bounded wait into
                 // an unbounded one; a zero budget therefore fails on the
                 // first contended try.
@@ -4889,11 +4868,10 @@ fn torn_tail_side(
     use crate::store::wal_accounting::WalTail;
     use crate::store::wal_header::HeaderRead;
 
-    let frozen = WalSide::Frozen.path(local_path).display().to_string();
-    let active = WalSide::Active.path(local_path).display().to_string();
-    let side = if err_msg.contains(&frozen) {
+    let names = |side: WalSide| crate::paths::text_names_path(err_msg, &side.path(local_path));
+    let side = if names(WalSide::Frozen) {
         WalSide::Frozen
-    } else if err_msg.contains(&active) {
+    } else if names(WalSide::Active) {
         WalSide::Active
     } else {
         return None;
@@ -32414,10 +32392,16 @@ eurostrata\src\daemon.rs",
         let root = tempfile::tempdir().unwrap();
         let blocker = root.path().join("not-a-directory");
         std::fs::write(&blocker, b"x").unwrap();
-        let path = blocker.join("ladybug.db");
+        // Windows answers "not found" for a path below a file, as it does for a
+        // missing folder, so use a name that no file can have there.
+        let path = blocker.join(if cfg!(windows) {
+            "bad\0name"
+        } else {
+            "ladybug.db"
+        });
         assert!(
             measure_store_bytes_at(&path).is_err(),
-            "an ENOTDIR stat must surface as an error"
+            "a stat that fails must surface as an error"
         );
         assert_eq!(
             current_store_bytes_at(&path),

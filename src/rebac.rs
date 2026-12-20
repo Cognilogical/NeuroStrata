@@ -506,7 +506,7 @@ pub(crate) mod tests {
         pub(crate) fn empty() -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let home = dir.path().to_path_buf();
-            let real_home = dirs::home_dir();
+            let real_home = crate::util::home_dir();
             let prev_home = std::env::var_os("HOME");
             let prev_userprofile = std::env::var_os("USERPROFILE");
             std::env::set_var("HOME", &home);
@@ -539,7 +539,7 @@ pub(crate) mod tests {
                 "USERPROFILE must resolve to the isolated test home"
             );
             assert_eq!(
-                dirs::home_dir().as_deref(),
+                crate::util::home_dir().as_deref(),
                 Some(self.home.as_path()),
                 "home resolution must not read the real user home"
             );

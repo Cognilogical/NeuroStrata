@@ -417,6 +417,8 @@ pub mod multimodal;
 pub mod rebac;
 #[path = "../src/rdf/shacl.rs"]
 mod shacl;
+#[path = "../src/util.rs"]
+pub mod util;
 
 use shacl::validate_memory;
 use traits::MemoryPayload;

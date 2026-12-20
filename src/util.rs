@@ -30,6 +30,28 @@ pub fn lock_or_err<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>, LockPoisoned> {
     m.lock().map_err(|_| LockPoisoned)
 }
 
+/// The user's home folder. Call this, not `dirs::home_dir()`, so tests can
+/// isolate it.
+pub(crate) fn home_dir() -> Option<std::path::PathBuf> {
+    // On Windows `dirs` asks the system and ignores the variables a test sets,
+    // so a test would read the real home folder.
+    #[cfg(all(test, windows))]
+    if let Some(home) = std::env::var_os("USERPROFILE").filter(|home| !home.is_empty()) {
+        return Some(std::path::PathBuf::from(home));
+    }
+    dirs::home_dir()
+}
+
+/// Whether a file-lock error is contention (someone else holds the lock)
+/// rather than a real I/O failure. A permission error, a vanished directory or
+/// a full disk must surface as itself: reporting it as "busy" sends the caller
+/// to retry a condition retrying cannot fix. Windows reports a held lock as
+/// error 33, which has no `WouldBlock` kind.
+pub(crate) fn is_lock_contention(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+}
+
 /// Collects the log lines written while a test runs, so a test can tell a
 /// logged event from a silent one. Install [`CapturedLogs::warn_dispatch`]
 /// with `tracing::dispatcher::with_default` or `set_default`, then read

@@ -502,7 +502,7 @@ pub(crate) enum RunOutcome {
 /// refused as a whole because #410's acceptance criteria name
 /// `/home/user/project` explicitly.
 pub(crate) fn working_directory_refusal(cwd: &str) -> Option<String> {
-    working_directory_refusal_with_home(cwd, dirs::home_dir().as_deref())
+    working_directory_refusal_with_home(cwd, crate::util::home_dir().as_deref())
 }
 
 /// Pure core of [`working_directory_refusal`]: takes the home directory as a

@@ -46,10 +46,10 @@ pub(crate) fn default_acceptable_embedders() -> Vec<AcceptableEmbedder> {
 
 /// The operator's config directory (`~/.config/neurostrata`).
 pub(crate) fn config_dir() -> PathBuf {
-    // dirs::home_dir() rather than $HOME: Windows sets USERPROFILE, not HOME, so
+    // util::home_dir() rather than $HOME: Windows sets USERPROFILE, not HOME, so
     // reading the variable directly sends this to a relative path under whatever
     // directory happened to launch the process. config.rs already resolves it this way.
-    dirs::home_dir()
+    crate::util::home_dir()
         .map(|home| home.join(".config").join("neurostrata"))
         .unwrap_or_else(|| PathBuf::from(".neurostrata"))
 }
@@ -125,8 +125,8 @@ fn find_existing_cache_dir() -> Result<PathBuf> {
     // Same reason as above: $HOME is absent on Windows, and an empty home turns
     // every candidate below into a relative path, which is how a 523 MB model
     // cache ends up inside the caller's working directory.
-    let home_path =
-        dirs::home_dir().context("Could not find home directory ($HOME / USERPROFILE unset)")?;
+    let home_path = crate::util::home_dir()
+        .context("Could not find home directory ($HOME / USERPROFILE unset)")?;
 
     // Adopt the Neuro cache pattern: share models across all Neuro* tools
     let primary_neuro_cache = home_path.join(".cache/neuro/models/fastembed");

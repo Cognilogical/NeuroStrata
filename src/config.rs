@@ -253,7 +253,7 @@ fn default_lexical_fuzzy_max_distance() -> usize {
 
 impl Config {
     pub fn default_path() -> Result<PathBuf> {
-        let home_dir = dirs::home_dir().context("Could not find home directory")?;
+        let home_dir = crate::util::home_dir().context("Could not find home directory")?;
         Ok(home_dir
             .join(".config")
             .join("neurostrata")
@@ -261,7 +261,7 @@ impl Config {
     }
 
     pub fn from_default_path() -> Result<Self> {
-        let home_dir = dirs::home_dir().context("Could not find home directory")?;
+        let home_dir = crate::util::home_dir().context("Could not find home directory")?;
         let config_path = Self::default_path()?;
 
         if !config_path.exists() {

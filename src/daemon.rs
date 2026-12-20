@@ -45,7 +45,7 @@ fn token_config_dir() -> PathBuf {
     }
     #[cfg(not(test))]
     {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
+        let home = crate::util::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
         home.join(".config").join("neurostrata")
     }
 }
@@ -819,7 +819,7 @@ fn event_outbox_dir() -> Result<PathBuf, String> {
                 return Ok(parent.join("event-outbox"));
             }
         }
-        if let Some(home) = dirs::home_dir() {
+        if let Some(home) = crate::util::home_dir() {
             return Ok(home
                 .join(".config")
                 .join("neurostrata")
@@ -947,7 +947,7 @@ pub(crate) fn served_project_root() -> Option<PathBuf> {
     // An unreadable cwd becomes the empty path, which is refused like a
     // filesystem root.
     let cwd = std::env::current_dir().unwrap_or_default();
-    served_root_for(env, &cwd, dirs::home_dir().as_deref())
+    served_root_for(env, &cwd, crate::util::home_dir().as_deref())
 }
 
 fn served_root_for(env: Option<PathBuf>, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
@@ -3728,7 +3728,7 @@ mod tests {
                 path.display()
             );
         }
-        let real = dirs::home_dir()
+        let real = crate::util::home_dir()
             .unwrap_or_default()
             .join(".config")
             .join("neurostrata")
@@ -6160,6 +6160,9 @@ mod tests {
 
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "anonymous");
+        // Windows keeps the temp folder inside the home folder, and a folder
+        // there without a project marker is refused.
+        let _home = crate::rebac::tests::HomeGuard::empty();
 
         let root = scratch_root("session-event-body-principal");
         std::fs::create_dir_all(&root).unwrap();

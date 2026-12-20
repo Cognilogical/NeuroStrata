@@ -54,7 +54,8 @@ pub(crate) struct BufferConfig {
 }
 
 pub(crate) fn load_config() -> BufferConfig {
-    let path = dirs::home_dir().map(|h| h.join(".config").join("neurostrata").join("config.json"));
+    let path =
+        crate::util::home_dir().map(|h| h.join(".config").join("neurostrata").join("config.json"));
     let raw = path.and_then(|p| match std::fs::read_to_string(p) {
         Ok(s) => match serde_json::from_str::<Value>(&s) {
             Ok(v) => Some(v),
