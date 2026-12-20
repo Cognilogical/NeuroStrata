@@ -404,11 +404,15 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # The release-note diff needs the PR base object, which a default
+      # shallow checkout does not carry; fetch just that commit.
       - name: Capability ledger validate
         shell: bash
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            node scripts/check-capability-ledger.mjs validate --root . --base "${{ github.event.pull_request.base.sha }}" --head HEAD
+            base_sha="${{ github.event.pull_request.base.sha }}"
+            git fetch --no-tags --depth=1 origin "$base_sha"
+            node scripts/check-capability-ledger.mjs validate --root . --base "$base_sha" --head HEAD
           else
             node scripts/check-capability-ledger.mjs validate --root .
           fi
