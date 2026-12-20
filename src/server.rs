@@ -6945,7 +6945,7 @@ async fn handle_add_memory(
                             "\nThe duplicate check judged this close to a stored memory that could not be read, so it is not named.",
                         ),
                         // Two failed attempts are two episodes, not two copies.
-                        MatchedRow::Kept(_)
+                        MatchedRow::Kept("it records a failed attempt")
                             if crate::attempt::is_failed_attempt(&payload.metadata) =>
                         {
                             msg.push_str(&format!(
@@ -13304,6 +13304,10 @@ async fn nearest_live_claims(
             match found {
                 Ok(rows) => page = rows,
                 Err(e) => {
+                    // The failed read replaces the older page too: a row
+                    // retired or restricted since it was read must not be
+                    // listed from it.
+                    page.clear();
                     lookup_error = Some(e.to_string());
                     break;
                 }
@@ -24657,6 +24661,60 @@ mod tests {
         );
     }
 
+    /// Only a stored failed attempt makes "both record failed attempts" true:
+    /// a mesh row matched by a failed attempt keeps its own reason.
+    #[tokio::test]
+    async fn add_memory_of_a_failed_attempt_matched_to_a_mesh_row_keeps_the_mesh_reason() {
+        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        let from_the_mesh = seed_rule(
+            &store,
+            "probe",
+            "always use podman",
+            serde_json::json!({ "mesh": { "lifecycle_state": "active" }, "attempt": {
+                "approach": "build with docker",
+                "outcome": "failed",
+                "failure_mode": "no daemon",
+                "context": "ci",
+            }}),
+        )
+        .await;
+        let reply = handle_add_memory(
+            serde_json::json!({
+                "content": "always use podman!",
+                "namespace": "probe",
+                "memory_type": "fact",
+                "metadata": { "attempt": {
+                    "approach": "build with docker",
+                    "outcome": "failed",
+                    "failure_mode": "no daemon",
+                    "context": "ci",
+                }},
+            }),
+            Arc::new(StubEmbedder),
+            store,
+            Some(first_is_duplicate_checker(None)),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Successfully added memory"), "{}", reply);
+        assert!(
+            reply.contains(&format!(
+                "stored memory {from_the_mesh}. That row stays stored as it is: another instance wrote it through the mesh."
+            )),
+            "got {}",
+            reply
+        );
+        assert!(
+            !reply.contains("Both record failed attempts"),
+            "got {}",
+            reply
+        );
+    }
+
     /// A blocked write whose matched row could not be read may have hit a
     /// protected row, so it gives no advice to retire one.
     #[tokio::test]
@@ -24842,12 +24900,13 @@ mod tests {
     /// only for `only_for`, so a test can break one lookup and keep the rest.
     /// `unreadable` names a row whose `get` fails. `gone_on_reread` empties
     /// every nearest read larger than the first page, as if another writer had
-    /// retired the rows in between.
+    /// retired the rows in between; `fail_on_reread` makes those reads fail.
     struct NearestFailingStore {
         inner: crate::store::ladybug::LadybugStore,
         only_for: Option<Vec<f32>>,
         unreadable: Option<String>,
         gone_on_reread: bool,
+        fail_on_reread: bool,
     }
     impl crate::traits::AsAny for NearestFailingStore {
         fn as_any(&self) -> &dyn std::any::Any {
@@ -24889,6 +24948,9 @@ mod tests {
             }
             if self.gone_on_reread && q.limit > NEAREST_CLAIMS_POOL {
                 return Ok(Vec::new());
+            }
+            if self.fail_on_reread && q.limit > NEAREST_CLAIMS_POOL {
+                anyhow::bail!("injected nearest reread failure");
             }
             self.inner.nearest_by_raw_distance(ns, v, q).await
         }
@@ -25006,6 +25068,7 @@ mod tests {
             only_for,
             unreadable,
             gone_on_reread: false,
+            fail_on_reread: false,
         };
         (store, id)
     }
@@ -25025,6 +25088,27 @@ mod tests {
         )
         .await;
         assert!(reply.starts_with("Successfully added memory"), "{}", reply);
+        assert!(similar_ids_from(&reply).is_empty(), "got {}", reply);
+        assert!(!reply.contains(&id), "got {}", reply);
+    }
+
+    /// A failed reread replaces the older page too: a row retired or
+    /// restricted between the two reads is not listed from the page the failed
+    /// read was meant to replace.
+    #[tokio::test]
+    async fn add_memory_does_not_list_a_rule_from_a_page_a_failed_reread_replaced() {
+        let (mut store, id) = failing_store(Some(Vec::new()), false).await;
+        store.fail_on_reread = true;
+        let reply = handle_add_memory(
+            serde_json::json!({ "content": "always use podman!", "namespace": "probe", "memory_type": "rule" }),
+            Arc::new(StubEmbedder),
+            Arc::new(store),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Successfully added memory"), "{}", reply);
+        assert!(reply.contains("may be incomplete"), "got {}", reply);
         assert!(similar_ids_from(&reply).is_empty(), "got {}", reply);
         assert!(!reply.contains(&id), "got {}", reply);
     }
