@@ -2058,7 +2058,9 @@ const SESSION_SCOPED_TOOLS = [
 
 /**
  * The NeuroStrata tools that carry the harness session id: every task-scoped
- * call plus the graph-first lookups that credit the caller's task. The id is
+ * call (actions change task status too; scenarios take it for compatibility)
+ * plus the graph-first
+ * lookups that credit the caller's task. The id is
  * the host's own, never a caller-supplied label (#517, #433 point 2).
  */
 const SESSION_STAMPED_TOOLS = [

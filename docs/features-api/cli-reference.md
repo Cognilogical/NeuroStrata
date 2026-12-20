@@ -10,7 +10,7 @@ NeuroStrata provides a standalone compiled CLI binary (`neurostrata-mcp`) alongs
 
 ### `daemon`
 
-Starts the NeuroStrata MCP server (HTTP loopback on `127.0.0.1:34343` and/or stdio transport). Only one daemon instance may hold the store lock at a time. When a CLI command auto-starts the daemon, the detached process does not inherit the starting session's identity environment; caller session identity is supplied per request; a task held by a live session cannot be claimed again, and the harness plugins stamp the caller's real id. File-governance MCP calls accept absolute paths, resolving equivalent relative and absolute spellings against the caller and registered project roots; pending file-touch recall requires `request_id` unless control-only (settled/forget only, no files). See [MCP & HTTP API](mcp-and-http-api.md).
+Starts the NeuroStrata MCP server (HTTP loopback on `127.0.0.1:34343` and/or stdio transport). Only one daemon instance may hold the store lock at a time. When a CLI command auto-starts the daemon, the detached process does not inherit the starting session's identity environment; caller session identity is supplied per request; a task held by a live session cannot be claimed again, and the OpenCode, Claude and Codex plugins stamp the caller's real id (OpenClaw and Hermes do not yet, #790, and the GitHub CLI install wires no `preToolUse`). File-governance MCP calls accept absolute paths, resolving equivalent relative and absolute spellings against the caller and registered project roots; pending file-touch recall requires `request_id` unless control-only (settled/forget only, no files). See [MCP & HTTP API](mcp-and-http-api.md).
 
 ```bash
 neurostrata-mcp daemon
@@ -266,7 +266,7 @@ successful promotion, the active bundle is copied into the serving location so
 
 ### `laya`
 
-Fetches a pinned, checksum-verified Laya ONNX duplicate-judgment bundle into `artifacts/laya-bundle` by default. Downloads are staged in an isolated directory and validated there load-equivalently: the staged bundle must pass the same strict `load()` checks as a served bundle (declared identity, non-empty string `embedder_id`, manifest/calibration declarations and hashes, model shape, an external trust anchor pin, and a usable ONNX inference session for non-stub models) before the target symlink is atomically re-pointed at the new content directory. The external trust anchor comes from operator config (`laya_model_sha256` defaults to the compiled shipped-model pin, `laya_calibration_sha256` is required whenever a bundle carries calibration data, `laya_temperature` defaults to `1.0`, `laya_model_version` defaults to the compiled shipped version, and `laya_calibration_tier` defaults to `proxy_internal` with `gold` opt-in) or the fetch path's compiled-in shipped pin; manifest-declared hashes, temperature, model identity, and calibration tier must agree with it and never self-authenticate, and a Gold-tier manifest must declare `model_sha256` matching the anchor. A manifest that passes a weaker identity/`embedder_id` check but cannot actually load is rejected rather than swapped in; the fetchable set equals the loadable set. `load()` is the single strict gate for malformed declarations, while an ORT session that cannot be opened degrades to `Unavailable`/`Degraded`. Readers never see a missing bundle, a failed or invalid fetch leaves any usable installed bundle untouched, concurrent fetches cannot interleave their files, and an interrupted legacy conversion is journaled for recovery on the next fetch or load.
+Fetches a pinned, checksum-verified Laya ONNX duplicate-judgment bundle into `artifacts/laya-bundle` by default. Downloads are staged in an isolated directory and validated there load-equivalently: the staged bundle must pass the same strict `load()` checks as a served bundle (declared identity, non-empty string `embedder_id`, a parseable `tokenizer.json` for every non-stub bundle, manifest/calibration declarations and hashes, model shape, an external trust anchor pin, and a usable ONNX inference session for non-stub models) before the target symlink is atomically re-pointed at the new content directory. The external trust anchor comes from operator config (`laya_model_sha256` defaults to the compiled shipped-model pin, `laya_calibration_sha256` is required whenever a bundle carries calibration data, `laya_temperature` defaults to `1.0`, `laya_model_version` defaults to the compiled shipped version, and `laya_calibration_tier` defaults to `proxy_internal` with `gold` opt-in) or the fetch path's compiled-in shipped pin; manifest-declared hashes, temperature, model identity, and calibration tier must agree with it and never self-authenticate, and a Gold-tier manifest must declare `model_sha256` matching the anchor. A manifest that passes a weaker identity/`embedder_id` check but cannot actually load is rejected rather than swapped in; the fetchable set equals the loadable set. `load()` is the single strict gate for malformed declarations, while an ORT session that cannot be opened degrades to `Unavailable`/`Degraded`. Readers never see a missing bundle, a failed or invalid fetch leaves any usable installed bundle untouched, concurrent fetches cannot interleave their files, and an interrupted legacy conversion is journaled for recovery on the next fetch or load.
 
 ```bash
 neurostrata-mcp laya [MODEL] [--out-dir <dir>]
@@ -400,14 +400,16 @@ neurostrata-mcp workflow install-triggers [--root <path>] [--json]
 Defines, validates, applies, and reverts Kinetic Action Types.
 
 ```bash
-neurostrata-mcp action define <definition.json>  # strict validation, stores ActionTypeDefinition
-neurostrata-mcp action validate <action_type> <parameters.json>
-neurostrata-mcp action apply <action_type> <parameters.json>
-neurostrata-mcp action revert <receipt_id> [--force]
-neurostrata-mcp action log [--limit 100]
+neurostrata-mcp action define <namespace> '<definition JSON>'  # strict validation, stores ActionTypeDefinition
+neurostrata-mcp action validate <namespace> <action_type> [--params '<JSON>'] [--session-id <id>]
+neurostrata-mcp action apply <namespace> <action_type> [--params '<JSON>'] [--session-id <id>]
+neurostrata-mcp action revert <namespace> <receipt_id> [--force] [--session-id <id>]
+neurostrata-mcp action log <namespace> [--limit 100]
 ```
 
 The 5-stage fail-closed gate (ReBAC → Typed Parameters → Offline SPARQL ASK → TwinVarPrecondition → Post-Image SHACL) runs on `validate` and `apply`.
+
+`--session-id` names the calling session (agent-supplied/pass-through; NeuroStrata does not authenticate it). A task with a live claim changes status only for the session holding it, as with `neurostrata_task_update`, so without it `validate` and `apply` are refused when they would change such a task's status. `revert` of a task-changing receipt stages the inverse transition as a new step on the current task row (#827): status-changing undo needs the holder session, note undo is open to every session, later notes stay, no old claim/heartbeat is restored, and stale status/history is refused with no writes. `scenario apply-action` takes the same option for compatibility; a scenario never stages or commits a task change.
 
 ### `taxonomy`
 
@@ -454,12 +456,13 @@ Creates and evaluates counterfactual ontology scenarios (`create`, `stage-memory
 `storage status` (no-open surface since #212) reports `wal_bytes` and `wal_age_secs` (regular files only) alongside artifact accounting, and answers "did this store ever recover?" from the store-state sidecar's `last_recovery { at, kind, wal_bytes }` history rather than from any live handle's flag; identity (`has_data`, descriptor) and health (checkpoint outcome) writes are split, and checkpoint outcomes persist to the sidecar so a fresh process reports the last real checkpoint.
 
 ```bash
-neurostrata-mcp scenario create <name> [--base <twin_id>]
-neurostrata-mcp scenario stage-memory <scenario_id> <memory.json>
-neurostrata-mcp scenario stage-twin <scenario_id> <twin.json>
-neurostrata-mcp scenario apply-action <scenario_id> <action_type> <parameters.json>
-neurostrata-mcp scenario eval <scenario_id> <query.rq>
-neurostrata-mcp scenario diff <scenario_id> [--against <twin_id>]
+neurostrata-mcp scenario create <namespace> [--scenario-id <id>] [--title <title>] [--ttl-secs <n>]
+neurostrata-mcp scenario stage-memory <namespace> <scenario_id> <content> [--memory-id <id>] [--memory-type fact] [--metadata '<JSON>'] [--retire-id <id>]
+neurostrata-mcp scenario stage-twin <namespace> <scenario_id> <twin_id> --variables '<JSON>' [--schema-id <id>]
+neurostrata-mcp scenario apply-action <namespace> <scenario_id> <action_type> [--params '<JSON>'] [--session-id <id>]
+neurostrata-mcp scenario eval <namespace> <scenario_id> '<SPARQL query>' [--format json]
+neurostrata-mcp scenario diff <namespace> <scenario_id> [--compare-to <scenario_id>]
+neurostrata-mcp scenario commit <namespace> <scenario_id>
 neurostrata-mcp scenario plan-ontology-diff <namespace> \
   [--scenario-id <id>] [--add-turtle <ttl>] \
   [--retract-triples <ntriples>]... \

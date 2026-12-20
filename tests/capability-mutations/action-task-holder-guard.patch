@@ -1,0 +1,13 @@
+diff --git a/src/rdf/action.rs b/src/rdf/action.rs
+index b5904894..21e90667 100644
+--- a/src/rdf/action.rs
++++ b/src/rdf/action.rs
+@@ -2528,7 +2528,7 @@ pub async fn stage_action(
+                         &crate::task::TransitionBy {
+                             actor: &eval.effective_principal,
+                             session: &session_tag,
+-                            caller_session: eval.caller_session.as_deref(),
++                            caller_session: None,
+                         },
+                         now_ts,
+                     ) {
