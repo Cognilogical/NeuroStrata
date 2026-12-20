@@ -428,8 +428,17 @@ describe('audit W1 follow-ups on openclaw (#326)', () => {
       assert.equal(touch.stateless, true, JSON.stringify(touch))
       assert.equal(touch.session_id, 'host-1', JSON.stringify(touch))
       assert.ok(
-        warned.some((m) => m.includes('File-touch prefetch failed')),
-        JSON.stringify(warned)
+        warned.some(
+          (m) =>
+            m.includes('File-touch recall not injected') &&
+            m.includes('injectSystemMessage is unavailable') &&
+            /\(\d+ recall\(s\) lost\)/.test(m)
+        ),
+        `injection loss is disclosed with its count: ${JSON.stringify(warned)}`
+      )
+      assert.ok(
+        !warned.some((m) => m.includes('File-touch prefetch failed')),
+        `the prefetch succeeded; it is not an error: ${JSON.stringify(warned)}`
       )
     } finally {
       server.close()
