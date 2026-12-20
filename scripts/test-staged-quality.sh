@@ -1832,7 +1832,9 @@ test_ci_caches_are_pinned_and_scoped() {
     rust_cache_count=$(grep -c "$rust_cache_pin" "$workflow" || true)
     actions_cache_count=$(grep -c "$actions_cache_pin" "$workflow" || true)
 
-    [ "$rust_cache_count" -eq 3 ] || { echo "expected 3 rust-cache pins, got $rust_cache_count" >&2; return 1; }
+    # Five Rust jobs cache dependencies: build, the test shards,
+    # capability-ledger, remediation-evals, and test-report.
+    [ "$rust_cache_count" -eq 5 ] || { echo "expected 5 rust-cache pins, got $rust_cache_count" >&2; return 1; }
     [ "$actions_cache_count" -eq 3 ] || { echo "expected 3 actions/cache pins, got $actions_cache_count" >&2; return 1; }
 
     grep -q "Cache Rust dependencies" "$workflow" || { echo "missing Rust cache step name" >&2; return 1; }

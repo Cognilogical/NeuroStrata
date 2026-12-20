@@ -415,8 +415,9 @@ Update the Building doc:
   a cache key.
 - No project/index writes and no temp-log leakage.
 - `NEUROSTRATA_RUSTC_SLOTS` default/override/fail-closed behavior is tested.
-- `ci.yml` contains pinned rust-cache in all three Rust jobs and pinned Lean/Kani
-  caches in test job; YAML valid; existing gates unchanged.
+- `ci.yml` contains pinned rust-cache in all five Rust jobs (build, test-shards,
+  capability-ledger, remediation-evals, test-report) and pinned Lean/Kani caches
+  in the formal job; YAML valid; existing gates unchanged.
 - `docs/features-api/ops/building.md` matches behavior.
 - `bash -n`/shellcheck pass for touched scripts; staged-quality and rustc guard
   test suites pass; real pre-commit hook commit passes without `--no-verify`.
