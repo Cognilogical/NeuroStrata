@@ -27658,22 +27658,33 @@ fn fetch_related_subgraph(
             format!(" AND b.namespace = '{}'", safe_ns)
         };
 
-        // Links first, then the rows of the new neighbors by primary key. One
-        // start node, which the first hop always has, is an index lookup; an
-        // `IN` list scans the table. A wider frontier keeps the list: there
-        // LIMIT can cut the links, and another plan would keep other ones.
-        let start = match frontier.as_slice() {
-            [only] => format!("a.id = '{}'", escape_ladybug_string(only)),
-            _ => format!("a.id IN [{id_list}]"),
-        };
         for (link, outgoing) in [("-[e]->", true), ("<-[e]-", false)] {
-            let light = frontier.len() == 1;
-            let row_columns = if light { "" } else { ", b.content, b.metadata" };
-            let query = format!(
-                "MATCH (a:Memory){link}(b:Memory) WHERE {start}{ns_filter} RETURN a.id, label(e), b.id, b.namespace, b.memory_type, e.valid_from, e.valid_to{row_columns} LIMIT {RELATED_FETCH_LIMIT}"
-            );
+            let links = |start: &str, row_columns: &str, limit: usize| {
+                conn.query(&format!(
+                    "MATCH (a:Memory){link}(b:Memory) WHERE {start}{ns_filter} RETURN a.id, label(e), b.id, b.namespace, b.memory_type, e.valid_from, e.valid_to{row_columns} LIMIT {limit}"
+                ))
+            };
+            // One start node is an index lookup; an `IN` list scans the table.
+            // So its links are read first, then the rows of the new neighbors
+            // by primary key. With more links than the limit the list decides,
+            // as it does for several start nodes: another plan would keep
+            // other links.
+            let mut light = None;
+            if let [only] = frontier.as_slice() {
+                let start = format!("a.id = '{}'", escape_ladybug_string(only));
+                light = Some(links(&start, "", RELATED_FETCH_LIMIT + 1)?)
+                    .filter(|found| found.get_num_tuples() as usize <= RELATED_FETCH_LIMIT);
+            }
+            let (found, light) = match light {
+                Some(found) => (found, true),
+                None => {
+                    let start = format!("a.id IN [{id_list}]");
+                    let found = links(&start, ", b.content, b.metadata", RELATED_FETCH_LIMIT)?;
+                    (found, false)
+                }
+            };
             let mut unread: Vec<String> = Vec::new();
-            for row in conn.query(&query)? {
+            for row in found {
                 let row = row.row_result()?;
                 let frontier_id = format!("{}", row[0]);
                 let relation = format!("{}", row[1]);
@@ -31668,8 +31679,8 @@ eurostrata\src\daemon.rs",
         assert_eq!(bridges(&cached), bridges(&reference));
     }
 
-    /// Source, relation and target of each link.
-    type HopLinks = std::collections::BTreeSet<(String, String, String)>;
+    /// Source, relation, target and validity of each link.
+    type HopLinks = std::collections::BTreeSet<(String, String, String, i64, i64)>;
     /// Id, then type and content of each neighbor.
     type HopRows = std::collections::BTreeMap<String, (String, String)>;
 
@@ -31681,7 +31692,7 @@ eurostrata\src\daemon.rs",
         let mut rows = std::collections::BTreeMap::new();
         for (link, outgoing) in [("-[e]->", true), ("<-[e]-", false)] {
             for row in conn.query(&format!(
-                "MATCH (a:Memory){link}(b:Memory) WHERE a.id IN ['{}'] AND b.namespace = 'probe' RETURN a.id, label(e), b.id, b.memory_type, b.content, b.metadata LIMIT {RELATED_FETCH_LIMIT}",
+                "MATCH (a:Memory){link}(b:Memory) WHERE a.id IN ['{}'] AND b.namespace = 'probe' RETURN a.id, label(e), b.id, b.memory_type, b.content, e.valid_from, e.valid_to LIMIT {RELATED_FETCH_LIMIT}",
                 escape_ladybug_string(seed)
             ))? {
                 let row = row.row_result()?;
@@ -31691,11 +31702,9 @@ eurostrata\src\daemon.rs",
                 {
                     continue;
                 }
-                links.insert(if outgoing {
-                    (text(0), text(1), text(2))
-                } else {
-                    (text(2), text(1), text(0))
-                });
+                let (from, to) = if outgoing { (0, 2) } else { (2, 0) };
+                let stamp = |i: usize| text(i).parse::<i64>().unwrap_or(0);
+                links.insert((text(from), text(1), text(to), stamp(5), stamp(6)));
                 rows.insert(text(2), (text(3), text(4)));
             }
         }
@@ -31711,7 +31720,7 @@ eurostrata\src\daemon.rs",
         let past = chrono::Utc::now().timestamp() - 60;
         store
             .with_conn(move |conn| {
-                let mut row = |id: &str, kind: &str, meta: Value| {
+                let row = |id: &str, kind: &str, meta: Value| {
                     create_form_scan_row(conn, id, kind, "", meta)
                 };
                 for id in ["few", "many", "o'hub", "alone"] {
@@ -31759,6 +31768,7 @@ eurostrata\src\daemon.rs",
                 create_form_scan_edge(conn, "few", "z-in", "DEPENDS_ON")?;
                 create_form_scan_edge(conn, "few", "gone", "RELATES_TO")?;
                 create_form_scan_edge(conn, "o'hub", "n-plain", "CONTAINS")?;
+                conn.query("MATCH (:Memory {id: 'few'})-[e]->(b:Memory) SET e.valid_from = 10 + size(b.id), e.valid_to = 9000000000 + size(b.id)")?;
                 for i in 0..45 {
                     let id = format!("m-{i:02}");
                     if i % 2 == 0 {
@@ -31794,13 +31804,16 @@ eurostrata\src\daemon.rs",
                     )?;
                     let links = edges
                         .iter()
-                        .map(|e| (e.source.clone(), e.relation.clone(), e.target.clone()))
-                        .collect::<std::collections::BTreeSet<_>>();
+                        .map(|e| {
+                            let (source, target) = (e.source.clone(), e.target.clone());
+                            (source, e.relation.clone(), target, e.valid_from, e.valid_to)
+                        })
+                        .collect::<HopLinks>();
                     let rows = nodes
                         .into_iter()
                         .filter(|n| n.id != seed)
                         .map(|n| (n.id, (n.memory_type, n.content)))
-                        .collect::<std::collections::BTreeMap<_, _>>();
+                        .collect::<HopRows>();
                     assert_eq!(edges.len(), links.len(), "{seed}: a link is read once");
                     assert_eq!((links, rows), one_hop_by_list_scan(conn, seed)?, "{seed}");
                     Ok(())
@@ -31836,6 +31849,52 @@ eurostrata\src\daemon.rs",
                 shown.iter().skip(1).is_sorted(),
                 "neighbors come in id order: {shown:?}"
             );
+        }
+    }
+
+    /// Links up to the fetch limit are all read. Above it the cut stays at the
+    /// limit, for the start row and for a second hop from a single neighbor.
+    #[tokio::test]
+    async fn related_cuts_a_hub_at_the_fetch_limit() {
+        let store = retired_test_store().await;
+        store
+            .with_conn(|conn| {
+                for id in ["full", "over", "near-full", "near-over"] {
+                    create_form_scan_row(conn, id, "fact", "", json!({}))?;
+                }
+                conn.query(&format!("UNWIND range(1, {}) AS n CREATE (:Memory {{id: 'h-' + string(n), namespace: 'probe', content: 'row ' + string(n), user_id: 'agent', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{{}}', embedding: [1.0, 0.0, 0.0, 0.0]}})", RELATED_FETCH_LIMIT + 1))?;
+                conn.query("MATCH (a:Memory {id: 'over'}), (b:Memory) WHERE b.id STARTS WITH 'h-' CREATE (a)-[:CONTAINS]->(b)")?;
+                conn.query("MATCH (a:Memory {id: 'full'}), (b:Memory) WHERE b.id STARTS WITH 'h-' AND b.id <> 'h-1' CREATE (a)-[:CONTAINS]->(b)")?;
+                create_form_scan_edge(conn, "near-full", "full", "RELATES_TO")?;
+                create_form_scan_edge(conn, "near-over", "over", "RELATES_TO")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        for (seed, hops) in [("full", 1), ("over", 1), ("near-full", 2), ("near-over", 2)] {
+            store
+                .with_conn(move |conn| {
+                    let policy = crate::graph_read::traversal::CrossNamespacePolicy::default();
+                    let (nodes, edges, _, _) = fetch_related_subgraph(
+                        conn,
+                        "probe",
+                        seed,
+                        &[],
+                        hops,
+                        &policy,
+                        &Default::default(),
+                    )?;
+                    let contained = edges.iter().filter(|e| e.relation == "CONTAINS").count();
+                    assert_eq!(contained, RELATED_FETCH_LIMIT, "{seed}");
+                    let hubs: Vec<_> = nodes.iter().filter(|n| n.id.starts_with("h-")).collect();
+                    assert_eq!(hubs.len(), RELATED_FETCH_LIMIT, "{seed}");
+                    for node in hubs {
+                        assert_eq!(node.content, node.id.replace("h-", "row "), "{seed}");
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
         }
     }
 
