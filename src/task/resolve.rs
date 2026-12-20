@@ -692,8 +692,25 @@ mod tests {
             None,
         );
         claim::write_claim(obj, &c, None);
+        // The same ended row claimed in another folder is not this caller's
+        // folder fallback: removing the folder check must fail this.
+        let mut foreign = ended.clone();
+        {
+            let obj = foreign.payload.metadata["task"].as_object_mut().unwrap();
+            // An ended claim's legacy worktree field is removed, so insert.
+            obj.insert("worktree".into(), json!("/repo/two"));
+            let mut c = claim::read_claim(&Value::Object(obj.clone())).unwrap();
+            c.worktree = Some("/repo/two".into());
+            claim::write_claim(obj, &c, None);
+        }
         let rows = vec![ended];
         assert_eq!(resolve_as(&rows, "ses-new", None), Some("task-old"));
+        let rows = vec![foreign];
+        assert_eq!(
+            resolve_as(&rows, "ses-new", None),
+            None,
+            "an ended predecessor in another folder does not resolve"
+        );
         let rows = vec![claimed("task-live", "ses-a", None, "2026-01-01T00:00:00Z")];
         assert_eq!(resolve_as(&rows, "ses-new", None), None);
     }

@@ -5785,6 +5785,35 @@ mod tests {
         assert!(CLI_HOOK_RUNNER_MJS.contains("HARNESS === \"codex\""));
     }
 
+    /// F0420: the Codex ancestor-walk budget lives twice, in the embedded
+    /// runner string and in plugins/codex/cli-hook.mjs. Pin the copies equal,
+    /// so tuning one cannot silently leave the installed hook on the old cost.
+    #[test]
+    fn the_embedded_codex_process_walk_constants_match_the_runner() {
+        for name in [
+            "CODEX_PROCESS_WALK_BUDGET_MS",
+            "CODEX_PROCESS_STEP_TIMEOUT_MS",
+            "CODEX_PROCESS_MAX_DEPTH",
+        ] {
+            let line = |src: &str| {
+                src.lines()
+                    .map(|l| l.trim().trim_end_matches(';'))
+                    .find(|l| l.starts_with(&format!("const {name} =")))
+                    .map(str::to_string)
+            };
+            let embedded = line(CLI_HOOK_RUNNER_MJS);
+            assert!(
+                embedded.is_some(),
+                "{name} missing from the embedded runner"
+            );
+            assert_eq!(
+                embedded,
+                line(CODEX_CLI_HOOK_RUNNER_MJS),
+                "{name} drifted between the embedded runner and plugins/codex/cli-hook.mjs"
+            );
+        }
+    }
+
     #[test]
     fn installed_runner_reads_opencodes_effective_config_first() {
         assert!(CLI_HOOK_RUNNER_MJS.contains("HARNESS === \"opencode\""));
