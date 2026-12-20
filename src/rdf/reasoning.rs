@@ -2972,7 +2972,7 @@ fn equality_closure_post_pass(
         if members.len() > policy.max_class_size {
             // Work cap, not a caller budget: skip this oversized class and
             // keep the certified prefix; never present partial closure as complete.
-            truncated = truncated || true;
+            truncated = true;
             continue;
         }
         let mut class_pairs: usize = 0;
@@ -2996,7 +2996,7 @@ fn equality_closure_post_pass(
                 charge_same_as_work(work)?;
                 if class_pairs > policy.max_pairs_per_class {
                     // Work cap, not a caller budget: truncate this class, keep others.
-                    truncated = truncated || true;
+                    truncated = true;
                     break 'eq_pairs;
                 }
                 if !push_bounded_candidate(&mut out, existing, triple, remaining_budget) {
