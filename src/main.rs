@@ -3793,6 +3793,21 @@ fn write_final_checkpoint_report(db_path: &std::path::Path, report: &str) {
     }
 }
 
+/// Rows from a plain listing, with no generation pinning: they may include
+/// superseded history. The newtype is the guardrail -- a caller holding these
+/// cannot mistake them for a pinned snapshot (N-D2).
+struct UnpinnedRows(Vec<SearchResult>);
+
+impl UnpinnedRows {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn into_rows(self) -> Vec<SearchResult> {
+        self.0
+    }
+}
+
 /// Read-only queries against the store, transparently proxied to the daemon
 /// when one is running (guinea-pig BUG-8): `doctor`, `list` and `namespaces`
 /// are documented as changing nothing and must work while the system is up.
@@ -3821,14 +3836,18 @@ impl ReadSource {
         }
     }
 
-    async fn list(&self, namespace: &str) -> anyhow::Result<Vec<SearchResult>> {
+    /// Plain rows from the store, with no generation pinning: superseded
+    /// history may be among them. A distinct type so a caller cannot pass
+    /// them where a pinned snapshot is required (N-D2) -- use
+    /// [`ReadSource::list_with_active_generations`] for that.
+    async fn list(&self, namespace: &str) -> anyhow::Result<UnpinnedRows> {
         match self {
-            ReadSource::Direct(s) => s.list(namespace, None, None).await,
+            ReadSource::Direct(s) => Ok(UnpinnedRows(s.list(namespace, None, None).await?)),
             // A plain listing needs only the rows: it never reads the
             // generation set, so it must not fail on that extra field (A-N2).
             ReadSource::Daemon => {
                 let reply = daemon_list_reply(namespace).await?;
-                daemon_rows_from_reply(&reply)
+                Ok(UnpinnedRows(daemon_rows_from_reply(&reply)?))
             }
         }
     }
@@ -4165,6 +4184,104 @@ async fn run_migrate_taxonomy_ids(
     Ok(())
 }
 
+/// The doctor's pinned-list gate: `None` means the namespace is skipped and
+/// the reason already reported (fail-closed), `Some` means its rows may be
+/// classified. Extracted so the call site's policy is testable without HTTP.
+fn doctor_pin_outcome<T>(ns: &str, loaded: anyhow::Result<T>) -> Option<T> {
+    match loaded {
+        Ok(pair) => Some(pair),
+        Err(e) => {
+            eprintln!("doctor skipped '{ns}': cannot list/pin live generation set: {e}");
+            None
+        }
+    }
+}
+
+/// One namespace's doctor findings, rendered on its own so the report can be
+/// golden-checked without the CLI or a stdout capture (P3-5).
+struct DoctorNamespaceReport<'a> {
+    ns: &'a str,
+    memories: usize,
+    ingested: usize,
+    unqualified: &'a [String],
+    raw_declared: &'a [String],
+    missing: &'a [String],
+    never_read: usize,
+    enrichment: &'a [(String, String)],
+}
+
+fn render_doctor_namespace(report: &DoctorNamespaceReport<'_>) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "[{}] {} memories", report.ns, report.memories);
+    let _ = writeln!(
+        out,
+        "  [{}] ingested nodes carrying this namespace in their id: {} of {}",
+        report.ns,
+        report.ingested - report.unqualified.len(),
+        report.ingested
+    );
+    if !report.unqualified.is_empty() {
+        let _ = writeln!(
+            out,
+            "    {} predate namespace qualification. They resolve, but the next",
+            report.unqualified.len()
+        );
+        let _ = writeln!(out, "    project ingesting a shared path takes them.");
+        for id in report.unqualified.iter().take(3) {
+            let _ = writeln!(out, "      {id}");
+        }
+        let _ = writeln!(
+            out,
+            "    Migrate: neurostrata-mcp ingest <dir> {}",
+            report.ns
+        );
+        let _ = writeln!(out, "    Backup first: re-ingest rewrites every id.");
+    }
+    let _ = writeln!(
+        out,
+        "  [{}] declared targets that need the older absolute form resolved: {}",
+        report.ns,
+        report.raw_declared.len()
+    );
+    for target in report.raw_declared.iter().take(3) {
+        let _ = writeln!(out, "    {target}");
+    }
+    let _ = writeln!(
+        out,
+        "  [{}] declared targets that match nothing ingested: {}",
+        report.ns,
+        report.missing.len()
+    );
+    for target in report.missing.iter().take(3) {
+        let _ = writeln!(out, "    {target}");
+    }
+    let _ = writeln!(
+        out,
+        "  [{}] memories never counted as read: {} of {}",
+        report.ns, report.never_read, report.memories
+    );
+    if report.never_read == report.memories && report.memories > 0 {
+        let _ = writeln!(
+            out,
+            "    Every one. Before the embedding decode was fixed, each retrieval tried to"
+        );
+        let _ = writeln!(
+            out,
+            "    write an empty vector and was refused, so the Neural Gain Filter had nothing"
+        );
+        let _ = writeln!(
+            out,
+            "    to rank by. Counts start rising again from the next search."
+        );
+    }
+    for (key, value) in report.enrichment {
+        let _ = writeln!(out, "  [{}] {}: {}", report.ns, key, value);
+    }
+    let _ = writeln!(out);
+    out
+}
+
 async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()> {
     // Read-only by design: it names what an upgrade left
     // behind and how to fix it, and touches nothing itself.
@@ -4227,13 +4344,10 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
         // stale daemon does not send it), skip this namespace rather than
         // classifying unpinned and counting superseded history as live -- the
         // same fail-closed choice the snapshot doctor makes (#632, #671 F2).
-        let (memories, active_generations) = match read.list_with_active_generations(ns).await {
-            Ok(pair) => pair,
-            Err(e) => {
-                skipped += 1;
-                eprintln!("doctor skipped '{ns}': cannot list/pin live generation set: {e}");
-                continue;
-            }
+        let loaded = read.list_with_active_generations(ns).await;
+        let Some((memories, active_generations)) = doctor_pin_outcome(ns, loaded) else {
+            skipped += 1;
+            continue;
         };
         let targets = crate::diagnostic::classify::classify_namespace_targets(
             ns,
@@ -4245,6 +4359,7 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
         let mut never_read = 0;
         let mut ingested = 0;
         let mut unqualified = Vec::new();
+        let mut enrichment: Vec<(String, String)> = Vec::new();
 
         for memory in &memories {
             // Ingested ids carry the namespace that owns them.
@@ -4269,76 +4384,46 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
             {
                 never_read += 1;
             }
-        }
-
-        println!("[{}] {} memories", ns, memories.len());
-        println!(
-            "  [{}] ingested nodes carrying this namespace in their id: {} of {}",
-            ns,
-            ingested - unqualified.len(),
-            ingested
-        );
-        if !unqualified.is_empty() {
-            println!(
-                "    {} predate namespace qualification. They resolve, but the next",
-                unqualified.len()
-            );
-            println!("    project ingesting a shared path takes them.");
-            for id in unqualified.iter().take(3) {
-                println!("      {}", id);
-            }
-            println!("    Migrate: neurostrata-mcp ingest <dir> {}", ns);
-            println!("    Backup first: re-ingest rewrites every id.");
-        }
-        println!(
-            "  [{}] declared targets that need the older absolute form resolved: {}",
-            ns,
-            raw_declared.len()
-        );
-        for target in raw_declared.iter().take(3) {
-            println!("    {}", target);
-        }
-        println!(
-            "  [{}] declared targets that match nothing ingested: {}",
-            ns,
-            missing.len()
-        );
-        for target in missing.iter().take(3) {
-            println!("    {}", target);
-        }
-        println!(
-            "  [{}] memories never counted as read: {} of {}",
-            ns,
-            never_read,
-            memories.len()
-        );
-        if never_read == memories.len() && !memories.is_empty() {
-            println!(
-                "    Every one. Before the embedding decode was fixed, each retrieval tried to"
-            );
-            println!(
-                "    write an empty vector and was refused, so the Neural Gain Filter had nothing"
-            );
-            println!("    to rank by. Counts start rising again from the next search.");
-        }
-        // F11: surface enrichment_state and ontology_warnings from registry row.
-        for memory in &memories {
+            // F11: collect enrichment_state and ontology_warnings from a
+            // registry row in this same pass, never a second walk.
             if crate::registry::is_registry_row(&memory.payload.metadata) {
                 if let Some(es) = memory.payload.metadata.get("enrichment_state") {
-                    println!("  [{}] enrichment_state: {}", ns, es);
+                    enrichment.push(("enrichment_state".to_string(), es.to_string()));
                 }
                 if let Some(ow) = memory.payload.metadata.get("ontology_warnings") {
-                    println!("  [{}] ontology_warnings: {}", ns, ow);
+                    enrichment.push(("ontology_warnings".to_string(), ow.to_string()));
                 }
             }
         }
-        println!();
+
+        print!(
+            "{}",
+            render_doctor_namespace(&DoctorNamespaceReport {
+                ns,
+                memories: memories.len(),
+                ingested,
+                unqualified: &unqualified,
+                raw_declared: &raw_declared,
+                missing: &missing,
+                never_read,
+                enrichment: &enrichment,
+            })
+        );
     }
 
     if skipped > 0 {
         eprintln!("doctor: skipped {skipped} namespace(s); results are incomplete.");
     }
+    doctor_outcome(namespaces.len(), skipped)
+}
 
+/// The doctor's exit outcome. A run where every namespace was skipped
+/// classified nothing: printing a warning and returning success would let a
+/// script treat an empty report as a clean bill of health (N-D1).
+fn doctor_outcome(namespaces: usize, skipped: usize) -> anyhow::Result<()> {
+    if namespaces > 0 && skipped == namespaces {
+        anyhow::bail!("doctor: every namespace was skipped; nothing could be classified");
+    }
     Ok(())
 }
 
@@ -4353,7 +4438,9 @@ async fn run_namespaces(read: &ReadSource) -> anyhow::Result<()> {
 }
 
 async fn run_list(read: &ReadSource, namespace: &str) -> anyhow::Result<()> {
-    let results: Vec<SearchResult> = read.list(namespace).await?;
+    // A plain listing is unpinned by construction: superseded history may be
+    // among the rows, which is why it is only used for display and counts.
+    let results = read.list(namespace).await?.into_rows();
     println!(
         "Found {} memories in namespace '{}':\n",
         results.len(),
@@ -4853,6 +4940,86 @@ mod tests {
             "the staged store copy is removed on refusal"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// N-D1: a fully-skipped doctor run is an error, not a success.
+    #[test]
+    fn a_fully_skipped_doctor_run_is_an_error() {
+        assert!(doctor_outcome(2, 2).is_err());
+        assert!(doctor_outcome(2, 1).is_ok());
+        assert!(doctor_outcome(0, 0).is_ok());
+    }
+
+    /// P2-8: the doctor's call site skips a namespace whose daemon reply does
+    /// not carry the live generation set, and classifies a healthy one.
+    #[test]
+    fn a_daemon_reply_without_generations_skips_the_doctor_namespace() {
+        let missing = serde_json::json!({ "rows": [] });
+        assert!(
+            doctor_pin_outcome("ns", pinned_generations_from_daemon_list("ns", &missing)).is_none(),
+            "a reply without active_generations must skip, never classify unpinned"
+        );
+
+        let healthy = serde_json::json!({ "rows": [], "active_generations": [3] });
+        let pinned = doctor_pin_outcome("ns", pinned_generations_from_daemon_list("ns", &healthy))
+            .expect("a healthy reply is classified");
+        assert_eq!(pinned, std::collections::HashSet::from([3]));
+        let targets = crate::diagnostic::classify::classify_namespace_targets("ns", &[], &pinned);
+        assert!(targets.raw_declared_targets.is_empty());
+    }
+
+    /// P3-5: the doctor report is rendered on its own, so its exact shape is
+    /// golden-checked here instead of only existing on the CLI's stdout.
+    #[test]
+    fn the_doctor_namespace_report_is_stable() {
+        let unqualified = vec!["bare-id".to_string()];
+        let raw_declared = vec!["/raw/target".to_string()];
+        let missing = vec!["/missing/target".to_string()];
+        let enrichment = vec![("enrichment_state".to_string(), "complete".to_string())];
+        let rendered = render_doctor_namespace(&DoctorNamespaceReport {
+            ns: "ns",
+            memories: 2,
+            ingested: 2,
+            unqualified: &unqualified,
+            raw_declared: &raw_declared,
+            missing: &missing,
+            never_read: 2,
+            enrichment: &enrichment,
+        });
+        let expected = "\
+[ns] 2 memories
+  [ns] ingested nodes carrying this namespace in their id: 1 of 2
+    1 predate namespace qualification. They resolve, but the next
+    project ingesting a shared path takes them.
+      bare-id
+    Migrate: neurostrata-mcp ingest <dir> ns
+    Backup first: re-ingest rewrites every id.
+  [ns] declared targets that need the older absolute form resolved: 1
+    /raw/target
+  [ns] declared targets that match nothing ingested: 1
+    /missing/target
+  [ns] memories never counted as read: 2 of 2
+    Every one. Before the embedding decode was fixed, each retrieval tried to
+    write an empty vector and was refused, so the Neural Gain Filter had nothing
+    to rank by. Counts start rising again from the next search.
+  [ns] enrichment_state: complete
+
+";
+        assert_eq!(rendered, expected);
+    }
+
+    /// P3-2: no entropy source fails closed; a predictable clock^pid nonce is
+    /// never used for a stage directory name.
+    #[test]
+    fn a_restore_stage_nonce_fails_closed_without_entropy() {
+        let err = restore_stage_nonce_with(|_| None).expect_err("no fallback nonce");
+        assert!(err.to_string().contains("entropy"), "{err}");
+        let nonce = restore_stage_nonce_with(|bytes| {
+            bytes.copy_from_slice(&7u64.to_le_bytes());
+            Some(())
+        })
+        .expect("a drawn nonce");
+        assert_eq!(nonce, 7);
     }
 
     #[test]
@@ -5393,6 +5560,152 @@ mod tests {
             names,
             vec!["member-0", "creator-pid", "member-1", "stash-0", "stash-1"]
         );
+    }
+
+    /// P2-5: an entry swapped in after validation but before removal is
+    /// renamed back, never deleted -- the quarantine step makes the removal
+    /// identity-bound instead of check-then-unlink.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_never_deletes_an_entry_swapped_in_after_validation() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-swap-window-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("member-0"), b"staged").unwrap();
+
+        let swapped = stage.join("member-0");
+        restore_commit_hook::arm(&stage, move |phase, _, path| {
+            if phase == "reclaim_before_quarantine" && path == swapped.as_path() {
+                std::fs::remove_file(path).unwrap();
+                std::fs::write(path, b"foreign").unwrap();
+            }
+        });
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        restore_commit_hook::disarm(&stage);
+
+        assert!(!reclaimed, "a changed entry must stop the reclaim");
+        assert_eq!(
+            std::fs::read(stage.join("member-0")).unwrap(),
+            b"foreign",
+            "the swapped-in entry is renamed back, never deleted"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// P3-3: a stage whose marker write never landed is reclaimed after the
+    /// grace period, and a fresh marker-less one is left alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_takes_a_markerless_dir_only_after_grace() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-markerless-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("member-0"), b"staged").unwrap();
+
+        assert!(
+            !reclaim_dead_stage_dir(&stage).expect("fresh marker-less scan"),
+            "a fresh marker-less dir may be a live restore"
+        );
+        assert!(stage.exists());
+
+        let old = std::time::SystemTime::now()
+            - RESTORE_STAGE_MARKER_GRACE
+            - std::time::Duration::from_secs(60);
+        std::fs::File::open(&stage)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(
+            reclaim_dead_stage_dir(&stage).expect("old marker-less reclaim"),
+            "a marker-less dir older than the grace period is a crash leftover"
+        );
+        assert!(!stage.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// P2-6: a crash between two renames is recovered from the journal --
+    /// the fully installed set is kept, a partial one is undone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_crashed_commit_is_recovered_from_its_journal() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-journal-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("restored");
+        std::fs::write(&target, b"store").unwrap();
+        let wal = {
+            let mut os = target.as_os_str().to_os_string();
+            os.push(".wal");
+            std::path::PathBuf::from(os)
+        };
+        std::fs::write(&wal, b"new-wal").unwrap();
+        let store_id = JournalIdentity::of(&std::fs::symlink_metadata(&target).unwrap());
+
+        // Every member recorded installed: the set is kept.
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"old-wal").unwrap();
+        let wal_id = JournalIdentity::of(&std::fs::symlink_metadata(&wal).unwrap());
+        std::fs::write(
+            stage.join("commit-journal"),
+            format!(
+                "set 2\nm 0 0 {}\ni 0\nm 1 1 {}\ni 1\n",
+                store_id.encode(),
+                wal_id.encode()
+            ),
+        )
+        .unwrap();
+        assert!(
+            reclaim_dead_stage_dir(&stage).expect("journal replay"),
+            "a fully installed set is kept"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"store");
+        assert_eq!(std::fs::read(&wal).unwrap(), b"new-wal");
+        assert!(!stage.exists());
+
+        // The second rename never landed: the partial set is undone.
+        std::fs::remove_file(&wal).unwrap();
+        let stage = root.join(".restored.restore-0-feedface");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"old-wal").unwrap();
+        std::fs::write(stage.join("member-1"), b"staged-wal").unwrap();
+        let member_id =
+            JournalIdentity::of(&std::fs::symlink_metadata(stage.join("member-1")).unwrap());
+        std::fs::write(
+            stage.join("commit-journal"),
+            format!(
+                "set 2\nm 0 0 {}\ni 0\nm 1 1 {}\n",
+                store_id.encode(),
+                member_id.encode()
+            ),
+        )
+        .unwrap();
+        assert!(
+            reclaim_dead_stage_dir(&stage).expect("journal replay"),
+            "a partial set is undone"
+        );
+        assert!(!target.exists(), "the installed store is removed again");
+        assert_eq!(
+            std::fs::read(&wal).unwrap(),
+            b"old-wal",
+            "the stashed companion is put back"
+        );
+        assert!(!stage.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(target_os = "linux")]
@@ -10353,9 +10666,15 @@ fn stage_snapshot_member(from: &std::path::Path, stage: &std::path::Path) -> std
 }
 
 /// Name of the creator marker written inside a restore staging directory. A
-/// staging directory without it is not provably a leftover of ours and is
-/// never removed.
+/// staging directory without it is not provably a leftover of ours until it
+/// is older than [`RESTORE_STAGE_MARKER_GRACE`], and is never removed before.
 const RESTORE_STAGE_MARKER: &str = "creator-pid";
+
+/// How old a marker-less staging-shaped directory must be before reclaim may
+/// take it. A live restore writes the marker immediately after creating the
+/// directory, so a missing marker this old means the crash happened before
+/// the write -- otherwise the directory would leak forever (P3-3).
+const RESTORE_STAGE_MARKER_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// Companion suffixes stashed/restored as a group. Index is the stash slot
 /// (`stash-<index>`) used by the stage-dir scheme; order must stay stable.
@@ -10410,6 +10729,322 @@ fn restore_stage_target_name(stage_dir: &std::path::Path) -> Option<std::ffi::Os
             String::from_utf8_lossy(target).into_owned(),
         ))
     }
+}
+
+/// Durable commit journal inside a restore staging directory. Each member's
+/// identity is recorded before its rename and the rename is recorded after,
+/// so a crash mid-commit is completed -- or, once an `abort` record exists,
+/// undone -- by the next restore instead of leaving a mixed store set (P2-6).
+const RESTORE_COMMIT_JOURNAL: &str = "commit-journal";
+
+/// Which restore-set entry a journal line names: the store file itself or a
+/// companion by its suffix slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JournalSlot {
+    Store,
+    Companion(usize),
+}
+
+impl JournalSlot {
+    fn code(self) -> usize {
+        match self {
+            JournalSlot::Store => 0,
+            JournalSlot::Companion(index) => index + 1,
+        }
+    }
+
+    fn from_code(code: usize) -> Option<Self> {
+        match code {
+            0 => Some(JournalSlot::Store),
+            n if n <= RESTORE_COMPANION_SUFFIXES.len() => Some(JournalSlot::Companion(n - 1)),
+            _ => None,
+        }
+    }
+
+    fn dest(self, target: &std::path::Path) -> std::path::PathBuf {
+        match self {
+            JournalSlot::Store => target.to_path_buf(),
+            JournalSlot::Companion(index) => {
+                let mut os = target.as_os_str().to_os_string();
+                os.push(RESTORE_COMPANION_SUFFIXES[index]);
+                std::path::PathBuf::from(os)
+            }
+        }
+    }
+}
+
+/// The identity fields the journal records for a staged member, compared the
+/// same way [`same_moved_identity`] compares live metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct JournalIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
+impl JournalIdentity {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+                mtime: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok());
+            Self {
+                dev: 0,
+                ino: 0,
+                len: meta.len(),
+                mtime: modified.map(|d| d.as_secs() as i64).unwrap_or(0),
+                mtime_nsec: modified.map(|d| i64::from(d.subsec_nanos())).unwrap_or(0),
+            }
+        }
+    }
+
+    fn matches(self, meta: &std::fs::Metadata) -> bool {
+        let now = Self::of(meta);
+        #[cfg(unix)]
+        {
+            now == self
+        }
+        #[cfg(not(unix))]
+        {
+            now.len == self.len && now.mtime == self.mtime && now.mtime_nsec == self.mtime_nsec
+        }
+    }
+
+    fn encode(self) -> String {
+        format!(
+            "{} {} {} {} {}",
+            self.dev, self.ino, self.len, self.mtime, self.mtime_nsec
+        )
+    }
+
+    fn parse(parts: &[&str]) -> Option<Self> {
+        Some(Self {
+            dev: parts.first()?.parse().ok()?,
+            ino: parts.get(1)?.parse().ok()?,
+            len: parts.get(2)?.parse().ok()?,
+            mtime: parts.get(3)?.parse().ok()?,
+            mtime_nsec: parts.get(4)?.parse().ok()?,
+        })
+    }
+}
+
+/// One journaled member: the stage-file index, which target entry it becomes,
+/// the identity it had when staged, and whether its rename was recorded.
+struct JournalMember {
+    index: usize,
+    slot: JournalSlot,
+    identity: JournalIdentity,
+    installed: bool,
+}
+
+#[derive(Default)]
+struct RestoreJournal {
+    members: Vec<JournalMember>,
+    /// How many members the commit intended to install; a journal that does
+    /// not account for all of them can never be rolled forward.
+    expected: Option<usize>,
+}
+
+impl RestoreJournal {
+    fn member(&mut self, index: usize) -> Option<&mut JournalMember> {
+        self.members.iter_mut().find(|m| m.index == index)
+    }
+
+    /// Parse what was durably written. A torn final line (crash mid-append) is
+    /// simply not a record: only complete, well-formed lines count.
+    fn parse(contents: &str) -> Self {
+        let mut journal = Self::default();
+        for line in contents.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            match parts.as_slice() {
+                ["m", index, code, rest @ ..] => {
+                    let parsed = index
+                        .parse()
+                        .ok()
+                        .zip(code.parse().ok().and_then(JournalSlot::from_code))
+                        .zip(JournalIdentity::parse(rest));
+                    let Some(((index, slot), identity)) = parsed else {
+                        continue;
+                    };
+                    if let Some(existing) = journal.member(index) {
+                        existing.slot = slot;
+                        existing.identity = identity;
+                        existing.installed = false;
+                    } else {
+                        journal.members.push(JournalMember {
+                            index,
+                            slot,
+                            identity,
+                            installed: false,
+                        });
+                    }
+                }
+                ["i", index] => {
+                    if let Ok(index) = index.parse() {
+                        if let Some(member) = journal.member(index) {
+                            member.installed = true;
+                        }
+                    }
+                }
+                ["set", count] => journal.expected = count.parse().ok(),
+                _ => {}
+            }
+        }
+        journal
+    }
+}
+
+/// Append one record and make it durable before the commit step it describes.
+fn append_restore_journal(stage_dir: &std::path::Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = stage_dir.join(RESTORE_COMMIT_JOURNAL);
+    let existed = path.exists();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    file.write_all(line.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    if !existed {
+        #[cfg(unix)]
+        std::fs::File::open(stage_dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Which target entry a staged member becomes, for the journal. Every member
+/// is the store file or one of the stashed companion suffixes.
+fn restore_journal_slot(target: &std::path::Path, dest: &std::path::Path) -> Option<JournalSlot> {
+    if dest == target {
+        return Some(JournalSlot::Store);
+    }
+    (0..RESTORE_COMPANION_SUFFIXES.len())
+        .find(|index| JournalSlot::Companion(*index).dest(target) == dest)
+        .map(JournalSlot::Companion)
+}
+
+/// What replaying a commit journal decided.
+enum ReplayOutcome {
+    /// Nothing was committed: the ordinary reclaim continues.
+    NoCommit,
+    /// The whole journaled set is installed and was kept (roll forward).
+    Completed,
+    /// The partial set was undone and the stage cleaned up.
+    RolledBack,
+    /// The journal describes a state that cannot be completed or undone
+    /// safely; the stage directory is kept for manual recovery.
+    Unfinished,
+}
+
+/// Recover a crashed restore's commit from its durable journal (P2-6).
+///
+/// A fully journaled and installed set is kept: every member was recorded and
+/// verified, so completing is just discarding the superseded stashes. Anything
+/// less is undone: a restore only runs when the target did not exist, so
+/// removing the installed members and putting the stashed companions back
+/// returns the target to its exact pre-restore state.
+fn replay_restore_commit_journal(
+    stage_dir: &std::path::Path,
+    scan: &StageScan,
+) -> std::io::Result<ReplayOutcome> {
+    let Some(target_name) = restore_stage_target_name(stage_dir) else {
+        return Ok(ReplayOutcome::Unfinished);
+    };
+    let Some(parent) = stage_dir.parent() else {
+        return Ok(ReplayOutcome::Unfinished);
+    };
+    let target = parent.join(target_name);
+    let Ok(contents) = std::fs::read_to_string(stage_dir.join(RESTORE_COMMIT_JOURNAL)) else {
+        return Ok(ReplayOutcome::Unfinished);
+    };
+    let journal = RestoreJournal::parse(&contents);
+    if journal.members.is_empty() {
+        return Ok(ReplayOutcome::NoCommit);
+    }
+    let fully_installed = journal.expected == Some(journal.members.len())
+        && journal.members.iter().all(|member| {
+            member.installed
+                && std::fs::symlink_metadata(member.slot.dest(&target))
+                    .map(|meta| member.identity.matches(&meta))
+                    .unwrap_or(false)
+        });
+    if fully_installed {
+        // Discard superseded stashes and any staged-member/marker residue the
+        // scan already validated, then remove the stage dir itself. The
+        // creator-pid marker is a scanned entry too; leaving it behind makes
+        // remove_dir fail and leaks the stage (P1 review).
+        for entry in scanned_entries_matching(scan, |name| name.starts_with("stash-")) {
+            let _ = std::fs::remove_file(stage_dir.join(&entry.name));
+        }
+        for entry in scanned_entries_matching(scan, |name| name.starts_with("member-")) {
+            let _ = std::fs::remove_file(stage_dir.join(&entry.name));
+        }
+        let _ = std::fs::remove_file(stage_dir.join(RESTORE_COMMIT_JOURNAL));
+        let _ = std::fs::remove_file(stage_dir.join(RESTORE_STAGE_MARKER));
+        std::fs::remove_dir(stage_dir)?;
+        return Ok(ReplayOutcome::Completed);
+    }
+    for member in &journal.members {
+        let dest = member.slot.dest(&target);
+        let ours = std::fs::symlink_metadata(&dest)
+            .map(|meta| member.identity.matches(&meta))
+            .unwrap_or(false);
+        if ours && std::fs::remove_file(&dest).is_err() {
+            return Ok(ReplayOutcome::Unfinished);
+        }
+    }
+    for entry in scanned_entries_matching(scan, |name| name.starts_with("stash-")) {
+        let Some(index) = entry
+            .name
+            .to_string_lossy()
+            .strip_prefix("stash-")
+            .and_then(|rest| rest.parse::<usize>().ok())
+        else {
+            return Ok(ReplayOutcome::Unfinished);
+        };
+        let dest = JournalSlot::Companion(index).dest(&target);
+        let stash = stage_dir.join(&entry.name);
+        match rename_noreplace(&stash, &dest) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // A foreign entry now owns the companion path: keep the stash.
+            Err(_) => return Ok(ReplayOutcome::Unfinished),
+        }
+    }
+    for entry in scanned_entries_matching(scan, |name| name.starts_with("member-")) {
+        let _ = std::fs::remove_file(stage_dir.join(&entry.name));
+    }
+    let _ = std::fs::remove_file(stage_dir.join(RESTORE_COMMIT_JOURNAL));
+    let _ = std::fs::remove_file(stage_dir.join(RESTORE_STAGE_MARKER));
+    std::fs::remove_dir(stage_dir)?;
+    Ok(ReplayOutcome::RolledBack)
+}
+
+/// The scanned entries whose names satisfy `want`. Replay deletes only entries
+/// the scan already validated, never a name read fresh from the directory.
+fn scanned_entries_matching(
+    scan: &StageScan,
+    want: impl Fn(&str) -> bool,
+) -> impl Iterator<Item = &StageEntry> {
+    scan.entries
+        .iter()
+        .filter(move |entry| want(&entry.name.to_string_lossy()))
 }
 
 /// Whether `pid` names a live process. On Linux `/proc/<pid>` is
@@ -10489,6 +11124,9 @@ struct StageEntry {
 struct StageScan {
     entries: Vec<StageEntry>,
     stash_indices: Vec<usize>,
+    /// A durable commit journal is present; the commit must be replayed
+    /// before anything is unlinked (P2-6).
+    commit_journal: bool,
 }
 
 /// Whether two metadata reads still name the same directory entry. The inode
@@ -10509,12 +11147,14 @@ fn same_stage_entry(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bo
 /// Validate a staging directory left behind by a crashed restore, returning
 /// its entries (with identities) or `None` when it is not provably ours: a
 /// real directory (never a symlink), owned by this user, carrying our creator
-/// marker naming a pid that is no longer alive, and holding only entries this
-/// restore's scheme creates (the marker, staged `member-*` copies, `stash-*`
-/// companions). Anything else -- a live pid, a missing or malformed marker,
-/// another owner, a file or symlink, an unknown entry -- is left alone and
-/// reported as not reclaimable, so a planted directory cannot be destroyed
-/// while a crashed restore is still cleaned up (J-3, J-4, J-5).
+/// marker naming a pid that is no longer alive -- or, when the marker is
+/// missing because the crash preceded its write, older than
+/// [`RESTORE_STAGE_MARKER_GRACE`] -- and holding only entries this restore's
+/// scheme creates (the marker, staged `member-*` copies, `stash-*`
+/// companions). Anything else -- a live pid, a malformed marker, another
+/// owner, a file or symlink, an unknown entry -- is left alone and reported
+/// as not reclaimable, so a planted directory cannot be destroyed while a
+/// crashed restore is still cleaned up (J-3, J-4, J-5).
 fn scan_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<Option<StageScan>> {
     let meta = std::fs::symlink_metadata(stage_dir)?;
     if !meta.file_type().is_dir() {
@@ -10529,33 +11169,65 @@ fn scan_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<Option<St
         }
     }
     let marker_path = stage_dir.join(RESTORE_STAGE_MARKER);
-    match std::fs::symlink_metadata(&marker_path) {
-        Ok(m) if m.file_type().is_file() => {}
-        _ => return Ok(None),
-    }
-    let marker = match std::fs::read_to_string(&marker_path) {
-        Ok(marker) => marker,
-        Err(_) => return Ok(None),
+    let marker_meta = match std::fs::symlink_metadata(&marker_path) {
+        Ok(m) if m.file_type().is_file() => Some(m),
+        _ => None,
     };
-    let Ok(pid) = marker.trim().parse::<u32>() else {
-        return Ok(None);
-    };
-    if pid == std::process::id() {
-        // A stage this process retained is dead; one still in flight is not.
-        if live_stage_is_registered(stage_dir) {
+    // A marker-less directory is taken only after the grace period: a live
+    // restore writes the marker right after the directory, so one this old
+    // crashed before that write, and without reclaim it would leak forever
+    // (P3-3).
+    if marker_meta.is_none() {
+        let old_enough = meta
+            .modified()
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= RESTORE_STAGE_MARKER_GRACE);
+        if !old_enough {
             return Ok(None);
         }
-    } else if process_is_alive(pid) {
-        return Ok(None);
+    }
+    let pid: Option<u32> = match marker_meta {
+        Some(_) => match std::fs::read_to_string(&marker_path) {
+            Ok(marker) => match marker.trim().parse::<u32>() {
+                Ok(pid) => Some(pid),
+                Err(_) => return Ok(None),
+            },
+            Err(_) => return Ok(None),
+        },
+        None => None,
+    };
+    if let Some(pid) = pid {
+        if pid == std::process::id() {
+            // A stage this process retained is dead; one still in flight is not.
+            if live_stage_is_registered(stage_dir) {
+                return Ok(None);
+            }
+        } else if process_is_alive(pid) {
+            return Ok(None);
+        }
     }
 
     let mut entries: Vec<StageEntry> = Vec::new();
     let mut stash_indices: Vec<usize> = Vec::new();
+    let mut commit_journal = false;
     for entry in std::fs::read_dir(stage_dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let ftype = entry.file_type()?;
         let entry_meta = std::fs::symlink_metadata(entry.path())?;
+        if name == std::ffi::OsStr::new(RESTORE_COMMIT_JOURNAL) {
+            if !ftype.is_file() || commit_journal {
+                return Ok(None);
+            }
+            commit_journal = true;
+            entries.push(StageEntry {
+                name,
+                file_type: ftype,
+                meta: entry_meta,
+            });
+            continue;
+        }
         if name == std::ffi::OsStr::new(RESTORE_STAGE_MARKER) {
             if !ftype.is_file() {
                 return Ok(None);
@@ -10603,6 +11275,7 @@ fn scan_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<Option<St
     Ok(Some(StageScan {
         entries,
         stash_indices,
+        commit_journal,
     }))
 }
 
@@ -10620,6 +11293,17 @@ fn reclaim_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<bool> 
     };
     #[cfg(test)]
     restore_commit_hook::hit(stage_dir, "reclaim_scanned", 0, stage_dir);
+    if scan.commit_journal {
+        // A journaled commit is replayed before anything is unlinked: the
+        // stage may hold the only copy of a member the commit had not yet
+        // installed, and deleting it would finish a crash as data loss
+        // (P2-6).
+        match replay_restore_commit_journal(stage_dir, &scan)? {
+            ReplayOutcome::NoCommit => {}
+            ReplayOutcome::Completed | ReplayOutcome::RolledBack => return Ok(true),
+            ReplayOutcome::Unfinished => return Ok(false),
+        }
+    }
     reclaim_scanned_stage(stage_dir, &scan)
 }
 
@@ -10723,7 +11407,46 @@ fn reclaim_scanned_stage(stage_dir: &std::path::Path, scan: &StageScan) -> std::
             undo_reserved_stash_links(&reserved, stage_dir);
             return Ok(false);
         }
-        if let Err(e) = std::fs::remove_file(&path) {
+        // The check above and the unlink cannot be one step on the path, so
+        // the entry is first renamed into a private quarantine name and the
+        // identity is re-checked on the moved inode (P2-5). A foreign entry
+        // swapped in between is renamed back, never deleted. The quarantine
+        // placeholder is created exclusively: an existing entry under that
+        // name is someone else's and is left alone.
+        #[cfg(test)]
+        restore_commit_hook::hit(stage_dir, "reclaim_before_quarantine", pos, &path);
+        let quarantine = stage_dir.join(format!(".reclaim-{}-{pos}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&quarantine)
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                undo_reserved_stash_links(&reserved, stage_dir);
+                return Ok(false);
+            }
+            Err(e) => {
+                undo_reserved_stash_links(&reserved, stage_dir);
+                return Err(e);
+            }
+        }
+        if let Err(e) = std::fs::rename(&path, &quarantine) {
+            let _ = std::fs::remove_file(&quarantine);
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Err(e);
+        }
+        let Ok(moved) = std::fs::symlink_metadata(&quarantine) else {
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Ok(false);
+        };
+        if moved.file_type() != entry.file_type || !same_stage_entry(&entry.meta, &moved) {
+            let _ = std::fs::rename(&quarantine, &path);
+            undo_reserved_stash_links(&reserved, stage_dir);
+            return Ok(false);
+        }
+        if let Err(e) = std::fs::remove_file(&quarantine) {
+            let _ = std::fs::rename(&quarantine, &path);
             undo_reserved_stash_links(&reserved, stage_dir);
             return Err(e);
         }
@@ -10848,18 +11571,22 @@ fn sweep_dead_stage_dirs(parent: &std::path::Path, prefix: &std::ffi::OsStr) {
 /// An unpredictable nonce for the staging directory name. An attacker who can
 /// write in the parent directory must not be able to pre-plant an entry for
 /// every name a restore might pick and durably block it (J-4).
-fn restore_stage_nonce() -> u64 {
+/// A nonce for a restore stage name. No entropy source is an error, never a
+/// clock^pid fallback: a predictable stage name is plantable (P3-2).
+fn restore_stage_nonce() -> std::io::Result<u64> {
+    restore_stage_nonce_with(|bytes| openssl::rand::rand_bytes(bytes).ok())
+}
+
+/// The policy, split from the RNG so the fail-closed leg is testable: a draw
+/// that produced nothing is an error, a successful one is the nonce.
+fn restore_stage_nonce_with(draw: impl FnOnce(&mut [u8]) -> Option<()>) -> std::io::Result<u64> {
     let mut bytes = [0u8; 8];
-    if openssl::rand::rand_bytes(&mut bytes).is_ok() {
-        return u64::from_le_bytes(bytes);
-    }
-    // No RNG available: fall back to clock + pid. The sweep above still
-    // reclaims leftovers, and an existing entry only costs another attempt.
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
-        ^ u64::from(std::process::id())
+    draw(&mut bytes).ok_or_else(|| {
+        std::io::Error::other(
+            "no entropy source for a restore stage name; refusing a predictable nonce",
+        )
+    })?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
 /// Create a fresh private staging directory for `target` in its parent.
@@ -10876,7 +11603,7 @@ fn create_restore_stage_dir(
     sweep_dead_stage_dirs(parent, prefix);
     for _ in 0..64 {
         let mut name = prefix.to_os_string();
-        name.push(format!("{pid}-{:016x}", restore_stage_nonce()));
+        name.push(format!("{pid}-{:016x}", restore_stage_nonce()?));
         let candidate = parent.join(name);
         #[cfg(unix)]
         let created = {
@@ -11277,10 +12004,12 @@ fn copy_snapshot_into_place(
     snapshot_dir: &std::path::Path,
     target: &std::path::Path,
 ) -> anyhow::Result<()> {
-    // Direct callers (tests, internal reuse) hold no verification report, so
-    // they read the checksum file if present and keep the same guarantee. The
-    // real restore path passes the map verification already accepted to
-    // `copy_snapshot_into_place_verified` instead of re-reading it (J-11).
+    // Test-only convenience over `copy_snapshot_into_place_verified`: it is
+    // the same production copy path, with the checksum map read from the
+    // snapshot instead of handed in by a verification report. The production
+    // Restore arm (`restore_snapshot_into`) calls the verified function
+    // directly with the map it already accepted (J-11); this wrapper exists so
+    // a test can drive that path without one.
     let checksums_path = snapshot_dir.join("checksums.json");
     let checksums = if checksums_path.exists() {
         let raw = std::fs::read_to_string(&checksums_path)?;
@@ -11444,8 +12173,23 @@ fn copy_snapshot_into_place_verified(
     // neither wedge the restore nor be written into (J-3, J-4, J-5).
     let stage_dir = create_restore_stage_dir(stage_parent, &stage_prefix, pid)?;
     // The marker is what makes a later reclaim possible: without it the
-    // directory is indistinguishable from a planted one.
-    if let Err(e) = std::fs::write(stage_dir.join(RESTORE_STAGE_MARKER), pid.to_string()) {
+    // directory is indistinguishable from a planted one. It is synced along
+    // with its directory, so a crash right after cannot leave a durable stage
+    // whose marker was lost (P3-3).
+    let marked = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let marker_path = stage_dir.join(RESTORE_STAGE_MARKER);
+        let mut marker = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker_path)?;
+        marker.write_all(pid.to_string().as_bytes())?;
+        marker.sync_all()?;
+        #[cfg(unix)]
+        std::fs::File::open(&stage_dir)?.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = marked {
         let _ = std::fs::remove_dir_all(&stage_dir);
         forget_live_stage(&stage_dir);
         return Err(e.into());
@@ -11465,8 +12209,21 @@ fn copy_snapshot_into_place_verified(
         // A dangling symlink is present, not absent: `exists()` follows the
         // link and would silently skip it, while `symlink_metadata` sees the
         // entry and lets the nofollow staging primitive reject it (J-14).
-        if index > 0 && from.symlink_metadata().is_err() {
-            continue;
+        // Only NotFound means absent (P3-5): an unreadable parent or an I/O
+        // error is reported, never skipped as if the member were gone.
+        if index > 0 {
+            match from.symlink_metadata() {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    forget_live_stage(&stage_dir);
+                    return Err(anyhow::anyhow!(
+                        "could not inspect {} before restore: {err}",
+                        from.display()
+                    ));
+                }
+            }
         }
         let stage = stage_dir.join(format!("member-{index}"));
         if let Err(e) = stage_snapshot_member(from, &stage) {
@@ -11542,8 +12299,20 @@ fn copy_snapshot_into_place_verified(
         let path = appended(target, suffix);
         // symlink_metadata, not exists: a dangling symlink companion is an
         // entry to move aside too, and rename moves the link, not its target.
-        if path.symlink_metadata().is_err() {
-            continue;
+        // Only NotFound means absent (P3-5): an unreadable parent is an error.
+        match path.symlink_metadata() {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                if !restore_stashed_companions(&stashed, &stage_dir) {
+                    eprintln!("{}", retained_stage_warning(&stage_dir));
+                }
+                return Err(anyhow::anyhow!(
+                    "could not inspect the existing {} before restore: {}",
+                    suffix,
+                    err
+                ));
+            }
         }
         let prev = stage_dir.join(format!("stash-{index}"));
         #[cfg(test)]
@@ -11580,7 +12349,42 @@ fn copy_snapshot_into_place_verified(
         }
     };
 
+    // The journal opens with the intended set size: a journal that does not
+    // account for every member can be undone but never rolled forward (P2-6).
+    if let Err(e) = append_restore_journal(&stage_dir, &format!("set {}", staged.len())) {
+        rollback(0);
+        return Err(anyhow::anyhow!(
+            "could not open the restore commit journal: {e}; rolling the restore back"
+        ));
+    }
     for (index, member) in staged.iter().enumerate() {
+        // Journal the member before its rename: a crash between renames is
+        // then completable by the next restore instead of leaving a mixed set
+        // with no record of what was intended (P2-6). The identity recorded is
+        // the hashed one, so replay can tell our staged inode from a foreign
+        // entry at either path.
+        let identity = member
+            .verified
+            .as_ref()
+            .map(|(_, meta)| JournalIdentity::of(meta));
+        if let Some(identity) = identity {
+            let Some(slot) = restore_journal_slot(target, &member.dest) else {
+                rollback(index);
+                return Err(anyhow::anyhow!(
+                    "the staged {} is not part of the restore set; rolling the restore back",
+                    member.dest.display()
+                ));
+            };
+            if let Err(e) = append_restore_journal(
+                &stage_dir,
+                &format!("m {index} {} {}", slot.code(), identity.encode()),
+            ) {
+                rollback(index);
+                return Err(anyhow::anyhow!(
+                    "could not journal the restore commit: {e}; rolling the restore back"
+                ));
+            }
+        }
         #[cfg(test)]
         restore_commit_hook::hit(stage_parent, "before_install", index, &member.dest);
         if let Err(e) = std::fs::rename(&member.stage, &member.dest) {
@@ -11617,6 +12421,16 @@ fn copy_snapshot_into_place_verified(
                 ));
             }
         }
+        // The rename landed and was verified: record it, so replay completes
+        // rather than re-checks this member (P2-6).
+        if identity.is_some() {
+            if let Err(e) = append_restore_journal(&stage_dir, &format!("i {index}")) {
+                rollback(index + 1);
+                return Err(anyhow::anyhow!(
+                    "could not record the installed restore member: {e}; rolling the restore back"
+                ));
+            }
+        }
         #[cfg(test)]
         restore_commit_hook::hit(stage_parent, "installed", index, &member.dest);
     }
@@ -11630,6 +12444,9 @@ fn copy_snapshot_into_place_verified(
         let sync = std::fs::File::open(stage_parent).and_then(|dir| dir.sync_all());
         if let Err(e) = sync {
             rollback(staged.len());
+            // The rollback renames are directory changes of their own: sync
+            // them too, or a crash can replay the failed commit (P3-1).
+            let _ = std::fs::File::open(stage_parent).and_then(|dir| dir.sync_all());
             return Err(anyhow::anyhow!(
                 "could not make the restored store durable: {e}"
             ));
@@ -11644,6 +12461,16 @@ fn copy_snapshot_into_place_verified(
     // The staging directory is empty once every member is renamed into place.
     let _ = std::fs::remove_dir_all(&stage_dir);
     forget_live_stage(&stage_dir);
+    // The Step C deletions and the stage removal are directory changes too:
+    // sync once more so a crash cannot replay discarded companions after a
+    // reported success (P3-1).
+    #[cfg(unix)]
+    if let Err(e) = std::fs::File::open(stage_parent).and_then(|dir| dir.sync_all()) {
+        tracing::warn!(
+            "could not sync {} after discarding restore stashes: {e}",
+            stage_parent.display()
+        );
+    }
     Ok(())
 }
 
@@ -11692,6 +12519,17 @@ async fn restore_snapshot_into(
     };
     #[cfg(test)]
     restore_test_barrier::hit(target, "locked");
+    // A crashed restore may have left a journaled commit beside this target.
+    // Recover it now, under the lock, before the existence refusal decides:
+    // a completed set is kept, a partial one is undone back to its exact
+    // pre-restore state (P2-6).
+    if let Some(name) = target.file_name() {
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        sweep_dead_stage_dirs(parent, &restore_stage_prefix(name));
+    }
     if target.exists() {
         return Err(anyhow::anyhow!(
             "{:?} already exists, and restoring into it would mean replacing what it holds. Restore into a new path instead: neurostrata-mcp restore <backup-dir> --into <new-db-path>",

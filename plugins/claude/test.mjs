@@ -31,7 +31,7 @@ import plugin, {
   SUBAGENT_CONTEXT_MARKER,
   buildSubagentContextHeader,
   injectSubagentPrompt,
-  wsProjectId
+  __workingSetTest
 } from './dist/index.js'
 
 function resetModuleState() {
@@ -1323,7 +1323,7 @@ test('UserPromptSubmit activates typed-edge neighbors before the model call', ()
     )
     parent.working_set = {
       version: 1,
-      project_id: wsProjectId(root),
+      project_id: __workingSetTest.projectId(root),
       namespace: 'gc-claude',
       session_id: 'ses-claude-gc',
       epoch: 0,
