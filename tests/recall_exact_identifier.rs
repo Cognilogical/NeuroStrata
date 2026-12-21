@@ -132,8 +132,15 @@ fn check_module_path_components(path: &Path) -> Result<(), String> {
     }
     let mut anchor_rel = None;
     for anchor in anchors {
+        let Ok(canonical_anchor) = std::fs::canonicalize(&anchor) else {
+            continue;
+        };
         if let Ok(rel) = path.strip_prefix(&anchor) {
-            anchor_rel = Some((anchor, rel.to_path_buf()));
+            anchor_rel = Some((canonical_anchor, rel.to_path_buf()));
+            break;
+        }
+        if let Ok(rel) = path.strip_prefix(&canonical_anchor) {
+            anchor_rel = Some((canonical_anchor, rel.to_path_buf()));
             break;
         }
     }
@@ -146,9 +153,33 @@ fn check_module_path_components(path: &Path) -> Result<(), String> {
                     path.display()
                 ));
             }
-            (PathBuf::new(), path.to_path_buf())
+            let current = std::env::current_dir()
+                .map_err(|e| format!("module path current directory is unreadable: {e}"))?;
+            let canonical_current = std::fs::canonicalize(&current).map_err(|e| {
+                format!(
+                    "module path anchor {} is unreadable: {e}",
+                    current.display()
+                )
+            })?;
+            (canonical_current, path.to_path_buf())
         }
     };
+    let mut anchor_cur = PathBuf::new();
+    for component in anchor.components() {
+        anchor_cur.push(component.as_os_str());
+        let meta = std::fs::symlink_metadata(&anchor_cur).map_err(|e| {
+            format!(
+                "module path anchor component {} is unreadable: {e}",
+                anchor_cur.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "module path anchor component is a symlink and will not be followed: {}",
+                anchor_cur.display()
+            ));
+        }
+    }
     let mut cur = anchor;
     for component in rel.components() {
         cur.push(component.as_os_str());
@@ -1639,9 +1670,6 @@ fn strip_cfg_test_range(
                     i = item_end;
                     continue;
                 }
-                for token in &tokens[chain_start..cursor] {
-                    out.push(token.clone());
-                }
                 i = cursor;
                 continue;
             }
@@ -2730,11 +2758,14 @@ fn attributed_cfg_test_preceding_attributes_do_not_leak_recall_guard_evidence() 
         .collect::<Vec<_>>()
         .join(" ");
     assert!(
-        text.contains("kept production doc")
-            && text.contains("allow")
-            && text.contains("dead_code")
-            && text.contains("KEPT"),
-        "non-test preceding attributes must remain production: {text}"
+        !text.contains("kept production doc")
+            && !text.contains("allow")
+            && !text.contains("dead_code"),
+        "non-test attributes must be stripped from production evidence: {text}"
+    );
+    assert!(
+        text.contains("KEPT"),
+        "attributed production item must remain in evidence: {text}"
     );
     check_raw_distance_semantic_contract(
         &[("ladybug.rs", positive.as_str())],
@@ -2754,17 +2785,173 @@ fn attributed_cfg_test_preceding_attributes_do_not_leak_recall_guard_evidence() 
         .collect::<Vec<_>>()
         .join(" ");
     assert!(
-        text.contains("kept mixed doc")
-            && text.contains("allow")
-            && text.contains("dead_code")
-            && text.contains("cfg"),
-        "non-test cfg mixed attribute chain must remain production: {text}"
+        !text.contains("kept mixed doc")
+            && !text.contains("allow")
+            && !text.contains("dead_code")
+            && !text.contains("cfg"),
+        "non-test mixed attribute chain must be stripped from production evidence: {text}"
+    );
+    assert!(
+        text.contains("KEPT_MIXED"),
+        "attributed production item must remain in evidence: {text}"
     );
     check_raw_distance_semantic_contract(
         &[("ladybug.rs", mixed_positive.as_str())],
         valid_traits_source(),
     )
     .expect("production lane with non-test cfg chain must remain evidence");
+}
+
+#[test]
+fn non_test_attribute_evidence_does_not_supply_recall_guard_evidence() {
+    let production_without_exact =
+        valid_lane_source().replace("AND m.content = '{}'", "AND m.content = 'other'");
+    let doc_equality = format!(
+        "{}\n{}\n",
+        production_without_exact, "#[doc = \"AND m.content = '{}'\"]\nconst DOC: &str = \"\";"
+    );
+    let tokens = lex_rust(&doc_equality).expect("doc equality fixture lexes");
+    let (code, _) = strip_cfg_test_modules(&tokens).expect("doc equality fixture strips");
+    let text = code
+        .iter()
+        .map(|tok| tok.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !text.contains("AND m.content = '{}'") && text.contains("DOC"),
+        "non-test doc attribute must not leak equality marker but item must remain: {text}"
+    );
+    let error = check_raw_distance_semantic_contract(
+        &[("ladybug.rs", doc_equality.as_str())],
+        valid_traits_source(),
+    )
+    .expect_err("attribute-only equality marker must not satisfy lane evidence");
+    assert!(
+        error.contains("exact-content dedup must match content by equality"),
+        "error should name equality: {error}"
+    );
+
+    let doc_like = format!(
+        "{}\n{}\n",
+        valid_lane_source(),
+        "#[doc = \"AND m.content LIKE '{}'\"]\nconst DOC: &str = \"\";"
+    );
+    let tokens = lex_rust(&doc_like).expect("doc like fixture lexes");
+    let (code, _) = strip_cfg_test_modules(&tokens).expect("doc like fixture strips");
+    let text = code
+        .iter()
+        .map(|tok| tok.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !text.contains("m.content LIKE") && text.contains("DOC"),
+        "non-test doc attribute LIKE marker must not leak: {text}"
+    );
+    check_raw_distance_semantic_contract(
+        &[("ladybug.rs", doc_like.as_str())],
+        valid_traits_source(),
+    )
+    .expect("attribute-only LIKE marker must not degrade the recall guard");
+
+    let without_order =
+        valid_lane_source().replace("const ORDER: &str = \"ORDER BY dist ASC, m.id ASC\";\n", "");
+    assert_ne!(without_order, valid_lane_source());
+    let doc_order = format!(
+        "{}\n{}\n",
+        without_order, "#[doc = \"ORDER BY dist ASC, m.id ASC\"]\nconst DOC: &str = \"\";"
+    );
+    let error = check_raw_distance_semantic_contract(
+        &[("ladybug.rs", doc_order.as_str())],
+        valid_traits_source(),
+    )
+    .expect_err("attribute-only ordering marker must not satisfy lane evidence");
+    assert!(
+        error.contains("ordered by raw distance"),
+        "error should name ordering: {error}"
+    );
+
+    let without_dist = valid_lane_source().replace(
+        "const DIST: &str = \"array_distance(m.embedding, {})\";\n",
+        "",
+    );
+    assert_ne!(without_dist, valid_lane_source());
+    let doc_dist = format!(
+        "{}\n{}\n",
+        without_dist, "#[doc = \"array_distance(m.embedding, {})\"]\nconst DOC: &str = \"\";"
+    );
+    let error = check_raw_distance_semantic_contract(
+        &[("ladybug.rs", doc_dist.as_str())],
+        valid_traits_source(),
+    )
+    .expect_err("attribute-only array_distance marker must not satisfy lane evidence");
+    assert!(
+        error.contains("array_distance"),
+        "error should name array_distance: {error}"
+    );
+
+    let without_decimal = valid_lane_source().replace("const DECIMAL: &str = \"0.0\";\n", "");
+    assert_ne!(without_decimal, valid_lane_source());
+    let doc_decimal = format!(
+        "{}\n{}\n",
+        without_decimal, "#[doc = \"0.0\"]\nconst DOC: &str = \"\";"
+    );
+    let error = check_raw_distance_semantic_contract(
+        &[("ladybug.rs", doc_decimal.as_str())],
+        valid_traits_source(),
+    )
+    .expect_err("attribute-only decimal marker must not satisfy lane evidence");
+    assert!(
+        error.contains("R16"),
+        "error should name R16 decimalization: {error}"
+    );
+
+    let trait_attr = "fn nearest_by_raw_distance();\nfn find_active_exact_content();\npub struct RawDistanceCandidate;\npub struct ExactContentCandidate;\n#[allow(RawDistanceQuery)]\nconst DOC: &str = \"\";\n";
+    let trait_tokens = lex_rust(trait_attr).expect("trait attr fixture lexes");
+    let (trait_code, _) = strip_cfg_test_modules(&trait_tokens).expect("trait attr fixture strips");
+    let trait_text = trait_code
+        .iter()
+        .map(|tok| tok.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !trait_text.contains("RawDistanceQuery") && trait_text.contains("DOC"),
+        "non-test attribute trait name must not leak but item must remain: {trait_text}"
+    );
+    let error =
+        check_raw_distance_semantic_contract(&[("ladybug.rs", valid_lane_source())], trait_attr)
+            .expect_err("attribute-only trait name must not satisfy trait declarations");
+    assert!(
+        error.contains("RawDistanceQuery"),
+        "error should name RawDistanceQuery: {error}"
+    );
+
+    let positive = format!(
+        "{}\n{}\n",
+        without_order,
+        "#[doc = \"kept production attr\"]\n#[allow(dead_code)]\nconst KEPT: &str = \"ORDER BY dist ASC, m.id ASC\";"
+    );
+    let tokens = lex_rust(&positive).expect("positive attribute fixture lexes");
+    let (code, _) = strip_cfg_test_modules(&tokens).expect("positive attribute fixture strips");
+    let text = code
+        .iter()
+        .map(|tok| tok.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !text.contains("kept production attr")
+            && !text.contains("allow")
+            && !text.contains("dead_code"),
+        "non-test attributes must be stripped from production evidence: {text}"
+    );
+    assert!(
+        text.contains("KEPT") && text.contains("ORDER BY dist ASC, m.id ASC"),
+        "attributed production item body must remain evidence: {text}"
+    );
+    check_raw_distance_semantic_contract(
+        &[("ladybug.rs", positive.as_str())],
+        valid_traits_source(),
+    )
+    .expect("attributed production item body must satisfy the recall contract");
 }
 
 #[test]
@@ -3051,6 +3238,45 @@ fn symlinked_module_paths_are_rejected_by_recall_reader() {
         error.to_ascii_lowercase().contains("unanchor")
             || error.to_ascii_lowercase().contains("symlink"),
         "error must name unanchored or symlink rejection: {error}"
+    );
+
+    let valid_tree = write_temp_tree(
+        "recall-valid-anchor",
+        &[("ladybug.rs", "pub struct LadybugStore;\n")],
+    );
+    check_module_path_components(&valid_tree.join("ladybug.rs"))
+        .expect("canonicalized temp anchor path must pass");
+    let _ = std::fs::remove_dir_all(&valid_tree);
+
+    let metadata_tree = write_temp_tree(
+        "recall-missing-meta",
+        &[("ladybug.rs", "pub struct LadybugStore;\n")],
+    );
+    let error = check_module_path_components(&metadata_tree.join("missing.rs"))
+        .expect_err("missing path component metadata must fail closed");
+    let _ = std::fs::remove_dir_all(&metadata_tree);
+    assert!(
+        error.to_ascii_lowercase().contains("unreadable"),
+        "error must name metadata failure: {error}"
+    );
+
+    let symlink_anchor_tree = write_temp_tree("recall-symlink-anchor", &[("placeholder.txt", "")]);
+    let symlink_anchor_target = write_temp_tree(
+        "recall-symlink-anchor-target",
+        &[("ladybug.rs", "pub struct LadybugStore;\n")],
+    );
+    symlink(
+        &symlink_anchor_target,
+        symlink_anchor_tree.join("linked_anchor"),
+    )
+    .expect("symlinked anchor fixture");
+    let error = check_module_path_components(&symlink_anchor_tree.join("linked_anchor/ladybug.rs"))
+        .expect_err("symlinked anchor directory must fail closed");
+    let _ = std::fs::remove_dir_all(&symlink_anchor_tree);
+    let _ = std::fs::remove_dir_all(&symlink_anchor_target);
+    assert!(
+        error.contains("symlink"),
+        "error must name the symlinked anchor directory: {error}"
     );
 }
 

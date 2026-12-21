@@ -41441,8 +41441,15 @@ eurostrata\src\daemon.rs",
         }
         let mut anchor_rel = None;
         for anchor in anchors {
+            let Ok(canonical_anchor) = std::fs::canonicalize(&anchor) else {
+                continue;
+            };
             if let Ok(rel) = path.strip_prefix(&anchor) {
-                anchor_rel = Some((anchor, rel.to_path_buf()));
+                anchor_rel = Some((canonical_anchor, rel.to_path_buf()));
+                break;
+            }
+            if let Ok(rel) = path.strip_prefix(&canonical_anchor) {
+                anchor_rel = Some((canonical_anchor, rel.to_path_buf()));
                 break;
             }
         }
@@ -41455,9 +41462,33 @@ eurostrata\src\daemon.rs",
                         path.display()
                     ));
                 }
-                (std::path::PathBuf::new(), path.to_path_buf())
+                let current = std::env::current_dir()
+                    .map_err(|e| format!("module path current directory is unreadable: {e}"))?;
+                let canonical_current = std::fs::canonicalize(&current).map_err(|e| {
+                    format!(
+                        "module path anchor {} is unreadable: {e}",
+                        current.display()
+                    )
+                })?;
+                (canonical_current, path.to_path_buf())
             }
         };
+        let mut anchor_cur = std::path::PathBuf::new();
+        for component in anchor.components() {
+            anchor_cur.push(component.as_os_str());
+            let meta = std::fs::symlink_metadata(&anchor_cur).map_err(|e| {
+                format!(
+                    "module path anchor component {} is unreadable: {e}",
+                    anchor_cur.display()
+                )
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "module path anchor component is a symlink and will not be followed: {}",
+                    anchor_cur.display()
+                ));
+            }
+        }
         let mut cur = anchor;
         for component in rel.components() {
             cur.push(component.as_os_str());
@@ -43085,7 +43116,6 @@ eurostrata\src\daemon.rs",
                         i = item_end;
                         continue;
                     }
-                    out.extend_from_slice(&bytes[chain_start..cursor]);
                     i = cursor;
                     continue;
                 }
@@ -44900,7 +44930,8 @@ eurostrata\src\daemon.rs",
                             && !text.contains("FAKE")
                             && !text.contains("allow")
                             && !text.contains("cfg_attr")
-                            && !text.contains("not ( test )"),
+                            && !text.contains("not(test)")
+                            && !text.contains("#[cfg"),
                         "{label}: preceding or mixed attributes leaked: {text}"
                     );
                     let error = check_for_testing_uses_small_max_db_size(&text)
@@ -44955,7 +44986,8 @@ eurostrata\src\daemon.rs",
                             && !text.contains("dead_code")
                             && !text.contains("allow")
                             && !text.contains("cfg_attr")
-                            && !text.contains("not ( test )"),
+                            && !text.contains("not(test)")
+                            && !text.contains("#[cfg"),
                         "{label}: preceding or mixed attributes leaked: {text}"
                     );
                     let error = check_wal_recovery_source_contract(&text)
@@ -44981,11 +45013,14 @@ eurostrata\src\daemon.rs",
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            text.contains("kept production attr")
-                && text.contains("allow")
-                && text.contains("dead_code")
-                && text.contains("for_testing"),
-            "non-test preceding attributes must remain production: {text}"
+            !text.contains("kept production attr")
+                && !text.contains("allow")
+                && !text.contains("dead_code"),
+            "non-test attributes must be stripped from production evidence: {text}"
+        );
+        assert!(
+            text.contains("for_testing") && text.contains("max_db_size(max_db_size)"),
+            "attributed production item body must remain evidence: {text}"
         );
         check_for_testing_uses_small_max_db_size(&text)
             .expect("production for_testing with non-test attributes must pass");
@@ -45000,12 +45035,15 @@ eurostrata\src\daemon.rs",
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            text.contains("kept mixed attr")
-                && text.contains("allow")
-                && text.contains("dead_code")
-                && text.contains("cfg")
-                && text.contains("for_testing"),
-            "non-test cfg mixed attribute chain must remain production: {text}"
+            !text.contains("kept mixed attr")
+                && !text.contains("allow")
+                && !text.contains("dead_code")
+                && !text.contains("#["),
+            "non-test mixed attribute chain must be stripped from production evidence: {text}"
+        );
+        assert!(
+            text.contains("for_testing") && text.contains("max_db_size(max_db_size)"),
+            "attributed production item body must remain evidence: {text}"
         );
         check_for_testing_uses_small_max_db_size(&text)
             .expect("production for_testing with non-test cfg chain must pass");
@@ -45022,14 +45060,153 @@ eurostrata\src\daemon.rs",
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            text.contains("kept wal attr")
-                && text.contains("allow")
-                && text.contains("dead_code")
-                && text.contains("open_in_mode"),
-            "non-test WAL attributes must remain production: {text}"
+            !text.contains("kept wal attr")
+                && !text.contains("allow")
+                && !text.contains("dead_code"),
+            "non-test WAL attributes must be stripped from production evidence: {text}"
+        );
+        assert!(
+            text.contains("open_in_mode"),
+            "attributed WAL production item body must remain evidence: {text}"
         );
         check_wal_recovery_source_contract(&text)
             .expect("production WAL with non-test attributes must pass");
+    }
+
+    #[test]
+    fn non_test_attribute_evidence_does_not_supply_inline_guard_evidence() {
+        let custom_for_testing = "pub fn for_testing() {\n    #[allow(.max_db_size(max_db_size), .buffer_pool_size(buffer_pool_size))]\n    const DOC: i32 = 0;\n    Self::with_system_config();\n}\n";
+        let production = production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            custom_for_testing.to_string(),
+        )])
+        .expect("non-test attribute fixture should strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains(".max_db_size(max_db_size)")
+                && !text.contains(".buffer_pool_size(buffer_pool_size)")
+                && !text.contains("allow")
+                && text.contains("DOC"),
+            "non-test attribute tokens must not leak but item must remain: {text}"
+        );
+        let error = check_for_testing_uses_small_max_db_size(&text)
+            .expect_err("attribute-only overrides must not satisfy for_testing guard");
+        assert!(
+            error.contains("max_db_size"),
+            "error must name max_db_size: {error}"
+        );
+
+        let doc_for_testing = "pub fn for_testing() {\n    #[doc = \"SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size)\"]\n    const DOC: i32 = 0;\n    Self::with_system_config();\n}\n";
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), doc_for_testing.to_string())])
+                .expect("non-test doc attribute fixture should strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("max_db_size(max_db_size)")
+                && !text.contains("buffer_pool_size(buffer_pool_size)")
+                && text.contains("DOC"),
+            "non-test doc attribute needles must not leak but item must remain: {text}"
+        );
+        let error = check_for_testing_uses_small_max_db_size(&text)
+            .expect_err("attribute-only doc needles must not satisfy for_testing guard");
+        assert!(
+            error.contains("max_db_size"),
+            "error must name max_db_size: {error}"
+        );
+
+        let valid_wal = wal_recovery_source_fixture();
+        for (label, replacement) in [
+            (
+                "custom WAL attribute",
+                "#[allow(Database::new)]\n    const DOC: i32 = 0;\n    Ok(missing_open(request)?)",
+            ),
+            (
+                "doc WAL attribute",
+                "#[doc = \"Database::new\"]\n    const DOC: i32 = 0;\n    Ok(missing_open(request)?)",
+            ),
+        ] {
+            let attributed_wal = valid_wal.replace(
+                "Ok(Database::new(request.local_path, config)?)",
+                replacement,
+            );
+            assert_ne!(attributed_wal, valid_wal);
+            let production =
+                production_ladybug_sources(&[("ladybug.rs".to_string(), attributed_wal)])
+                    .unwrap_or_else(|error| panic!("{label}: fixture should strip: {error}"));
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("Database::new")
+                    && !text.contains("allow")
+                    && text.contains("DOC"),
+                "{label}: non-test attribute tokens must not leak but item must remain: {text}"
+            );
+            let error = check_wal_recovery_source_contract(&text)
+                .expect_err("attribute-only WAL opens must not satisfy WAL guard");
+            assert!(
+                error.contains("every production open") && error.contains("inside open_in_mode"),
+                "{label}: error must name shared-opener invariant: {error}"
+            );
+        }
+
+        let positive_for_testing = "#[doc = \"kept production attr\"]\n#[allow(dead_code)]\npub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
+        let production = production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            positive_for_testing.to_string(),
+        )])
+        .expect("positive attributed production fixture should strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("kept production attr")
+                && !text.contains("allow")
+                && !text.contains("dead_code"),
+            "non-test attributes must be stripped from production evidence: {text}"
+        );
+        assert!(
+            text.contains("for_testing") && text.contains("max_db_size(max_db_size)"),
+            "attributed production item body must remain evidence: {text}"
+        );
+        check_for_testing_uses_small_max_db_size(&text)
+            .expect("attributed production for_testing item body must pass");
+
+        let wal_positive = format!(
+            "#[doc = \"kept wal attr\"]\n#[allow(dead_code)]\n{}",
+            valid_wal
+        );
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), wal_positive)])
+            .expect("positive attributed WAL fixture should strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("kept wal attr")
+                && !text.contains("allow")
+                && !text.contains("dead_code"),
+            "non-test WAL attributes must be stripped from production evidence: {text}"
+        );
+        assert!(
+            text.contains("open_in_mode"),
+            "attributed WAL production item body must remain evidence: {text}"
+        );
+        check_wal_recovery_source_contract(&text)
+            .expect("attributed production WAL item body must pass");
     }
 
     #[test]
@@ -45611,6 +45788,47 @@ eurostrata\src\daemon.rs",
             error.to_ascii_lowercase().contains("unanchor")
                 || error.to_ascii_lowercase().contains("symlink"),
             "error must name unanchored or symlink rejection: {error}"
+        );
+
+        let valid_tree = write_temp_ladybug_tree(
+            "reader-valid-anchor",
+            &[("ladybug.rs", "pub struct LadybugStore;\n")],
+        );
+        check_module_path_components(&valid_tree.join("ladybug.rs"))
+            .expect("canonicalized temp anchor path must pass");
+        let _ = std::fs::remove_dir_all(&valid_tree);
+
+        let metadata_tree = write_temp_ladybug_tree(
+            "reader-missing-meta",
+            &[("ladybug.rs", "pub struct LadybugStore;\n")],
+        );
+        let error = check_module_path_components(&metadata_tree.join("missing.rs"))
+            .expect_err("missing path component metadata must fail closed");
+        let _ = std::fs::remove_dir_all(&metadata_tree);
+        assert!(
+            error.to_ascii_lowercase().contains("unreadable"),
+            "error must name metadata failure: {error}"
+        );
+
+        let symlink_anchor_tree =
+            write_temp_ladybug_tree("reader-symlink-anchor", &[("placeholder.txt", "")]);
+        let symlink_anchor_target = write_temp_ladybug_tree(
+            "reader-symlink-anchor-target",
+            &[("ladybug.rs", "pub struct LadybugStore;\n")],
+        );
+        symlink(
+            &symlink_anchor_target,
+            symlink_anchor_tree.join("linked_anchor"),
+        )
+        .expect("symlinked anchor fixture");
+        let error =
+            check_module_path_components(&symlink_anchor_tree.join("linked_anchor/ladybug.rs"))
+                .expect_err("symlinked anchor directory must fail closed");
+        let _ = std::fs::remove_dir_all(&symlink_anchor_tree);
+        let _ = std::fs::remove_dir_all(&symlink_anchor_target);
+        assert!(
+            error.contains("symlink"),
+            "error must name the symlinked anchor directory: {error}"
         );
     }
 

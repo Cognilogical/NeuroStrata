@@ -243,8 +243,15 @@ fn check_module_path_components(path: &Path) -> Result<(), String> {
     }
     let mut anchor_rel = None;
     for anchor in anchors {
+        let Ok(canonical_anchor) = std::fs::canonicalize(&anchor) else {
+            continue;
+        };
         if let Ok(rel) = path.strip_prefix(&anchor) {
-            anchor_rel = Some((anchor, rel.to_path_buf()));
+            anchor_rel = Some((canonical_anchor, rel.to_path_buf()));
+            break;
+        }
+        if let Ok(rel) = path.strip_prefix(&canonical_anchor) {
+            anchor_rel = Some((canonical_anchor, rel.to_path_buf()));
             break;
         }
     }
@@ -257,9 +264,33 @@ fn check_module_path_components(path: &Path) -> Result<(), String> {
                     path.display()
                 ));
             }
-            (PathBuf::new(), path.to_path_buf())
+            let current = std::env::current_dir()
+                .map_err(|e| format!("module path current directory is unreadable: {e}"))?;
+            let canonical_current = std::fs::canonicalize(&current).map_err(|e| {
+                format!(
+                    "module path anchor {} is unreadable: {e}",
+                    current.display()
+                )
+            })?;
+            (canonical_current, path.to_path_buf())
         }
     };
+    let mut anchor_cur = PathBuf::new();
+    for component in anchor.components() {
+        anchor_cur.push(component.as_os_str());
+        let meta = std::fs::symlink_metadata(&anchor_cur).map_err(|e| {
+            format!(
+                "module path anchor component {} is unreadable: {e}",
+                anchor_cur.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "module path anchor component is a symlink and will not be followed: {}",
+                anchor_cur.display()
+            ));
+        }
+    }
     let mut cur = anchor;
     for component in rel.components() {
         cur.push(component.as_os_str());
@@ -1776,9 +1807,6 @@ fn strip_cfg_test_range(
                     i = item_end;
                     continue;
                 }
-                for token in &tokens[chain_start..cursor] {
-                    out.push(token.clone());
-                }
                 i = cursor;
                 continue;
             }
@@ -2699,11 +2727,16 @@ fn attributed_cfg_test_preceding_attributes_do_not_leak_raw_guard_evidence() {
         .collect::<Vec<_>>()
         .join(" ");
     assert!(
-        text.contains("kept production attr")
-            && text.contains("allow")
-            && text.contains("dead_code")
-            && text.contains("impl VectorStore"),
-        "non-test preceding attributes must remain production: {text}"
+        !text.contains("kept production attr")
+            && !text.contains("allow")
+            && !text.contains("dead_code"),
+        "non-test attributes must be stripped from production evidence: {text}"
+    );
+    assert!(
+        text.contains("impl VectorStore")
+            && text.contains("nearest_by_raw_distance")
+            && text.contains("find_active_exact_content"),
+        "attributed production item body must remain evidence: {text}"
     );
     check_contract_overrides(&[("ladybug.rs", positive)])
         .expect("production impl with non-test attributes must remain evidence");
@@ -2717,14 +2750,94 @@ fn attributed_cfg_test_preceding_attributes_do_not_leak_raw_guard_evidence() {
         .collect::<Vec<_>>()
         .join(" ");
     assert!(
-        text.contains("kept mixed attr")
-            && text.contains("allow")
-            && text.contains("dead_code")
-            && text.contains("cfg"),
-        "non-test cfg mixed attribute chain must remain production: {text}"
+        !text.contains("kept mixed attr")
+            && !text.contains("allow")
+            && !text.contains("dead_code")
+            && !text.contains("cfg"),
+        "non-test mixed attribute chain must be stripped from production evidence: {text}"
+    );
+    assert!(
+        text.contains("impl VectorStore")
+            && text.contains("nearest_by_raw_distance")
+            && text.contains("find_active_exact_content"),
+        "attributed production item body must remain evidence: {text}"
     );
     check_contract_overrides(&[("ladybug.rs", mixed_positive)])
         .expect("production impl with non-test cfg chain must remain evidence");
+}
+
+#[test]
+fn non_test_attribute_evidence_does_not_supply_raw_guard_evidence() {
+    for (label, attr, watch) in [
+        (
+            "allow fn tokens",
+            "#[allow(fn nearest_by_raw_distance, fn find_active_exact_content)]\nconst DOC: &str = \"\";\n",
+            ["nearest_by_raw_distance", "find_active_exact_content"],
+        ),
+        (
+            "doc impl literal",
+            "#[doc = \"impl VectorStore for LadybugStore\"]\nconst DOC: &str = \"\";\n",
+            ["impl VectorStore", "LadybugStore"],
+        ),
+        (
+            "custom attr impl tokens",
+            "#[allow(impl VectorStore for LadybugStore { async fn nearest_by_raw_distance(&self) {} async fn find_active_exact_content(&self) {} })]\nconst DOC: &str = \"\";\n",
+            ["impl VectorStore", "nearest_by_raw_distance"],
+        ),
+    ] {
+        let source = format!("pub struct RawDistanceQuery;\npub struct RawDistanceCandidate;\npub struct ExactContentCandidate;\n{attr}");
+        let tokens = lex_rust(&source).unwrap_or_else(|error| panic!("{label}: must lex: {error}"));
+        let (code, _) = strip_cfg_test_modules(&tokens)
+            .unwrap_or_else(|error| panic!("{label}: must strip: {error}"));
+        let text = code
+            .iter()
+            .map(|tok| tok.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        for needle in watch {
+            assert!(
+                !text.contains(needle),
+                "{label}: non-test attribute token {needle:?} leaked into production evidence: {text}"
+            );
+        }
+        assert!(
+            text.contains("DOC"),
+            "{label}: attributed production item must remain in evidence: {text}"
+        );
+        let trait_error = check_trait_declarations(&source).expect_err("attribute-only tokens must not declare traits");
+        assert!(
+            trait_error.contains("nearest_by_raw_distance")
+                || trait_error.contains("find_active_exact_content"),
+            "{label}: error must name missing trait declaration: {trait_error}"
+        );
+        let impl_error = check_contract_overrides(&[("ladybug.rs", source.as_str())])
+            .expect_err("attribute-only tokens must not supply impl evidence");
+        assert!(
+            impl_error.contains("impl VectorStore for LadybugStore"),
+            "{label}: error must say production impl missing: {impl_error}"
+        );
+    }
+
+    let positive_trait = "pub struct RawDistanceQuery;\npub struct RawDistanceCandidate;\npub struct ExactContentCandidate;\n#[allow(dead_code)]\npub fn nearest_by_raw_distance() {}\n#[doc = \"kept production attr\"]\npub fn find_active_exact_content() {}\n";
+    let tokens = lex_rust(positive_trait).expect("positive trait fixture lexes");
+    let (code, _) = strip_cfg_test_modules(&tokens).expect("positive trait fixture strips");
+    let text = code
+        .iter()
+        .map(|tok| tok.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !text.contains("kept production attr")
+            && !text.contains("allow")
+            && !text.contains("dead_code"),
+        "non-test attributes must be stripped from production evidence: {text}"
+    );
+    assert!(
+        text.contains("nearest_by_raw_distance") && text.contains("find_active_exact_content"),
+        "attributed production trait item body must remain evidence: {text}"
+    );
+    check_trait_declarations(positive_trait)
+        .expect("attributed production trait items must satisfy declarations");
 }
 
 #[test]
@@ -2968,6 +3081,45 @@ fn symlinked_module_paths_are_rejected() {
         error.to_ascii_lowercase().contains("unanchor")
             || error.to_ascii_lowercase().contains("symlink"),
         "error must name unanchored or symlink rejection: {error}"
+    );
+
+    let valid_tree = write_temp_tree(
+        "raw-valid-anchor",
+        &[("ladybug.rs", "pub struct LadybugStore;\n")],
+    );
+    check_module_path_components(&valid_tree.join("ladybug.rs"))
+        .expect("canonicalized temp anchor path must pass");
+    let _ = std::fs::remove_dir_all(&valid_tree);
+
+    let metadata_tree = write_temp_tree(
+        "raw-missing-meta",
+        &[("ladybug.rs", "pub struct LadybugStore;\n")],
+    );
+    let error = check_module_path_components(&metadata_tree.join("missing.rs"))
+        .expect_err("missing path component metadata must fail closed");
+    let _ = std::fs::remove_dir_all(&metadata_tree);
+    assert!(
+        error.to_ascii_lowercase().contains("unreadable"),
+        "error must name metadata failure: {error}"
+    );
+
+    let symlink_anchor_tree = write_temp_tree("raw-symlink-anchor", &[("placeholder.txt", "")]);
+    let symlink_anchor_target = write_temp_tree(
+        "raw-symlink-anchor-target",
+        &[("ladybug.rs", "pub struct LadybugStore;\n")],
+    );
+    symlink(
+        &symlink_anchor_target,
+        symlink_anchor_tree.join("linked_anchor"),
+    )
+    .expect("symlinked anchor fixture");
+    let error = check_module_path_components(&symlink_anchor_tree.join("linked_anchor/ladybug.rs"))
+        .expect_err("symlinked anchor directory must fail closed");
+    let _ = std::fs::remove_dir_all(&symlink_anchor_tree);
+    let _ = std::fs::remove_dir_all(&symlink_anchor_target);
+    assert!(
+        error.contains("symlink"),
+        "error must name the symlinked anchor directory: {error}"
     );
 }
 

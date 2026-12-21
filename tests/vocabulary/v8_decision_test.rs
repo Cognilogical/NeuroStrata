@@ -16,8 +16,15 @@ fn check_module_path_components(path: &Path) -> Result<(), String> {
     }
     let mut anchor_rel = None;
     for anchor in anchors {
+        let Ok(canonical_anchor) = fs::canonicalize(&anchor) else {
+            continue;
+        };
         if let Ok(rel) = path.strip_prefix(&anchor) {
-            anchor_rel = Some((anchor, rel.to_path_buf()));
+            anchor_rel = Some((canonical_anchor, rel.to_path_buf()));
+            break;
+        }
+        if let Ok(rel) = path.strip_prefix(&canonical_anchor) {
+            anchor_rel = Some((canonical_anchor, rel.to_path_buf()));
             break;
         }
     }
@@ -30,9 +37,33 @@ fn check_module_path_components(path: &Path) -> Result<(), String> {
                     path.display()
                 ));
             }
-            (PathBuf::new(), path.to_path_buf())
+            let current = std::env::current_dir()
+                .map_err(|e| format!("module path current directory is unreadable: {e}"))?;
+            let canonical_current = fs::canonicalize(&current).map_err(|e| {
+                format!(
+                    "module path anchor {} is unreadable: {e}",
+                    current.display()
+                )
+            })?;
+            (canonical_current, path.to_path_buf())
         }
     };
+    let mut anchor_cur = PathBuf::new();
+    for component in anchor.components() {
+        anchor_cur.push(component.as_os_str());
+        let meta = fs::symlink_metadata(&anchor_cur).map_err(|e| {
+            format!(
+                "module path anchor component {} is unreadable: {e}",
+                anchor_cur.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "module path anchor component is a symlink and will not be followed: {}",
+                anchor_cur.display()
+            ));
+        }
+    }
     let mut cur = anchor;
     for component in rel.components() {
         cur.push(component.as_os_str());
@@ -497,5 +528,44 @@ fn symlinked_module_paths_are_rejected_by_vocabulary_reader() {
         error.to_ascii_lowercase().contains("unanchor")
             || error.to_ascii_lowercase().contains("symlink"),
         "error must name unanchored or symlink rejection: {error}"
+    );
+
+    let valid_tree = write_temp_tree(
+        "v8-valid-anchor",
+        &[("ladybug.rs", "pub struct LadybugStore;\n")],
+    );
+    check_module_path_components(&valid_tree.join("ladybug.rs"))
+        .expect("canonicalized temp anchor path must pass");
+    let _ = fs::remove_dir_all(&valid_tree);
+
+    let metadata_tree = write_temp_tree(
+        "v8-missing-meta",
+        &[("ladybug.rs", "pub struct LadybugStore;\n")],
+    );
+    let error = check_module_path_components(&metadata_tree.join("missing.rs"))
+        .expect_err("missing path component metadata must fail closed");
+    let _ = fs::remove_dir_all(&metadata_tree);
+    assert!(
+        error.to_ascii_lowercase().contains("unreadable"),
+        "error must name metadata failure: {error}"
+    );
+
+    let symlink_anchor_tree = write_temp_tree("v8-symlink-anchor", &[("placeholder.txt", "")]);
+    let symlink_anchor_target = write_temp_tree(
+        "v8-symlink-anchor-target",
+        &[("ladybug.rs", "pub struct LadybugStore;\n")],
+    );
+    symlink(
+        &symlink_anchor_target,
+        symlink_anchor_tree.join("linked_anchor"),
+    )
+    .expect("symlinked anchor fixture");
+    let error = check_module_path_components(&symlink_anchor_tree.join("linked_anchor/ladybug.rs"))
+        .expect_err("symlinked anchor directory must fail closed");
+    let _ = fs::remove_dir_all(&symlink_anchor_tree);
+    let _ = fs::remove_dir_all(&symlink_anchor_target);
+    assert!(
+        error.contains("symlink"),
+        "error must name the symlinked anchor directory: {error}"
     );
 }
