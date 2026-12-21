@@ -613,6 +613,36 @@ test('working-set GC postToolUse normalizes camelCase and leaves the result whol
   }
 })
 
+test('working-set GC postToolUse parses JSON-string toolArgs (#830)', () => {
+  const root = canonicalTempDir('ns-github-ws-json-')
+  try {
+    writeGithubWorkingSetParent(root)
+    const { reply } = runGithubReply(
+      {
+        sessionId: 'ses-github-gc',
+        toolCallId: 'tool-github-json',
+        toolName: 'read',
+        toolArgs: JSON.stringify({ path: 'src/json-args.ts' }),
+        toolResult: { resultType: 'success', textResultForLlm: 'ok' }
+      },
+      'postToolUse',
+      root
+    )
+    assert.deepEqual(Object.keys(reply), ['additionalContext'])
+    const state = JSON.parse(
+      readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+    ).working_set
+    const nodes = [...(state.roots ?? []), ...(state.young_gen ?? [])]
+    // The parsed path reaches the cycle: a raw string would be discarded.
+    assert.ok(
+      nodes.some((node) => String(node.path ?? '').endsWith('src/json-args.ts'))
+    )
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('Golden Rules go out once per session start, not on every tool call', () => {
   const root = canonicalTempDir('ns-github-gr-once-')
   try {
@@ -750,18 +780,55 @@ test('preToolUse keeps JSON-string tool arguments and sends only changed input (
       }
     }
     // Nothing stamped or scoped: the host's input is unchanged, so no
-    // modifiedArgs replaces it.
-    const unchanged = runGithubReply(
+    // modifiedArgs replaces it, whatever form it arrived in.
+    for (const form of ['string', 'object']) {
+      const toolArgs =
+        form === 'string'
+          ? JSON.stringify({ path: 'src/a.ts' })
+          : { path: 'src/a.ts' }
+      const unchanged = runGithubReply(
+        { sessionId: 'ses-github-gc', toolName: 'read', toolArgs },
+        'preToolUse',
+        root
+      ).reply
+      assert.equal(unchanged.permissionDecision, 'allow', form)
+      assert.equal(unchanged.modifiedArgs, undefined, form)
+    }
+    // The capital PreToolUse path keeps its Claude-shaped reply: JSON-string
+    // args are parsed and stamped, and an unchanged input leaves updatedInput
+    // out.
+    const capitalArgs = {
+      operation: 'apply',
+      action_type: 'deploy',
+      parameters: { env: 'prod' }
+    }
+    const capital = runGithubReply(
       {
+        hook_event_name: 'PreToolUse',
         sessionId: 'ses-github-gc',
-        toolName: 'read',
-        toolArgs: { path: 'src/a.ts' }
+        toolName: 'neurostrata_action',
+        toolArgs: JSON.stringify(capitalArgs)
       },
-      'preToolUse',
+      'PreToolUse',
       root
     ).reply
-    assert.equal(unchanged.permissionDecision, 'allow')
-    assert.equal(unchanged.modifiedArgs, undefined)
+    assert.equal(capital.hookSpecificOutput.permissionDecision, 'allow')
+    assert.deepEqual(capital.hookSpecificOutput.updatedInput, {
+      ...capitalArgs,
+      session_id: 'ses-github-gc'
+    })
+    const capitalRead = runGithubReply(
+      {
+        hook_event_name: 'PreToolUse',
+        sessionId: 'ses-github-gc',
+        toolName: 'read',
+        toolArgs: JSON.stringify({ path: 'src/b.ts' })
+      },
+      'PreToolUse',
+      root
+    ).reply
+    assert.equal(capitalRead.hookSpecificOutput.permissionDecision, 'allow')
+    assert.equal(capitalRead.hookSpecificOutput.updatedInput, undefined)
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
