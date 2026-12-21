@@ -43812,6 +43812,12 @@ exit 0
         list_failure_message: String,
         /// Hide this id from otherwise-successful list results.
         hide_from_list: Option<String>,
+        /// Hide every row carrying `extracted_from` from the Nth list call
+        /// after the commit (1 = the post-commit refresh, 2 = the post-emit
+        /// one): the batch committed rows the listing has not caught up with.
+        hide_extracted_on_call: Option<usize>,
+        /// Fail every delete, to reach the outbox row's retained-on-error leg.
+        fail_delete: std::sync::atomic::AtomicBool,
         fail_list: bool,
         /// Fail the bounded task-row lookup instead (F0342): the related-rulings
         /// stage no longer reads the full list, so its error path is injected here.
@@ -43837,6 +43843,8 @@ exit 0
                 list_calls_after_commit: std::sync::atomic::AtomicUsize::new(0),
                 list_failure_message: "injected list failure".to_string(),
                 hide_from_list: None,
+                hide_extracted_on_call: None,
+                fail_delete: std::sync::atomic::AtomicBool::new(false),
                 fail_list: false,
                 fail_task_rows: false,
                 fail_get_id: None,
@@ -43886,6 +43894,9 @@ exit 0
                 .await
         }
         async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("injected delete failure");
+            }
             self.inner.delete(namespace, id).await
         }
         async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
@@ -43906,21 +43917,23 @@ exit 0
             let after_commit = self
                 .count_lists_after_commit
                 .load(std::sync::atomic::Ordering::SeqCst);
-            if let Some(nth) = self.fail_list_on_call_after_commit {
-                if after_commit {
-                    let call = self
-                        .list_calls_after_commit
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                        + 1;
-                    if call == nth {
-                        anyhow::bail!("{}", self.list_failure_message);
-                    }
+            let call = after_commit.then(|| {
+                self.list_calls_after_commit
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1
+            });
+            if let (Some(nth), Some(call)) = (self.fail_list_on_call_after_commit, call) {
+                if nth == call {
+                    anyhow::bail!("{}", self.list_failure_message);
                 }
             }
             let mut rows = self.inner.list(namespace, user_id, memory_type).await?;
             if after_commit {
                 if let Some(hidden) = &self.hide_from_list {
                     rows.retain(|r| &r.id != hidden);
+                }
+                if self.hide_extracted_on_call == call {
+                    rows.retain(|r| r.payload.metadata.get("extracted_from").is_none());
                 }
             }
             Ok(rows)
@@ -43948,7 +43961,10 @@ exit 0
                 self.list_armed
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
-            if self.fail_list_on_call_after_commit.is_some() || self.hide_from_list.is_some() {
+            if self.fail_list_on_call_after_commit.is_some()
+                || self.hide_from_list.is_some()
+                || self.hide_extracted_on_call.is_some()
+            {
                 self.list_calls_after_commit
                     .store(0, std::sync::atomic::Ordering::SeqCst);
                 self.count_lists_after_commit
@@ -45434,6 +45450,583 @@ exit 0
             "stale outbox row must be deleted"
         );
     }
+
+    /// F0500 (#746): PR #733's disposition table records 18 FIXED claims, and
+    /// the enum lived only in the PR body. Each claim is listed here with what
+    /// it promises and the test that discriminates it, so the count is
+    /// re-derivable in the tree: dropping a pinning test fails the census.
+    const PR733_FIXED_CLAIMS: &[(&str, &str, &str)] = &[
+        (
+            "F5",
+            "post-commit listing backfills committed extraction ids",
+            "f0500_f5_post_commit_list_backfills_committed_extraction_ids",
+        ),
+        (
+            "F6",
+            "post-emit refresh preserves fallback rows",
+            "f0500_f6_post_emit_list_preserves_fallback_rows",
+        ),
+        (
+            "F7",
+            "outbox freshness clamps future stamps",
+            "f0500_f7_a_future_outbox_stamp_is_not_fresh",
+        ),
+        (
+            "F8",
+            "replay retains a trusted pulse whose lesson is not readable yet",
+            "f0500_f8_a_missing_lesson_is_retained",
+        ),
+        (
+            "F9",
+            "untrusted replay rows are not retained indefinitely",
+            "f0500_f9_a_stale_untrusted_outbox_row_is_not_retained",
+        ),
+        (
+            "F10",
+            "reopened tasks do not re-pulse",
+            "replay_does_not_emit_for_reopened_parent_even_with_lesson_anchor",
+        ),
+        (
+            "F12",
+            "missing registry row rebuilds as v2",
+            "f0500_f12_a_missing_registry_row_rebuilds_as_v2",
+        ),
+        (
+            "F14",
+            "future-stamp liveness policy consistent",
+            "refuse_non_holder_clamps_a_future_seen_age",
+        ),
+        (
+            "F15",
+            "claiming only Open/Blocked -> InProgress",
+            "f0500_f15_only_open_or_blocked_into_in_progress_claims",
+        ),
+        (
+            "F16",
+            "repeat end records current cycle reason",
+            "clear_holder_ends_the_claim_and_keeps_the_scope_unless_asked",
+        ),
+        (
+            "F23",
+            "delete failures set pending",
+            "f0500_f23_a_failed_outbox_delete_stays_pending",
+        ),
+        (
+            "F24",
+            "holder gate covers non-status mutations",
+            "a_non_holder_cannot_change_fields_even_when_echoing_current_status",
+        ),
+        (
+            "F32",
+            "named freshness constant",
+            "f0500_f32_outbox_freshness_is_one_named_constant",
+        ),
+        (
+            "F37",
+            "active_task_for_root compares timestamps",
+            "f0500_f37_active_task_for_root_compares_timestamps",
+        ),
+        (
+            "F41",
+            "ended_since picks earliest qualifying move",
+            "ended_since_tie_prefers_completion_then_the_later_history_entry",
+        ),
+        (
+            "F44a",
+            "forced release recorded with holder",
+            "f0500_f44a_a_forced_release_records_the_holder",
+        ),
+        (
+            "F44b",
+            "scope retained on holder resume",
+            "f0500_f44b_a_resumed_claim_keeps_its_scope",
+        ),
+        (
+            "NQ2",
+            "session report failures surfaced, not acknowledged",
+            "a_failed_write_is_not_acknowledged_and_a_replay_is_harmless",
+        ),
+    ];
+
+    /// F0500 (#746): the census is complete and every pin names a real test.
+    #[test]
+    fn every_pr733_fixed_claim_is_pinned_by_a_named_test() {
+        assert_eq!(
+            PR733_FIXED_CLAIMS.len(),
+            18,
+            "PR #733's table has 18 FIXED claims"
+        );
+        let mut ids = std::collections::BTreeSet::new();
+        for (id, promise, pin) in PR733_FIXED_CLAIMS {
+            assert!(ids.insert(*id), "claim {id} is listed twice");
+            assert!(!promise.is_empty(), "{id} states what it promises");
+            assert!(!pin.is_empty(), "{id} names its pinning test");
+        }
+        fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rust_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&root, &mut files);
+        let source = files
+            .iter()
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for (id, _, pin) in PR733_FIXED_CLAIMS {
+            assert!(
+                source.contains(&format!("fn {pin}(")),
+                "claim {id}: pinning test {pin} is gone; re-pin it or restore the test"
+            );
+        }
+    }
+
+    /// F0500 / PR #733 F5: the post-commit listing can already carry the task
+    /// row while missing the extraction the same commit wrote. Every committed
+    /// write is backfilled, so the reply still names the lesson.
+    #[tokio::test]
+    async fn f0500_f5_post_commit_list_backfills_committed_extraction_ids() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "the work", 2).await;
+        claim(&inner, &id).await;
+        let mem_id = uuid::Uuid::new_v4().to_string();
+        inner
+            .upsert(
+                "MyProj",
+                &mem_id,
+                emb().embed("an existing memory").await.unwrap(),
+                MemoryPayload {
+                    content: "an existing memory".to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        let mut fault = FaultStore::new(inner.clone());
+        // The post-commit refresh lists the task row but not the linked
+        // memory the commit wrote. The link path has no post-emit refresh,
+        // so only the backfill can restore it.
+        fault.hide_extracted_on_call = Some(1);
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+        let reply = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+                    "link_memory_id": mem_id }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("the completion commits");
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(
+            parsed["extracted_memory_ids"],
+            json!([mem_id]),
+            "a lagging listing must not drop the committed extraction id: {parsed}"
+        );
+    }
+
+    /// F0500 / PR #733 F6: the post-emit refresh replaces the list in hand,
+    /// so it must keep the rows the batch committed. A lagging final listing
+    /// otherwise drops the inline lesson from the reply.
+    #[tokio::test]
+    async fn f0500_f6_post_emit_list_preserves_fallback_rows() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "the work", 2).await;
+        claim(&inner, &id).await;
+        let mut fault = FaultStore::new(inner.clone());
+        // The post-commit refresh sees the committed lesson; the final one
+        // lags it. Only the merge keeps the row.
+        fault.hide_extracted_on_call = Some(2);
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+        let reply = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+                    "memory": { "content": "a lesson worth keeping" } }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("the completion commits");
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        let extracted = parsed["extracted_memory_ids"]
+            .as_array()
+            .unwrap_or_else(|| panic!("ids: {parsed}"));
+        assert_eq!(
+            extracted.len(),
+            1,
+            "the post-emit listing must not drop the committed lesson: {parsed}"
+        );
+        assert!(inner
+            .get("MyProj", extracted[0].as_str().unwrap())
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    /// F0500 / PR #733 F7: a future `staged_at` is a forged or skewed clock,
+    /// not proof of an in-flight completion. It must not read as fresh, or
+    /// the row is retained forever.
+    #[tokio::test]
+    async fn f0500_f7_a_future_outbox_stamp_is_not_fresh() {
+        let store = store_with_namespace("MyProj").await;
+        let task_id = "task-future-stamp";
+        stage_completion_event(&store, &emb(), "MyProj", task_id, "lesson-never-written")
+            .await
+            .unwrap();
+        let outbox_id = completion_event_outbox_id(task_id);
+        let (vector, mut payload) = store.get("MyProj", &outbox_id).await.unwrap().unwrap();
+        payload.metadata["event_outbox"]["staged_at"] =
+            json!(chrono::Utc::now().timestamp() + 3600);
+        store
+            .upsert("MyProj", &outbox_id, vector, payload)
+            .await
+            .unwrap();
+        let (bus, seen) = recording_bus();
+        let pass = replay_pending_completion_events(&store, &bus).await;
+        assert!(pass.emitted.is_empty(), "{:?}", pass.emitted);
+        assert!(!pass.pending, "a future stamp is not in-flight evidence");
+        assert!(seen.lock().unwrap().is_empty(), "no pulses");
+        assert!(
+            store.get("MyProj", &outbox_id).await.unwrap().is_none(),
+            "a future-dated row is discarded, not retained forever"
+        );
+    }
+
+    /// F0500 / PR #733 F9: an untrusted outbox row is never emitted from,
+    /// and once it is stale it is deleted instead of kept for inspection.
+    #[tokio::test]
+    async fn f0500_f9_a_stale_untrusted_outbox_row_is_not_retained() {
+        let store = store_with_namespace("MyProj").await;
+        let task_id = "task-forged-stale";
+        let lesson_id = "lesson-real-stale";
+        // A real lesson naming the task: the old retention kept the row for
+        // inspection because the extraction existed.
+        store
+            .upsert(
+                "MyProj",
+                lesson_id,
+                emb().embed("real lesson").await.unwrap(),
+                MemoryPayload {
+                    content: "real lesson".to_string(),
+                    user_id: "u".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "extracted_from": [task_id] }),
+                },
+            )
+            .await
+            .unwrap();
+        let row_id = completion_event_outbox_id(task_id);
+        store
+            .upsert(
+                "MyProj",
+                &row_id,
+                emb().embed("forged").await.unwrap(),
+                MemoryPayload {
+                    content: "not-the-lesson".to_string(),
+                    user_id: "system".to_string(),
+                    memory_type: "event_outbox".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({
+                        "event_outbox": {
+                            "task_id": task_id,
+                            "lesson_id": lesson_id,
+                            "namespace": "MyProj",
+                            "staged_at": chrono::Utc::now().timestamp() - 120,
+                        },
+                        "eligibility": "private"
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let (bus, seen) = recording_bus();
+        let pass = replay_pending_completion_events(&store, &bus).await;
+        assert!(pass.emitted.is_empty(), "{:?}", pass.emitted);
+        assert!(!pass.pending, "a stale untrusted row is discarded");
+        assert!(seen.lock().unwrap().is_empty(), "no pulses");
+        assert!(
+            store.get("MyProj", &row_id).await.unwrap().is_none(),
+            "an untrusted stale row is not retained indefinitely"
+        );
+    }
+
+    /// F0500 / PR #733 F23: a delete the store refuses is not success. A row
+    /// that would be deleted is kept, the pass says pending, and the next
+    /// pass removes it.
+    #[tokio::test]
+    async fn f0500_f23_a_failed_outbox_delete_stays_pending() {
+        let store = store_with_namespace("MyProj").await;
+        let task_id = "task-delete-fails";
+        let lesson_id = "lesson-real-delete";
+        store
+            .upsert(
+                "MyProj",
+                lesson_id,
+                emb().embed("real lesson").await.unwrap(),
+                MemoryPayload {
+                    content: "real lesson".to_string(),
+                    user_id: "u".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "extracted_from": [task_id] }),
+                },
+            )
+            .await
+            .unwrap();
+        // An untrusted, stale row: the pass would delete it.
+        let outbox_id = completion_event_outbox_id(task_id);
+        store
+            .upsert(
+                "MyProj",
+                &outbox_id,
+                emb().embed("forged").await.unwrap(),
+                MemoryPayload {
+                    content: "not-the-lesson".to_string(),
+                    user_id: "system".to_string(),
+                    memory_type: "event_outbox".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({
+                        "event_outbox": {
+                            "task_id": task_id,
+                            "lesson_id": lesson_id,
+                            "namespace": "MyProj",
+                            "staged_at": chrono::Utc::now().timestamp() - 120,
+                        },
+                        "eligibility": "private"
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let fault = Arc::new(FaultStore::new(store.clone()));
+        fault
+            .fail_delete
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let faulty: Arc<dyn VectorStore> = fault.clone();
+        let (bus, _seen) = recording_bus();
+        let pass = replay_pending_completion_events(&faulty, &bus).await;
+        assert!(pass.pending, "a refused delete is not success");
+        assert!(
+            store.get("MyProj", &outbox_id).await.unwrap().is_some(),
+            "the row survives for the next pass"
+        );
+        fault
+            .fail_delete
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let pass = replay_pending_completion_events(&faulty, &bus).await;
+        assert!(!pass.pending, "the retry removes it");
+        assert!(store.get("MyProj", &outbox_id).await.unwrap().is_none());
+    }
+
+    /// F0500 / PR #733 F32: the in-flight window is one named constant, read
+    /// by the freshness check, not a literal repeated at the call site.
+    #[test]
+    fn f0500_f32_outbox_freshness_is_one_named_constant() {
+        assert_eq!(OUTBOX_FRESHNESS_SECS, 60);
+        let src = include_str!("mod.rs");
+        // The production half only: the census below names these strings.
+        let production = src.split("mod tests {").next().expect("a production half");
+        assert_eq!(
+            production
+                .matches("const OUTBOX_FRESHNESS_SECS: i64 = 60;")
+                .count(),
+            1,
+            "the window is defined exactly once"
+        );
+        let check = production
+            .lines()
+            .find(|l| l.contains("saturating_sub(ts) <"))
+            .expect("the freshness check is in the source");
+        assert!(
+            check.contains("OUTBOX_FRESHNESS_SECS") && !check.contains("< 60"),
+            "the freshness check reads the named constant, not a literal: {check}"
+        );
+    }
+
+    /// F0500 / PR #733 F37: the active task for a root is the latest stamped
+    /// one, whatever order the rows arrive in, with the id tie-break.
+    #[test]
+    fn f0500_f37_active_task_for_root_compares_timestamps() {
+        let in_progress = |r: &SearchResult| gate::task_status(r) == Status::InProgress;
+        let row = |id: &str, at: &str| {
+            task_row(
+                id,
+                json!({ "status": "in_progress", "worktree": r"C:\repo\mine", "updated_at": at }),
+            )
+        };
+        let pick = |rows: &[SearchResult]| {
+            active_task_for_root(rows, r"C:\repo\mine", in_progress).map(|r| r.id.clone())
+        };
+        // Listed oldest last: the stamp, not the listing order, decides.
+        let rows = [
+            row("t-new", "2026-02-01T00:00:00Z"),
+            row("t-old", "2026-01-01T00:00:00Z"),
+        ];
+        assert_eq!(pick(&rows).as_deref(), Some("t-new"));
+        let rows = [
+            row("t-old", "2026-01-01T00:00:00Z"),
+            row("t-new", "2026-02-01T00:00:00Z"),
+        ];
+        assert_eq!(pick(&rows).as_deref(), Some("t-new"));
+        // Equal stamps: the higher id, never the listing order.
+        let rows = [
+            row("t-a", "2026-02-01T00:00:00Z"),
+            row("t-b", "2026-02-01T00:00:00Z"),
+        ];
+        assert_eq!(pick(&rows).as_deref(), Some("t-b"));
+        let rows = [
+            row("t-b", "2026-02-01T00:00:00Z"),
+            row("t-a", "2026-02-01T00:00:00Z"),
+        ];
+        assert_eq!(pick(&rows).as_deref(), Some("t-b"));
+    }
+
+    /// F0500 / PR #733 F44b: a holder resuming its own ended claim keeps the
+    /// scope the claim recorded; the resume is not a fresh, scope-less claim
+    /// that adopts wherever the caller happens to be.
+    #[tokio::test]
+    async fn f0500_f44b_a_resumed_claim_keeps_its_scope() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let root = git_checkout();
+        claim_from(&store, &id, "ses_a", root.path()).await;
+        let before = claim::scope_of(Some(&stored_task(&store, &id).await));
+        assert!(
+            before.0.is_some() && before.1.is_some(),
+            "the claim stamped a scope: {before:?}"
+        );
+        // The holder's session ended: the claim keeps its own scope record
+        // and no compatibility copy of the holder.
+        edit_task(&store, &id, |t| {
+            t["claim"]["seen_at"] = stamp_secs_ago(600);
+            t["claim"]["ended"] = json!({
+                "reason": "session_ended",
+                "at": stamp_secs_ago(300),
+                "by": { "session_id": "ses_a" }
+            });
+            t.as_object_mut().unwrap().remove("session_id");
+            t.as_object_mut().unwrap().remove("branch");
+            t.as_object_mut().unwrap().remove("worktree");
+        })
+        .await;
+        // The resume resolves a scope of its own (the process checkout), yet
+        // the claim's recorded scope wins.
+        let reply = claim_as(&store, &id, "ses_a").await;
+        let task = stored_task(&store, &id).await;
+        assert!(task["claim"]["ended"].is_null(), "{reply} {task}");
+        assert_eq!(
+            claim::scope_of(Some(&task)),
+            before,
+            "the resumed claim keeps its scope: {task}"
+        );
+    }
+
+    /// F0500 / PR #733 F8: a trusted outbox row whose lesson read returns
+    /// Ok(None) is the only pulse record. It is retained and the pass stays
+    /// pending, not deleted as if the extraction had failed.
+    #[tokio::test]
+    async fn f0500_f8_a_missing_lesson_is_retained() {
+        let store = store_with_namespace("MyProj").await;
+        let task_id = "task-lesson-not-yet";
+        stage_completion_event(&store, &emb(), "MyProj", task_id, "lesson-never-written")
+            .await
+            .unwrap();
+        let outbox_id = completion_event_outbox_id(task_id);
+        let (bus, seen) = recording_bus();
+        let pass = replay_pending_completion_events(&store, &bus).await;
+        assert!(pass.emitted.is_empty(), "{:?}", pass.emitted);
+        assert!(pass.pending, "a missing lesson keeps the row pending");
+        assert!(seen.lock().unwrap().is_empty(), "no pulses");
+        assert!(
+            store.get("MyProj", &outbox_id).await.unwrap().is_some(),
+            "the trusted row is retained for the lesson to land"
+        );
+    }
+
+    /// F0500 / PR #733 F15: claiming through task_update is only the
+    /// Open/Blocked -> InProgress move. A refused move from Done must not
+    /// install its caller as holder on the way to the error.
+    #[tokio::test]
+    async fn f0500_f15_only_open_or_blocked_into_in_progress_claims() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        complete_with_lesson(&store, &id).await;
+        let before = stored_task(&store, &id).await;
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_b", "status": "in_progress", "note": "resuming" }),
+        )
+        .await;
+        assert!(reply.starts_with("ERROR"), "{reply}");
+        let after = stored_task(&store, &id).await;
+        assert_eq!(after["status"], "done", "{after}");
+        assert_eq!(
+            after["claim"], before["claim"],
+            "a refused move claims nothing: {after}"
+        );
+    }
+
+    /// F0500 / PR #733 F44a: a session that forces a still-held claim off a
+    /// blocked row records itself as the release's author, and the archived
+    /// claim names the holder it displaced.
+    #[tokio::test]
+    async fn f0500_f44a_a_forced_release_records_the_holder() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        // An older version blocked the row without releasing its claim.
+        edit_task(&store, &id, |t| {
+            t["status"] = json!("blocked");
+            t["claim"]["seen_at"] = stamp_secs_ago(3700);
+            t["updated_at"] = stamp_secs_ago(3700);
+        })
+        .await;
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_b", "status": "in_progress", "note": "dependency resolved" }),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
+        let archived = &task["claim"]["history"][0];
+        assert_eq!(
+            archived["holder"]["session_id"], "ses_a",
+            "the displaced holder is archived: {task}"
+        );
+        assert_eq!(
+            archived["ended"]["by"]["session_id"], "ses_b",
+            "the forced release records who forced it: {task}"
+        );
+    }
+
     /// #699(c): handle_task_complete registry leg rebuilds from fresh read and
     /// retries when commit_action_batch returns a CAS conflict on the registry row.
     #[tokio::test]

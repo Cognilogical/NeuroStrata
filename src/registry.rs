@@ -3152,6 +3152,32 @@ pub(crate) mod tests {
         ));
     }
 
+    /// F0500 / PR #733 F12: a registry row that is gone is rebuilt in the
+    /// current (v2) shape and not as a v1 string list, so a missing row does
+    /// not downgrade the registry every reader parses.
+    #[test]
+    fn f0500_f12_a_missing_registry_row_rebuilds_as_v2() {
+        let ns = "ns-rebuild";
+        let out = build_merged_registry_payload(ns, None, &["a".to_string()]);
+        assert_eq!(
+            out.metadata["domain_registry"]["version"],
+            serde_json::json!(2),
+            "a rebuilt registry is v2: {}",
+            out.metadata
+        );
+        assert_eq!(
+            out.metadata["domain_registry"]["domains"],
+            serde_json::json!([{
+                "slug": "a",
+                "parent": null,
+                "aliases": [],
+                "concept_iri": null,
+            }]),
+            "entries, not bare strings: {}",
+            out.metadata
+        );
+    }
+
     #[test]
     fn build_merged_registry_payload_preserves_existing_fields_and_markers() {
         let ns = "ns-merge";
