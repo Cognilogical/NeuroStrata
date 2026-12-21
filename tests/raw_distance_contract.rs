@@ -1613,6 +1613,19 @@ fn unterminated_rust_lexemes_are_rejected_by_raw_guard() {
             "normal string",
             "pub fn other() { let _ = \"unterminated; }\n",
         ),
+        (
+            "byte string",
+            "pub fn other() { let _ = b\"unterminated; }\n",
+        ),
+        ("C string", "pub fn other() { let _ = c\"unterminated; }\n"),
+        (
+            "raw byte string",
+            "pub fn other() { let _ = br#\"unterminated; }\n",
+        ),
+        (
+            "raw C string",
+            "pub fn other() { let _ = cr#\"unterminated; }\n",
+        ),
         ("char literal", "pub fn other() { let _ = 'x; }\n"),
     ];
     for (label, source) in cases {
@@ -1642,15 +1655,17 @@ fn equivalent_cfg_test_predicates_are_stripped_by_raw_guard() {
         check_contract_overrides(&[("ladybug.rs", source.as_str())])
             .unwrap_or_else(|error| panic!("{predicate} must remain production evidence: {error}"));
     }
-    let error = production_tokens_from_modules(&[(
-        "ladybug.rs",
+    for source in [
         "pub struct LadybugStore;\n#[cfg(foo(test))]\nfn weird() {}\n",
-    )])
-    .expect_err("unsupported test-containing cfg form must fail closed");
-    assert!(
-        error.to_ascii_lowercase().contains("cfg"),
-        "error must name the cfg failure: {error}"
-    );
+        "pub struct LadybugStore;\n#[cfg(foo = test)]\nfn weird() {}\n",
+    ] {
+        let error = production_tokens_from_modules(&[("ladybug.rs", source)])
+            .expect_err("unsupported test-containing cfg form must fail closed");
+        assert!(
+            error.to_ascii_lowercase().contains("cfg"),
+            "error must name the cfg failure: {error}"
+        );
+    }
 }
 
 #[test]

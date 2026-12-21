@@ -41857,11 +41857,8 @@ eurostrata\src\daemon.rs",
         }
         if bytes.get(*pos) == Some(&b'=') {
             *pos = skip_rust_ws(bytes, *pos + 1);
-            if bytes.get(*pos) == Some(&b'"') {
-                *pos = rust_literal_end(bytes, *pos)?
-                    .ok_or_else(|| "malformed cfg value literal".to_string())?;
-            } else if let Some(value_end) = rust_ident_end(bytes, *pos) {
-                *pos = value_end;
+            if let Some(lit_end) = rust_literal_end(bytes, *pos)? {
+                *pos = lit_end;
             } else {
                 return Err(format!(
                     "malformed cfg {} value",
@@ -43451,6 +43448,7 @@ eurostrata\src\daemon.rs",
         for source in [
             "#[cfg(foo(test))]\npub fn other() {}\n",
             "#[cfg(test = \"x\")]\npub fn other() {}\n",
+            "#[cfg(foo = test)]\npub fn other() {}\n",
         ] {
             let error =
                 production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())])
@@ -43476,6 +43474,19 @@ eurostrata\src\daemon.rs",
             (
                 "normal string",
                 "pub fn other() { let _ = \"unterminated; }\n",
+            ),
+            (
+                "byte string",
+                "pub fn other() { let _ = b\"unterminated; }\n",
+            ),
+            ("C string", "pub fn other() { let _ = c\"unterminated; }\n"),
+            (
+                "raw byte string",
+                "pub fn other() { let _ = br#\"unterminated; }\n",
+            ),
+            (
+                "raw C string",
+                "pub fn other() { let _ = cr#\"unterminated; }\n",
             ),
             ("char literal", "pub fn other() { let _ = 'x; }\n"),
         ];

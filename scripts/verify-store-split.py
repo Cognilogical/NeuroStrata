@@ -1348,8 +1348,10 @@ def _verify_ordered_items(
     base_items: list[dict],
     current_items: list[dict],
     current_by_key: dict[str, dict],
+    renames: dict[str, str],
     valid_additions: dict[str, str],
     valid_changes: dict[str, tuple[str, str]],
+    used_renames: set[str],
     used_additions: set[str],
     used_changes: set[str],
     failures: list[str],
@@ -1372,14 +1374,39 @@ def _verify_ordered_items(
             effective_current.append(item)
 
     current_left = list(effective_current)
-    base_hashes = Counter(item["hash"] for item in effective_base)
+    base_module_hashes = Counter(
+        (_item_module(item["key"]), item["hash"]) for item in effective_base
+    )
     unmatched_base: list[dict] = []
     for base_item in effective_base:
+        base_key = base_item["key"]
+        if base_key in renames:
+            used_renames.add(base_key)
+            target = renames[base_key]
+            target_idx = next(
+                (
+                    idx
+                    for idx, current_item in enumerate(current_left)
+                    if current_item["key"] == target
+                ),
+                None,
+            )
+            if target_idx is None:
+                failures.append(
+                    f"missing: {base_key} (move-map target {target} not found)"
+                )
+                continue
+            current_item = current_left.pop(target_idx)
+            if current_item["hash"] != base_item["hash"]:
+                failures.append(f"changed: {base_key} (moved to {target})")
+            continue
+        module = _item_module(base_key)
         match_idx = next(
             (
                 idx
                 for idx, current_item in enumerate(current_left)
                 if current_item["hash"] == base_item["hash"]
+                and _item_module(current_item["key"]) == module
             ),
             None,
         )
@@ -1409,7 +1436,12 @@ def _verify_ordered_items(
                 f"missing: {key} ({base_item['file']}:{base_item['line']})"
             )
     for current_item in current_left:
-        label = "duplicate" if base_hashes[current_item["hash"]] > 0 else "unexpected"
+        module = _item_module(current_item["key"])
+        label = (
+            "duplicate"
+            if base_module_hashes[(module, current_item["hash"])] > 0
+            else "unexpected"
+        )
         failures.append(
             f"{label}: {current_item['key']} "
             f"({current_item['file']}:{current_item['line']})"
@@ -1519,8 +1551,10 @@ def verify_tree(
         [item for item in base_items if item["kind"] in ordered_kinds],
         [item for item in current_items if item["kind"] in ordered_kinds],
         current_by_key,
+        renames,
         valid_additions,
         valid_changes,
+        used_renames,
         used_additions,
         used_changes,
         failures,

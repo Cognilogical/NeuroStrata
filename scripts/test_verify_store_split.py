@@ -29,7 +29,7 @@ BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
 EXPECTED_M0_GUARD_DELTA_ADDITIONS = 66
 EXPECTED_M0_GUARD_DELTA_CHANGES = 3
 EXPECTED_M0_GUARD_DELTA_SHA256 = (
-    "f4ff00d87c271c89e5ea7b6bf2fa23696d0c46edad80ec6295ca07a202f0bb6d"
+    "354be31dcf60124e77c24562d3e3bf2301e3f28f1ca42816302061ca625befd7"
 )
 AUTHORITATIVE_TEST_LIST_COMMAND = (
     "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list"
@@ -480,8 +480,9 @@ tokio::task_local! { static T: i32; }
                 combined = (result.stdout + result.stderr).lower()
                 self.assertIn(expected, combined, label)
 
-        # Pure relocation of an import into a child module must still pass,
-        # even when the remaining import shifts ordinal in the root.
+        # Cross-module relocation of an import is not automatic: without an
+        # explicit move-map it must fail, and with --move-map it must pass even
+        # when the remaining import shifts ordinal in the root.
         write(self.root, "src/store/ladybug.rs", source)
         moved_start = source.index("use safe::Thing;\n")
         moved_end = moved_start + len("use safe::Thing;\n")
@@ -494,6 +495,85 @@ tokio::task_local! { static T: i32; }
             self.root,
             "src/store/ladybug/imports.rs",
             source[moved_start:moved_end],
+        )
+        result = verify(base, self.root)
+        self.assertNotEqual(result.returncode, 0)
+        combined = (result.stdout + result.stderr).lower()
+        self.assertIn("use:store::ladybug::import#1", combined)
+        self.assertIn("use:store::ladybug::imports::import#1", combined)
+        move_map = self.root / "imports-map.json"
+        move_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "use:store::ladybug::import#1": (
+                            "use:store::ladybug::imports::import#1"
+                        )
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(base, self.root, "--move-map", str(move_map))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_ordered_use_and_extern_relocation_requires_move_map(self) -> None:
+        cases = [
+            (
+                "use",
+                "use std::fmt;\n",
+                "use:store::ladybug::a::import#1",
+                "use:store::ladybug::b::import#1",
+            ),
+            (
+                "extern",
+                'extern "C" {\n    fn foo(i: i32);\n}\n',
+                "extern:store::ladybug::a::foreign#1",
+                "extern:store::ladybug::b::foreign#1",
+            ),
+        ]
+        for label, payload, base_key, moved_key in cases:
+            with self.subTest(kind=label):
+                write(self.root, "src/store/ladybug.rs", "mod a;\nmod b;\n")
+                write(self.root, "src/store/ladybug/a.rs", payload)
+                write(self.root, "src/store/ladybug/b.rs", "fn other() {}\n")
+                base = self.root / f"base-{label}.json"
+                self.assertEqual(inventory(self.root, base).returncode, 0)
+                write(self.root, "src/store/ladybug/a.rs", "")
+                write(
+                    self.root,
+                    "src/store/ladybug/b.rs",
+                    "fn other() {}\n" + payload,
+                )
+                result = verify(base, self.root)
+                self.assertNotEqual(result.returncode, 0, label)
+                combined = (result.stdout + result.stderr).lower()
+                self.assertIn("missing", combined, label)
+                self.assertIn(base_key.lower(), combined, label)
+                self.assertIn("unexpected", combined, label)
+                self.assertIn(moved_key.lower(), combined, label)
+                move_map = self.root / f"map-{label}.json"
+                move_map.write_text(
+                    json.dumps({"renames": {base_key: moved_key}}),
+                    encoding="utf-8",
+                )
+                result = verify(base, self.root, "--move-map", str(move_map))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        # Same-module extraction (inline module -> external file) preserves the
+        # module path and therefore needs no move-map for either item kind.
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            'mod inline {\n    use std::fmt;\n    extern "C" {\n        fn foo(i: i32);\n    }\n}\n',
+        )
+        base = self.root / "base-same-module.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        write(self.root, "src/store/ladybug.rs", "mod inline;\n")
+        write(
+            self.root,
+            "src/store/ladybug/inline.rs",
+            'use std::fmt;\nextern "C" {\n    fn foo(i: i32);\n}\n',
         )
         result = verify(base, self.root)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1881,7 +1961,11 @@ fn b() {}
         cases = [
             ("unclosed block comment", "/* nope\n"),
             ("unclosed string", 'fn a() { let s = "oops; }\n'),
+            ("unclosed byte string", 'fn a() { let s = b"oops; }\n'),
+            ("unclosed c string", 'fn a() { let s = c"oops; }\n'),
             ("unclosed raw string", 'fn a() { let s = r#"oops; }\n'),
+            ("unclosed raw byte string", 'fn a() { let s = br#"oops; }\n'),
+            ("unclosed raw c string", 'fn a() { let s = cr#"oops; }\n'),
             ("stray closing delimiter", "fn a() {}\n}\n"),
             ("malformed use declaration", "fn a() {}\nuse foo::bar\n"),
         ]

@@ -67,7 +67,7 @@
     },
     {
       "key": "fn:store::ladybug::tests::equivalent_cfg_test_predicates_are_stripped_inline",
-      "hash": "309e0ccb1ec17b13bb1b481b7b8bacfeafc212cf9d4053abfbe32201d4ba97d4"
+      "hash": "71e5e8333f82b92e292eb988836ff13f13326b3c121c581331a85b40ef20db64"
     },
     {
       "key": "fn:store::ladybug::tests::find_item_block_or_semi_end",
@@ -171,7 +171,7 @@
     },
     {
       "key": "fn:store::ladybug::tests::parse_cfg_byte_expr",
-      "hash": "7101a5b25111cd1a3232b0c1016581c8cb1a6c5f09264019b829cec791f503d4"
+      "hash": "f78be029c4b1f8fa05368e985eb0f4e3912e275c7aefcb051ab27e60db1a58ff"
     },
     {
       "key": "fn:store::ladybug::tests::parse_cfg_test_item",
@@ -231,7 +231,7 @@
     },
     {
       "key": "fn:store::ladybug::tests::unterminated_rust_lexemes_are_rejected_inline",
-      "hash": "0efc6ef08b81cff67779947a3976e30e2f93b1cecdead2889d1ec94680a0c86b"
+      "hash": "fa185767c16018b47013ca8e5d469ef5cbc9352a62889ea103182ffea1d07266"
     },
     {
       "key": "fn:store::ladybug::tests::wal_recovery_census_finds_relocated_child_and_excludes_test_modules",

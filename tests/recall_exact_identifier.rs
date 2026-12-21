@@ -1604,6 +1604,19 @@ fn unterminated_rust_lexemes_are_rejected_by_recall_guard() {
             "normal string",
             "pub fn other() { let _ = \"unterminated; }\n",
         ),
+        (
+            "byte string",
+            "pub fn other() { let _ = b\"unterminated; }\n",
+        ),
+        ("C string", "pub fn other() { let _ = c\"unterminated; }\n"),
+        (
+            "raw byte string",
+            "pub fn other() { let _ = br#\"unterminated; }\n",
+        ),
+        (
+            "raw C string",
+            "pub fn other() { let _ = cr#\"unterminated; }\n",
+        ),
         ("char literal", "pub fn other() { let _ = 'x; }\n"),
     ];
     for (label, source) in cases {
@@ -1644,19 +1657,26 @@ fn equivalent_cfg_test_predicates_are_stripped_by_recall_guard() {
         )
         .unwrap_or_else(|error| panic!("{predicate} must remain production evidence: {error}"));
     }
-    let unsupported = format!(
-        "{}\n#[cfg(foo(test))]\nconst FAKE: &str = \"AND m.content LIKE '{{}}'\";\n",
-        valid_lane_source()
-    );
-    let error = check_raw_distance_semantic_contract(
-        &[("ladybug.rs", unsupported.as_str())],
-        valid_traits_source(),
-    )
-    .expect_err("unsupported test-containing cfg form must fail closed");
-    assert!(
-        error.to_ascii_lowercase().contains("cfg"),
-        "error must name the cfg failure: {error}"
-    );
+    for unsupported in [
+        format!(
+            "{}\n#[cfg(foo(test))]\nconst FAKE: &str = \"AND m.content LIKE '{{}}'\";\n",
+            valid_lane_source()
+        ),
+        format!(
+            "{}\n#[cfg(foo = test)]\nconst FAKE: &str = \"AND m.content LIKE '{{}}'\";\n",
+            valid_lane_source()
+        ),
+    ] {
+        let error = check_raw_distance_semantic_contract(
+            &[("ladybug.rs", unsupported.as_str())],
+            valid_traits_source(),
+        )
+        .expect_err("unsupported test-containing cfg form must fail closed");
+        assert!(
+            error.to_ascii_lowercase().contains("cfg"),
+            "error must name the cfg failure: {error}"
+        );
+    }
 }
 
 #[test]
