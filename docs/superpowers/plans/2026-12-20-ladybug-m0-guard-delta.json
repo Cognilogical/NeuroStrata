@@ -70,6 +70,14 @@
       "hash": "10cd9790a6d5e1e5184ab80936f01391c851a8d357a1c39d51643f2a99ce5cd0"
     },
     {
+      "key": "fn:store::ladybug::tests::cfg_test_control_flow_condition_blocks_fail_closed",
+      "hash": "e153102057e4cdb3a1811bf5168e0d891c85d590e09a8d16ecb40f88f888137d"
+    },
+    {
+      "key": "fn:store::ladybug::tests::cfg_test_inline_const_and_async_move_blocks_preserve_following_statements",
+      "hash": "82f12f237b32580cb7dade36e61d9226d43cb72d94de3e2ee215ba690ae42386"
+    },
+    {
       "key": "fn:store::ladybug::tests::cfg_test_inline_parent_subtree_does_not_supply_inline_guards",
       "hash": "02b35764279491aed058d897ceadd96d8064147cd702146db653538fd8895d31"
     },
@@ -174,8 +182,12 @@
       "hash": "87675b657f96fbcf52e321df3c610dc90c7e2c6bdf47122c61264d2dadde4c43"
     },
     {
+      "key": "fn:store::ladybug::tests::find_cfg_test_control_body_start",
+      "hash": "548ab9f4f67db057d9e74ae41cce1c7d6f3b13320da18537b28b0a3744d9a69a"
+    },
+    {
       "key": "fn:store::ladybug::tests::find_cfg_test_statement_end",
-      "hash": "4e2eb928ab42dd1225447d9910ae0e3792d391f85aeefb1d0b97df970ac4c372"
+      "hash": "e326aefd06983568944337379a1595fb59ccda186811c98342d5e0b03de56253"
     },
     {
       "key": "fn:store::ladybug::tests::find_item_block_or_semi_end",
@@ -343,7 +355,7 @@
     },
     {
       "key": "fn:store::ladybug::tests::parse_cfg_test_item",
-      "hash": "4e611a1be80e06338cdadc01481c8639596b64e275aadd6a122d07b0344e631d"
+      "hash": "7fdafc5634b665bcecb314307ed04a13c32094a8cdb696c187d7f791f5807658"
     },
     {
       "key": "fn:store::ladybug::tests::previous_non_ws_byte",

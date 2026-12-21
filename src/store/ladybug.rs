@@ -43090,6 +43090,256 @@ eurostrata\src\daemon.rs",
         Ok(skip_rust_ws(bytes, end) == comma)
     }
 
+    fn find_cfg_test_control_body_start(
+        bytes: &[u8],
+        header_start: usize,
+        end: usize,
+        is_for: bool,
+        allow_let: bool,
+        statement_start: usize,
+    ) -> Result<usize, String> {
+        let unclosed =
+            || format!("unclosed attributed #[cfg(test)] statement at byte {statement_start}");
+        let malformed =
+            || format!("malformed attributed #[cfg(test)] statement at byte {statement_start}");
+        let mut in_pattern = is_for;
+        let mut angle_depth = 0usize;
+        let mut can_end_expr = false;
+        let mut j = header_start;
+        while j < end {
+            j = skip_rust_trivia(bytes, j)?;
+            if j >= end {
+                break;
+            }
+            if let Some(lit_end) = rust_literal_end(bytes, j)? {
+                j = lit_end.min(end);
+                if angle_depth == 0 {
+                    can_end_expr = !in_pattern;
+                }
+                continue;
+            }
+            if bytes[j].is_ascii_digit() {
+                j += 1;
+                while j < end
+                    && (bytes[j].is_ascii_alphanumeric()
+                        || bytes[j] == b'_'
+                        || (bytes[j] == b'.'
+                            && bytes.get(j + 1).is_some_and(|b| b.is_ascii_digit())))
+                {
+                    j += 1;
+                }
+                if angle_depth == 0 {
+                    can_end_expr = !in_pattern;
+                }
+                continue;
+            }
+            match bytes[j] {
+                b'(' => {
+                    j = matching_delim_end(bytes, j, b'(', b')')?.ok_or_else(unclosed)?;
+                    if angle_depth == 0 {
+                        can_end_expr = !in_pattern;
+                    }
+                    continue;
+                }
+                b'[' => {
+                    j = matching_delim_end(bytes, j, b'[', b']')?.ok_or_else(unclosed)?;
+                    if angle_depth == 0 {
+                        can_end_expr = !in_pattern;
+                    }
+                    continue;
+                }
+                b'{' => {
+                    if angle_depth > 0 {
+                        j = matching_delim_end(bytes, j, b'{', b'}')?.ok_or_else(unclosed)?;
+                        continue;
+                    }
+                    if in_pattern || !can_end_expr {
+                        return Err(format!(
+                            "unsupported attributed #[cfg(test)] control-flow condition block at byte {j}"
+                        ));
+                    }
+                    return Ok(j);
+                }
+                b';' | b'}' | b')' | b']' => {
+                    return Err(malformed());
+                }
+                b'#' => {
+                    let bracket = skip_rust_trivia(bytes, j + 1)?;
+                    if bytes.get(bracket) == Some(&b'[') {
+                        j = matching_delim_end(bytes, bracket, b'[', b']')?.ok_or_else(unclosed)?;
+                        if angle_depth == 0 {
+                            can_end_expr = false;
+                        }
+                        continue;
+                    }
+                    if angle_depth == 0 {
+                        can_end_expr = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                b'-' if angle_depth == 0 && bytes.get(j + 1) == Some(&b'>') => {
+                    return Err(format!(
+                        "unsupported attributed #[cfg(test)] control-flow header arrow at byte {j}"
+                    ));
+                }
+                b'<' => {
+                    let turbofish = match previous_non_ws_byte(bytes, j) {
+                        Some((colon, b':')) => {
+                            matches!(previous_non_ws_byte(bytes, colon), Some((_, b':')))
+                        }
+                        _ => false,
+                    };
+                    if angle_depth > 0 {
+                        angle_depth += 1;
+                    } else if turbofish {
+                        angle_depth = 1;
+                    }
+                    if angle_depth == 0 {
+                        can_end_expr = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                b'>' => {
+                    let prev_arrow_or_fat = matches!(
+                        previous_non_ws_byte(bytes, j),
+                        Some((_, b'-')) | Some((_, b'='))
+                    );
+                    if angle_depth > 0 && !prev_arrow_or_fat {
+                        angle_depth -= 1;
+                        if angle_depth == 0 {
+                            can_end_expr = !in_pattern;
+                        }
+                    } else if angle_depth == 0 {
+                        can_end_expr = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                b'\'' => {
+                    j += 1;
+                    if let Some(ident_end) = rust_ident_end(bytes, j) {
+                        j = ident_end;
+                    }
+                    if angle_depth == 0 {
+                        can_end_expr = false;
+                    }
+                    continue;
+                }
+                b'=' if angle_depth == 0 => {
+                    let prev_b = j.checked_sub(1).map(|p| bytes[p]);
+                    let next_b = bytes.get(j + 1).copied();
+                    let standalone_eq = !matches!(
+                        prev_b,
+                        Some(
+                            b'!' | b'<'
+                                | b'>'
+                                | b'='
+                                | b'+'
+                                | b'-'
+                                | b'*'
+                                | b'/'
+                                | b'%'
+                                | b'&'
+                                | b'|'
+                                | b'^'
+                                | b'.'
+                        )
+                    ) && !matches!(next_b, Some(b'=' | b'>'));
+                    if in_pattern && standalone_eq {
+                        in_pattern = false;
+                    }
+                    can_end_expr = false;
+                    j += 1;
+                    continue;
+                }
+                b'?' if angle_depth == 0 => {
+                    can_end_expr = !in_pattern;
+                    j += 1;
+                    continue;
+                }
+                b if b.is_ascii_alphabetic() || b == b'_' => {
+                    let Some(ident_end) = rust_ident_end(bytes, j) else {
+                        return Err(malformed());
+                    };
+                    let ident = &bytes[j..ident_end];
+                    let is_raw = ident.starts_with(b"r#");
+                    j = ident_end;
+                    if angle_depth > 0 {
+                        continue;
+                    }
+                    if is_raw {
+                        can_end_expr = !in_pattern;
+                    } else if ident == b"let" && allow_let {
+                        in_pattern = true;
+                        can_end_expr = false;
+                    } else if ident == b"in" && is_for && in_pattern {
+                        in_pattern = false;
+                        can_end_expr = false;
+                    } else if matches!(
+                        ident,
+                        b"if"
+                            | b"else"
+                            | b"while"
+                            | b"for"
+                            | b"match"
+                            | b"loop"
+                            | b"unsafe"
+                            | b"async"
+                            | b"const"
+                            | b"move"
+                            | b"try"
+                            | b"gen"
+                            | b"return"
+                            | b"break"
+                            | b"continue"
+                            | b"yield"
+                            | b"let"
+                            | b"in"
+                            | b"macro"
+                            | b"macro_rules"
+                            | b"fn"
+                            | b"struct"
+                            | b"enum"
+                            | b"union"
+                            | b"trait"
+                            | b"impl"
+                            | b"mod"
+                            | b"static"
+                            | b"use"
+                            | b"extern"
+                            | b"pub"
+                            | b"where"
+                            | b"do"
+                            | b"box"
+                            | b"become"
+                    ) {
+                        return Err(format!(
+                            "unsupported attributed #[cfg(test)] control-flow condition keyword at byte {j}: {}",
+                            String::from_utf8_lossy(ident)
+                        ));
+                    } else if matches!(
+                        ident,
+                        b"as" | b"mut" | b"ref" | b"dyn" | b"crate" | b"super"
+                    ) {
+                        can_end_expr = false;
+                    } else {
+                        can_end_expr = !in_pattern;
+                    }
+                    continue;
+                }
+                _ => {
+                    if angle_depth == 0 {
+                        can_end_expr = false;
+                    }
+                    j += 1;
+                }
+            }
+        }
+        Err(unclosed())
+    }
+
     fn find_cfg_test_statement_end(
         bytes: &[u8],
         start: usize,
@@ -43105,6 +43355,56 @@ eurostrata\src\daemon.rs",
         let is_if = first == b"if";
         let control =
             is_if || first == b"match" || first == b"for" || first == b"while" || first == b"loop";
+        let unclosed = || format!("unclosed attributed #[cfg(test)] statement at byte {start}");
+        let malformed = || format!("malformed attributed #[cfg(test)] statement at byte {start}");
+        if control {
+            let after_first = skip_rust_trivia(bytes, start + first.len())?;
+            let mut j = if first == b"loop" {
+                if bytes.get(after_first) != Some(&b'{') {
+                    return Err(malformed());
+                }
+                matching_delim_end(bytes, after_first, b'{', b'}')?.ok_or_else(unclosed)?
+            } else {
+                let body_open = find_cfg_test_control_body_start(
+                    bytes,
+                    after_first,
+                    end,
+                    first == b"for",
+                    is_if || first == b"while",
+                    start,
+                )?;
+                matching_delim_end(bytes, body_open, b'{', b'}')?.ok_or_else(unclosed)?
+            };
+            if is_if {
+                loop {
+                    let k = skip_rust_trivia(bytes, j)?;
+                    if !keyword_at(bytes, k, b"else") {
+                        break;
+                    }
+                    let after_else = skip_rust_trivia(bytes, k + 4)?;
+                    if keyword_at(bytes, after_else, b"if") {
+                        let after_else_if = skip_rust_trivia(bytes, after_else + 2)?;
+                        let body_open = find_cfg_test_control_body_start(
+                            bytes,
+                            after_else_if,
+                            end,
+                            false,
+                            true,
+                            start,
+                        )?;
+                        j = matching_delim_end(bytes, body_open, b'{', b'}')?
+                            .ok_or_else(unclosed)?;
+                    } else if bytes.get(after_else) == Some(&b'{') {
+                        j = matching_delim_end(bytes, after_else, b'{', b'}')?
+                            .ok_or_else(unclosed)?;
+                        break;
+                    } else {
+                        return Err(malformed());
+                    }
+                }
+            }
+            return consume_cfg_test_block_tail(bytes, j, end, start, false);
+        }
         let is_declaration = matches!(bytes.get(start), Some(b) if b.is_ascii_alphabetic() || *b == b'_')
             && first_end.is_some_and(|ident_end| {
                 let colon = skip_rust_ws(bytes, ident_end);
@@ -43123,17 +43423,10 @@ eurostrata\src\daemon.rs",
             });
         let allow_comma = !is_assignment
             && !(first == b"let"
-                || first == b"if"
-                || first == b"match"
-                || first == b"for"
-                || first == b"while"
-                || first == b"loop"
                 || first == b"return"
                 || first == b"break"
                 || first == b"continue"
                 || first == b"move");
-        let unclosed = || format!("unclosed attributed #[cfg(test)] statement at byte {start}");
-        let malformed = || format!("malformed attributed #[cfg(test)] statement at byte {start}");
         let mut angle_depth = 0usize;
         let mut j = start;
         while j < end {
@@ -43141,8 +43434,7 @@ eurostrata\src\daemon.rs",
                 j = lit_end.min(end);
                 continue;
             }
-            if !control
-                && keyword_at(bytes, j, b"as")
+            if keyword_at(bytes, j, b"as")
                 && (j == start || !(bytes[j - 1].is_ascii_alphanumeric() || bytes[j - 1] == b'_'))
             {
                 return Err(format!(
@@ -43185,58 +43477,6 @@ eurostrata\src\daemon.rs",
                 }
                 b'{' => {
                     j = matching_delim_end(bytes, j, b'{', b'}')?.ok_or_else(unclosed)?;
-                    if control && angle_depth == 0 {
-                        if is_if {
-                            loop {
-                                let k = skip_rust_ws(bytes, j);
-                                if !keyword_at(bytes, k, b"else") {
-                                    break;
-                                }
-                                let after_else = skip_rust_ws(bytes, k + 4);
-                                if keyword_at(bytes, after_else, b"if") {
-                                    let mut m = skip_rust_ws(bytes, after_else + 2);
-                                    let mut found_block = false;
-                                    while m < end {
-                                        if let Some(lit_end) = rust_literal_end(bytes, m)? {
-                                            m = lit_end.min(end);
-                                            continue;
-                                        }
-                                        match bytes[m] {
-                                            b'(' => {
-                                                m = matching_delim_end(bytes, m, b'(', b')')?
-                                                    .ok_or_else(unclosed)?;
-                                                continue;
-                                            }
-                                            b'[' => {
-                                                m = matching_delim_end(bytes, m, b'[', b']')?
-                                                    .ok_or_else(unclosed)?;
-                                                continue;
-                                            }
-                                            b'{' => {
-                                                j = matching_delim_end(bytes, m, b'{', b'}')?
-                                                    .ok_or_else(unclosed)?;
-                                                found_block = true;
-                                                break;
-                                            }
-                                            b';' | b'}' => return Err(malformed()),
-                                            _ => {}
-                                        }
-                                        m += 1;
-                                    }
-                                    if !found_block {
-                                        return Err(malformed());
-                                    }
-                                } else if bytes.get(after_else) == Some(&b'{') {
-                                    j = matching_delim_end(bytes, after_else, b'{', b'}')?
-                                        .ok_or_else(unclosed)?;
-                                    break;
-                                } else {
-                                    return Err(malformed());
-                                }
-                            }
-                        }
-                        return consume_cfg_test_block_tail(bytes, j, end, start, false);
-                    }
                     if block_led && angle_depth == 0 {
                         return consume_cfg_test_block_tail(bytes, j, end, start, false);
                     }
@@ -43289,9 +43529,11 @@ eurostrata\src\daemon.rs",
         if j >= bytes.len() {
             return Err("malformed #[cfg(test)] item: unexpected end of input".to_string());
         }
+        let mut saw_item_qualifier = false;
         loop {
             j = skip_rust_ws(bytes, j);
             if keyword_at(bytes, j, b"pub") {
+                saw_item_qualifier = true;
                 j = skip_rust_ws(bytes, j + 3);
                 if bytes.get(j) == Some(&b'(') {
                     j = matching_delim_end(bytes, j, b'(', b')')?
@@ -43304,14 +43546,25 @@ eurostrata\src\daemon.rs",
         loop {
             j = skip_rust_ws(bytes, j);
             if keyword_at(bytes, j, b"unsafe") {
+                saw_item_qualifier = true;
                 j += 6;
                 continue;
             }
             if keyword_at(bytes, j, b"async") {
-                j += 5;
+                let after = skip_rust_trivia(bytes, j + 5)?;
+                if !saw_item_qualifier && keyword_at(bytes, after, b"move") {
+                    let after_move = skip_rust_trivia(bytes, after + 4)?;
+                    if bytes.get(after_move) == Some(&b'{') {
+                        j = after_move;
+                        break;
+                    }
+                }
+                saw_item_qualifier = true;
+                j = after;
                 continue;
             }
             if keyword_at(bytes, j, b"default") {
+                saw_item_qualifier = true;
                 j += 7;
                 continue;
             }
@@ -43320,6 +43573,7 @@ eurostrata\src\daemon.rs",
                 if keyword_at(bytes, after, b"crate") {
                     break;
                 }
+                saw_item_qualifier = true;
                 j = after;
                 if bytes.get(j) == Some(&b'"') {
                     j = rust_literal_end(bytes, j)?
@@ -43328,13 +43582,21 @@ eurostrata\src\daemon.rs",
                 continue;
             }
             if keyword_at(bytes, j, b"const") {
-                let after = skip_rust_ws(bytes, j + 5);
+                let after = skip_rust_trivia(bytes, j + 5)?;
+                let is_const_extern_item = keyword_at(bytes, after, b"extern")
+                    && !keyword_at(bytes, skip_rust_trivia(bytes, after + 6)?, b"crate");
                 if keyword_at(bytes, after, b"fn")
                     || keyword_at(bytes, after, b"unsafe")
                     || keyword_at(bytes, after, b"async")
+                    || is_const_extern_item
                 {
+                    saw_item_qualifier = true;
                     j = after;
                     continue;
+                }
+                if !saw_item_qualifier && bytes.get(after) == Some(&b'{') {
+                    j = after;
+                    break;
                 }
                 break;
             }
@@ -65550,6 +65812,263 @@ eurostrata\src\daemon.rs",
             let case_modules = vec![("ladybug.rs".to_string(), source)];
             check_wal_recovery_modules_contract(&case_modules)
                 .unwrap_or_else(|error| panic!("{label} must pass WAL census: {error}"));
+        }
+    }
+
+    #[test]
+    fn cfg_test_inline_const_and_async_move_blocks_preserve_following_statements() {
+        let valid_wal = wal_recovery_source_fixture();
+        let needle = "    Ok(Database::new(request.local_path, config)?)";
+        assert!(
+            valid_wal.contains(needle),
+            "fixture must contain shared opener line"
+        );
+
+        for (label, snippet) in [
+            (
+                "inline const block without semicolon",
+                "#[cfg(test)] const { () } Database::new(request.local_path, config);",
+            ),
+            (
+                "inline const block with semicolon",
+                "#[cfg(test)] const { () }; Database::new(request.local_path, config);",
+            ),
+            (
+                "inline const block before parenthesized statement",
+                "#[cfg(test)] const { () } (Database::new(request.local_path, config));",
+            ),
+            (
+                "inline async move block without semicolon",
+                "#[cfg(test)] async move { () } Database::new(request.local_path, config);",
+            ),
+        ] {
+            let source = valid_wal.replace(needle, &format!("    {snippet}\n{needle}"));
+            let modules = vec![("ladybug.rs".to_string(), source)];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let scanned = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                };
+                let scanned = scanned
+                    .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
+                let open_count = scanned[0].1.matches("Database::new(").count();
+                assert_eq!(
+                    open_count, 2,
+                    "{label} ({projection}): expected both opens preserved, got: {}",
+                    scanned[0].1
+                );
+            }
+            let Err(error) = check_wal_recovery_modules_contract(&modules) else {
+                panic!("{label}: WAL census must reject added production open");
+            };
+            assert!(
+                error.contains("every production open"),
+                "{label}: error must name single-opener invariant: {error}"
+            );
+        }
+
+        for (label, snippet, expected_kept, expected_dropped) in [
+            (
+                "inline const block method tail",
+                "fn f() {\n    #[cfg(test)] const { 1 }.to_string(); pub fn keep() {}\n}\n",
+                "keep",
+                "to_string",
+            ),
+            (
+                "inline const block internal open stripped",
+                "fn f() {\n    #[cfg(test)] const { Database::new(request.local_path, config); } pub fn keep() {}\n}\n",
+                "keep",
+                "Database::new(",
+            ),
+            (
+                "const item with brace initializer",
+                "#[cfg(test)] const X: usize = { 1 + 2 }; pub fn keep() {}\n",
+                "keep",
+                "usize",
+            ),
+            (
+                "const underscore item",
+                "#[cfg(test)] const _: () = { () }; pub fn keep() {}\n",
+                "keep",
+                "const",
+            ),
+        ] {
+            let modules = vec![("ladybug.rs".to_string(), snippet.to_string())];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let scanned = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                };
+                let scanned = scanned
+                    .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
+                assert!(
+                    scanned[0].1.contains(expected_kept),
+                    "{label} ({projection}): expected {expected_kept:?} preserved, got: {}",
+                    scanned[0].1
+                );
+                assert!(
+                    !scanned[0].1.contains(expected_dropped),
+                    "{label} ({projection}): expected {expected_dropped:?} stripped, got: {}",
+                    scanned[0].1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cfg_test_control_flow_condition_blocks_fail_closed() {
+        let exact_repro = "pub fn for_testing() {\n    #[cfg(test)]\n    if { true } {\n        let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n        Self::with_system_config();\n    }\n}\n";
+        let repro_modules = vec![("ladybug.rs".to_string(), exact_repro.to_string())];
+        let Err(error) = production_ladybug_sources(&repro_modules) else {
+            panic!("exact if {{ true }} repro must fail closed");
+        };
+        assert!(
+            error.to_ascii_lowercase().contains("cfg(test)"),
+            "error must name cfg(test): {error}"
+        );
+
+        let if_true_control = exact_repro.replace("if { true }", "if true");
+        let control_prod =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), if_true_control)])
+                .expect("if true control must parse");
+        let Err(error) = check_for_testing_uses_small_max_db_size(&control_prod[0].1) else {
+            panic!("if true control must fail for_testing guard");
+        };
+        assert!(
+            error.contains("max_db_size"),
+            "if true control error must name max_db_size: {error}"
+        );
+
+        for (label, snippet) in [
+            ("if block condition", "#[cfg(test)] if { true } { () }"),
+            (
+                "if negated block condition",
+                "#[cfg(test)] if !{ false } { () }",
+            ),
+            (
+                "if rhs block condition",
+                "#[cfg(test)] if a && { true } { () }",
+            ),
+            (
+                "if const block condition",
+                "#[cfg(test)] if const { true } { () }",
+            ),
+            (
+                "if unsafe block condition",
+                "#[cfg(test)] if unsafe { true } { () }",
+            ),
+            (
+                "if labeled block condition",
+                "#[cfg(test)] if 'a: { true } { () }",
+            ),
+            (
+                "if attr block condition",
+                "#[cfg(test)] if #[allow(unused)] { true } { () }",
+            ),
+            (
+                "if let struct pattern",
+                "#[cfg(test)] if let Foo { a } = x { () }",
+            ),
+            (
+                "if let block rhs",
+                "#[cfg(test)] if let Some(x) = { opt } { () }",
+            ),
+            (
+                "while block condition",
+                "#[cfg(test)] while { true } { () }",
+            ),
+            (
+                "match block scrutinee",
+                "#[cfg(test)] match { x } { _ => () }",
+            ),
+            (
+                "match closure return arrow",
+                "#[cfg(test)] match |x: i32| -> i32 { x } { _ => () }",
+            ),
+            (
+                "for block iterator",
+                "#[cfg(test)] for x in { items } { () }",
+            ),
+            (
+                "for struct pattern",
+                "#[cfg(test)] for Foo { a } in items { () }",
+            ),
+            (
+                "else if block condition",
+                "#[cfg(test)] if false {} else if { true } { () }",
+            ),
+        ] {
+            let source = format!("fn f() {{\n    {snippet}\n}}\n");
+            let modules = vec![("ladybug.rs".to_string(), source)];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let scanned = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                };
+                let Err(error) = scanned else {
+                    panic!("{label} ({projection}): must fail closed");
+                };
+                assert!(
+                    error.to_ascii_lowercase().contains("cfg(test)"),
+                    "{label} ({projection}): error must name cfg(test): {error}"
+                );
+            }
+        }
+
+        let valid_wal = wal_recovery_source_fixture();
+        let needle = "    Ok(Database::new(request.local_path, config)?)";
+        let following_block = valid_wal.replace(
+            needle,
+            &format!(
+                "    #[cfg(test)] if true {{ () }} {{ Database::new(request.local_path, config); }}\n{needle}"
+            ),
+        );
+        let Err(error) =
+            check_wal_recovery_modules_contract(&[("ladybug.rs".to_string(), following_block)])
+        else {
+            panic!("following production block after if true must be preserved and rejected");
+        };
+        assert!(
+            error.contains("every production open"),
+            "error must name single-opener invariant: {error}"
+        );
+
+        for (label, snippet) in [
+            (
+                "if let range pattern and turbofish const block",
+                "fn f() {\n    #[cfg(test)] if let 1..=3 = x { () } else if foo::<{ 1 }>() { () } else { () } pub fn keep() {}\n}\n",
+            ),
+            (
+                "if cast with static lifetime",
+                "fn f() {\n    #[cfg(test)] if x as &'static str == \"\" { () } pub fn keep() {}\n}\n",
+            ),
+            (
+                "if raw match identifier",
+                "fn f() {\n    #[cfg(test)] if r#match { () } pub fn keep() {}\n}\n",
+            ),
+        ] {
+            let modules = vec![("ladybug.rs".to_string(), snippet.to_string())];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let scanned = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                };
+                let scanned = scanned
+                    .unwrap_or_else(|error| panic!("{label} ({projection}): must parse: {error}"));
+                assert!(
+                    scanned[0].1.contains("keep"),
+                    "{label} ({projection}): expected keep preserved, got: {}",
+                    scanned[0].1
+                );
+            }
         }
     }
 }

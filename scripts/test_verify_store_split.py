@@ -26,10 +26,10 @@ M0_GUARD_DELTA_ARTIFACT = (
     / "docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json"
 )
 BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
-EXPECTED_M0_GUARD_DELTA_ADDITIONS = 129
+EXPECTED_M0_GUARD_DELTA_ADDITIONS = 132
 EXPECTED_M0_GUARD_DELTA_CHANGES = 3
 EXPECTED_M0_GUARD_DELTA_SHA256 = (
-    "f917b105ddd9c9b65a7cd6fc8e7ae2a0a2adea1e29f7ca7c9af15e15c9422950"
+    "650011bc628d4f6872c0873e5bafbd3085410383110bc70b36758bc687a040e8"
 )
 AUTHORITATIVE_TEST_LIST_COMMAND = (
     "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list"
@@ -2003,6 +2003,203 @@ pub(crate) type Alias<T> = Vec<T>;
         combined = result.stdout + result.stderr
         self.assertIn("changed:", combined)
         self.assertIn("order", combined)
+        self.assertIn("mod:store::ladybug::b", combined)
+
+    def test_extern_block_macro_sensitive_order_changes_fail(self) -> None:
+        root = self.root / "extern-order"
+        write(
+            root,
+            "src/store/ladybug/a.rs",
+            "macro_rules! pick { () => { fn sym_a(); }; }\n",
+        )
+        write(
+            root,
+            "src/store/ladybug/b.rs",
+            "macro_rules! pick { () => { fn sym_b(); }; }\n",
+        )
+        write(
+            root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            'extern "C" { pick!(); }\n'
+            "#[macro_use] mod b;\n",
+        )
+        base = self.root / "extern-order-base.json"
+        self.assertEqual(inventory(root, base).returncode, 0)
+        result = verify(base, root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        write(
+            root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "#[macro_use] mod b;\n"
+            'extern "C" { pick!(); }\n',
+        )
+        result = verify(base, root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("macro-sensitive declaration order", combined)
+        self.assertIn("extern:store::ladybug::foreign#1", combined)
+        self.assertIn("mod:store::ladybug::b", combined)
+
+        macro_root = self.root / "extern-macro-rules-order"
+        write(
+            macro_root,
+            "src/store/ladybug.rs",
+            'extern "C" { pick!(); }\n'
+            "macro_rules! pick { () => { fn sym_b(); }; }\n",
+        )
+        macro_base = self.root / "extern-macro-rules-base.json"
+        self.assertEqual(inventory(macro_root, macro_base).returncode, 0)
+        write(
+            macro_root,
+            "src/store/ladybug.rs",
+            "macro_rules! pick { () => { fn sym_b(); }; }\n"
+            'extern "C" { pick!(); }\n',
+        )
+        result = verify(macro_base, macro_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("macro-sensitive declaration order", combined)
+        self.assertIn("extern:store::ladybug::foreign#1", combined)
+        self.assertIn("macro_rules:store::ladybug::pick", combined)
+
+        same_line_root = self.root / "extern-same-line-order"
+        write(same_line_root, "src/store/ladybug/a.rs", "")
+        write(same_line_root, "src/store/ladybug/b.rs", "")
+        write(
+            same_line_root,
+            "src/store/ladybug.rs",
+            '#[macro_use] mod a; extern "C" { pick!(); } #[macro_use] mod b;\n',
+        )
+        same_line_base = self.root / "extern-same-line-base.json"
+        self.assertEqual(inventory(same_line_root, same_line_base).returncode, 0)
+        write(
+            same_line_root,
+            "src/store/ladybug.rs",
+            '#[macro_use] mod a; #[macro_use] mod b; extern "C" { pick!(); }\n',
+        )
+        result = verify(same_line_base, same_line_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("macro-sensitive declaration order", combined)
+        self.assertIn("extern:store::ladybug::foreign#1", combined)
+        self.assertIn("mod:store::ladybug::b", combined)
+
+    def test_extern_block_macro_sensitive_order_with_delta_addition_and_renumbering(self) -> None:
+        root = self.root / "extern-delta-order"
+        write(
+            root,
+            "src/store/ladybug/a.rs",
+            "macro_rules! pick { () => { fn sym_a(); }; }\n",
+        )
+        write(
+            root,
+            "src/store/ladybug/b.rs",
+            "macro_rules! pick { () => { fn sym_b(); }; }\n",
+        )
+        write(root, "src/store/ladybug/ffi.rs", "fn keep() {}\n")
+        base_source = (
+            "mod ffi;\n"
+            'extern "C" { fn f1(); }\n'
+            "#[macro_use] mod a;\n"
+            'extern "C" { pick!(); }\n'
+            "#[macro_use] mod b;\n"
+        )
+        write(root, "src/store/ladybug.rs", base_source)
+        base = self.root / "extern-delta-base.json"
+        self.assertEqual(inventory(root, base).returncode, 0)
+
+        move_map = self.root / "extern-move-map.json"
+        move_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "extern:store::ladybug::foreign#1": (
+                            "extern:store::ladybug::ffi::foreign#1"
+                        )
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        write(
+            root,
+            "src/store/ladybug/ffi.rs",
+            'fn keep() {}\nextern "C" { fn f1(); }\n',
+        )
+        write(
+            root,
+            "src/store/ladybug.rs",
+            "mod ffi;\n"
+            "#[macro_use] mod a;\n"
+            'extern "C" { pick!(); }\n'
+            "#[macro_use] mod b;\n",
+        )
+        result = verify(base, root, "--move-map", str(move_map))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        write(
+            root,
+            "src/store/ladybug.rs",
+            "mod ffi;\n"
+            "#[macro_use] mod a;\n"
+            "#[macro_use] mod b;\n"
+            'extern "C" { pick!(); }\n',
+        )
+        result = verify(base, root, "--move-map", str(move_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("macro-sensitive declaration order", combined)
+        self.assertIn("extern:store::ladybug::foreign#2", combined)
+        self.assertIn("mod:store::ladybug::b", combined)
+
+        write(root, "src/store/ladybug/ffi.rs", "fn keep() {}\n")
+        write(
+            root,
+            "src/store/ladybug.rs",
+            base_source + 'extern "C" { fn f3(); }\n',
+        )
+        current = self.root / "extern-delta-current.json"
+        self.assertEqual(inventory(root, current).returncode, 0)
+        delta = self.root / "extern-delta.json"
+        write_delta(
+            delta,
+            {
+                "schema_version": 1,
+                "additions": [
+                    {
+                        "key": "extern:store::ladybug::foreign#3",
+                        "hash": item_hashes(current)["extern:store::ladybug::foreign#3"],
+                    }
+                ],
+                "changes": [],
+            },
+        )
+        result = verify(base, root, "--approved-delta", str(delta))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        write(
+            root,
+            "src/store/ladybug.rs",
+            "mod ffi;\n"
+            'extern "C" { fn f1(); }\n'
+            "#[macro_use] mod a;\n"
+            "#[macro_use] mod b;\n"
+            'extern "C" { pick!(); }\n'
+            'extern "C" { fn f3(); }\n',
+        )
+        result = verify(base, root, "--approved-delta", str(delta))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("macro-sensitive declaration order", combined)
+        self.assertIn("extern:store::ladybug::foreign#2", combined)
         self.assertIn("mod:store::ladybug::b", combined)
 
     def test_path_qualified_macro_call_ancestry_uses_enclosing_module(self) -> None:

@@ -1864,6 +1864,208 @@ fn cfg_test_simple_comma_terminated(tokens: &[Tok], start: usize, comma: usize) 
         )
 }
 
+fn find_cfg_test_control_body_start(
+    tokens: &[Tok],
+    header_start: usize,
+    end: usize,
+    is_for: bool,
+    allow_let: bool,
+    statement_start: usize,
+) -> Result<usize, String> {
+    let unclosed =
+        || format!("unclosed attributed #[cfg(test)] statement at token {statement_start}");
+    let malformed =
+        || format!("malformed attributed #[cfg(test)] statement at token {statement_start}");
+    let mut in_pattern = is_for;
+    let mut angle_depth = 0usize;
+    let mut can_end_expr = false;
+    let mut j = header_start;
+    while j < end {
+        let tok = &tokens[j];
+        if tok.kind == TokKind::Literal {
+            if angle_depth == 0 {
+                can_end_expr = !in_pattern;
+            }
+            j += 1;
+            continue;
+        }
+        if tok.kind == TokKind::Ident {
+            let ident = tok.text.as_str();
+            let is_raw = ident.starts_with("r#");
+            j += 1;
+            if angle_depth > 0 {
+                continue;
+            }
+            if is_raw {
+                can_end_expr = !in_pattern;
+            } else if ident == "let" && allow_let {
+                in_pattern = true;
+                can_end_expr = false;
+            } else if ident == "in" && is_for && in_pattern {
+                in_pattern = false;
+                can_end_expr = false;
+            } else if matches!(
+                ident,
+                "if" | "else"
+                    | "while"
+                    | "for"
+                    | "match"
+                    | "loop"
+                    | "unsafe"
+                    | "async"
+                    | "const"
+                    | "move"
+                    | "try"
+                    | "gen"
+                    | "return"
+                    | "break"
+                    | "continue"
+                    | "yield"
+                    | "let"
+                    | "in"
+                    | "macro"
+                    | "macro_rules"
+                    | "fn"
+                    | "struct"
+                    | "enum"
+                    | "union"
+                    | "trait"
+                    | "impl"
+                    | "mod"
+                    | "static"
+                    | "use"
+                    | "extern"
+                    | "pub"
+                    | "where"
+                    | "do"
+                    | "box"
+                    | "become"
+            ) {
+                return Err(format!(
+                    "unsupported attributed #[cfg(test)] control-flow condition keyword at token {}: {ident}",
+                    j - 1
+                ));
+            } else if matches!(ident, "as" | "mut" | "ref" | "dyn" | "crate" | "super") {
+                can_end_expr = false;
+            } else {
+                can_end_expr = !in_pattern;
+            }
+            continue;
+        }
+        let text = tok.text.as_str();
+        if text == "(" {
+            j = matching_delim_end(tokens, j, "(", ")").ok_or_else(unclosed)?;
+            if angle_depth == 0 {
+                can_end_expr = !in_pattern;
+            }
+            continue;
+        }
+        if text == "[" {
+            j = matching_delim_end(tokens, j, "[", "]").ok_or_else(unclosed)?;
+            if angle_depth == 0 {
+                can_end_expr = !in_pattern;
+            }
+            continue;
+        }
+        if text == "{" {
+            if angle_depth > 0 {
+                j = matching_delim_end(tokens, j, "{", "}").ok_or_else(unclosed)?;
+                continue;
+            }
+            if in_pattern || !can_end_expr {
+                return Err(format!(
+                    "unsupported attributed #[cfg(test)] control-flow condition block at token {j}"
+                ));
+            }
+            return Ok(j);
+        }
+        if matches!(text, ";" | "}" | ")" | "]") {
+            return Err(malformed());
+        }
+        if text == "#" && tokens_is(tokens, j + 1, "[") {
+            j = matching_delim_end(tokens, j + 1, "[", "]").ok_or_else(unclosed)?;
+            if angle_depth == 0 {
+                can_end_expr = false;
+            }
+            continue;
+        }
+        if angle_depth == 0 && text == "-" && tokens_is(tokens, j + 1, ">") {
+            return Err(format!(
+                "unsupported attributed #[cfg(test)] control-flow header arrow at token {j}"
+            ));
+        }
+        if text == "<" {
+            let turbofish =
+                j >= 2 && tokens_is(tokens, j - 1, ":") && tokens_is(tokens, j - 2, ":");
+            if angle_depth > 0 {
+                angle_depth += 1;
+            } else if turbofish {
+                angle_depth = 1;
+            }
+            if angle_depth == 0 {
+                can_end_expr = false;
+            }
+            j += 1;
+            continue;
+        }
+        if text == ">" {
+            let prev_arrow_or_fat = j > 0
+                && tokens[j - 1].kind == TokKind::Punct
+                && (tokens[j - 1].text == "-" || tokens[j - 1].text == "=");
+            if angle_depth > 0 && !prev_arrow_or_fat {
+                angle_depth -= 1;
+                if angle_depth == 0 {
+                    can_end_expr = !in_pattern;
+                }
+            } else if angle_depth == 0 {
+                can_end_expr = false;
+            }
+            j += 1;
+            continue;
+        }
+        if text == "'" {
+            j += 1;
+            if matches!(tokens.get(j), Some(tok) if tok.kind == TokKind::Ident) {
+                j += 1;
+            }
+            if angle_depth == 0 {
+                can_end_expr = false;
+            }
+            continue;
+        }
+        if angle_depth == 0 && text == "=" {
+            let prev_punct = (j > 0)
+                .then(|| &tokens[j - 1])
+                .filter(|prev| prev.kind == TokKind::Punct)
+                .map(|prev| prev.text.as_str());
+            let next_punct = tokens
+                .get(j + 1)
+                .filter(|next| next.kind == TokKind::Punct)
+                .map(|next| next.text.as_str());
+            let standalone_eq = !matches!(
+                prev_punct,
+                Some("!" | "<" | ">" | "=" | "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | ".")
+            ) && !matches!(next_punct, Some("=" | ">"));
+            if in_pattern && standalone_eq {
+                in_pattern = false;
+            }
+            can_end_expr = false;
+            j += 1;
+            continue;
+        }
+        if angle_depth == 0 && text == "?" {
+            can_end_expr = !in_pattern;
+            j += 1;
+            continue;
+        }
+        if angle_depth == 0 {
+            can_end_expr = false;
+        }
+        j += 1;
+    }
+    Err(unclosed())
+}
+
 fn find_cfg_test_statement_end(
     tokens: &[Tok],
     start: usize,
@@ -1875,6 +2077,42 @@ fn find_cfg_test_statement_end(
     let first = tokens[start].text.as_str();
     let is_if = first == "if";
     let control = matches!(first, "if" | "match" | "for" | "while" | "loop");
+    let unclosed = || format!("unclosed attributed #[cfg(test)] statement at token {start}");
+    let malformed = || format!("malformed attributed #[cfg(test)] statement at token {start}");
+    if control {
+        let mut j = if first == "loop" {
+            if !tokens_is(tokens, start + 1, "{") {
+                return Err(malformed());
+            }
+            matching_delim_end(tokens, start + 1, "{", "}").ok_or_else(unclosed)?
+        } else {
+            let body_open = find_cfg_test_control_body_start(
+                tokens,
+                start + 1,
+                end,
+                first == "for",
+                is_if || first == "while",
+                start,
+            )?;
+            matching_delim_end(tokens, body_open, "{", "}").ok_or_else(unclosed)?
+        };
+        if is_if {
+            while tokens_ident_is(tokens, j, "else") {
+                j += 1;
+                if tokens_ident_is(tokens, j, "if") {
+                    let body_open =
+                        find_cfg_test_control_body_start(tokens, j + 1, end, false, true, start)?;
+                    j = matching_delim_end(tokens, body_open, "{", "}").ok_or_else(unclosed)?;
+                } else if tokens_is(tokens, j, "{") {
+                    j = matching_delim_end(tokens, j, "{", "}").ok_or_else(unclosed)?;
+                    break;
+                } else {
+                    return Err(malformed());
+                }
+            }
+        }
+        return consume_cfg_test_block_tail(tokens, j, end, start, false).map(Some);
+    }
     let is_declaration = matches!(tokens.get(start), Some(tok) if tok.kind == TokKind::Ident)
         && tokens_is(tokens, start + 1, ":")
         && !tokens_is(tokens, start + 2, ":");
@@ -1883,22 +2121,8 @@ fn find_cfg_test_statement_end(
         && tokens_is(tokens, start + 1, "=")
         && !tokens_is(tokens, start + 2, "=")
         && !tokens_is(tokens, start + 2, ">");
-    let allow_comma = !is_assignment
-        && !matches!(
-            first,
-            "let"
-                | "if"
-                | "match"
-                | "for"
-                | "while"
-                | "loop"
-                | "return"
-                | "break"
-                | "continue"
-                | "move"
-        );
-    let unclosed = || format!("unclosed attributed #[cfg(test)] statement at token {start}");
-    let malformed = || format!("malformed attributed #[cfg(test)] statement at token {start}");
+    let allow_comma =
+        !is_assignment && !matches!(first, "let" | "return" | "break" | "continue" | "move");
     let mut angle_depth = 0usize;
     let mut j = start;
     while j < end {
@@ -1911,7 +2135,7 @@ fn find_cfg_test_statement_end(
             j = matching_delim_end(tokens, j, "[", "]").ok_or_else(unclosed)?;
             continue;
         }
-        if !control && tokens_ident_is(tokens, j, "as") {
+        if tokens_ident_is(tokens, j, "as") {
             return Err(format!(
                 "unsupported attributed #[cfg(test)] cast expression at token {j}"
             ));
@@ -1939,48 +2163,6 @@ fn find_cfg_test_statement_end(
         }
         if text == "{" {
             j = matching_delim_end(tokens, j, "{", "}").ok_or_else(unclosed)?;
-            if control && angle_depth == 0 {
-                if is_if {
-                    while tokens_ident_is(tokens, j, "else") {
-                        j += 1;
-                        if tokens_ident_is(tokens, j, "if") {
-                            j += 1;
-                            let mut found_block = false;
-                            while j < end {
-                                if tokens_is(tokens, j, "(") {
-                                    j = matching_delim_end(tokens, j, "(", ")")
-                                        .ok_or_else(unclosed)?;
-                                    continue;
-                                }
-                                if tokens_is(tokens, j, "[") {
-                                    j = matching_delim_end(tokens, j, "[", "]")
-                                        .ok_or_else(unclosed)?;
-                                    continue;
-                                }
-                                if tokens_is(tokens, j, "{") {
-                                    j = matching_delim_end(tokens, j, "{", "}")
-                                        .ok_or_else(unclosed)?;
-                                    found_block = true;
-                                    break;
-                                }
-                                if tokens_is(tokens, j, ";") || tokens_is(tokens, j, "}") {
-                                    return Err(malformed());
-                                }
-                                j += 1;
-                            }
-                            if !found_block {
-                                return Err(malformed());
-                            }
-                        } else if tokens_is(tokens, j, "{") {
-                            j = matching_delim_end(tokens, j, "{", "}").ok_or_else(unclosed)?;
-                            break;
-                        } else {
-                            return Err(malformed());
-                        }
-                    }
-                }
-                return consume_cfg_test_block_tail(tokens, j, end, start, false).map(Some);
-            }
             if block_led && angle_depth == 0 {
                 return consume_cfg_test_block_tail(tokens, j, end, start, false).map(Some);
             }
@@ -2031,7 +2213,9 @@ fn parse_cfg_test_item(
     if j >= tokens.len() {
         return Err("malformed #[cfg(test)] item: unexpected end of input".to_string());
     }
+    let mut saw_item_qualifier = false;
     while tokens_ident_is(tokens, j, "pub") {
+        saw_item_qualifier = true;
         j += 1;
         if tokens_is(tokens, j, "(") {
             j = matching_delim_end(tokens, j, "(", ")")
@@ -2039,10 +2223,20 @@ fn parse_cfg_test_item(
         }
     }
     loop {
-        if tokens_ident_is(tokens, j, "unsafe")
-            || tokens_ident_is(tokens, j, "async")
-            || tokens_ident_is(tokens, j, "default")
-        {
+        if tokens_ident_is(tokens, j, "unsafe") || tokens_ident_is(tokens, j, "default") {
+            saw_item_qualifier = true;
+            j += 1;
+            continue;
+        }
+        if tokens_ident_is(tokens, j, "async") {
+            if !saw_item_qualifier
+                && tokens_ident_is(tokens, j + 1, "move")
+                && tokens_is(tokens, j + 2, "{")
+            {
+                j += 2;
+                break;
+            }
+            saw_item_qualifier = true;
             j += 1;
             continue;
         }
@@ -2050,6 +2244,7 @@ fn parse_cfg_test_item(
             if tokens_ident_is(tokens, j + 1, "crate") {
                 break;
             }
+            saw_item_qualifier = true;
             j += 1;
             if matches!(tokens.get(j), Some(tok) if tok.kind == TokKind::Literal) {
                 j += 1;
@@ -2057,12 +2252,20 @@ fn parse_cfg_test_item(
             continue;
         }
         if tokens_ident_is(tokens, j, "const") {
+            let is_const_extern_item = tokens_ident_is(tokens, j + 1, "extern")
+                && !tokens_ident_is(tokens, j + 2, "crate");
             if tokens_ident_is(tokens, j + 1, "fn")
                 || tokens_ident_is(tokens, j + 1, "unsafe")
                 || tokens_ident_is(tokens, j + 1, "async")
+                || is_const_extern_item
             {
+                saw_item_qualifier = true;
                 j += 1;
                 continue;
+            }
+            if !saw_item_qualifier && tokens_is(tokens, j + 1, "{") {
+                j += 1;
+                break;
             }
             break;
         }
@@ -5058,4 +5261,186 @@ fn cfg_test_path_attribute_modules_fail_closed() {
     let positive = format!("#[path::custom_attr]\n{impl_text}");
     check_contract_overrides(&[("ladybug.rs", positive.as_str())])
         .expect("namespaced #[path::custom_attr] must not be rejected as #[path]");
+}
+
+#[test]
+fn cfg_test_inline_const_and_async_move_blocks_preserve_following_statements() {
+    let tokens_text = |src: &str| {
+        let modules = production_tokens_from_modules(&[("ladybug.rs", src)])
+            .unwrap_or_else(|error| panic!("scan failed for {src:?}: {error}"));
+        modules
+            .iter()
+            .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    for (label, snippet, expected_kept, expected_dropped) in [
+        (
+            "inline const block without semicolon",
+            "fn f() {\n    #[cfg(test)] const { () } prod_call();\n}\n",
+            "prod_call",
+            "const",
+        ),
+        (
+            "inline const block with semicolon",
+            "fn f() {\n    #[cfg(test)] const { () }; prod_call();\n}\n",
+            "prod_call",
+            "const",
+        ),
+        (
+            "inline const block before parenthesized statement",
+            "fn f() {\n    #[cfg(test)] const { () } (prod_call());\n}\n",
+            "prod_call",
+            "const",
+        ),
+        (
+            "inline const block method tail",
+            "fn f() {\n    #[cfg(test)] const { 1 }.to_string(); pub fn keep() {}\n}\n",
+            "keep",
+            "to_string",
+        ),
+        (
+            "const item with brace initializer",
+            "#[cfg(test)] const X: usize = { 1 + 2 }; pub fn keep() {}\n",
+            "keep",
+            "usize",
+        ),
+        (
+            "const underscore item",
+            "#[cfg(test)] const _: () = { () }; pub fn keep() {}\n",
+            "keep",
+            "const",
+        ),
+        (
+            "inline async move block without semicolon",
+            "fn f() {\n    #[cfg(test)] async move { () } prod_call();\n}\n",
+            "prod_call",
+            "async",
+        ),
+    ] {
+        let rendered = tokens_text(snippet);
+        assert!(
+            rendered.contains(expected_kept),
+            "{label}: expected {expected_kept:?} preserved, got: {rendered}"
+        );
+        assert!(
+            !rendered.contains(expected_dropped),
+            "{label}: expected {expected_dropped:?} stripped, got: {rendered}"
+        );
+    }
+}
+
+#[test]
+fn cfg_test_control_flow_condition_blocks_fail_closed() {
+    for (label, snippet) in [
+        ("if block condition", "#[cfg(test)] if { true } { () }"),
+        (
+            "if negated block condition",
+            "#[cfg(test)] if !{ false } { () }",
+        ),
+        (
+            "if rhs block condition",
+            "#[cfg(test)] if a && { true } { () }",
+        ),
+        (
+            "if const block condition",
+            "#[cfg(test)] if const { true } { () }",
+        ),
+        (
+            "if unsafe block condition",
+            "#[cfg(test)] if unsafe { true } { () }",
+        ),
+        (
+            "if labeled block condition",
+            "#[cfg(test)] if 'a: { true } { () }",
+        ),
+        (
+            "if attr block condition",
+            "#[cfg(test)] if #[allow(unused)] { true } { () }",
+        ),
+        (
+            "if let struct pattern",
+            "#[cfg(test)] if let Foo { a } = x { () }",
+        ),
+        (
+            "if let block rhs",
+            "#[cfg(test)] if let Some(x) = { opt } { () }",
+        ),
+        (
+            "while block condition",
+            "#[cfg(test)] while { true } { () }",
+        ),
+        (
+            "match block scrutinee",
+            "#[cfg(test)] match { x } { _ => () }",
+        ),
+        (
+            "match closure return arrow",
+            "#[cfg(test)] match |x: i32| -> i32 { x } { _ => () }",
+        ),
+        (
+            "for block iterator",
+            "#[cfg(test)] for x in { items } { () }",
+        ),
+        (
+            "for struct pattern",
+            "#[cfg(test)] for Foo { a } in items { () }",
+        ),
+        (
+            "else if block condition",
+            "#[cfg(test)] if false {} else if { true } { () }",
+        ),
+    ] {
+        let src = format!("fn f() {{\n    {snippet}\n}}\n");
+        let Err(error) = production_tokens_from_modules(&[("ladybug.rs", src.as_str())]) else {
+            panic!("{label}: production_tokens_from_modules must fail closed");
+        };
+        assert!(
+            error.to_ascii_lowercase().contains("cfg(test)"),
+            "{label}: error must name cfg(test): {error}"
+        );
+        let Err(error) = check_contract_overrides(&[("ladybug.rs", src.as_str())]) else {
+            panic!("{label}: check_contract_overrides must fail closed");
+        };
+        assert!(
+            error.to_ascii_lowercase().contains("cfg(test)"),
+            "{label}: override error must name cfg(test): {error}"
+        );
+    }
+
+    for (label, snippet, expected_kept) in [
+        (
+            "following production block preserved",
+            "fn f() {\n    #[cfg(test)] if true { () } { prod_call(); }\n}\n",
+            "prod_call",
+        ),
+        (
+            "if let range pattern and turbofish const block",
+            "fn f() {\n    #[cfg(test)] if let 1..=3 = x { () } else if foo::<{ 1 }>() { () } else { () } pub fn keep() {}\n}\n",
+            "keep",
+        ),
+        (
+            "if cast with static lifetime",
+            "fn f() {\n    #[cfg(test)] if x as &'static str == \"\" { () } pub fn keep() {}\n}\n",
+            "keep",
+        ),
+        (
+            "if raw match identifier",
+            "fn f() {\n    #[cfg(test)] if r#match { () } pub fn keep() {}\n}\n",
+            "keep",
+        ),
+    ] {
+        let modules = production_tokens_from_modules(&[("ladybug.rs", snippet)])
+            .unwrap_or_else(|error| panic!("{label}: must parse cleanly: {error}"));
+        let rendered = modules
+            .iter()
+            .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            rendered.contains(expected_kept),
+            "{label}: expected {expected_kept:?} preserved, got: {rendered}"
+        );
+    }
 }

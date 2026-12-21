@@ -1576,18 +1576,19 @@ def _verify_macro_sensitive_order(
     base_items: list[dict],
     current_items: list[dict],
     renames: dict[str, str],
-    ordered_kinds: set[str],
+    valid_additions: dict[str, str],
+    valid_changes: dict[str, tuple[str, str]],
     failures: list[str],
 ) -> None:
     macro_sensitive_kinds = {"mod", "macro_rules"}
     base_by_module: dict[str, list[dict]] = {}
     for item in base_items:
-        if item["kind"] in ordered_kinds:
+        if item["kind"] == "use":
             continue
         base_by_module.setdefault(_item_enclosing_module(item), []).append(item)
     current_by_module: dict[str, list[dict]] = {}
     for item in current_items:
-        if item["kind"] in ordered_kinds:
+        if item["kind"] == "use":
             continue
         current_by_module.setdefault(_item_enclosing_module(item), []).append(item)
     for module in sorted(set(base_by_module) & set(current_by_module)):
@@ -1598,27 +1599,77 @@ def _verify_macro_sensitive_order(
             current_by_module[module], key=lambda item: (item["file"], item["line"])
         )
         current_pos = {item["key"]: idx for idx, item in enumerate(current_group)}
-        common_base: list[tuple[int, dict, str]] = []
+        claimed_extern_idxs = {
+            idx
+            for idx, item in enumerate(current_group)
+            if item["kind"] == "extern" and item["key"] in valid_additions
+        }
+        extern_targets: dict[int, int] = {}
         for idx, item in enumerate(base_group):
-            target_key = renames.get(item["key"], item["key"])
+            if item["kind"] != "extern":
+                continue
+            key = item["key"]
+            if key in renames:
+                target_idx = current_pos.get(renames[key])
+                if (
+                    target_idx is not None
+                    and current_group[target_idx]["kind"] == "extern"
+                    and target_idx not in claimed_extern_idxs
+                ):
+                    extern_targets[idx] = target_idx
+                    claimed_extern_idxs.add(target_idx)
+            elif key in valid_changes:
+                target_idx = current_pos.get(key)
+                if (
+                    target_idx is not None
+                    and current_group[target_idx]["kind"] == "extern"
+                    and target_idx not in claimed_extern_idxs
+                ):
+                    extern_targets[idx] = target_idx
+                    claimed_extern_idxs.add(target_idx)
+        common_base: list[tuple[int, dict, int]] = []
+        for idx, item in enumerate(base_group):
+            key = item["key"]
+            if item["kind"] == "extern":
+                if idx in extern_targets:
+                    common_base.append((idx, item, extern_targets[idx]))
+                elif key not in renames:
+                    match_idx = next(
+                        (
+                            c_idx
+                            for c_idx, c_item in enumerate(current_group)
+                            if c_item["kind"] == "extern"
+                            and c_idx not in claimed_extern_idxs
+                            and c_item["hash"] == item["hash"]
+                        ),
+                        None,
+                    )
+                    if match_idx is not None:
+                        claimed_extern_idxs.add(match_idx)
+                        common_base.append((idx, item, match_idx))
+                continue
+            target_key = renames.get(key, key)
             if target_key in current_pos:
-                common_base.append((idx, item, target_key))
+                common_base.append((idx, item, current_pos[target_key]))
         sensitive = [
-            (idx, item, target_key)
-            for idx, item, target_key in common_base
+            (idx, item, current_idx)
+            for idx, item, current_idx in common_base
             if item["kind"] in macro_sensitive_kinds
         ]
         if not sensitive:
             continue
         reported: set[tuple[str, str]] = set()
-        for sensitive_idx, sensitive_item, sensitive_target in sensitive:
+        for sensitive_idx, sensitive_item, sensitive_current_idx in sensitive:
             sensitive_key = sensitive_item["key"]
-            for other_idx, other_item, other_target in common_base:
+            for other_idx, other_item, other_current_idx in common_base:
                 other_key = other_item["key"]
-                if other_key == sensitive_key or sensitive_target == other_target:
+                if (
+                    other_key == sensitive_key
+                    or sensitive_current_idx == other_current_idx
+                ):
                     continue
                 if (sensitive_idx < other_idx) != (
-                    current_pos[sensitive_target] < current_pos[other_target]
+                    sensitive_current_idx < other_current_idx
                 ):
                     pair = (
                         (sensitive_key, other_key)
@@ -1709,7 +1760,7 @@ def verify_tree(
         failures,
     )
     _verify_macro_sensitive_order(
-        base_items, current_items, renames, ordered_kinds, failures
+        base_items, current_items, renames, valid_additions, valid_changes, failures
     )
     remaining = {
         key: item
