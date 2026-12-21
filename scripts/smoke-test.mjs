@@ -408,14 +408,14 @@ async function daemonDied(home, bin, handshake, client) {
     () => (settled = true)
   )
   const up = async () => daemonRunning(bin) || (await portOpen(DAEMON_PORT))
-  const started = await poll(async () => settled || (await up()), MINUTE, 1000)
+  const started = await poll(async () => settled || (await up()), 30_000, 1000)
   if (settled) return
   // Finding the reason stops the MCP program too; its own error must not
   // win over this one.
   if (!started) {
     client.dying = true
     const said = lastLines(client.process.tail)
-    throw new Error(`the MCP program started no daemon in 60s: ${said}`)
+    throw new Error(`the MCP program started no daemon in 30s: ${said}`)
   }
   await poll(async () => settled || !(await up()), Infinity, 1000)
   if (settled) return
