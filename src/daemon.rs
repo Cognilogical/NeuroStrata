@@ -2353,12 +2353,19 @@ async fn handle_delete(
 /// a mutating endpoint reporting success for a row it did not touch.
 async fn handle_memory_archive(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<ArchiveReq>,
 ) -> (axum::http::StatusCode, String) {
-    let outcome = crate::handlers::archive_memory::archive_memory(
-        serde_json::json!({ "namespace": req.namespace, "id": req.id }),
-        state.vector_store.clone(),
-        state.bus.clone(),
+    // The handler gates writes on the access list, so it must run as the
+    // request's principal, not the daemon process's default one.
+    let principal = request_authenticated_principal(&headers);
+    let outcome = crate::server::with_authenticated_principal(
+        &principal,
+        crate::handlers::archive_memory::archive_memory(
+            serde_json::json!({ "namespace": req.namespace, "id": req.id }),
+            state.vector_store.clone(),
+            state.bus.clone(),
+        ),
     )
     .await;
     let status = match &outcome {
@@ -3262,32 +3269,70 @@ async fn handle_http_session_event(
 ) -> impl axum::response::IntoResponse {
     let principal = request_authenticated_principal(&headers);
     let event = crate::task::session_events::SessionEvent::from_json(&req);
-    // The ledger folds the namespace's case, so the raw name reaches the
-    // scope a file touch wrote under its resolved name.
-    if let Some(namespace) = event
-        .namespace
-        .as_deref()
-        .filter(|ns| crate::server::check_namespace_arg(ns).is_ok())
-    {
-        // As the caller, like a tool call: both must reach the same scope.
-        crate::server::as_principal(&principal, || {
-            crate::task::session_events::begin_recall_epoch(&event, namespace, &state.delivered)
-        });
-    }
-    // A session the plugin does not report on (a child, another folder):
-    // its recall epoch starts over and nothing else is applied.
-    if req.get("recall_only").and_then(serde_json::Value::as_bool) == Some(true) {
-        return (
-            axum::http::StatusCode::OK,
-            axum::Json(serde_json::json!({"ok": true, "recall_only": true})),
-        );
+    let recall_only = req.get("recall_only").and_then(serde_json::Value::as_bool) == Some(true);
+    if recall_only {
+        // A session the plugin does not report on (a child, another folder):
+        // its recall epoch starts over and nothing else is applied. The
+        // folder check runs first: a report from a folder the namespace does
+        // not own neither resets an epoch nor is applied (F0374).
+        let reply = match crate::task::session_events::report_namespace_checked(
+            &event,
+            &state.vector_store,
+        )
+        .await
+        {
+            Ok(resolved_namespace) => {
+                // As the caller, like a tool call: both must reach the
+                // same scope. Resolved to the stored namespace id so the
+                // reset reaches the scope a file touch recorded (#666 V20).
+                crate::server::as_principal(&principal, || {
+                    crate::task::session_events::begin_recall_epoch(
+                        &event,
+                        &resolved_namespace,
+                        &state.delivered,
+                    )
+                });
+                serde_json::json!({"ok": true, "recall_only": true})
+            }
+            Err(reason) => serde_json::json!({
+                "ok": reason != crate::task::session_events::FOLDER_NOT_AUTHORIZED,
+                "did": [],
+                "skipped": reason,
+                "recall_only": true,
+            }),
+        };
+        let status =
+            axum::http::StatusCode::from_u16(crate::task::session_events::http_status(&reply))
+                .unwrap_or(axum::http::StatusCode::OK);
+        return (status, axum::Json(reply));
     }
     let reply = crate::task::session_events::handle_session_event(
-        event,
+        event.clone(),
         state.vector_store.clone(),
         &principal,
     )
     .await;
+    // The reset runs only for a report the daemon did not refuse: a skipped
+    // report applies nothing, not even an epoch reset (F0374). Resolve to
+    // the stored namespace id so it reaches the scope a file touch recorded
+    // (#666 V20).
+    if reply.get("skipped").is_none_or(serde_json::Value::is_null) {
+        if let Some(namespace) = event
+            .namespace
+            .as_deref()
+            .filter(|ns| crate::server::check_namespace_arg(ns).is_ok())
+        {
+            let resolved_namespace =
+                crate::server::resolve_namespace(&state.vector_store, namespace).await;
+            crate::server::as_principal(&principal, || {
+                crate::task::session_events::begin_recall_epoch(
+                    &event,
+                    &resolved_namespace,
+                    &state.delivered,
+                )
+            });
+        }
+    }
     let status = axum::http::StatusCode::from_u16(crate::task::session_events::http_status(&reply))
         .unwrap_or(axum::http::StatusCode::OK);
     (status, axum::Json(reply))
@@ -3932,6 +3977,15 @@ mod tests {
             Ok(RelocateOutcome::Moved)
         }
         async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        async fn list_marked_registry_rows(
+            &self,
+            _namespace: &str,
+            _limit: usize,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            // No registry rows are ever seeded here: the honest answer is an
+            // empty list, not the trait's "unsupported" error.
             Ok(Vec::new())
         }
         async fn export_graph(
@@ -5038,6 +5092,99 @@ mod tests {
         daemon.await.unwrap().unwrap();
     }
 
+    /// The archive route runs the handler as the request's principal, so the
+    /// `visible_to` write gate sees the caller and not the daemon process. A
+    /// viewer may read the row but not archive it: the route answers exactly
+    /// what a missing row gets, and nothing is written. An editor entry
+    /// admits the same request.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // current-thread runtime; nothing here re-takes it
+    async fn the_archive_route_gates_on_the_request_principal() {
+        use tower::ServiceExt;
+
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        let root = scratch_root("archive-acl-route");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let store = Arc::new(RecordingStore::default());
+        for (id, visible_to) in [
+            ("viewer-row", serde_json::json!(["viewer-user"])),
+            (
+                "editor-row",
+                serde_json::json!([{ "principal": "editor-user", "role": "editor" }]),
+            ),
+        ] {
+            store.seeded.lock().unwrap().push((
+                "acl-test".to_string(),
+                id.to_string(),
+                vec![0.0; 8],
+                MemoryPayload {
+                    content: format!("row {id}"),
+                    memory_type: "fact".to_string(),
+                    location: String::new(),
+                    user_id: "owner-user".to_string(),
+                    agent_name: None,
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({ "visible_to": visible_to }),
+                },
+            ));
+        }
+        let state = state_with_store(&root, vec![], store.clone()).await;
+        let app = Router::new()
+            .route("/memory/archive", post(handle_memory_archive))
+            .with_state(state.clone())
+            .layer(axum::middleware::from_fn_with_state(state, auth_middleware));
+        let request = |id: &'static str, as_principal: &'static str| {
+            axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/memory/archive")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .header(
+                    axum::http::header::AUTHORIZATION,
+                    "Bearer test-daemon-token",
+                )
+                .header("x-neurostrata-principal", as_principal)
+                .body(axum::body::Body::from(
+                    serde_json::json!({ "namespace": "acl-test", "id": id }).to_string(),
+                ))
+                .unwrap()
+        };
+
+        let response = app
+            .clone()
+            .oneshot(request("viewer-row", "viewer-user"))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::NOT_FOUND,
+            "a viewer may read the row but not archive it"
+        );
+        let body = response_body(response).await;
+        assert!(body.contains("No memory with id viewer-row"), "{body}");
+        assert!(
+            store.upserts().is_empty(),
+            "a refused archive through the route writes nothing: {:?}",
+            store.upserts()
+        );
+
+        let response = app
+            .oneshot(request("editor-row", "editor-user"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert!(
+            store
+                .upserts()
+                .iter()
+                .any(|(ns, id, _, _)| ns == "acl-test" && id == "editor-row"),
+            "an editor entry admits the archive: {:?}",
+            store.upserts()
+        );
+    }
+
     /// `POST /bus/metrics` and `neurostrata-mcp bus-metrics` must be the same
     /// answer to the same question, so the route is held to the handler's
     /// field set. The values differ on purpose -- the route reads the daemon's
@@ -5868,8 +6015,9 @@ mod tests {
         )
         .unwrap();
 
-        // CLI chat body (the CLI calls handle_chat_ask with no request scope).
-        let cli_out = crate::server::handle_chat_ask(&args, state.embedder.clone(), store).await;
+        // CLI chat body (the CLI calls handle_chat_ask_cli with no request scope).
+        let cli_out =
+            crate::server::handle_chat_ask_cli(&args, state.embedder.clone(), store).await;
         let cli: serde_json::Value = serde_json::from_str(&cli_out).unwrap();
 
         for (path, body) in [("mcp", &mcp), ("http", &http), ("cli", &cli)] {
@@ -5892,6 +6040,15 @@ mod tests {
         use axum::response::IntoResponse;
         let root = scratch_root("session-event-ledger");
         std::fs::create_dir_all(&root).unwrap();
+        // A folder the namespace does not own: its marker names another one,
+        // so the folder check refuses reports from it.
+        let foreign_root = scratch_root("session-event-ledger-foreign");
+        std::fs::create_dir_all(&foreign_root).unwrap();
+        crate::root_marker::write_new_marker(
+            &foreign_root,
+            &crate::root_marker::RootConfig::new("other-ns"),
+        )
+        .unwrap();
         let state = caller_path_state(&root, vec![]).await;
         // As file_touch_plan builds it for memories stored under "NS", in a
         // request without a principal header.
@@ -5911,7 +6068,7 @@ mod tests {
         }
         let body = serde_json::json!({
             "namespace": "ns", "session_id": "s1", "folder": root.to_string_lossy(),
-            "kind": "compact", "reason": "auto"
+            "kind": "start", "reason": "clear"
         });
         let _ = handle_http_session_event(
             State(state.clone()),
@@ -5925,21 +6082,46 @@ mod tests {
             .delivered
             .is_delivered(&scope("s1", Some("a1")), "m1#abc"));
         assert!(state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
-        // A recall-only report resets the epoch and applies nothing else.
+        // A recall-only report from a folder the namespace does not own
+        // resets nothing: the delivered key is neither dropped from the
+        // ledger nor re-sent (F0374).
         state.delivered.mark_delivered(&scope("s2", None), &key);
-        let only = serde_json::json!({
-            "namespace": "ns", "session_id": "s2", "folder": "/elsewhere",
+        let foreign = serde_json::json!({
+            "namespace": "ns", "session_id": "s2", "folder": foreign_root.to_string_lossy(),
             "kind": "compact", "recall_only": true
         });
         let reply = handle_http_session_event(
             State(state.clone()),
             axum::http::HeaderMap::new(),
-            Json(only),
+            Json(foreign),
+        )
+        .await
+        .into_response();
+        assert_eq!(reply.status(), axum::http::StatusCode::FORBIDDEN);
+        assert!(
+            state.delivered.is_delivered(&scope("s2", None), "m1#abc"),
+            "a foreign folder's recall-only report must not drop the key"
+        );
+        // The same report from an owned folder resets the epoch once and
+        // applies nothing else.
+        let ours = serde_json::json!({
+            "namespace": "ns", "session_id": "s2", "folder": root.to_string_lossy(),
+            "kind": "compact", "recall_only": true
+        });
+        let reply = handle_http_session_event(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(ours),
         )
         .await
         .into_response();
         assert_eq!(reply.status(), axum::http::StatusCode::OK);
         assert!(!state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
+        // A touch that records after the reset suppresses the next one: the
+        // reset did not leave the scope unable to record (no repeated
+        // re-send).
+        state.delivered.mark_delivered(&scope("s2", None), &key);
+        assert!(state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
     }
 
     /// One client's two routes into the ledger, over a real store with one
@@ -5947,6 +6129,9 @@ mod tests {
     /// accepts the principal the header names. `who: None` sends no header.
     struct LedgerRoutes {
         state: AppState,
+        /// The namespace's project root: reports must come from it to be
+        /// applied at all (F0374).
+        root: std::path::PathBuf,
         _base: crate::test_support::BasePrincipal,
     }
 
@@ -5975,6 +6160,7 @@ mod tests {
             let state = state_with_store(&root, vec![], store).await;
             Self {
                 state,
+                root,
                 _base: crate::test_support::base_principal("admin"),
             }
         }
@@ -5993,7 +6179,7 @@ mod tests {
         /// A start of session `s1` for `reason`, over POST /session/event.
         async fn report(&self, who: Option<&'static str>, reason: &str) {
             let event = serde_json::json!({
-                "namespace": "ns", "session_id": "s1", "folder": "/elsewhere",
+                "namespace": "ns", "session_id": "s1", "folder": self.root.to_string_lossy(),
                 "kind": "start", "reason": reason, "recall_only": true
             });
             let _ = with_authenticated_admin_transport(handle_http_session_event(
@@ -6007,7 +6193,7 @@ mod tests {
         /// An end of session `s1`, over POST /session/event.
         async fn end(&self, who: Option<&'static str>) {
             let event = serde_json::json!({
-                "namespace": "ns", "session_id": "s1", "folder": "/elsewhere",
+                "namespace": "ns", "session_id": "s1", "folder": self.root.to_string_lossy(),
                 "kind": "end", "recall_only": true
             });
             let _ = with_authenticated_admin_transport(handle_http_session_event(

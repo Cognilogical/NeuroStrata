@@ -361,6 +361,13 @@ describe('audit W1 follow-ups on openclaw (#326)', () => {
             memory_type: 'rule',
             content: 'Claim before editing.',
             delivery_key: 'rule-1#abc'
+          },
+          {
+            id: 'rule-2',
+            valid_from: '2026-01-01T00:00:00Z',
+            memory_type: 'rule',
+            content: 'Read before editing.',
+            delivery_key: 'rule-2#def'
           }
         ]
       }))
@@ -428,8 +435,17 @@ describe('audit W1 follow-ups on openclaw (#326)', () => {
       assert.equal(touch.stateless, true, JSON.stringify(touch))
       assert.equal(touch.session_id, 'host-1', JSON.stringify(touch))
       assert.ok(
-        warned.some((m) => m.includes('File-touch prefetch failed')),
-        JSON.stringify(warned)
+        warned.some(
+          (m) =>
+            m.includes('File-touch recall not injected') &&
+            m.includes('injectSystemMessage is unavailable') &&
+            m.includes('(1 recall(s) lost)')
+        ),
+        `injection loss is disclosed with its recall count, not its snippet count: ${JSON.stringify(warned)}`
+      )
+      assert.ok(
+        !warned.some((m) => m.includes('File-touch prefetch failed')),
+        `the prefetch succeeded; it is not an error: ${JSON.stringify(warned)}`
       )
     } finally {
       server.close()
@@ -756,6 +772,35 @@ async function registerOpenClawGc(root) {
   })
   return { mod, hooks }
 }
+
+test('working-set onTurnEnd writes only a frame the boundary marks as sent (F0595)', async () => {
+  const root = markerTempDir('ns-openclaw-ws-turn-gate-')
+  try {
+    writeOpenClawWorkingSetParent(root)
+    const { mod, hooks } = await registerOpenClawGc(root)
+    const first = {
+      role: 'assistant',
+      content: 'host text',
+      turnId: 'turn-gate-1',
+      sessionId: 'ses-openclaw-gc'
+    }
+    await hooks.onTurnEnd(first)
+    assert.match(first.content, /\[NeuroStrata Active Context\]/)
+    // A replayed turn changes nothing, so nothing is rewritten: a sink the
+    // host handed over without the frame keeps exactly what it had.
+    const replay = {
+      role: 'assistant',
+      content: 'host text',
+      turnId: 'turn-gate-1',
+      sessionId: 'ses-openclaw-gc'
+    }
+    await hooks.onTurnEnd(replay)
+    assert.equal(replay.content, 'host text')
+    mod.resetState()
+  } finally {
+    removeTree(root, { recursive: true, force: true })
+  }
+})
 
 test('working-set GC keeps host registration and marks file/tool touches', async () => {
   const root = markerTempDir('ns-openclaw-ws-touch-')

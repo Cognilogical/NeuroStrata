@@ -196,6 +196,8 @@ import {
   persistConceptualBridges,
   mutateSessionFileLocked,
   __sessionFileLockTest,
+  __giveBackTest,
+  __fileTouchDedupTest,
   DAEMON_MEMORY_ADVICE_MARKER,
   resetAdvisoryStateForTesting,
   extractDaemonMemoryAdvisory,
@@ -269,7 +271,8 @@ function createMockDaemonServer({
   root = process.cwd(),
   ledger = null,
   oldPlanner = false,
-  taskListMode = 'ok'
+  taskListMode = 'ok',
+  conceptualBridges = null
 } = {}) {
   const counters = {
     memoriesForFile: 0,
@@ -357,9 +360,14 @@ function createMockDaemonServer({
                       ? bodyFor(args.path)
                       : oldPlanner
                         ? { items: [] }
-                        : ledger
-                          ? mockLedgerReply(ledger, args, bodyFor)
-                          : fileTouchReply(args, bodyFor)
+                        : {
+                            ...(ledger
+                              ? mockLedgerReply(ledger, args, bodyFor)
+                              : fileTouchReply(args, bodyFor)),
+                            ...(conceptualBridges
+                              ? { conceptual_bridges: conceptualBridges }
+                              : {})
+                          }
                   )
                 }
               ]
@@ -487,11 +495,25 @@ function mockLedgerReply(ledger, args, bodyFor) {
   const st = ledger.get(args.session_id) ?? {
     delivered: new Set(),
     givenUp: new Set(),
-    recorded: new Map()
+    recorded: new Map(),
+    epoch: 1
   }
   ledger.set(args.session_id, st)
   st.pending ??= new Map()
+  st.epoch ??= 1
+  // As the daemon: a caller whose known_epoch differs may hold a stale view,
+  // so nothing is suppressed for its reply (F0373).
+  const staleEpoch =
+    args.known_epoch !== undefined && args.known_epoch !== st.epoch
   for (const r of [args.forget_request ?? []].flat()) {
+    if (r === '*') {
+      // Wildcard recovery: forget everything recorded for the session.
+      st.delivered.clear()
+      st.pending.clear()
+      st.recorded.clear()
+      st.givenUp.clear()
+      continue
+    }
     const keys = st.recorded.get(r)
     if (keys) for (const k of keys) st.delivered.delete(k)
     else st.givenUp.add(r)
@@ -504,9 +526,9 @@ function mockLedgerReply(ledger, args, bodyFor) {
   }
   const files = (args.files ?? []).map((path) => {
     const body = bodyFor(path)
-    const memories = (body.memories ?? []).filter(
-      (m) => !st.delivered.has(m.delivery_key)
-    )
+    const memories = staleEpoch
+      ? (body.memories ?? [])
+      : (body.memories ?? []).filter((m) => !st.delivered.has(m.delivery_key))
     return { path, ...body, memories }
   })
   const sent = files.flatMap((f) => f.memories.map((m) => m.delivery_key))
@@ -515,7 +537,7 @@ function mockLedgerReply(ledger, args, bodyFor) {
     else for (const k of sent) st.delivered.add(k)
     if (args.request_id) st.recorded.set(args.request_id, sent)
   }
-  return { files }
+  return { files, context_epoch: st.epoch }
 }
 
 function resetModuleState() {
@@ -2389,6 +2411,37 @@ describe('file touch through context_plan', () => {
     }
   })
 
+  it('persists top-level conceptual bridges from the planner reply (F0604)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ns-core-top-bridge-'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    const bridge = {
+      path: 's -> v -> t',
+      source_id: 's',
+      via_id: 'v',
+      target_id: 't',
+      target_summary: 'a bridge only at the top level'
+    }
+    const { server } = await touchDaemon({ conceptualBridges: [bridge] }, root)
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+        sessionId: 's-bridge',
+        projectRoot: root
+      })
+      const active = JSON.parse(
+        readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+      )
+      assert.equal(active.conceptual_bridges[0].target_id, 't')
+      assert.equal(
+        active.conceptual_bridges[0].target_summary,
+        'a bridge only at the top level'
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('gives back the keys of a recall the guard denied', async () => {
     const { server, counters } = await touchDaemon({ ledger: new Map() })
     try {
@@ -2473,6 +2526,132 @@ describe('file touch through context_plan', () => {
       assert.equal(pendingPrefetchCountForTesting(), 1)
       resetSessionEpoch('s4')
       assert.equal(pendingPrefetchCountForTesting(), 0)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('re-derives the daemon epoch instead of trusting process memory (F0373)', async () => {
+    const ledger = new Map()
+    const first = await touchDaemon({ ledger })
+    try {
+      const touch = () =>
+        prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+          sessionId: 's1'
+        })
+      await touch()
+      assert.equal(
+        first.counters.contextPlanArgs[0].known_epoch,
+        0,
+        'an unknown epoch is sent as 0, which no real epoch equals'
+      )
+      const second = await touch()
+      assert.equal(
+        first.counters.contextPlanArgs[1].known_epoch,
+        1,
+        'the daemon epoch from the reply was adopted'
+      )
+      assert.equal(
+        second[0].snippets.length,
+        0,
+        'the daemon suppresses what it already sent'
+      )
+      // A clear from another process: this process never saw it.
+      ledger.get('s1').epoch = 2
+      ledger.get('s1').delivered.clear()
+      const stale = await touch()
+      assert.equal(
+        first.counters.contextPlanArgs[2].known_epoch,
+        1,
+        'the stale epoch is sent, not trusted'
+      )
+      assert.equal(
+        stale[0].snippets.length,
+        1,
+        'nothing is wrongly suppressed after the unseen clear'
+      )
+      await touch()
+      assert.equal(
+        first.counters.contextPlanArgs[3].known_epoch,
+        2,
+        'the reply re-derived the epoch'
+      )
+    } finally {
+      first.server.close()
+    }
+    // A plugin restart forgets the in-memory epoch; the first touch then
+    // re-derives it from the daemon instead of suppressing on memory.
+    const restarted = await touchDaemon({ ledger })
+    try {
+      const after = await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+        sessionId: 's1'
+      })
+      assert.equal(restarted.counters.contextPlanArgs[0].known_epoch, 0)
+      assert.equal(
+        after[0].snippets.length,
+        1,
+        'a restarted plugin suppresses nothing it cannot re-derive'
+      )
+      await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+        sessionId: 's1'
+      })
+      assert.equal(restarted.counters.contextPlanArgs[1].known_epoch, 2)
+    } finally {
+      restarted.server.close()
+      resetModuleState()
+    }
+  })
+
+  it('a memory mutation clears only the mutating session pending touches (F0465)', async () => {
+    const { server } = await touchDaemon({ ledger: new Map() })
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 's1'
+      })
+      await prefetchMemoriesForFiles('pref-ns', ['src/b.ts'], {
+        sessionId: 's2'
+      })
+      assert.equal(pendingPrefetchCountForTesting(), 2)
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'neurostrata_add_memory',
+        session_id: 's1',
+        tool_input: { namespace: 'pref-ns', content: 'a fact' }
+      })
+      assert.equal(
+        pendingPrefetchCountForTesting(),
+        1,
+        "s1's touches are gone, s2's survive"
+      )
+      assert.equal(pendingPrefetchCountForSessionForTesting('s2'), 1)
+      assert.equal(pendingPrefetchCountForSessionForTesting('s1'), 0)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('a child session memory mutation clears the parent pending touches', async () => {
+    const { server } = await touchDaemon({ ledger: new Map() })
+    try {
+      recordSessionParent('ses-child', 'ses-parent')
+      await prefetchMemoriesForFiles('pref-ns', ['src/parent.ts'], {
+        sessionId: 'ses-parent'
+      })
+      assert.equal(pendingPrefetchCountForTesting(), 1)
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'neurostrata_add_memory',
+        session_id: 'ses-child',
+        tool_input: { namespace: 'pref-ns', content: 'a fact' }
+      })
+      assert.equal(
+        pendingPrefetchCountForTesting(),
+        0,
+        "the child's mutation clears the parent-keyed pending entry"
+      )
+      assert.equal(pendingPrefetchCountForSessionForTesting('ses-parent'), 0)
     } finally {
       server.close()
       resetModuleState()
@@ -2694,6 +2873,36 @@ describe('file touch through context_plan', () => {
       incrementSessionEpoch('__default__')
       server.close()
       resetModuleState()
+    }
+  })
+
+  it('keeps a real __default__ session out of the sessionless epoch bucket', async () => {
+    try {
+      incrementSessionEpoch('__default__')
+      assert.equal(currentSessionEpoch('__default__'), 1)
+      assert.equal(
+        currentSessionEpoch(undefined),
+        0,
+        'the sessionless bucket is a separate key'
+      )
+      incrementSessionEpoch(undefined)
+      assert.equal(
+        currentSessionEpoch('__default__'),
+        1,
+        'a sessionless increment must not advance a real __default__ session'
+      )
+      resetSessionEpoch(undefined)
+      assert.equal(
+        currentSessionEpoch('__default__'),
+        1,
+        'a sessionless reset must not clear a real __default__ session'
+      )
+      resetSessionEpoch('__default__')
+      assert.equal(currentSessionEpoch('__default__'), 0)
+      resetSessionEpoch(undefined)
+    } finally {
+      resetSessionEpoch('__default__')
+      resetSessionEpoch(undefined)
     }
   })
 
@@ -3091,6 +3300,200 @@ describe('file touch through context_plan', () => {
     }
   })
 
+  it('keeps the eviction wildcard available after an ordinary retry', async () => {
+    __giveBackTest.failed().clear()
+    __giveBackTest.resetEvicted()
+    let up = false
+    const { server, calls } = await scriptedDaemon((args) =>
+      up ? { files: (args.files ?? []).map((path) => ({ path })) } : null
+    )
+    const session = { session_id: 's-ordinary' }
+    const key = __giveBackTest.giveBackKey('pref-ns', session)
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: session.session_id
+      })
+      const lost = calls[0].request_id
+      assert.ok(lost)
+      assert.deepEqual(__giveBackTest.failed().get(key), [lost])
+      up = true
+      await prefetchMemoriesForFiles('pref-ns', ['src/b.ts'], {
+        sessionId: session.session_id
+      })
+      assert.ok(
+        [calls.at(-1).forget_request].flat().includes(lost),
+        'the ordinary failed give-back is retried'
+      )
+      assert.equal(
+        __giveBackTest.evicted().has(key),
+        false,
+        'an ordinary retry records no eviction recovery'
+      )
+      __giveBackTest.noteEvicted(key)
+      await prefetchMemoriesForFiles('pref-ns', ['src/c.ts'], {
+        sessionId: session.session_id
+      })
+      assert.deepEqual(
+        calls.at(-1).forget_request,
+        ['*'],
+        'an eviction still sends the wildcard to a session recovered only by an ordinary retry'
+      )
+      assert.equal(
+        __giveBackTest.evicted().has(key),
+        false,
+        'the successful wildcard consumes the eviction record'
+      )
+      await prefetchMemoriesForFiles('pref-ns', ['src/d.ts'], {
+        sessionId: session.session_id
+      })
+      assert.equal(
+        calls.at(-1).forget_request,
+        undefined,
+        'the eviction wildcard is sent once per eviction'
+      )
+    } finally {
+      __giveBackTest.failed().clear()
+      __giveBackTest.resetEvicted()
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('sends a wildcard give-back after a failed give-back queue overflow', async () => {
+    const ledger = new Map()
+    const session = { session_id: 's-overflow' }
+    const key = __giveBackTest.giveBackKey('pref-ns', session)
+    __giveBackTest.failed().set(key, [__giveBackTest.forgetAllMarker])
+    const { server, counters } = await touchDaemon({ ledger })
+    try {
+      const [recall] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/overflow.ts'],
+        { sessionId: session.session_id }
+      )
+      assert.deepEqual(
+        counters.contextPlanArgs[0].forget_request,
+        ['*'],
+        'the wildcard recovery marker is sent with the next touch'
+      )
+      assert.equal(recall.snippets.length, 1)
+      assert.equal(
+        __giveBackTest.failed().has(key),
+        false,
+        'the accepted wildcard clears the failed give-back queue'
+      )
+      assert.equal(
+        ledger.get(session.session_id).delivered.size,
+        1,
+        'the daemon forgot the old delivery and recorded this one'
+      )
+    } finally {
+      __giveBackTest.failed().delete(key)
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('sends a wildcard recovery once for a session evicted by the failed give-back key bound', async () => {
+    __giveBackTest.failed().clear()
+    __giveBackTest.resetEvicted()
+    const session = { session_id: 's-evicted' }
+    const key = __giveBackTest.giveBackKey('pref-ns', session)
+    __giveBackTest.failed().set(key, ['lost'])
+    // Filling the key bound evicts the session's queue, oldest first.
+    for (let i = 0; i < __giveBackTest.maxKeys; i++) {
+      __giveBackTest.appendBounded(
+        __giveBackTest.failed(),
+        `k-${i}`,
+        [`r-${i}`],
+        {
+          collapseOnOverflow: __giveBackTest.forgetAllMarker,
+          onKeyEvict: (evicted) => __giveBackTest.noteEvicted(evicted)
+        }
+      )
+    }
+    assert.equal(__giveBackTest.failed().has(key), false)
+    assert.equal(__giveBackTest.evicted().has(key), true)
+    const { server, counters } = await touchDaemon({})
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/evicted.ts'], {
+        sessionId: session.session_id
+      })
+      assert.deepEqual(
+        counters.contextPlanArgs[0].forget_request,
+        ['*'],
+        'the evicted session recovers with a wildcard on its next touch'
+      )
+      assert.equal(
+        __giveBackTest.evicted().has(key),
+        false,
+        'the successful wildcard consumes the eviction record'
+      )
+      await prefetchMemoriesForFiles('pref-ns', ['src/after.ts'], {
+        sessionId: session.session_id
+      })
+      assert.equal(
+        counters.contextPlanArgs[1].forget_request,
+        undefined,
+        'the recovery wildcard is sent once per eviction'
+      )
+    } finally {
+      __giveBackTest.failed().clear()
+      __giveBackTest.resetEvicted()
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('recovers again when a later failed give-back is evicted after a wildcard succeeded', async () => {
+    __giveBackTest.failed().clear()
+    __giveBackTest.resetEvicted()
+    const session = { session_id: 's-repeat' }
+    const key = __giveBackTest.giveBackKey('pref-ns', session)
+    const evictKey = () => {
+      __giveBackTest.failed().clear()
+      __giveBackTest.failed().set(key, ['lost'])
+      for (let i = 0; i < __giveBackTest.maxKeys; i++) {
+        __giveBackTest.appendBounded(
+          __giveBackTest.failed(),
+          `filler-${i}`,
+          [`filler-r-${i}`],
+          {
+            collapseOnOverflow: __giveBackTest.forgetAllMarker,
+            onKeyEvict: (evicted) => __giveBackTest.noteEvicted(evicted)
+          }
+        )
+      }
+      assert.equal(__giveBackTest.failed().has(key), false)
+      assert.equal(__giveBackTest.evicted().has(key), true)
+    }
+    const { server, counters } = await touchDaemon({})
+    try {
+      evictKey()
+      await prefetchMemoriesForFiles('pref-ns', ['src/first.ts'], {
+        sessionId: session.session_id
+      })
+      assert.deepEqual(counters.contextPlanArgs[0].forget_request, ['*'])
+      assert.equal(__giveBackTest.evicted().has(key), false)
+      // A successful wildcard must not mark the session forever: a new
+      // failed give-back evicted later still recovers.
+      evictKey()
+      await prefetchMemoriesForFiles('pref-ns', ['src/second.ts'], {
+        sessionId: session.session_id
+      })
+      assert.deepEqual(
+        counters.contextPlanArgs[1].forget_request,
+        ['*'],
+        'a later eviction of the same session recovers again'
+      )
+    } finally {
+      __giveBackTest.failed().clear()
+      __giveBackTest.resetEvicted()
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('names a file whose lookup failed', async () => {
     const { server } = await scriptedDaemon((args) => ({
       files: (args.files ?? []).map((path) => ({
@@ -3238,7 +3641,7 @@ describe('file touch through context_plan', () => {
 describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
   // A daemon that answers memories_for_file with the body the test gives for
   // each path and records the arguments it was called with.
-  async function fileRecallDaemon(bodies) {
+  async function fileRecallDaemon(bodies, { handlers, location } = {}) {
     const calls = []
     const server = http.createServer((req, res) => {
       let raw = ''
@@ -3288,6 +3691,7 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
     const url = `http://127.0.0.1:${server.address().port}/mcp`
     resetClientForTesting()
     await initialize({
+      ...(location ? { location } : {}),
       config: {
         namespace: 'whole-ns',
         endpoint: url,
@@ -3295,7 +3699,13 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
         strictMode: false,
         requestTimeoutMs: 2000
       },
-      tool: { hook: async () => {} },
+      tool: {
+        hook: handlers
+          ? async (name, cb) => {
+              handlers[name] = cb
+            }
+          : async () => {}
+      },
       hooks: {}
     })
     server.url = url
@@ -3349,6 +3759,128 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
     } finally {
       server.close()
       resetModuleState()
+    }
+  })
+
+  it('pointer-only execute.before pairs with execute.after without a second lookup', async () => {
+    const handlers = {}
+    const tmpDir = mkdtempSync(join(tmpdir(), 'ns-core-pointer-pair-'))
+    mkdirSync(join(tmpDir, '.NeuroStrata'), { recursive: true })
+    const { server, calls } = await fileRecallDaemon(
+      {
+        'src/a.ts': {
+          memories: [],
+          not_shown: [{ ...pointer, path: 'src/a.ts' }]
+        }
+      },
+      {
+        handlers,
+        location: {
+          directory: tmpDir,
+          project: { root: tmpDir, canonical: tmpDir }
+        }
+      }
+    )
+    try {
+      const beforeOut = await handlers['execute.before']({
+        tool: 'read',
+        callID: 'call-pointer-only',
+        sessionID: 'ses-pointer-only',
+        input: { path: 'src/a.ts' }
+      })
+      assert.ok(
+        beforeOut.additionalContext.includes(
+          `[NeuroStrata rule mem-long] ${pointer.note}`
+        ),
+        beforeOut.additionalContext
+      )
+      assert.equal(
+        calls.filter((a) => (a.files ?? []).length > 0).length,
+        1,
+        'before handler looked the file up once'
+      )
+      const afterOut = await handlers['execute.after']({
+        name: 'read',
+        callID: 'call-pointer-only',
+        sessionID: 'ses-pointer-only',
+        args: { path: 'src/a.ts' },
+        status: 'completed',
+        result: { content: 'file text', output: 'file text' }
+      })
+      assert.equal(
+        calls.filter((a) => (a.files ?? []).length > 0).length,
+        1,
+        'after handler reused the before-handler lookup'
+      )
+      const output = String(afterOut?.result?.content ?? '')
+      assert.equal(
+        output.split(`[NeuroStrata rule mem-long] ${pointer.note}`).length - 1,
+        1,
+        `pointer delivered once: ${output}`
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('a failed before-handler lookup does not pair: execute.after looks the file up again', async () => {
+    const handlers = {}
+    const tmpDir = mkdtempSync(join(tmpdir(), 'ns-core-failed-pair-'))
+    mkdirSync(join(tmpDir, '.NeuroStrata'), { recursive: true })
+    const body = { memories: [], error: 'daemon unavailable' }
+    const { server, calls } = await fileRecallDaemon(
+      { 'src/failed-pair.ts': body },
+      {
+        handlers,
+        location: {
+          directory: tmpDir,
+          project: { root: tmpDir, canonical: tmpDir }
+        }
+      }
+    )
+    const lookups = () => calls.filter((a) => (a.files ?? []).length > 0).length
+    try {
+      const beforeOut = await handlers['execute.before']({
+        tool: 'read',
+        callID: 'call-failed-pair',
+        sessionID: 'ses-failed-pair',
+        input: { path: 'src/failed-pair.ts' }
+      })
+      assert.ok(
+        beforeOut.additionalContext.includes(
+          '[NeuroStrata] Governing-memory lookup failed'
+        ),
+        beforeOut.additionalContext
+      )
+      assert.equal(lookups(), 1, 'before handler looked the file up once')
+      body.memories = [
+        { id: 'mem-retry', memory_type: 'rule', content: 'Retried rule.' }
+      ]
+      delete body.error
+      const afterOut = await handlers['execute.after']({
+        name: 'read',
+        callID: 'call-failed-pair',
+        sessionID: 'ses-failed-pair',
+        args: { path: 'src/failed-pair.ts' },
+        status: 'completed',
+        result: { content: 'file text', output: 'file text' }
+      })
+      assert.equal(
+        lookups(),
+        2,
+        'after handler retried the failed before-handler lookup'
+      )
+      const output = String(afterOut?.result?.content ?? '')
+      assert.ok(
+        output.includes('[NeuroStrata rule mem-retry] Retried rule.'),
+        output
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(tmpDir, { recursive: true, force: true })
     }
   })
 
@@ -3847,6 +4379,53 @@ describe('execute.before / execute.after recall delivery', () => {
     } finally {
       server.close()
       resetModuleState()
+    }
+  })
+
+  it('execute.after scopes file dedup by agent: two subagents of one session each get the file', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    let afterHandler
+    try {
+      const ctx = {
+        config: {
+          namespace: 'recall-ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000,
+          intentDetection: { enabled: false, injectReminder: false }
+        },
+        tool: {
+          hook: async (name, cb) => {
+            if (name === 'execute.after') afterHandler = cb
+          }
+        },
+        hooks: {}
+      }
+      await initialize(ctx)
+      const call = (agent) =>
+        afterHandler({
+          tool: 'read',
+          input: { path: 'src/foo.ts' },
+          sessionID: 's1',
+          agent_id: agent
+        })
+      await call('sub-a')
+      await call('sub-b')
+      const looked = counters.contextPlanArgs.filter(
+        (a) => (a.files ?? []).length > 0
+      )
+      assert.equal(
+        looked.length,
+        2,
+        `each subagent of one session gets its own lookup: ${JSON.stringify(counters.contextPlanArgs)}`
+      )
+      assert.deepEqual(
+        looked.map((a) => a.agent_id),
+        ['sub-a', 'sub-b']
+      )
+    } finally {
+      server.close()
     }
   })
 })
@@ -8015,7 +8594,7 @@ export default { handleHookEvent };
       })
     const ran = { ran: 'handleHookEvent' }
     // Claude's SessionStart always goes to the plugin.
-    const sessionStart = (harness) => (harness === 'claude' ? ran : {})
+    const sessionStart = (runner) => (runner.harness === 'claude' ? ran : {})
     // [input, expected reply (or the deny shape), exit code]
     const cases = [
       [{ copilot: 'postToolUse' }, {}, 0],
@@ -8034,11 +8613,16 @@ export default { handleHookEvent };
       [{ named: 'PreCompact', flags: ['HANDLERS', 'THROW'] }, {}, 0],
       [{ named: 'PostToolUse' }, {}, 0],
       [{ named: 'SubagentStop', flags: ['THROW'] }, {}, 0],
-      // The Claude runner enforces Stop's reply shape even on the stand-in
-      // path; the other runners pass the handler reply through.
+      // The installer runner and the Claude runner enforce Stop's reply
+      // shape even on the stand-in path; the other adapters pass the
+      // handler reply through.
       [
         { named: 'Stop' },
-        (harness) => (harness === 'claude' ? { continue: true } : ran),
+        (runner) =>
+          runner.label.startsWith('installer runner') ||
+          runner.harness === 'claude'
+            ? { continue: true }
+            : ran,
         0
       ],
       [{ named: 'Stop', flags: ['THROW'] }, {}, 2],
@@ -8101,9 +8685,7 @@ export default { handleHookEvent };
             )
           } else {
             const want =
-              typeof expected === 'function'
-                ? expected(runner.harness)
-                : expected
+              typeof expected === 'function' ? expected(runner) : expected
             assert.deepEqual(reply, want, what)
           }
         }
@@ -10350,6 +10932,8 @@ const wsState = (scope, overrides = {}) => ({
   frame_fingerprint: '0'.repeat(64),
   last_injected_fingerprint: '0'.repeat(64),
   golden_injected_fingerprint: '0'.repeat(64),
+  golden_injected_mac: '',
+  last_delivered_fingerprint: '',
   roots: [],
   young_gen: [],
   evicted_stubs: [],
@@ -10504,13 +11088,400 @@ describe('working-set GC decision and strict state', () => {
       }
       assert.equal(readFileSync(path, 'utf8'), before)
       assert.ok(
-        warnings.some((line) =>
-          line.includes('another project, namespace or session')
-        ),
+        warnings.some((line) => line.includes('another project or namespace')),
         `expected an identity warning, got ${JSON.stringify(warnings)}`
       )
     } finally {
       rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a new session replaces the record an ended session left in the shared slot', async () => {
+    const root = canonicalTempDir('ns-core-ws-next-session-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(
+        root,
+        wsState(scope, { session_id: 'ended', epoch: 3, turn_seq: 9 })
+      )
+      const saved = () => JSON.parse(readFileSync(path, 'utf8')).working_set
+      const golden = 'a'.repeat(64)
+      await persistInjectionMarks(scope, golden, null, wsState(scope))
+      assert.equal(saved().session_id, scope.sessionId)
+      assert.equal(saved().golden_injected_fingerprint, golden)
+
+      wsParent(root, wsState(scope, { session_id: 'ended' }))
+      await persistWorkingSet(scope, wsState(scope, { turn_seq: 5 }))
+      assert.equal(saved().session_id, scope.sessionId)
+      assert.equal(saved().turn_seq, 5)
+
+      wsParent(root, wsState(scope, { session_id: 'ended' }))
+      await recordReadOutput(scope, 'read text', 'read', 'src/a.ts', [])
+      assert.equal(saved().session_id, scope.sessionId)
+      assert.equal(saved().tool_output_digests.length, 1)
+
+      // Two live sessions take turns: each write holds only its own record.
+      const other = wsScope(root, { sessionId: 'other-live' })
+      for (const [turn, mark] of [
+        [other, 'b'],
+        [scope, 'c']
+      ]) {
+        await persistInjectionMarks(turn, mark.repeat(64), null, wsState(turn))
+        assert.equal(saved().session_id, turn.sessionId)
+        assert.equal(saved().golden_injected_fingerprint, mark.repeat(64))
+        assert.deepEqual(saved().tool_output_digests, [])
+      }
+
+      // A subagent with its own session id leaves its running parent's record.
+      // That is normal, so nothing is warned about.
+      const child = wsScope(root, { sessionId: 'child-session' })
+      recordSessionParent(child.sessionId, scope.sessionId)
+      const parentRecord = readFileSync(path, 'utf8')
+      const childWarnings = []
+      const originalError = console.error
+      console.error = (...args) => childWarnings.push(args.join(' '))
+      try {
+        await persistWorkingSet(child, wsState(child, { turn_seq: 7 }))
+        await persistInjectionMarks(child, golden, null, wsState(child))
+        await recordReadOutput(child, 'read text', 'read', 'src/a.ts', [])
+      } finally {
+        console.error = originalError
+      }
+      const afterChild = JSON.parse(readFileSync(path, 'utf8'))
+      assert.deepEqual(
+        afterChild.working_set,
+        JSON.parse(parentRecord).working_set
+      )
+      const childSlot = afterChild.child_working_sets['child-session']
+      assert.equal(childSlot.turn_seq, 7)
+      assert.equal(childSlot.golden_injected_fingerprint, golden)
+      assert.equal(childSlot.tool_output_digests.length, 1)
+      assert.deepEqual(childWarnings, [])
+
+      // A caller with a blank session id replaces nothing.
+      wsParent(root, wsState(other))
+      const otherRecord = readFileSync(path, 'utf8')
+      for (const sessionId of ['', '  ']) {
+        const blank = { ...scope, sessionId }
+        await persistWorkingSet(blank, wsState(blank))
+        await persistInjectionMarks(blank, golden, null, wsState(blank))
+        await recordReadOutput(blank, 'read text', 'read', 'src/a.ts', [])
+        assert.equal(readFileSync(path, 'utf8'), otherRecord)
+      }
+
+      // An owner id no session can have is not replaced. Each case has its own
+      // folder, because a folder is warned about only once.
+      for (const invalid of ['', '  ', 'x\u0000', 'x'.repeat(257), 7]) {
+        const dir = canonicalTempDir('ns-core-ws-invalid-owner-')
+        const warnings = []
+        const original = console.error
+        console.error = (...args) => warnings.push(args.join(' '))
+        try {
+          const own = wsScope(dir)
+          wsParent(dir, { ...wsState(own), session_id: invalid })
+          const file = join(dir, '.NeuroStrata', 'active_session.json')
+          const before = readFileSync(file, 'utf8')
+          await persistWorkingSet(own, wsState(own))
+          await persistInjectionMarks(own, golden, null, wsState(own))
+          await recordReadOutput(own, 'read text', 'read', 'src/a.ts', [])
+          assert.equal(readFileSync(file, 'utf8'), before)
+          assert.ok(
+            warnings.some((line) => line.includes('no verifiable owner')),
+            `no warning for owner ${JSON.stringify(invalid)}`
+          )
+        } finally {
+          console.error = original
+          rmSync(dir, { recursive: true, force: true })
+        }
+      }
+
+      // Another session's damaged record is replaced too.
+      wsParent(root, { ...wsState(other), roots: 'damaged', epoch: 'x' })
+      await persistWorkingSet(scope, wsState(scope, { turn_seq: 6 }))
+      assert.equal(saved().session_id, scope.sessionId)
+      assert.equal(saved().turn_seq, 6)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a later OpenCode session keeps its history on a call where nothing changed', async () => {
+    const root = canonicalTempDir('ns-core-ws-later-opencode-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope, { session_id: 'ended' }), {
+        golden_rules: ['keep this rule in view']
+      })
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const history = Array.from({ length: 30 }, (_, i) => `message ${i}`)
+      const call = async (sessionID = scope.sessionId) => {
+        const event = {
+          sessionID,
+          system: [],
+          messages: history.map((text) => ({
+            role: 'user',
+            content: [{ type: 'text', text }]
+          }))
+        }
+        await sessionContextHandler(event, config)
+        assert.ok(event.system[0].text.includes('keep this rule in view'))
+        return event.messages.slice(0, -1).map((m) => m.content[0].text)
+      }
+      await call()
+      assert.deepEqual(await call(), history)
+      // A subagent leaves its parent's record and keeps its history too.
+      recordSessionParent('later-child', scope.sessionId)
+      const file = join(root, '.NeuroStrata', 'active_session.json')
+      const parentRecord = readFileSync(file, 'utf8')
+      assert.deepEqual(await call('later-child'), history)
+      const afterChild = JSON.parse(readFileSync(file, 'utf8'))
+      assert.deepEqual(
+        afterChild.working_set,
+        JSON.parse(parentRecord).working_set
+      )
+      assert.equal(
+        afterChild.child_working_sets['later-child'].session_id,
+        'later-child'
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('learns a missed child from the host lookup and keeps its write out of the root record', async () => {
+    const root = canonicalTempDir('ns-core-ws-host-parent-')
+    try {
+      const parentScope = wsScope(root, { sessionId: 'ses-parent' })
+      const childScope = wsScope(root, { sessionId: 'ses-child' })
+      const path = wsParent(
+        root,
+        wsState(parentScope, {
+          roots: [wsNode('task:parent-task', 'task_header')]
+        })
+      )
+      const parentBefore = JSON.parse(readFileSync(path, 'utf8')).working_set
+      const asked = []
+      await initialize({
+        location: { directory: root },
+        config: { namespace: 'NeuroStrata' },
+        session: {
+          get: async ({ sessionID }) => {
+            asked.push(sessionID)
+            return sessionID === 'ses-child'
+              ? { id: sessionID, parentID: 'ses-parent' }
+              : { id: sessionID }
+          },
+          hook: () => {}
+        }
+      })
+      await persistWorkingSet(childScope, wsState(childScope, { turn_seq: 2 }))
+      const saved = JSON.parse(readFileSync(path, 'utf8'))
+      // The child never takes the root slot, even though the event stream
+      // never said it was a child.
+      assert.deepEqual(saved.working_set, parentBefore)
+      assert.equal(saved.session_parents['ses-child'], 'ses-parent')
+      assert.equal(saved.child_working_sets['ses-child'].turn_seq, 2)
+      assert.equal((await loadWorkingSet(childScope)).turn_seq, 2)
+      const mod = await import('./dist/index.js')
+      assert.deepEqual(mod.callerSession('ses-child'), {
+        sessionId: 'ses-parent',
+        agentId: 'ses-child'
+      })
+      assert.ok(asked.includes('ses-child'), asked.join(','))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('keeps a known child in its own slot after the parent session ends', async () => {
+    const root = canonicalTempDir('ns-core-ws-child-slot-')
+    try {
+      const parentScope = wsScope(root, { sessionId: 'ses-parent-2' })
+      const childScope = wsScope(root, { sessionId: 'ses-child-2' })
+      recordSessionParent(childScope.sessionId, parentScope.sessionId)
+      const path = wsParent(
+        root,
+        wsState(parentScope, {
+          golden_rules: ['always claim first'],
+          roots: [wsNode('task:parent-task', 'task_header')]
+        })
+      )
+      const parentRecord = JSON.parse(readFileSync(path, 'utf8'))
+      const golden = 'a'.repeat(64)
+      await persistWorkingSet(childScope, wsState(childScope, { turn_seq: 1 }))
+      await persistInjectionMarks(
+        childScope,
+        golden,
+        null,
+        wsState(childScope, { turn_seq: 1 })
+      )
+      await recordReadOutput(childScope, 'read text', 'read', 'src/a.ts', [])
+      const saved = JSON.parse(readFileSync(path, 'utf8'))
+      assert.deepEqual(saved.working_set, parentRecord.working_set)
+      assert.equal(
+        saved.child_working_sets['ses-child-2'].golden_injected_fingerprint,
+        golden
+      )
+      assert.equal(
+        saved.child_working_sets['ses-child-2'].tool_output_digests.length,
+        1
+      )
+
+      // The child's own mark stops the rules from being sent again.
+      const mod = await import('./dist/index.js')
+      const first = await mod.workingSetInjection(
+        childScope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      assert.match(first, /always claim first/)
+      const second = await mod.workingSetInjection(childScope, {
+        changed: true
+      })
+      assert.ok(!second.includes('always claim first'), second)
+
+      // The parent's end is not the child's: it keeps loading and persisting.
+      mod.openCodeSessionReport(
+        {
+          type: 'session.created',
+          data: {
+            sessionID: parentScope.sessionId,
+            location: { directory: root }
+          }
+        },
+        root,
+        new Set()
+      )
+      mod.openCodeSessionReport(
+        { type: 'session.deleted', data: { sessionID: parentScope.sessionId } },
+        root,
+        new Set()
+      )
+      await persistWorkingSet(childScope, wsState(childScope, { turn_seq: 2 }))
+      assert.equal((await loadWorkingSet(childScope)).turn_seq, 2)
+      const after = JSON.parse(readFileSync(path, 'utf8'))
+      assert.deepEqual(after.working_set, parentRecord.working_set)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('refuses a stale-epoch write and an ended session replacing another record', async () => {
+    const root = canonicalTempDir('ns-core-ws-stale-')
+    try {
+      const scope = wsScope(root, { sessionId: 'ses-live' })
+      const path = wsParent(root, wsState(scope, { turn_seq: 4 }))
+      const before = readFileSync(path, 'utf8')
+      const warnings = []
+      const original = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        incrementSessionEpoch(scope.sessionId)
+        await persistWorkingSet(scope, wsState(scope, { turn_seq: 5 }))
+      } finally {
+        console.error = original
+      }
+      assert.equal(readFileSync(path, 'utf8'), before)
+      assert.ok(
+        warnings.some((line) => line.includes('earlier epoch')),
+        warnings.join('\n')
+      )
+      resetModuleState()
+
+      // A session the stream saw end must not replace a live one's record.
+      const ended = wsScope(root, { sessionId: 'ses-ended' })
+      const live = wsScope(root, { sessionId: 'ses-live-2' })
+      wsParent(root, wsState(live, { turn_seq: 9 }))
+      const liveRecord = readFileSync(path, 'utf8')
+      const mod = await import('./dist/index.js')
+      const notOurs = new Set()
+      mod.openCodeSessionReport(
+        {
+          type: 'session.created',
+          data: { sessionID: 'ses-ended', location: { directory: root } }
+        },
+        root,
+        notOurs
+      )
+      mod.openCodeSessionReport(
+        { type: 'session.deleted', data: { sessionID: 'ses-ended' } },
+        root,
+        notOurs
+      )
+      await persistWorkingSet(ended, wsState(ended, { turn_seq: 1 }))
+      assert.equal(readFileSync(path, 'utf8'), liveRecord)
+
+      // A later session at epoch 0 still replaces an ended one's epoch-3 record.
+      wsParent(root, wsState(ended, { session_id: 'gone', epoch: 3 }))
+      await persistInjectionMarks(scope, 'b'.repeat(64), null, wsState(scope))
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(saved.session_id, scope.sessionId)
+      assert.equal(saved.golden_injected_fingerprint, 'b'.repeat(64))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('folds a changed frame only when the session already owned the record', async () => {
+    const root = canonicalTempDir('ns-core-ws-no-takeover-fold-')
+    try {
+      const a = wsScope(root, { sessionId: 'ses-a' })
+      const b = wsScope(root, { sessionId: 'ses-b' })
+      const path = wsParent(
+        root,
+        wsState(a, { roots: [wsNode('task:t1', 'task_header')] }),
+        { golden_rules: ['keep this rule in view'] }
+      )
+      // A first record is written like a takeover: nothing to fold yet.
+      const seeded = JSON.parse(readFileSync(path, 'utf8'))
+      delete seeded.working_set
+      writeFileSync(path, JSON.stringify(seeded, null, 2))
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const history = Array.from({ length: 30 }, (_, i) => `message ${i}`)
+      const call = async (sessionID) => {
+        const event = {
+          sessionID,
+          system: [],
+          messages: history.map((text) => ({
+            role: 'user',
+            content: [{ type: 'text', text }]
+          }))
+        }
+        await sessionContextHandler(event, config)
+        assert.ok(event.system[0].text.includes('keep this rule in view'))
+        return event.messages.slice(0, -1).map((m) => m.content[0].text)
+      }
+      assert.deepEqual(await call('ses-a'), history)
+      // Alternating takeovers never fold: the frame each session sends is
+      // all it has of this conversation.
+      assert.deepEqual(await call('ses-b'), history)
+      assert.deepEqual(await call('ses-a'), history)
+      assert.deepEqual(await call('ses-b'), history)
+
+      // A frame change on the session's own record still folds.
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.golden_rules = ['keep this rule in view', 'and this one too']
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      const folded = await call('ses-b')
+      assert.ok(folded[0].startsWith(WORKING_SET_STRIDE_MARKER), folded[0])
+      assert.ok(folded[1].startsWith(WORKING_SET_STRIDE_MARKER), folded[1])
+      assert.ok(folded.length < history.length, String(folded.length))
+      assert.deepEqual(folded.slice(2), history.slice(16))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
     }
   })
 
@@ -10568,9 +11539,7 @@ describe('working-set GC decision and strict state', () => {
         `expected a newer-epoch warning, got ${JSON.stringify(warnings)}`
       )
       assert.ok(
-        !warnings.some((line) =>
-          line.includes('another project, namespace or session')
-        ),
+        !warnings.some((line) => line.includes('another project or namespace')),
         `malformed same-identity state must not be called foreign: ${warnings.join('\n')}`
       )
     } finally {
@@ -10599,7 +11568,7 @@ describe('working-set GC decision and strict state', () => {
         !warnings.some(
           (line) =>
             line.includes('newer epoch') ||
-            line.includes('another project, namespace or session')
+            line.includes('another project or namespace')
         ),
         `same-epoch malformed state is ours to restart: ${warnings.join('\n')}`
       )
@@ -11020,7 +11989,7 @@ describe('working-set GC decision and strict state', () => {
               (line) =>
                 line.includes('newer epoch') ||
                 line.includes('no verifiable owner') ||
-                line.includes('another project, namespace or session')
+                line.includes('another project or namespace')
             ),
             `${writer} must warn for ${label}: ${warnings.join('\n')}`
           )
@@ -11088,7 +12057,7 @@ describe('working-set GC decision and strict state', () => {
           !warnings.some(
             (line) =>
               line.includes('newer epoch') ||
-              line.includes('another project, namespace or session')
+              line.includes('another project or namespace')
           ),
           `an older state is superseded, not refused: ${warnings.join('\n')}`
         )
@@ -11870,9 +12839,7 @@ describe('working-set read record and recall dehydration', () => {
         `expected a newer-epoch warning, got ${JSON.stringify(warnings)}`
       )
       assert.ok(
-        !warnings.some((line) =>
-          line.includes('another project, namespace or session')
-        ),
+        !warnings.some((line) => line.includes('another project or namespace')),
         `malformed same-identity state must not be called foreign: ${warnings.join('\n')}`
       )
     } finally {
@@ -11974,8 +12941,7 @@ describe('working-set read record and recall dehydration', () => {
 
   for (const [label, overrides] of [
     ['project', { project_id: 'f'.repeat(64) }],
-    ['namespace', { namespace: 'Other' }],
-    ['session', { session_id: 'other-session' }]
+    ['namespace', { namespace: 'Other' }]
   ]) {
     it(`leaves a working set from another ${label} untouched`, async () => {
       const root = canonicalTempDir(`ns-core-ws-other-${label}-`)
@@ -12000,7 +12966,7 @@ describe('working-set read record and recall dehydration', () => {
         assert.equal(readFileSync(path, 'utf8'), before)
         assert.ok(
           warnings.some((line) =>
-            line.includes('another project, namespace or session')
+            line.includes('another project or namespace')
           ),
           `expected an identity warning, got ${JSON.stringify(warnings)}`
         )
@@ -12061,9 +13027,7 @@ describe('working-set read record and recall dehydration', () => {
       }
       assert.equal(readFileSync(path, 'utf8'), before)
       assert.ok(
-        warnings.some((line) =>
-          line.includes('another project, namespace or session')
-        ),
+        warnings.some((line) => line.includes('another project or namespace')),
         `expected an identity warning, got ${JSON.stringify(warnings)}`
       )
       const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
@@ -12482,6 +13446,9 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         ).length,
         1
       )
+      const goldenAfterChange = (await loadWorkingSet(scope))
+        .golden_injected_fingerprint
+      assert.notEqual(goldenAfterChange, '0'.repeat(64))
 
       const beforeMissing = readFileSync(parentPath, 'utf8')
       const missing = { context: ['host context'] }
@@ -13018,6 +13985,88 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     }
   })
 
+  it('a stale whole-state persist cannot clear a delivered mark (F0523/F0586)', async () => {
+    const root = canonicalTempDir('ns-core-ws-mark-monotonic-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      // A hook loads the record before any mark exists...
+      const stale = await loadWorkingSet(scope)
+      // ...a parallel hook delivers and marks a frame...
+      await persistInjectionMarks(scope, 'a'.repeat(64), 'b'.repeat(64), stale)
+      // ...and the first hook persists its stale whole-state snapshot.
+      await persistWorkingSet(scope, stale)
+      const saved = await loadWorkingSet(scope)
+      assert.equal(saved.golden_injected_fingerprint, 'a'.repeat(64))
+      assert.equal(saved.last_injected_fingerprint, 'b'.repeat(64))
+      // The never-injected sentinel from a stale snapshot never wins, while a
+      // real new mark always does.
+      await persistInjectionMarks(scope, '0'.repeat(64), null, saved)
+      assert.equal(
+        (await loadWorkingSet(scope)).golden_injected_fingerprint,
+        'a'.repeat(64)
+      )
+      await persistInjectionMarks(scope, 'c'.repeat(64), null, saved)
+      assert.equal(
+        (await loadWorkingSet(scope)).golden_injected_fingerprint,
+        'c'.repeat(64)
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('a stale whole-state persist keeps the delivered fingerprint and held MAC (F0523/F0586)', async () => {
+    const root = canonicalTempDir('ns-core-ws-mark-delivered-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      const stale = await loadWorkingSet(scope)
+      await persistInjectionMarks(
+        scope,
+        'a'.repeat(64),
+        'b'.repeat(64),
+        stale,
+        'd'.repeat(64)
+      )
+      const held = await loadWorkingSet(scope)
+      const heldMac = held.golden_injected_mac
+      assert.match(heldMac, /^[0-9a-f]{64}$/)
+      // A stale snapshot has '' as its never-delivered sentinel: the held
+      // delivered fingerprint must survive the whole-state merge.
+      await persistWorkingSet(scope, stale)
+      let saved = await loadWorkingSet(scope)
+      assert.equal(saved.golden_injected_fingerprint, 'a'.repeat(64))
+      assert.equal(saved.last_injected_fingerprint, 'b'.repeat(64))
+      assert.equal(saved.last_delivered_fingerprint, 'd'.repeat(64))
+      assert.equal(
+        saved.golden_injected_mac,
+        heldMac,
+        'the valid held MAC survives the stale merge'
+      )
+      // A stale snapshot with the same golden mark but no MAC must not erase
+      // the held mark's provenance.
+      const sameGoldenNoMac = {
+        ...stale,
+        golden_injected_fingerprint: 'a'.repeat(64),
+        golden_injected_mac: '',
+        last_delivered_fingerprint: 'd'.repeat(64)
+      }
+      await persistWorkingSet(scope, sameGoldenNoMac)
+      saved = await loadWorkingSet(scope)
+      assert.equal(saved.golden_injected_fingerprint, 'a'.repeat(64))
+      assert.equal(
+        saved.golden_injected_mac,
+        heldMac,
+        'the held MAC is kept for the same golden mark'
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
   it('reports lock/state failure (not validation) when persistInjectionMarks cannot run', async () => {
     const root = canonicalTempDir('ns-core-ws-mark-lock-fail-')
     try {
@@ -13076,9 +14125,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       }
       assert.equal(readFileSync(path, 'utf8'), before)
       assert.ok(
-        warnings.some((line) =>
-          line.includes('another project, namespace or session')
-        ),
+        warnings.some((line) => line.includes('another project or namespace')),
         `expected an identity warning, got ${JSON.stringify(warnings)}`
       )
       assert.ok(
@@ -13160,13 +14207,45 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         `expected a newer-epoch warning, got ${JSON.stringify(warnings)}`
       )
       assert.ok(
-        !warnings.some((line) =>
-          line.includes('another project, namespace or session')
-        ),
+        !warnings.some((line) => line.includes('another project or namespace')),
         `malformed same-identity state must not be called foreign: ${warnings.join('\n')}`
       )
     } finally {
       rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('warns once per warning key and again for a different key (F0464/F0466)', async () => {
+    const roots = [
+      canonicalTempDir('ns-core-warn-once-a-'),
+      canonicalTempDir('ns-core-warn-once-b-')
+    ]
+    const original = console.error
+    const warnings = []
+    console.error = (...args) => warnings.push(args.join(' '))
+    try {
+      for (const root of roots) {
+        const scope = wsScope(root)
+        wsParent(root, wsState(scope, { epoch: 1, roots: 'not-an-array' }))
+      }
+      const [first, second] = roots.map((root) => wsScope(root))
+      // Same warning key twice: one line.
+      await persistInjectionMarks(first, 'a'.repeat(64), null, wsState(first))
+      await persistInjectionMarks(first, 'a'.repeat(64), null, wsState(first))
+      assert.equal(
+        warnings.filter((line) => line.includes('newer epoch')).length,
+        1
+      )
+      // A different key is a different warning.
+      await persistInjectionMarks(second, 'a'.repeat(64), null, wsState(second))
+      assert.equal(
+        warnings.filter((line) => line.includes('newer epoch')).length,
+        2
+      )
+    } finally {
+      console.error = original
+      for (const root of roots) rmSync(root, { recursive: true, force: true })
       resetModuleState()
     }
   })
@@ -13192,10 +14271,42 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         !warnings.some(
           (line) =>
             line.includes('newer epoch') ||
-            line.includes('another project, namespace or session')
+            line.includes('another project or namespace')
         ),
         `same-epoch malformed state is ours to restart: ${warnings.join('\n')}`
       )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('persistInjectionMarks writes only its marks when the record vanished at lock time (F0594)', async () => {
+    const root = canonicalTempDir('ns-core-ws-mark-absent-')
+    try {
+      const scope = wsScope(root)
+      const dir = join(root, '.NeuroStrata')
+      mkdirSync(dir, { recursive: true })
+      const path = join(dir, 'active_session.json')
+      writeFileSync(
+        path,
+        JSON.stringify({
+          namespace: scope.namespace,
+          session_id: scope.sessionId
+        })
+      )
+      // A snapshot loaded earlier still carries roots and a turn counter; it
+      // must not be resurrected wholesale over a record that no longer exists.
+      const stale = wsState(scope, {
+        turn_seq: 3,
+        roots: [wsNode('file:stale.ts', 'file', { path: 'stale.ts' })]
+      })
+      const golden = 'a'.repeat(64)
+      await persistInjectionMarks(scope, golden, null, stale)
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(saved.golden_injected_fingerprint, golden)
+      assert.deepEqual(saved.roots, [])
+      assert.equal(saved.turn_seq, 0)
     } finally {
       rmSync(root, { recursive: true, force: true })
       resetModuleState()
@@ -14005,6 +15116,96 @@ describe('PR #435 regression tests', () => {
     }
   })
 
+  it('a preserved boundary reports nothing changed and keeps both injection marks (F0472/F0513)', async () => {
+    const root = canonicalTempDir('ns-core-ws-preserve-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope, { turn_seq: 0 }))
+      // An ordinary boundary establishes a turn and a delivered frame.
+      const first = await runWorkingSetTurnBoundary(scope, 'ev-1', 'turn-1')
+      assert.equal(first.changed, true)
+      const before = await loadWorkingSet(scope)
+      assert.notEqual(before.frame_fingerprint, '')
+      // A new turn at a Stop-like boundary with preserve: the render differs
+      // (turn counter, TTL), but both marks stay as they were and nothing is
+      // reported as sent, so the next call still re-delivers the frame.
+      const preserved = await runWorkingSetTurnBoundary(
+        scope,
+        'ev-2',
+        'turn-2',
+        true
+      )
+      assert.equal(
+        preserved.changed,
+        false,
+        'a preserved boundary marks nothing sent'
+      )
+      const after = await loadWorkingSet(scope)
+      assert.equal(after.frame_fingerprint, before.frame_fingerprint)
+      assert.equal(
+        after.last_injected_fingerprint,
+        before.last_injected_fingerprint
+      )
+      assert.equal(after.turn_seq, 2, 'the turn still advances')
+      // The duplicate-event exit: same event id, no advance, nothing sent.
+      const duplicate = await runWorkingSetTurnBoundary(
+        scope,
+        'ev-2',
+        'turn-3',
+        true
+      )
+      assert.equal(duplicate.duplicateEvent, true)
+      assert.equal(duplicate.changed, false)
+      // The not-a-new-turn exit: a fresh event id under the same turn id.
+      const sameTurn = await runWorkingSetTurnBoundary(
+        scope,
+        'ev-3',
+        'turn-2',
+        true
+      )
+      assert.equal(sameTurn.duplicateEvent, undefined)
+      assert.equal(sameTurn.changed, false)
+      const finalState = await loadWorkingSet(scope)
+      assert.equal(finalState.turn_seq, 2, 'neither exit advances the turn')
+      assert.equal(
+        finalState.frame_fingerprint,
+        before.frame_fingerprint,
+        'preservation survives both exits'
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a preserved boundary returns the identity it persisted (F0531)', async () => {
+    const root = canonicalTempDir('ns-core-ws-preserve-return-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope, { turn_seq: 0 }))
+      const first = await runWorkingSetTurnBoundary(scope, 'ev-1', 'turn-1')
+      assert.equal(first.changed, true)
+      const before = await loadWorkingSet(scope)
+      const preserved = await runWorkingSetTurnBoundary(
+        scope,
+        'ev-2',
+        'turn-2',
+        true
+      )
+      const after = await loadWorkingSet(scope)
+      assert.notEqual(after.turn_seq, before.turn_seq, 'the frame did change')
+      assert.equal(preserved.frame, '', 'nothing was delivered')
+      assert.equal(preserved.fingerprint, after.frame_fingerprint)
+      assert.equal(
+        preserved.goldenFingerprint,
+        after.golden_injected_fingerprint
+      )
+      assert.equal(after.frame_fingerprint, before.frame_fingerprint)
+      assert.equal(after.used_frame_bytes, before.used_frame_bytes)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('anchors the synthetic fallback marker to its segment', async () => {
     const root = canonicalTempDir('ns-core-ws-fallback-')
     try {
@@ -14193,7 +15394,79 @@ describe('PR #435 regression tests', () => {
     }
   })
 
-  it('runWorkingSetToolCycle changed discriminates OR-vs-AND when frame_fingerprint is stale but final matches last_injected (C-N1)', async () => {
+  it('a duplicate tool event still delivers a frame changed since the first call (F0521)', async () => {
+    const root = canonicalTempDir('ns-core-ws-dup-frame-')
+    try {
+      const scope = wsScope(root)
+      const parentPath = wsParent(
+        root,
+        wsState(scope, {
+          roots: [
+            wsNode('rule:abc', 'golden_rule', { summary: 'first rule text' })
+          ]
+        })
+      )
+      const call = (eventId) =>
+        runWorkingSetToolCycle({
+          scope,
+          eventId,
+          toolName: 'Bash',
+          toolInput: { command: 'true' },
+          rawText: 'ok\n',
+          outputIsText: true,
+          isError: false,
+          advanceTurn: false
+        })
+      const first = await call('dup-1')
+      assert.equal(first.changed, true)
+      const parent = JSON.parse(readFileSync(parentPath, 'utf8'))
+      parent.working_set.roots[0].summary = 'second rule text'
+      writeFileSync(parentPath, JSON.stringify(parent))
+      // The replay must not defer the changed rule by one more call.
+      const duplicate = await call('dup-1')
+      assert.equal(duplicate.changed, true)
+      assert.notEqual(duplicate.fingerprint, first.fingerprint)
+      assert.equal(
+        (await loadWorkingSet(scope)).last_injected_fingerprint,
+        duplicate.fingerprint
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('an advanceTurn tool cycle sends an unchanged frame that was never injected (F0474)', async () => {
+    const root = canonicalTempDir('ns-core-ws-and-unsent-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope, { turn_seq: 0 }))
+      let n = 0
+      const call = () =>
+        runWorkingSetToolCycle({
+          scope,
+          turnId: 't1',
+          eventId: `and-${++n}`,
+          toolName: 'Bash',
+          toolInput: { command: 'true' },
+          rawText: 'ok\n',
+          outputIsText: true,
+          isError: false,
+          advanceTurn: true
+        })
+      const first = await call()
+      assert.equal(first.changed, true)
+      // Nothing injected the identical frame since: frame_fingerprint matches
+      // the next render, last_injected does not. "Not injected" must win over
+      // the identical-frame leg, or an unsent frame is suppressed forever.
+      const second = await call()
+      assert.equal(second.fingerprint, first.fingerprint)
+      assert.equal(second.changed, true)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('runWorkingSetToolCycle changed follows "not injected" when frame_fingerprint is stale but final matches last_injected (C-N1)', async () => {
     const root = canonicalTempDir('ns-core-ws-or-and-')
     try {
       const scope = wsScope(root)
@@ -14214,13 +15487,13 @@ describe('PR #435 regression tests', () => {
       const injected = session.working_set.last_injected_fingerprint
       assert.equal(typeof injected, 'string')
       assert.notEqual(injected, '')
-      // Simulate a preserved/stale frame_fingerprint while keeping the actual
-      // frame content identical to the one that produced `injected`.
-      // Tool cycles do not update frame_fingerprint, so it stays at the zero
-      // default while last_injected_fingerprint is set. Rewind rule_window_seq
-      // so the next no-op tool cycle (which increments it once for
-      // advanceTurn:false) lands on the same value and produces the same
-      // finalized fingerprint.
+      // Simulate a divergent state: a preserved Stop boundary restores the
+      // pre-boundary marks, and another writer can leave frame_fingerprint
+      // out of step with the frame last_injected_fingerprint was taken from.
+      // (A tool cycle itself persists both from the same finalized frame.)
+      // Rewind rule_window_seq so the next no-op tool cycle (which increments
+      // it once for advanceTurn:false) lands on the same value and produces
+      // the same finalized fingerprint.
       session.working_set.frame_fingerprint = '0'.repeat(64)
       session.working_set.rule_window_seq =
         (session.working_set.rule_window_seq ?? 0) === 0
@@ -14237,10 +15510,16 @@ describe('PR #435 regression tests', () => {
         isError: false,
         advanceTurn: false
       })
-      // OR: changed (frame_fingerprint stale) -> true. AND would wrongly
-      // return false because final == last_injected.
-      assert.equal(second.changed, true)
+      // Not injected is the only send rule: frame_fingerprint being stale must
+      // not resend a frame last_injected already names (F0471), and the
+      // persist below refreshes frame_fingerprint so the stale leg self-heals.
+      assert.equal(second.changed, false)
       assert.equal(second.fingerprint, injected)
+      assert.equal(
+        (await loadWorkingSet(scope)).frame_fingerprint,
+        injected,
+        'the stale frame_fingerprint is refreshed on persist'
+      )
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -15268,6 +16547,28 @@ describe('golden rules once per epoch: frame option and state key', () => {
     assert.equal(lean.usedBytes, Buffer.byteLength(lean.text))
   })
 
+  it('a zero-rule frame has no golden heading and the empty-set mark', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(mkdtempSync(join(tmpdir(), 'ns-gr-zero-')))
+    try {
+      const parent = { namespace: scope.namespace }
+      const rendered = core.renderWorkingSetFrame(wsState(scope), parent)
+      assert.ok(!rendered.text.includes('Golden Rules'))
+      assert.equal(rendered.goldenFingerprint, wsHash(''))
+      // The heading exists only when a rule line does (F0599).
+      const withRule = core.renderWorkingSetFrame(
+        wsState(scope, {
+          roots: [wsNode('rule:abc', 'golden_rule', { summary: 'claim' })]
+        }),
+        parent
+      )
+      assert.match(withRule.text, /Golden Rules/)
+      assert.notEqual(withRule.goldenFingerprint, rendered.goldenFingerprint)
+    } finally {
+      rmSync(scope.projectRoot, { recursive: true, force: true })
+    }
+  })
+
   it('loads a state file written before golden_injected_fingerprint existed', async () => {
     const root = canonicalTempDir('ns-core-gr-legacy-')
     try {
@@ -15307,7 +16608,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     })
 
   it('golden: sends the rules once, then frames without them', async () => {
-    const { root, scope } = setup('ns-gr-once-')
+    const { root, scope, path } = setup('ns-gr-once-')
     try {
       const mod = await import('./dist/index.js')
       const a = await mod.workingSetInjection(
@@ -15316,11 +16617,49 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         { sessionStart: true }
       )
       assert.match(a, /always claim first/)
-      const b = await mod.workingSetInjection(scope, { changed: true })
+      // A real cycle whose frame changed: the rules are already in the
+      // conversation, so the delivered frame leaves them out.
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.working_set.young_gen.push(
+        wsNode('mem:once', 'memory', { summary: 'once' })
+      )
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      const changed = await toolCycle(scope, 'once-1')
+      assert.equal(changed.changed, true)
+      const b = await mod.workingSetInjection(scope, changed)
       assert.ok(!b.includes('Golden Rules'))
       assert.ok(!b.includes('always claim first'))
       assert.match(b, /\[NeuroStrata Working Set\]/)
-      assert.equal(await mod.workingSetInjection(scope, { changed: false }), '')
+      const quiet = await toolCycle(scope, 'once-2')
+      assert.equal(quiet.changed, false)
+      assert.equal(await mod.workingSetInjection(scope, quiet), '')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a later session gets the rules at its start, not on each tool call', async () => {
+    const { root, scope: ended } = setup('ns-gr-later-')
+    try {
+      const mod = await import('./dist/index.js')
+      const start = { sessionStart: true }
+      await mod.workingSetInjection(
+        ended,
+        await toolCycle(ended, 'later-0'),
+        start
+      )
+      const later = { ...ended, sessionId: 'later-session' }
+      const first = await mod.workingSetInjection(
+        later,
+        await toolCycle(later, 'later-1'),
+        start
+      )
+      assert.match(first, /always claim first/)
+      for (const id of ['call-1', 'call-2', 'call-3']) {
+        const cycle = await toolCycle(later, id)
+        const reply = await mod.workingSetInjection(later, cycle)
+        assert.ok(!reply.includes('always claim first'), `${id}: ${reply}`)
+      }
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -15330,19 +16669,20 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     const { root, scope, path } = setup('ns-gr-change-')
     try {
       const mod = await import('./dist/index.js')
-      await mod.workingSetInjection(
-        scope,
-        { changed: true },
-        { sessionStart: true }
-      )
+      await mod.workingSetInjection(scope, await toolCycle(scope, 'change-0'), {
+        sessionStart: true
+      })
       const parent = JSON.parse(readFileSync(path, 'utf8'))
       parent.golden_rules = ['always claim first', 'never skip the gate']
       writeFileSync(path, JSON.stringify(parent, null, 2))
-      const next = await mod.workingSetInjection(scope, { changed: true })
+      const changed = await toolCycle(scope, 'change-1')
+      assert.equal(changed.changed, true)
+      const next = await mod.workingSetInjection(scope, changed)
       assert.match(next, /never skip the gate/)
       assert.match(next, /always claim first/)
-      const after = await mod.workingSetInjection(scope, { changed: true })
-      assert.ok(!after.includes('never skip the gate'))
+      const quiet = await toolCycle(scope, 'change-2')
+      assert.equal(quiet.changed, false)
+      assert.equal(await mod.workingSetInjection(scope, quiet), '')
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -15354,18 +16694,18 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       const mod = await import('./dist/index.js')
       await mod.workingSetInjection(
         scope,
-        { changed: true },
+        await toolCycle(scope, 'sub-rule-0'),
         { sessionStart: true }
       )
       const parent = JSON.parse(readFileSync(path, 'utf8'))
       parent.golden_rules = ['always claim first', 'never skip the gate']
       writeFileSync(path, JSON.stringify(parent, null, 2))
       const before = JSON.parse(readFileSync(path, 'utf8')).working_set
-      const sub = await mod.workingSetInjection(
-        scope,
-        { changed: true },
-        { subagent: true }
-      )
+      const subCycle = await toolCycle(scope, 'sub-rule-1', true)
+      assert.equal(subCycle.changed, true)
+      const sub = await mod.workingSetInjection(scope, subCycle, {
+        subagent: true
+      })
       assert.match(sub, /never skip the gate/)
       const after = JSON.parse(readFileSync(path, 'utf8')).working_set
       assert.equal(
@@ -15376,6 +16716,9 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         after.last_injected_fingerprint,
         before.last_injected_fingerprint
       )
+      // A quiet subagent cycle is a boundary input a real subagent cycle
+      // cannot produce while a rule is owed (marks lag by design), so it is
+      // passed as the explicit cycle shape.
       assert.equal(
         await mod.workingSetInjection(
           scope,
@@ -15384,7 +16727,8 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         ),
         ''
       )
-      const main = await mod.workingSetInjection(scope, { changed: true })
+      const mainCycle = await toolCycle(scope, 'main-rule-1')
+      const main = await mod.workingSetInjection(scope, mainCycle)
       assert.match(main, /never skip the gate/)
     } finally {
       rmSync(root, { recursive: true, force: true })
@@ -15421,19 +16765,20 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     const { root, scope, path } = setup('ns-gr-race-')
     try {
       const mod = await import('./dist/index.js')
-      await mod.workingSetInjection(
-        scope,
-        { changed: true },
-        { sessionStart: true }
-      )
+      await mod.workingSetInjection(scope, await toolCycle(scope, 'race-0'), {
+        sessionStart: true
+      })
       const parent = JSON.parse(readFileSync(path, 'utf8'))
       parent.golden_rules = ['always claim first', 'never skip the gate']
       writeFileSync(path, JSON.stringify(parent, null, 2))
       // A cycle rendered before the rule edit landed: old rules, new frame.
+      // The frame fingerprint is honest (it names the text); only the rules
+      // mark is stale, which is what this test is about.
+      const staleFrame = '[NeuroStrata Working Set] STALE always claim first\n'
       const stale = {
         changed: true,
-        frame: '[NeuroStrata Working Set] STALE always claim first\n',
-        fingerprint: 'a'.repeat(64),
+        frame: staleFrame,
+        fingerprint: wsHash(staleFrame),
         goldenFingerprint: 'b'.repeat(64)
       }
       const sent = await mod.workingSetInjection(scope, stale)
@@ -15486,6 +16831,107 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         before.golden_injected_fingerprint
       )
     } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a valid-HEX64 fingerprint that does not name the cycle frame is rejected (#669 P3-1)', async () => {
+    const { root, scope, path } = setup('ns-gr-wrongfp-')
+    try {
+      const mod = await import('./dist/index.js')
+      const frame = '[NeuroStrata Working Set] FORGED FRAME\n'
+      const text = await mod.workingSetInjection(scope, {
+        changed: true,
+        frame,
+        // HEX64 shape, but not sha256(frame): a caller cannot name a mark
+        // that does not describe the bytes it hands over.
+        fingerprint: 'a'.repeat(64),
+        goldenFingerprint: 'b'.repeat(64)
+      })
+      assert.ok(!text.includes('FORGED FRAME'), text)
+      assert.match(text, /always claim first/)
+      const after = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.notEqual(after.golden_injected_fingerprint, 'b'.repeat(64))
+      assert.match(after.golden_injected_fingerprint, /^[0-9a-f]{64}$/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: the omitted re-render is recorded as the delivered text (#669 P3-2)', async () => {
+    const { root, scope, path } = setup('ns-gr-omitmark-')
+    try {
+      const mod = await import('./dist/index.js')
+      await mod.workingSetInjection(scope, await toolCycle(scope, 'omit-0'), {
+        sessionStart: true
+      })
+      // A changed frame that does not change the rules: the next cycle must
+      // omit the rules, and the lean text it hands over needs a mark of its
+      // own -- the rules mark describes only the rules it leaves out.
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.working_set.young_gen.push(
+        wsNode('mem:omit-mark', 'memory', { summary: 'new frame line' })
+      )
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      const cycle = await runWorkingSetContextCycle(scope)
+      assert.equal(cycle.changed, true)
+      const delivered = await mod.workingSetInjection(scope, cycle)
+      assert.ok(!delivered.includes('always claim first'), delivered)
+      assert.match(delivered, /\[NeuroStrata Working Set\]/)
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(
+        saved.last_delivered_fingerprint,
+        wsHash(delivered),
+        'the persisted mark must name the delivered text'
+      )
+      assert.equal(await mod.workingSetInjection(scope, { changed: false }), '')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a HEX64 mark without valid provenance neither suppresses nor stays silent (#670 P2-4)', async () => {
+    const { root, scope, path } = setup('ns-gr-provenance-')
+    const errors = []
+    const original = console.error
+    try {
+      const mod = await import('./dist/index.js')
+      await mod.workingSetInjection(
+        scope,
+        await toolCycle(scope, 'provenance-0'),
+        { sessionStart: true }
+      )
+      const first = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.match(first.golden_injected_mac, /^[0-9a-f]{64}$/)
+      if (process.platform !== 'win32') {
+        // POSIX file modes are not reported on Windows (stat returns 0666).
+        assert.equal(
+          statSync(mod.__workingSetTest.injectionKeyPath(root)).mode & 0o777,
+          0o600,
+          'the mark key is not readable by other users'
+        )
+      }
+      // A local writer can copy the HEX64 mark; it cannot produce the MAC.
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.working_set.golden_injected_mac = 'b'.repeat(64)
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      console.error = (...args) => errors.push(args.map(String).join(' '))
+      const text = await mod.workingSetInjection(scope, { changed: false })
+      assert.match(text, /always claim first/, 'an unproven mark is ignored')
+      assert.ok(
+        errors.some((line) => line.includes('provenance')),
+        errors.join('\n')
+      )
+      const repaired = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.match(repaired.golden_injected_mac, /^[0-9a-f]{64}$/)
+      assert.notEqual(repaired.golden_injected_mac, 'b'.repeat(64))
+      assert.equal(
+        await mod.workingSetInjection(scope, { changed: false }),
+        '',
+        'the repaired mark suppresses again'
+      )
+    } finally {
+      console.error = original
       rmSync(root, { recursive: true, force: true })
     }
   })
@@ -15578,8 +17024,84 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         after.golden_injected_fingerprint,
         before.golden_injected_fingerprint
       )
-      const main = await mod.workingSetInjection(scope, { changed: true })
+      const main = await mod.workingSetInjection(
+        scope,
+        await toolCycle(scope, 'substart-main')
+      )
       assert.match(main, /always claim first/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a frame at the byte cap is injected whole, never cut (P3-10)', async () => {
+    // The renderer fits every line to WORKING_SET_MAX_FRAME_BYTES, so the
+    // oversize fallback is unreachable from injection; what injection must
+    // pin is that the bounded frame arrives complete and is the marked one.
+    const roots = Array.from({ length: 200 }, (_, i) =>
+      wsNode(`file:cap-${i}.ts`, 'file', {
+        path: `cap-${i}.ts`,
+        summary: 's'.repeat(200)
+      })
+    )
+    const { root, scope, path } = setup('ns-gr-cap-inject-', roots)
+    try {
+      const mod = await import('./dist/index.js')
+      const cycle = await toolCycle(scope, 'cap-1')
+      assert.equal(cycle.changed, true)
+      assert.ok(Buffer.byteLength(cycle.frame) <= 4096)
+      const text = await mod.workingSetInjection(scope, cycle)
+      assert.equal(text, cycle.frame, 'the delivered frame is the cycle frame')
+      assert.ok(text.endsWith('[NeuroStrata End Active Context]\n'), text)
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(saved.golden_injected_fingerprint, cycle.goldenFingerprint)
+      assert.equal(saved.last_injected_fingerprint, cycle.fingerprint)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a preserved Stop and a prompt cycle still deliver an owed rule (P3-10)', async () => {
+    const { root, scope, path } = setup('ns-gr-owed-boundary-')
+    try {
+      const mod = await import('./dist/index.js')
+      await mod.workingSetInjection(scope, await toolCycle(scope, 'owed-0'), {
+        sessionStart: true
+      })
+      const rules = (list) => {
+        const parent = JSON.parse(readFileSync(path, 'utf8'))
+        parent.golden_rules = list
+        writeFileSync(path, JSON.stringify(parent, null, 2))
+      }
+      rules(['always claim first', 'never skip the gate'])
+      // A subagent takes the changed rule but cannot mark it sent.
+      const sub = await toolCycle(scope, 'owed-sub', true)
+      assert.equal(sub.changed, true)
+      assert.match(
+        await mod.workingSetInjection(scope, sub, { subagent: true }),
+        /never skip the gate/
+      )
+      // The prompt cycle re-renders and delivers the rule the subagent took.
+      const prompt = await runWorkingSetContextCycle(scope)
+      assert.equal(prompt.changed, true)
+      assert.match(
+        await mod.workingSetInjection(scope, prompt),
+        /never skip the gate/
+      )
+      // A later rule change followed by a discarded Stop frame: the marks are
+      // preserved, so the still-owed rule goes out on the next quiet call.
+      rules(['always claim first', 'never skip the gate', 'third rule'])
+      const stop = await runWorkingSetTurnBoundary(
+        scope,
+        'owed-stop',
+        'turn-stop',
+        true
+      )
+      assert.equal(stop.changed, false)
+      assert.match(
+        await mod.workingSetInjection(scope, { changed: false }),
+        /third rule/
+      )
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -15648,12 +17170,13 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     const { root, scope, path } = setup('ns-gr-cycleframe-')
     try {
       const mod = await import('./dist/index.js')
+      const cycleFrame = '[NeuroStrata Working Set] CYCLE-FRAME\n'
       const text = await mod.workingSetInjection(
         scope,
         {
           changed: false,
-          frame: '[NeuroStrata Working Set] CYCLE-FRAME\n',
-          fingerprint: 'f'.repeat(64),
+          frame: cycleFrame,
+          fingerprint: wsHash(cycleFrame),
           goldenFingerprint: 'e'.repeat(64)
         },
         { sessionStart: true }
@@ -15663,7 +17186,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       // the frame mark as `last_injected_fingerprint`.
       const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
       assert.equal(saved.golden_injected_fingerprint, 'e'.repeat(64))
-      assert.equal(saved.last_injected_fingerprint, 'f'.repeat(64))
+      assert.equal(saved.last_injected_fingerprint, wsHash(cycleFrame))
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -15777,6 +17300,10 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         parent
       )
       assert.ok(!before.text.includes('Manifest'), before.text)
+      // Assert the branch itself, not just its output: a manifest-less frame
+      // could also be the oversize fallback or the in-budget arm (F0470).
+      assert.equal(before.goldenBranch, 'shortened', before.text)
+      assert.equal(after.goldenBranch, 'shortened', after.text)
       // The rendered frame is byte-identical: the edit is in the cut tail...
       assert.equal(after.text, before.text)
       // ...but the sent-mark fingerprint covers the full rule text.
@@ -15802,8 +17329,18 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         omitGoldenRules: true
       })
       assert.ok(!full.text.includes('claim first'))
-      assert.equal(full.goldenFingerprint, wsHash(''))
-      assert.equal(lean.goldenFingerprint, wsHash(''))
+      // Suppressed is not absent: the oversize fallback carries a mark of its
+      // own, never the empty-rule-set mark (F0469/F0528/F0592).
+      assert.notEqual(full.goldenFingerprint, wsHash(''))
+      assert.equal(full.goldenFingerprint, lean.goldenFingerprint)
+      const noRules = core.renderWorkingSetFrame(wsState(scope), parent)
+      assert.notEqual(full.goldenFingerprint, noRules.goldenFingerprint)
+      // The mark is stable across renders, so the injection decision does not
+      // flip between calls.
+      assert.equal(
+        core.renderWorkingSetFrame(state, parent).goldenFingerprint,
+        full.goldenFingerprint
+      )
       assert.equal(lean.fingerprint, full.fingerprint)
     } finally {
       rmSync(scope.projectRoot, { recursive: true, force: true })
@@ -16178,16 +17715,16 @@ describe("two sessions in one project folder: each frame shows its session's own
       )
       assert.ok(!frameA.includes('task-b'), `got: ${frameA}`)
       assert.ok(frameA.includes('always claim first'), `got: ${frameA}`)
-      // The shared working set belongs to B. A's frame may name A's task from
-      // the per-session map, but A must not overwrite B's working-set bytes.
+      // The file has one working set, and it passes to the session that writes
+      // last: B's is replaced, and A's holds nothing of B's.
       const shared = JSON.parse(
         readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
       ).working_set
-      assert.equal(shared.session_id, 'session-b')
+      assert.equal(shared.session_id, 'session-a')
       const rootsA = (await loadWorkingSet(a)).roots
       assert.ok(
-        !rootsA.some((n) => n.id === 'task:task-a'),
-        "A does not clobber B's working set"
+        rootsA.some((n) => n.id === 'task:task-a'),
+        "A's own task is rooted"
       )
       assert.ok(
         !rootsA.some((n) => n.id === 'task:task-b'),
@@ -16839,6 +18376,42 @@ describe('session start, end and compaction reports', () => {
     }
   })
 
+  it('a clear end records an ending session only under a real PID (F0417)', async () => {
+    const d = await recordingDaemon()
+    const root = await project(d.endpoint)
+    const state = () => {
+      try {
+        return JSON.parse(
+          readFileSync(
+            join(root, '.NeuroStrata', 'active_session.json'),
+            'utf8'
+          )
+        )
+      } catch {
+        return {}
+      }
+    }
+    try {
+      // The writer, not only the reader: a non-PID env value must not mint an
+      // ending_sessions key the start could never pair with.
+      await writeSessionHandoff(
+        { hook_event_name: 'SessionEnd', session_id: 'ses-a', reason: 'clear' },
+        { CLAUDE_PID: 'not-a-pid' }
+      )
+      assert.equal(state().ending_sessions, undefined)
+      // The positive control: a decimal PID is recorded under itself.
+      await writeSessionHandoff(
+        { hook_event_name: 'SessionEnd', session_id: 'ses-b', reason: 'clear' },
+        { CLAUDE_PID: '100' }
+      )
+      assert.equal(state().ending_sessions['100'].session_id, 'ses-b')
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('a start sent again later shows its handoffs on the next NeuroStrata call', async () => {
     const note = 'handoff (clear, 2026-12-08T10:00:00Z): status in_progress.'
     const state = { status: 503 }
@@ -17020,6 +18593,28 @@ describe('session start, end and compaction reports', () => {
       assert.equal(d.reports[0].replaces, undefined)
       assert.equal(d.reports[1].replaces, 'ses-c1')
       assert.equal(d.reports[1].replaced_ended, true)
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a resume start reports its reason and replaces nothing (F0596)', async () => {
+    const d = await recordingDaemon()
+    const root = await project(d.endpoint)
+    try {
+      const env = { CLAUDE_PID: '700' }
+      await reportSessionStart({ session_id: 'ses-r1', source: 'startup' }, env)
+      // A resume continues the same session: the reason is reported as the
+      // harness named it, and it never pairs with a clear-style ending.
+      await reportSessionStart({ session_id: 'ses-r1', source: 'resume' }, env)
+      assert.equal(d.reports.length, 2)
+      assert.equal(d.reports[1].kind, 'start')
+      assert.equal(d.reports[1].reason, 'resume')
+      assert.equal(d.reports[1].replaces, undefined)
+      await reportSessionStart({ session_id: 'ses-r2', source: 'clear' }, env)
+      assert.equal(d.reports[2].reason, 'clear')
     } finally {
       d.server.close()
       lifecycleReset()
@@ -17473,5 +19068,233 @@ describe('issue #672 PR #655: bounds and canonical project id', () => {
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
+  })
+
+  it('wsTruncateEscapedToken never leaves a partial escape or half a code point (F0228)', async () => {
+    const { __workingSetTest } = await import('./dist/index.js')
+    for (const [text, maxBytes] of [
+      ['%%2', 3],
+      ['abc%2', 5],
+      ['%25%2', 5],
+      ['🧠'.repeat(10) + '%25', 21],
+      ['100%%', 5]
+    ]) {
+      const out = __workingSetTest.truncateEscapedToken(text, maxBytes)
+      assert.ok(
+        Buffer.byteLength(out) <= maxBytes,
+        `${JSON.stringify(text)}: stays in budget`
+      )
+      assert.ok(
+        !/%(?:[0-9A-Fa-f])?$/u.test(out),
+        `${JSON.stringify(text)}: no partial escape in ${JSON.stringify(out)}`
+      )
+      assert.equal(
+        Buffer.from(out, 'utf8').toString('utf8'),
+        out,
+        'the result decodes back to itself (no lone surrogate)'
+      )
+    }
+  })
+})
+
+describe('bounded give-back bookkeeping (F0377/F0382)', () => {
+  it('keys a session by a short deterministic digest, never the raw ids', () => {
+    const long = 'x'.repeat(4096)
+    const key = __giveBackTest.sessionKey({
+      session_id: long,
+      agent_id: 'agent-1'
+    })
+    assert.equal(key.length, 16)
+    assert.match(key, /^[0-9a-f]{16}$/)
+    assert.ok(!key.includes(long), 'the raw session id is not embedded')
+    assert.equal(
+      __giveBackTest.sessionKey({ session_id: long, agent_id: 'agent-1' }),
+      key,
+      'the key is deterministic'
+    )
+    assert.notEqual(
+      __giveBackTest.sessionKey({ session_id: long, agent_id: 'agent-2' }),
+      key,
+      'the agent id is part of the hashed tuple'
+    )
+    assert.notEqual(
+      __giveBackTest.sessionKey({ session_id: long }),
+      key,
+      'a missing agent id differs from a present one'
+    )
+  })
+
+  it('namespaces a give-back key and merges before bounding', () => {
+    assert.notEqual(
+      __giveBackTest.giveBackKey('ns-a', { session_id: 's' }),
+      __giveBackTest.giveBackKey('ns-b', { session_id: 's' })
+    )
+    const map = new Map()
+    __giveBackTest.appendBounded(map, 'k', ['r1', 'r2'])
+    __giveBackTest.appendBounded(map, 'k', ['r2', 'r3'])
+    assert.deepEqual(
+      map.get('k'),
+      ['r1', 'r2', 'r3'],
+      'a retried request appears once'
+    )
+    // Re-appending an older request moves it behind the newer ones, so the
+    // byte bound sheds the request that has waited longest, not the retried.
+    __giveBackTest.appendBounded(map, 'k', ['r1'])
+    assert.deepEqual(map.get('k'), ['r2', 'r3', 'r1'])
+  })
+
+  it('keeps 65+ failed give-backs instead of dropping the oldest (F0382)', () => {
+    const map = new Map()
+    const many = Array.from({ length: 130 }, (_, i) => `q${i}`)
+    __giveBackTest.appendBounded(map, 'k', many)
+    assert.equal(map.get('k').length, 130, 'every give-back is kept')
+    assert.equal(map.get('k')[0], 'q0', 'the oldest is not silently lost')
+    assert.equal(map.get('k').at(-1), 'q129', 'the newest is kept')
+    // Still bounded: a payload past the byte budget sheds its oldest
+    // entries, never everything.
+    const huge = Array.from({ length: 5000 }, (_, i) => `${'x'.repeat(60)}${i}`)
+    __giveBackTest.appendBounded(map, 'k2', huge)
+    const bounded = map.get('k2')
+    const bytes = bounded.reduce((n, r) => n + r.length + 1, 0)
+    assert.ok(
+      bytes <= __giveBackTest.maxBytes,
+      `byte budget holds (${bytes} <= ${__giveBackTest.maxBytes})`
+    )
+    assert.ok(bounded.length <= __giveBackTest.maxEntries)
+    assert.equal(bounded.at(-1), huge.at(-1), 'the newest survives the bound')
+  })
+
+  it('collapses an overflowing give-back queue to a wildcard and bounds session keys', () => {
+    const map = new Map()
+    const huge = Array.from({ length: 5000 }, (_, i) => `${'x'.repeat(60)}${i}`)
+    __giveBackTest.appendBounded(map, 'k', huge, {
+      collapseOnOverflow: __giveBackTest.forgetAllMarker
+    })
+    assert.deepEqual(
+      map.get('k'),
+      ['*'],
+      'an overflowing queue keeps a recovery wildcard instead of dropping ids silently'
+    )
+    // A queued wildcard already covers every later failed give-back.
+    __giveBackTest.appendBounded(map, 'k', ['late-request'], {
+      collapseOnOverflow: __giveBackTest.forgetAllMarker
+    })
+    assert.deepEqual(map.get('k'), ['*'])
+    // Queuing a wildcard with older ids collapses them too.
+    __giveBackTest.appendBounded(map, 'k2', ['old-request'], {
+      collapseOnOverflow: __giveBackTest.forgetAllMarker
+    })
+    __giveBackTest.appendBounded(map, 'k2', ['*', 'older'], {
+      collapseOnOverflow: __giveBackTest.forgetAllMarker
+    })
+    assert.deepEqual(map.get('k2'), ['*'])
+    // The session-key cap bounds the map; eviction reports the evicted key.
+    const keys = new Map()
+    let evictions = 0
+    let evictedKey
+    for (let i = 0; i <= __giveBackTest.maxKeys; i++) {
+      __giveBackTest.appendBounded(keys, `k-${i}`, [`r-${i}`], {
+        collapseOnOverflow: __giveBackTest.forgetAllMarker,
+        onKeyEvict: (evicted) => {
+          evictions++
+          evictedKey = evicted
+        }
+      })
+    }
+    assert.equal(keys.size, __giveBackTest.maxKeys)
+    assert.equal(
+      evictions,
+      1,
+      'one oldest key evicted at the session-key bound'
+    )
+    assert.equal(evictedKey, 'k-0', 'the evicted key is reported')
+    assert.equal(keys.has('k-0'), false)
+    assert.deepEqual(keys.get(`k-${__giveBackTest.maxKeys}`), [
+      `r-${__giveBackTest.maxKeys}`
+    ])
+  })
+
+  it('keys a file-touch pair by memory id and revision, with a ttl', () => {
+    const key = __fileTouchDedupTest.key('ns', 'mem-a', 'rev1')
+    assert.equal(
+      key,
+      __fileTouchDedupTest.key('ns', 'mem-a', 'rev1'),
+      'the key is deterministic'
+    )
+    assert.notEqual(key, __fileTouchDedupTest.key('ns2', 'mem-a', 'rev1'))
+    assert.notEqual(key, __fileTouchDedupTest.key('ns', 'mem-b', 'rev1'))
+    assert.notEqual(
+      key,
+      __fileTouchDedupTest.key('ns', 'mem-a', 'rev2'),
+      'a content revision is part of the key'
+    )
+    assert.ok(
+      __fileTouchDedupTest.ttlMs > 0 && __fileTouchDedupTest.ttlMs <= 120_000,
+      'a stale record expires instead of suppressing a later call'
+    )
+  })
+
+  it('one memory at an aliased path never suppresses another (F0372)', () => {
+    const d = __fileTouchDedupTest
+    d.reset()
+    // Two memories recalled for paths that normalize to one absolute path,
+    // by two sessions.
+    const P = '/repo/src/a.ts'
+    d.record('ns', [{ memoryKey: 'm1:r1', path: P }], 's1', 0)
+    d.record('ns', [{ memoryKey: 'm2:r1', path: P }], 's2', 0)
+    assert.equal(d.size(), 2, 'the two memories are separate entries')
+    // s2's after-handler consumes only s2's memory.
+    assert.equal(d.consume('ns', P, 's2', 0), true)
+    assert.equal(
+      d.consume('ns', P, 's2', 0),
+      false,
+      "s1's memory was not consumed by s2"
+    )
+    assert.equal(d.consume('ns', P, 's1', 0), true)
+    // A record from another epoch never suppresses the new context.
+    d.record('ns', [{ memoryKey: 'm3:r1', path: P }], 's1', 0)
+    assert.equal(d.consume('ns', P, 's1', 1), false)
+    // Same memory id, new content revision: a distinct pair.
+    d.record('ns', [{ memoryKey: 'm4:r1', path: P }], 's1', 1)
+    d.record('ns', [{ memoryKey: 'm4:r2', path: P }], 's1', 1)
+    assert.equal(d.consume('ns', P, 's1', 1), true)
+    assert.equal(
+      d.consume('ns', P, 's1', 1),
+      true,
+      'the revised memory still pairs'
+    )
+    d.reset()
+  })
+
+  it('one before-handler lookup with several memories is consumed as one pair', () => {
+    const d = __fileTouchDedupTest
+    d.reset()
+    const P = '/repo/src/multi.ts'
+    const Q = '/repo/src/other.ts'
+    d.record(
+      'ns',
+      [
+        { memoryKey: 'm1:r1', path: P },
+        { memoryKey: 'm2:r1', path: P },
+        { memoryKey: 'm3:r1', path: Q }
+      ],
+      's1',
+      0
+    )
+    assert.equal(d.size(), 3)
+    assert.equal(d.consume('ns', P, 's1', 0), true)
+    assert.equal(
+      d.size(),
+      1,
+      'both memories of the lookup for P are consumed together'
+    )
+    assert.equal(
+      d.consume('ns', P, 's1', 0),
+      false,
+      'no leftover entry pairs a second after event for the same call'
+    )
+    assert.equal(d.consume('ns', Q, 's1', 0), true)
+    assert.equal(d.size(), 0)
+    d.reset()
   })
 })

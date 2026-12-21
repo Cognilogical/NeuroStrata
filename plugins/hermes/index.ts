@@ -568,7 +568,10 @@ function createHermesShim() {
           eventId('onTurnEnd', turn.turnId),
           turn.turnId
         )
-        if (result.frame) upsertWorkingSetFrame(turn, result.frame)
+        // Deliver only when the boundary says the frame went out: a turn
+        // that changed nothing must not rewrite the sink (F0595).
+        if (result.changed && result.frame)
+          upsertWorkingSetFrame(turn, result.frame)
       } catch {
         // Turn-boundary GC is fail-soft.
       }

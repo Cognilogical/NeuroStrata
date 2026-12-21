@@ -2,16 +2,91 @@ import NeuroStrata.TaskMachine
 
 namespace NeuroStrata.DerivationCertificate
 
+-- BEGIN GENERATED OWL2RL RULE TABLE
+-- Generated from src/schemas/owl2rl-rules.v1.json; do not edit by hand.
+-- Regenerate with `node scripts/gen-owl2rl-rules.mjs`.
+
 /-- OWL 2 RL / RDFS rule identifiers for derivation certificates.
     Mirrors every rule the Rust adapter can emit. -/
 inductive Owl2RlRuleId where
-  | prpDom | prpRng | prpTrp | prpSymp | prpInv | prpSpo1 | prpSpo2 | prpEqp
-  | caxSco | caxEqc | clsHv | clsSvf | clsAvf | caxDwViolation
-  | owlUniverse | scmEqc | rdfsScoTrans | eqSym | eqTrans | eqRepS | eqRepP | eqRepO
-  | clsInt1 | clsInt2 | clsUni | rdfsContainer
-  | scmSpo | scmEqp1 | scmEqp2 | clsOo
-  | prpFp | prpIfp | prpIrp | prpAsyp | prpPdw | clsCom
+  | prpDom
+  | prpRng
+  | prpTrp
+  | prpSymp
+  | prpInv
+  | prpSpo1
+  | prpSpo2
+  | prpEqp
+  | caxSco
+  | caxEqc
+  | clsHv
+  | clsSvf
+  | clsAvf
+  | caxDwViolation
+  | owlUniverse
+  | scmEqc
+  | rdfsScoTrans
+  | eqSym
+  | eqTrans
+  | eqRepS
+  | eqRepP
+  | eqRepO
+  | clsInt1
+  | clsInt2
+  | clsUni
+  | rdfsContainer
+  | scmSpo
+  | scmEqp1
+  | scmEqp2
+  | clsOo
+  | prpFp
+  | prpIfp
+  | prpIrp
+  | prpAsyp
+  | prpPdw
+  | clsCom
   deriving DecidableEq, Repr
+
+/-- Every rule, in canonical tag order. -/
+def allRules : List Owl2RlRuleId :=
+  [
+    .prpDom,
+    .prpRng,
+    .prpTrp,
+    .prpSymp,
+    .prpInv,
+    .prpSpo1,
+    .prpSpo2,
+    .prpEqp,
+    .caxSco,
+    .caxEqc,
+    .clsHv,
+    .clsSvf,
+    .clsAvf,
+    .caxDwViolation,
+    .owlUniverse,
+    .scmEqc,
+    .rdfsScoTrans,
+    .eqSym,
+    .eqTrans,
+    .eqRepS,
+    .eqRepP,
+    .eqRepO,
+    .clsInt1,
+    .clsInt2,
+    .clsUni,
+    .rdfsContainer,
+    .scmSpo,
+    .scmEqp1,
+    .scmEqp2,
+    .clsOo,
+    .prpFp,
+    .prpIfp,
+    .prpIrp,
+    .prpAsyp,
+    .prpPdw,
+    .clsCom
+  ]
 
 def Owl2RlRuleId.asStr : Owl2RlRuleId → String
   | .prpDom => "prp-dom"
@@ -54,12 +129,83 @@ def Owl2RlRuleId.asStr : Owl2RlRuleId → String
 /-- Minimum number of premises needed to fire this rule. -/
 def minPremiseCount (rule : Owl2RlRuleId) : Nat :=
   match rule with
+  | .prpDom => 2
+  | .prpRng => 2
+  | .prpTrp => 3
+  | .prpSymp => 2
+  | .prpInv => 2
+  | .prpSpo1 => 2
+  | .prpSpo2 => 3
+  | .prpEqp => 2
+  | .caxSco => 2
+  | .caxEqc => 2
+  | .clsHv => 3
+  | .clsSvf => 3
+  | .clsAvf => 4
+  | .caxDwViolation => 3
   | .owlUniverse => 0
-  | .scmEqc | .eqSym | .rdfsContainer | .scmEqp1 | .scmEqp2 => 1
-  | .prpTrp | .prpSpo2 | .clsHv | .clsSvf | .caxDwViolation | .clsOo => 3
-  | .prpFp | .prpIfp | .prpAsyp | .prpPdw | .clsCom => 3
-  | .clsAvf | .clsInt1 | .clsInt2 | .clsUni => 4
-  | _ => 2
+  | .scmEqc => 1
+  | .rdfsScoTrans => 2
+  | .eqSym => 1
+  | .eqTrans => 2
+  | .eqRepS => 2
+  | .eqRepP => 2
+  | .eqRepO => 2
+  | .clsInt1 => 4
+  | .clsInt2 => 4
+  | .clsUni => 4
+  | .rdfsContainer => 1
+  | .scmSpo => 2
+  | .scmEqp1 => 1
+  | .scmEqp2 => 1
+  | .clsOo => 3
+  | .prpFp => 3
+  | .prpIfp => 3
+  | .prpIrp => 2
+  | .prpAsyp => 3
+  | .prpPdw => 3
+  | .clsCom => 3
+
+/-- Resolve a rule tag (canonical order); 255 means unknown. -/
+def ruleFromTag : Nat → Option Owl2RlRuleId
+  | 0 => some .prpDom
+  | 1 => some .prpRng
+  | 2 => some .prpTrp
+  | 3 => some .prpSymp
+  | 4 => some .prpInv
+  | 5 => some .prpSpo1
+  | 6 => some .prpSpo2
+  | 7 => some .prpEqp
+  | 8 => some .caxSco
+  | 9 => some .caxEqc
+  | 10 => some .clsHv
+  | 11 => some .clsSvf
+  | 12 => some .clsAvf
+  | 13 => some .caxDwViolation
+  | 14 => some .owlUniverse
+  | 15 => some .scmEqc
+  | 16 => some .rdfsScoTrans
+  | 17 => some .eqSym
+  | 18 => some .eqTrans
+  | 19 => some .eqRepS
+  | 20 => some .eqRepP
+  | 21 => some .eqRepO
+  | 22 => some .clsInt1
+  | 23 => some .clsInt2
+  | 24 => some .clsUni
+  | 25 => some .rdfsContainer
+  | 26 => some .scmSpo
+  | 27 => some .scmEqp1
+  | 28 => some .scmEqp2
+  | 29 => some .clsOo
+  | 30 => some .prpFp
+  | 31 => some .prpIfp
+  | 32 => some .prpIrp
+  | 33 => some .prpAsyp
+  | 34 => some .prpPdw
+  | 35 => some .clsCom
+  | _ => none
+-- END GENERATED OWL2RL RULE TABLE
 
 @[simp]
 def expectedPremiseCount (rule : Owl2RlRuleId) : Nat := minPremiseCount rule
@@ -154,20 +300,6 @@ structure CertificateStep where
   premiseCount : Nat
   premisesAvailable : Bool
   deriving DecidableEq, Repr
-
-/-- Resolve a rule tag (canonical order); 255 means unknown. -/
-def ruleFromTag : Nat → Option Owl2RlRuleId
-  | 0 => some .prpDom | 1 => some .prpRng | 2 => some .prpTrp | 3 => some .prpSymp
-  | 4 => some .prpInv | 5 => some .prpSpo1 | 6 => some .prpSpo2 | 7 => some .prpEqp
-  | 8 => some .caxSco | 9 => some .caxEqc | 10 => some .clsHv | 11 => some .clsSvf
-  | 12 => some .clsAvf | 13 => some .caxDwViolation | 14 => some .owlUniverse
-  | 15 => some .scmEqc | 16 => some .rdfsScoTrans | 17 => some .eqSym | 18 => some .eqTrans
-  | 19 => some .eqRepS | 20 => some .eqRepP | 21 => some .eqRepO | 22 => some .clsInt1
-  | 23 => some .clsInt2 | 24 => some .clsUni | 25 => some .rdfsContainer
-  | 26 => some .scmSpo | 27 => some .scmEqp1 | 28 => some .scmEqp2 | 29 => some .clsOo
-  | 30 => some .prpFp | 31 => some .prpIfp | 32 => some .prpIrp | 33 => some .prpAsyp
-  | 34 => some .prpPdw | 35 => some .clsCom
-  | _ => none
 
 /-- Walk every step of a full certificate; no 64-step bypass. -/
 def fullCheckFrom

@@ -212,8 +212,9 @@ Cross-compilation is impractical for releases — vendored OpenSSL, `cxx-build`,
 and ONNX via `fastembed` — so each target builds on its own native runner.
 
 CI pins `Swatinem/rust-cache` (Rust dependency artifacts, not workspace crates)
-for the `build`, `test`, and `test-report` jobs, and pins `actions/cache` for
-`~/.elan`, `proofs/.lake`, and Kani install artifacts in `test`. The Kani step
+for the `build`, `test-shards`, `capability-ledger`, `remediation-evals`, and
+`test-report` jobs, and pins `actions/cache` for `~/.elan` and `proofs/.lake` in
+`test-shards` and `formal`, plus Kani install artifacts in `formal`. The Kani step
 reuses restored install artifacts when the driver/toolchain-version/wrapper are
 valid for the pinned version and only downloads/extracts on cache miss or
 invalid artifacts; it still ensures the pinned Kani Rust toolchain/component is
@@ -225,38 +226,6 @@ Observed cold-run timings on GitHub-hosted runners (no cache hit): macOS arm64
 ~20 min, linux ~18-24 min, windows ~61 min. The four run concurrently, so a full
 CI cycle is bounded by Windows. Warm-cache runs should be materially faster, but
 cold timings remain the reference for cache misses and eviction.
-
----
-
-## Building the desktop app
-
-`scripts/build.ps1` builds `neurostrata-mcp`, the daemon and CLI. The visualizer
-in `src-tauri/` is a separate build, and it has one trap.
-
-```
-cd web-ui && npm run build          # the frontend, into web-ui/dist
-cd ..
-cargo build --release --features custom-protocol --manifest-path src-tauri/Cargo.toml
-```
-
-**`--features custom-protocol` is not optional.** The tauri crate's build script
-sets `dev = !custom_protocol`, so a plain `cargo build` produces a DEV build: the
-webview loads `tauri.conf.json`'s `devUrl`, `http://localhost:5173`, instead of
-the bundled `web-ui/dist`. The window then shows whatever happens to be serving
-that port on the machine — a frontend dev server, another project, or nothing.
-
-It fails silently. The app launches, the window opens, and only the contents are
-wrong, so it looks like a data or daemon problem rather than a build one.
-
-`cargo tauri build` passes the feature itself and also runs the frontend build,
-so it is the safer command where the tauri CLI is installed. Everything above is
-for the case where it is not.
-
-To confirm a build is right, check the frontend is actually inside the binary:
-
-```
-grep -c index- src-tauri/target/release/neurostrata.exe    # 0 = dev build
-```
 
 ---
 

@@ -307,6 +307,47 @@ fn legacy_alias_for_read(conn: &Connection, namespace: &str, id: &str) -> Result
     exact_prefixed_bare_row(conn, namespace, id)
 }
 
+/// Rows read per store turn while a lexical search loads its hits, so a
+/// waiting writer gets in between.
+const LEXICAL_ROWS_PER_TURN: usize = 128;
+
+/// The rows stored under the ids of lexical hits, read in batches. Take them
+/// out with [`take_lexical_row`], which also finds the others.
+async fn lexical_rows<'a>(
+    store: &LadybugStore,
+    namespace: &str,
+    ids: impl Iterator<Item = &'a str>,
+) -> Result<HashMap<String, MemoryPayload>> {
+    let ids: Vec<String> = ids.map(str::to_string).collect();
+    let mut rows = HashMap::with_capacity(ids.len());
+    for turn in ids.chunks(LEXICAL_ROWS_PER_TURN) {
+        let (namespace, turn) = (namespace.to_string(), turn.to_vec());
+        rows.extend(
+            store
+                .with_conn(move |conn| {
+                    rows_by_id(conn, Some(&namespace), turn.iter().map(String::as_str))
+                })
+                .await?,
+        );
+    }
+    Ok(rows)
+}
+
+/// The row of one hit. An id no row carries is asked for alone, and only once
+/// the search needs it: `get` also finds a legacy row by the id it is known by
+/// and repairs the list of those ids.
+async fn take_lexical_row(
+    store: &LadybugStore,
+    namespace: &str,
+    rows: &mut HashMap<String, MemoryPayload>,
+    id: &str,
+) -> Result<Option<MemoryPayload>> {
+    match rows.remove(id) {
+        Some(row) => Ok(Some(row)),
+        None => Ok(store.get(namespace, id).await?.map(|(_, row)| row)),
+    }
+}
+
 /// Brings rows picked in an earlier store turn up to date: each gets its
 /// current payload, and a row that is gone is dropped. So is a row that
 /// `rejections` now turns away for a reason that did not hold when it was
@@ -2576,6 +2617,11 @@ const BUSY_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5
 struct TurnSlot {
     holder: std::sync::Mutex<Option<TurnHolder>>,
     last_busy_warn: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Test-only: each released holder's operation and measured hold time.
+    /// Lets migration tests measure the actual writer-turn hold instead of
+    /// inferring it from the surrounding call's wall clock.
+    #[cfg(test)]
+    released_holds: std::sync::Mutex<Vec<(String, std::time::Duration)>>,
 }
 
 type HolderSlot = Arc<TurnSlot>;
@@ -2629,7 +2675,16 @@ impl HolderMark {
         }
         let mut slot = self.slot.holder.lock().unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_some_and(|h| h.token == token) {
-            slot.take()
+            let holder = slot.take();
+            #[cfg(test)]
+            if let Some(released) = &holder {
+                self.slot
+                    .released_holds
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((released.what.to_string(), released.since.elapsed()));
+            }
+            holder
         } else {
             None
         }
@@ -7930,16 +7985,9 @@ impl LadybugStore {
             .legacy_alias_epoch
             .load(std::sync::atomic::Ordering::Acquire);
 
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        struct AliasLoadDecision {
-            alias_table_exists: bool,
-            alias_complete: bool,
-            has_null_namespace: bool,
-        }
-
         enum AliasLoadPlan {
             Ready(HashMap<String, String>),
-            NeedsMigration(AliasLoadDecision),
+            NeedsMigration,
         }
 
         let plan: AliasLoadPlan = self
@@ -8010,11 +8058,6 @@ impl LadybugStore {
                         .query("MATCH (m:Memory) WHERE m.namespace IS NULL RETURN m.id LIMIT 1")?
                         .next()
                         .is_some();
-                let decision = AliasLoadDecision {
-                    alias_table_exists,
-                    alias_complete,
-                    has_null_namespace,
-                };
                 if !has_null_namespace && alias_complete {
                     // No migration work needed; read aliases in this short
                     // read turn.
@@ -8022,35 +8065,59 @@ impl LadybugStore {
                         read_legacy_alias_pairs(conn)?.into_iter().collect(),
                     ));
                 }
-                Ok(AliasLoadPlan::NeedsMigration(decision))
+                Ok(AliasLoadPlan::NeedsMigration)
             })
             .await?;
 
         let loaded: HashMap<String, String> = match plan {
             AliasLoadPlan::Ready(pairs) => pairs,
-            AliasLoadPlan::NeedsMigration(decision) => {
+            AliasLoadPlan::NeedsMigration => {
                 // Run needed migration work under the migration budget (600s)
                 // in ONE writer turn. Combining recovery + alias refresh avoids
                 // a race where a concurrent upsert sees recovered namespaces but
                 // a stale complete alias ledger and caches a missing alias.
-                self.write_with_deadline_migration("migrate_legacy_aliases", move |conn| {
-                    let mut alias_refresh_needed = !decision.alias_complete;
-                    if decision.has_null_namespace {
-                        // Recover eligible NULL namespaces BEFORE recording
-                        // aliases: a recovered row's namespace is what its
-                        // canonical identity is built from, so the reverse
-                        // order would alias a row that is about to move (or be
-                        // quarantined) under its old, unknown owner.
+                //
+                // Owner decision F0583 keeps this one-turn shape as an
+                // accepted trade: the longest continuous writer-turn hold
+                // covers both legs when both are heavy. Splitting the legs
+                // would require ledger invalidation to preserve the same
+                // no-stale-observation guarantee, so both legs stay in one
+                // turn; the held-turn watcher warns on long holds, and
+                // `one_turn_migration_holds_writer_turn_for_both_heavy_legs`
+                // measures the combined hold.
+                //
+                // No explicit BEGIN/COMMIT spans this work: both legs may run
+                // DDL (ALTER TABLE / CREATE NODE TABLE), which the engine does
+                // not roll back as one transaction, and a 600 s transaction
+                // would pin the WAL. Atomicity is instead the ledger's: the
+                // alias pass marks `in_progress` before its first insert and
+                // `complete` only at the end, and namespace recovery records
+                // its own resumable state, so a failure leaves a store that
+                // refuses to publish partial aliases and finishes on retry
+                // (F0567).
+                self.write_with_deadline_migration(
+                    "migrate_legacy_aliases_and_namespaces",
+                    move |conn| {
+                        // Revalidate inside the writer turn: the read-turn decision
+                        // is a hint, and another process may have finished the
+                        // migration while this one queued (F0570). Alias
+                        // completeness is re-read rather than trusted, and namespace
+                        // recovery reports what it actually did.
+                        let mut alias_refresh_needed =
+                            !(table_exists_checked(conn, "LegacyIdAlias")?
+                                && alias_migration_complete(conn)?);
+                        // Repairs schema and settles an interrupted ledger even
+                        // with nothing pending, so it runs unconditionally.
                         let (recovered, quarantined) = migrate_null_namespaces(conn)?;
                         if recovered > 0 || quarantined > 0 {
                             alias_refresh_needed = true;
                         }
-                    }
-                    if alias_refresh_needed {
-                        migrate_legacy_id_aliases(conn)?;
-                    }
-                    Ok(())
-                })
+                        if alias_refresh_needed {
+                            migrate_legacy_id_aliases(conn)?;
+                        }
+                        Ok(())
+                    },
+                )
                 .await?;
 
                 // Re-read aliases in a short read turn after migration.
@@ -9127,14 +9194,14 @@ impl LadybugStore {
         let dirty = Arc::clone(&self.dirty);
 
         // Split queue wait from execution. The queue wait uses a short,
-        // independent bound so a writer queued behind a stuck holder reports
-        // store-busy promptly instead of consuming the full migration budget
-        // (600s). The execution phase gets a FRESH deadline after turn
+        // independent bound for EVERY admitted write (owner decision F0568):
+        // a writer queued behind a stuck holder reports store-busy promptly
+        // instead of consuming its full execution budget (30s default, 600s
+        // migration). The execution phase gets a FRESH deadline after turn
         // acquisition so queue wait does not consume execution budget.
         // The turn guard stays alive across both phases; no statement is
         // started before the turn is acquired.
         let queue_wait_budget = write_queue_wait_budget();
-        write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let guard = wait_for_turn(
             write_lock,
             &self.turn_holder,
@@ -9147,6 +9214,10 @@ impl LadybugStore {
             HolderMark::claim(&self.turn_holder, what, site, caller.clone()),
             guard,
         );
+        // #579: exactly one bump per admitted write turn, after acquisition.
+        // A queued write that times out performs no mutation, so it must not
+        // move the generation witness the row-identity audit samples; bumping
+        // before the wait left an unpaired increment on timeout.
         write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         // MEDIUM 4822961524: pass the *remaining* time from the execution
@@ -11246,6 +11317,30 @@ fn all_active_generations(conn: &Connection) -> std::collections::HashSet<(Strin
     pairs
 }
 
+/// Namespace prefix of a qualified id (`ns::path` / `ns::G::path`).
+fn known_id_namespace(id: &str) -> &str {
+    id.split_once(crate::parser::ingest::NAMESPACE_SEPARATOR)
+        .map(|(namespace, _)| namespace)
+        .unwrap_or(id)
+}
+
+/// Deterministic candidate for several ids sharing one (namespace, path):
+/// prefer a generation-scoped id, then the lowest generation, then the
+/// lexicographically smallest id. Row-return order never decides the target.
+fn known_path_candidate<'a>(current: &'a str, candidate: &'a str) -> &'a str {
+    fn rank(id: &str) -> (u8, u64, &str) {
+        match crate::parser::ingest::split_scoped_id(id) {
+            Some((_, generation, _)) => (0, generation, id),
+            None => (1, u64::MAX, id),
+        }
+    }
+    if rank(candidate) < rank(current) {
+        candidate
+    } else {
+        current
+    }
+}
+
 /// The ids a namespace actually holds, indexed so a declaration can be resolved
 /// without scanning them.
 ///
@@ -11266,20 +11361,57 @@ pub struct KnownIds<'a> {
     /// `src/lib.rs` finds `NeuroStrata::src/lib.rs` without scanning. A path
     /// held by more than one namespace is recorded as ambiguous and resolves to
     /// neither: a GOVERNS edge into another project's file is worse than none.
+    /// A path held by several generations of one namespace keeps the
+    /// deterministic lowest-generation candidate (F0181) so a plain target is
+    /// classified as Declared rather than Orphaned.
     by_path: std::collections::HashMap<&'a str, Option<&'a str>>,
     /// Qualified ids indexed by (namespace, logical path), so `ns::path` (a
     /// rule target stored without a generation) resolves only to a node of
-    /// that namespace. A path held by two nodes of one namespace (two
-    /// generations) is ambiguous and resolves to neither.
+    /// that namespace. Several generations of one namespace keep the
+    /// deterministic lowest-generation candidate (F0181); a namespace never
+    /// resolves to another namespace's path.
     by_ns_path: std::collections::HashMap<(&'a str, &'a str), Option<&'a str>>,
-    /// Generations known to be active, when the caller pinned them. A
-    /// generation-scoped id of any other generation is treated as history:
-    /// not indexed, and never a remap destination for a still-active
-    /// declaration (#632).
-    pinned_generations: Option<&'a std::collections::HashSet<u64>>,
+    /// The generation scope the caller asked for. One scope enum built through
+    /// [`KnownIds::for_scope`], so consumers share construction while stating
+    /// their policy explicitly instead of ad-hoc filtering.
+    generation_scope: GenerationScope<'a>,
     /// The mention candidate map, derived once on first use. Rebuilding it
     /// per memory was O(memories x ids) on the edge-replay pass.
     candidates_cache: std::sync::OnceLock<std::collections::HashMap<String, String>>,
+}
+
+/// How [`KnownIds`] scopes generation numbers.
+///
+/// Generation numbers are per source (#746 F0160), so the two consumers
+/// deliberately use different scopes:
+///
+/// - Relink uses [`GenerationScope::SourceActive`] over one source's rows: a
+///   declaration relinked for a source must attach only to that source's
+///   published generation, never to another source's row at another generation.
+/// - Doctor/AC4 classification uses [`GenerationScope::NamespacePinned`] over
+///   the namespace's live generation set: it classifies targets across every
+///   source in the namespace, and pins still-live generations so a declaration
+///   is not rebound onto another source's newer row.
+///
+/// Both scopes are built through [`KnownIds::for_scope`], the single shared
+/// construction point; callers choose the scope that matches their ownership
+/// boundary.
+#[derive(Clone, Copy)]
+pub enum GenerationScope<'a> {
+    /// No filter: tests and callers that already narrowed their ids.
+    Unpinned,
+    /// Only one source's active published generation is reachable; unscoped
+    /// ids and rows from other sources or generations are not. Callers pass
+    /// the ids already filtered to that source (see relink).
+    SourceActive(u64),
+    /// Only generations in the namespace-wide live set are reachable.
+    /// `settled` says the set is the complete truth: an empty settled set
+    /// filters every generation-scoped id, while an empty unsettled set keeps
+    /// the legacy no-filter behavior (the caller had no pin to give).
+    NamespacePinned {
+        active_generations: &'a std::collections::HashSet<u64>,
+        settled: bool,
+    },
 }
 
 impl crate::mention::SymbolIndex for KnownIds<'_> {
@@ -11295,15 +11427,17 @@ impl<'a> KnownIds<'a> {
     /// generation-scoped id is reachable by its logical path. No generation
     /// filter: used by tests and by callers that have already narrowed the set.
     pub fn new(ids: impl IntoIterator<Item = &'a str>) -> Self {
-        Self::build(ids, None, None)
+        Self::for_scope(ids, GenerationScope::Unpinned)
     }
 
-    /// Index only the active generation's nodes. A generation-scoped id whose
-    /// generation is not `active_gen` is left out, and so is any id that is not
+    /// Index only one source's active generation nodes. Callers must pass the
+    /// rows scoped to that source; a generation-scoped id whose generation is
+    /// not `active_gen` is left out, and so is any id that is not
     /// generation-scoped at all (a rule/task UUID, or a pre-generation
-    /// qualified id) -- only the published generation is reachable.
+    /// qualified id) -- only that source's published generation is reachable.
+    /// This is relink's `GenerationScope::SourceActive` policy (#746 F0160).
     pub fn active(ids: impl IntoIterator<Item = &'a str>, active_gen: u64) -> Self {
-        Self::build(ids, Some(active_gen), None)
+        Self::for_scope(ids, GenerationScope::SourceActive(active_gen))
     }
 
     /// Index every id except a generation-scoped id whose generation is not in
@@ -11314,29 +11448,37 @@ impl<'a> KnownIds<'a> {
     /// unreachable through edge resolution, so they must not count as live
     /// targets. Pinning also keeps `resolve` from rebinding a declaration that
     /// is *not* superseded onto another source's newer row: generation numbers
-    /// are per source, so a higher number alone proves nothing (#632).
+    /// are per source, so a higher number alone proves nothing (#632). This is
+    /// classification's `GenerationScope::NamespacePinned` policy (#746 F0160).
     ///
     /// Non-scoped ids (rules, tasks, UUIDs, legacy qualified ids) are indexed
-    /// exactly as [`KnownIds::new`] indexes them. When `active_generations` is
-    /// empty, no generation-scoped id can match it; this method then behaves
-    /// like [`KnownIds::new`] (no generation filter) to avoid misclassifying
-    /// live rows when the caller has no pinned set.
-    pub fn pinned(
+    /// exactly as [`KnownIds::new`] indexes them. This is the settled form, so
+    /// an empty set really means "no active generations" and every
+    /// generation-scoped id is history. Use it only after a bracketed
+    /// snapshot: a caller with no pin must use [`KnownIds::new`], whose empty
+    /// set keeps the legacy no-filter behavior.
+    pub fn pinned_settled(
         ids: impl IntoIterator<Item = &'a str>,
         active_generations: &'a std::collections::HashSet<u64>,
     ) -> Self {
-        Self::build(ids, None, Some(active_generations))
+        Self::for_scope(
+            ids,
+            GenerationScope::NamespacePinned {
+                active_generations,
+                settled: true,
+            },
+        )
     }
 
-    fn build(
-        ids: impl IntoIterator<Item = &'a str>,
-        active_gen: Option<u64>,
-        pinned_generations: Option<&'a std::collections::HashSet<u64>>,
-    ) -> Self {
-        debug_assert!(
-            !(active_gen.is_some() && pinned_generations.is_some()),
-            "KnownIds::build: active_gen and pinned_generations are mutually exclusive"
-        );
+    /// Shared construction point for every [`KnownIds`] scope. Relink passes
+    /// [`GenerationScope::SourceActive`] and classification passes
+    /// [`GenerationScope::NamespacePinned`]; see [`GenerationScope`] for why
+    /// their policies deliberately differ.
+    pub fn for_scope(ids: impl IntoIterator<Item = &'a str>, scope: GenerationScope<'a>) -> Self {
+        Self::build(ids, scope)
+    }
+
+    fn build(ids: impl IntoIterator<Item = &'a str>, scope: GenerationScope<'a>) -> Self {
         let mut id_set: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
         let mut by_path: std::collections::HashMap<&'a str, Option<&'a str>> =
             std::collections::HashMap::new();
@@ -11344,32 +11486,31 @@ impl<'a> KnownIds<'a> {
             std::collections::HashMap::new();
 
         for id in ids.into_iter().filter(|id| !id.is_empty()) {
-            match (active_gen, pinned_generations) {
-                (Some(active), None) => match crate::parser::ingest::split_scoped_id(id) {
-                    Some((_, gen, _)) => {
-                        if gen != active {
-                            continue; // a stale generation is not reachable
+            match scope {
+                GenerationScope::SourceActive(active) => {
+                    match crate::parser::ingest::split_scoped_id(id) {
+                        Some((_, gen, _)) => {
+                            if gen != active {
+                                continue; // a stale generation is not reachable
+                            }
                         }
+                        // Not generation-scoped: not part of any active generation.
+                        None => continue,
                     }
-                    // Not generation-scoped: not part of any active generation.
-                    None => continue,
-                },
-                (None, Some(pinned)) => {
-                    if !pinned.is_empty() {
+                }
+                GenerationScope::NamespacePinned {
+                    active_generations: generations,
+                    settled,
+                } => {
+                    if settled || !generations.is_empty() {
                         if let Some((_, gen, _)) = crate::parser::ingest::split_scoped_id(id) {
-                            if !pinned.contains(&gen) {
+                            if !generations.contains(&gen) {
                                 continue; // history, not a live target
                             }
                         }
                     }
                 }
-                (None, None) => {}
-                (Some(_), Some(_)) => {
-                    debug_assert!(
-                        false,
-                        "KnownIds::build: active_gen and pinned_generations are mutually exclusive"
-                    );
-                }
+                GenerationScope::Unpinned => {}
             }
 
             id_set.insert(id);
@@ -11381,17 +11522,44 @@ impl<'a> KnownIds<'a> {
                     id.split_once(crate::parser::ingest::NAMESPACE_SEPARATOR)
                 {
                     if !path.is_empty() {
-                        by_ns_path
-                            .entry((namespace, path))
-                            .and_modify(|slot| *slot = None)
-                            .or_insert(Some(id));
+                        match by_ns_path.entry((namespace, path)) {
+                            std::collections::hash_map::Entry::Vacant(slot) => {
+                                slot.insert(Some(id));
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                                // F0181: several generations of one namespace keep
+                                // a deterministic candidate (lowest generation,
+                                // then smallest id) instead of collapsing to None
+                                // (which misclassifies as Orphaned) or depending on
+                                // row-return order.
+                                if let Some(existing) = *slot.get() {
+                                    slot.insert(Some(known_path_candidate(existing, id)));
+                                }
+                            }
+                        }
                     }
                 }
                 if !path.is_empty() {
-                    by_path
-                        .entry(path)
-                        .and_modify(|slot| *slot = None)
-                        .or_insert(Some(id));
+                    match by_path.entry(path) {
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(Some(id));
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut slot) => {
+                            if let Some(existing) = *slot.get() {
+                                if known_id_namespace(existing) == known_id_namespace(id) {
+                                    // F0181: same-namespace generations keep a
+                                    // deterministic candidate; row order from the
+                                    // store never decides the worktree.
+                                    slot.insert(Some(known_path_candidate(existing, id)));
+                                } else {
+                                    // A path held by two namespaces stays
+                                    // ambiguous: a GOVERNS edge into another
+                                    // project's file is worse than none.
+                                    slot.insert(None);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -11400,7 +11568,7 @@ impl<'a> KnownIds<'a> {
             ids: id_set,
             by_path,
             by_ns_path,
-            pinned_generations,
+            generation_scope: scope,
             candidates_cache: std::sync::OnceLock::new(),
         }
     }
@@ -11467,10 +11635,16 @@ impl<'a> KnownIds<'a> {
                             // source, so a higher one may belong to another
                             // source entirely. Rebinding would point this
                             // source's edge at that source's row (#632).
-                            if self
-                                .pinned_generations
-                                .is_some_and(|pinned| pinned.contains(&declared_gen))
-                            {
+                            let declaration_is_pinned = match self.generation_scope {
+                                GenerationScope::NamespacePinned {
+                                    active_generations: generations,
+                                    ..
+                                } => generations.contains(&declared_gen),
+                                GenerationScope::SourceActive(_) | GenerationScope::Unpinned => {
+                                    false
+                                }
+                            };
+                            if declaration_is_pinned {
                                 return None;
                             }
                             // `None` means the indexed row predates generation
@@ -11572,12 +11746,36 @@ pub fn has_exact_edge_targets(metadata: &serde_json::Value) -> bool {
     exact && vault
 }
 
-/// The only in-tree writer trusted to mint vault provenance at the store
-/// boundary. Vault-sync stamps this agent name on every payload it writes
-/// (`vault_ld::vault_sync`); the external handlers strip the stamps before
-/// `upsert`, so a caller who merely names this agent still cannot mint a
-/// vault row through a handler.
+/// F0549: legacy exact-only vault row shape (exact_edge_targets=true but no
+/// verified vault_source provenance). Explicitly defined so sync/normalize legs
+/// do not confuse it with trusted vault-provenance exact rows.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn is_legacy_exact_only_vault_row(metadata: &serde_json::Value) -> bool {
+    metadata
+        .get("exact_edge_targets")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+        && metadata
+            .get("vault_source")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+}
+
+/// Agent name label used by the VaultLD importer path (informational, NOT trust).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const VAULT_IMPORTER_AGENT: &str = "NeuroStrata-VaultLD";
+/// Internal-only capability marker proving a write came from the trusted vault
+/// importer path. Public entry points strip it; only internal vault-sync code
+/// may set it. Store trust is based on this marker, not the spoofable
+/// `agent_name` string (F0547/F0548/F0556).
+pub(crate) const TRUSTED_VAULT_IMPORT_MARKER: &str = "_ns_trusted_vault_import";
+
+fn is_trusted_vault_import(metadata: &serde_json::Value) -> bool {
+    metadata
+        .get(TRUSTED_VAULT_IMPORT_MARKER)
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
 
 /// Whether metadata claims trusted vault provenance (either stamp).
 fn metadata_claims_vault_provenance(metadata: &serde_json::Value) -> bool {
@@ -11591,27 +11789,22 @@ fn metadata_claims_vault_provenance(metadata: &serde_json::Value) -> bool {
             == Some(true)
 }
 
-/// Strip both vault provenance stamps from metadata in place.
+/// Strip caller-controlled vault provenance/capability markers in place.
+///
+/// F0555 write-path census (metadata-writing entry points that accept caller
+/// payload metadata): `upsert()` honors only the trusted importer marker inside
+/// the write transaction (F0553); `commit_action_batch()` unconditionally strips
+/// all vault provenance and the marker because no kinetic action batch is a
+/// trusted vault importer path; `write_machine_record()` (append/put) enforces
+/// it before its write turn. `increment_metadata_counter()` mutates a single
+/// counter key and does not accept caller vault provenance stamps.
+/// Relocate/migration rewrites preserve existing row metadata rather than
+/// minting new caller-supplied vault stamps.
 fn strip_vault_provenance(metadata: &mut serde_json::Value) {
     if let Some(obj) = metadata.as_object_mut() {
         obj.remove("exact_edge_targets");
         obj.remove("vault_source");
-    }
-}
-
-/// Whether the row the store already holds for `id` is a vault row. Used to
-/// preserve provenance on updates to an existing vault row while refusing
-/// to mint it on a fresh row.
-async fn existing_row_is_vault(store: &LadybugStore, namespace: &str, id: &str) -> bool {
-    match store.get_row(namespace, id, false).await {
-        Ok(Some((_, payload))) => {
-            payload
-                .metadata
-                .get("vault_source")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-        }
-        _ => false,
+        obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
     }
 }
 
@@ -13792,15 +13985,15 @@ impl LadybugStore {
         active: &ActiveGenerations,
         options: &LexicalHydrationOptions<'_>,
     ) -> Result<Vec<crate::traits::SearchResult>> {
+        // Defense in depth: the index query already scopes to `namespace`,
+        // but a hit whose stored namespace drifted (stale cross-namespace
+        // row) must not surface outside its own namespace.
+        let hits = hits.iter().filter(|hit| hit.namespace == namespace);
+        let mut rows =
+            lexical_rows(self, namespace, hits.clone().map(|hit| hit.id.as_str())).await?;
         let mut candidates = Vec::new();
         for hit in hits {
-            // Defense in depth: the index query already scopes to `namespace`,
-            // but a hit whose stored namespace drifted (stale cross-namespace
-            // row) must not surface outside its own namespace.
-            if hit.namespace != namespace {
-                continue;
-            }
-            let Some((_, payload)) = self.get(namespace, &hit.id).await? else {
+            let Some(payload) = take_lexical_row(self, namespace, &mut rows, &hit.id).await? else {
                 continue;
             };
             // #149 C2.4: a superseded or still-staged row must not surface
@@ -19652,15 +19845,24 @@ async fn hydrate_lexical_hits(
     let mut accepted = Vec::new();
     let mut domain_vetoed = std::collections::HashSet::new();
     let mut examined = 0usize;
-    for hit in hits {
+    let mut rows = HashMap::new();
+    for (position, hit) in hits.iter().enumerate() {
         if accepted.len() >= remaining {
             break;
+        }
+        if position % LEXICAL_ROWS_PER_TURN == 0 {
+            let turn = &hits[position..hits.len().min(position + LEXICAL_ROWS_PER_TURN)];
+            let unread = turn
+                .iter()
+                .map(|hit| hit.id.as_str())
+                .filter(|id| !skip.contains(*id) && !seen.contains(*id));
+            rows = lexical_rows(store, namespace, unread).await?;
         }
         examined += 1;
         if skip.contains(&hit.id) || !seen.insert(hit.id.clone()) {
             continue;
         }
-        let Some((_, payload)) = store.get(namespace, &hit.id).await? else {
+        let Some(payload) = take_lexical_row(store, namespace, &mut rows, &hit.id).await? else {
             continue;
         };
         if !active.reaches_source(
@@ -19678,11 +19880,11 @@ async fn hydrate_lexical_hits(
             continue;
         }
         if check_domain && !crate::fts::domain_matches(&derived, &options.domains) {
-            domain_vetoed.insert(hit.id);
+            domain_vetoed.insert(hit.id.clone());
             continue;
         }
         accepted.push(crate::traits::SearchResult {
-            id: hit.id,
+            id: hit.id.clone(),
             score: hit.score,
             payload,
             evidence: Some(vec![crate::traits::SearchEvidence {
@@ -19802,12 +20004,10 @@ async fn revalidate_lexical_results(
         domains,
         check_domain,
     } = request;
-    // Fresh at the seam: a row that expires while hydration is in flight must
-    // not be admitted against a timestamp captured before that work.
-    let now = chrono::Utc::now().timestamp();
+    let mut rows = lexical_rows(store, namespace, results.iter().map(|r| r.id.as_str())).await?;
     let mut kept = Vec::with_capacity(results.len());
     for mut result in results {
-        let Some((_, payload)) = store.get(namespace, &result.id).await? else {
+        let Some(payload) = take_lexical_row(store, namespace, &mut rows, &result.id).await? else {
             continue;
         };
         if !active.reaches_source(
@@ -19832,7 +20032,9 @@ async fn revalidate_lexical_results(
         if is_registry_row(&payload.metadata) || is_mesh_conflicting(&payload.metadata) {
             continue;
         }
-        if is_retired_at(&payload.metadata, now) {
+        // Fresh here: a row that expires while others are read must not be
+        // admitted against a timestamp captured before that work.
+        if is_retired_at(&payload.metadata, chrono::Utc::now().timestamp()) {
             continue;
         }
         // The refreshed payload is authoritative: a row that changed domain
@@ -20306,7 +20508,7 @@ impl LadybugStore {
         namespace: &str,
         id: &str,
         vector: Vec<f32>,
-        payload: MemoryPayload,
+        mut payload: MemoryPayload,
         replace: bool,
     ) -> Result<()> {
         crate::domain::validate_id_for_namespace(id, namespace)?;
@@ -20349,6 +20551,19 @@ impl LadybugStore {
         }
         self.guard_first_write()?;
         self.check_data_bearing_identity()?;
+
+        // F0547/F0548/F0555: strip spoofed vault provenance/capability markers.
+        // Trust only the internal vault import marker (not spoofable agent_name,
+        // not mutable existing-row vault_source metadata).
+        if is_trusted_vault_import(&payload.metadata) {
+            if let Some(obj) = payload.metadata.as_object_mut() {
+                obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
+            }
+        } else if metadata_claims_vault_provenance(&payload.metadata) {
+            strip_vault_provenance(&mut payload.metadata);
+        } else if let Some(obj) = payload.metadata.as_object_mut() {
+            obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
+        }
 
         // An empty vector means what an all-zero one means: no embedder
         // produced it, so the record carries metadata only. Normalizing it to
@@ -21148,20 +21363,13 @@ impl VectorStore for LadybugStore {
         namespace: &str,
         id: &str,
         vector: Vec<f32>,
-        mut payload: MemoryPayload,
+        payload: MemoryPayload,
     ) -> Result<crate::traits::UpsertReport> {
-        // Store-boundary vault provenance: caller-supplied `vault_source` /
-        // `exact_edge_targets` are stripped here so no handler that forgot
-        // can mint a vault-owned row. The trusted vault importer (stamped
-        // agent) and updates to a row that is already vault-owned keep
-        // their stamps; every external handler strips before this point,
-        // so naming the importer agent through a handler gains nothing.
-        if metadata_claims_vault_provenance(&payload.metadata)
-            && payload.agent_name.as_deref() != Some(VAULT_IMPORTER_AGENT)
-            && !existing_row_is_vault(self, namespace, id).await
-        {
-            strip_vault_provenance(&mut payload.metadata);
-        }
+        // Store-boundary vault provenance is enforced inside the write
+        // transaction (F0553): caller-supplied stamps are stripped there
+        // unless the trusted vault importer wrote them or the existing row is
+        // already vault-owned, so the check and mutation share one write turn.
+        //
         // A zero vector carries metadata only: it is not embedder output and
         // must not record a producer identity (#409 re-review). An empty vector
         // means the same thing as an all-zero one -- no embedder produced it --
@@ -21643,7 +21851,22 @@ impl VectorStore for LadybugStore {
         validate_managed_payload(&namespace, &id, &payload)?;
         // Catalog handle for the managed-projection sync inside the row tx.
         let catalog_context = self.ontobug_catalog_on_conn();
+        let payload_for_write = payload;
         let outcome = self.write_with_deadline_within_cap("writing a memory", Some(incoming_bytes), move |conn| {
+            let mut payload = payload_for_write.clone();
+            // F0547/F0548/F0553: vault provenance decision inside the write
+            // transaction so a concurrent write cannot race the check. Trust
+            // only internal import marker (not spoofable agent_name, not
+            // mutable existing-row vault_source metadata).
+            if is_trusted_vault_import(&payload.metadata) {
+                if let Some(obj) = payload.metadata.as_object_mut() {
+                    obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
+                }
+            } else if metadata_claims_vault_provenance(&payload.metadata) {
+                strip_vault_provenance(&mut payload.metadata);
+            } else if let Some(obj) = payload.metadata.as_object_mut() {
+                obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
+            }
             // `#8`/`#15`: an unverified recovery open must fail closed before
             // touching `Memory` when a qualified write would depend on migration
             // state it cannot verify — an interrupted alias ledger, or a legacy
@@ -23742,6 +23965,16 @@ impl VectorStore for LadybugStore {
         // at the same generation number satisfy this source's declarations.
         // Legacy unscoped rows stay in scope, as they always were -- a store
         // written before rows carried a source key still relinks.
+        //
+        // F0160: relink deliberately stays source-scoped
+        // (`GenerationScope::SourceActive`) over rows filtered to this source
+        // (plus legacy unscoped rows). Generation pointers are per source, so
+        // a citation or declaration relinked for one source must bind only to
+        // that source's published generation, never to another source's row
+        // that happens to share the namespace or a generation number. Doctor
+        // classification deliberately pins namespace-wide live generations
+        // (`GenerationScope::NamespacePinned`); both scopes share construction
+        // through `KnownIds::for_scope`.
         let known = KnownIds::active(
             memories
                 .iter()
@@ -25036,6 +25269,52 @@ impl VectorStore for LadybugStore {
                     payload,
                     evidence: None,
                 });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// F0342 (#746): two bounded queries instead of listing the namespace.
+    /// The target row is fetched by id (so its presence is decided without a
+    /// scan), then at most `limit` other task rows, ordered by id so the
+    /// candidate set is deterministic. Candidates only: `related_rulings`
+    /// still filters retirement, archive and relevance in Rust.
+    async fn list_task_row_candidates(
+        &self,
+        namespace: &str,
+        keep_id: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchResult>> {
+        let namespace = namespace.to_string();
+        let keep_id = keep_id.to_string();
+        let lim = limit.max(1) as i64;
+        self.with_conn(move |conn| {
+            let safe_ns = escape_ladybug_string(&namespace);
+            let safe_keep = escape_ladybug_string(&keep_id);
+            let select = "m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata";
+            let queries = [
+                format!(
+                    "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.memory_type = 'task' AND m.id = '{safe_keep}' RETURN {select} LIMIT 1"
+                ),
+                format!(
+                    "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.memory_type = 'task' AND m.id <> '{safe_keep}' RETURN {select} ORDER BY m.id LIMIT {lim}"
+                ),
+            ];
+            let mut out = Vec::new();
+            for query in queries {
+                let rows = conn.query(&query).map_err(|e| anyhow::anyhow!("{e}"))?;
+                for row in rows {
+                    let r = row.row_result().map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let id = r.first().map(|v| format!("{v}")).unwrap_or_default();
+                    let payload = memory_payload_from_row(&r[1..]);
+                    out.push(crate::traits::SearchResult {
+                        id,
+                        score: 0.0,
+                        payload,
+                        evidence: None,
+                    });
+                }
             }
             Ok(out)
         })
@@ -29256,20 +29535,56 @@ fn migration_write_budget() -> std::time::Duration {
     std::time::Duration::from_secs(secs.min(u32::MAX as u64))
 }
 
+/// The queue-wait default, and the hard cap on any configured value.
+const WRITE_QUEUE_WAIT_DEFAULT_MS: u64 = 250;
+const WRITE_QUEUE_WAIT_CAP_MS: u64 = 60_000;
+
+/// Parse one `NEUROSTRATA_WRITE_QUEUE_WAIT_MS` value (milliseconds). A
+/// malformed, zero, or negative value falls back to the default with a
+/// warning instead of silently changing the contract; a huge value is capped.
+/// Split out so a test can exercise every shape without touching the process
+/// environment.
+fn parse_write_queue_wait_ms(raw: Option<&str>) -> u64 {
+    match raw {
+        None => WRITE_QUEUE_WAIT_DEFAULT_MS,
+        Some(value) => match value.trim().parse::<u64>() {
+            Ok(ms) if ms > 0 => ms.min(WRITE_QUEUE_WAIT_CAP_MS),
+            _ => {
+                tracing::warn!(
+                    value,
+                    "NEUROSTRATA_WRITE_QUEUE_WAIT_MS must be a positive integer of milliseconds; using the default"
+                );
+                WRITE_QUEUE_WAIT_DEFAULT_MS
+            }
+        },
+    }
+}
+
 /// How long a writer may wait for the write turn before reporting store-busy.
-/// This is independent of the execution budget: a migration queued behind a
-/// stuck holder must fail promptly, not after the full migration budget.
+/// Read once per process. The wait is independent of the execution budget: a
+/// migration queued behind a stuck holder must fail promptly, not after the
+/// full 600 s migration budget. Any configured value is capped at 60 s, so one
+/// admitted write waits at most 60 s for the turn plus its own execution
+/// budget -- up to 660 s for a migration, since the two phases are budgeted
+/// separately on purpose (F0578).
+///
+/// Owner decision F0568 keeps this short fail-fast queue wait global for ALL
+/// admitted writes, not only migrations: ordinary writes, recovery writes and
+/// migrations all report store-busy within the same queue bound while leaving
+/// the execution deadline to start fresh after turn acquisition. A caller
+/// queued behind a stuck holder therefore cannot consume its whole execution
+/// budget waiting for the turn; the bound is configurable through
+/// `NEUROSTRATA_WRITE_QUEUE_WAIT_MS` and capped at 60 s.
 fn write_queue_wait_budget() -> std::time::Duration {
     #[cfg(test)]
     if let Ok(wait) = TURN_WAIT.try_with(|wait| *wait) {
         return wait;
     }
-    let secs = std::env::var("NEUROSTRATA_WRITE_QUEUE_WAIT_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|ms| *ms > 0)
-        .unwrap_or(250);
-    std::time::Duration::from_millis(secs.min(60_000))
+    static BUDGET: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let raw = std::env::var("NEUROSTRATA_WRITE_QUEUE_WAIT_MS").ok();
+        std::time::Duration::from_millis(parse_write_queue_wait_ms(raw.as_deref()))
+    })
 }
 
 /// How many times a write retries after being refused the write transaction.
@@ -29328,12 +29643,13 @@ fn explicit_retirement_marker(metadata: &Value) -> bool {
     retired || lifecycle
 }
 
-/// A present `valid_to` as an epoch second, in whichever shape a writer
-/// chose: integer, finite float (truncated), or RFC 3339 string. A present
-/// but unreadable value reads as 0 (retired): an expiry nobody can parse
-/// must not keep a row live on any surface.
-pub(crate) fn parse_valid_to_epoch(metadata: &Value) -> Option<i64> {
-    let value = metadata.get("valid_to").filter(|v| !v.is_null())?;
+/// A present `valid_to` value as an epoch second, in whichever shape a writer
+/// chose: integer, finite float (truncated), or RFC 3339 string. A present but
+/// unreadable value reads as 0 (retired); `null` reads as absent.
+pub(crate) fn parse_valid_to_value(value: &Value) -> Option<i64> {
+    if value.is_null() {
+        return None;
+    }
     if let Some(i) = value.as_i64() {
         return Some(i);
     }
@@ -29348,6 +29664,14 @@ pub(crate) fn parse_valid_to_epoch(metadata: &Value) -> Option<i64> {
         return Some(epoch);
     }
     Some(0)
+}
+
+/// A present `valid_to` as an epoch second, in whichever shape a writer
+/// chose: integer, finite float (truncated), or RFC 3339 string. A present
+/// but unreadable value reads as 0 (retired): an expiry nobody can parse
+/// must not keep a row live on any surface.
+pub(crate) fn parse_valid_to_epoch(metadata: &Value) -> Option<i64> {
+    parse_valid_to_value(metadata.get("valid_to")?)
 }
 
 /// When a row stops being live, as every retirement reader sees it at `now`
@@ -29391,6 +29715,20 @@ mod valid_to_tests {
     }
 }
 
+/// The expiry a row's metadata actually asserts at `now`: its `valid_to`, and
+/// `min(valid_to, now)` when a supersede or explicit-retirement marker proves
+/// the row retired with a `valid_to` present; a marker-only row with no
+/// `valid_to` reads as epoch 0. A marker-only row must not stay live forever,
+/// and an unreadable `valid_to` is fail-closed at epoch 0 by
+/// [`parse_valid_to_epoch`].
+///
+/// Metadata-only by design: whether a row is published at all is generation
+/// state, decided by the callers that pin generations, not by rewriting the
+/// expiry this predicate reports. There is no "staged-effective" exception
+/// here: staged rows are hidden by generation state (publish/promote), not by
+/// `valid_to`/`effective_valid_to`. If a staged row must be hidden before
+/// promotion, that decision belongs at the generation/staging boundary, not in
+/// this metadata predicate.
 pub(crate) fn effective_valid_to(metadata: &Value, now: i64) -> Option<i64> {
     let valid_to = parse_valid_to_epoch(metadata);
     if is_superseded(metadata) || explicit_retirement_marker(metadata) {
@@ -30714,14 +31052,33 @@ eurostrata\src\daemon.rs",
             "caller stamps must be stripped at the store boundary: {:?}",
             p.metadata
         );
-        // The trusted vault importer keeps its stamps.
+        // F0547: spoofed importer agent_name alone must NOT keep stamps.
         store
             .upsert(
                 "probe",
-                "imported-vault",
+                "spoofed-agent",
                 vec![1.0, 0.0, 0.0, 0.0],
                 payload(Some(VAULT_IMPORTER_AGENT)),
             )
+            .await
+            .unwrap();
+        let (_, p) = store.get("probe", "spoofed-agent").await.unwrap().unwrap();
+        assert!(
+            p.metadata.get("vault_source").is_none()
+                && p.metadata.get("exact_edge_targets").is_none(),
+            "agent_name string must not be trusted (F0547): {:?}",
+            p.metadata
+        );
+
+        // Trusted internal vault import marker keeps stamps.
+        let mut trusted = payload(None);
+        trusted
+            .metadata
+            .as_object_mut()
+            .unwrap()
+            .insert(TRUSTED_VAULT_IMPORT_MARKER.to_string(), json!(true));
+        store
+            .upsert("probe", "imported-vault", vec![1.0, 0.0, 0.0, 0.0], trusted)
             .await
             .unwrap();
         let (_, p) = store.get("probe", "imported-vault").await.unwrap().unwrap();
@@ -30737,7 +31094,14 @@ eurostrata\src\daemon.rs",
             "{:?}",
             p.metadata
         );
+        assert!(
+            p.metadata.get(TRUSTED_VAULT_IMPORT_MARKER).is_none(),
+            "marker must not persist: {:?}",
+            p.metadata
+        );
         // An ordinary update to an already-vault row preserves provenance.
+        // F0548: existing-row vault_source must not launder provenance on a
+        // non-trusted write; next write strips.
         store
             .upsert(
                 "probe",
@@ -30748,12 +31112,56 @@ eurostrata\src\daemon.rs",
             .await
             .unwrap();
         let (_, p) = store.get("probe", "imported-vault").await.unwrap().unwrap();
-        assert_eq!(
-            p.metadata.get("vault_source"),
-            Some(&json!(true)),
-            "vault row update must keep provenance: {:?}",
+        assert!(
+            p.metadata.get("vault_source").is_none()
+                && p.metadata.get("exact_edge_targets").is_none(),
+            "F0548: non-trusted update must strip laundered vault provenance: {:?}",
             p.metadata
         );
+    }
+
+    /// F0549: legacy exact-only vault row shape is explicit and never treated as
+    /// trusted provenance; sync/normalize/store boundary strips it on non-trusted write.
+    #[tokio::test]
+    async fn f0549_legacy_exact_only_row_is_explicit_and_not_trusted_provenance() {
+        let legacy = serde_json::json!({"exact_edge_targets": true, "related_to": ["x"]});
+        assert!(is_legacy_exact_only_vault_row(&legacy));
+        assert!(!has_exact_edge_targets(&legacy));
+
+        let store = retired_test_store().await;
+        let p = retired_test_payload("fact", "agent", legacy.clone());
+        store
+            .upsert("probe", "legacy-exact", vec![1.0, 0.0, 0.0, 0.0], p)
+            .await
+            .unwrap();
+        let (_, got) = store.get("probe", "legacy-exact").await.unwrap().unwrap();
+        assert!(
+            got.metadata.get("exact_edge_targets").is_none(),
+            "legacy exact-only stamp must be stripped on non-trusted write: {:?}",
+            got.metadata
+        );
+        assert!(got.metadata.get("vault_source").is_none());
+
+        // Trusted internal import marker may carry exact+vault provenance.
+        let trusted = retired_test_payload(
+            "fact",
+            "agent",
+            serde_json::json!({"exact_edge_targets": true, "vault_source": true, "_ns_trusted_vault_import": true}),
+        );
+        store
+            .upsert("probe", "trusted-exact", vec![1.0, 0.0, 0.0, 0.0], trusted)
+            .await
+            .unwrap();
+        let (_, got2) = store.get("probe", "trusted-exact").await.unwrap().unwrap();
+        assert_eq!(
+            got2.metadata.get("exact_edge_targets"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            got2.metadata.get("vault_source"),
+            Some(&serde_json::json!(true))
+        );
+        assert!(got2.metadata.get("_ns_trusted_vault_import").is_none());
     }
 
     /// Candidates created in the same second tie on created_at, so the id
@@ -38738,6 +39146,7 @@ eurostrata\src\daemon.rs",
                     "exact_edge_targets": exact,
                     "vault_source": exact,
                     "valid_from": 1_700_000_000,
+                    "_ns_trusted_vault_import": exact,
                 }),
             );
             if exact {
@@ -38838,13 +39247,26 @@ eurostrata\src\daemon.rs",
             Some("ns::4::src/hello.rs")
         );
 
-        // Two generations hold the path (two worktrees): ambiguous, no target.
+        // Two generations hold the path (two worktrees): F0181 keeps a
+        // deterministic candidate instead of collapsing the collision to None,
+        // so a pointer-less plain target still resolves (Declared, not
+        // Orphaned).
         let both = KnownIds::new(["ns::4::src/hello.rs", "ns::5::src/hello.rs"]);
-        assert_eq!(both.resolve("ns::src/hello.rs"), None);
-        assert_eq!(both.resolve("src/hello.rs"), None);
-        // A superseded declaration against two live generations stays ambiguous:
-        // there is no single active row to remap onto (#556).
-        assert_eq!(both.resolve("ns::3::src/hello.rs"), None);
+        assert_eq!(
+            both.resolve("ns::src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
+        assert_eq!(
+            both.resolve("src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
+        // A superseded declaration remaps onto the same deterministic candidate
+        // (#556 + F0181). The pinned scope still refuses that remap (see
+        // `known_ids_pinned_scopes_generations_and_settled_empty_filters_all`).
+        assert_eq!(
+            both.resolve("ns::3::src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
 
         // `ns::path` never leaves its namespace.
         let two_ns = KnownIds::new(["a::1::x.rs", "b::1::y.rs", "b::1::x.rs"]);
@@ -38852,7 +39274,88 @@ eurostrata\src\daemon.rs",
         assert_eq!(two_ns.resolve("a::x.rs").as_deref(), Some("a::1::x.rs"));
         assert_eq!(two_ns.resolve("b::x.rs").as_deref(), Some("b::1::x.rs"));
         let two_gens = KnownIds::new(["a::1::x.rs", "a::2::x.rs", "b::1::x.rs"]);
-        assert_eq!(two_gens.resolve("a::x.rs"), None);
+        assert_eq!(two_gens.resolve("a::x.rs").as_deref(), Some("a::1::x.rs"));
+
+        // The deterministic candidate is independent of row-return order: the
+        // lowest generation wins however the store lists the rows.
+        let reversed = KnownIds::new(["ns::5::src/hello.rs", "ns::4::src/hello.rs"]);
+        assert_eq!(
+            reversed.resolve("ns::src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
+        assert_eq!(
+            reversed.resolve("src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
+        // Cross-namespace ambiguity stays ambiguous in either order.
+        let cross_a = KnownIds::new(["ProjectA::src/main.rs", "ProjectB::src/main.rs"]);
+        let cross_b = KnownIds::new(["ProjectB::src/main.rs", "ProjectA::src/main.rs"]);
+        assert_eq!(cross_a.resolve("src/main.rs"), None);
+        assert_eq!(cross_b.resolve("src/main.rs"), None);
+        // Two generations of one namespace plus a foreign holder stays
+        // ambiguous for the bare path, while the namespace-scoped target still
+        // resolves deterministically to its lowest generation.
+        let mixed = KnownIds::new([
+            "ProjectA::5::src/main.rs",
+            "ProjectA::4::src/main.rs",
+            "ProjectB::4::src/main.rs",
+        ]);
+        assert_eq!(mixed.resolve("src/main.rs"), None);
+        assert_eq!(
+            mixed.resolve("ProjectA::src/main.rs").as_deref(),
+            Some("ProjectA::4::src/main.rs")
+        );
+        assert_eq!(
+            mixed.resolve("ProjectB::src/main.rs").as_deref(),
+            Some("ProjectB::4::src/main.rs")
+        );
+    }
+
+    /// A pinned set drops superseded generation rows; the settled form also
+    /// drops them when the set is empty, while the legacy form keeps its
+    /// no-filter behavior.
+    #[test]
+    fn known_ids_pinned_scopes_generations_and_settled_empty_filters_all() {
+        let ids = ["ns::2::src/a.rs", "ns::3::src/b.rs", "rule-1"];
+        let live = std::collections::HashSet::from([3u64]);
+        let pinned = KnownIds::pinned_settled(ids, &live);
+        assert!(pinned.contains("ns::3::src/b.rs"));
+        assert!(
+            !pinned.contains("ns::2::src/a.rs"),
+            "a superseded row is history"
+        );
+        assert!(pinned.contains("rule-1"), "unscoped ids stay reachable");
+        // A declaration of another generation is never rebound onto a live row
+        // of a different source generation (#632).
+        assert_eq!(pinned.resolve("ns::2::src/a.rs"), None);
+
+        let empty = std::collections::HashSet::new();
+        let legacy = KnownIds::new(ids);
+        assert!(
+            legacy.contains("ns::2::src/a.rs"),
+            "no pin given keeps the legacy no-filter behavior"
+        );
+
+        let settled = KnownIds::pinned_settled(ids, &empty);
+        assert!(
+            !settled.contains("ns::2::src/a.rs"),
+            "a settled empty set means no generation is active"
+        );
+        assert!(!settled.contains("ns::3::src/b.rs"));
+        assert!(settled.contains("rule-1"));
+    }
+
+    /// Every shape of the queue-wait setting is decided without touching the
+    /// process environment: absent, malformed, zero and negative keep the
+    /// default, a real value is honored, and a huge one is capped.
+    #[test]
+    fn write_queue_wait_parses_every_shape() {
+        assert_eq!(parse_write_queue_wait_ms(None), 250);
+        assert_eq!(parse_write_queue_wait_ms(Some("0")), 250);
+        assert_eq!(parse_write_queue_wait_ms(Some("-5")), 250);
+        assert_eq!(parse_write_queue_wait_ms(Some("soon")), 250);
+        assert_eq!(parse_write_queue_wait_ms(Some(" 750 ")), 750);
+        assert_eq!(parse_write_queue_wait_ms(Some("999999999")), 60_000);
     }
 
     /// A qualified declaration names one path in one namespace. When that
@@ -40009,6 +40512,123 @@ eurostrata\src\daemon.rs",
                 .await
                 .unwrap(),
             "the out-of-scope src-b symbol must not resolve"
+        );
+    }
+
+    /// #746 F0160: relink and classification deliberately use different
+    /// generation scopes. Generation numbers are per source, so a
+    /// namespace-wide pinned set (classification) resolves a source-b target
+    /// at its active generation, while relink for src-a stays source-scoped
+    /// (`KnownIds::active`) over src-a's rows and never binds another
+    /// source's row.
+    #[tokio::test]
+    async fn relink_source_scope_and_classification_namespace_pin_disagree_across_sources() {
+        let store = retired_test_store().await;
+
+        // Both sources own their own active generation 1; generation numbers
+        // are per source, so each symbol is live for its own source.
+        let sym_b = crate::parser::ingest::generation_scoped_id("probe", 1, "src/b.rs");
+        store
+            .upsert(
+                "probe",
+                &sym_b,
+                vec![0.0; 4],
+                retired_test_payload("symbol", "auto-ingestor", json!({ "source_key": "src-b" })),
+            )
+            .await
+            .unwrap();
+        store.publish_generation("probe", "src-b", 1).await.unwrap();
+
+        let sym_a = crate::parser::ingest::generation_scoped_id("probe", 1, "src/a.rs");
+        store
+            .upsert(
+                "probe",
+                &sym_a,
+                vec![0.0; 4],
+                retired_test_payload("symbol", "auto-ingestor", json!({ "source_key": "src-a" })),
+            )
+            .await
+            .unwrap();
+        store.publish_generation("probe", "src-a", 1).await.unwrap();
+
+        // A src-a rule declares the plain target `probe::src/b.rs`, which only
+        // src-b's active generation holds. Seed the declaration raw after
+        // upsert so the write path's namespace-wide canonicalization cannot
+        // materialize the cross-source edge before relink runs.
+        store
+            .upsert(
+                "probe",
+                "rule-a",
+                vec![0.0; 4],
+                retired_test_payload("rule", "agent", json!({ "source_key": "src-a" })),
+            )
+            .await
+            .unwrap();
+        store
+            .overwrite_row_metadata_for_test(
+                "probe",
+                "rule-a",
+                json!({ "source_key": "src-a", "governs": ["probe::src/b.rs"] }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !store
+                .has_edge("probe", "rule-a", "GOVERNS", &sym_b)
+                .await
+                .unwrap(),
+            "the seeded rule must start with no materialized edge"
+        );
+
+        let memories = store.list("probe", None, None).await.unwrap();
+        let active_generations = store.active_generations_public("probe").await.unwrap();
+        let target = "probe::src/b.rs";
+
+        // Namespace-wide pinned (classification) resolves src-b's live row.
+        let pinned =
+            KnownIds::pinned_settled(memories.iter().map(|m| m.id.as_str()), &active_generations);
+        assert_eq!(
+            pinned.resolve(target).as_deref(),
+            Some(sym_b.as_str()),
+            "namespace-wide pinned scope resolves another source's active row"
+        );
+
+        // Source-scoped active (relink) over src-a's rows cannot reach it.
+        let source_a_ids: Vec<&str> = memories
+            .iter()
+            .filter(|m| row_source_key(&m.payload.metadata).is_none_or(|sk| sk == "src-a"))
+            .map(|m| m.id.as_str())
+            .collect();
+        let source_scoped = KnownIds::active(source_a_ids, 1);
+        assert_eq!(
+            source_scoped.resolve(target),
+            None,
+            "source-scoped active scope must not resolve another source's row"
+        );
+
+        // Classification (namespace-wide pinned) treats the declaration as
+        // materialized against src-b's live row...
+        let summary = crate::diagnostic::classify::classify_namespace_targets(
+            "probe",
+            &memories,
+            &active_generations,
+        );
+        assert_eq!(summary.materialized, 1, "{summary:?}");
+        assert_eq!(summary.declared, 0, "{summary:?}");
+        assert_eq!(summary.orphaned, 0, "{summary:?}");
+
+        // ...while the chosen policy keeps relink source-scoped: relinking
+        // src-a creates no edge into src-b's row.
+        store
+            .relink_edges("probe", "src-a")
+            .await
+            .expect("relink src-a");
+        assert!(
+            !store
+                .has_edge("probe", "rule-a", "GOVERNS", &sym_b)
+                .await
+                .unwrap(),
+            "src-a relink must not bind its declaration to src-b's row"
         );
     }
 
@@ -56330,6 +56950,290 @@ eurostrata\src\daemon.rs",
             assert_eq!(kept[0].payload.content, "current");
         }
 
+        /// Lexical search reads its hits in batches. Each must come out as `get`
+        /// returns it, past the first batch too, and a legacy row under the id it
+        /// is known by.
+        #[tokio::test]
+        async fn lexical_rows_read_in_batches_are_the_rows_get_returns() {
+            let (_dir, store) = searchable_store().await;
+            store
+                .write_with_deadline("seeding", |conn| {
+                    for n in 0..=LEXICAL_ROWS_PER_TURN {
+                        conn.query(&format!("CREATE (:Memory {{id: 'row-{n}', namespace: 'probe', content: 'text {n}', user_id: 'owner', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{{}}'}})"))?;
+                    }
+                    conn.query("CREATE (:Memory {id: 'src/a.rs', namespace: 'probe', content: 'legacy', user_id: 'owner', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{}'})")?;
+                    conn.query("CREATE (:LegacyIdAlias {canonical_id: 'probe::src/a.rs', id: 'src/a.rs', namespace: 'probe'})")?;
+                    conn.query("CREATE (:Memory {id: 'elsewhere', namespace: 'other', content: 'other', user_id: 'owner', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{}'})")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let mut ids: Vec<String> = (0..=LEXICAL_ROWS_PER_TURN)
+                .map(|n| format!("row-{n}"))
+                .collect();
+            ids.extend(
+                ["probe::src/a.rs", "probe::src/gone.rs", "gone", "elsewhere"].map(String::from),
+            );
+            let mut rows = lexical_rows(&store, "probe", ids.iter().map(String::as_str))
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), LEXICAL_ROWS_PER_TURN + 1);
+            for id in ids.iter().filter(|id| *id != "probe::src/a.rs") {
+                let row = take_lexical_row(&store, "probe", &mut rows, id)
+                    .await
+                    .unwrap();
+                let alone = store.get("probe", id).await.unwrap().map(|(_, row)| row);
+                assert_eq!(
+                    serde_json::to_value(row).unwrap(),
+                    serde_json::to_value(alone).unwrap(),
+                    "{id}"
+                );
+            }
+
+            // The legacy row goes the way of `get`, with its repairs and errors.
+            store.invalidate_legacy_aliases();
+            store
+                .legacy_alias_load_failures
+                .store(1, std::sync::atomic::Ordering::Relaxed);
+            take_lexical_row(&store, "probe", &mut rows, "probe::src/a.rs")
+                .await
+                .unwrap_err();
+            let legacy = take_lexical_row(&store, "probe", &mut rows, "probe::src/a.rs")
+                .await
+                .unwrap();
+            assert_eq!(legacy.unwrap().content, "legacy");
+
+            // One turn for each batch, not for each row.
+            let stored = &ids[..=LEXICAL_ROWS_PER_TURN];
+            store
+                .read_attempts
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            lexical_rows(&store, "probe", stored.iter().map(String::as_str))
+                .await
+                .unwrap();
+            assert_eq!(
+                store
+                    .read_attempts
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                2
+            );
+
+            // The same for each search path that reads hits: both engines'
+            // hydration and the final recheck.
+            let active = store
+                .with_conn(|conn| Ok(ActiveGenerations::read(conn, "probe")))
+                .await
+                .unwrap();
+            let turns = |store: &LadybugStore| {
+                store
+                    .read_attempts
+                    .swap(0, std::sync::atomic::Ordering::Relaxed)
+            };
+            turns(&store);
+            let tantivy_hits: Vec<crate::lexical::TantivyHit> = stored
+                .iter()
+                .map(|id| crate::lexical::TantivyHit {
+                    id: id.clone(),
+                    namespace: "probe".to_string(),
+                    score: 1.0,
+                    raw_bm25: 1.0,
+                })
+                .collect();
+            let options = LexicalHydrationOptions {
+                include_tasks: false,
+                include_archived: false,
+                include_code_ast: true,
+                principal: "admin",
+            };
+            let found = store
+                .hydrate_lexical_hits("probe", &tantivy_hits, &active, &options)
+                .await
+                .unwrap();
+            assert_eq!((found.len(), turns(&store)), (stored.len(), 2));
+            let hits = stored
+                .iter()
+                .map(|id| crate::fts::LexicalHit {
+                    id: id.clone(),
+                    score: 1.0,
+                })
+                .collect();
+            let (kept, _, _) = hydrate_lexical_hits(
+                &store,
+                "probe",
+                hits,
+                &crate::fts::SearchOptions::default(),
+                &active,
+                false,
+                &HashSet::new(),
+                &mut HashSet::new(),
+                stored.len(),
+            )
+            .await
+            .unwrap();
+            assert_eq!((kept.len(), turns(&store)), (stored.len(), 2));
+            let rechecked = revalidate_lexical_results(
+                &store,
+                RevalidateRequest {
+                    namespace: "probe",
+                    results: kept,
+                    active: &active,
+                    principal: "admin",
+                    include_tasks: false,
+                    include_archived: false,
+                    include_code_ast: true,
+                    domains: &[],
+                    check_domain: false,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!((rechecked.len(), turns(&store)), (stored.len(), 2));
+
+            // A writer waiting since the first batch gets in before the second.
+            let held = store.hold_turn_for_tests().await;
+            let finished = std::sync::Mutex::new(Vec::new());
+            let both = async {
+                tokio::join!(
+                    async {
+                        lexical_rows(&store, "probe", ids.iter().map(String::as_str))
+                            .await
+                            .unwrap();
+                        finished.lock().unwrap().push("rows");
+                    },
+                    async {
+                        store
+                            .write_with_deadline("writing between", |_| Ok(()))
+                            .await
+                            .unwrap();
+                        finished.lock().unwrap().push("write");
+                    },
+                    async {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        drop(held);
+                    }
+                );
+            };
+            // As long as it takes: a slow machine must not refuse either one.
+            TURN_WAIT.scope(Duration::from_secs(60), both).await;
+            assert_eq!(finished.into_inner().unwrap(), ["write", "rows"]);
+
+            // Hits past the first batch are kept, in rank order, when that
+            // batch was skipped or already seen.
+            let hits = ids
+                .iter()
+                .map(|id| crate::fts::LexicalHit {
+                    id: id.clone(),
+                    score: 1.0,
+                })
+                .collect();
+            let active = store
+                .with_conn(|conn| Ok(ActiveGenerations::read(conn, "probe")))
+                .await
+                .unwrap();
+            let skip = ids[..100].iter().cloned().collect();
+            let mut seen = ids[100..LEXICAL_ROWS_PER_TURN - 1]
+                .iter()
+                .cloned()
+                .collect();
+            let (kept, _, examined) = hydrate_lexical_hits(
+                &store,
+                "probe",
+                hits,
+                &crate::fts::SearchOptions::default(),
+                &active,
+                false,
+                &skip,
+                &mut seen,
+                10,
+            )
+            .await
+            .unwrap();
+            assert_eq!(found_ids(&kept), ["row-127", "row-128", "probe::src/a.rs"]);
+            assert_eq!(examined, ids.len());
+
+            // Missing hits behind a full page are not looked up.
+            let hits = ["row-0", "gone", "probe::src/gone.rs"]
+                .map(|id| crate::fts::LexicalHit {
+                    id: id.to_string(),
+                    score: 1.0,
+                })
+                .to_vec();
+            store
+                .read_attempts
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            let (kept, _, _) = hydrate_lexical_hits(
+                &store,
+                "probe",
+                hits,
+                &crate::fts::SearchOptions::default(),
+                &active,
+                false,
+                &HashSet::new(),
+                &mut HashSet::new(),
+                1,
+            )
+            .await
+            .unwrap();
+            assert_eq!(found_ids(&kept), ["row-0"]);
+            assert_eq!(
+                store
+                    .read_attempts
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
+        }
+
+        /// A batch that gets no turn fails the whole read; the rows of the
+        /// batches before it are not passed off as the result.
+        #[tokio::test]
+        async fn a_refused_batch_of_lexical_rows_is_an_error() {
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
+            let (_dir, store) = searchable_store().await;
+            store
+                .write_with_deadline("seeding", |conn| {
+                    conn.query(&format!("UNWIND range(0, {LEXICAL_ROWS_PER_TURN}) AS n CREATE (:Memory {{id: 'row-' + string(n), namespace: 'probe', content: 'text', user_id: 'owner', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{{}}'}})"))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let hits = (0..=LEXICAL_ROWS_PER_TURN)
+                .map(|n| crate::fts::LexicalHit {
+                    id: format!("row-{n}"),
+                    score: 1.0,
+                })
+                .collect();
+            let active = store
+                .with_conn(|conn| Ok(ActiveGenerations::read(conn, "probe")))
+                .await
+                .unwrap();
+            let (options, skip, mut seen) = (
+                crate::fts::SearchOptions::default(),
+                HashSet::new(),
+                HashSet::new(),
+            );
+            let held = store.hold_turn_for_tests().await;
+            let write = store.write_with_deadline("writing between", |_| {
+                std::thread::sleep(READ_TURN_BUDGET * 3);
+                Ok(())
+            });
+            let (found, written, ()) = tokio::join!(
+                hydrate_lexical_hits(
+                    &store, "probe", hits, &options, &active, false, &skip, &mut seen, 1000,
+                ),
+                TURN_WAIT.scope(Duration::from_secs(60), write),
+                async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    drop(held);
+                }
+            );
+            written.unwrap();
+            let Err(err) = found else {
+                panic!("the second batch was refused");
+            };
+            assert!(is_store_busy_pre_dispatch(&err), "{err:?}");
+            assert!(err.to_string().contains("writing between"), "{err}");
+        }
+
         /// The server checks access on the payload a search hands back, so the
         /// payload must be the row as it stands when the search ends.
         #[tokio::test]
@@ -57498,36 +58402,497 @@ mod turn_holder_tests {
         );
     }
 
-    /// Spawned tasks that never use the store, by file, with how many.
-    const SPAWNS_WITHOUT_STORE: &[(&str, usize, &str)] = &[
+    /// Whether a source line starts a task or thread spawn. Any `spawn` with
+    /// arguments counts (`tokio::spawn`, `spawn_blocking`, `spawn_local`,
+    /// `thread::spawn`, a `JoinSet`'s `.spawn`, ...), but a bare
+    /// `Command::spawn()` starts a process, not a task.
+    fn is_spawn_call(code: &str) -> bool {
+        let mut rest = code;
+        while let Some(at) = rest.find("spawn") {
+            let before = rest[..at].chars().next_back();
+            let after = &rest[at + "spawn".len()..];
+            let at_word_start = !matches!(before, Some(c) if c.is_alphanumeric() || c == '_');
+            // A function *named* spawn is a definition, not a call site.
+            let definition = rest[..at].trim_end().ends_with("fn");
+            let calls = after
+                .strip_prefix('(')
+                .is_some_and(|args| !args.trim_start().starts_with(')'))
+                || ["_blocking(", "_local(", "_unchecked("]
+                    .iter()
+                    .any(|suffix| after.starts_with(suffix));
+            if at_word_start && calls && !definition {
+                return true;
+            }
+            rest = after;
+        }
+        false
+    }
+
+    /// Whether an attribute line is a `cfg` that holds under test, so a module
+    /// it precedes is test-only. `#[cfg(not(test))]` is not.
+    fn is_cfg_test(attr: &str) -> bool {
+        let Some(cond) = attr
+            .trim()
+            .strip_prefix("#[cfg(")
+            .and_then(|rest| rest.strip_suffix(")]"))
+        else {
+            return false;
+        };
+        let cond: String = cond.chars().filter(|c| !c.is_whitespace()).collect();
+        let mentions_test = cond
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|word| word == "test");
+        mentions_test && !cond.contains("not(test)")
+    }
+
+    /// The source with comments, strings and char literals blanked to spaces,
+    /// one line each, so a scan sees only code. Lengths and line breaks stay.
+    fn mask_source(text: &str) -> Vec<String> {
+        #[derive(Clone, Copy)]
+        enum State {
+            Normal,
+            LineComment,
+            BlockComment(usize),
+            Str { escaped: bool },
+            RawStr { hashes: usize },
+            Char { escaped: bool },
+        }
+        fn spaces(n: usize) -> String {
+            " ".repeat(n)
+        }
+        let mut state = State::Normal;
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let chars: Vec<char> = line.chars().collect();
+            let mut masked = String::with_capacity(line.len());
+            let mut i = 0;
+            while i < chars.len() {
+                let c = chars[i];
+                match state {
+                    State::Normal => match c {
+                        '/' if chars.get(i + 1) == Some(&'/') => {
+                            state = State::LineComment;
+                            masked.push_str("  ");
+                            i += 2;
+                        }
+                        '/' if chars.get(i + 1) == Some(&'*') => {
+                            state = State::BlockComment(1);
+                            masked.push_str("  ");
+                            i += 2;
+                        }
+                        '"' => {
+                            state = State::Str { escaped: false };
+                            masked.push(' ');
+                            i += 1;
+                        }
+                        '\'' => {
+                            // A lifetime (`'a`) is code; `'a'` is a char.
+                            let next = chars.get(i + 1);
+                            let after = chars.get(i + 2);
+                            let lifetime = matches!(next, Some(n) if n.is_alphanumeric() || *n == '_')
+                                && after != Some(&'\'');
+                            if lifetime {
+                                masked.push('\'');
+                            } else {
+                                state = State::Char { escaped: false };
+                                masked.push(' ');
+                            }
+                            i += 1;
+                        }
+                        'r' | 'b' => {
+                            // A raw string: `r"..."`, `r#"..."#`, `br#"..."#`.
+                            let mut j = i + 1;
+                            if c == 'b' && chars.get(j) == Some(&'r') {
+                                j += 1;
+                            }
+                            let is_raw = c == 'r' || chars.get(i + 1) == Some(&'r');
+                            let mut hashes = 0;
+                            while is_raw && chars.get(j) == Some(&'#') {
+                                hashes += 1;
+                                j += 1;
+                            }
+                            if is_raw && chars.get(j) == Some(&'"') {
+                                state = State::RawStr { hashes };
+                                masked.push_str(&spaces(j + 1 - i));
+                                i = j + 1;
+                                continue;
+                            }
+                            masked.push(c);
+                            i += 1;
+                        }
+                        _ => {
+                            masked.push(c);
+                            i += 1;
+                        }
+                    },
+                    State::LineComment => {
+                        masked.push(' ');
+                        i += 1;
+                    }
+                    State::BlockComment(depth) => {
+                        if c == '/' && chars.get(i + 1) == Some(&'*') {
+                            state = State::BlockComment(depth + 1);
+                            masked.push_str("  ");
+                            i += 2;
+                        } else if c == '*' && chars.get(i + 1) == Some(&'/') {
+                            state = if depth == 1 {
+                                State::Normal
+                            } else {
+                                State::BlockComment(depth - 1)
+                            };
+                            masked.push_str("  ");
+                            i += 2;
+                        } else {
+                            masked.push(' ');
+                            i += 1;
+                        }
+                    }
+                    State::Str { escaped } => {
+                        masked.push(' ');
+                        state = if escaped {
+                            State::Str { escaped: false }
+                        } else if c == '\\' {
+                            State::Str { escaped: true }
+                        } else if c == '"' {
+                            State::Normal
+                        } else {
+                            State::Str { escaped: false }
+                        };
+                        i += 1;
+                    }
+                    State::RawStr { hashes } => {
+                        let closed = c == '"'
+                            && chars[i + 1..]
+                                .iter()
+                                .take(hashes)
+                                .filter(|h| **h == '#')
+                                .count()
+                                == hashes;
+                        if closed {
+                            state = State::Normal;
+                            masked.push_str(&spaces(hashes + 1));
+                            i += hashes + 1;
+                        } else {
+                            masked.push(' ');
+                            i += 1;
+                        }
+                    }
+                    State::Char { escaped } => {
+                        masked.push(' ');
+                        state = if escaped || c == '\\' {
+                            State::Char { escaped: !escaped }
+                        } else if c == '\'' {
+                            State::Normal
+                        } else {
+                            State::Char { escaped: false }
+                        };
+                        i += 1;
+                    }
+                }
+            }
+            // A line comment ends with its line; so does an unclosed char
+            // literal (a lifetime whose quote we mistook for a literal).
+            state = match state {
+                State::LineComment | State::Char { .. } => State::Normal,
+                other => other,
+            };
+            out.push(masked);
+        }
+        out
+    }
+
+    /// The spawn call sites in one source text, as (line number, code), in
+    /// order. Inline test modules are skipped only when a `cfg` that holds
+    /// under test precedes their `mod`, so production modules are still
+    /// scanned however they are nested.
+    fn spawn_sites(text: &str) -> Vec<(usize, String)> {
+        fn bracket_delta(code: &str) -> i32 {
+            let opens = code.chars().filter(|c| matches!(c, '(' | '[')).count() as i32;
+            let closes = code.chars().filter(|c| matches!(c, ')' | ']')).count() as i32;
+            opens - closes
+        }
+        let masked = mask_source(text);
+        let lines: Vec<&str> = text.lines().collect();
+        let mut sites = Vec::new();
+        let mut test_module: Option<usize> = None;
+        let mut cfg_test = false;
+        // An attribute may span lines (`#[allow(` ... `)]`): stay with it.
+        let mut attribute_depth = 0;
+        for (i, code) in masked.iter().enumerate() {
+            let code = code.trim_start();
+            let indent = masked[i].len() - code.len();
+            if let Some(module_indent) = test_module {
+                // rustfmt closes the module at its own indentation; nested
+                // blocks and items close deeper.
+                if code == "}" && indent == module_indent {
+                    test_module = None;
+                }
+                continue;
+            }
+            if cfg_test {
+                if attribute_depth > 0 {
+                    attribute_depth += bracket_delta(code);
+                    continue;
+                }
+                if code.contains("mod ") && code.ends_with('{') {
+                    test_module = Some(indent);
+                    cfg_test = false;
+                    continue;
+                }
+                if code.starts_with("#[") {
+                    attribute_depth = bracket_delta(code);
+                    continue;
+                }
+                if !code.starts_with("//") && !code.is_empty() {
+                    cfg_test = false;
+                }
+            }
+            if is_cfg_test(code) {
+                cfg_test = true;
+                continue;
+            }
+            if !is_spawn_call(code) {
+                continue;
+            }
+            sites.push((i + 1, lines[i].trim_start().to_string()));
+        }
+        sites
+    }
+
+    /// Spawned tasks that never use the store, by file and the exact source
+    /// line that spawns them, with why each is safe. Naming each site, not a
+    /// per-file count, means one unnamed spawn cannot replace another.
+    const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
+        (
+            "src/community.rs",
+            "tokio::task::spawn_blocking(move || detect_communities_with_resolution(&edges, resolution))",
+            "Leiden detection over an in-memory edge list",
+        ),
         (
             "src/daemon.rs",
-            2,
-            "the judgment provider probe, and the turn watch itself",
+            "tokio::spawn({",
+            "the judgment provider health probe: it logs a result",
         ),
-        ("src/guard/sandbox.rs", 2, "pipes of a sandbox run"),
-        ("src/parser/ingest.rs", 1, "parser threads"),
-        ("src/procmem.rs", 2, "memory sampler"),
-        ("src/rdf/sparql.rs", 4, "query timers"),
-        ("src/semantic_eval/competency.rs", 1, "query timer"),
+        (
+            "src/daemon.rs",
+            "turn_watch.spawn(store.watch_held_turn());",
+            "the turn watch: it reads the holder slot and takes no turn",
+        ),
+        (
+            "src/embed.rs",
+            "let mut embeddings = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>> {",
+            "fastembed inference on the blocking pool",
+        ),
+        (
+            "src/embed.rs",
+            "let embeddings = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>> {",
+            "fastembed inference on the blocking pool",
+        ),
+        (
+            "src/ingest_jobs.rs",
+            "tokio::task::spawn_blocking(move || {",
+            "canonicalizing a directory path",
+        ),
+        (
+            "src/procmem.rs",
+            "Some(every) => tokio::spawn(run_sampler(log_path(), every, stop)),",
+            "the memory sampler task",
+        ),
+        (
+            "src/procmem.rs",
+            "None => tokio::spawn(async {}),",
+            "the memory sampler task when sampling is off",
+        ),
+        (
+            "src/procmem.rs",
+            "match tokio::task::spawn_blocking(move || {",
+            "sampling and appending memory statistics",
+        ),
+        (
+            "src/server.rs",
+            "let train_res = tokio::task::spawn_blocking(move || {",
+            "KGE training reads the graph export and writes model files",
+        ),
         (
             "src/synaptic_mesh/cli.rs",
-            2,
-            "mesh node start and its inbound frames",
+            "mesh_runtime().spawn(async move {",
+            "a blocking bridge onto the mesh runtime",
+        ),
+        (
+            "src/synaptic_mesh/cli.rs",
+            "tokio::spawn(async move {",
+            "the mesh reactor loop",
         ),
         (
             "src/synaptic_mesh/mesh_service.rs",
-            1,
-            "a remote daemon's reply",
+            "s.spawn(|| {",
+            "a scoped thread joining one federated mesh request",
         ),
-        ("src/synaptic_mesh/nats.rs", 1, "a mesh connection"),
-        ("src/synaptic_mesh/p2p.rs", 2, "mesh connections"),
+        (
+            "src/synaptic_mesh/nats.rs",
+            "tokio::spawn(async move {",
+            "serving one mesh peer connection",
+        ),
+        (
+            "src/synaptic_mesh/p2p.rs",
+            "tokio::spawn(async move {",
+            "accepting mesh connections",
+        ),
+        (
+            "src/synaptic_mesh/p2p.rs",
+            "tokio::spawn(async move {",
+            "handling one inbound mesh stream",
+        ),
         (
             "src/synaptic_mesh/storage.rs",
-            3,
-            "output and exit of a git process",
+            "let stdout_reader = match std::thread::Builder::new().spawn(move || {",
+            "draining a git child's stdout pipe",
         ),
-        ("src/task/mod.rs", 1, "embedding a note"),
+        (
+            "src/synaptic_mesh/storage.rs",
+            "let stderr_reader = match std::thread::Builder::new().spawn(move || {",
+            "draining a git child's stderr pipe",
+        ),
+        (
+            "src/synaptic_mesh/storage.rs",
+            "let _ = std::thread::Builder::new().spawn(move || {",
+            "reaping a git child",
+        ),
+        (
+            "src/judgment/laya_onnx.rs",
+            "tokio::task::spawn_blocking(move || {",
+            "fetching a model artifact",
+        ),
+        (
+            "src/judgment/laya_onnx.rs",
+            "let judgments = tokio::task::spawn_blocking(move || {",
+            "ONNX inference",
+        ),
+        (
+            "src/judgment/laya_onnx.rs",
+            "match tokio::task::spawn_blocking(move || {",
+            "probing a model artifact",
+        ),
+        (
+            "src/rdf/sparql.rs",
+            "let timer_handle = tokio::spawn({",
+            "a query deadline timer",
+        ),
+        (
+            "src/rdf/sparql.rs",
+            "let timer_handle = tokio::spawn({",
+            "a query deadline timer",
+        ),
+        (
+            "src/rdf/sparql.rs",
+            "let timer_handle = tokio::spawn({",
+            "a query deadline timer",
+        ),
+        (
+            "src/rdf/sparql.rs",
+            "let timer_handle = tokio::spawn({",
+            "a query deadline timer",
+        ),
+        (
+            "src/rdf/sparql.rs",
+            "tokio::task::spawn_blocking(move || -> Result<(String, usize, bool, bool), String> {",
+            "SPARQL evaluation over an in-memory dataset",
+        ),
+        (
+            "src/rdf/sparql.rs",
+            "tokio::task::spawn_blocking(move || -> Result<(String, usize, bool, bool), String> {",
+            "SPARQL evaluation over an in-memory dataset",
+        ),
+        (
+            "src/rdf/sparql.rs",
+            "let eval_join = tokio::task::spawn_blocking(move || -> Result<bool, String> {",
+            "SPARQL evaluation over an in-memory dataset",
+        ),
+        (
+            "src/rdf/sparql.rs",
+            "let eval_join = tokio::task::spawn_blocking(move || -> Result<bool, String> {",
+            "SPARQL evaluation over an in-memory dataset",
+        ),
+        (
+            "src/guard/sandbox.rs",
+            "let _ = tokio::task::spawn_blocking(move || {",
+            "parking leftover sandbox containers once per process",
+        ),
+        (
+            "src/guard/sandbox.rs",
+            "let result = match tokio::task::spawn_blocking(move || {",
+            "removing one sandbox container",
+        ),
+        (
+            "src/guard/sandbox.rs",
+            "let mut stdout_task = tokio::spawn(read_pipe(child.stdout.take()));",
+            "reading a sandbox child's stdout pipe",
+        ),
+        (
+            "src/guard/sandbox.rs",
+            "let mut stderr_task = tokio::spawn(read_pipe(child.stderr.take()));",
+            "reading a sandbox child's stderr pipe",
+        ),
+        (
+            "src/task/mod.rs",
+            "let mut embed_handle = tokio::spawn(async move { emb2.embed(&note_owned).await });",
+            "embedding a note",
+        ),
+        (
+            "src/task/mod.rs",
+            "match tokio::time::timeout(budget, tokio::task::spawn_blocking(work)).await {",
+            "the bounded blocking helper: its callers pass compute closures",
+        ),
+        (
+            "src/task/mod.rs",
+            "if let Err(err) = tokio::task::spawn_blocking(move || {",
+            "persisting the session file",
+        ),
+        (
+            "src/task/mod.rs",
+            "let named = match tokio::task::spawn_blocking(move || -> std::io::Result<Option<Named>> {",
+            "reading the session file",
+        ),
+        (
+            "src/task/mod.rs",
+            "match tokio::task::spawn_blocking(move || -> std::io::Result<()> {",
+            "writing the session file",
+        ),
+        (
+            "src/store/ladybug.rs",
+            "match tokio::task::spawn_blocking(move || {",
+            "acquiring the cross-process cap lock",
+        ),
+        (
+            "src/store/ladybug.rs",
+            "tokio::task::spawn_blocking(move || {",
+            "an engine call under a turn the async caller already holds and names",
+        ),
+        (
+            "src/store/ladybug.rs",
+            "tokio::task::spawn_blocking(move || {",
+            "an engine call under a turn the async caller already holds and names",
+        ),
+        (
+            "src/semantic_eval/competency.rs",
+            "let timer = tokio::spawn({",
+            "a query deadline timer",
+        ),
+        (
+            "src/semantic_eval/competency.rs",
+            "let eval_join = tokio::task::spawn_blocking(move || -> Result<ActualOutcome> {",
+            "competency evaluation over an in-memory dataset",
+        ),
+        (
+            "src/parser/ingest.rs",
+            "scope.spawn(move || {",
+            "a scoped parser thread",
+        ),
+        (
+            "src/parser/ingest.rs",
+            "let producer = tokio::task::spawn_blocking(move || {",
+            "the blocking producer walks and parses files",
+        ),
     ];
 
     /// Every spawn in production code names its store caller, or is listed
@@ -57547,26 +58912,15 @@ mod turn_holder_tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
         rust_files(&root.join("src"), &mut files);
-        let mut found = std::collections::BTreeMap::<String, Vec<usize>>::new();
+        let mut found = std::collections::BTreeMap::<String, Vec<(usize, String)>>::new();
         for file in files {
             let text = std::fs::read_to_string(&file).expect("read a source file");
-            let lines: Vec<&str> = text.lines().collect();
-            let mut in_tests = false;
-            for (i, line) in lines.iter().enumerate() {
-                // Inline modules hold tests or code without the store. rustfmt
-                // opens and closes a top-level one in column 0.
-                in_tests = (in_tests && *line != "}")
-                    || (!line.starts_with(' ') && line.contains("mod ") && line.ends_with('{'));
-                let code = line.trim_start();
-                let spawns = code.contains("tokio::spawn(")
-                    || code.contains("task::spawn(")
-                    || (code.contains(".spawn(") && !code.contains(".spawn()"));
-                if in_tests || code.starts_with("//") || !spawns {
-                    continue;
-                }
+            let masked = mask_source(&text);
+            for (line_no, code) in spawn_sites(&text) {
+                let i = line_no - 1;
                 // rustfmt breaks after the parenthesis when the call is long.
                 let next = if code.ends_with('(') { i + 2 } else { i + 1 };
-                let named = lines[i..lines.len().min(next)].iter().any(|l| {
+                let named = masked[i..masked.len().min(next)].iter().any(|l| {
                     ["as_current_caller(", "in_background("]
                         .iter()
                         .any(|f| l.contains(f))
@@ -57574,19 +58928,165 @@ mod turn_holder_tests {
                 if !named {
                     let rel = file.strip_prefix(root).expect("under the root");
                     let rel = rel.to_string_lossy().replace('\\', "/");
-                    found.entry(rel).or_default().push(i + 1);
+                    found.entry(rel).or_default().push((line_no, code));
                 }
             }
         }
-        let counted: Vec<(&str, usize)> =
-            found.iter().map(|(f, l)| (f.as_str(), l.len())).collect();
-        let listed: Vec<(&str, usize)> = SPAWNS_WITHOUT_STORE
+        let listed: Vec<(&str, &str)> = SPAWNS_WITHOUT_STORE
             .iter()
-            .map(|(file, count, _)| (*file, *count))
+            .map(|(file, site, _)| (*file, *site))
             .collect();
+        let (unlisted, stale) = unlisted_spawns(&found, &listed);
+        assert!(
+            unlisted.is_empty() && stale.is_empty(),
+            "wrap store work in as_current_caller or in_background, or list it \
+             in SPAWNS_WITHOUT_STORE.\nUnlisted spawns: {unlisted:#?}\n\
+             Listed but no longer present: {stale:#?}"
+        );
+    }
+
+    /// Pairs each found spawn with an allowlist entry of the same file and
+    /// source line, consuming each entry once. Returns the spawns nothing
+    /// listed, and the entries no spawn used.
+    fn unlisted_spawns(
+        found: &std::collections::BTreeMap<String, Vec<(usize, String)>>,
+        listed: &[(&str, &str)],
+    ) -> (Vec<String>, Vec<(String, String)>) {
+        let mut listed: Vec<(&str, &str)> = listed.to_vec();
+        let mut unlisted = Vec::new();
+        for (file, sites) in found {
+            for (line, site) in sites {
+                match listed.iter().position(|(listed_file, listed_site)| {
+                    listed_file == file && listed_site == site
+                }) {
+                    Some(at) => {
+                        listed.remove(at);
+                    }
+                    None => unlisted.push(format!("{file}:{line}: {site}")),
+                }
+            }
+        }
+        let stale = listed
+            .into_iter()
+            .map(|(file, site)| (file.to_string(), site.to_string()))
+            .collect();
+        (unlisted, stale)
+    }
+
+    /// Issue #815: a per-file count let one unnamed spawn stand in for
+    /// another, so each site is matched by its source line.
+    #[test]
+    fn one_unnamed_spawn_cannot_stand_in_for_another() {
+        let mut found = std::collections::BTreeMap::new();
+        found.insert(
+            "src/task/mod.rs".to_string(),
+            vec![(
+                356,
+                "let mut embed_handle = tokio::spawn(async move { emb2.embed(&note_owned).await });"
+                    .to_string(),
+            )],
+        );
+        let listed = [(
+            "src/task/mod.rs",
+            "tokio::spawn(async move { persist(&root).await });",
+        )];
+        let (unlisted, stale) = unlisted_spawns(&found, &listed);
+        assert_eq!(unlisted.len(), 1, "the new spawn is not the listed one");
+        assert_eq!(stale.len(), 1, "the listed spawn is gone");
+    }
+
+    /// The unlisted spawns of one synthetic source, with nothing allowlisted.
+    fn unlisted_in(text: &str) -> Vec<String> {
+        let mut found = std::collections::BTreeMap::new();
+        found.insert("src/example.rs".to_string(), spawn_sites(text));
+        unlisted_spawns(&found, &[]).0
+    }
+
+    /// Issue #815: blocking-pool and plain thread spawns were invisible, so a
+    /// store-using one could go unnamed.
+    #[test]
+    fn the_spawn_scan_sees_blocking_and_thread_spawns() {
         assert_eq!(
-            counted, listed,
-            "wrap store work in as_current_caller or in_background, or list it: {found:?}"
+            unlisted_in(
+                "fn f(store: &Store) {\n    tokio::task::spawn_blocking(move || store.read());\n}"
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            unlisted_in("fn f(store: &Store) {\n    std::thread::spawn(move || store.read());\n}")
+                .len(),
+            1
+        );
+        assert!(is_spawn_call(
+            "tokio::task::spawn_blocking(move || store.read());"
+        ));
+        assert!(is_spawn_call(
+            "std::thread::spawn(move || store.read_for_test());"
+        ));
+        assert!(is_spawn_call("let task = tokio::spawn(work());"));
+        assert!(is_spawn_call(
+            "let task = handles.spawn(async move { work().await });"
+        ));
+        // A process spawn is not a task.
+        assert!(!is_spawn_call("let child = Command::new(\"git\").spawn();"));
+        assert!(!is_spawn_call("let child = cmd.spawn().expect(\"runs\");"));
+        assert!(!is_spawn_call("respawning the scanner"));
+        // A function named spawn is a definition, not a call site.
+        assert!(!is_spawn_call("pub fn spawn(worker: Worker) -> Handle {"));
+    }
+
+    /// Issue #815: a production module at column 0 is not test code; only a
+    /// `cfg` that holds under test makes a module test-only.
+    #[test]
+    fn the_spawn_scan_reads_production_modules_and_skips_test_ones() {
+        let text = "\
+pub mod community_inner {
+    pub async fn detect() {
+        tokio::task::spawn_blocking(move || detect_communities());
+    }
+}
+
+#[cfg(test)]
+// A multi-line attribute between the cfg and its module.
+#[allow(clippy::await_holding_lock)]
+mod tests {
+    #[test]
+    fn detects() {
+        tokio::spawn(async { });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    fn helper() {
+        std::thread::spawn(|| { });
+    }
+}
+
+fn production_again() {
+    tokio::spawn(async { });
+}
+";
+        let sites = spawn_sites(text);
+        assert_eq!(
+            sites,
+            vec![
+                (
+                    3,
+                    "tokio::task::spawn_blocking(move || detect_communities());".to_string()
+                ),
+                (25, "tokio::spawn(async { });".to_string()),
+            ],
+            "{sites:#?}"
+        );
+        // Both are unlisted with nothing allowlisted: the spawn inside the
+        // production module counts, the ones in test modules do not.
+        let unlisted = unlisted_in(text);
+        assert_eq!(unlisted.len(), 2, "{unlisted:#?}");
+        assert!(
+            unlisted[0].starts_with("src/example.rs:3: "),
+            "{unlisted:#?}"
         );
     }
 
@@ -62006,17 +63506,6 @@ impl LadybugStore {
         // else. Checked before any read, identity gate or write turn.
         reject_embedded_namespace(namespace, "a kinetic action batch")
             .map_err(|e| ActionError::Storage(e.to_string()))?;
-        // Store-boundary vault provenance, as in `upsert`: a staged write
-        // may not mint vault stamps unless it comes from the trusted vault
-        // importer or updates a row that is already vault-owned.
-        for write in &mut batch.writes {
-            if metadata_claims_vault_provenance(&write.payload.metadata)
-                && write.payload.agent_name.as_deref() != Some(VAULT_IMPORTER_AGENT)
-                && !existing_row_is_vault(self, namespace, &write.id).await
-            {
-                strip_vault_provenance(&mut write.payload.metadata);
-            }
-        }
         // Validate ownership/syntax here and retain BOTH spellings: the one the
         // caller used and the exact one this namespace canonicalizes to. The
         // transaction resolves which spelling names a live row; rewriting the
@@ -62078,6 +63567,16 @@ impl LadybugStore {
                     });
                 }
                 ExpectedHead::RowFingerprint { row_id, .. } => {
+                    crate::domain::validate_id_for_read(row_id)
+                        .map_err(|e| ActionError::Storage(e.to_string()))?;
+                    id_pairs.push(ActionIdPair {
+                        raw: row_id.clone(),
+                        canonical: crate::domain::canonicalize_id_for_namespace(row_id, namespace)
+                            .map_err(|e| ActionError::Storage(e.to_string()))?,
+                        is_write: false,
+                    });
+                }
+                ExpectedHead::RowPresent { row_id } => {
                     crate::domain::validate_id_for_read(row_id)
                         .map_err(|e| ActionError::Storage(e.to_string()))?;
                     id_pairs.push(ActionIdPair {
@@ -62215,15 +63714,16 @@ impl LadybugStore {
         let fail_after = self.action_batch_fail_limit();
         let ns_for_tx = ns.clone();
         let expected_heads = batch.expected_heads;
-        let writes = batch.writes;
+        let writes_for_tx = batch.writes;
         let edge_deltas = batch.edge_deltas;
-        let incoming_bytes = estimate_action_write_bytes(&writes, &edge_deltas, &ns);
+        let incoming_bytes = estimate_action_write_bytes(&writes_for_tx, &edge_deltas, &ns);
 
         let tx_outcome = self
             .write_with_deadline_within_cap(
                 "committing a kinetic action batch",
                 Some(incoming_bytes),
                 move |conn| {
+                let mut writes = writes_for_tx.clone();
                 // `CALL table_info` is a catalog read that ends an explicit
                 // transaction, so the probe and any DDL happen before BEGIN.
                 let catalog_tables = if post_managed {
@@ -62245,6 +63745,16 @@ impl LadybugStore {
 
                 let inner: std::result::Result<Vec<String>, ActionError> = (|| {
                     let safe_ns = escape_ladybug_string(&ns_for_tx);
+
+                    // F0547/F0548/F0553/P1: no kinetic action batch is a trusted
+                    // vault importer path. Every write strips vault provenance and
+                    // the capability marker unconditionally so action metadata
+                    // templates (or any other staged write) cannot mint
+                    // vault_source/exact_edge_targets or carry the marker into
+                    // provenance-dependent resolution and AC4 classification.
+                    for write in &mut writes {
+                        strip_vault_provenance(&mut write.payload.metadata);
+                    }
 
                     let owner_of = |conn: &Connection,
                                     candidate: &str|
@@ -62343,6 +63853,7 @@ impl LadybugStore {
                         match head {
                             ExpectedHead::ActiveRow { row_id, .. }
                             | ExpectedHead::AbsentOrInactive { row_id }
+                            | ExpectedHead::RowPresent { row_id }
                             | ExpectedHead::RowFingerprint { row_id, .. } => {
                                 if let Some(effective) = resolved.get(row_id) {
                                     *row_id = effective.clone();
@@ -62581,6 +64092,27 @@ impl LadybugStore {
                                             superseded_by: row_id.clone(),
                                         });
                                     }
+                                }
+                            }
+                            ExpectedHead::RowPresent { row_id } => {
+                                let safe_id = escape_ladybug_string(row_id);
+                                let q = format!(
+                                    "MATCH (m:Memory {{id: '{safe_id}', namespace: '{safe_ns}'}}) RETURN m.id LIMIT 1"
+                                );
+                                let mut res = conn
+                                    .query(&q)
+                                    .map_err(|e| ActionError::Storage(e.to_string()))?;
+                                let present = res
+                                    .next()
+                                    .map(|r| r.row_result())
+                                    .transpose()
+                                    .map_err(|e| ActionError::Storage(e.to_string()))?
+                                    .is_some();
+                                if !present {
+                                    return Err(ActionError::ConflictWithNewerVersion {
+                                        receipt_id: row_id.clone(),
+                                        superseded_by: "missing".to_string(),
+                                    });
                                 }
                             }
                             ExpectedHead::RowFingerprint { row_id, expected_fingerprint } => {
@@ -63343,6 +64875,24 @@ mod store_migration {
             })
             .await
             .expect("edge count query")
+    }
+
+    async fn alias_count(store: &LadybugStore) -> i64 {
+        store
+            .with_conn(|conn| {
+                let mut rows = conn.query("MATCH (a:LegacyIdAlias) RETURN count(a)")?;
+                Ok(rows
+                    .next()
+                    .map(|row| row.row_result())
+                    .transpose()?
+                    .and_then(|row| match row.first() {
+                        Some(lbug::Value::Int64(n)) => Some(*n),
+                        _ => None,
+                    })
+                    .unwrap_or(-1))
+            })
+            .await
+            .expect("alias count query")
     }
 
     async fn alias_target(store: &LadybugStore, canonical_id: &str) -> Option<String> {
@@ -68569,7 +70119,17 @@ mod store_migration {
         seed(
             &db,
             &memory_ddl("id"),
-            &[&insert_row("src/main.rs", None, r#"{"namespace":"alpha"}"#)],
+            &[
+                &insert_row("src/main.rs", None, r#"{"namespace":"alpha"}"#),
+                // One row per migration branch: an unproven row is quarantined,
+                // and a protected import keeps its NULL namespace and metadata.
+                &insert_row("orphan-legacy", None, "{}"),
+                &insert_row(
+                    "protected-legacy",
+                    None,
+                    r#"{"mesh":{"origin":"foreign"},"kept":"yes"}"#,
+                ),
+            ],
         );
         let store = open(&db);
         assert_eq!(
@@ -68579,6 +70139,9 @@ mod store_migration {
             0
         );
 
+        let epoch_before = store
+            .legacy_alias_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
         store
             .load_legacy_aliases()
             .await
@@ -68590,6 +70153,17 @@ mod store_migration {
             // A publication on this database bumped its alias epoch while this
             // load was in flight, so it refused to publish a map that may be
             // stale. The migration work already ran; reload to publish.
+            //
+            // Assert the cause before retrying: an unloaded cache after a
+            // successful load is only excusable as a publication race, and a
+            // blind retry would hide any other failure behind a second load.
+            assert_ne!(
+                store
+                    .legacy_alias_epoch
+                    .load(std::sync::atomic::Ordering::Acquire),
+                epoch_before,
+                "an unloaded cache after a successful load must be an epoch bump, not an arbitrary failure"
+            );
             store
                 .load_legacy_aliases()
                 .await
@@ -68614,6 +70188,129 @@ mod store_migration {
             Some("src/main.rs"),
             "recovered row must be present in published alias map"
         );
+        assert_eq!(
+            count_memory(
+                &store,
+                &format!(
+                    "m.id = 'orphan-legacy' AND m.namespace = '{}'",
+                    QUARANTINE_NAMESPACE
+                )
+            )
+            .await,
+            1,
+            "an unproven legacy row is quarantined, not left unowned"
+        );
+        assert_eq!(
+            count_memory(&store, "m.id = 'protected-legacy' AND m.namespace IS NULL").await,
+            1,
+            "a protected import is never quarantined or given a namespace"
+        );
+        assert_eq!(
+            alias_target(&store, "protected-legacy").await,
+            None,
+            "a protected row is not aliased without corroboration"
+        );
+    }
+
+    /// F0583 owner decision: one-turn migration is accepted, so the writer
+    /// turn is held through BOTH heavy legs (NULL-namespace recovery and alias
+    /// refresh). Seed many rows so both legs do real work, assert the single
+    /// migration turn and both legs' effects, and record the measured hold of
+    /// that writer turn.
+    #[tokio::test]
+    async fn one_turn_migration_holds_writer_turn_for_both_heavy_legs() {
+        const ROWS: usize = 250;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let statements: Vec<String> = (0..ROWS)
+            .map(|index| {
+                insert_row(
+                    &format!("legacy/file-{index:03}.rs"),
+                    None,
+                    r#"{"namespace":"alpha"}"#,
+                )
+            })
+            .collect();
+        let refs: Vec<&str> = statements.iter().map(String::as_str).collect();
+        seed(&db, &memory_ddl("id"), &refs);
+        let store = open(&db);
+
+        let started = std::time::Instant::now();
+        store
+            .load_legacy_aliases()
+            .await
+            .expect("both migration legs run in one writer turn");
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            store
+                .migration_write_deadline_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "recovery and alias refresh share one migration writer turn"
+        );
+        assert!(
+            store
+                .legacy_aliases_loaded
+                .load(std::sync::atomic::Ordering::Acquire),
+            "alias map is published after the combined migration turn"
+        );
+
+        // Both heavy legs took effect: every row recovered its namespace and
+        // every bare row gained a qualified alias.
+        assert_eq!(
+            count_memory(&store, "m.namespace = 'alpha'").await,
+            ROWS as i64,
+            "namespace recovery leg must recover every seeded legacy row"
+        );
+        assert_eq!(
+            alias_count(&store).await,
+            ROWS as i64,
+            "alias refresh leg must record an alias for every recovered row"
+        );
+        assert_eq!(
+            alias_target(&store, "alpha::legacy/file-000.rs")
+                .await
+                .as_deref(),
+            Some("legacy/file-000.rs")
+        );
+        assert_eq!(
+            alias_target(&store, "alpha::legacy/file-249.rs")
+                .await
+                .as_deref(),
+            Some("legacy/file-249.rs")
+        );
+
+        // Measure the actual writer-turn hold recorded when the single
+        // migration turn released.
+        let holds = store
+            .turn_holder
+            .released_holds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let migration_holds: Vec<std::time::Duration> = holds
+            .iter()
+            .filter(|(what, _)| what == "migrate_legacy_aliases_and_namespaces")
+            .map(|(_, held)| *held)
+            .collect();
+        assert_eq!(
+            migration_holds.len(),
+            1,
+            "the one-turn migration must hold the writer turn exactly once: {holds:?}"
+        );
+        let held = migration_holds[0];
+        assert!(
+            held > std::time::Duration::ZERO,
+            "the measured writer-turn hold must be positive; elapsed={elapsed:?}"
+        );
+        assert!(
+            held <= elapsed,
+            "the turn hold cannot exceed the whole migration call: held={held:?}, elapsed={elapsed:?}"
+        );
+        eprintln!(
+            "F0583 measured one-turn migration writer hold: {held:?} for {ROWS} heavy rows (whole call {elapsed:?})"
+        );
     }
 
     /// Finding 2 (#590): a writer queued behind a held turn must report busy
@@ -68637,9 +70334,19 @@ mod store_migration {
             is_store_busy(&err),
             "expected store-busy error, got: {err:#}"
         );
+        // The wait bound is 250 ms. Assert it actually waited (not an instant
+        // refusal) and stayed near the bound rather than stretching to the
+        // migration budget: a 1 s ceiling leaves scheduling margin without
+        // accepting an 8x drift. The raised-env variant cannot run in-process
+        // because the budget is read once per process; its value is covered by
+        // `write_queue_wait_parses_every_shape`.
         assert!(
-            elapsed < std::time::Duration::from_secs(2),
-            "queue wait must be short, not migration budget; elapsed={elapsed:?}"
+            elapsed >= std::time::Duration::from_millis(200),
+            "the writer must really wait for the held turn; elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "queue wait must be the short bound, not migration budget; elapsed={elapsed:?}"
         );
 
         drop(_held);
@@ -68647,6 +70354,59 @@ mod store_migration {
             .write_with_deadline_migration("after release", |_conn| Ok(()))
             .await
             .expect("migration write should succeed after holder releases");
+    }
+
+    /// F0568 owner decision: the short queue-wait bound is global for every
+    /// admitted write, independent of that write's execution budget. A
+    /// long-budget ordinary write queued behind a held turn reports store-busy
+    /// at the queue-wait bound, not after its 30 s execution budget.
+    #[tokio::test]
+    async fn long_budget_admitted_write_queue_wait_uses_the_global_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("busy.lbug");
+        let store = open(&db);
+        store.init("ns").await.expect("init store");
+
+        let held = store.write_lock.clone().lock_owned().await;
+        let start = std::time::Instant::now();
+        let err = store
+            .write_with_deadline_admitted(
+                "long-budget held write",
+                None,
+                false,
+                std::time::Duration::from_secs(30),
+                std::panic::Location::caller(),
+                |_conn| Ok(()),
+            )
+            .await
+            .expect_err("queued long-budget write must report busy while turn is held");
+        let elapsed = start.elapsed();
+
+        assert!(
+            is_store_busy(&err),
+            "expected store-busy error, got: {err:#}"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(200),
+            "the writer must really wait for the held turn; elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "queue wait must stay near the global 250ms bound, not the 30s execution budget; elapsed={elapsed:?}"
+        );
+
+        drop(held);
+        store
+            .write_with_deadline_admitted(
+                "after release",
+                None,
+                false,
+                std::time::Duration::from_secs(30),
+                std::panic::Location::caller(),
+                |_conn| Ok(()),
+            )
+            .await
+            .expect("long-budget write should succeed after holder releases");
     }
 
     /// Finding 2 (#741 P2): queue wait must not consume the execution budget.
@@ -68660,14 +70420,15 @@ mod store_migration {
 
         let held = store.write_lock.clone().lock_owned().await;
         let releaser = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
             drop(held);
         });
 
-        // Budget is 500ms. Old code anchored deadline before 150ms queue wait,
-        // leaving ~350ms for execution, so a 420ms statement times out.
-        // New code starts execution deadline after acquiring the turn, so the
-        // full 500ms execution budget remains.
+        // Budget is 500ms. Old code anchored the deadline before the 180ms
+        // queue wait, leaving ~320ms for execution, so a 400ms statement times
+        // out. New code starts the execution deadline after acquiring the
+        // turn, so 100ms of the full 500ms budget remains spare. The queue
+        // wait stays well under its own 250ms bound.
         let start = std::time::Instant::now();
         store
             .write_with_deadline_admitted(
@@ -68677,7 +70438,7 @@ mod store_migration {
                 std::time::Duration::from_millis(500),
                 std::panic::Location::caller(),
                 |_conn| {
-                    std::thread::sleep(std::time::Duration::from_millis(420));
+                    std::thread::sleep(std::time::Duration::from_millis(400));
                     Ok(())
                 },
             )
@@ -68687,7 +70448,7 @@ mod store_migration {
         releaser.await.expect("releaser");
 
         assert!(
-            elapsed >= std::time::Duration::from_millis(550),
+            elapsed >= std::time::Duration::from_millis(580),
             "test must actually wait in queue then execute: {elapsed:?}"
         );
     }
@@ -69108,6 +70869,7 @@ mod store_migration {
         vault_payload.metadata = json!({
             "exact_edge_targets": true,
             "vault_source": true,
+            "_ns_trusted_vault_import": true,
             "related_to": ["orphan", "alpha::live-target"],
         });
         // Vault-owned seed: only the trusted importer keeps its stamps

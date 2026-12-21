@@ -800,6 +800,93 @@ test('working-set GC SessionStart UserPromptSubmit and Stop emit native shapes',
   }
 })
 
+test('a Stop with a pending rule advances the turn but preserves the sent marks (F0512)', () => {
+  const root = canonicalTempDir('ns-codex-ws-stop-')
+  try {
+    writeCodexWorkingSetParent(root)
+    const path = join(root, '.NeuroStrata', 'active_session.json')
+    const read = () => JSON.parse(readFileSync(path, 'utf8')).working_set
+    const touch = (id, file) =>
+      runCodexReply(
+        {
+          hook_event_name: 'PostToolUse',
+          session_id: 'ses-codex-gc',
+          tool_name: 'Read',
+          tool_use_id: id,
+          tool_input: { file_path: file },
+          tool_response: 'ok',
+          cwd: root
+        },
+        root
+      ).reply
+    const start = runCodexReply(
+      {
+        hook_event_name: 'SessionStart',
+        session_id: 'ses-codex-gc',
+        cwd: root
+      },
+      root
+    ).reply
+    assert.match(
+      start.hookSpecificOutput.additionalContext,
+      /claim before editing/
+    )
+    touch('t1', 'src/a.ts')
+    const before = read()
+    // A rule lands after the frame was rendered: the Stop frame is stale.
+    const parent = JSON.parse(readFileSync(path, 'utf8'))
+    parent.golden_rules = ['pending stop rule']
+    writeFileSync(path, JSON.stringify(parent))
+    assert.deepEqual(
+      runCodexReply(
+        {
+          hook_event_name: 'Stop',
+          session_id: 'ses-codex-gc',
+          turn_id: 'turn-stop-1',
+          cwd: root
+        },
+        root
+      ).reply,
+      { continue: true }
+    )
+    const stopped = read()
+    // The turn advanced (the boundary ran), but nothing was delivered: the
+    // marks and the byte count must be the ones the next call will compare.
+    assert.ok(stopped.turn_seq > before.turn_seq)
+    assert.equal(stopped.frame_fingerprint, before.frame_fingerprint)
+    assert.equal(
+      stopped.last_injected_fingerprint,
+      before.last_injected_fingerprint
+    )
+    assert.equal(
+      stopped.golden_injected_fingerprint,
+      before.golden_injected_fingerprint
+    )
+    assert.equal(stopped.used_frame_bytes, before.used_frame_bytes)
+    const next = touch('t2', 'src/b.ts')
+    assert.match(
+      next.hookSpecificOutput.additionalContext,
+      /pending stop rule/,
+      'the pending rule is still owed after Stop'
+    )
+    const delivered = read()
+    assert.notEqual(
+      delivered.golden_injected_fingerprint,
+      before.golden_injected_fingerprint
+    )
+    // The delivered rules are marked: a quiet tool call adds no second copy.
+    const quiet = touch('t3', 'src/c.ts')
+    assert.ok(
+      !(quiet.hookSpecificOutput.additionalContext ?? '').includes(
+        'pending stop rule'
+      )
+    )
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('UserPromptSubmit preserves typed edges in the working set', () => {
   const root = canonicalTempDir('ns-codex-ws-edges-')
   try {
@@ -1000,4 +1087,37 @@ test('Codex manifest paths resolve from the repository root', () => {
       `${key} does not resolve from repo root: ${rel} -> ${resolved}`
     )
   }
+})
+
+test('cli-hook truncation cuts on grapheme clusters (F0229)', () => {
+  const src = readFileSync(
+    fileURLToPath(new URL('./cli-hook.mjs', import.meta.url)),
+    'utf8'
+  )
+  const start = src.indexOf('const MAX_HOOK_TOOL_OUTPUT_BYTES')
+  const end = src.indexOf('function textResult')
+  assert.ok(start > 0 && end > start, 'truncateHookOutput block not found')
+  const fn = new Function(
+    src.slice(start, end) + '; return truncateHookOutput;'
+  )()
+  const marker = '\n[truncated by NeuroStrata hook]'
+  const budget = 16384 - Buffer.byteLength(marker)
+  // A family emoji (four code points joined by ZWJ) placed so a code-point
+  // cut would keep only its first member plus the trailing ZWJ is dropped
+  // whole.
+  const family = '👨\u200d👩\u200d👧\u200d👦'
+  const filler = 'a'.repeat(budget - 7)
+  const split = fn(filler + family + 'b'.repeat(100))
+  assert.ok(split.endsWith(marker), 'missing truncation marker')
+  assert.ok(Buffer.byteLength(split) <= 16384, 'byte budget exceeded')
+  const kept = split.slice(0, -marker.length)
+  assert.equal(kept, filler, 'a cut must not split a grapheme cluster')
+  assert.ok(!kept.endsWith('\u200d'), 'trailing ZWJ would join the marker')
+  // A combining mark never survives without its base.
+  const combining = 'e\u0301'.repeat(20)
+  const base = 'a'.repeat(budget - 1)
+  const marked = fn(base + combining)
+  const keptMarks = marked.slice(0, -marker.length)
+  assert.equal(keptMarks, base)
+  assert.ok(!/[\u0300-\u036f]/.test(keptMarks), 'lone combining mark kept')
 })

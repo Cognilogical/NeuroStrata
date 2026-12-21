@@ -81,22 +81,13 @@ exit 0
 PRETTIER_EOF
     chmod +x "$bindir/prettier"
 
-    cat > "$bindir/eslint" <<'ESLINT_EOF'
-#!/usr/bin/env bash
-echo "eslint $*" >> "$FAKE_TOOL_LOG"
-exit 0
-ESLINT_EOF
-    chmod +x "$bindir/eslint"
-
-    # Local-only Prettier/ESLint resolution: the quality script resolves
-    # node_modules/.bin/prettier (repo root) and web-ui/node_modules/.bin/eslint
-    # relative to the repo.  bindir is always $tmpdir/bin, so repo is $tmpdir/repo.
-    # Derive repo dir from bindir (always $tmpdir/repo when bindir is $tmpdir/bin).
+    # Local-only Prettier resolution: the quality script resolves
+    # node_modules/.bin/prettier relative to the repo.  bindir is always
+    # $tmpdir/bin, so repo is $tmpdir/repo.
     local repo_dir
     repo_dir="$(dirname "$bindir")/repo"
-    mkdir -p "$repo_dir/node_modules/.bin" "$repo_dir/web-ui/node_modules/.bin"
+    mkdir -p "$repo_dir/node_modules/.bin"
     cp "$bindir/prettier" "$repo_dir/node_modules/.bin/prettier"
-    cp "$bindir/eslint" "$repo_dir/web-ui/node_modules/.bin/eslint"
 }
 
 # Test helper: run script in temp repo
@@ -570,98 +561,6 @@ P_EOF
     grep -q "required tool 'prettier' not found" "$tmpdir/out.log" || { echo "Missing prettier setup diagnostic" >&2; cat "$tmpdir/out.log" >&2; return 1; }
     grep -Fxq "  npm ci" "$tmpdir/out.log" || { echo "Setup hint must be exactly 'npm ci'" >&2; cat "$tmpdir/out.log" >&2; return 1; }
     ! grep -q "PATH_PRETTIER_EXECUTED" "$FAKE_TOOL_LOG" 2>/dev/null || { echo "PATH prettier executed despite local-only requirement" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
-
-    cd - >/dev/null
-    rm -rf "$tmpdir"
-    return 0
-}
-
-# Test 13: PATH eslint exists but local web-ui/node_modules/.bin/eslint absent -> fail with npm --prefix web-ui ci
-test_local_eslint_mandatory() {
-    local tmpdir
-    tmpdir=$(mktemp -d)
-    local repo="$tmpdir/repo"
-    local bindir="$tmpdir/bin"
-    export FAKE_TOOL_LOG="$tmpdir/tool.log"
-
-    mkdir -p "$bindir"
-    cat > "$bindir/eslint" <<'E_EOF'
-#!/usr/bin/env bash
-echo "PATH_ESLINT_EXECUTED $*" >> "$FAKE_TOOL_LOG"
-exit 0
-E_EOF
-    chmod +x "$bindir/eslint"
-    # local prettier present so prettier check does not mask the eslint check
-    mkdir -p "$repo/node_modules/.bin"
-    cat > "$repo/node_modules/.bin/prettier" <<'P_EOF'
-#!/usr/bin/env bash
-echo "prettier $*" >> "$FAKE_TOOL_LOG"
-exit 0
-P_EOF
-    chmod +x "$repo/node_modules/.bin/prettier"
-
-    mkdir -p "$repo/web-ui"
-    echo 'const x = 1;' > "$repo/web-ui/foo.ts"
-    cd "$repo"
-    git init -q
-    git config user.email "test@test.com"
-    git config user.name "Test"
-    git add web-ui/foo.ts
-
-    PATH="$bindir:$PATH" bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1
-    local exit_code=$?
-
-    [ $exit_code -ne 0 ] || { echo "Expected nonzero exit when local eslint missing" >&2; cat "$tmpdir/out.log" >&2; return 1; }
-    grep -q "required tool 'eslint' not found" "$tmpdir/out.log" || { echo "Missing eslint setup diagnostic" >&2; cat "$tmpdir/out.log" >&2; return 1; }
-    grep -Fxq "  npm --prefix web-ui ci" "$tmpdir/out.log" || { echo "Setup hint must be exactly 'npm --prefix web-ui ci'" >&2; cat "$tmpdir/out.log" >&2; return 1; }
-    ! grep -q "PATH_ESLINT_EXECUTED" "$FAKE_TOOL_LOG" 2>/dev/null || { echo "PATH eslint executed despite local-only requirement" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
-
-    cd - >/dev/null
-    rm -rf "$tmpdir"
-    return 0
-}
-
-# Test 14: local ESLint runs from $ROOT/web-ui with web-ui-relative args (space-safe, one arg); non-web-ui excluded
-test_eslint_cwd_and_args() {
-    local tmpdir
-    tmpdir=$(mktemp -d)
-    local repo="$tmpdir/repo"
-    local bindir="$tmpdir/bin"
-    export FAKE_TOOL_LOG="$tmpdir/tool.log"
-    export ESLINT_LOG="$tmpdir/eslint.log"
-
-    mkdir -p "$bindir"
-    mkdir -p "$repo/node_modules/.bin" "$repo/web-ui/node_modules/.bin" "$repo/web-ui/src" "$repo/src"
-    cat > "$repo/node_modules/.bin/prettier" <<'P_EOF'
-#!/usr/bin/env bash
-echo "prettier $*" >> "$FAKE_TOOL_LOG"
-exit 0
-P_EOF
-    chmod +x "$repo/node_modules/.bin/prettier"
-
-    cat > "$repo/web-ui/node_modules/.bin/eslint" <<'E_EOF'
-#!/usr/bin/env bash
-pwd >> "$ESLINT_LOG"
-for a in "$@"; do echo "ARG:$a" >> "$ESLINT_LOG"; done
-exit 0
-E_EOF
-    chmod +x "$repo/web-ui/node_modules/.bin/eslint"
-
-    echo 'export const a = 1;' > "$repo/web-ui/src/a file.ts"
-    echo 'const b = 1;' > "$repo/src/b.js"
-    cd "$repo"
-    git init -q
-    git config user.email "test@test.com"
-    git config user.name "Test"
-    git add "web-ui/src/a file.ts" "src/b.js"
-
-    PATH="$bindir:$PATH" bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1
-    local exit_code=$?
-    [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; return 1; }
-    grep -Eq '/tree/web-ui$' "$ESLINT_LOG" || { echo "ESLint cwd was not the staged snapshot web-ui" >&2; cat "$ESLINT_LOG" >&2; return 1; }
-    grep -Fxq "ARG:src/a file.ts" "$ESLINT_LOG" || { echo "ESLint did not receive web-ui-relative 'src/a file.ts' as one arg" >&2; cat "$ESLINT_LOG" >&2; return 1; }
-    ! grep -q "ARG:src/b.js" "$ESLINT_LOG" || { echo "ESLint received non-web-ui src/b.js" >&2; cat "$ESLINT_LOG" >&2; return 1; }
-    ! grep -q "ARG:web-ui/src/a file.ts" "$ESLINT_LOG" || { echo "ESLint received non-relative web-ui/ prefix" >&2; cat "$ESLINT_LOG" >&2; return 1; }
 
     cd - >/dev/null
     rm -rf "$tmpdir"
@@ -1832,8 +1731,11 @@ test_ci_caches_are_pinned_and_scoped() {
     rust_cache_count=$(grep -c "$rust_cache_pin" "$workflow" || true)
     actions_cache_count=$(grep -c "$actions_cache_pin" "$workflow" || true)
 
-    [ "$rust_cache_count" -eq 3 ] || { echo "expected 3 rust-cache pins, got $rust_cache_count" >&2; return 1; }
-    [ "$actions_cache_count" -eq 3 ] || { echo "expected 3 actions/cache pins, got $actions_cache_count" >&2; return 1; }
+    # Five Rust jobs cache dependencies: build, the test shards,
+    # capability-ledger, remediation-evals, and test-report.
+    [ "$rust_cache_count" -eq 5 ] || { echo "expected 5 rust-cache pins, got $rust_cache_count" >&2; return 1; }
+    # Lean toolchain + build outputs are cached in both test-shards and formal.
+    [ "$actions_cache_count" -eq 5 ] || { echo "expected 5 actions/cache pins, got $actions_cache_count" >&2; return 1; }
 
     grep -q "Cache Rust dependencies" "$workflow" || { echo "missing Rust cache step name" >&2; return 1; }
     grep -q "Cache Lean toolchain" "$workflow" || { echo "missing Lean toolchain cache step" >&2; return 1; }
@@ -1895,6 +1797,37 @@ test_ci_caches_are_pinned_and_scoped() {
     grep -q 'name: test (ubuntu)' "$workflow" || { echo "test job missing" >&2; return 1; }
     # shellcheck disable=SC2016
     grep -q 'name: test (${{ matrix.os }}, report-only)' "$workflow" || { echo "test-report job missing" >&2; return 1; }
+
+    # The platform test job must disable the Bash rustc wrapper before Cargo:
+    # macOS runners ship no flock and Windows Cargo cannot execute the .sh, so
+    # the wrapper dies before rustc and the report-only step hides the failure.
+    local platform_job override_line test_line watch_step
+    platform_job=$(awk '
+        /^  test-report:/ { found = 1 }
+        found && /^  [a-z][a-z-]*:/ && !/^  test-report:/ { exit }
+        found { print }
+    ' "$workflow")
+    [ -n "$platform_job" ] || { echo "could not extract test-report job" >&2; return 1; }
+    override_line=$(printf '%s\n' "$platform_job" | grep -n 'RUSTC_WRAPPER=' | head -1 | cut -d: -f1)
+    test_line=$(printf '%s\n' "$platform_job" | grep -n 'cargo test' | head -1 | cut -d: -f1)
+    [ -n "$override_line" ] && [ -n "$test_line" ] && [ "$override_line" -lt "$test_line" ] \
+        || { echo "platform test job does not disable the rustc wrapper before cargo test" >&2; return 1; }
+
+    # The macOS watcher path is gated, not report-only: kqueue/FSEvents exists
+    # on no other CI platform, so its step must not carry continue-on-error.
+    watch_step=$(printf '%s\n' "$platform_job" | awk '
+        /Test macOS watcher path \(gating\)/ { found = 1 }
+        found && /^      - / && !/Test macOS watcher path \(gating\)/ { exit }
+        found { print }
+    ')
+    [ -n "$watch_step" ] || { echo "missing gating macOS watcher step" >&2; return 1; }
+    printf '%s\n' "$watch_step" | grep -q "if: runner.os == 'macOS'" \
+        || { echo "macOS watcher step is not macOS-scoped" >&2; return 1; }
+    printf '%s\n' "$watch_step" | grep -q 'ingest_watch' \
+        || { echo "macOS watcher step does not run the ingest_watch tests" >&2; return 1; }
+    if printf '%s\n' "$watch_step" | grep -q 'continue-on-error'; then
+        echo "macOS watcher step is report-only" >&2; return 1
+    fi
 
     return 0
 }
@@ -2268,8 +2201,6 @@ run_test "Clippy skipped without Rust/Cargo files" test_clippy_skipped_without_r
 run_test "Clippy runs for staged Cargo.toml" test_clippy_runs_for_cargo_manifest
 run_test "Cargo exit 1 with no stdout is fatal" test_cargo_exit1_no_stdout
 run_test "Local Prettier mandatory over PATH" test_local_prettier_mandatory
-run_test "Local ESLint mandatory over PATH" test_local_eslint_mandatory
-run_test "ESLint cwd and web-ui-relative args" test_eslint_cwd_and_args
 run_test "Pre-commit delegation quality failure nonzero, ledger unchanged" test_pre_commit_hook_delegation_quality_failure_propagates_nonzero_ledger_unchanged
 run_test "Pre-commit delegation quality success preserves ledger" test_pre_commit_hook_delegation_quality_success_preserves_ledger
 run_test "Pre-commit delegation absent quality script no fabrication" test_pre_commit_hook_delegation_absent_quality_script

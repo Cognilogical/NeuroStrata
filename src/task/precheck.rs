@@ -25,6 +25,11 @@ pub struct PrecheckSummary {
 /// targets in place, then re-classify and enforce the gate (orphaned targets
 /// warn and pass; resolvable declared targets block).
 ///
+/// This pass writes. `task_complete` runs it at commit time, under the claim
+/// lock, after authorization was revalidated; the early precheck uses
+/// [`precheck_namespace_without_writes`] instead, so a completion that
+/// authorization will refuse cannot rewrite stored declarations.
+///
 /// Scope note (P3-5): this pass is namespace-wide and runs before the
 /// completion batch exists. The commit-time recheck in
 /// `task_complete` (`src/task/mod.rs`) is deliberately narrower - only the
@@ -42,6 +47,22 @@ pub async fn normalize_and_precheck_namespace(
     .inspect_err(|e| {
         tracing::warn!("precheck normalize_namespace_targets failed for '{namespace}': {e}");
     })?;
+    precheck_namespace_without_writes(store, namespace).await
+}
+
+/// Read-only leg of the AC4 precheck: classify the namespace exactly as a
+/// normalization pass would leave it, but write nothing.
+///
+/// Declared targets are normalized on the bracketed in-memory snapshot (the
+/// same rewrite `post_ingest_normalize::normalize_namespace_targets` persists)
+/// before classification, so a resolvable target passes or blocks identically
+/// to the mutating pass. No row is written, which keeps the precheck outside
+/// the claim lock from changing the store before the authoritative holder
+/// check (#891 P2 / S-3).
+pub async fn precheck_namespace_without_writes(
+    store: &dyn crate::traits::VectorStore,
+    namespace: &str,
+) -> Result<PrecheckSummary, String> {
     // The AC4 gate must not guess: classifying without the live generation set
     // would let a superseded declaration rebind onto another source's row, so a
     // failed read blocks instead of falling back (#632). Bracket list() with a
@@ -70,7 +91,7 @@ pub async fn normalize_and_precheck_namespace(
         crate::diagnostic::bracket::BracketFailure::Snapshot { error, .. }
         | crate::diagnostic::bracket::BracketFailure::RowRead { error, .. } => error,
     })?;
-    let memories = bracketed.rows;
+    let mut memories = bracketed.rows;
     let pinned_sources = bracketed.pinned.len();
     let pinned_fingerprint = {
         use std::hash::{Hash, Hasher};
@@ -78,12 +99,28 @@ pub async fn normalize_and_precheck_namespace(
         bracketed.pinned.hash(&mut hasher);
         hasher.finish()
     };
-    let active_generations = bracketed.active_generations;
+
+    // Apply the rewrite in memory: identical skips and KnownIds view to the
+    // persisted pass, so classification sees what normalization would store.
+    let ids: Vec<String> = memories.iter().map(|m| m.id.clone()).collect();
+    let known = crate::store::ladybug::KnownIds::new(ids.iter().map(String::as_str));
+    for mem in &mut memories {
+        if mem.payload.user_id == "auto-ingestor"
+            || mem.id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
+        {
+            continue;
+        }
+        crate::events::subscribers::post_ingest_normalize::normalize_payload_metadata(
+            &known,
+            namespace,
+            &mut mem.payload.metadata,
+        );
+    }
 
     let summary = crate::diagnostic::classify::classify_namespace_targets(
         namespace,
         &memories,
-        &active_generations,
+        &bracketed.active_generations,
     );
     match crate::diagnostic::classify::classify_unmatched(
         summary.materialized,
@@ -449,5 +486,62 @@ mod tests {
             first.pinned_fingerprint, second.pinned_fingerprint,
             "a same-count source change must still change the fingerprint"
         );
+    }
+
+    /// F0561: the summary carries both the resolved target a normalization
+    /// pass would write and the raw target as stored. The gate refuses while a
+    /// declared target exists, so the blocking error is where the precheck can
+    /// observe the classification; the Ok path always has both lists empty.
+    #[tokio::test]
+    async fn precheck_blocks_a_raw_target_that_resolves_to_a_materialized_id() {
+        let mock = crate::guard::testkit::MockStore::new();
+        for (id, metadata) in [
+            ("ns::3::src/x.rs", serde_json::json!({})),
+            ("rule-1", serde_json::json!({ "governs": ["src/x.rs"] })),
+        ] {
+            crate::traits::VectorStore::upsert(
+                &mock,
+                "ns",
+                id,
+                vec![0.0; 4],
+                crate::traits::MemoryPayload {
+                    content: String::new(),
+                    user_id: "auto-ingestor".into(),
+                    memory_type: "file".into(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let snapshot = vec![("src".to_string(), 3_u64, 1_u64)];
+        mock.set_active_generation_snapshot_seq(vec![snapshot.clone(), snapshot]);
+        let store: &dyn crate::traits::VectorStore = &mock;
+        let error = normalize_and_precheck_namespace(store, "ns")
+            .await
+            .expect_err("a resolvable but not materialized target is fixable and blocks");
+        assert!(
+            error.contains("AC4 blocked: 1 resolvable targets dirty"),
+            "the raw target classified as one declared target: {error}"
+        );
+    }
+
+    /// The fingerprint census test above counts; this one pins the summary
+    /// fields a caller consumes: with no declared targets both lists are
+    /// empty, so a later change that starts leaking raw spellings into the
+    /// Ok path is caught.
+    #[tokio::test]
+    async fn precheck_ok_summary_carries_no_declared_or_raw_targets() {
+        let mock = crate::guard::testkit::MockStore::new();
+        mock.set_active_generation_snapshot_seq(vec![Vec::new(), Vec::new()]);
+        let store: &dyn crate::traits::VectorStore = &mock;
+        let summary = normalize_and_precheck_namespace(store, "ns")
+            .await
+            .expect("an empty snapshot is an answer");
+        assert!(summary.declared_targets.is_empty());
+        assert!(summary.raw_declared_targets.is_empty());
     }
 }
