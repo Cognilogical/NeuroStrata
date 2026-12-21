@@ -511,6 +511,7 @@ def _parse_items(
     items: list[dict],
     seen: dict[str, tuple[str, int]],
     context: tuple[Token, ...],
+    declared_contexts: dict[tuple[str, ...], tuple[Token, ...]] | None = None,
 ) -> None:
     module_prefix = "::".join(module)
     i = start
@@ -803,10 +804,17 @@ def _parse_items(
             item_tokens.append(tokens[i])
             i += 1
             if i < end and tokens[i].text == ";":
+                if declared_contexts is not None:
+                    declared_contexts[tuple(module + [name])] = (
+                        context + tuple(prefix) + tuple(head)
+                    )
                 record("mod", name, item_tokens, name_idx)
                 i += 1
                 continue
             if i < end and tokens[i].text == "{":
+                child_context = context + tuple(prefix) + tuple(head)
+                if declared_contexts is not None:
+                    declared_contexts[tuple(module + [name])] = child_context
                 record("mod", name, item_tokens, name_idx)
                 close = match_delim(tokens, i)
                 _parse_items(
@@ -817,7 +825,8 @@ def _parse_items(
                     file_rel,
                     items,
                     seen,
-                    context,
+                    child_context,
+                    declared_contexts,
                 )
                 i = close
                 continue
@@ -977,6 +986,8 @@ def scan_root(root_arg: str) -> list[dict]:
     files = sorted(set(files))
     items: list[dict] = []
     seen: dict[str, tuple[str, int]] = {}
+    declared_contexts: dict[tuple[str, ...], tuple[Token, ...]] = {}
+    file_entries: list[tuple[int, str, list[Token], list[str]]] = []
     for path in files:
         try:
             text = path.read_text(encoding="utf-8")
@@ -987,7 +998,21 @@ def scan_root(root_arg: str) -> list[dict]:
         tokens = tokenize(text)
         rel = path.relative_to(root).as_posix()
         module = module_path_for_file(root, path)
-        _parse_items(tokens, 0, len(tokens), module, rel, items, seen, ())
+        file_entries.append((len(module), rel, tokens, module))
+    file_entries.sort(key=lambda entry: (entry[0], entry[1]))
+    for _, rel, tokens, module in file_entries:
+        context = declared_contexts.get(tuple(module), ())
+        _parse_items(
+            tokens,
+            0,
+            len(tokens),
+            module,
+            rel,
+            items,
+            seen,
+            context,
+            declared_contexts,
+        )
     _finalize_macro_calls(items, seen)
     if not items:
         raise VerifierError(f"empty inventory: no items found in {main_file}")
@@ -1012,6 +1037,10 @@ def load_base_manifest(path_arg: str) -> list[dict]:
         raise VerifierError(f"missing base manifest: {path}")
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
+    except UnicodeDecodeError as exc:
+        raise VerifierError(
+            f"malformed manifest JSON in {path}: invalid UTF-8: {exc}"
+        ) from exc
     except json.JSONDecodeError as exc:
         raise VerifierError(f"malformed manifest JSON in {path}: {exc}") from exc
     except OSError as exc:
@@ -1061,6 +1090,10 @@ def load_move_map(path_arg: str | None) -> dict[str, str]:
         raise VerifierError(f"missing move-map: {path}")
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
+    except UnicodeDecodeError as exc:
+        raise VerifierError(
+            f"malformed move-map JSON in {path}: invalid UTF-8: {exc}"
+        ) from exc
     except json.JSONDecodeError as exc:
         raise VerifierError(f"malformed move-map JSON in {path}: {exc}") from exc
     except OSError as exc:
@@ -1108,6 +1141,10 @@ def load_approved_delta(path_arg: str) -> dict:
         )
     except VerifierError as exc:
         raise VerifierError(f"malformed approved-delta JSON in {path}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise VerifierError(
+            f"malformed approved-delta JSON in {path}: invalid UTF-8: {exc}"
+        ) from exc
     except json.JSONDecodeError as exc:
         raise VerifierError(f"malformed approved-delta JSON in {path}: {exc}") from exc
     except OSError as exc:
@@ -1131,8 +1168,10 @@ def load_approved_delta(path_arg: str) -> dict:
         raise VerifierError(
             f"malformed approved-delta: missing fields {sorted(missing)}"
         )
-    if isinstance(doc["schema_version"], bool) or doc["schema_version"] != 1:
-        raise VerifierError("malformed approved-delta: schema_version must be 1")
+    if type(doc["schema_version"]) is not int or doc["schema_version"] != 1:
+        raise VerifierError(
+            "malformed approved-delta: schema_version must be exactly integer 1"
+        )
     if "issue" in doc and (
         isinstance(doc["issue"], bool)
         or not isinstance(doc["issue"], int)
@@ -1423,6 +1462,10 @@ def load_layout_config(path_arg: str | None) -> dict:
         raise VerifierError(f"missing layout config: {path}")
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
+    except UnicodeDecodeError as exc:
+        raise VerifierError(
+            f"malformed layout config JSON in {path}: invalid UTF-8: {exc}"
+        ) from exc
     except json.JSONDecodeError as exc:
         raise VerifierError(
             f"malformed layout config JSON in {path}: {exc}"

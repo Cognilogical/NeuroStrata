@@ -83,6 +83,7 @@
     "baseline_inventory": "mkdir -p \"$TMPDIR/ladybug-module-split-base-45b91cbd\" && git archive 45b91cbd16069b11cb723de87dffb5e02c0c6165 | tar -x -C \"$TMPDIR/ladybug-module-split-base-45b91cbd\" && python3 scripts/verify-store-split.py inventory --root \"$TMPDIR/ladybug-module-split-base-45b91cbd\" --out \"$TMPDIR/ladybug-module-split-baseline-inventory.json\"",
     "current_inventory": "python3 scripts/verify-store-split.py inventory --root . --out \"$TMPDIR/ladybug-module-split-current-inventory.json\"",
     "verify": "python3 scripts/verify-store-split.py verify --base \"$TMPDIR/ladybug-module-split-baseline-inventory.json\" --root .",
+    "verify_m0_guard_delta": "python3 scripts/verify-store-split.py verify --base \"$TMPDIR/ladybug-module-split-baseline-inventory.json\" --approved-delta docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json --root .",
     "layout": "python3 scripts/verify-store-split.py layout --root . --enforce",
     "format": ["cargo fmt --all", "git diff --exit-code"],
     "nextest_shard_template": "cargo nextest run --locked --bin neurostrata-mcp --partition hash:<index>/<total>",

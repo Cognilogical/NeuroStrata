@@ -26,6 +26,11 @@ M0_GUARD_DELTA_ARTIFACT = (
     / "docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json"
 )
 BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
+EXPECTED_M0_GUARD_DELTA_ADDITIONS = 29
+EXPECTED_M0_GUARD_DELTA_CHANGES = 2
+EXPECTED_M0_GUARD_DELTA_SHA256 = (
+    "0f4ba7d2e03758759e5bec5d1b92ede71a60b2ced8c6c539c0aa8dc801ad4eaa"
+)
 AUTHORITATIVE_TEST_LIST_COMMAND = (
     "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list"
 )
@@ -185,6 +190,13 @@ EXPECTED_EVAL_CONTRACT = {
         "verify": (
             "python3 scripts/verify-store-split.py verify "
             '--base "$TMPDIR/ladybug-module-split-baseline-inventory.json" '
+            "--root ."
+        ),
+        "verify_m0_guard_delta": (
+            "python3 scripts/verify-store-split.py verify "
+            '--base "$TMPDIR/ladybug-module-split-baseline-inventory.json" '
+            "--approved-delta "
+            "docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json "
             "--root ."
         ),
         "layout": (
@@ -515,6 +527,11 @@ fn second<'a>(x: &'a str) -> &'a str { x }
         bad.write_text("{not json", encoding="utf-8")
         result = verify(bad, self.root)
         self.assertNotEqual(result.returncode, 0)
+        bad.write_bytes(b"\xff\xfe")
+        result = verify(bad, self.root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(result.stderr.startswith("error:"), result.stderr)
+        self.assertNotIn("traceback", result.stderr.lower())
         result = verify(self.root / "missing.json", self.root)
         self.assertNotEqual(result.returncode, 0)
         result = inventory(self.root / "missing-root", self.root / "out.json")
@@ -700,6 +717,140 @@ fn works() {
         result = verify(base, self.root)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "")
+
+    def test_inline_module_descendant_cannot_escape_ancestor_metadata(self) -> None:
+        base_source = """/// Module docs.
+#[cfg(test)]
+pub(crate) mod tests {
+    fn works() {
+        1
+    }
+}
+"""
+        write(self.root, "src/store/ladybug.rs", base_source)
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        expected_hashes = item_hashes(base)
+        self.assertEqual(
+            set(expected_hashes),
+            {"mod:store::ladybug::tests", "fn:store::ladybug::tests::works"},
+        )
+
+        candidates = [
+            (
+                "inline-empty-plus-root-fn",
+                """/// Module docs.
+#[cfg(test)]
+pub(crate) mod tests {}
+
+fn works() {
+    1
+}
+""",
+                None,
+            ),
+            (
+                "external-empty-plus-root-fn",
+                """/// Module docs.
+#[cfg(test)]
+pub(crate) mod tests;
+
+fn works() {
+    1
+}
+""",
+                "",
+            ),
+            (
+                "inline-empty-plus-unattributed-module-fn",
+                """/// Module docs.
+#[cfg(test)]
+pub(crate) mod tests {}
+
+mod other {
+    fn works() {
+        1
+    }
+}
+""",
+                None,
+            ),
+        ]
+        for label, root_source, child_source in candidates:
+            with self.subTest(candidate=label):
+                write(self.root, "src/store/ladybug.rs", root_source)
+                child_path = self.root / "src/store/ladybug/tests.rs"
+                if child_source is None:
+                    if child_path.exists():
+                        child_path.unlink()
+                else:
+                    write(self.root, "src/store/ladybug/tests.rs", child_source)
+                other_path = self.root / "src/store/ladybug/other.rs"
+                if other_path.exists():
+                    other_path.unlink()
+                result = verify(base, self.root)
+                self.assertNotEqual(result.returncode, 0)
+                combined = (result.stdout + result.stderr).lower()
+                self.assertIn("missing", combined)
+                self.assertIn("unexpected", combined)
+
+    def test_external_module_declaration_metadata_changes_detected(self) -> None:
+        base_root_source = """/// Module docs.
+#[cfg(test)]
+pub(crate) mod tests;
+"""
+        child_source = """fn works() {
+    1
+}
+"""
+        write(self.root, "src/store/ladybug.rs", base_root_source)
+        write(self.root, "src/store/ladybug/tests.rs", child_source)
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+
+        root_variants = [
+            base_root_source.replace("#[cfg(test)]\n", ""),
+            base_root_source.replace(
+                "#[cfg(test)]", '#[cfg(any(test, feature = "extra"))]'
+            ),
+            base_root_source.replace("/// Module docs.\n", ""),
+            base_root_source.replace("pub(crate) mod tests", "mod tests"),
+            base_root_source.replace(
+                "#[cfg(test)]\n", "#[cfg(test)]\n#[allow(dead_code)]\n"
+            ),
+        ]
+        for variant in root_variants:
+            with self.subTest(variant=variant):
+                write(self.root, "src/store/ladybug.rs", variant)
+                write(self.root, "src/store/ladybug/tests.rs", child_source)
+                result = verify(base, self.root)
+                self.assertNotEqual(result.returncode, 0)
+                combined = (result.stdout + result.stderr).lower()
+                self.assertIn("changed", combined)
+
+        write(self.root, "src/store/ladybug.rs", base_root_source)
+        write(
+            self.root,
+            "src/store/ladybug/tests.rs",
+            child_source.replace("    1", "    2"),
+        )
+        result = verify(base, self.root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("changed", (result.stdout + result.stderr).lower())
+
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            base_root_source.replace("pub(crate) mod tests", "mod tests"),
+        )
+        write(
+            self.root,
+            "src/store/ladybug/tests.rs",
+            child_source,
+        )
+        result = verify(base, self.root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("changed", (result.stdout + result.stderr).lower())
 
     def test_inline_zero_descendant_module_extraction_and_metadata_mutation(self) -> None:
         inline_source = """/// Empty module docs.
@@ -1225,6 +1376,24 @@ pub(crate) type Alias<T> = Vec<T>;
                 {"schema_version": 1, "changes": [change_b]},
                 "malformed approved-delta",
             ),
+            (
+                "schema-version-float",
+                {
+                    "schema_version": 1.0,
+                    "additions": [addition_c],
+                    "changes": [change_b],
+                },
+                "schema_version",
+            ),
+            (
+                "schema-version-bool",
+                {
+                    "schema_version": True,
+                    "additions": [addition_c],
+                    "changes": [change_b],
+                },
+                "schema_version",
+            ),
         ]
         for label, doc, expected in cases:
             with self.subTest(case=label):
@@ -1284,6 +1453,11 @@ pub(crate) type Alias<T> = Vec<T>;
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("error:", result.stderr)
         self.assertNotIn("traceback", result.stderr.lower())
+        delta.write_bytes(b"\xff\xfe")
+        result = verify(base, self.root, "--approved-delta", str(delta))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(result.stderr.startswith("error:"), result.stderr)
+        self.assertNotIn("traceback", result.stderr.lower())
         result = verify(
             base, self.root, "--approved-delta", str(self.root / "missing-delta.json")
         )
@@ -1301,6 +1475,15 @@ pub(crate) type Alias<T> = Vec<T>;
         self.assertIsInstance(delta["changes"], list)
         self.assertTrue(delta["additions"])
         self.assertTrue(delta["changes"])
+        self.assertEqual(
+            len(delta["additions"]), EXPECTED_M0_GUARD_DELTA_ADDITIONS
+        )
+        self.assertEqual(len(delta["changes"]), EXPECTED_M0_GUARD_DELTA_CHANGES)
+        if EXPECTED_M0_GUARD_DELTA_SHA256 is not None:
+            self.assertEqual(
+                hashlib.sha256(delta_path.read_bytes()).hexdigest(),
+                EXPECTED_M0_GUARD_DELTA_SHA256,
+            )
         self.assertEqual(
             set(delta) - {"issue", "milestone", "base_commit", "description"},
             {"schema_version", "additions", "changes"},
@@ -1753,6 +1936,13 @@ class LayoutGuardTests(unittest.TestCase):
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(result.stdout, "")
 
+        cfg.write_bytes(b"\xff\xfe")
+        result = run_layout(self.root, "--config", str(cfg), "--enforce")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(result.stderr.startswith("error:"), result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_layout_orphan_file_and_nested_rust_2018_resolution(self) -> None:
         write(
             self.root,
@@ -2061,6 +2251,12 @@ class EvalContractArtifactTests(unittest.TestCase):
         self.assertNotEqual(baseline_out.group(1), current_out.group(1))
         self.assertIn("--root .", commands["current_inventory"])
         self.assertIn("--root .", commands["verify"])
+        m0_verify = commands["verify_m0_guard_delta"]
+        self.assertIn("verify-store-split.py verify", m0_verify)
+        self.assertIn(f'--base "{baseline_out.group(1)}"', m0_verify)
+        self.assertIn("--approved-delta", m0_verify)
+        self.assertIn(contract["m0_guard_delta"], m0_verify)
+        self.assertIn("--root .", m0_verify)
 
 
 class BaselineArtifactTests(unittest.TestCase):
