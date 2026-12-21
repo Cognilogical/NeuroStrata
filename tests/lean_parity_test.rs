@@ -1620,6 +1620,106 @@ fn ci_kani_wrapper_dispatches_standalone_file_to_driver() {
     );
 }
 
+/// F0125 (#746): the TASK_CLAIM section is a census, not a sample. Every
+/// decision the kernel can return has a witness row, and the rows produce
+/// nothing the census does not list -- so a new branch cannot ship with no
+/// parity row, and a census entry cannot outlive its branch.
+#[test]
+fn every_claim_decision_has_a_parity_row() {
+    use formal_kernel::KernelClaimDecision as D;
+    use formal_kernel::KernelClaimState as S;
+    use formal_kernel::KernelHolderRelation as R;
+    use formal_kernel::KernelTaskStatus as T;
+
+    type Input = (T, R, S, bool, bool, bool);
+    let census: &[(D, Input)] = &[
+        (
+            D::IdempotentSameSession,
+            (T::InProgress, R::Caller, S::Live, false, false, false),
+        ),
+        (
+            D::RefuseLiveHolder,
+            (T::InProgress, R::Other, S::Live, false, false, false),
+        ),
+        (
+            D::TakeoverStaleHolder,
+            (T::InProgress, R::Other, S::Stale, false, false, false),
+        ),
+        (
+            D::ClaimFromOpen,
+            (T::Open, R::Unheld, S::Stale, false, false, false),
+        ),
+        (
+            D::DelegateToFsm,
+            (T::Blocked, R::Unheld, S::Stale, false, false, false),
+        ),
+        (
+            D::ReviveOwnEnded,
+            (
+                T::InProgress,
+                R::Caller,
+                S::EndedByHolderSession,
+                false,
+                false,
+                false,
+            ),
+        ),
+        (
+            D::ExplicitTakeover,
+            (T::InProgress, R::Other, S::Live, true, true, true),
+        ),
+        (
+            D::RefuseTakeoverWithoutReason,
+            (T::InProgress, R::Other, S::Live, true, false, true),
+        ),
+        (
+            D::RefuseTakeoverHolderChanged,
+            (T::InProgress, R::Other, S::Live, true, true, false),
+        ),
+    ];
+
+    let mut produced = std::collections::HashSet::new();
+    for &status in TASK_STATUSES.iter() {
+        for relation in [R::Unheld, R::Caller, R::Other] {
+            for state in [S::Live, S::EndedByHolderSession, S::EndedOther, S::Stale] {
+                for takeover in [false, true] {
+                    for has_reason in [false, true] {
+                        for names_holder in [false, true] {
+                            produced.insert(claim_decision_tag(evaluate_claim_decision(
+                                status,
+                                relation,
+                                state,
+                                takeover,
+                                has_reason,
+                                names_holder,
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let census_tags: std::collections::HashSet<&str> =
+        census.iter().map(|(d, _)| claim_decision_tag(*d)).collect();
+    assert_eq!(
+        census_tags, produced,
+        "the census and the parity rows must name the same decisions"
+    );
+    for &(decision, (status, relation, state, takeover, has_reason, names_holder)) in census {
+        assert_eq!(
+            evaluate_claim_decision(status, relation, state, takeover, has_reason, names_holder),
+            decision,
+            "witness for {}",
+            claim_decision_tag(decision)
+        );
+    }
+    let rows = generate_rust_truth_table()
+        .iter()
+        .filter(|l| l.starts_with("TASK_CLAIM|"))
+        .count();
+    assert_eq!(rows, TASK_STATUSES.len() * 3 * 4 * 2 * 2 * 2);
+}
+
 /// Live parity: the Rust kernel's exhaustive truth table must equal the Lean
 /// generated executable's stdout line-for-line.
 #[test]
@@ -2631,4 +2731,279 @@ fn exhaustive_three_node_dag_and_monotonicity_properties() {
             }
         }
     }
+}
+
+/// One row of the canonical OWL 2 RL rule table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Owl2RlRuleRow {
+    tag: u8,
+    variant: String,
+    name: String,
+    min_premises: u8,
+}
+
+fn canonical_owl2rl_rule_rows() -> Vec<Owl2RlRuleRow> {
+    let root = repo_root();
+    let src = std::fs::read_to_string(root.join("src/schemas/owl2rl-rules.v1.json"))
+        .expect("read canonical owl2rl rule table");
+    let json: serde_json::Value = serde_json::from_str(&src).expect("parse owl2rl rule table");
+    json["rules"]
+        .as_array()
+        .expect("rules array")
+        .iter()
+        .map(|r| Owl2RlRuleRow {
+            tag: r["tag"].as_u64().expect("tag") as u8,
+            variant: r["variant"].as_str().expect("variant").to_string(),
+            name: r["name"].as_str().expect("name").to_string(),
+            min_premises: r["minPremises"].as_u64().expect("minPremises") as u8,
+        })
+        .collect()
+}
+
+fn rule_rows_mismatch(
+    label: &str,
+    expected: &[Owl2RlRuleRow],
+    actual: &[Owl2RlRuleRow],
+) -> Option<String> {
+    if expected.len() != actual.len() {
+        return Some(format!(
+            "{label}: rule count mismatch: expected {}, got {}",
+            expected.len(),
+            actual.len()
+        ));
+    }
+    for (i, (e, a)) in expected.iter().zip(actual.iter()).enumerate() {
+        if e != a {
+            return Some(format!(
+                "{label}: rule row {i} drifted: expected {e:?}, got {a:?}"
+            ));
+        }
+    }
+    None
+}
+
+fn assert_rule_rows_equal(label: &str, expected: &[Owl2RlRuleRow], actual: &[Owl2RlRuleRow]) {
+    if let Some(err) = rule_rows_mismatch(label, expected, actual) {
+        panic!("{err}");
+    }
+}
+
+fn parse_lean_rule_rows(lean: &str) -> Vec<Owl2RlRuleRow> {
+    let begin = lean
+        .lines()
+        .position(|l| l.trim() == "-- BEGIN GENERATED OWL2RL RULE TABLE")
+        .expect("generated Lean block start marker");
+    let end = lean
+        .lines()
+        .position(|l| l.trim() == "-- END GENERATED OWL2RL RULE TABLE")
+        .expect("generated Lean block end marker");
+    let lines: Vec<&str> = lean.lines().collect();
+    assert!(begin < end, "Lean generated markers out of order");
+    let block = &lines[begin + 1..end];
+
+    let mut variants: Vec<String> = Vec::new();
+    let mut in_inductive = false;
+    for line in block {
+        let t = line.trim();
+        if t.starts_with("inductive Owl2RlRuleId") {
+            in_inductive = true;
+            continue;
+        }
+        if in_inductive {
+            if t.starts_with("deriving ") {
+                in_inductive = false;
+                continue;
+            }
+            if let Some(v) = t.strip_prefix("| ") {
+                variants.push(v.trim().to_string());
+            }
+        }
+    }
+
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut in_as_str = false;
+    for line in block {
+        let t = line.trim();
+        if t.starts_with("def Owl2RlRuleId.asStr") {
+            in_as_str = true;
+            continue;
+        }
+        if in_as_str {
+            if t.is_empty() || t.starts_with("def ") || t.starts_with("/--") {
+                in_as_str = false;
+                continue;
+            }
+            if let Some(rest) = t.strip_prefix("| .") {
+                let (v, rhs) = rest.split_once(" => ").expect("asStr arm");
+                let name = rhs.trim().trim_matches('"').to_string();
+                names.insert(v.trim().to_string(), name);
+            }
+        }
+    }
+
+    let mut mins: HashMap<String, u8> = HashMap::new();
+    let mut in_min = false;
+    for line in block {
+        let t = line.trim();
+        if t.starts_with("def minPremiseCount") {
+            in_min = true;
+            continue;
+        }
+        if in_min {
+            if t.is_empty() || t.starts_with("def ") || t.starts_with("/--") {
+                in_min = false;
+                continue;
+            }
+            if let Some(rest) = t.strip_prefix("| .") {
+                let (v, rhs) = rest.split_once(" => ").expect("minPremiseCount arm");
+                mins.insert(
+                    v.trim().to_string(),
+                    rhs.trim().parse().expect("premise count"),
+                );
+            }
+        }
+    }
+
+    let mut tags: HashMap<String, u8> = HashMap::new();
+    let mut in_tag = false;
+    for line in block {
+        let t = line.trim();
+        if t.starts_with("def ruleFromTag") {
+            in_tag = true;
+            continue;
+        }
+        if in_tag {
+            if t.is_empty() || t.starts_with("def ") || t.starts_with("/--") {
+                in_tag = false;
+                continue;
+            }
+            if let Some(rest) = t.strip_prefix("| ") {
+                if rest.starts_with("_ =>") {
+                    in_tag = false;
+                    continue;
+                }
+                let (tag_s, rhs) = rest.split_once(" => ").expect("ruleFromTag arm");
+                let tag: u8 = tag_s.trim().parse().expect("tag");
+                let v = rhs.trim().strip_prefix("some .").expect("some variant");
+                tags.insert(v.to_string(), tag);
+            }
+        }
+    }
+
+    let mut all_rules: Vec<String> = Vec::new();
+    let mut in_all = false;
+    for line in block {
+        let t = line.trim();
+        if t.starts_with("def allRules") {
+            in_all = true;
+            continue;
+        }
+        if in_all {
+            if t == "]" {
+                in_all = false;
+                continue;
+            }
+            if let Some(v) = t.strip_prefix(".") {
+                all_rules.push(v.trim_end_matches(',').trim().to_string());
+            }
+        }
+    }
+    assert_eq!(
+        all_rules, variants,
+        "Lean allRules must list the generated variants in tag order"
+    );
+
+    variants
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let tag = *tags
+                .get(v)
+                .unwrap_or_else(|| panic!("missing Lean tag for {v}"));
+            assert_eq!(tag as usize, i, "Lean ruleFromTag order drifted at {v}");
+            Owl2RlRuleRow {
+                tag,
+                variant: v.clone(),
+                name: names
+                    .get(v)
+                    .unwrap_or_else(|| panic!("missing Lean asStr for {v}"))
+                    .clone(),
+                min_premises: *mins
+                    .get(v)
+                    .unwrap_or_else(|| panic!("missing Lean minPremiseCount for {v}")),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn owl2rl_rule_table_is_generated_from_single_source() {
+    // #746 F0426: canonical JSON drives the Rust kernel table, the generated
+    // Lean mirror, and (in-crate) Owl2RlRuleId. Every copy must agree.
+    let source = canonical_owl2rl_rule_rows();
+    assert_eq!(source.len(), 36, "canonical rule count");
+
+    let kernel: Vec<Owl2RlRuleRow> = formal_kernel::KernelOwl2RlRuleId::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, &rule)| {
+            let tag = kernel_rule_tag(rule);
+            assert_eq!(tag as usize, i, "kernel tag must equal canonical index");
+            Owl2RlRuleRow {
+                tag,
+                variant: format!("{rule:?}"),
+                name: rule.as_str().to_string(),
+                min_premises: rule.min_premise_count(),
+            }
+        })
+        .collect();
+    assert_rule_rows_equal("kernel", &source, &kernel);
+
+    let lean_path = repo_root().join("proofs/NeuroStrata/DerivationCertificate.lean");
+    let lean_src = std::fs::read_to_string(&lean_path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", lean_path.display()));
+    let lean_rows = parse_lean_rule_rows(&lean_src);
+    let expected_lean: Vec<Owl2RlRuleRow> = source
+        .iter()
+        .map(|r| {
+            let mut v = r.variant.chars();
+            let lean_variant = match v.next() {
+                Some(first) => first.to_lowercase().collect::<String>() + v.as_str(),
+                None => String::new(),
+            };
+            Owl2RlRuleRow {
+                tag: r.tag,
+                variant: lean_variant,
+                name: r.name.clone(),
+                min_premises: r.min_premises,
+            }
+        })
+        .collect();
+    assert_rule_rows_equal("lean", &expected_lean, &lean_rows);
+
+    // Mutation sensitivity: mutating one table entry must fail parity.
+    let mut mutated_name = source.clone();
+    mutated_name[0].name.push_str("-mutated");
+    assert!(
+        rule_rows_mismatch("kernel", &mutated_name, &kernel).is_some(),
+        "mutated name must fail kernel parity"
+    );
+    let mut mutated_lean_name = expected_lean.clone();
+    mutated_lean_name[0].name.push_str("-mutated");
+    assert!(
+        rule_rows_mismatch("lean", &mutated_lean_name, &lean_rows).is_some(),
+        "mutated name must fail Lean parity"
+    );
+    let mut mutated_min = source.clone();
+    mutated_min[3].min_premises += 1;
+    assert!(
+        rule_rows_mismatch("kernel", &mutated_min, &kernel).is_some(),
+        "mutated minPremises must fail kernel parity"
+    );
+    let mut mutated_lean_min = expected_lean.clone();
+    mutated_lean_min[3].min_premises += 1;
+    assert!(
+        rule_rows_mismatch("lean", &mutated_lean_min, &lean_rows).is_some(),
+        "mutated minPremises must fail Lean parity"
+    );
 }

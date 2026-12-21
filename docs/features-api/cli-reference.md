@@ -449,7 +449,7 @@ Offline, idempotent migration for legacy tilde-escaped taxonomy thesis/concept r
 neurostrata-mcp migrate-taxonomy-ids [--namespace <ns>] [--dry-run]
 ```
 
-Inventories active thesis/concept rows by namespace, maps legacy tilde IDs to canonical DR-2-safe IDs (`thesis_row_id`/`concept_row_id`), and atomically retires legacy rows with a CAS swap (canonical copy + legacy `superseded_by`/`migrated_to_canonical_id`). Inactive/migrated legacy rows are left readable and skipped. Reports scanned/migrated/skipped/conflicted/failed; exits nonzero on conflicts/failures. Safe to re-run; `--dry-run` reports without writing.
+Inventories active thesis/concept rows by namespace, maps legacy tilde IDs to canonical DR-2-safe IDs (`thesis_row_id`/`concept_row_id`), and atomically retires legacy rows with a CAS swap (canonical copy + legacy `superseded_by`/`migrated_to_canonical_id`). Inactive/migrated legacy rows are left readable and skipped. Reports scanned/migrated/skipped/conflicts/failed and `legacy_ids_remaining` (best-effort post-run census; `null`/unknown when the census read fails). Fail-closed dialect: the command aborts before writes only when required census/input cannot be read; after work begins it records per-item conflicts/failures and continues. It exits nonzero on hard write/runtime failures, including a runtime store read failure during the run (counted as a failure); pure data conflicts are reported on stderr/stdout for review but do not by themselves make the command exit nonzero. Report details are flattened to one line before printing (control characters and U+2028/U+2029 become spaces). Safe to re-run; `--dry-run` reports without writing. (task neurostrata-m9pc).
 
 ### `scenario`, `object-view`, `diff-tour` & `insights`
 
@@ -507,7 +507,7 @@ Local-first RAG chat over project memories.
 neurostrata-mcp chat ask --namespace <namespace> --question "<question>" [--top-k 5]
 ```
 
-`chat ask` resolves its ReBAC principal through the same request resolver as the MCP `neurostrata_chat_ask` tool and HTTP `POST /chat/ask`: `NEUROSTRATA_STRICT_REBAC` wins (fail-closed `anonymous`), then `NEUROSTRATA_PRINCIPAL`, then the config file's `default_principal` (re-read on each call), then `anonymous`. Non-admin callers cannot delegate via a `principal` argument; admin delegation follows the shared resolver. The CLI sends no `x-neurostrata-principal` header.
+`chat ask` resolves its ReBAC principal like every local CLI fallback that dispatches a server handler (`action`, `scenario`, `object-view`, `locate`, `diff-tour`, `insights`, `graphql`, `taxonomy`): `NEUROSTRATA_STRICT_REBAC` wins (fail-closed `anonymous`), then `NEUROSTRATA_PRINCIPAL`, then the config file's `default_principal` (re-read on each call), then `anonymous`. Non-admin callers cannot delegate via a `principal` argument; admin delegation follows the shared resolver. The CLI sends no `x-neurostrata-principal` header.
 
 ---
 

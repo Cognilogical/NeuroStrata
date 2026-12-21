@@ -134,7 +134,19 @@ tokio::task_local! {
 pub(crate) fn current_authenticated_principal() -> String {
     REQUEST_AUTHENTICATED_PRINCIPAL
         .try_with(|p| p.clone())
-        .unwrap_or_else(|_| crate::rebac::current_authenticated_principal())
+        .unwrap_or_else(|_| {
+            // F0104 (#746): no request scope means no authenticated request
+            // principal. Fail closed instead of inheriting an ambient
+            // config/env principal. Trusted local/CLI contexts that
+            // intentionally run without a request scope must opt in.
+            if std::env::var_os("NEUROSTRATA_ALLOW_UNSCOPED_AMBIENT_PRINCIPAL").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                crate::rebac::current_authenticated_principal()
+            } else {
+                "anonymous".to_string()
+            }
+        })
 }
 
 /// The principal the current request runs as, `None` outside a request.
@@ -728,7 +740,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_task_claim",
-                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason and holder_session_id (the holding session, as the refusal names it) takes a live claim at once: use it only when the owner says the holding session is gone. A subagent of the holding session counts as the holder. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does; with session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered, and a ruling tied to the task after the first claim is new to the context and still sent.",
+                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason, holder_session_id (the holding session, as the refusal names it) and holder_claimed_at (the claim's claimed_at as task_get shows it) takes a live claim at once: use it only when the owner says the holding session is gone and confirms that claim. A subagent of the holding session counts as the holder. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does; with session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered, and a ruling tied to the task after the first claim is new to the context and still sent.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -737,9 +749,10 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "assignee": { "type": "string", "description": "Who is doing the work (the agent or operator name)." },
                                 "session_id": { "type": "string", "description": "Unique id of this session; the exclusivity check compares it against the holder's. With it, memories and related rulings this session's context already holds are left out of the reply." },
                                 "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the subagent claims a task no one holds." },
-                                "takeover": { "type": "boolean", "description": "Take another session's live claim at once. Only on the owner's word, when the holding session is gone; needs reason. Defaults to false." },
+                                "takeover": { "type": "boolean", "description": "Take another session's live claim at once. Only on the owner's word, when the holding session is gone; needs reason and the confirmed claim. Defaults to false." },
                                 "reason": { "type": "string", "description": "Why the claim is taken over; recorded in the claim's history. Required with takeover." },
                                 "holder_session_id": { "type": "string", "description": "The session whose claim is taken over, as the refusal names it. Required with takeover: the takeover is refused if another session holds the claim by then." },
+                                "holder_claimed_at": { "type": "string", "description": "The stored claim's claimed_at (or, for a claim made before claims were recorded, the task's updated_at), as task_get shows it. Required with takeover: the name alone does not confirm the claim, and a mismatched value evicts nothing." },
                                 "worktree": { "type": "string", "description": "Optional caller worktree path for strict push-gate scoping." },
                                 "branch": { "type": "string", "description": "Optional caller git branch for strict push-gate scoping." },
                                 "project_root": { "type": "string", "description": "Optional caller project root path used to capture worktree and branch scope." },
@@ -3460,6 +3473,10 @@ async fn file_touch_plan(
     // A stateless call names its session only to credit the lookup: the
     // ledger is neither read nor written.
     let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
+    // The ledger scope binds the request principal inside SessionScope::new
+    // (#794), so a caller-supplied session/agent id can only reach scopes
+    // under its own principal; within one principal those ids are trusted as
+    // sent, as documented for the snapshot's session_id.
     let scope = text_arg("session_id")
         .filter(|_| !stateless)
         .map(|session_id| SessionScope::new(namespace, session_id, text_arg("agent_id")));
@@ -4907,11 +4924,22 @@ async fn record_graph_query_for_caller_root(
             let own = crate::task::resolve::active_task_for(&rows, &caller, &is_active);
             // A lookup credited to the holder's task is working on it, so it
             // may revive (P2-6); the folder binds the renewal (P2-9).
-            if let Some(row) =
-                own.filter(|r| crate::task::resolve::renewal_due(r, &caller, now, true))
-            {
+            if let Some(row) = own.filter(|r| {
+                crate::task::resolve::renewal_due(
+                    r,
+                    &caller,
+                    now,
+                    crate::task::claim::ReviveCall::Write,
+                )
+            }) {
                 crate::task::resolve::renew_seen_at(
-                    store, &ns, &row.id, session_id, now, root, true,
+                    store,
+                    &ns,
+                    &row.id,
+                    session_id,
+                    now,
+                    root,
+                    crate::task::claim::ReviveCall::Write,
                 )
                 .await;
             }
@@ -6000,6 +6028,160 @@ fn dedup_scope(payload: &MemoryPayload) -> crate::traits::DedupCandidateScope {
     }
 }
 
+/// The `extracted_from` values a metadata object holds, in stored order.
+/// Legacy rows wrote a bare string; newer ones write an array. Reading only the
+/// array shape made a string-held task link invisible to dedup, so both shapes
+/// answer here (task_complete's link merge reads them the same way).
+fn extracted_from_values(metadata: &Value) -> Vec<Value> {
+    match metadata.get("extracted_from") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a.clone(),
+        Some(Value::String(s)) => vec![Value::String(s.clone())],
+        Some(other) => vec![other.clone()],
+    }
+}
+
+/// The string task ids `extracted_from` names; non-string values are kept in
+/// the stored array but cannot be link targets.
+fn extracted_from_ids(metadata: &Value) -> Vec<String> {
+    extracted_from_values(metadata)
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect()
+}
+
+/// Merge declared extraction lineage onto an existing exact copy with a
+/// compare-and-swap write, retrying on a concurrent change so two links saved
+/// at once are both kept instead of the later one overwriting the earlier.
+///
+/// Returns the ids whose link is saved, and the ids that name no row (an edge
+/// to a nonexistent target is a silent no-op inside the batch, so they are
+/// reported rather than dropped).
+async fn link_extracted_from_on_reuse(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    existing_id: &str,
+    incoming_content: &str,
+    incoming_ids: &[String],
+) -> Result<(Vec<String>, Vec<String>), String> {
+    use crate::rdf::action::{
+        ActionError, ActionWriteSet, EdgeDelta, EdgeMutationOp, ExpectedHead, StagedMemoryWrite,
+    };
+
+    const LINK_ATTEMPTS: usize = 5;
+    let mut linked: Vec<String> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    // Resolve every declared id before writing anything: the batch cannot
+    // create a missing target, and the caller must hear which id was wrong.
+    for tid in incoming_ids {
+        match store.get(namespace, tid).await {
+            Ok(Some(_)) if !linked.contains(tid) => linked.push(tid.clone()),
+            Ok(Some(_)) => {}
+            Ok(None) if !missing.contains(tid) => missing.push(tid.clone()),
+            Ok(None) => {}
+            Err(e) => return Err(format!("Failed to check extracted_from task '{tid}': {e}")),
+        }
+    }
+    if linked.is_empty() {
+        return Ok((linked, missing));
+    }
+    for attempt in 1..=LINK_ATTEMPTS {
+        let (existing_vec, existing_payload) =
+            match store.get(namespace, existing_id).await {
+                Ok(Some(row)) => row,
+                Ok(None) => {
+                    return Err(format!(
+                        "The existing memory '{existing_id}' disappeared before its extracted_from link could be saved. Nothing was stored; save it again."
+                    ))
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Failed to read the existing memory '{existing_id}' to save its extracted_from link: {e}"
+                    ))
+                }
+            };
+        if existing_payload.content != incoming_content {
+            // The row no longer holds the exact copy that was matched: linking
+            // a task to whatever replaced it would file the lineage wrong.
+            return Err(format!(
+                "The existing memory '{existing_id}' changed concurrently; nothing was stored. Save it again."
+            ));
+        }
+        let mut next_payload = existing_payload.clone();
+        if !next_payload.metadata.is_object() {
+            next_payload.metadata = json!({});
+        }
+        let meta = next_payload
+            .metadata
+            .as_object_mut()
+            .expect("metadata normalized to an object");
+        let current = meta.remove("extracted_from");
+        let mut arr: Vec<Value> = match current {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(a)) => a,
+            Some(Value::String(s)) => vec![Value::String(s)],
+            Some(other) => vec![other],
+        };
+        for tid in &linked {
+            if !arr.iter().any(|x| x.as_str() == Some(tid.as_str())) {
+                arr.push(json!(tid));
+            }
+        }
+        meta.insert("extracted_from".to_string(), Value::Array(arr));
+        // CAS on the row's content/metadata fingerprint, never its clock: this
+        // write merges `extracted_from` without advancing `updated_at`, so a
+        // stamp-keyed head still matches after the first link lands and a
+        // second concurrent link overwrites it. The fingerprint moves with
+        // every metadata change, timestamped rows included.
+        let now = crate::rdf::action::current_action_timestamp();
+        let expected_fingerprint = if crate::rdf::action::is_active_payload(&existing_payload, now)
+        {
+            crate::rdf::scenario::fingerprint_live_row(Some(&existing_payload), now)
+        } else {
+            crate::rdf::scenario::fingerprint_stored_row(&existing_payload)
+        };
+        let head = ExpectedHead::RowFingerprint {
+            row_id: existing_id.to_string(),
+            expected_fingerprint,
+        };
+        let batch = ActionWriteSet {
+            expected_heads: vec![head],
+            writes: vec![StagedMemoryWrite {
+                id: existing_id.to_string(),
+                vector: existing_vec,
+                payload: next_payload,
+            }],
+            edge_deltas: linked
+                .iter()
+                .map(|tid| EdgeDelta {
+                    source: existing_id.to_string(),
+                    relation: "EXTRACTED_FROM".to_string(),
+                    target: tid.clone(),
+                    existed_before: false,
+                    op: EdgeMutationOp::EnsurePresent,
+                })
+                .collect(),
+        };
+        match store.commit_action_batch(namespace, batch).await {
+            Ok(()) => return Ok((linked, missing)),
+            Err(ActionError::ConflictWithNewerVersion { .. }) if attempt < LINK_ATTEMPTS => {
+                continue
+            }
+            Err(ActionError::ConflictWithNewerVersion { .. }) => {
+                return Err(format!(
+                    "The existing memory '{existing_id}' changed concurrently while its extracted_from link was being saved. Read it back before retrying; this call stored nothing new."
+                ))
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed to save the extracted_from link on existing memory '{existing_id}': {e}. The write may have gone through; read the memory back before retrying."
+                ))
+            }
+        }
+    }
+    unreachable!("the attempt loop returns on its last iteration")
+}
+
 /// The write half of add_memory: init, embed, dedup check, upsert.
 /// task_complete's inline extraction runs this same pipeline (section 3.2,
 /// path 3) and the error strings stay identical across both callers.
@@ -6046,124 +6228,93 @@ pub(crate) async fn embed_dedup_and_upsert(
     // sees what each provider actually judged (not just what gated the write).
     let mut observed_candidates: Vec<crate::learning::observation::ObservedCandidate> = Vec::new();
 
-    // Exact-content candidates (independent of vector rank).
-    let exact_lookup = store
+    // Exact-content candidates (independent of vector rank). A failed lookup
+    // is not "nothing similar exists": storing the memory anyway would save an
+    // exact copy twice and silently lose its task link, so the add fails.
+    let exact_candidates = store
         .find_active_exact_content(namespace, &payload.content, scope.clone())
-        .await;
-    if let Err(e) = &exact_lookup {
-        tracing::warn!("find_active_exact_content failed for '{namespace}': {e}");
-    }
-    if let Ok(exact_candidates) = exact_lookup {
-        for ec in exact_candidates {
-            if let Ok(cand_key) = canonical_duplicate_key(namespace, &ec.payload) {
-                if cand_key == incoming_key {
-                    let has_extracted = ec
-                        .payload
-                        .metadata
-                        .get("extracted_from")
-                        .and_then(|v| v.as_array())
-                        .map(|a| !a.is_empty())
-                        .unwrap_or(false);
-                    // An incoming memory that itself declares an extraction
-                    // (e.g. task_complete's inline lesson, or an add_memory
-                    // carrying extracted_from) is a link, not a duplicate: the
-                    // lesson still needs to land on the existing row. Blocking
-                    // it here would strand the task in Lock 2 (the task_complete
-                    // dedup trap). Only a bare content duplicate with no
-                    // extraction on either side is a true BlockedExact.
-                    let incoming_ids: Vec<String> = payload
-                        .metadata
-                        .get("extracted_from")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let incoming_has_extracted = !incoming_ids.is_empty();
-                    if has_extracted || incoming_has_extracted {
-                        // A row the caller cannot read must not be linked,
-                        // modified, or named back: skip it as if it did not
-                        // exist, so the add writes a fresh row instead. A bare
-                        // duplicate below stays a refusal -- it names nothing
-                        // and writes nothing.
-                        if !crate::rebac::can_read_memory(
+        .await
+        .map_err(|e| format!("Failed to search for an exact copy: {e}"))?;
+    for ec in exact_candidates {
+        if let Ok(cand_key) = canonical_duplicate_key(namespace, &ec.payload) {
+            if cand_key == incoming_key {
+                // Both shapes count: a legacy row may hold the task id as a
+                // bare string, and reading only arrays made that link invisible.
+                let has_extracted = !extracted_from_values(&ec.payload.metadata).is_empty();
+                // An incoming memory that itself declares an extraction
+                // (e.g. task_complete's inline lesson, or an add_memory
+                // carrying extracted_from) is a link, not a duplicate: the
+                // lesson still needs to land on the existing row. Blocking
+                // it here would strand the task in Lock 2 (the task_complete
+                // dedup trap). Only a bare content duplicate with no
+                // extraction on either side is a true BlockedExact.
+                let incoming_ids = extracted_from_ids(&payload.metadata);
+                let incoming_has_extracted = !incoming_ids.is_empty();
+                if has_extracted || incoming_has_extracted {
+                    // A row the caller cannot read must not be linked,
+                    // modified, or named back: skip it as if it did not
+                    // exist, so the add writes a fresh row instead. A bare
+                    // duplicate below stays a refusal -- it names nothing
+                    // and writes nothing.
+                    if !crate::rebac::can_read_memory(
+                        principal,
+                        &ec.payload.user_id,
+                        &ec.payload.metadata,
+                    ) {
+                        continue;
+                    }
+                    // Merging extracted_from rewrites the existing row. A
+                    // caller who may read but not write an access-listed
+                    // row must not mutate it implicitly; skip it so the
+                    // add writes a fresh row instead.
+                    if crate::rebac::has_access_list(&ec.payload.metadata)
+                        && !crate::rebac::can_write_memory(
                             principal,
                             &ec.payload.user_id,
                             &ec.payload.metadata,
-                        ) {
-                            continue;
-                        }
-                        // Merging extracted_from rewrites the existing row. A
-                        // caller who may read but not write an access-listed
-                        // row must not mutate it implicitly; skip it so the
-                        // add writes a fresh row instead.
-                        if crate::rebac::has_access_list(&ec.payload.metadata)
-                            && !crate::rebac::can_write_memory(
-                                principal,
-                                &ec.payload.user_id,
-                                &ec.payload.metadata,
-                            )
-                        {
-                            continue;
-                        }
-                        linked_existing_id = Some(ec.id.clone());
-                        decision = DedupDecision::LinkedExisting;
-                        // Update existing candidate's metadata idempotently:
-                        // merge extracted_from ids, reuse its vector, no twin row.
-                        match store.get(namespace, &ec.id).await {
-                            Ok(Some((existing_vec, mut existing_payload))) => {
-                                let meta = existing_payload.metadata.as_object_mut();
-                                if let Some(m) = meta {
-                                    let arr = m
-                                        .entry("extracted_from".to_string())
-                                        .or_insert_with(|| serde_json::json!([]));
-                                    if let Some(a) = arr.as_array_mut() {
-                                        for tid in &incoming_ids {
-                                            if !a.iter().any(|x| x.as_str() == Some(tid)) {
-                                                a.push(serde_json::json!(tid));
-                                            }
-                                        }
-                                    }
-                                }
-                                // Also carry other metadata? Keep existing; idempotent.
-                                if let Err(e) = store
-                                    .upsert(namespace, &ec.id, existing_vec, existing_payload)
-                                    .await
-                                {
-                                    tracing::warn!(
-                                        "dedup idempotent upsert failed for '{namespace}:{}': {e}",
-                                        ec.id
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    "failed to fetch existing candidate {} for extracted_from merge: {e}",
-                                    ec.id
-                                );
-                            }
-                            Ok(None) => {}
-                        }
-                    } else {
-                        decision = DedupDecision::BlockedExact;
-                        // Surface the candidate so callers (e.g. task_complete)
-                        // can fall back to link_memory_id instead of failing
-                        // opaquely on Lock 2.
-                        if linked_existing_id.is_none() {
-                            linked_existing_id = Some(ec.id.clone());
-                        }
+                        )
+                    {
+                        continue;
                     }
-                    // No new row for exact reuse / bare exact duplicate.
+                    linked_existing_id = Some(ec.id.clone());
+                    decision = DedupDecision::LinkedExisting;
+                    // Merge onto the existing row under CAS: a plain upsert
+                    // would overwrite a link another writer just saved.
+                    let (linked_task_ids, missing_task_ids) = link_extracted_from_on_reuse(
+                        &store,
+                        namespace,
+                        &ec.id,
+                        &payload.content,
+                        &incoming_ids,
+                    )
+                    .await?;
                     return Ok(MemoryWriteReport {
                         upsert: None,
                         decision,
                         dedup_hint,
                         linked_existing_id,
+                        linked_task_ids,
+                        missing_task_ids,
                         vector,
                     });
                 }
+                decision = DedupDecision::BlockedExact;
+                // Surface the candidate so callers (e.g. task_complete)
+                // can fall back to link_memory_id instead of failing
+                // opaquely on Lock 2.
+                if linked_existing_id.is_none() {
+                    linked_existing_id = Some(ec.id.clone());
+                }
+                // No new row for a bare exact duplicate.
+                return Ok(MemoryWriteReport {
+                    upsert: None,
+                    decision,
+                    dedup_hint,
+                    linked_existing_id,
+                    linked_task_ids: Vec::new(),
+                    missing_task_ids: Vec::new(),
+                    vector,
+                });
             }
         }
     }
@@ -6178,13 +6329,9 @@ pub(crate) async fn embed_dedup_and_upsert(
         // A "gating" verdict only comes from the promoted Gold-calibrated
         // active model on a bare standalone add (see laya_onnx's may_block).
         // task_complete's inline extraction is exempt: a blocked model verdict
-        // must never strand a Lock-2 lesson.
-        let inline_extraction = payload
-            .metadata
-            .get("extracted_from")
-            .and_then(|v| v.as_array())
-            .map(|a| !a.is_empty())
-            .unwrap_or(false);
+        // must never strand a Lock-2 lesson. Both stored shapes count: the
+        // legacy bare string is an extraction just as the array is.
+        let inline_extraction = !extracted_from_values(&payload.metadata).is_empty();
         let raw_lookup = store
             .nearest_by_raw_distance(
                 namespace,
@@ -6318,6 +6465,8 @@ pub(crate) async fn embed_dedup_and_upsert(
             decision,
             dedup_hint,
             linked_existing_id,
+            linked_task_ids: Vec::new(),
+            missing_task_ids: Vec::new(),
             vector,
         });
     }
@@ -6415,6 +6564,8 @@ pub(crate) async fn embed_dedup_and_upsert(
         decision,
         dedup_hint,
         linked_existing_id,
+        linked_task_ids: Vec::new(),
+        missing_task_ids: Vec::new(),
         vector,
     })
 }
@@ -6530,12 +6681,13 @@ async fn handle_add_memory(
         return rejection.to_string();
     }
 
-    // Caller-supplied exact_edge_targets/vault_source must not suppress AC4
-    // precheck or impersonate trusted vault provenance. Only the trusted
-    // internal vault-sync path may set these on its own rows.
+    // Caller-supplied exact_edge_targets/vault_source/_ns_trusted_vault_import
+    // must not suppress AC4 precheck or impersonate trusted vault provenance.
+    // Only the trusted internal vault-sync path may set these on its own rows.
     if let Some(obj) = metadata.as_object_mut() {
         obj.remove("exact_edge_targets");
         obj.remove("vault_source");
+        obj.remove(crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER);
     }
 
     if let Some(locations) = arguments.get("locations").and_then(|l| l.as_array()) {
@@ -6867,8 +7019,15 @@ async fn handle_add_memory(
                                     Some(MatchedRow::Unnamed | MatchedRow::Unread) => String::new(),
                                     _ => format!(" {id}"),
                                 };
+                                let reuse_claim = if decision == DedupDecision::LinkedExisting
+                                    && report.missing_task_ids.is_empty()
+                                {
+                                    "Reused existing memory"
+                                } else {
+                                    "Found an exact copy of existing memory"
+                                };
                                 return format!(
-                                    "Reused existing memory{named}, but its durable sync record failed: {err}. Nothing new was stored; retry after the outbox is healthy."
+                                    "{reuse_claim}{named}, but its durable sync record failed: {err}. Nothing new was stored; retry after the outbox is healthy."
                                 );
                             }
                         }
@@ -6909,10 +7068,33 @@ async fn handle_add_memory(
                     return match decision {
                         DedupDecision::LinkedExisting => {
                             let id = existing_id.unwrap_or_default();
-                            format!(
-                                "Reused existing memory for namespace: {}\nMemory ID: {}",
-                                namespace, id
-                            )
+                            // "Reused existing memory" claims the declared
+                            // task link is saved; a missing target means it is
+                            // not, so the reply says what was and was not
+                            // linked instead.
+                            let mut msg = if report.missing_task_ids.is_empty() {
+                                format!(
+                                    "Reused existing memory for namespace: {}\nMemory ID: {}",
+                                    namespace, id
+                                )
+                            } else {
+                                format!(
+                                    "Found an exact copy of existing memory {id} for namespace: {namespace}; no new memory was stored."
+                                )
+                            };
+                            if !report.linked_task_ids.is_empty() {
+                                msg.push_str(&format!(
+                                    "\nLinked extracted_from task ids: {}",
+                                    report.linked_task_ids.join(", ")
+                                ));
+                            }
+                            if !report.missing_task_ids.is_empty() {
+                                msg.push_str(&format!(
+                                    "\nNo task exists with extracted_from id(s): {}. No link was saved for them.",
+                                    report.missing_task_ids.join(", ")
+                                ));
+                            }
+                            msg
                         }
                         DedupDecision::BlockedExact => format!(
                             "Potential duplicate detected: Memory is similar to an existing memory. {exact_match}"
@@ -8147,9 +8329,14 @@ async fn get_snapshot_reading_with_delivery(
                 let own = crate::task::resolve::active_task_for(&all_memories, &caller, here);
                 // A snapshot is a read path: it renews a live lease but never
                 // revives an ended claim (P2-6), and only in its folder (P2-9).
-                if let Some(row) =
-                    own.filter(|r| crate::task::resolve::renewal_due(r, &caller, now, false))
-                {
+                if let Some(row) = own.filter(|r| {
+                    crate::task::resolve::renewal_due(
+                        r,
+                        &caller,
+                        now,
+                        crate::task::claim::ReviveCall::Read,
+                    )
+                }) {
                     crate::task::resolve::renew_seen_at(
                         &store,
                         namespace,
@@ -8157,7 +8344,7 @@ async fn get_snapshot_reading_with_delivery(
                         session,
                         now,
                         Some(root_str),
-                        false,
+                        crate::task::claim::ReviveCall::Read,
                     )
                     .await;
                 }
@@ -12106,12 +12293,26 @@ pub(crate) async fn handle_insights_with_auth(
     }
 }
 
-pub(crate) async fn handle_taxonomy(
+/// Dispatch `neurostrata_taxonomy` for the trusted local CLI, which runs
+/// outside any request scope. The configured process principal
+/// (`rebac::current_authenticated_principal`, fail-closed under strict REBAC)
+/// is passed explicitly: `current_authenticated_principal` answers
+/// `anonymous` without a request scope, which would deny CLI updates to
+/// existing taxonomy rows. MCP/daemon requests keep their request-scoped
+/// principal and never come through here.
+pub(crate) async fn handle_taxonomy_cli(
     arguments: &Value,
     emb: Arc<dyn crate::traits::Embedder>,
     store: Arc<dyn VectorStore>,
 ) -> String {
-    crate::handlers::taxonomy::handle_taxonomy(arguments, emb, store).await
+    crate::handlers::taxonomy::handle_taxonomy_with_auth_and_bus(
+        arguments,
+        &crate::rebac::current_authenticated_principal(),
+        emb,
+        store,
+        None,
+    )
+    .await
 }
 
 pub(crate) async fn handle_metrics_query(arguments: &Value, store: Arc<dyn VectorStore>) -> String {
@@ -12395,6 +12596,31 @@ pub(crate) async fn handle_chat_ask(
     emb: Arc<dyn crate::traits::Embedder>,
     store: Arc<dyn VectorStore>,
 ) -> String {
+    handle_chat_ask_with_auth(arguments, &current_authenticated_principal(), emb, store).await
+}
+
+/// Trusted local CLI entry: no request scope is installed, so the configured
+/// process principal is passed explicitly (strict REBAC still fails closed).
+pub(crate) async fn handle_chat_ask_cli(
+    arguments: &Value,
+    emb: Arc<dyn crate::traits::Embedder>,
+    store: Arc<dyn VectorStore>,
+) -> String {
+    handle_chat_ask_with_auth(
+        arguments,
+        &crate::rebac::current_authenticated_principal(),
+        emb,
+        store,
+    )
+    .await
+}
+
+pub(crate) async fn handle_chat_ask_with_auth(
+    arguments: &Value,
+    authenticated_principal: &str,
+    emb: Arc<dyn crate::traits::Embedder>,
+    store: Arc<dyn VectorStore>,
+) -> String {
     let ns_raw = arguments
         .get("namespace")
         .and_then(|v| v.as_str())
@@ -12416,8 +12642,12 @@ pub(crate) async fn handle_chat_ask(
             Default::default()
         });
     // Every entry path (MCP tool dispatch, HTTP /chat/ask, CLI chat) resolves
-    // its principal through the shared request resolver.
-    let principal = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
+    // its principal through the shared request resolver, with the CLI passing
+    // its configured principal as the authenticated identity.
+    let principal = crate::rebac::resolve_principal(
+        authenticated_principal,
+        arguments.get("principal").and_then(|v| v.as_str()),
+    );
     if let Err(e) = check_namespace_arg(ns_raw) {
         return e;
     }
@@ -12990,7 +13220,12 @@ async fn handle_supersede_memory(
         if let Some(obj) = new_payload.metadata.as_object_mut() {
             obj.remove("exact_edge_targets");
             obj.remove("vault_source");
+            obj.remove(crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER);
         }
+    } else if let Some(obj) = new_payload.metadata.as_object_mut() {
+        // Internal trusted vault supersede preserves provenance stamps but the
+        // capability marker itself must not persist as user-visible metadata.
+        obj.remove(crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER);
     }
     // Locations follow the same wholesale semantics as the pointers below
     // (guinea-pig Option 1: a replacement replaces everything).
@@ -13118,6 +13353,18 @@ async fn handle_supersede_memory(
     let nothing_to_merge = old_payload.memory_type == "task"
         || crate::attempt::is_failed_attempt(&new_payload.metadata);
     let old_memory_type = old_payload.memory_type.clone();
+    // The store accepts vault provenance only from a write that carries the
+    // internal importer capability marker, and strips the marker itself before
+    // persisting. Re-attach it for the preserved-provenance successor so the
+    // stamps this branch deliberately kept survive the store boundary.
+    if preserve_exact_edge_targets {
+        if let Some(obj) = new_payload.metadata.as_object_mut() {
+            obj.insert(
+                crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER.to_string(),
+                serde_json::json!(true),
+            );
+        }
+    }
     let replacement_report = match store.upsert(namespace, &new_id, vector, new_payload).await {
         Ok(report) => report,
         Err(e) => {
@@ -15930,7 +16177,12 @@ async fn handle_guard_validate_within(
                     folder: caller_worktree,
                     agent_id: None,
                 };
-                if crate::task::resolve::renewal_due(row, &caller, now, true) {
+                if crate::task::resolve::renewal_due(
+                    row,
+                    &caller,
+                    now,
+                    crate::task::claim::ReviveCall::Write,
+                ) {
                     crate::task::resolve::renew_seen_at(
                         &store,
                         &namespace,
@@ -15938,7 +16190,7 @@ async fn handle_guard_validate_within(
                         session_id,
                         now,
                         caller_worktree,
-                        true,
+                        crate::task::claim::ReviveCall::Write,
                     )
                     .await;
                 }
@@ -16311,25 +16563,130 @@ mod tests {
         let _lock = crate::test_support::env_test_lock();
         let _home = crate::rebac::tests::HomeGuard::empty();
         {
+            // F0104 (#746): no request scope => no ambient env principal leaks.
             let _p = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
             let _s = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+            let _a = crate::rebac::tests::EnvGuard::unset(
+                "NEUROSTRATA_ALLOW_UNSCOPED_AMBIENT_PRINCIPAL",
+            );
+            assert_eq!(resolve_request_principal(Some("admin")), "anonymous");
+            assert_eq!(resolve_request_principal(None), "anonymous");
+        }
+        {
+            // Explicit opt-in restores the ambient principal for trusted local
+            // CLI/dev contexts only.
+            let _p = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
+            let _s = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+            let _a = crate::rebac::tests::EnvGuard::set(
+                "NEUROSTRATA_ALLOW_UNSCOPED_AMBIENT_PRINCIPAL",
+                "1",
+            );
             assert_eq!(resolve_request_principal(Some("admin")), "alice");
             assert_eq!(resolve_request_principal(None), "alice");
         }
         {
             let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
             let _s = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
+            let _a = crate::rebac::tests::EnvGuard::unset(
+                "NEUROSTRATA_ALLOW_UNSCOPED_AMBIENT_PRINCIPAL",
+            );
             assert_eq!(resolve_request_principal(None), "anonymous");
         }
         {
             let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
             let _s = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+            let _a = crate::rebac::tests::EnvGuard::unset(
+                "NEUROSTRATA_ALLOW_UNSCOPED_AMBIENT_PRINCIPAL",
+            );
             let principal = resolve_request_principal(None);
             assert_ne!(
                 principal, "admin",
                 "no-env/no-config default must not be admin"
             );
             assert_eq!(principal, "anonymous");
+        }
+    }
+
+    /// F0104 (#746): a production path with no request scope must not inherit an
+    /// env principal. The ambient principal is available only via explicit opt-in.
+    #[test]
+    fn no_request_scope_does_not_inherit_env_principal() {
+        let _lock = crate::test_support::env_test_lock();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let _p = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
+        let _s = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        let _a =
+            crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_ALLOW_UNSCOPED_AMBIENT_PRINCIPAL");
+        assert_eq!(current_authenticated_principal(), "anonymous");
+    }
+
+    /// #891 P2: the trusted local CLI taxonomy path runs outside request
+    /// scope, so it must pass the configured process principal explicitly.
+    /// Updating a thesis owned by that principal succeeds; under strict REBAC
+    /// the same path still resolves `anonymous` and fails closed.
+    #[tokio::test]
+    async fn cli_taxonomy_uses_configured_principal_and_strict_rebac_fails_closed() {
+        use crate::store::ladybug::LadybugStore;
+
+        let _lock = crate::test_support::env_test_lock();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        let _ambient =
+            crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_ALLOW_UNSCOPED_AMBIENT_PRINCIPAL");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _root = crate::rebac::tests::EnvGuard::set(
+            "NEUROSTRATA_PROJECT_ROOT",
+            tmp.path().to_str().expect("utf8 temp path"),
+        );
+
+        let store: Arc<dyn VectorStore> = Arc::new(
+            LadybugStore::for_testing(tmp.path().join("db"), 4).expect("open temp database"),
+        );
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let args = |mission: &str| {
+            json!({
+                "namespace": "cli-tax-principal",
+                "operation": "set_thesis",
+                "primary_domain": "graph-rag",
+                "mission": mission,
+                "direction": "deterministic",
+                "core_pillars": ["graph-rag"],
+            })
+        };
+
+        // Seed a thesis owned by alice through a request-scoped call.
+        let seeded = crate::handlers::taxonomy::handle_taxonomy_with_auth_and_bus(
+            &args("seed thesis"),
+            "alice",
+            emb.clone(),
+            store.clone(),
+            None,
+        )
+        .await;
+        assert!(seeded.contains("\"ok\": true"), "seed: {seeded}");
+
+        // No request scope: the CLI path must still run as the configured
+        // principal, or superseding alice's thesis is denied.
+        let updated = handle_taxonomy_cli(&args("cli update"), emb.clone(), store.clone()).await;
+        assert!(
+            updated.contains("\"ok\": true"),
+            "configured principal must authorize the CLI update: {updated}"
+        );
+        assert!(
+            !updated.contains("\"superseded_id\": null"),
+            "the CLI update superseded the seeded thesis: {updated}"
+        );
+
+        // Strict REBAC overrides the configured principal: fail closed.
+        {
+            let _strict = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
+            let denied =
+                handle_taxonomy_cli(&args("strict update"), emb.clone(), store.clone()).await;
+            assert!(
+                denied.contains("\"ok\":false") && denied.contains("permission denied"),
+                "strict REBAC must resolve anonymous and deny the update: {denied}"
+            );
         }
     }
 
@@ -20006,15 +20363,18 @@ mod tests {
 
         // The target is absent when the head is written, so both declarations
         // defer to replay.
+        let mut trusted_metadata = serde_json::json!({
+            "exact_edge_targets": true,
+            "vault_source": true,
+            "related_to": ["shared-target"],
+            "depends_on": ["shared-target"]
+        });
+        trusted_metadata[crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER] =
+            serde_json::json!(true);
         upsert(
             "multi-relation",
             "multirelationprobe head body",
-            serde_json::json!({
-                "exact_edge_targets": true,
-                "vault_source": true,
-                "related_to": ["shared-target"],
-                "depends_on": ["shared-target"]
-            }),
+            trusted_metadata,
         )
         .await;
         upsert("shared-target", "shared target body", serde_json::json!({})).await;
@@ -24573,6 +24933,29 @@ mod tests {
         );
     }
 
+    /// A legacy string extraction is still an inline extraction: the gating
+    /// model must not block it, or a string-shaped task link strands the
+    /// Lock-2 lesson the array shape lets through.
+    #[tokio::test]
+    async fn add_memory_with_a_string_extraction_is_not_blocked_by_a_gating_model() {
+        let (store, podman_rule) = store_with_one_rule("probe").await;
+        let reply = handle_add_memory(
+            serde_json::json!({
+                "content": "always use podman!",
+                "namespace": "probe",
+                "memory_type": "rule",
+                "metadata": { "extracted_from": "task-legacy" },
+            }),
+            Arc::new(StubEmbedder),
+            store,
+            Some(first_is_duplicate_checker(Some("mode=gating"))),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Successfully added memory"), "{}", reply);
+        assert_eq!(similar_ids_from(&reply), vec![podman_rule], "got {}", reply);
+    }
+
     /// A blocked write whose matched row the caller may not read gives no
     /// advice to retire anything: there is no row to name, and it may be one
     /// from the mesh.
@@ -24723,6 +25106,205 @@ mod tests {
                 format!("Potential duplicate detected: Memory is similar to an existing memory. {expected}")
             );
         }
+    }
+
+    /// The id of a real task row, created through the task surface.
+    async fn seed_task(store: &Arc<dyn VectorStore>, title: &str) -> String {
+        let created = crate::task::handle_task_create(
+            serde_json::json!({ "namespace": "probe", "title": title }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let created: Value = serde_json::from_str(&created).expect("task create replies with json");
+        created["id"]
+            .as_str()
+            .expect("a created task has an id")
+            .to_string()
+    }
+
+    /// A legacy row holds its task link as a bare string. Re-adding the exact
+    /// copy with another task must keep that link and append the new id as an
+    /// array entry; reading only arrays used to drop it without a word.
+    #[tokio::test]
+    async fn add_memory_of_an_exact_copy_keeps_a_string_link_and_appends_the_new_id() {
+        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        let row = seed_rule(
+            &store,
+            "probe",
+            "always use podman",
+            serde_json::json!({ "extracted_from": "task-legacy" }),
+        )
+        .await;
+        let new_task = seed_task(&store, "the new task").await;
+        let reply = handle_add_memory(
+            serde_json::json!({
+                "content": "always use podman",
+                "namespace": "probe",
+                "memory_type": "rule",
+                "metadata": { "extracted_from": [new_task.clone()] },
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.contains("Reused existing memory"), "got {reply}");
+        let (_, stored) = store
+            .get("probe", &row)
+            .await
+            .unwrap()
+            .expect("the reused row");
+        assert_eq!(
+            stored.metadata["extracted_from"],
+            serde_json::json!(["task-legacy", new_task]),
+            "the string link is kept and the new id appended: {}",
+            stored.metadata["extracted_from"]
+        );
+    }
+
+    /// A declared task id that names no row cannot be linked. The reply names
+    /// it and must not claim the memory was reused with its link saved.
+    #[tokio::test]
+    async fn add_memory_of_an_exact_copy_names_a_missing_task_and_does_not_claim_reuse() {
+        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        let row = seed_rule(
+            &store,
+            "probe",
+            "always use podman",
+            serde_json::json!({ "extracted_from": ["task-a"] }),
+        )
+        .await;
+        let reply = handle_add_memory(
+            serde_json::json!({
+                "content": "always use podman",
+                "namespace": "probe",
+                "memory_type": "rule",
+                "metadata": { "extracted_from": ["task-that-does-not-exist"] },
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert!(
+            !reply.contains("Reused existing memory"),
+            "a link that was not saved is not a reuse success: {reply}"
+        );
+        assert!(reply.contains("task-that-does-not-exist"), "got {reply}");
+        let (_, stored) = store
+            .get("probe", &row)
+            .await
+            .unwrap()
+            .expect("the matched row");
+        assert_eq!(
+            stored.metadata["extracted_from"],
+            serde_json::json!(["task-a"]),
+            "a missing task changes nothing"
+        );
+    }
+
+    /// Two writers adding different task links to one exact copy: the second
+    /// commit must lose the CAS, re-read and merge, or one link disappears.
+    /// `seeded_metadata` is the reused row's metadata before the race.
+    async fn assert_a_concurrent_link_is_kept(seeded_metadata: serde_json::Value) {
+        let (mut store, row) = failing_store(None, false).await;
+        let mut seeded = payload("always use podman");
+        seeded.metadata = seeded_metadata;
+        store
+            .upsert(
+                "probe",
+                &row,
+                StubEmbedder.embed("always use podman").await.unwrap(),
+                seeded,
+            )
+            .await
+            .unwrap();
+        let mine = uuid::Uuid::new_v4().to_string();
+        store
+            .upsert(
+                "probe",
+                &mine,
+                StubEmbedder.embed("the new task").await.unwrap(),
+                payload("the new task"),
+            )
+            .await
+            .unwrap();
+        store.race_target = Some(row.clone());
+        store.race_competitor = Some("task-competitor".to_string());
+        let store: Arc<dyn VectorStore> = Arc::new(store);
+        let (linked, missing) = link_extracted_from_on_reuse(
+            &store,
+            "probe",
+            &row,
+            "always use podman",
+            &[mine.clone()],
+        )
+        .await
+        .expect("the racing link is retried, not lost");
+        assert_eq!(linked, vec![mine.clone()]);
+        assert!(missing.is_empty());
+        let (_, stored) = store
+            .get("probe", &row)
+            .await
+            .unwrap()
+            .expect("the reused row");
+        let ids = extracted_from_ids(&stored.metadata);
+        assert!(ids.contains(&"task-a".to_string()), "{ids:?}");
+        assert!(ids.contains(&mine), "{ids:?}");
+        assert!(ids.contains(&"task-competitor".to_string()), "{ids:?}");
+    }
+
+    #[tokio::test]
+    async fn add_memory_of_an_exact_copy_keeps_a_link_saved_concurrently() {
+        assert_a_concurrent_link_is_kept(serde_json::json!({ "extracted_from": ["task-a"] })).await;
+    }
+
+    /// The same race on a row that carries an `updated_at` stamp: the link
+    /// write does not advance that stamp, so a stamp-keyed CAS still matches
+    /// after the first link lands and the second overwrites it. The row
+    /// fingerprint moves with the metadata, so both links survive.
+    #[tokio::test]
+    async fn add_memory_of_an_exact_copy_keeps_a_link_saved_concurrently_on_a_stamped_row() {
+        assert_a_concurrent_link_is_kept(serde_json::json!({
+            "extracted_from": ["task-a"],
+            "updated_at": 1_700_000_000,
+        }))
+        .await;
+    }
+
+    /// A failed exact-copy search is not "no copy exists": storing anyway
+    /// would save the copy twice.
+    #[tokio::test]
+    async fn add_memory_stores_nothing_when_the_exact_copy_search_fails() {
+        let (mut store, _) = failing_store(None, false).await;
+        store.exact_fails = true;
+        let store: Arc<dyn VectorStore> = Arc::new(store);
+        let before = store.list("probe", None, None).await.unwrap().len();
+        let reply = handle_add_memory(
+            serde_json::json!({ "content": "always use podman", "namespace": "probe", "memory_type": "rule" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert!(
+            reply.contains("Failed to search for an exact copy"),
+            "got {reply}"
+        );
+        let after = store.list("probe", None, None).await.unwrap().len();
+        assert_eq!(before, after, "a failed exact-copy search stores nothing");
     }
 
     /// An exact copy whose stored row cannot be read says so, without its id.
@@ -24907,6 +25489,9 @@ mod tests {
             }),
         )
         .await;
+        // The link is only saved when the task exists; use a real task row so
+        // this fixture still exercises an editor merging into the existing row.
+        let editor_task = seed_task(&store, "the editable lesson task").await;
         let editor_reply = with_authenticated_principal_for_test(
             "editor-user",
             handle_add_memory(
@@ -24914,7 +25499,7 @@ mod tests {
                     "content": "the editable lesson",
                     "namespace": "probe",
                     "memory_type": "rule",
-                    "metadata": { "extracted_from": ["task-2"] },
+                    "metadata": { "extracted_from": [editor_task.clone()] },
                 }),
                 Arc::new(StubEmbedder),
                 store.clone(),
@@ -24930,7 +25515,7 @@ mod tests {
         let (_, editable_kept) = store.get("probe", &editable).await.unwrap().unwrap();
         assert_eq!(
             editable_kept.metadata["extracted_from"],
-            serde_json::json!(["task-2"])
+            serde_json::json!([editor_task])
         );
         assert_eq!(
             store
@@ -25287,6 +25872,13 @@ mod tests {
         unreadable: Option<String>,
         gone_on_reread: bool,
         fail_on_reread: bool,
+        /// Break the exact-content lookup, as a store fault would.
+        exact_fails: bool,
+        /// On the first action-batch commit, save a competing task link on this
+        /// row first, so the batch's CAS head is stale exactly once.
+        race_target: Option<String>,
+        race_competitor: Option<String>,
+        race_injected: std::sync::atomic::AtomicBool,
     }
     impl crate::traits::AsAny for NearestFailingStore {
         fn as_any(&self) -> &dyn std::any::Any {
@@ -25340,9 +25932,35 @@ mod tests {
             content: &str,
             scope: crate::traits::DedupCandidateScope,
         ) -> anyhow::Result<Vec<crate::traits::ExactContentCandidate>> {
+            if self.exact_fails {
+                anyhow::bail!("injected exact-content lookup failure");
+            }
             self.inner
                 .find_active_exact_content(ns, content, scope)
                 .await
+        }
+        async fn commit_action_batch(
+            &self,
+            ns: &str,
+            batch: crate::rdf::action::ActionWriteSet,
+        ) -> std::result::Result<(), crate::rdf::action::ActionError> {
+            if let (Some(target), Some(competitor)) = (&self.race_target, &self.race_competitor) {
+                if !self
+                    .race_injected
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    if let Ok(Some((vector, mut payload))) = self.inner.get(ns, target).await {
+                        let mut links = extracted_from_values(&payload.metadata);
+                        links.push(serde_json::json!(competitor));
+                        payload.metadata["extracted_from"] = Value::Array(links);
+                        self.inner
+                            .upsert(ns, target, vector, payload)
+                            .await
+                            .expect("the competing link lands");
+                    }
+                }
+            }
+            self.inner.commit_action_batch(ns, batch).await
         }
         async fn delete(&self, ns: &str, id: &str) -> anyhow::Result<()> {
             self.inner.delete(ns, id).await
@@ -25449,6 +26067,10 @@ mod tests {
             unreadable,
             gone_on_reread: false,
             fail_on_reread: false,
+            exact_fails: false,
+            race_target: None,
+            race_competitor: None,
+            race_injected: std::sync::atomic::AtomicBool::new(false),
         };
         (store, id)
     }
@@ -25652,6 +26274,8 @@ mod tests {
         seeded.metadata["exact_edge_targets"] = serde_json::json!(true);
         // Promotion is a vault write: only the trusted importer keeps its
         // stamps past the store boundary.
+        seeded.metadata[crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER] =
+            serde_json::json!(true);
         seeded.agent_name = Some(crate::store::ladybug::VAULT_IMPORTER_AGENT.to_string());
         store
             .upsert("probe", &old_id, vector, seeded)
@@ -25802,7 +26426,8 @@ mod tests {
                 "metadata": {
                     "governs": ["probe::src/lib.rs"],
                     "exact_edge_targets": true,
-                    "vault_source": true
+                    "vault_source": true,
+                    "_ns_trusted_vault_import": true
                 }
             }),
             Arc::new(StubEmbedder),
@@ -25828,6 +26453,14 @@ mod tests {
         assert!(
             saved.metadata.get("vault_source").is_none(),
             "caller-supplied vault_source must be stripped: {:?}",
+            saved.metadata
+        );
+        assert!(
+            saved
+                .metadata
+                .get(crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER)
+                .is_none(),
+            "caller-supplied trusted-vault marker must be stripped: {:?}",
             saved.metadata
         );
 
@@ -32977,6 +33610,12 @@ mod tests {
             !text.contains("declared targets matching nothing: 1 (e.g."),
             "P3-12: doctor findings are count-only, with no raw-target samples: {text}"
         );
+        // F0565: doctor report section must not leak raw orphan target id.
+        let doctor_section = text.split("No procedures").next().unwrap_or(&text);
+        assert!(
+            !doctor_section.contains("other-ns::src/not-ingested.rs"),
+            "doctor report must not leak the raw orphan target id: {text}"
+        );
     }
 
     #[tokio::test]
@@ -37304,6 +37943,125 @@ mod context_plan_tests {
         }
         let held = touch(&store, &ledger, &["src/one.rs"], s1).await;
         assert_eq!(held["already_delivered"], json!(["rule:a"]), "{held}");
+    }
+
+    /// F0603: the delivered-ledger scope binds the request principal, so a
+    /// caller-supplied `(session_id, agent_id)` under one principal neither
+    /// suppresses nor records into another principal's set.
+    #[tokio::test]
+    async fn file_touch_scope_is_bound_to_the_request_principal() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let args = json!({"session_id": "shared", "agent_id": "sub"});
+        let as_principal = |principal: &'static str| {
+            let store = store.clone();
+            let ledger = ledger.clone();
+            let args = args.clone();
+            async move {
+                with_authenticated_principal_for_test(principal, async move {
+                    touch(&store, &ledger, &["src/one.rs"], args).await
+                })
+                .await
+            }
+        };
+        assert_ids(&as_principal("alice").await, "memories", &["rule:a"]);
+        assert_ids(&as_principal("alice").await, "memories", &[]);
+        // Bob names the same session and agent: he gets the memory and does
+        // not disturb Alice's delivered set.
+        assert_ids(&as_principal("bob").await, "memories", &["rule:a"]);
+        assert_ids(&as_principal("alice").await, "memories", &[]);
+        assert_ids(&as_principal("bob").await, "memories", &[]);
+    }
+
+    /// Unscoped calls keep their caller-supplied session and agent scopes:
+    /// two sessions are independent, and an agent has its own delivered set.
+    #[tokio::test]
+    async fn file_touch_unscoped_calls_keep_caller_session_and_agent_scopes() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let s1 = json!({"session_id": "s1"});
+        assert_ids(
+            &touch(&store, &ledger, &["src/one.rs"], s1.clone()).await,
+            "memories",
+            &["rule:a"],
+        );
+        assert_ids(
+            &touch(&store, &ledger, &["src/one.rs"], s1.clone()).await,
+            "memories",
+            &[],
+        );
+        assert_ids(
+            &touch(
+                &store,
+                &ledger,
+                &["src/one.rs"],
+                json!({"session_id": "s2"}),
+            )
+            .await,
+            "memories",
+            &["rule:a"],
+        );
+        assert_ids(
+            &touch(
+                &store,
+                &ledger,
+                &["src/one.rs"],
+                json!({"session_id": "s1", "agent_id": "a1"}),
+            )
+            .await,
+            "memories",
+            &["rule:a"],
+        );
+        assert_ids(
+            &touch(&store, &ledger, &["src/one.rs"], s1).await,
+            "memories",
+            &[],
+        );
+    }
+
+    /// The reply carries the session's context epoch, and a caller whose last
+    /// seen epoch is stale (a clear from another process) is sent everything
+    /// again instead of trusting its stale view (F0373).
+    #[tokio::test]
+    async fn file_touch_redelivers_when_the_caller_epoch_is_stale() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let first = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert_ids(&first, "memories", &["rule:a"]);
+        let epoch = first["context_epoch"].as_u64().expect("epoch in reply");
+        // Same epoch: the memory is suppressed.
+        let same = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "known_epoch": epoch}),
+        )
+        .await;
+        assert!(touched_ids(&same, 0, "memories").is_empty(), "{same}");
+        // A clear the caller did not see: its known epoch is now stale.
+        ledger.begin_epoch(&touch_scope("s1"), EpochStart::Clear);
+        let stale = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "known_epoch": epoch}),
+        )
+        .await;
+        assert_ids(&stale, "memories", &["rule:a"]);
+        let now = stale["context_epoch"].as_u64().expect("epoch");
+        assert_ne!(now, epoch, "{stale}");
+        // Adopting the daemon's epoch: suppressed again.
+        let adopted = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "known_epoch": now}),
+        )
+        .await;
+        assert!(touched_ids(&adopted, 0, "memories").is_empty(), "{adopted}");
     }
 
     /// A pending call (the guard may deny it) does not keep a read from

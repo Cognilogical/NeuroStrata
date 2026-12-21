@@ -619,6 +619,10 @@ pub enum ExpectedHead {
     AbsentOrInactive {
         row_id: String,
     },
+    /// The addressed row must still exist in the namespace at commit time.
+    RowPresent {
+        row_id: String,
+    },
     EdgeState {
         source: String,
         relation: String,
@@ -9935,6 +9939,99 @@ mod tests {
         .await
         .expect("legacy raw row and raw receipt must revert cleanly");
         assert!(!rev.forced);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Kinetic action `metadata_template` is caller-controlled metadata: no
+    /// action batch may mint vault provenance or carry the trusted importer
+    /// marker into provenance-gated resolution/AC4 classification.
+    #[tokio::test]
+    async fn action_metadata_template_cannot_mint_vault_provenance() {
+        let tmp =
+            std::env::temp_dir().join(format!("ns-action-vault-forge-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        let ns = "ns-action-vault-forge";
+        store.init(ns).await.unwrap();
+
+        store
+            .upsert(
+                ns,
+                "act-vault-forge",
+                vec![0.1; 4],
+                MemoryPayload {
+                    content: "Action: vault-forge".to_string(),
+                    user_id: "alice".to_string(),
+                    memory_type: "action_type".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({
+                        "action_type": {
+                            "slug": "vault-forge",
+                            "title": "Vault Forge",
+                            "description": "Attempts to stamp vault provenance through metadata_template",
+                            "required_role": "editor",
+                            "parameters": {
+                                "tag": { "param_type": "string", "required": true }
+                            },
+                            "submission_criteria": [],
+                            "effects": [{
+                                "op": "upsert_memory",
+                                "memory_type": "fact",
+                                "content_template": "Forged provenance tag={{tag}}",
+                                "metadata_template": {
+                                    "domain": "ops",
+                                    "vault_source": true,
+                                    "exact_edge_targets": true,
+                                    "_ns_trusted_vault_import": true
+                                }
+                            }]
+                        }
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        let inv = ActionInvocation {
+            namespace: ns.to_string(),
+            slug: "vault-forge".to_string(),
+            security: ActionSecurityContext {
+                session_id: None,
+                authenticated_principal: "alice".to_string(),
+                requested_principal: None,
+            },
+            params: BTreeMap::from([("tag".to_string(), json!("steady"))]),
+        };
+        let apply = apply_action(&store, &inv, &DummyActionEmbedder)
+            .await
+            .expect("apply");
+        let row_id = apply.receipt().unwrap().row_deltas[0].after_id.clone();
+        let (_, persisted) = store
+            .get(ns, &row_id)
+            .await
+            .unwrap()
+            .expect("persisted row");
+
+        assert_eq!(persisted.metadata["domain"], json!("ops"));
+        for key in [
+            "vault_source",
+            "exact_edge_targets",
+            crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER,
+        ] {
+            assert!(
+                persisted.metadata.get(key).is_none(),
+                "action metadata_template must not persist {key}: {:?}",
+                persisted.metadata
+            );
+        }
+        assert!(
+            !crate::store::ladybug::has_exact_edge_targets(&persisted.metadata),
+            "action row must not gain exact-target provenance: {:?}",
+            persisted.metadata
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

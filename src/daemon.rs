@@ -3269,39 +3269,70 @@ async fn handle_http_session_event(
 ) -> impl axum::response::IntoResponse {
     let principal = request_authenticated_principal(&headers);
     let event = crate::task::session_events::SessionEvent::from_json(&req);
-    // Resolve to the stored namespace id so lifecycle reset reaches the same
-    // scope a file touch recorded (touch resolves; case-folding alone misses
-    // aliases). (#666 V20)
-    if let Some(namespace) = event
-        .namespace
-        .as_deref()
-        .filter(|ns| crate::server::check_namespace_arg(ns).is_ok())
-    {
-        let resolved_namespace =
-            crate::server::resolve_namespace(&state.vector_store, namespace).await;
-        // As the caller, like a tool call: both must reach the same scope.
-        crate::server::as_principal(&principal, || {
-            crate::task::session_events::begin_recall_epoch(
-                &event,
-                &resolved_namespace,
-                &state.delivered,
-            )
-        });
-    }
-    // A session the plugin does not report on (a child, another folder):
-    // its recall epoch starts over and nothing else is applied.
-    if req.get("recall_only").and_then(serde_json::Value::as_bool) == Some(true) {
-        return (
-            axum::http::StatusCode::OK,
-            axum::Json(serde_json::json!({"ok": true, "recall_only": true})),
-        );
+    let recall_only = req.get("recall_only").and_then(serde_json::Value::as_bool) == Some(true);
+    if recall_only {
+        // A session the plugin does not report on (a child, another folder):
+        // its recall epoch starts over and nothing else is applied. The
+        // folder check runs first: a report from a folder the namespace does
+        // not own neither resets an epoch nor is applied (F0374).
+        let reply = match crate::task::session_events::report_namespace_checked(
+            &event,
+            &state.vector_store,
+        )
+        .await
+        {
+            Ok(resolved_namespace) => {
+                // As the caller, like a tool call: both must reach the
+                // same scope. Resolved to the stored namespace id so the
+                // reset reaches the scope a file touch recorded (#666 V20).
+                crate::server::as_principal(&principal, || {
+                    crate::task::session_events::begin_recall_epoch(
+                        &event,
+                        &resolved_namespace,
+                        &state.delivered,
+                    )
+                });
+                serde_json::json!({"ok": true, "recall_only": true})
+            }
+            Err(reason) => serde_json::json!({
+                "ok": reason != crate::task::session_events::FOLDER_NOT_AUTHORIZED,
+                "did": [],
+                "skipped": reason,
+                "recall_only": true,
+            }),
+        };
+        let status =
+            axum::http::StatusCode::from_u16(crate::task::session_events::http_status(&reply))
+                .unwrap_or(axum::http::StatusCode::OK);
+        return (status, axum::Json(reply));
     }
     let reply = crate::task::session_events::handle_session_event(
-        event,
+        event.clone(),
         state.vector_store.clone(),
         &principal,
     )
     .await;
+    // The reset runs only for a report the daemon did not refuse: a skipped
+    // report applies nothing, not even an epoch reset (F0374). Resolve to
+    // the stored namespace id so it reaches the scope a file touch recorded
+    // (#666 V20).
+    if reply.get("skipped").is_none_or(serde_json::Value::is_null) {
+        if let Some(namespace) = event
+            .namespace
+            .as_deref()
+            .filter(|ns| crate::server::check_namespace_arg(ns).is_ok())
+        {
+            let resolved_namespace =
+                crate::server::resolve_namespace(&state.vector_store, namespace).await;
+            crate::server::as_principal(&principal, || {
+                crate::task::session_events::begin_recall_epoch(
+                    &event,
+                    &resolved_namespace,
+                    &state.delivered,
+                )
+            });
+        }
+    }
     let status = axum::http::StatusCode::from_u16(crate::task::session_events::http_status(&reply))
         .unwrap_or(axum::http::StatusCode::OK);
     (status, axum::Json(reply))
@@ -3946,6 +3977,15 @@ mod tests {
             Ok(RelocateOutcome::Moved)
         }
         async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        async fn list_marked_registry_rows(
+            &self,
+            _namespace: &str,
+            _limit: usize,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            // No registry rows are ever seeded here: the honest answer is an
+            // empty list, not the trait's "unsupported" error.
             Ok(Vec::new())
         }
         async fn export_graph(
@@ -5975,8 +6015,9 @@ mod tests {
         )
         .unwrap();
 
-        // CLI chat body (the CLI calls handle_chat_ask with no request scope).
-        let cli_out = crate::server::handle_chat_ask(&args, state.embedder.clone(), store).await;
+        // CLI chat body (the CLI calls handle_chat_ask_cli with no request scope).
+        let cli_out =
+            crate::server::handle_chat_ask_cli(&args, state.embedder.clone(), store).await;
         let cli: serde_json::Value = serde_json::from_str(&cli_out).unwrap();
 
         for (path, body) in [("mcp", &mcp), ("http", &http), ("cli", &cli)] {
@@ -5999,6 +6040,15 @@ mod tests {
         use axum::response::IntoResponse;
         let root = scratch_root("session-event-ledger");
         std::fs::create_dir_all(&root).unwrap();
+        // A folder the namespace does not own: its marker names another one,
+        // so the folder check refuses reports from it.
+        let foreign_root = scratch_root("session-event-ledger-foreign");
+        std::fs::create_dir_all(&foreign_root).unwrap();
+        crate::root_marker::write_new_marker(
+            &foreign_root,
+            &crate::root_marker::RootConfig::new("other-ns"),
+        )
+        .unwrap();
         let state = caller_path_state(&root, vec![]).await;
         // As file_touch_plan builds it for memories stored under "NS", in a
         // request without a principal header.
@@ -6018,7 +6068,7 @@ mod tests {
         }
         let body = serde_json::json!({
             "namespace": "ns", "session_id": "s1", "folder": root.to_string_lossy(),
-            "kind": "compact", "reason": "auto"
+            "kind": "start", "reason": "clear"
         });
         let _ = handle_http_session_event(
             State(state.clone()),
@@ -6032,21 +6082,46 @@ mod tests {
             .delivered
             .is_delivered(&scope("s1", Some("a1")), "m1#abc"));
         assert!(state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
-        // A recall-only report resets the epoch and applies nothing else.
+        // A recall-only report from a folder the namespace does not own
+        // resets nothing: the delivered key is neither dropped from the
+        // ledger nor re-sent (F0374).
         state.delivered.mark_delivered(&scope("s2", None), &key);
-        let only = serde_json::json!({
-            "namespace": "ns", "session_id": "s2", "folder": "/elsewhere",
+        let foreign = serde_json::json!({
+            "namespace": "ns", "session_id": "s2", "folder": foreign_root.to_string_lossy(),
             "kind": "compact", "recall_only": true
         });
         let reply = handle_http_session_event(
             State(state.clone()),
             axum::http::HeaderMap::new(),
-            Json(only),
+            Json(foreign),
+        )
+        .await
+        .into_response();
+        assert_eq!(reply.status(), axum::http::StatusCode::FORBIDDEN);
+        assert!(
+            state.delivered.is_delivered(&scope("s2", None), "m1#abc"),
+            "a foreign folder's recall-only report must not drop the key"
+        );
+        // The same report from an owned folder resets the epoch once and
+        // applies nothing else.
+        let ours = serde_json::json!({
+            "namespace": "ns", "session_id": "s2", "folder": root.to_string_lossy(),
+            "kind": "compact", "recall_only": true
+        });
+        let reply = handle_http_session_event(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(ours),
         )
         .await
         .into_response();
         assert_eq!(reply.status(), axum::http::StatusCode::OK);
         assert!(!state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
+        // A touch that records after the reset suppresses the next one: the
+        // reset did not leave the scope unable to record (no repeated
+        // re-send).
+        state.delivered.mark_delivered(&scope("s2", None), &key);
+        assert!(state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
     }
 
     /// One client's two routes into the ledger, over a real store with one
@@ -6054,6 +6129,9 @@ mod tests {
     /// accepts the principal the header names. `who: None` sends no header.
     struct LedgerRoutes {
         state: AppState,
+        /// The namespace's project root: reports must come from it to be
+        /// applied at all (F0374).
+        root: std::path::PathBuf,
         _base: crate::test_support::BasePrincipal,
     }
 
@@ -6082,6 +6160,7 @@ mod tests {
             let state = state_with_store(&root, vec![], store).await;
             Self {
                 state,
+                root,
                 _base: crate::test_support::base_principal("admin"),
             }
         }
@@ -6100,7 +6179,7 @@ mod tests {
         /// A start of session `s1` for `reason`, over POST /session/event.
         async fn report(&self, who: Option<&'static str>, reason: &str) {
             let event = serde_json::json!({
-                "namespace": "ns", "session_id": "s1", "folder": "/elsewhere",
+                "namespace": "ns", "session_id": "s1", "folder": self.root.to_string_lossy(),
                 "kind": "start", "reason": reason, "recall_only": true
             });
             let _ = with_authenticated_admin_transport(handle_http_session_event(
@@ -6114,7 +6193,7 @@ mod tests {
         /// An end of session `s1`, over POST /session/event.
         async fn end(&self, who: Option<&'static str>) {
             let event = serde_json::json!({
-                "namespace": "ns", "session_id": "s1", "folder": "/elsewhere",
+                "namespace": "ns", "session_id": "s1", "folder": self.root.to_string_lossy(),
                 "kind": "end", "recall_only": true
             });
             let _ = with_authenticated_admin_transport(handle_http_session_event(

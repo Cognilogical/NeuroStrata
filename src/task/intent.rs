@@ -190,6 +190,55 @@ pub fn names_an_owner(text: &str) -> bool {
         .any(|marker| contains_marker_phrase(&text, marker))
 }
 
+/// Whether the ruling clause (the clause carrying a ruling marker) attributes
+/// the ruling to an owner (F0443). Scans only marker-bearing clauses so an
+/// owner named elsewhere in the note does not attribute an unrelated ruling.
+pub fn names_an_owner_for_ruling(text: &str) -> bool {
+    let text = &plain_apostrophes(text);
+    for &marker in RULING_MARKERS {
+        let mut from = 0;
+        while let Some(rel) = find_ascii_ci(&text[from..], marker) {
+            let idx = from + rel;
+            from = idx + 1;
+            let end = idx + marker.len();
+            let mid_word = text[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+                || (marker.ends_with(|c: char| c.is_ascii_alphanumeric())
+                    && text[end..]
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_alphanumeric));
+            if mid_word {
+                continue;
+            }
+            if RULING_MARKERS_NEEDING_ACTION.contains(&marker)
+                && !starts_with_action_verb(&text[end..])
+            {
+                continue;
+            }
+            let clause_start = ruling_clause_start(text, idx);
+            let clause = text[clause_start..idx].to_lowercase();
+            let negated = clause.split_whitespace().any(|w| {
+                RULING_NEGATIONS
+                    .contains(&w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\''))
+            });
+            if negated {
+                continue;
+            }
+            let clause_end = text[end..]
+                .find(['.', '!', '?', '\n'])
+                .map(|i| end + i + 1)
+                .unwrap_or(text.len());
+            if names_an_owner(&text[clause_start..clause_end]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The verbs that make a [`RULING_MARKERS_NEEDING_ACTION`] marker a ruling.
 const RULING_ACTION_VERBS: &[&str] = &[
     "wait", "rerun", "run", "re-run", "fix", "update", "check", "build", "test", "push", "rebuild",
@@ -396,6 +445,19 @@ mod tests {
         ] {
             assert!(names_an_owner(note), "{note:?} names the owner");
         }
+    }
+
+    /// F0443: owner attribution follows the ruling clause, not the whole note.
+    #[test]
+    fn names_an_owner_for_ruling_is_scoped_to_the_ruling_clause() {
+        assert!(
+            !names_an_owner_for_ruling("the owner mentioned it, but decided to rerun"),
+            "owner in a different clause must not attribute the ruling"
+        );
+        assert!(names_an_owner_for_ruling(
+            "owner: decided to skip the rerun"
+        ));
+        assert!(!names_an_owner_for_ruling("decided to rerun"));
     }
 
     #[test]
