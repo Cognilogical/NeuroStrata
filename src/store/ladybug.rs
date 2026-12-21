@@ -41462,9 +41462,28 @@ eurostrata\src\daemon.rs",
             .map_err(|e| format!("module root {} is unreadable: {e}", root_file.display()))?;
         let mut out = vec![(root_name, root_text)];
         let module_dir = root_file.with_extension("");
-        if let Ok(dir_meta) = std::fs::symlink_metadata(&module_dir) {
-            if !dir_meta.file_type().is_symlink() && dir_meta.is_dir() {
+        match std::fs::symlink_metadata(&module_dir) {
+            Ok(dir_meta) => {
+                if dir_meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "module directory is a symlink and will not be followed: {}",
+                        module_dir.display()
+                    ));
+                }
+                if !dir_meta.is_dir() {
+                    return Err(format!(
+                        "module directory is not a directory: {}",
+                        module_dir.display()
+                    ));
+                }
                 walk_ladybug_module_dir(&module_dir, parent, &mut out)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "module directory {} is unreadable: {e}",
+                    module_dir.display()
+                ));
             }
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -41488,19 +41507,32 @@ eurostrata\src\daemon.rs",
             let meta = std::fs::symlink_metadata(&path)
                 .map_err(|e| format!("module entry {} is unreadable: {e}", path.display()))?;
             if meta.file_type().is_symlink() {
-                continue;
+                return Err(format!(
+                    "module entry is a symlink and will not be followed: {}",
+                    path.display()
+                ));
             }
             if meta.is_dir() {
                 walk_ladybug_module_dir(&path, base_parent, out)?;
-            } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
-                let rel = path
-                    .strip_prefix(base_parent)
-                    .map_err(|e| format!("module path {} escapes its tree: {e}", path.display()))?
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let text = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("module file {} is unreadable: {e}", path.display()))?;
-                out.push((rel, text));
+            } else if meta.is_file() {
+                if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    let rel = path
+                        .strip_prefix(base_parent)
+                        .map_err(|e| {
+                            format!("module path {} escapes its tree: {e}", path.display())
+                        })?
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let text = std::fs::read_to_string(&path).map_err(|e| {
+                        format!("module file {} is unreadable: {e}", path.display())
+                    })?;
+                    out.push((rel, text));
+                }
+            } else {
+                return Err(format!(
+                    "module entry is not a regular file or directory: {}",
+                    path.display()
+                ));
             }
         }
         Ok(())
@@ -41564,10 +41596,13 @@ eurostrata\src\daemon.rs",
             return None;
         }
         if bytes[j] == b'\\' {
-            let mut k = j + 1;
-            while k < bytes.len() && k <= quote + 12 {
+            let mut k = j + 2;
+            while k < bytes.len() && k <= quote + 16 {
                 if bytes[k] == b'\'' {
                     return Some(k + 1);
+                }
+                if bytes[k] == b'\n' {
+                    return None;
                 }
                 k += 1;
             }
@@ -41970,6 +42005,215 @@ eurostrata\src\daemon.rs",
             "error must name max_db_size: {error}"
         );
         let _ = std::fs::remove_dir_all(&tree);
+    }
+
+    #[test]
+    fn production_scan_rejects_empty_comment_only_and_test_only_trees() {
+        let error = production_ladybug_sources(&[]).expect_err("empty tree must fail");
+        assert!(
+            error.contains("no Ladybug"),
+            "error must say no sources were found: {error}"
+        );
+
+        let comment_only = vec![(
+            "ladybug.rs".to_string(),
+            "// pub fn for_testing() { Self::with_system_config(); }\n// Database::new\n"
+                .to_string(),
+        )];
+        let error =
+            production_ladybug_sources(&comment_only).expect_err("comment-only tree must fail");
+        assert!(
+            error.contains("no production"),
+            "error must say no production sources were found: {error}"
+        );
+
+        let test_only = vec![(
+            "ladybug.rs".to_string(),
+            "#[cfg(test)]\nmod tests {\n    pub fn for_testing() {\n        Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    }\n}\n"
+                .to_string(),
+        )];
+        let error =
+            production_ladybug_sources(&test_only).expect_err("test-module-only tree must fail");
+        assert!(
+            error.contains("no production"),
+            "error must say no production sources were found: {error}"
+        );
+
+        let external_test_only = vec![
+            (
+                "ladybug.rs".to_string(),
+                "pub mod limits;\n#[cfg(test)]\nmod store_limits_tests;\npub fn other() {}\n"
+                    .to_string(),
+            ),
+            (
+                "ladybug/store_limits_tests.rs".to_string(),
+                "pub fn for_testing() {\n    Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n}\n"
+                    .to_string(),
+            ),
+        ];
+        let production = production_ladybug_sources(&external_test_only)
+            .expect("root production code remains after excluding the external test module");
+        assert!(
+            !production
+                .iter()
+                .any(|(rel, _)| rel == "ladybug/store_limits_tests.rs"),
+            "externally declared #[cfg(test)] module must be excluded"
+        );
+        let error = check_for_testing_uses_small_max_db_size(
+            &production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .expect_err("test-only external module must not satisfy the for_testing guard");
+        assert!(
+            error.contains("for_testing exists"),
+            "error must say production for_testing is missing: {error}"
+        );
+    }
+
+    #[test]
+    fn comment_only_for_testing_body_does_not_satisfy_guard() {
+        let tree = write_temp_ladybug_tree(
+            "comment-only-for-testing",
+            &[(
+                "ladybug.rs",
+                "pub fn other() {}\n// pub fn for_testing() {\n//     Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n// }\n",
+            )],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let error = check_for_testing_uses_small_max_db_size(&production)
+            .expect_err("comment-only for_testing must not satisfy the guard");
+        assert!(
+            error.contains("for_testing exists"),
+            "error must say production for_testing is missing: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&tree);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn module_tree_reader_fails_closed_on_symlinks_and_non_directory_child() {
+        use std::os::unix::fs::symlink;
+
+        let root_only = write_temp_ladybug_tree(
+            "reader-root-only",
+            &[("ladybug.rs", "pub struct LadybugStore;\n")],
+        );
+        let modules = read_ladybug_module_tree(&root_only.join("ladybug.rs"))
+            .expect("missing optional child directory is allowed only when NotFound");
+        assert_eq!(modules.len(), 1);
+        let _ = std::fs::remove_dir_all(&root_only);
+
+        let link_root_tree = write_temp_ladybug_tree(
+            "reader-link-root",
+            &[("ladybug.rs", "pub struct LadybugStore;\n")],
+        );
+        let linked_root = link_root_tree.join("linked.rs");
+        symlink("ladybug.rs", &linked_root).expect("symlink root fixture");
+        let error = read_ladybug_module_tree(&linked_root).expect_err("symlinked root must fail");
+        assert!(
+            error.contains("symlink"),
+            "error must name the symlink root: {error}"
+        );
+
+        let link_dir_tree = write_temp_ladybug_tree(
+            "reader-link-dir",
+            &[("ladybug.rs", "pub struct LadybugStore;\n")],
+        );
+        let real_dir = write_temp_ladybug_tree(
+            "reader-link-dir-target",
+            &[("ladybug/child.rs", "fn child() {}\n")],
+        );
+        symlink(real_dir.join("ladybug"), link_dir_tree.join("ladybug"))
+            .expect("symlink module directory fixture");
+        let error = read_ladybug_module_tree(&link_dir_tree.join("ladybug.rs"))
+            .expect_err("symlinked module directory must fail");
+        assert!(
+            error.contains("symlink"),
+            "error must name the symlink module directory: {error}"
+        );
+
+        let link_child_tree = write_temp_ladybug_tree(
+            "reader-link-child",
+            &[
+                ("ladybug.rs", "pub struct LadybugStore;\n"),
+                ("ladybug/real.rs", "fn real() {}\n"),
+            ],
+        );
+        symlink("real.rs", link_child_tree.join("ladybug/linked.rs"))
+            .expect("symlink child fixture");
+        let error = read_ladybug_module_tree(&link_child_tree.join("ladybug.rs"))
+            .expect_err("symlinked child file must fail");
+        assert!(
+            error.contains("symlink"),
+            "error must name the symlink child file: {error}"
+        );
+
+        let link_subdir_tree = write_temp_ladybug_tree(
+            "reader-link-subdir",
+            &[
+                ("ladybug.rs", "pub struct LadybugStore;\n"),
+                ("ladybug/real.rs", "fn real() {}\n"),
+            ],
+        );
+        fs_symlink_dir_fixture(
+            real_dir.join("ladybug"),
+            link_subdir_tree.join("ladybug/linked"),
+        );
+        let error = read_ladybug_module_tree(&link_subdir_tree.join("ladybug.rs"))
+            .expect_err("symlinked child directory must fail");
+        assert!(
+            error.contains("symlink"),
+            "error must name the symlink child directory: {error}"
+        );
+
+        let non_dir_tree = write_temp_ladybug_tree(
+            "reader-non-dir",
+            &[
+                ("ladybug.rs", "pub struct LadybugStore;\n"),
+                ("ladybug", "not a directory\n"),
+            ],
+        );
+        let error = read_ladybug_module_tree(&non_dir_tree.join("ladybug.rs"))
+            .expect_err("a non-directory sibling ladybug path must fail closed");
+        assert!(
+            error.contains("not a directory"),
+            "error must explain the non-directory module path: {error}"
+        );
+
+        let _ = std::fs::remove_dir_all(&link_root_tree);
+        let _ = std::fs::remove_dir_all(&link_dir_tree);
+        let _ = std::fs::remove_dir_all(&link_child_tree);
+        let _ = std::fs::remove_dir_all(&link_subdir_tree);
+        let _ = std::fs::remove_dir_all(&non_dir_tree);
+        let _ = std::fs::remove_dir_all(&real_dir);
+    }
+
+    #[cfg(unix)]
+    fn fs_symlink_dir_fixture(target: std::path::PathBuf, link: std::path::PathBuf) {
+        std::os::unix::fs::symlink(target, link).expect("symlink directory fixture");
+    }
+
+    #[test]
+    fn char_literal_end_handles_escaped_quote_and_escape_sequences() {
+        assert_eq!(char_literal_end(b"'\\''", 0), Some(4));
+        assert_eq!(char_literal_end(b"'\\\\'", 0), Some(4));
+        assert_eq!(char_literal_end(b"'\\n'", 0), Some(4));
+        assert_eq!(char_literal_end(b"'\\x7f'", 0), Some(6));
+        assert_eq!(char_literal_end(b"'a'", 0), Some(3));
+        assert_eq!(char_literal_end(b"'a", 0), None);
+        let stripped = strip_rust_comments("let c = '\\''; // comment\nlet d = 1;");
+        assert!(
+            stripped.contains("let c = '\\'';"),
+            "escaped quote char literal must survive comment stripping: {stripped}"
+        );
+        assert!(
+            !stripped.contains("comment"),
+            "trailing comment must be stripped: {stripped}"
+        );
     }
 
     /// A declaration naming something that was never ingested links nothing,
@@ -52002,15 +52246,9 @@ eurostrata\src\daemon.rs",
                 continue;
             }
             if b == b'\'' {
-                if i + 2 < bytes.len() && bytes[i + 1] == b'\\' {
-                    let end = (i + 4).min(bytes.len());
+                if let Some(end) = char_literal_end(bytes, i) {
                     out.extend_from_slice(&bytes[i..end]);
                     i = end;
-                    continue;
-                }
-                if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
-                    out.extend_from_slice(&bytes[i..i + 3]);
-                    i += 3;
                     continue;
                 }
             }

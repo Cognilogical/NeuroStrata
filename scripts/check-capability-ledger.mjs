@@ -269,19 +269,102 @@ function existsRepoFile(root, rel) {
   return { ok: fs.existsSync(abs), abs, rel: norm.value }
 }
 
-function collectRsFiles(dir, out = []) {
-  let entries
+function lstatOrNull(abs) {
   try {
-    entries = fs.readdirSync(dir, { withFileTypes: true })
-  } catch {
+    return { ok: true, stat: fs.lstatSync(abs) }
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return { ok: true, stat: null }
+    return { ok: false, error: e }
+  }
+}
+
+function findSymlinkInRepoPath(root, rel) {
+  const parts = rel.split('/')
+  let cur = root
+  for (let i = 0; i < parts.length; i++) {
+    cur = path.join(cur, parts[i])
+    const res = lstatOrNull(cur)
+    if (!res.ok) {
+      return {
+        error: res.error,
+        rel: parts.slice(0, i + 1).join('/')
+      }
+    }
+    if (!res.stat) return null
+    if (res.stat.isSymbolicLink()) {
+      return {
+        symlink: true,
+        rel: parts.slice(0, i + 1).join('/')
+      }
+    }
+  }
+  return null
+}
+
+function collectRsFiles(dir, ctx, errors, out = []) {
+  const top = lstatOrNull(dir)
+  if (!top.ok) {
+    errors.push(
+      err(
+        CAPABILITIES_FILE,
+        `${ctx}: cannot inspect module directory ${dir}: ${top.error.message}`
+      )
+    )
     return out
   }
-  entries.sort((a, b) => a.name.localeCompare(b.name))
-  for (const ent of entries) {
-    const p = path.join(dir, ent.name)
-    if (ent.isSymbolicLink()) continue
-    if (ent.isDirectory()) collectRsFiles(p, out)
-    else if (ent.isFile() && ent.name.endsWith('.rs')) out.push(p)
+  if (!top.stat) return out
+  if (top.stat.isSymbolicLink()) {
+    errors.push(
+      err(
+        CAPABILITIES_FILE,
+        `${ctx}: module directory is a symlink and will not be followed: ${dir}`
+      )
+    )
+    return out
+  }
+  if (!top.stat.isDirectory()) {
+    errors.push(
+      err(CAPABILITIES_FILE, `${ctx}: module path is not a directory: ${dir}`)
+    )
+    return out
+  }
+  let names
+  try {
+    names = fs.readdirSync(dir)
+  } catch (e) {
+    errors.push(
+      err(
+        CAPABILITIES_FILE,
+        `${ctx}: module directory ${dir} is unreadable: ${e.message}`
+      )
+    )
+    return out
+  }
+  names.sort()
+  for (const name of names) {
+    const p = path.join(dir, name)
+    const meta = lstatOrNull(p)
+    if (!meta.ok) {
+      errors.push(
+        err(
+          CAPABILITIES_FILE,
+          `${ctx}: cannot inspect module entry ${p}: ${meta.error.message}`
+        )
+      )
+      continue
+    }
+    if (!meta.stat) continue
+    if (meta.stat.isSymbolicLink()) {
+      errors.push(
+        err(
+          CAPABILITIES_FILE,
+          `${ctx}: module directory contains a symlink and will not follow it: ${p}`
+        )
+      )
+      continue
+    }
+    if (meta.stat.isDirectory()) collectRsFiles(p, ctx, errors, out)
+    else if (meta.stat.isFile() && name.endsWith('.rs')) out.push(p)
   }
   return out
 }
@@ -293,18 +376,40 @@ function rustFnPattern(symbol) {
   )
 }
 
-function hasRustFnSymbol(candidates, symbol) {
+function hasRustFnSymbol(candidates, symbol, ctx, errors) {
   const re = rustFnPattern(symbol)
   for (const abs of candidates) {
-    if (!fs.existsSync(abs)) continue
-    let stat
-    try {
-      stat = fs.statSync(abs)
-    } catch {
+    const meta = lstatOrNull(abs)
+    if (!meta.ok) {
+      errors.push(
+        err(
+          CAPABILITIES_FILE,
+          `${ctx}: cannot inspect file ${abs}: ${meta.error.message}`
+        )
+      )
       continue
     }
-    if (!stat.isFile()) continue
-    if (re.test(readText(abs))) return true
+    if (!meta.stat) continue
+    if (meta.stat.isSymbolicLink()) {
+      errors.push(
+        err(
+          CAPABILITIES_FILE,
+          `${ctx}: candidate file is a symlink and will not be followed: ${abs}`
+        )
+      )
+      continue
+    }
+    if (!meta.stat.isFile()) continue
+    let text
+    try {
+      text = readText(abs)
+    } catch (e) {
+      errors.push(
+        err(CAPABILITIES_FILE, `${ctx}: cannot read file ${abs}: ${e.message}`)
+      )
+      continue
+    }
+    if (re.test(text)) return true
   }
   return false
 }
@@ -324,26 +429,104 @@ export function validateAnchor(anchor, root, ctx) {
     return errors
   }
   const abs = path.join(root, normalized.value)
-  let stat = null
-  try {
-    stat = fs.statSync(abs)
-  } catch {
-    stat = null
+  const symlinkCheck = findSymlinkInRepoPath(root, normalized.value)
+  if (symlinkCheck && symlinkCheck.error) {
+    errors.push(
+      err(
+        CAPABILITIES_FILE,
+        `${ctx}.file cannot be inspected (${symlinkCheck.rel}): ${symlinkCheck.error.message}`
+      )
+    )
+    return errors
   }
-  if (kind === 'rust_fn' && (!stat || stat.isDirectory())) {
-    const candidates = []
-    if (stat && stat.isDirectory()) candidates.push(...collectRsFiles(abs))
-    const sibling = `${abs}.rs`
-    try {
-      if (fs.statSync(sibling).isFile()) candidates.push(sibling)
-    } catch {
-      /* no sibling module root */
-    }
-    if (!stat && candidates.length === 0) {
-      errors.push(err(CAPABILITIES_FILE, `${ctx}.file not found: ${file}`))
+  if (symlinkCheck && symlinkCheck.symlink) {
+    errors.push(
+      err(
+        CAPABILITIES_FILE,
+        `${ctx}.file path contains a symlink and will not be followed: ${symlinkCheck.rel}`
+      )
+    )
+    return errors
+  }
+  const absStat = lstatOrNull(abs)
+  if (!absStat.ok) {
+    errors.push(
+      err(
+        CAPABILITIES_FILE,
+        `${ctx}.file cannot be inspected: ${file}: ${absStat.error.message}`
+      )
+    )
+    return errors
+  }
+  const stat = absStat.stat
+  if (stat && stat.isSymbolicLink()) {
+    errors.push(
+      err(
+        CAPABILITIES_FILE,
+        `${ctx}.file is a symlink and will not be followed: ${file}`
+      )
+    )
+    return errors
+  }
+  if (kind === 'rust_fn') {
+    if (stat && !stat.isDirectory() && !stat.isFile()) {
+      errors.push(
+        err(CAPABILITIES_FILE, `${ctx}.file is not a regular file: ${file}`)
+      )
       return errors
     }
-    if (!hasRustFnSymbol(candidates, symbol))
+    const candidates = []
+    if (stat && stat.isFile()) {
+      candidates.push(abs)
+    } else {
+      if (stat && stat.isDirectory()) {
+        collectRsFiles(abs, `${ctx}.file`, errors, candidates)
+        if (errors.length > 0) return errors
+      }
+      const extensionless = path.posix.extname(normalized.value) === ''
+      if (extensionless) {
+        const sibling = `${abs}.rs`
+        const siblingStat = lstatOrNull(sibling)
+        if (!siblingStat.ok) {
+          errors.push(
+            err(
+              CAPABILITIES_FILE,
+              `${ctx}.file sibling cannot be inspected (${file}.rs): ${siblingStat.error.message}`
+            )
+          )
+          return errors
+        }
+        if (siblingStat.stat) {
+          if (siblingStat.stat.isSymbolicLink()) {
+            errors.push(
+              err(
+                CAPABILITIES_FILE,
+                `${ctx}.file sibling is a symlink and will not be followed: ${file}.rs`
+              )
+            )
+            return errors
+          }
+          if (!siblingStat.stat.isFile()) {
+            errors.push(
+              err(
+                CAPABILITIES_FILE,
+                `${ctx}.file sibling is not a regular file: ${file}.rs`
+              )
+            )
+            return errors
+          }
+          candidates.push(sibling)
+        }
+      }
+      if (!stat && candidates.length === 0) {
+        errors.push(err(CAPABILITIES_FILE, `${ctx}.file not found: ${file}`))
+        return errors
+      }
+    }
+    const before = errors.length
+    const found = hasRustFnSymbol(candidates, symbol, `${ctx}.file`, errors)
+    if (errors.length > before) return errors
+    if (!found)
       errors.push(err(CAPABILITIES_FILE, `${ctx}.symbol not found: ${symbol}`))
     return errors
   }
@@ -357,9 +540,20 @@ export function validateAnchor(anchor, root, ctx) {
     )
     return errors
   }
-  const content = readText(abs)
+  let content
+  try {
+    content = readText(abs)
+  } catch (e) {
+    errors.push(
+      err(CAPABILITIES_FILE, `${ctx}.file is unreadable: ${file}: ${e.message}`)
+    )
+    return errors
+  }
   if (kind === 'rust_fn') {
-    if (!hasRustFnSymbol([abs], symbol))
+    const before = errors.length
+    const found = hasRustFnSymbol([abs], symbol, `${ctx}.file`, errors)
+    if (errors.length > before) return errors
+    if (!found)
       errors.push(err(CAPABILITIES_FILE, `${ctx}.symbol not found: ${symbol}`))
   } else if (kind === 'ts_fn') {
     const re = new RegExp(

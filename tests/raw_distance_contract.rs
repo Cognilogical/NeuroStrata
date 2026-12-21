@@ -19,7 +19,13 @@ fn exact_identifier_source_paths_exist() {
     ];
     for p in paths {
         let path = Path::new(p);
-        assert!(path.exists(), "Source file must exist: {}", p);
+        let meta = std::fs::symlink_metadata(path)
+            .unwrap_or_else(|e| panic!("Source file must exist: {p}: {e}"));
+        assert!(
+            !meta.file_type().is_symlink(),
+            "Source file must not be a symlink: {p}"
+        );
+        assert!(meta.is_file(), "Source path must be a regular file: {p}");
     }
 }
 
@@ -27,33 +33,92 @@ fn exact_identifier_source_paths_exist() {
 /// mention is not enough: the declaration itself (`fn <name>` / `pub struct
 /// <name>`) must be present, so a removed or renamed method cannot pass by
 /// leaving its name behind in a comment.
+fn check_trait_declarations(traits_text: &str) -> Result<(), String> {
+    let tokens = lex_rust(traits_text);
+    let (code, _) = strip_cfg_test_modules(&tokens);
+    // Method declarations. The `fn` token rules out doc-comment mentions and
+    // string literals; comments are stripped by the lexer.
+    for name in ["nearest_by_raw_distance", "find_active_exact_content"] {
+        if !tokens_contain_ident_declaration(&code, "fn", name) {
+            return Err(format!("traits.rs must declare: fn {name}"));
+        }
+    }
+
+    // Type declarations. The `pub struct` tokens rule out bare-name mentions.
+    for name in [
+        "RawDistanceQuery",
+        "RawDistanceCandidate",
+        "ExactContentCandidate",
+    ] {
+        if !tokens_contain_pub_struct(&code, name) {
+            return Err(format!("traits.rs must declare: pub struct {name}"));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn trait_source_declares_contract_names() {
     let traits_text = std::fs::read_to_string("src/traits.rs").expect("traits.rs readable");
+    check_trait_declarations(&traits_text).unwrap_or_else(|error| panic!("{error}"));
+}
 
-    // Method declarations. The `fn` prefix rules out doc-comment mentions.
-    let methods = ["fn nearest_by_raw_distance", "fn find_active_exact_content"];
-    for decl in methods {
-        assert!(
-            traits_text.contains(decl),
-            "traits.rs must declare: {}",
-            decl
-        );
-    }
+#[test]
+fn trait_declarations_reject_comment_and_string_mentions() {
+    let valid = "fn nearest_by_raw_distance();\nfn find_active_exact_content();\n\
+                 pub struct RawDistanceQuery;\npub struct RawDistanceCandidate;\n\
+                 pub struct ExactContentCandidate;\n";
+    check_trait_declarations(valid).expect("control fixture must pass");
 
-    // Type declarations. The `pub struct` prefix rules out bare-name mentions.
-    let types = [
-        "pub struct RawDistanceQuery",
-        "pub struct RawDistanceCandidate",
-        "pub struct ExactContentCandidate",
-    ];
-    for decl in types {
-        assert!(
-            traits_text.contains(decl),
-            "traits.rs must declare: {}",
-            decl
-        );
-    }
+    let comment_only = "// fn nearest_by_raw_distance();\n\
+                        // fn find_active_exact_content();\n\
+                        // pub struct RawDistanceQuery;\n\
+                        // pub struct RawDistanceCandidate;\n\
+                        // pub struct ExactContentCandidate;\n";
+    let error = check_trait_declarations(comment_only)
+        .expect_err("comment-only trait declarations must fail");
+    assert!(
+        error.contains("nearest_by_raw_distance"),
+        "error must name the missing method: {error}"
+    );
+
+    let block_comment_only = "/* fn nearest_by_raw_distance();\n\
+                              fn find_active_exact_content();\n\
+                              pub struct RawDistanceQuery;\n\
+                              pub struct RawDistanceCandidate;\n\
+                              pub struct ExactContentCandidate; */\n";
+    let error = check_trait_declarations(block_comment_only)
+        .expect_err("block-comment-only trait declarations must fail");
+    assert!(
+        error.contains("nearest_by_raw_distance"),
+        "error must name the missing method: {error}"
+    );
+
+    let string_only = "const FAKE: &str = \"fn nearest_by_raw_distance(); \
+                       fn find_active_exact_content(); \
+                       pub struct RawDistanceQuery;\
+                       pub struct RawDistanceCandidate;\
+                       pub struct ExactContentCandidate;\";\n";
+    let error = check_trait_declarations(string_only)
+        .expect_err("string-literal-only trait declarations must fail");
+    assert!(
+        error.contains("nearest_by_raw_distance"),
+        "error must name the missing method: {error}"
+    );
+
+    let test_module_only = "fn nearest_by_raw_distance();\n\
+        fn find_active_exact_content();\n\
+        #[cfg(test)] mod tests {\n\
+        pub struct RawDistanceQuery;\n\
+        pub struct RawDistanceCandidate;\n\
+        pub struct ExactContentCandidate;\n\
+    }\n";
+    let error = check_trait_declarations(test_module_only)
+        .expect_err("test-module-only trait declarations must fail");
+    assert!(
+        error.contains("RawDistanceQuery"),
+        "error must name the missing type: {error}"
+    );
 }
 
 /// Reads the active Ladybug module tree: the root `ladybug.rs` plus every
@@ -88,9 +153,28 @@ fn read_module_tree(root_file: &Path) -> Result<Vec<(String, String)>, String> {
         .map_err(|e| format!("module root {} is unreadable: {e}", root_file.display()))?;
     let mut out = vec![(root_name, root_text)];
     let module_dir = root_file.with_extension("");
-    if let Ok(dir_meta) = std::fs::symlink_metadata(&module_dir) {
-        if !dir_meta.file_type().is_symlink() && dir_meta.is_dir() {
+    match std::fs::symlink_metadata(&module_dir) {
+        Ok(dir_meta) => {
+            if dir_meta.file_type().is_symlink() {
+                return Err(format!(
+                    "module directory is a symlink and will not be followed: {}",
+                    module_dir.display()
+                ));
+            }
+            if !dir_meta.is_dir() {
+                return Err(format!(
+                    "module directory is not a directory: {}",
+                    module_dir.display()
+                ));
+            }
             walk_module_dir(&module_dir, parent, &mut out)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "module directory {} is unreadable: {e}",
+                module_dir.display()
+            ));
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -114,19 +198,29 @@ fn walk_module_dir(
         let meta = std::fs::symlink_metadata(&path)
             .map_err(|e| format!("module entry {} is unreadable: {e}", path.display()))?;
         if meta.file_type().is_symlink() {
-            continue;
+            return Err(format!(
+                "module entry is a symlink and will not be followed: {}",
+                path.display()
+            ));
         }
         if meta.is_dir() {
             walk_module_dir(&path, base_parent, out)?;
-        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            let rel = path
-                .strip_prefix(base_parent)
-                .map_err(|e| format!("module path {} escapes its tree: {e}", path.display()))?
-                .to_string_lossy()
-                .replace('\\', "/");
-            let text = std::fs::read_to_string(&path)
-                .map_err(|e| format!("module file {} is unreadable: {e}", path.display()))?;
-            out.push((rel, text));
+        } else if meta.is_file() {
+            if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let rel = path
+                    .strip_prefix(base_parent)
+                    .map_err(|e| format!("module path {} escapes its tree: {e}", path.display()))?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("module file {} is unreadable: {e}", path.display()))?;
+                out.push((rel, text));
+            }
+        } else {
+            return Err(format!(
+                "module entry is not a regular file or directory: {}",
+                path.display()
+            ));
         }
     }
     Ok(())
@@ -165,47 +259,497 @@ fn write_temp_tree(label: &str, files: &[(&str, &str)]) -> PathBuf {
     root
 }
 
-/// Return the body of the `impl <trait> for <type>` block across the combined
-/// module sources, if any. The block runs from the `impl ... for ...` header
-/// to the next top-level `impl ` (column 0), so only the declarations inside
-/// *this* impl are returned, never same-named methods from another impl block.
-fn impl_block_in_sources(
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TokKind {
+    Ident,
+    Punct,
+    Literal,
+}
+
+#[derive(Clone, Debug)]
+struct Tok {
+    kind: TokKind,
+    text: String,
+}
+
+fn tokens_is(tokens: &[Tok], index: usize, text: &str) -> bool {
+    tokens
+        .get(index)
+        .is_some_and(|tok| tok.kind != TokKind::Literal && tok.text == text)
+}
+
+fn tokens_ident_is(tokens: &[Tok], index: usize, text: &str) -> bool {
+    tokens
+        .get(index)
+        .is_some_and(|tok| tok.kind == TokKind::Ident && tok.text == text)
+}
+
+fn tokens_contain_ident_declaration(tokens: &[Tok], keyword: &str, name: &str) -> bool {
+    tokens.windows(2).any(|pair| {
+        pair[0].kind == TokKind::Ident
+            && pair[0].text == keyword
+            && pair[1].kind == TokKind::Ident
+            && pair[1].text == name
+    })
+}
+
+fn tokens_contain_pub_struct(tokens: &[Tok], name: &str) -> bool {
+    tokens.windows(3).any(|triple| {
+        triple[0].kind == TokKind::Ident
+            && triple[0].text == "pub"
+            && triple[1].kind == TokKind::Ident
+            && triple[1].text == "struct"
+            && triple[2].kind == TokKind::Ident
+            && triple[2].text == name
+    })
+}
+
+fn raw_string_end(bytes: &[u8], r_pos: usize) -> Option<usize> {
+    let mut j = r_pos + 1;
+    let mut hashes = 0usize;
+    while j < bytes.len() && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j >= bytes.len() || bytes[j] != b'"' {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() {
+        if bytes[j] == b'"' {
+            let mut seen = 0usize;
+            while seen < hashes && j + 1 + seen < bytes.len() && bytes[j + 1 + seen] == b'#' {
+                seen += 1;
+            }
+            if seen == hashes {
+                return Some(j + 1 + hashes);
+            }
+        }
+        j += 1;
+    }
+    Some(bytes.len())
+}
+
+fn normal_string_end(bytes: &[u8], quote: usize) -> usize {
+    let mut j = quote + 1;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'"' {
+            return j + 1;
+        }
+        j += 1;
+    }
+    bytes.len()
+}
+
+fn char_literal_end(bytes: &[u8], quote: usize) -> Option<usize> {
+    let j = quote + 1;
+    if j >= bytes.len() {
+        return None;
+    }
+    if bytes[j] == b'\\' {
+        let mut k = j + 2;
+        while k < bytes.len() && k <= quote + 16 {
+            if bytes[k] == b'\'' {
+                return Some(k + 1);
+            }
+            if bytes[k] == b'\n' {
+                return None;
+            }
+            k += 1;
+        }
+        return None;
+    }
+    let width = if bytes[j] < 0x80 {
+        1
+    } else if bytes[j] & 0xE0 == 0xC0 {
+        2
+    } else if bytes[j] & 0xF0 == 0xE0 {
+        3
+    } else if bytes[j] & 0xF8 == 0xF0 {
+        4
+    } else {
+        1
+    };
+    if j + width < bytes.len() && bytes[j + width] == b'\'' {
+        Some(j + width + 1)
+    } else {
+        None
+    }
+}
+
+fn lex_rust(src: &str) -> Vec<Tok> {
+    let bytes = src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                let mut depth = 1usize;
+                i += 2;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+        }
+        let raw_prefix = if b == b'r' {
+            Some(i)
+        } else if (b == b'b' || b == b'c') && i + 1 < bytes.len() && bytes[i + 1] == b'r' {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(r_pos) = raw_prefix {
+            if let Some(end) = raw_string_end(bytes, r_pos) {
+                out.push(Tok {
+                    kind: TokKind::Literal,
+                    text: src[i..end].to_string(),
+                });
+                i = end;
+                continue;
+            }
+            if b == b'r'
+                && i + 2 < bytes.len()
+                && bytes[i + 1] == b'#'
+                && (bytes[i + 2].is_ascii_alphabetic() || bytes[i + 2] == b'_')
+            {
+                i += 2;
+                continue;
+            }
+        }
+        let string_prefix = if b == b'"' {
+            Some(i)
+        } else if (b == b'b' || b == b'c') && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(quote) = string_prefix {
+            let end = normal_string_end(bytes, quote);
+            out.push(Tok {
+                kind: TokKind::Literal,
+                text: src[i..end].to_string(),
+            });
+            i = end;
+            continue;
+        }
+        let char_prefix = if b == b'\'' {
+            Some(i)
+        } else if b == b'b' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(quote) = char_prefix {
+            if let Some(end) = char_literal_end(bytes, quote) {
+                out.push(Tok {
+                    kind: TokKind::Literal,
+                    text: src[i..end].to_string(),
+                });
+                i = end;
+                continue;
+            }
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.push(Tok {
+                kind: TokKind::Ident,
+                text: src[start..i].to_string(),
+            });
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'_'
+                    || (bytes[i] == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit()))
+            {
+                i += 1;
+            }
+            out.push(Tok {
+                kind: TokKind::Literal,
+                text: src[start..i].to_string(),
+            });
+            continue;
+        }
+        let ch = src[i..].chars().next().expect("valid UTF-8 char boundary");
+        out.push(Tok {
+            kind: TokKind::Punct,
+            text: ch.to_string(),
+        });
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn matching_delim_end(tokens: &[Tok], open: usize, open_ch: &str, close_ch: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut j = open;
+    while j < tokens.len() {
+        if tokens[j].kind == TokKind::Punct {
+            if tokens[j].text == open_ch {
+                depth += 1;
+            } else if tokens[j].text == close_ch {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j + 1);
+                }
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn parse_attribute(tokens: &[Tok], start: usize) -> Option<(usize, bool)> {
+    if !tokens_is(tokens, start, "#") || !tokens_is(tokens, start + 1, "[") {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut j = start + 2;
+    while j < tokens.len() {
+        if tokens[j].kind == TokKind::Punct {
+            if tokens[j].text == "[" {
+                depth += 1;
+            } else if tokens[j].text == "]" {
+                depth -= 1;
+                if depth == 0 {
+                    let inner = &tokens[start + 2..j];
+                    let is_cfg_test = inner.len() == 4
+                        && inner[0].kind == TokKind::Ident
+                        && inner[0].text == "cfg"
+                        && inner[1].kind == TokKind::Punct
+                        && inner[1].text == "("
+                        && inner[2].kind == TokKind::Ident
+                        && inner[2].text == "test"
+                        && inner[3].kind == TokKind::Punct
+                        && inner[3].text == ")";
+                    return Some((j + 1, is_cfg_test));
+                }
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn parse_cfg_test_module(tokens: &[Tok], attr_end: usize) -> Option<(usize, String, bool)> {
+    let mut j = attr_end;
+    loop {
+        if tokens_is(tokens, j, "#") && tokens_is(tokens, j + 1, "[") {
+            let (end, _) = parse_attribute(tokens, j)?;
+            j = end;
+            continue;
+        }
+        break;
+    }
+    while tokens_ident_is(tokens, j, "pub") {
+        j += 1;
+        if tokens_is(tokens, j, "(") {
+            j = matching_delim_end(tokens, j, "(", ")")?;
+        }
+    }
+    if !tokens_ident_is(tokens, j, "mod") {
+        return None;
+    }
+    j += 1;
+    let name = match tokens.get(j) {
+        Some(tok) if tok.kind == TokKind::Ident => tok.text.clone(),
+        _ => return None,
+    };
+    j += 1;
+    if tokens_is(tokens, j, ";") {
+        return Some((j + 1, name, false));
+    }
+    if tokens_is(tokens, j, "{") {
+        let end = matching_delim_end(tokens, j, "{", "}")?;
+        return Some((end, name, true));
+    }
+    None
+}
+
+fn strip_cfg_test_modules(tokens: &[Tok]) -> (Vec<Tok>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut external = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tokens_i_start_attribute(tokens, i) {
+            if let Some((attr_end, is_cfg_test)) = parse_attribute(tokens, i) {
+                if is_cfg_test {
+                    if let Some((end, name, is_inline)) = parse_cfg_test_module(tokens, attr_end) {
+                        if !is_inline {
+                            external.push(name);
+                        }
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    (out, external)
+}
+
+fn tokens_i_start_attribute(tokens: &[Tok], i: usize) -> bool {
+    tokens_is(tokens, i, "#") && tokens_is(tokens, i + 1, "[")
+}
+
+fn is_nested_test_module_path(rel: &str) -> bool {
+    let components: Vec<&str> = rel.split('/').collect();
+    components.contains(&"tests") || matches!(components.last(), Some(last) if *last == "tests.rs")
+}
+
+fn module_child_base(rel: &str) -> String {
+    if let Some(dir) = rel.strip_suffix("/mod.rs") {
+        format!("{dir}/")
+    } else if let Some(stem) = rel.strip_suffix(".rs") {
+        format!("{stem}/")
+    } else {
+        format!("{rel}/")
+    }
+}
+
+fn production_tokens_from_modules(
     sources: &[(&str, &str)],
-    trait_name: &str,
-    type_name: &str,
-) -> Option<String> {
-    let header = format!("impl {} for {} ", trait_name, type_name);
-    for (_, src) in sources {
-        if let Some(start) = src.find(&header) {
-            let rest = &src[start..];
-            let end = rest.find("\nimpl ").unwrap_or(rest.len());
-            return Some(rest[..end].to_string());
+) -> Result<Vec<(String, Vec<Tok>)>, String> {
+    if sources.is_empty() {
+        return Err("no Ladybug module sources found".to_string());
+    }
+    let mut stripped: Vec<(String, Vec<Tok>)> = Vec::new();
+    let mut excluded: Vec<String> = Vec::new();
+    for (rel, src) in sources {
+        if is_nested_test_module_path(rel) {
+            continue;
+        }
+        let tokens = lex_rust(src);
+        let (code, external) = strip_cfg_test_modules(&tokens);
+        let base = module_child_base(rel);
+        for name in external {
+            excluded.push(format!("{base}{name}.rs"));
+            excluded.push(format!("{base}{name}/"));
+        }
+        stripped.push(((*rel).to_string(), code));
+    }
+    let mut out = Vec::new();
+    for (rel, tokens) in stripped {
+        if excluded
+            .iter()
+            .any(|prefix| rel == *prefix || rel.starts_with(prefix.as_str()))
+        {
+            continue;
+        }
+        if !tokens.is_empty() {
+            out.push((rel, tokens));
+        }
+    }
+    if out.is_empty() {
+        return Err("no production Ladybug module sources found".to_string());
+    }
+    Ok(out)
+}
+
+fn impl_override_block(tokens: &[Tok]) -> Option<Vec<Tok>> {
+    for i in 0..tokens.len() {
+        if tokens_ident_is(tokens, i, "impl")
+            && tokens_ident_is(tokens, i + 1, "VectorStore")
+            && tokens_ident_is(tokens, i + 2, "for")
+            && tokens_ident_is(tokens, i + 3, "LadybugStore")
+        {
+            let mut j = i + 4;
+            while j < tokens.len() {
+                if tokens_is(tokens, j, "{") {
+                    let end = matching_delim_end(tokens, j, "{", "}")?;
+                    return Some(tokens[j + 1..end - 1].to_vec());
+                }
+                if tokens_is(tokens, j, ";") {
+                    break;
+                }
+                j += 1;
+            }
         }
     }
     None
 }
 
-fn has_fn_declaration(block: &str, name: &str) -> bool {
-    let needle = format!("fn {name}");
-    let mut from = 0usize;
-    while let Some(offset) = block[from..].find(&needle) {
-        let after = from + offset + needle.len();
-        match block[after..].chars().next() {
-            None | Some('(') | Some('<') => return true,
-            Some(ch) if ch.is_whitespace() => return true,
-            Some(_) => from = after,
+fn fn_names_in_impl_block(block: &[Tok]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < block.len() {
+        if block[i].kind == TokKind::Punct {
+            if block[i].text == "{" {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            if block[i].text == "}" {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
         }
+        if depth == 0 && tokens_ident_is(block, i, "fn") {
+            if let Some(next) = block.get(i + 1) {
+                if next.kind == TokKind::Ident {
+                    names.push(next.text.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        i += 1;
     }
-    false
+    names
 }
 
 fn check_contract_overrides(sources: &[(&str, &str)]) -> Result<(), String> {
-    let block = impl_block_in_sources(sources, "VectorStore", "LadybugStore").ok_or_else(|| {
+    let production = production_tokens_from_modules(sources)?;
+    let mut block = None;
+    for (_, tokens) in &production {
+        if let Some(found) = impl_override_block(tokens) {
+            block = Some(found);
+            break;
+        }
+    }
+    let block = block.ok_or_else(|| {
         "LadybugStore must implement VectorStore (impl VectorStore for LadybugStore missing from module tree)"
             .to_string()
     })?;
+    let names = fn_names_in_impl_block(&block);
     for name in ["nearest_by_raw_distance", "find_active_exact_content"] {
-        if !has_fn_declaration(&block, name) {
+        if !names.iter().any(|found| found == name) {
             return Err(format!(
                 "LadybugStore::impl VectorStore must override: fn {}",
                 name
@@ -224,6 +768,108 @@ fn ladybug_store_overrides_contract_methods() {
     let modules = repo_ladybug_module_sources();
     let sources = as_sources(&modules);
     check_contract_overrides(&sources).expect("LadybugStore must implement VectorStore");
+}
+
+#[test]
+fn comment_only_or_string_only_impl_is_not_evidence() {
+    let cases = [
+        (
+            "line comments",
+            "pub struct LadybugStore;\n// impl VectorStore for LadybugStore {\n//     async fn nearest_by_raw_distance(&self) {}\n//     async fn find_active_exact_content(&self) {}\n// }\n",
+        ),
+        (
+            "doc comments",
+            "pub struct LadybugStore;\n/// impl VectorStore for LadybugStore {\n/// async fn nearest_by_raw_distance(&self) {}\n/// async fn find_active_exact_content(&self) {}\n",
+        ),
+        (
+            "block comment",
+            "pub struct LadybugStore;\n/* impl VectorStore for LadybugStore {\n    async fn nearest_by_raw_distance(&self) {}\n    async fn find_active_exact_content(&self) {}\n} */\n",
+        ),
+        (
+            "string literal",
+            "pub struct LadybugStore;\nconst FAKE: &str = \"impl VectorStore for LadybugStore { async fn nearest_by_raw_distance(&self) {} async fn find_active_exact_content(&self) {} }\";\n",
+        ),
+    ];
+    for (label, source) in cases {
+        let sources = [("ladybug.rs", source)];
+        let error = check_contract_overrides(&sources)
+            .expect_err("comment/string-only impl must not satisfy the contract");
+        assert!(
+            error.contains("impl VectorStore for LadybugStore"),
+            "{label}: error must say the impl is missing: {error}"
+        );
+    }
+}
+
+#[test]
+fn comment_only_method_inside_impl_is_not_an_override() {
+    let source = "impl VectorStore for LadybugStore {\n    // async fn nearest_by_raw_distance(&self) {}\n    async fn find_active_exact_content(&self) {}\n}\n";
+    let sources = [("ladybug.rs", source)];
+    let error = check_contract_overrides(&sources)
+        .expect_err("comment-only method inside a real impl must not count as an override");
+    assert!(
+        error.contains("nearest_by_raw_distance"),
+        "error must name the missing override: {error}"
+    );
+
+    let string_source = "impl VectorStore for LadybugStore {\n    const FAKE: &str = \"async fn nearest_by_raw_distance(&self) {}\";\n    async fn find_active_exact_content(&self) {}\n}\n";
+    let sources = [("ladybug.rs", string_source)];
+    let error = check_contract_overrides(&sources)
+        .expect_err("string-only method inside a real impl must not count as an override");
+    assert!(
+        error.contains("nearest_by_raw_distance"),
+        "error must name the missing override: {error}"
+    );
+}
+
+#[test]
+fn test_only_impl_is_not_production_evidence() {
+    let inline = "pub struct LadybugStore;\n#[cfg(test)]\nmod tests {\n    impl VectorStore for LadybugStore {\n        async fn nearest_by_raw_distance(&self) {}\n        async fn find_active_exact_content(&self) {}\n    }\n}\n";
+    let sources = [("ladybug.rs", inline)];
+    let error = check_contract_overrides(&sources)
+        .expect_err("inline #[cfg(test)] impl must not satisfy the production contract");
+    assert!(
+        error.contains("impl VectorStore for LadybugStore"),
+        "error must say the production impl is missing: {error}"
+    );
+
+    let impl_text = "impl VectorStore for LadybugStore {\n    async fn nearest_by_raw_distance(&self) {}\n    async fn find_active_exact_content(&self) {}\n}\n";
+    let path_only = [
+        ("ladybug.rs", "pub struct LadybugStore;\n"),
+        ("ladybug/tests/vector_store.rs", impl_text),
+    ];
+    let error = check_contract_overrides(&path_only)
+        .expect_err("an impl under a tests module path must not satisfy the contract");
+    assert!(
+        error.contains("impl VectorStore for LadybugStore"),
+        "error must say the production impl is missing: {error}"
+    );
+
+    let external = [
+        (
+            "ladybug.rs",
+            "pub struct LadybugStore;\n#[cfg(test)]\nmod tests;\n",
+        ),
+        ("ladybug/tests.rs", impl_text),
+    ];
+    let error = check_contract_overrides(&external).expect_err(
+        "an externally declared #[cfg(test)] module impl must not satisfy the contract",
+    );
+    assert!(
+        error.contains("impl VectorStore for LadybugStore"),
+        "error must say the production impl is missing: {error}"
+    );
+
+    let no_production = [(
+        "ladybug.rs",
+        "#[cfg(test)]\nmod tests {\n    impl VectorStore for LadybugStore {\n        async fn nearest_by_raw_distance(&self) {}\n        async fn find_active_exact_content(&self) {}\n    }\n}\n",
+    )];
+    let error = check_contract_overrides(&no_production)
+        .expect_err("a test-module-only tree must fail the non-empty production scan");
+    assert!(
+        error.contains("no production"),
+        "error must say production sources are empty: {error}"
+    );
 }
 
 #[test]
@@ -293,6 +939,88 @@ fn relocated_module_override_is_found() {
     let sources = as_sources(&modules);
     check_contract_overrides(&sources)
         .expect("trait overrides must be found when the impl lives in a child module");
+    let _ = std::fs::remove_dir_all(&tree);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_module_paths_are_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let tree = write_temp_tree(
+        "symlink-root",
+        &[("ladybug.rs", "pub struct LadybugStore;\n")],
+    );
+    let link_root = tree.join("linked-root.rs");
+    symlink("ladybug.rs", &link_root).expect("symlink root fixture");
+    let error = read_module_tree(&link_root).expect_err("symlinked module root must fail");
+    assert!(
+        error.contains("symlink"),
+        "error must name the symlink root: {error}"
+    );
+
+    let tree = write_temp_tree(
+        "symlink-dir",
+        &[("ladybug.rs", "pub struct LadybugStore;\n")],
+    );
+    let real_dir = write_temp_tree(
+        "symlink-dir-target",
+        &[(
+            "ladybug/vector_store.rs",
+            "impl VectorStore for LadybugStore {\n    async fn nearest_by_raw_distance(&self) {}\n    async fn find_active_exact_content(&self) {}\n}\n",
+        )],
+    );
+    symlink(real_dir.join("ladybug"), tree.join("ladybug"))
+        .expect("symlink module directory fixture");
+    let error =
+        read_module_tree(&tree.join("ladybug.rs")).expect_err("symlinked module dir must fail");
+    assert!(
+        error.contains("symlink"),
+        "error must name the symlink module directory: {error}"
+    );
+    let _ = std::fs::remove_dir_all(&tree);
+    let _ = std::fs::remove_dir_all(&real_dir);
+
+    let tree = write_temp_tree(
+        "symlink-child",
+        &[
+            ("ladybug.rs", "pub struct LadybugStore;\n"),
+            (
+                "ladybug/real.rs",
+                "impl VectorStore for LadybugStore {\n    async fn nearest_by_raw_distance(&self) {}\n    async fn find_active_exact_content(&self) {}\n}\n",
+            ),
+        ],
+    );
+    symlink("real.rs", tree.join("ladybug/linked.rs")).expect("symlink child module fixture");
+    let error =
+        read_module_tree(&tree.join("ladybug.rs")).expect_err("symlinked child module must fail");
+    assert!(
+        error.contains("symlink"),
+        "error must name the symlink child: {error}"
+    );
+    let _ = std::fs::remove_dir_all(&tree);
+    let _ = std::fs::remove_dir_all(&real_dir);
+}
+
+#[test]
+fn moved_module_positive_fixture_still_resolves_override() {
+    let tree = write_temp_tree(
+        "moved-with-comments",
+        &[
+            (
+                "ladybug.rs",
+                "// impl VectorStore for LadybugStore { async fn nearest_by_raw_distance(&self) {} }\npub mod vector_store;\n",
+            ),
+            (
+                "ladybug/vector_store.rs",
+                "/// moved production impl\nimpl VectorStore for LadybugStore {\n    async fn nearest_by_raw_distance(&self) {}\n    async fn find_active_exact_content(&self) {}\n}\n",
+            ),
+        ],
+    );
+    let modules = read_module_tree(&tree.join("ladybug.rs")).expect("fixture module tree readable");
+    let sources = as_sources(&modules);
+    check_contract_overrides(&sources)
+        .expect("a real override in a moved child module must still satisfy the guard");
     let _ = std::fs::remove_dir_all(&tree);
 }
 

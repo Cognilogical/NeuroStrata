@@ -32,9 +32,28 @@ fn read_module_tree(root_file: &Path) -> Result<Vec<(String, String)>, String> {
         .map_err(|e| format!("module root {} is unreadable: {e}", root_file.display()))?;
     let mut out = vec![(root_name, root_text)];
     let module_dir = root_file.with_extension("");
-    if let Ok(dir_meta) = fs::symlink_metadata(&module_dir) {
-        if !dir_meta.file_type().is_symlink() && dir_meta.is_dir() {
+    match fs::symlink_metadata(&module_dir) {
+        Ok(dir_meta) => {
+            if dir_meta.file_type().is_symlink() {
+                return Err(format!(
+                    "module directory is a symlink and will not be followed: {}",
+                    module_dir.display()
+                ));
+            }
+            if !dir_meta.is_dir() {
+                return Err(format!(
+                    "module directory is not a directory: {}",
+                    module_dir.display()
+                ));
+            }
             walk_module_dir(&module_dir, parent, &mut out)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "module directory {} is unreadable: {e}",
+                module_dir.display()
+            ));
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -58,19 +77,29 @@ fn walk_module_dir(
         let meta = fs::symlink_metadata(&path)
             .map_err(|e| format!("module entry {} is unreadable: {e}", path.display()))?;
         if meta.file_type().is_symlink() {
-            continue;
+            return Err(format!(
+                "module entry is a symlink and will not be followed: {}",
+                path.display()
+            ));
         }
         if meta.is_dir() {
             walk_module_dir(&path, base_parent, out)?;
-        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            let rel = path
-                .strip_prefix(base_parent)
-                .map_err(|e| format!("module path {} escapes its tree: {e}", path.display()))?
-                .to_string_lossy()
-                .replace('\\', "/");
-            let text = fs::read_to_string(&path)
-                .map_err(|e| format!("module file {} is unreadable: {e}", path.display()))?;
-            out.push((rel, text));
+        } else if meta.is_file() {
+            if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let rel = path
+                    .strip_prefix(base_parent)
+                    .map_err(|e| format!("module path {} escapes its tree: {e}", path.display()))?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let text = fs::read_to_string(&path)
+                    .map_err(|e| format!("module file {} is unreadable: {e}", path.display()))?;
+                out.push((rel, text));
+            }
+        } else {
+            return Err(format!(
+                "module entry is not a regular file or directory: {}",
+                path.display()
+            ));
         }
     }
     Ok(())
@@ -264,4 +293,115 @@ fn vocabulary_scan_reads_child_module_files_from_disk() {
         "error must name the child module: {error}"
     );
     let _ = fs::remove_dir_all(&tree);
+}
+
+#[test]
+fn vocabulary_scan_covers_deep_nested_modules_and_root_comments() {
+    let tree = write_temp_tree(
+        "stale-deep-child",
+        &[
+            ("ladybug.rs", "pub mod deep;\n"),
+            ("ladybug/deep/mod.rs", "pub mod inner;\n"),
+            (
+                "ladybug/deep/nested/inner.rs",
+                "// stale note mentioning Vocabulary v2\n",
+            ),
+        ],
+    );
+    let modules = read_module_tree(&tree.join("ladybug.rs")).expect("fixture module tree readable");
+    assert!(
+        modules
+            .iter()
+            .any(|(path, _)| path == "ladybug/deep/nested/inner.rs"),
+        "reader must include deeply nested module files: {:?}",
+        modules
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect::<Vec<_>>()
+    );
+    let error = check_stale_vocabulary(&modules)
+        .expect_err("stale text in a deeply nested module must fail");
+    assert!(
+        error.contains("ladybug/deep/nested/inner.rs"),
+        "error must name the deeply nested module: {error}"
+    );
+    let _ = fs::remove_dir_all(&tree);
+
+    let root_comment = vec![(
+        "ladybug.rs".to_string(),
+        "// stale root comment from Vocabulary v2\n".to_string(),
+    )];
+    let error =
+        check_stale_vocabulary(&root_comment).expect_err("stale root comment must fail the scan");
+    assert!(
+        error.contains("ladybug.rs"),
+        "error must name the root module: {error}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_module_paths_are_rejected_by_vocabulary_reader() {
+    use std::os::unix::fs::symlink;
+
+    let tree = write_temp_tree(
+        "v8-symlink-root",
+        &[("ladybug.rs", "pub struct LadybugStore;\n")],
+    );
+    let link_root = tree.join("linked-root.rs");
+    symlink("ladybug.rs", &link_root).expect("symlink root fixture");
+    let error = read_module_tree(&link_root).expect_err("symlinked module root must fail");
+    assert!(
+        error.contains("symlink"),
+        "error must name the symlink root: {error}"
+    );
+
+    let tree = write_temp_tree(
+        "v8-symlink-dir",
+        &[("ladybug.rs", "pub struct LadybugStore;\n")],
+    );
+    let real_dir = write_temp_tree(
+        "v8-symlink-dir-target",
+        &[("ladybug/search.rs", "// Vocabulary v2\n")],
+    );
+    symlink(real_dir.join("ladybug"), tree.join("ladybug"))
+        .expect("symlink module directory fixture");
+    let error =
+        read_module_tree(&tree.join("ladybug.rs")).expect_err("symlinked module dir must fail");
+    assert!(
+        error.contains("symlink"),
+        "error must name the symlink module directory: {error}"
+    );
+
+    let tree = write_temp_tree(
+        "v8-symlink-child",
+        &[
+            ("ladybug.rs", "pub struct LadybugStore;\n"),
+            ("ladybug/real.rs", "pub fn real() {}\n"),
+        ],
+    );
+    symlink("real.rs", tree.join("ladybug/linked.rs")).expect("symlink child fixture");
+    let error =
+        read_module_tree(&tree.join("ladybug.rs")).expect_err("symlinked child module must fail");
+    assert!(
+        error.contains("symlink"),
+        "error must name the symlink child: {error}"
+    );
+
+    let non_dir = write_temp_tree(
+        "v8-non-dir",
+        &[
+            ("ladybug.rs", "pub struct LadybugStore;\n"),
+            ("ladybug", "not a directory\n"),
+        ],
+    );
+    let error = read_module_tree(&non_dir.join("ladybug.rs"))
+        .expect_err("a non-directory sibling ladybug path must fail closed");
+    assert!(
+        error.contains("not a directory"),
+        "error must explain the non-directory module path: {error}"
+    );
+    let _ = fs::remove_dir_all(&tree);
+    let _ = fs::remove_dir_all(&real_dir);
+    let _ = fs::remove_dir_all(&non_dir);
 }
