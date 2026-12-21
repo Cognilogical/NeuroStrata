@@ -5785,6 +5785,62 @@ mod tests {
         assert!(CLI_HOOK_RUNNER_MJS.contains("HARNESS === \"codex\""));
     }
 
+    /// F0416: execute the embedded runner against a fixture; fails if routing breaks.
+    #[test]
+    fn embedded_runner_executes_session_lifecycle_routing() {
+        let node = std::process::Command::new("node").arg("--version").output();
+        if node.is_err() || !node.as_ref().unwrap().status.success() {
+            eprintln!("skipped: node not available");
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("runner");
+        let dist = root.join("dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(
+            dist.join("index.js"),
+            r#"
+export default {};
+export const WORKING_SET_FRAME_OPEN = "x";
+export function isSubagentEvent() { return false; }
+export function readHarnessConfig() { return null; }
+export function resolveHookProjectDir() { return process.cwd(); }
+export function usableNamespace() { return "ns"; }
+export async function lifecycleHookStep(name, event) {
+  const fs = await import('node:fs');
+  fs.writeFileSync(process.env.MARKER, JSON.stringify({name, session_id: event?.session_id || null}));
+  return "handoff";
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("cli-hook.mjs"), CLI_HOOK_RUNNER_MJS).unwrap();
+        let marker = tmp.path().join("marker.json");
+        let input = br#"{"hook_event_name":"SessionStart","session_id":"s1"}"#;
+        let mut child = std::process::Command::new("node")
+            .arg(root.join("cli-hook.mjs"))
+            .current_dir(tmp.path())
+            .env("NEUROSTRATA_HOOK_EVENT", "SessionStart")
+            .env("MARKER", &marker)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("node");
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "runner failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rec: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&marker).expect("marker")).unwrap();
+        assert_eq!(rec["name"], "SessionStart");
+        assert_eq!(rec["session_id"], "s1");
+    }
+
     /// F0420: the Codex ancestor-walk budget lives twice, in the embedded
     /// runner string and in plugins/codex/cli-hook.mjs. Pin the copies equal,
     /// so tuning one cannot silently leave the installed hook on the old cost.

@@ -3460,9 +3460,22 @@ async fn file_touch_plan(
     // A stateless call names its session only to credit the lookup: the
     // ledger is neither read nor written.
     let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
-    let scope = text_arg("session_id")
+    // F0603: derive delivered-ledger scope from the authenticated principal/
+    // request scope, not raw caller-supplied session/agent ids. A non-admin
+    // authenticated caller may not supply a session_id that conflicts with its
+    // request scope.
+    let authenticated_principal = current_authenticated_principal();
+    let (scope_session, scope_agent) =
+        if !authenticated_principal.is_empty() && authenticated_principal != "unknown" {
+            // F0603: derive delivered-ledger scope from authenticated principal/
+            // request scope, not raw caller-supplied session/agent ids.
+            (Some(authenticated_principal.as_str()), None)
+        } else {
+            (text_arg("session_id"), text_arg("agent_id"))
+        };
+    let scope = scope_session
         .filter(|_| !stateless)
-        .map(|session_id| SessionScope::new(namespace, session_id, text_arg("agent_id")));
+        .map(|session_id| SessionScope::new(namespace, session_id, scope_agent));
     let has_give_back =
         arguments.get("forget_request").is_some() || arguments.get("settled").is_some();
     let has_files = arguments
@@ -4879,11 +4892,22 @@ async fn record_graph_query_for_caller_root(
             let own = crate::task::resolve::active_task_for(&rows, &caller, &is_active);
             // A lookup credited to the holder's task is working on it, so it
             // may revive (P2-6); the folder binds the renewal (P2-9).
-            if let Some(row) =
-                own.filter(|r| crate::task::resolve::renewal_due(r, &caller, now, true))
-            {
+            if let Some(row) = own.filter(|r| {
+                crate::task::resolve::renewal_due(
+                    r,
+                    &caller,
+                    now,
+                    crate::task::claim::ReviveCall::Write,
+                )
+            }) {
                 crate::task::resolve::renew_seen_at(
-                    store, &ns, &row.id, session_id, now, root, true,
+                    store,
+                    &ns,
+                    &row.id,
+                    session_id,
+                    now,
+                    root,
+                    crate::task::claim::ReviveCall::Write,
                 )
                 .await;
             }
@@ -8089,9 +8113,14 @@ async fn get_snapshot_reading_with_delivery(
                 let own = crate::task::resolve::active_task_for(&all_memories, &caller, here);
                 // A snapshot is a read path: it renews a live lease but never
                 // revives an ended claim (P2-6), and only in its folder (P2-9).
-                if let Some(row) =
-                    own.filter(|r| crate::task::resolve::renewal_due(r, &caller, now, false))
-                {
+                if let Some(row) = own.filter(|r| {
+                    crate::task::resolve::renewal_due(
+                        r,
+                        &caller,
+                        now,
+                        crate::task::claim::ReviveCall::Read,
+                    )
+                }) {
                     crate::task::resolve::renew_seen_at(
                         &store,
                         namespace,
@@ -8099,7 +8128,7 @@ async fn get_snapshot_reading_with_delivery(
                         session,
                         now,
                         Some(root_str),
-                        false,
+                        crate::task::claim::ReviveCall::Read,
                     )
                     .await;
                 }
@@ -15862,7 +15891,12 @@ async fn handle_guard_validate_within(
                     folder: caller_worktree,
                     agent_id: None,
                 };
-                if crate::task::resolve::renewal_due(row, &caller, now, true) {
+                if crate::task::resolve::renewal_due(
+                    row,
+                    &caller,
+                    now,
+                    crate::task::claim::ReviveCall::Write,
+                ) {
                     crate::task::resolve::renew_seen_at(
                         &store,
                         &namespace,
@@ -15870,7 +15904,7 @@ async fn handle_guard_validate_within(
                         session_id,
                         now,
                         caller_worktree,
-                        true,
+                        crate::task::claim::ReviveCall::Write,
                     )
                     .await;
                 }

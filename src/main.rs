@@ -4170,7 +4170,13 @@ async fn run_migrate_taxonomy_ids(
             if dry_run { " (dry-run)" } else { "" }
         );
         for detail in &report.details {
-            println!("  - {detail}");
+            // F0451: details may contain raw ids/errors; flatten control chars
+            // before printing to terminal/log surfaces.
+            let safe: String = detail
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            println!("  - {safe}");
         }
         summary.namespaces.push(report);
     }
@@ -4178,8 +4184,15 @@ async fn run_migrate_taxonomy_ids(
         "TOTAL scanned={} migrated={} skipped={} conflicts={} failed={}",
         summary.scanned, summary.migrated, summary.skipped, summary.conflicts, summary.failed
     );
-    if summary.conflicts > 0 || summary.failed > 0 {
-        anyhow::bail!("taxonomy id migration completed with conflicts/failures");
+    // F0456: pure read/census conflicts are reported but do not make a
+    // read-only/partial run exit non-zero; only hard write/runtime failures do.
+    if summary.failed > 0 {
+        anyhow::bail!("taxonomy id migration completed with failures");
+    }
+    if summary.conflicts > 0 {
+        eprintln!(
+            "taxonomy id migration completed with conflicts (review details above); no hard failures"
+        );
     }
     Ok(())
 }

@@ -326,26 +326,29 @@ pub fn legacy_view_of(task: Option<&Value>) -> LegacyView<'_> {
 }
 
 /// The branch and worktree `task` was claimed in, each `None` when empty.
-/// A live or legacy claim's come from the compatibility copy. An ended claim
-/// keeps no copy ([`write_claim`]), so its own record supplies them: a task
-/// left in progress by its session's end still belongs to that worktree, and
-/// the push gate must not read it as unattributed.
+/// A live (non-legacy) claim object's scope is authoritative; compat fields
+/// fill gaps. An ended claim keeps no compat copy ([`write_claim`]), so its own
+/// record supplies them per field: a task left in progress by its session's end
+/// still belongs to that worktree, and the push gate must not read it as
+/// unattributed. Legacy-synthesised claims are unguarded and ignored here
+/// (F0406/F0412) — only their compat fields are trusted.
 pub fn scope_of(task: Option<&Value>) -> (Option<String>, Option<String>) {
     let keep = |s: Option<&str>| s.filter(|s| !s.is_empty()).map(str::to_owned);
     let fields = legacy_view_of(task);
-    let (branch, worktree) = (keep(fields.branch), keep(fields.worktree));
+    let (compat_branch, compat_worktree) = (keep(fields.branch), keep(fields.worktree));
     // Per field (#672 PR #631 P2-1): a present compat copy for one field must
     // not shadow the ended claim's own record of the other.
-    let ended = task
-        .and_then(read_claim)
-        .filter(|c| c.ended.is_some())
-        .map(|c| (c.branch, c.worktree));
-    match ended {
-        Some((c_branch, c_worktree)) => (
-            branch.or_else(|| keep(c_branch.as_deref())),
-            worktree.or_else(|| keep(c_worktree.as_deref())),
+    let claim = task.and_then(read_claim).filter(|c| !c.legacy);
+    match claim {
+        Some(c) if c.ended.is_some() => (
+            compat_branch.or_else(|| keep(c.branch.as_deref())),
+            compat_worktree.or_else(|| keep(c.worktree.as_deref())),
         ),
-        None => (branch, worktree),
+        Some(c) => (
+            keep(c.branch.as_deref()).or(compat_branch),
+            keep(c.worktree.as_deref()).or(compat_worktree),
+        ),
+        None => (compat_branch, compat_worktree),
     }
 }
 
@@ -353,6 +356,21 @@ pub fn scope_of(task: Option<&Value>) -> (Option<String>, Option<String>) {
 /// claim (#672 PR #631 P3-1): revival is the holder's next call after an end
 /// that did not mean to give the claim up, not a resurrection months later.
 pub const REVIVE_MAX_AGE_SECS: i64 = 3600;
+
+/// The kind of call asking about revival (F0407/F0413). A read must never
+/// resurrect a claim a successor start may be about to take over; only a
+/// working/write call may, and only when the time bound holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviveCall {
+    Read,
+    Write,
+}
+
+impl ReviveCall {
+    pub fn allows_revive(self) -> bool {
+        matches!(self, Self::Write)
+    }
+}
 
 /// Whether `claim`'s own-session end is recent enough for its holder's call
 /// to revive it: ended by `SessionEnded` within [`REVIVE_MAX_AGE_SECS`], and
@@ -369,6 +387,12 @@ pub fn revive_due(claim: &Claim, now: i64) -> bool {
 /// It is never a real session/assignee; callers must omit the field instead of
 /// passing it explicitly.
 pub const ABSENT_IDENTITY_SENTINEL: &str = "unknown";
+
+/// Kernel + time bound (F0407/F0413): reads never revive; a write revives only
+/// a claim whose own `SessionEnded` is within [`REVIVE_MAX_AGE_SECS`].
+pub fn may_revive(claim: &Claim, now: i64, call: ReviveCall) -> bool {
+    call.allows_revive() && revive_due(claim, now)
+}
 
 /// Whether `session` names a session: absent, empty and the absent sentinel do
 /// not, and such a caller keeps main's code path.
@@ -1178,6 +1202,38 @@ mod tests {
         );
     }
 
+    /// F0406/F0412: a legacy-synthesised claim is not trusted for scope; the
+    /// compat fields remain the source of truth.
+    #[test]
+    fn scope_of_ignores_legacy_claim_object_scope() {
+        let task = json!({
+            "session_id": "S1",
+            "branch": "feat/compat",
+            "worktree": "/repo/compat"
+        });
+        assert_eq!(
+            scope_of(Some(&task)),
+            (Some("feat/compat".into()), Some("/repo/compat".into()))
+        );
+    }
+
+    /// F0412: a live non-legacy claim object's scope is authoritative; compat
+    /// fields only fill gaps.
+    #[test]
+    fn scope_of_prefers_live_claim_object_scope() {
+        let mut task = Map::new();
+        let mut c = claim(10);
+        c.branch = Some("feat/claim".into());
+        c.worktree = Some("/repo/claim".into());
+        write_claim(&mut task, &c, Some("A"));
+        task.insert("branch".into(), json!("feat/compat"));
+        task.insert("worktree".into(), json!("/repo/compat"));
+        assert_eq!(
+            scope_of(Some(&Value::Object(task))),
+            (Some("feat/claim".into()), Some("/repo/claim".into()))
+        );
+    }
+
     #[test]
     fn revive_due_only_within_the_bound_and_never_for_a_future_end() {
         let mut c = claim(10);
@@ -1197,6 +1253,32 @@ mod tests {
         assert!(
             !revive_due(&future, NOW),
             "a future-dated end does not revive"
+        );
+    }
+
+    /// F0407/F0413: revive composes call kind (read never revives) with the
+    /// time bound. Pins the Rust parity row for the kernel's ReviveOwnEnded
+    /// shape plus the external age guard.
+    #[test]
+    fn may_revive_composes_call_kind_and_time_bound() {
+        let mut c = claim(10);
+        let _ = end_claim(&mut c, EndReason::SessionEnded, &ts(10), None, None);
+        assert!(may_revive(&c, NOW, ReviveCall::Write));
+        assert!(
+            !may_revive(&c, NOW, ReviveCall::Read),
+            "a read path must not revive"
+        );
+        let mut old = claim(10);
+        let _ = end_claim(
+            &mut old,
+            EndReason::SessionEnded,
+            &ts(REVIVE_MAX_AGE_SECS + 1),
+            None,
+            None,
+        );
+        assert!(
+            !may_revive(&old, NOW, ReviveCall::Write),
+            "an ancient end does not revive"
         );
     }
 
