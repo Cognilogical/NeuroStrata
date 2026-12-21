@@ -100,20 +100,44 @@ Commit the verifier and its tests on `refactor/issue-858-ladybug-split`.
 - [ ] **Step 3: Implement the report-only checks and deterministic JSON output.**
 - [ ] **Step 4: Run tests GREEN and commit.**
 
-### Task 4: Baseline test inventories and frozen evaluation contract
+### Task 4: Retarget source-coupled guards before moves (TDD)
+
+**Files:**
+
+- Modify: `tests/raw_distance_contract.rs`
+- Modify: `tests/recall_exact_identifier.rs`
+- Modify: `tests/vocabulary/v8_decision_test.rs`
+- Modify: `src/store/ladybug.rs` (`for_testing_uses_small_max_db_size`, `wal_recovery_arms_census_and_corrupted_rename`, and test helper functions)
+- Modify: `docs/capabilities.json`
+- Modify: `scripts/check-capability-ledger.mjs`
+- Modify: `scripts/test-capability-ledger.mjs`
+
+**Interfaces:**
+
+- Rust source guards read `src/store/ladybug.rs` plus `src/store/ladybug/**/*.rs` through a module-tree reader; production-only guards exclude test modules declared under `#[cfg(test)]`.
+- Capability ledger anchors may name a module directory; symbol lookup searches `.rs` files beneath it and must still fail when missing.
+
+- [ ] **Step 1: Write failing helper/negative-control fixtures** in the Rust guard tests for moved-module scans and mutations: stale vocabulary comment, second `Database::new` in another file, missing `.max_db_size(max_db_size)`, altered raw-distance contract, and missing trait override. Add failing JS tests for directory anchors in `scripts/test-capability-ledger.mjs`.
+- [ ] **Step 2: Run focused tests and verify RED.**
+- [ ] **Step 3: Implement module-tree readers and capability directory lookup; retarget all five source-coupled guards and `docs/capabilities.json`.**
+- [ ] **Step 4: Run focused Rust and Node tests GREEN, then record mutation proofs by temporarily mutating a copy/file and reverting it.**
+- [ ] **Step 5: Commit.**
+
+### Task 5: Baseline test inventories and frozen evaluation contract
 
 **Files:**
 
 - Update: `docs/superpowers/plans/2026-12-20-ladybug-module-split-baseline.json`
+- Create: `docs/superpowers/plans/2026-12-20-ladybug-eval-contract.json`
 - Update: `docs/superpowers/specs/2026-12-20-ladybug-module-split-design.md` only if a verified command/path changes.
 
-- [ ] **Step 1: Capture authoritative `cargo test -- --list` / `cargo nextest list` manifests in the approved execution workflow and store their hashes, not inferred counts.**
-- [ ] **Step 2: Record per-shard test timing and write `docs/superpowers/plans/2026-12-20-ladybug-eval-contract.json` with frozen thresholds and anti-gaming checks.**
+- [ ] **Step 1: Capture authoritative `cargo test --locked --bin neurostrata-mcp -- --list` output hashes in the approved execution workflow using the authorized local direct Cargo test command and store their hashes, not inferred counts.**
+- [ ] **Step 2: Record per-shard/test timing where available and write `docs/superpowers/plans/2026-12-20-ladybug-eval-contract.json` with frozen thresholds and anti-gaming checks.**
 - [ ] **Step 3: Validate JSON schemas and run the baseline fixture tests.**
 - [ ] **Step 4: Commit.**
 
-### Task 5: First guardrail review and milestone checkpoint
+### Task 6: Milestone review panel and checkpoint
 
-- [ ] **Step 1: Run `git diff --check`, all new script tests, and repository-required checks that apply to changed files.**
-- [ ] **Step 2: Obtain independent review of the spec, manifest, and verifier tests.**
-- [ ] **Step 3: Record review and test evidence on #873/#874; update milestone M0 when #873/#874 are accepted.**
+- [ ] **Step 1: Run `git diff --check`, all new script tests, focused Rust tests, and repository-required checks that apply to changed files.**
+- [ ] **Step 2: Run a small independent review and verification panel over the M0 diff (Mistral plus OpenCode free models or fresh independent reviewers); record findings and resolve blockers.**
+- [ ] **Step 3: Record review and test evidence on #873/#874/#875; update milestone M0 when accepted.**
