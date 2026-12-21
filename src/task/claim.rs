@@ -2372,6 +2372,42 @@ mod tests {
         );
     }
 
+    /// F0282 (#746) edge 1: a `claim` value that does not deserialize
+    /// downgrades to the fields once, is reported as corrupt, and never
+    /// panics -- with or without fields to fall back on.
+    #[test]
+    fn a_corrupt_claim_downgrades_to_the_fields_and_is_reported() {
+        let row = json!({"claim": {"holder": 7}, "assignee": "me",
+                         "session_id": "S1", "updated_at": ts(5)});
+        assert!(corrupt_claim_object(&row));
+        let c = read_claim(&row).expect("the fields keep main's behavior");
+        assert!(c.legacy && c.corrupt_downgraded, "{c:?}");
+        assert_eq!(c.holder.session_id, "S1");
+        assert_eq!(view_of(Some(&row), NOW)["corrupt_downgraded"], true);
+
+        let bare = json!({"claim": {"holder": 7}});
+        assert!(read_claim(&bare).is_none());
+        assert_eq!(view_of(Some(&bare), NOW)["corrupt_downgraded"], true);
+    }
+
+    /// F0282 (#746) edge 2: the release read_claim synthesizes is guarded.
+    /// A claim whose `seen_at` predates its `claimed_at` would get a release
+    /// stamped before the claim started; end_claim suppresses it, so the
+    /// claim comes back untouched instead of carrying a previous-cycle end.
+    #[test]
+    fn a_synthesized_release_before_the_claim_started_is_suppressed() {
+        let mut task = Map::new();
+        let mut c = claim(10);
+        c.claimed_at = Some(ts(0));
+        c.seen_at = Some(ts(20));
+        write_claim(&mut task, &c, None);
+        task.remove("session_id"); // the fields say released
+        let read = read_claim(&Value::Object(task)).expect("the object is readable");
+        assert!(read.ended.is_none(), "{read:?}");
+        assert!(read.history.is_empty(), "{read:?}");
+        assert_eq!(read.seen_at, Some(ts(20)));
+    }
+
     #[test]
     fn clear_holder_ends_the_claim_and_keeps_the_scope_unless_asked() {
         let mut task = Map::new();

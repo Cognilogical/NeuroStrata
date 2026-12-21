@@ -44031,6 +44031,23 @@ exit 0
         assert_eq!(parsed["task"]["status"], json!("done"));
     }
 
+    /// F0282 (#746) edge 3: the claim sequence's only CAS substitute is the
+    /// per-task process lock. The registry must hand every caller of one id
+    /// the same lock (and different ids different ones), and that lock must
+    /// exclude a second writer across an await; otherwise two claim writers
+    /// race the read-modify-write of one task row.
+    #[tokio::test]
+    async fn one_claim_lock_per_task_id_excludes_a_second_writer() {
+        let a = claim_lock("task-1");
+        let same = claim_lock("task-1");
+        assert!(Arc::ptr_eq(&a, &same));
+        assert!(!Arc::ptr_eq(&a, &claim_lock("task-2")));
+        let held = a.lock().await;
+        assert!(same.try_lock().is_err(), "a second writer must wait");
+        drop(held);
+        assert!(same.try_lock().is_ok(), "and proceed after the release");
+    }
+
     /// Regression (pass-2 finding c): a registry rollback must not erase a
     /// registration that landed after the failed completion's own write.
     /// The blind before-image restore did exactly that (and deleted the row
