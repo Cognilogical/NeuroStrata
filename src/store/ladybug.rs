@@ -725,6 +725,13 @@ async fn search_inner_with_prefilter(
                                 let id: String = format!("{}", row[0]);
                                 let payload = payload_of_row(&row);
                                 if row_filter.excludes(&payload, now) { continue; }
+                                // ns-748: exact pre-pass must honor active generation /
+                                // scoped-row filtering like the vector scan, so
+                                // superseded or staged/unpublished rows cannot become
+                                // exact results or graph-expansion seeds.
+                                if !active.reaches(&id, &namespace, &payload.memory_type, &payload.metadata) {
+                                    continue;
+                                }
                                 let metadata_val = &payload.metadata;
                                 if !domain_keys.is_empty() && !crate::domain::domain_keys(metadata_val).iter().any(|k| domain_keys.contains(k)) { continue; }
                                 let symbol = metadata_val.get("symbol").and_then(|v| v.as_str()).map(|s| s.to_lowercase());
@@ -11046,12 +11053,6 @@ impl ActiveGenerations {
         .is_some()
     }
 
-    /// No pointer rows at all: `is_active_scoped_row` keeps every scoped row
-    /// (nothing can be superseded yet), so no query-level filter may run.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.by_source.is_empty() && self.active_set.is_empty()
-    }
-
     /// The namespace's active generations as the `u64` values the Tantivy
     /// generation field stores. Used as the query-level superset filter.
     pub(crate) fn active_generations_u64(&self) -> HashSet<u64> {
@@ -14205,17 +14206,17 @@ impl LadybugStore {
         // snapshot for the query clause (no stale row consumes a slot) and
         // for hydration (per-source re-check).
         let ns_owned = namespace.to_string();
+        // ns-748: fail closed on read errors. A swallowed read error used to
+        // look like "no pointers" and skipped generation filtering, admitting
+        // staged/superseded docs.
         let active = self
-            .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &ns_owned)))
+            .with_conn(move |conn| ActiveGenerations::read_checked(conn, &ns_owned))
             .await?;
-        // With no pointer rows, the predicate keeps every scoped row, so the
-        // query filter must be skipped too: passing an empty set would admit
-        // only generation 0 and make those rows unsearchable.
-        let active_set = if active.is_empty() {
-            None
-        } else {
-            Some(active.active_generations_u64())
-        };
+        // ns-748: do not skip generation filtering when the active set is empty.
+        // An empty active set means no generation is active for scoped rows, so
+        // only unscoped (generation 0) rows may be returned. Passing Some(empty)
+        // enforces that; None would admit staged/superseded scoped docs.
+        let active_set = Some(active.active_generations_u64());
         // Clamp before any arithmetic: a hostile offset must not turn into an
         // unbounded TopDocs request or overflow the engine's internal x8.
         let offset = offset.min(MAX_LEXICAL_SCAN_ROWS);
@@ -22913,6 +22914,10 @@ impl VectorStore for LadybugStore {
             let safe_ns = escape_ladybug_string(&namespace);
             let vec_str = cypher_float_array(&vector);
             let now = chrono::Utc::now().timestamp();
+            // ns-748: dedup candidates must honor active-generation/scoped-row
+            // filtering so superseded or staged/unpublished rows cannot block
+            // writes or be linked as existing memories.
+            let active = ActiveGenerations::read(conn, &namespace);
 
             const FETCH_MULTIPLIER: usize = 10;
             let fetch_limit = limit.max(1) * FETCH_MULTIPLIER;
@@ -22988,6 +22993,10 @@ impl VectorStore for LadybugStore {
                 if memory_type != "procedure" && user_id == "auto-ingestor" {
                     continue;
                 }
+                // ns-748: exclude superseded/staged-unpublished scoped rows.
+                if !active.reaches(&id, &namespace, &memory_type, &metadata_val) {
+                    continue;
+                }
 
                 // Procedure scope: trigger match, not lapsed, not spent.
                 if is_procedure_scope {
@@ -23061,6 +23070,10 @@ impl VectorStore for LadybugStore {
             let safe_ns = escape_ladybug_string(&namespace);
             let safe_content = escape_ladybug_string(&exact_content);
             let now = chrono::Utc::now().timestamp();
+            // ns-748: dedup candidates must honor active-generation/scoped-row
+            // filtering so superseded or staged/unpublished rows cannot block
+            // writes or be linked as existing memories.
+            let active = ActiveGenerations::read(conn, &namespace);
 
             let type_filter = if is_procedure_scope {
                 "AND m.memory_type = 'procedure'".to_string()
@@ -23109,6 +23122,10 @@ impl VectorStore for LadybugStore {
                     continue;
                 }
                 if memory_type != "procedure" && user_id == "auto-ingestor" {
+                    continue;
+                }
+                // ns-748: exclude superseded/staged-unpublished scoped rows.
+                if !active.reaches(&id, &namespace, &memory_type, &metadata_val) {
                     continue;
                 }
 

@@ -1079,6 +1079,44 @@ mod tests {
         assert!(!archived_flag(&json!({"archived": null})));
     }
 
+    // ns-748: an empty active-generation set must fail closed for scoped rows
+    // (exclude staged/superseded gen>0 docs) while keeping unscoped gen 0 rows.
+    #[test]
+    fn empty_active_generation_set_excludes_scoped_rows_but_keeps_unscoped() {
+        let index = TantivyLexicalIndex::open_in_ram().expect("index");
+        let payload = dummy_payload("alpha content", None);
+        index
+            .upsert_memory("probe", "ns::0::unscoped.md", &payload)
+            .expect("upsert unscoped");
+        index
+            .upsert_memory("probe", "ns::5::scoped.md", &payload)
+            .expect("upsert scoped");
+        let active: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let hits = index
+            .search_with_active_generations(LexicalSearchRequest {
+                namespace: "probe",
+                query_str: "alpha",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                as_of: None,
+                active_generations: Some(&active),
+                include_code_ast: true,
+            })
+            .expect("search");
+        let ids: Vec<String> = hits.into_iter().map(|h| h.id).collect();
+        assert!(
+            ids.iter().any(|id| id == "ns::0::unscoped.md"),
+            "unscoped gen0 row must remain visible: {:?}",
+            ids
+        );
+        assert!(
+            !ids.iter().any(|id| id == "ns::5::scoped.md"),
+            "scoped row must be excluded when active set is empty: {:?}",
+            ids
+        );
+    }
+
     fn dummy_payload(content: &str, symbol: Option<&str>) -> MemoryPayload {
         MemoryPayload {
             content: content.to_string(),
