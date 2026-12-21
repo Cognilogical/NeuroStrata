@@ -26,10 +26,10 @@ M0_GUARD_DELTA_ARTIFACT = (
     / "docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json"
 )
 BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
-EXPECTED_M0_GUARD_DELTA_ADDITIONS = 110
+EXPECTED_M0_GUARD_DELTA_ADDITIONS = 111
 EXPECTED_M0_GUARD_DELTA_CHANGES = 3
 EXPECTED_M0_GUARD_DELTA_SHA256 = (
-    "d25db3a128c5beb3fef9e3a1ae4152531d967ff3465c593310656d01687c6eec"
+    "55e4f9bff89ccd73f90efc2eeadc33d5489e4dac3c57a1223f6adda46e9f7161"
 )
 AUTHORITATIVE_TEST_LIST_COMMAND = (
     "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list"
@@ -1033,6 +1033,214 @@ fn works() {
         )
         write(self.root, "src/store/ladybug/match.rs", "mod r#type;\n")
         write(self.root, "src/store/ladybug/match/type.rs", "fn helper() {}\n")
+        result = verify(base, self.root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "")
+
+    def test_macro_sensitive_mod_declaration_order_changes_fail(self) -> None:
+        a_source = "macro_rules! pick { () => { 1 }; }\n"
+        b_source = "macro_rules! pick { () => { 2 }; }\n"
+
+        def setup(name: str, root_source: str) -> tuple[Path, Path]:
+            root = self.root / name
+            write(root, "src/store/ladybug/a.rs", a_source)
+            write(root, "src/store/ladybug/b.rs", b_source)
+            write(root, "src/store/ladybug.rs", root_source)
+            base = self.root / f"{name}-base.json"
+            result = inventory(root, base)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            result = verify(base, root)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return root, base
+
+        def assert_order_failure(
+            root: Path, base: Path, label: str, *expected: str
+        ) -> None:
+            result = verify(base, root)
+            self.assertNotEqual(result.returncode, 0, label)
+            combined = result.stdout + result.stderr
+            self.assertIn("changed:", combined, label)
+            self.assertIn("order", combined, label)
+            for needle in expected:
+                self.assertIn(needle, combined, label)
+
+        multi_line = (
+            "#[macro_use]\nmod a;\n#[macro_use]\nmod b;\n"
+            "fn selected() -> i32 { pick!() }\n"
+        )
+        root, base = setup(
+            "multi-line",
+            multi_line,
+        )
+        write(
+            root,
+            "src/store/ladybug.rs",
+            "#[macro_use]\nmod b;\n#[macro_use]\nmod a;\n"
+            "fn selected() -> i32 { pick!() }\n",
+        )
+        assert_order_failure(
+            root,
+            base,
+            "swapped multiline #[macro_use] mods",
+            "mod:store::ladybug::a",
+            "mod:store::ladybug::b",
+        )
+
+        same_line = (
+            "#[macro_use] mod a; #[macro_use] mod b; "
+            "fn selected() -> i32 { pick!() }\n"
+        )
+        root, base = setup("same-line", same_line)
+        write(
+            root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod b; #[macro_use] mod a; "
+            "fn selected() -> i32 { pick!() }\n",
+        )
+        assert_order_failure(
+            root,
+            base,
+            "swapped same-line #[macro_use] mods",
+            "mod:store::ladybug::a",
+            "mod:store::ladybug::b",
+        )
+
+        root, base = setup("move-across-fn", multi_line)
+        write(
+            root,
+            "src/store/ladybug.rs",
+            "#[macro_use]\nmod a;\nfn selected() -> i32 { pick!() }\n"
+            "#[macro_use]\nmod b;\n",
+        )
+        assert_order_failure(
+            root,
+            base,
+            "moved #[macro_use] mod b across selected",
+            "mod:store::ladybug::b",
+            "fn:store::ladybug::selected",
+        )
+
+        macro_rules_root = (
+            "#[macro_use] mod a;\n"
+            "macro_rules! pick { () => { 1 }; }\n"
+            "fn selected() -> i32 { pick!() }\n"
+        )
+        root, base = setup("macro-rules-swap", macro_rules_root)
+        write(
+            root,
+            "src/store/ladybug.rs",
+            "macro_rules! pick { () => { 1 }; }\n"
+            "#[macro_use] mod a;\n"
+            "fn selected() -> i32 { pick!() }\n",
+        )
+        assert_order_failure(
+            root,
+            base,
+            "swapped macro_rules and #[macro_use] mod",
+            "macro_rules:store::ladybug::pick",
+            "mod:store::ladybug::a",
+        )
+        write(
+            root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "fn selected() -> i32 { pick!() }\n"
+            "macro_rules! pick { () => { 1 }; }\n",
+        )
+        assert_order_failure(
+            root,
+            base,
+            "moved macro_rules past selected",
+            "macro_rules:store::ladybug::pick",
+            "fn:store::ladybug::selected",
+        )
+
+    def test_macro_sensitive_nested_module_extraction_and_order(self) -> None:
+        inline_source = (
+            "mod outer {\n"
+            "    #[macro_use]\n"
+            "    mod a;\n"
+            "    #[macro_use]\n"
+            "    mod b;\n"
+            "    fn selected() -> i32 { pick!() }\n"
+            "}\n"
+        )
+        a_source = "macro_rules! pick { () => { 1 }; }\n"
+        b_source = "macro_rules! pick { () => { 2 }; }\n"
+        write(self.root, "src/store/ladybug.rs", inline_source)
+        write(self.root, "src/store/ladybug/outer/a.rs", a_source)
+        write(self.root, "src/store/ladybug/outer/b.rs", b_source)
+        base = self.root / "nested-inline-base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        result = verify(base, self.root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        write(self.root, "src/store/ladybug.rs", "mod outer;\n")
+        write(
+            self.root,
+            "src/store/ladybug/outer.rs",
+            "    #[macro_use]\n"
+            "    mod a;\n"
+            "    #[macro_use]\n"
+            "    mod b;\n"
+            "    fn selected() -> i32 { pick!() }\n",
+        )
+        result = verify(base, self.root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        write(
+            self.root,
+            "src/store/ladybug/outer.rs",
+            "    #[macro_use]\n"
+            "    mod b;\n"
+            "    #[macro_use]\n"
+            "    mod a;\n"
+            "    fn selected() -> i32 { pick!() }\n",
+        )
+        result = verify(base, self.root)
+        self.assertNotEqual(result.returncode, 0)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("order", combined)
+        self.assertIn("mod:store::ladybug::outer::a", combined)
+        self.assertIn("mod:store::ladybug::outer::b", combined)
+
+    def test_inline_to_external_macro_use_module_extraction_preserves_order(self) -> None:
+        inline_source = (
+            "#[macro_use]\n"
+            "mod a {\n"
+            "    macro_rules! pick { () => { 1 }; }\n"
+            "}\n"
+            "#[macro_use]\n"
+            "mod b {\n"
+            "    macro_rules! pick { () => { 2 }; }\n"
+            "}\n"
+            "fn selected() -> i32 { pick!() }\n"
+        )
+        write(self.root, "src/store/ladybug.rs", inline_source)
+        base = self.root / "macro-use-inline-base.json"
+        result = inventory(self.root, base)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            "#[macro_use]\n"
+            "mod a;\n"
+            "#[macro_use]\n"
+            "mod b;\n"
+            "fn selected() -> i32 { pick!() }\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/a.rs",
+            "macro_rules! pick { () => { 1 }; }\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/b.rs",
+            "macro_rules! pick { () => { 2 }; }\n",
+        )
         result = verify(base, self.root)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "")

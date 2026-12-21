@@ -1927,6 +1927,9 @@ fn strip_cfg_test_range(
             continue;
         }
         if let Some(def_end) = skip_production_macro_rules_definition(tokens, i)? {
+            if !strip_opaque_macros {
+                out.extend_from_slice(&tokens[i..def_end]);
+            }
             i = def_end;
             continue;
         }
@@ -4328,8 +4331,48 @@ fn recall_negative_census_preserves_macro_arguments() {
         "{}\nmacro_rules! decoy {{ () => {{ \"AND m.content LIKE '{{}}'\" }}; }}\n",
         valid_lane_source()
     );
-    check_raw_distance_semantic_contract(&[("ladybug.rs", &macro_rules_decoy)], traits)
-        .expect("macro_rules bodies are not executable evidence");
+    let error = check_raw_distance_semantic_contract(&[("ladybug.rs", &macro_rules_decoy)], traits)
+        .expect_err("production macro_rules bodies remain in the negative recall census");
+    assert!(error.contains("must never degrade to LIKE"), "{error}");
+}
+
+#[test]
+fn recall_negative_census_retains_production_macro_rules_bodies() {
+    let traits = valid_traits_source();
+    let hide_like = format!(
+        "{}\nmacro_rules! hide_like {{ () => {{ \"AND m.content LIKE '{{}}'\" }}; }}\nfn extra() {{ let _ = hide_like!(); }}\n",
+        valid_lane_source()
+    );
+    let error = check_raw_distance_semantic_contract(&[("ladybug.rs", &hide_like)], traits)
+        .expect_err("invoked macro_rules expanding to a LIKE literal must fail");
+    assert!(error.contains("must never degrade to LIKE"), "{error}");
+
+    let cfg_test_only = format!(
+        "{}\n#[cfg(test)] macro_rules! test_like {{ () => {{ \"AND m.content LIKE '{{}}'\" }}; }}\n",
+        valid_lane_source()
+    );
+    check_raw_distance_semantic_contract(&[("ladybug.rs", &cfg_test_only)], traits)
+        .expect("cfg(test) macro_rules definitions are excluded from both projections");
+
+    let harmless = format!(
+        "{}\nmacro_rules! harmless {{ () => {{ \"ok\" }}; }}\n",
+        valid_lane_source()
+    );
+    check_raw_distance_semantic_contract(&[("ladybug.rs", &harmless)], traits)
+        .expect("harmless production macro_rules bodies pass the negative recall census");
+
+    let without_equal =
+        valid_lane_source().replace("const EXACT: &str = \"AND m.content = '{}'\";\n", "");
+    assert_ne!(without_equal, valid_lane_source());
+    let positive_decoy = format!(
+        "{without_equal}\nmacro_rules! decoy {{ () => {{ const EXACT: &str = \"AND m.content = '{{}}'\"; }}; }}\n"
+    );
+    let error = check_raw_distance_semantic_contract(&[("ladybug.rs", &positive_decoy)], traits)
+        .expect_err("production macro_rules bodies must not satisfy positive equality evidence");
+    assert!(
+        error.contains("exact-content dedup must match content by equality"),
+        "{error}"
+    );
 }
 
 #[test]

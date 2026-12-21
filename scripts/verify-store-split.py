@@ -1111,7 +1111,7 @@ def scan_root(root_arg: str) -> list[dict]:
     _finalize_macro_calls(items, seen)
     if not items:
         raise VerifierError(f"empty inventory: no items found in {main_file}")
-    items.sort(key=lambda item: (item["file"], item["line"], item["key"]))
+    items.sort(key=lambda item: (item["file"], item["line"]))
     return items
 
 
@@ -1489,6 +1489,63 @@ def _verify_ordered_items(
             )
 
 
+def _verify_macro_sensitive_order(
+    base_items: list[dict],
+    current_items: list[dict],
+    ordered_kinds: set[str],
+    failures: list[str],
+) -> None:
+    macro_sensitive_kinds = {"mod", "macro_rules"}
+    base_by_module: dict[str, list[dict]] = {}
+    for item in base_items:
+        if item["kind"] in ordered_kinds:
+            continue
+        base_by_module.setdefault(_item_module(item["key"]), []).append(item)
+    current_by_module: dict[str, list[dict]] = {}
+    for item in current_items:
+        if item["kind"] in ordered_kinds:
+            continue
+        current_by_module.setdefault(_item_module(item["key"]), []).append(item)
+    for module in sorted(set(base_by_module) & set(current_by_module)):
+        base_group = base_by_module[module]
+        current_group = current_by_module[module]
+        current_pos = {item["key"]: idx for idx, item in enumerate(current_group)}
+        common_base = [
+            (idx, item)
+            for idx, item in enumerate(base_group)
+            if item["key"] in current_pos
+        ]
+        sensitive = [
+            (idx, item)
+            for idx, item in common_base
+            if item["kind"] in macro_sensitive_kinds
+        ]
+        if not sensitive:
+            continue
+        reported: set[tuple[str, str]] = set()
+        for sensitive_idx, sensitive_item in sensitive:
+            sensitive_key = sensitive_item["key"]
+            for other_idx, other_item in common_base:
+                other_key = other_item["key"]
+                if other_key == sensitive_key:
+                    continue
+                if (sensitive_idx < other_idx) != (
+                    current_pos[sensitive_key] < current_pos[other_key]
+                ):
+                    pair = (
+                        (sensitive_key, other_key)
+                        if sensitive_idx < other_idx
+                        else (other_key, sensitive_key)
+                    )
+                    if pair in reported:
+                        continue
+                    reported.add(pair)
+                    failures.append(
+                        f"changed: macro-sensitive declaration order in {module} "
+                        f"({pair[0]} and {pair[1]} were reordered)"
+                    )
+
+
 def verify_tree(
     base_items: list[dict],
     root_arg: str,
@@ -1563,6 +1620,7 @@ def verify_tree(
         used_changes,
         failures,
     )
+    _verify_macro_sensitive_order(base_items, current_items, ordered_kinds, failures)
     remaining = {
         key: item
         for key, item in current_by_key.items()

@@ -43459,6 +43459,9 @@ eurostrata\src\daemon.rs",
                 }
             }
             if let Some(def_end) = skip_production_macro_rules_definition(bytes, i)? {
+                if !strip_opaque_macros {
+                    out.extend_from_slice(&bytes[i..def_end]);
+                }
                 i = def_end;
                 continue;
             }
@@ -64052,8 +64055,9 @@ eurostrata\src\daemon.rs",
         let macro_rules_decoy = format!(
             "{valid_wal}\nmacro_rules! decoy {{ () => {{ Database::new(path, config); SideSet::BOTH }}; }}\n"
         );
-        check_wal_recovery_modules_contract(&modules(&macro_rules_decoy))
-            .expect("macro_rules bodies are not executable evidence");
+        let error = check_wal_recovery_modules_contract(&modules(&macro_rules_decoy))
+            .expect_err("production macro_rules bodies remain in the negative census");
+        assert!(error.contains("every production open"), "{error}");
 
         let tree = write_temp_ladybug_tree(
             "negative-macro-open",
@@ -64072,6 +64076,54 @@ eurostrata\src\daemon.rs",
             .expect_err("module-tree negative census must fail on macro-hidden open");
         let _ = std::fs::remove_dir_all(&tree);
         assert!(tree_error.contains("every production open"), "{tree_error}");
+    }
+
+    #[test]
+    fn wal_recovery_negative_census_retains_production_macro_rules_bodies() {
+        let valid_wal = wal_recovery_source_fixture();
+        let modules = |source: &str| vec![("ladybug.rs".to_string(), source.to_string())];
+
+        let second_open = format!(
+            "{valid_wal}\nmacro_rules! second_open {{ ($path:expr, $config:expr) => {{ Database::new($path, $config) }}; }}\nfn extra() {{ let _ = second_open!(path, config); }}\n"
+        );
+        let error = check_wal_recovery_modules_contract(&modules(&second_open))
+            .expect_err("invoked macro_rules expanding to Database::new must fail");
+        assert!(error.contains("every production open"), "{error}");
+
+        let hide_both = format!(
+            "{valid_wal}\nmacro_rules! hide_both {{ () => {{ SideSet::BOTH }}; }}\nfn extra() {{ let _ = hide_both!(); }}\n"
+        );
+        let error = check_wal_recovery_modules_contract(&modules(&hide_both))
+            .expect_err("macro_rules expanding to SideSet::BOTH must fail");
+        assert!(error.contains("both sides"), "{error}");
+
+        let inner_cfg_open = format!(
+            "{valid_wal}\nmacro_rules! inner_cfg_open {{ () => {{ #[cfg(test)] let _ = Database::new(path, config); }}; }}\n"
+        );
+        let error = check_wal_recovery_modules_contract(&modules(&inner_cfg_open))
+            .expect_err("cfg(test) inside a production macro_rules body must stay negative");
+        assert!(error.contains("every production open"), "{error}");
+
+        let unclosed = "macro_rules! broken { () => { Database::new(path, config)".to_string();
+        let error = production_ladybug_negative_sources(&[("ladybug.rs".to_string(), unclosed)])
+            .expect_err("unclosed production macro_rules must fail closed");
+        assert!(error.contains("unclosed"), "{error}");
+
+        let cfg_test_only = format!(
+            "{valid_wal}\n#[cfg(test)] macro_rules! test_only {{ () => {{ Database::new(path, config); SideSet::BOTH }}; }}\n"
+        );
+        check_wal_recovery_modules_contract(&modules(&cfg_test_only))
+            .expect("cfg(test) macro_rules definitions are excluded from both projections");
+
+        let harmless = format!("{valid_wal}\nmacro_rules! helper {{ () => {{ 1 + 1 }}; }}\n");
+        check_wal_recovery_modules_contract(&modules(&harmless))
+            .expect("harmless production macro_rules bodies pass the negative census");
+
+        let positive_decoy =
+            format!("macro_rules! decoy {{ () => {{ {valid_wal} }}; }}\npub fn other() {{}}\n");
+        let error = check_wal_recovery_modules_contract(&modules(&positive_decoy))
+            .expect_err("production macro_rules bodies must not satisfy positive WAL evidence");
+        assert!(error.contains("the shared opener is defined"), "{error}");
     }
 
     #[test]
