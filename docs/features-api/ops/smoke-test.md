@@ -20,6 +20,7 @@ checks only that part.
 | `<agent> file-memory`    | A fact tied to a file reaches the model when the agent touches that file, and only once.                           |
 | `<agent> claim`          | A task claimed through the agent is held by the agent's real session, and another session cannot take it.          |
 | `<agent> compact`        | Compacting the running session writes a handoff note on the task, with the right reason, and the claim stays live. |
+| `<agent> after-compact`  | The first request after the compaction carries the handoff note back to the agent.                                 |
 | `<agent> end`            | Ending the session writes another note and ends the claim.                                                         |
 | `restart`                | `neurostrata-mcp shutdown` stops the daemon, and the next MCP program starts a new one.                            |
 | `kept`                   | Rules, facts and tasks read back the same after the restart.                                                       |
@@ -85,13 +86,13 @@ podman run --rm --init --memory 3g --cpus 2 \
 The first run with a new volume downloads the model, so it is also the only
 run that covers a slow first start.
 
-| Flag                 | Meaning                                                                                                                                        |
-| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--binary PATH`      | The program to test. Required.                                                                                                                 |
-| `--old-binary PATH`  | An older release, which writes the store for `upgrade`. Required, and must not be the same file.                                               |
-| `--model-cache DIR`  | A folder only this test uses, for the search model. Without it, the model is downloaded each run.                                              |
-| `--skip NAME[,NAME]` | Leaves out `claude`, `codex`, `opencode`, `handoff` (claims, notes, next sessions, and Codex's file memory, which needs a claim) or `upgrade`. |
-| `--keep`             | Keeps the temporary folder after a pass. After a failure it is always kept.                                                                    |
+| Flag                 | Meaning                                                                                                                                                                      |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--binary PATH`      | The program to test. Required.                                                                                                                                               |
+| `--old-binary PATH`  | An older release, which writes the store for `upgrade`. Required, and must not be the same file.                                                                             |
+| `--model-cache DIR`  | A folder only this test uses, for the search model. Without it, the model is downloaded each run.                                                                            |
+| `--skip NAME[,NAME]` | Leaves out `claude`, `codex`, `opencode`, `handoff` (claims, notes, the handoff after compaction, next sessions, and Codex's file memory, which needs a claim) or `upgrade`. |
+| `--keep`             | Keeps the temporary folder after a pass. After a failure it is always kept.                                                                                                  |
 
 Exit codes: 0 when nothing failed, 1 when a check failed, 2 when the script
 refused to run. After a failure the last line names the folder with the logs:

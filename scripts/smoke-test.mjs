@@ -19,7 +19,7 @@ const USAGE = `usage: node scripts/smoke-test.mjs --binary PATH --old-binary PAT
 const DAEMON_PORT = 34343 // fixed in src/daemon.rs
 const LOCK_PORT = 34344
 const SKIPS = ['claude', 'codex', 'opencode', 'handoff', 'upgrade']
-const HANDOFF_CHECKS = ['claim', 'compact', 'end', 'next']
+const HANDOFF_CHECKS = ['claim', 'compact', 'after-compact', 'end', 'next']
 const MINUTE = 60_000
 const MAX_LOG = 20 * 1024 * 1024
 const MAX_REQUESTS = 200
@@ -50,7 +50,10 @@ function within(promise, ms, why) {
 async function poll(probe, ms, every = 250) {
   const until = Date.now() + ms
   for (;;) {
-    const value = await probe()
+    // A probe that fails once (a busy store, say) is tried again.
+    const value = await Promise.resolve()
+      .then(probe)
+      .catch(() => null)
     if (value) return value
     if (Date.now() > until) return null
     await sleep(every)
@@ -630,7 +633,11 @@ async function readTask(mcp, home, p) {
       { id: p.taskId, namespace: p.ns, include_history: true },
       p.taskId
     )
-    ;({ task, claim } = JSON.parse(text))
+    try {
+      ;({ task, claim } = JSON.parse(text))
+    } catch {
+      throw new Error(`task_get did not return the task: ${text.slice(0, 200)}`)
+    }
     live = claim?.live === true
   } else {
     task = (await rowsOf(home, p.ns)).get(p.taskId)?.metadata.task
@@ -1361,6 +1368,16 @@ const firstChecks = {
     )
     judge(s, s.compacted.live, 'the claim is no longer live')
   },
+  // The file looked up before the compaction is named only in the handoff
+  // note, so only a hook or plugin can bring it back into the conversation.
+  'after-compact'(s, a, p) {
+    judge(s, s.at.afterCompact !== undefined, 'the session did not go on')
+    judge(
+      s,
+      s.model.added(s.at.afterCompact, p.first) > 0,
+      'the handoff note did not reach the first request after the compaction'
+    )
+  },
   end(s, a, p) {
     judge(
       s,
@@ -1596,6 +1613,7 @@ for (const a of [claude, codex, opencode]) {
           ['claim', ['start']]
         ]),
     ['compact', [id]],
+    ['after-compact', [`${a.name} compact`]],
     ['end', [id]]
   ])
 }
