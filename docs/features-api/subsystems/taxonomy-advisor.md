@@ -42,3 +42,5 @@ Note: `render_snapshot_taxonomy_section` is a test-only rendering helper; the pr
 Follow-up: legacy taxonomy migration planner shares one thesis/concept mapping step (`note_legacy_mapping`, #695 N5) in `src/rdf/taxonomy.rs`; inactive legacy rows are deferred so planning is independent of inventory order (task `neurostrata-m9pc`). An inactive legacy row maps onto its canonical when that canonical is created by an active sibling or already owned by a real row; a canonical that active siblings conflict over is ambiguous only while no real row owns it, so once one does the inactive sibling maps onto it too (#746 F0611).
 
 Taxonomy writes build their action security context with no caller session (`session_id: None`). They never change a task's status, so the task holder check that actions run does not apply to them.
+
+Migration conflict/failure details are recorded through central report helpers that flatten control characters at push time (no raw hand-rolled counter/detail writes, F0449/F0451).

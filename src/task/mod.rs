@@ -26186,6 +26186,27 @@ exit 0
         assert_eq!(stored_task(&store, &other).await["status"], "blocked");
     }
 
+    /// A secret-shaped `agent_id` is refused on claim before any write.
+    #[tokio::test]
+    async fn a_secret_agent_id_is_refused_on_claim() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let refused = claim_with(
+            &store,
+            &id,
+            "ses_a",
+            json!({ "agent_id": scanner_fixture() }),
+        )
+        .await;
+        assert_security_refusal(&refused);
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "open", "no stored mutation: {task}");
+        assert!(
+            task.get("claim").is_none() || task["claim"].is_null(),
+            "no claim stored: {task}"
+        );
+    }
+
     /// A secret-shaped `agent_id` is refused on completion before any write,
     /// the same scan `task_claim` and `task_update` apply.
     #[tokio::test]

@@ -4065,7 +4065,9 @@ pub struct LegacyTaxonomyMigrationReport {
 
 impl LegacyTaxonomyMigrationReport {
     /// F0451/F0449: record a single-line detail (control chars flattened) so
-    /// raw ids/errors cannot inject terminal/log structure.
+    /// raw ids/errors cannot inject terminal/log structure. Structurally
+    /// quotes by flattening control chars and normalizing to a single line at
+    /// push time (callers pass raw ids/errors; no other path appends details).
     fn push_detail(&mut self, detail: String) {
         let flat: String = detail
             .chars()
@@ -4074,15 +4076,14 @@ impl LegacyTaxonomyMigrationReport {
         self.details.push(flat);
     }
 
-    #[allow(dead_code)] // F0449: helper available for remaining conflict sites.
-    fn record_conflict(&mut self, msg: impl Into<String>) {
+    fn record_conflict(&mut self, detail: impl Into<String>) {
         self.conflicts += 1;
-        self.push_detail(format!("conflict: {}", msg.into()));
+        self.push_detail(detail.into());
     }
 
-    fn record_fail(&mut self, msg: impl Into<String>) {
+    fn record_fail(&mut self, detail: impl Into<String>) {
         self.failed += 1;
-        self.push_detail(format!("fail: {}", msg.into()));
+        self.push_detail(detail.into());
     }
 }
 
@@ -5148,10 +5149,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
         {
             "thesis" => {
                 let Some(version) = parse_legacy_thesis_version(&id) else {
-                    report.failed += 1;
-                    report
-                        .details
-                        .push(format!("fail {id}: cannot parse thesis version"));
+                    report.record_fail(format!("fail {id}: cannot parse thesis version"));
                     continue;
                 };
                 (
@@ -5164,8 +5162,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
             "concept" => {
                 let Some((slug, version)) = parse_legacy_concept_version_and_slug(&id, &payload)
                 else {
-                    report.failed += 1;
-                    report.push_detail(format!("fail {id}: cannot parse concept slug/version (slug must be canonical kebab and metadata must not disagree)"));
+                    report.record_fail(format!("fail {id}: cannot parse concept slug/version (slug must be canonical kebab and metadata must not disagree)"));
                     continue;
                 };
                 (
@@ -5196,16 +5193,14 @@ pub async fn migrate_legacy_taxonomy_row_ids(
         if plan.conflicting_legacy_ids.contains(&id)
             || plan.conflicting_canonical_ids.contains(&canonical_id)
         {
-            report.conflicts += 1;
-            report.push_detail(format!(
+            report.record_conflict(format!(
                 "conflict {id}: duplicate legacy rows compete for canonical target {canonical_id}"
             ));
             continue;
         }
 
         if crate::domain::validate_id(&canonical_id).is_err() {
-            report.failed += 1;
-            report.push_detail(format!(
+            report.record_fail(format!(
                 "fail {id}: canonical id {canonical_id} is not DR-2 valid"
             ));
             continue;
@@ -5240,8 +5235,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                         && existing_payload.memory_type != "concept")
                     || existing_payload.memory_type != payload.memory_type
                 {
-                    report.conflicts += 1;
-                    report.push_detail(format!(
+                    report.record_conflict(format!(
                         "conflict {id}: canonical target {canonical_id} has incompatible type/ownership; refusing migration"
                     ));
                     continue;
@@ -5270,17 +5264,15 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                         // into a retired row would fabricate provenance.
                         Ok(Some((_, _))) => vec![0.0_f32; store.configured_dimensions()],
                         Ok(None) => {
-                            report.conflicts += 1;
-                            report
-                                .details
-                                .push(format!("conflict {id}: legacy row missing before retire"));
+                            report.record_conflict(format!(
+                                "conflict {id}: legacy row missing before retire"
+                            ));
                             continue;
                         }
                         Err(e) => {
-                            report.conflicts += 1;
-                            report
-                                .details
-                                .push(format!("conflict {id}: get legacy for vector failed: {e}"));
+                            report.record_conflict(format!(
+                                "conflict {id}: get legacy for vector failed: {e}"
+                            ));
                             continue;
                         }
                     };
@@ -5309,8 +5301,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                         &row_state,
                         now_ts,
                     ) {
-                        report.conflicts += 1;
-                        report.push_detail(detail);
+                        report.record_conflict(detail);
                         continue;
                     }
                     let writes = vec![StagedMemoryWrite {
@@ -5352,12 +5343,10 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                                 report.push_detail(format!("migrated {id} -> {canonical_id} (retired legacy; canonical already active)"));
                             }
                             Err(ActionError::ConflictWithNewerVersion { .. }) => {
-                                report.conflicts += 1;
-                                report.push_detail(format!("conflict {id}: CAS/conflict while retiring legacy against active canonical"));
+                                report.record_conflict(format!("conflict {id}: CAS/conflict while retiring legacy against active canonical"));
                             }
                             Err(e) => {
-                                report.failed += 1;
-                                report.push_detail(format!("fail {id}: {e}"));
+                                report.record_fail(format!("fail {id}: {e}"));
                             }
                         }
                     }
@@ -5365,15 +5354,13 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                 } else {
                     // Canonical target exists but is inactive; do not retire the
                     // family's only active legacy row or the namespace would lose it.
-                    report.conflicts += 1;
-                    report.push_detail(format!("conflict {id}: canonical target {canonical_id} exists but is inactive; refusing to retire active legacy row"));
+                    report.record_conflict(format!("conflict {id}: canonical target {canonical_id} exists but is inactive; refusing to retire active legacy row"));
                     continue;
                 }
             }
             Ok(None) => {}
             Err(e) => {
-                report.conflicts += 1;
-                report.push_detail(format!(
+                report.record_conflict(format!(
                     "conflict {id}: get canonical {canonical_id} failed: {e}"
                 ));
                 continue;
@@ -5385,17 +5372,13 @@ pub async fn migrate_legacy_taxonomy_row_ids(
         let (legacy_vector, legacy_payload_now) = match store.get(namespace, &id).await {
             Ok(Some(vp)) => vp,
             Ok(None) => {
-                report.conflicts += 1;
-                report.push_detail(format!(
+                report.record_conflict(format!(
                     "conflict {id}: legacy row disappeared before migration"
                 ));
                 continue;
             }
             Err(e) => {
-                report.conflicts += 1;
-                report
-                    .details
-                    .push(format!("conflict {id}: reload legacy row failed: {e}"));
+                report.record_conflict(format!("conflict {id}: reload legacy row failed: {e}"));
                 continue;
             }
         };
@@ -5424,8 +5407,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
         ) {
             Ok(payload) => payload,
             Err(e) => {
-                report.conflicts += 1;
-                report.push_detail(format!("conflict {id}: {e}"));
+                report.record_conflict(format!("conflict {id}: {e}"));
                 continue;
             }
         };
@@ -5470,8 +5452,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
             &row_state,
             now_ts,
         ) {
-            report.conflicts += 1;
-            report.push_detail(detail);
+            report.record_conflict(detail);
             continue;
         }
         let writes = vec![
@@ -5520,14 +5501,10 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                         .push(format!("migrated {id} -> {canonical_id}"));
                 }
                 Err(ActionError::ConflictWithNewerVersion { .. }) => {
-                    report.conflicts += 1;
-                    report
-                        .details
-                        .push(format!("conflict {id}: CAS/conflict during migration"));
+                    report.record_conflict(format!("conflict {id}: CAS/conflict during migration"));
                 }
                 Err(e) => {
-                    report.failed += 1;
-                    report.push_detail(format!("fail {id}: {e}"));
+                    report.record_fail(format!("fail {id}: {e}"));
                 }
             }
         }
@@ -5543,8 +5520,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
             let canonical_exists = match store.get(namespace, canonical).await {
                 Ok(r) => r.is_some(),
                 Err(e) => {
-                    report.conflicts += 1;
-                    report.push_detail(format!(
+                    report.record_conflict(format!(
                         "conflict: get canonical {canonical} for metadata ref rewrite failed: {e}"
                     ));
                     false
@@ -5558,8 +5534,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                         .map(|(_, p)| !is_active_payload(&p, now_ts))
                         .unwrap_or(true),
                     Err(e) => {
-                        report.conflicts += 1;
-                        report.push_detail(format!(
+                        report.record_conflict(format!(
                             "conflict: get legacy {legacy} for metadata ref rewrite failed: {e}"
                         ));
                         false
@@ -5575,8 +5550,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
             let rows_after = match store.list(namespace, None, None).await {
                 Ok(rows) => rows,
                 Err(e) => {
-                    report.conflicts += 1;
-                    report.push_detail(format!(
+                    report.record_conflict(format!(
                         "conflict: list rows for metadata ref rewrite failed: {e}"
                     ));
                     Vec::new()
@@ -5599,8 +5573,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                 let Some((vector, mut payload_now)) = (match store.get(namespace, &row.id).await {
                     Ok(v) => v,
                     Err(e) => {
-                        report.conflicts += 1;
-                        report.push_detail(format!(
+                        report.record_conflict(format!(
                             "conflict: get row {} for metadata ref rewrite failed: {e}",
                             row.id
                         ));

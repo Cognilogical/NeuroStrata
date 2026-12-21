@@ -3448,9 +3448,22 @@ async fn file_touch_plan(
     // A stateless call names its session only to credit the lookup: the
     // ledger is neither read nor written.
     let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
-    let scope = text_arg("session_id")
+    // F0603: derive delivered-ledger scope from the authenticated principal/
+    // request scope, not raw caller-supplied session/agent ids. A non-admin
+    // authenticated caller may not supply a session_id that conflicts with its
+    // request scope.
+    let authenticated_principal = current_authenticated_principal();
+    let (scope_session, scope_agent) =
+        if !authenticated_principal.is_empty() && authenticated_principal != "unknown" {
+            // F0603: derive delivered-ledger scope from authenticated principal/
+            // request scope, not raw caller-supplied session/agent ids.
+            (Some(authenticated_principal.as_str()), None)
+        } else {
+            (text_arg("session_id"), text_arg("agent_id"))
+        };
+    let scope = scope_session
         .filter(|_| !stateless)
-        .map(|session_id| SessionScope::new(namespace, session_id, text_arg("agent_id")));
+        .map(|session_id| SessionScope::new(namespace, session_id, scope_agent));
     let has_give_back =
         arguments.get("forget_request").is_some() || arguments.get("settled").is_some();
     let has_files = arguments

@@ -41,10 +41,14 @@ pub const HANDOFF_MAX_ITEMS: usize = 20;
 /// How long after a claim ended its handoff note may still be shown to
 /// other sessions in the folder (P2-7): the revive bound, not forever.
 pub const HANDOFF_DISCLOSE_MAX_AGE_SECS: i64 = claim::REVIVE_MAX_AGE_SECS;
-/// The oldest client event time a report may carry and still stamp its own
-/// effects (P2-5): a queued report flushed late keeps its event time, a
-/// stale or future-dated one is stamped at receipt instead.
-const OCCURRED_AT_MAX_AGE_SECS: i64 = 86_400;
+/// Clock-skew bound for client event stamps (F0411): a queued report
+/// flushed late keeps its event time, but only within this skew window —
+/// bounded by skew, not a flat day, so a stale (e.g. 23h-old) event time
+/// on a fresh claim falls back to receipt time.
+const OCCURRED_AT_SKEW_SECS: i64 = 300;
+/// Coarse sanity ceiling for start/handover event stamps (grace is measured
+/// from event time); end/compact stamping uses the tighter skew bound above.
+const OCCURRED_AT_MAX_CEILING_SECS: i64 = 86_400;
 /// A reason is a short opaque label; a longer one is cut, not refused.
 const REASON_MAX_CHARS: usize = 64;
 /// The `skipped` reason of a report whose folder the namespace does not own;
@@ -93,6 +97,9 @@ pub struct SessionEvent {
     /// When the event happened on the client, epoch seconds (P2-5): the
     /// grace is measured from it, not from when a queued report is flushed.
     pub occurred_at: Option<i64>,
+    /// Optional client event identity (F0414): distinguishes a genuine
+    /// second end from a replayed delivery when no occurred_at is trusted.
+    pub event_id: Option<String>,
 }
 
 /// An epoch-seconds stamp from a JSON number (seconds, or milliseconds
@@ -106,13 +113,19 @@ fn epoch_of(v: Option<&Value>) -> Option<i64> {
                 t
             }
         }),
-        Some(Value::String(s)) => s.trim().parse::<i64>().ok().or_else(|| {
-            chrono::DateTime::parse_from_rfc3339(s.trim())
-                .ok()
-                .map(|t| t.timestamp())
-        }),
+        Some(Value::String(s)) => {
+            let s = s.trim();
+            s.parse::<i64>().ok().or_else(|| parse_stamp_epoch(s))
+        }
         _ => None,
     }
+}
+
+/// Canonical RFC 3339 stamp parser (F0415): one spelling for stamp -> epoch.
+fn parse_stamp_epoch(ts: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(ts.trim())
+        .ok()
+        .map(|t| t.timestamp())
 }
 
 impl SessionEvent {
@@ -139,6 +152,7 @@ impl SessionEvent {
                 .unwrap_or(false),
             excerpt: text("excerpt"),
             occurred_at: epoch_of(v.get("occurred_at")),
+            event_id: text("event_id"),
         }
     }
 }
@@ -429,10 +443,16 @@ pub(crate) async fn handle_session_event_at(
     }
     // The grace measures event time (P2-5): a report the plugin queued and
     // flushed late stamps its end when it happened. A stamp in the future
-    // or older than a day is not trusted and receipt time stands.
-    let timed_at = ev
-        .occurred_at
-        .filter(|t| *t <= now && now - *t <= OCCURRED_AT_MAX_AGE_SECS);
+    // or beyond the bound is not trusted and receipt time stands. End/compact
+    // stamps are bounded by skew (F0411, not a flat day) so a stale event
+    // cannot backdate a fresh claim; start keeps the coarser ceiling for
+    // handover grace measurement.
+    let max_age = if matches!(kind, SessionEventKind::Start) {
+        OCCURRED_AT_MAX_CEILING_SECS
+    } else {
+        OCCURRED_AT_SKEW_SECS
+    };
+    let timed_at = ev.occurred_at.filter(|t| *t <= now && now - *t <= max_age);
     let now = timed_at.unwrap_or(now);
     let reason_raw = ev.reason.as_deref().unwrap_or(kind.as_str());
     let reason: String = reason_raw
@@ -497,6 +517,7 @@ pub(crate) async fn handle_session_event_at(
                         reason: &reason,
                         excerpt: excerpt.as_deref(),
                         paths: &paths,
+                        event_id: None,
                     };
                     {
                         let mut w = SessionWrite {
@@ -532,6 +553,7 @@ pub(crate) async fn handle_session_event_at(
                 reason: &reason,
                 excerpt: excerpt.as_deref(),
                 paths: &paths,
+                event_id: ev.event_id.as_deref(),
             };
             let mut w = SessionWrite {
                 store: &store,
@@ -548,6 +570,7 @@ pub(crate) async fn handle_session_event_at(
                 reason: &reason,
                 excerpt: excerpt.as_deref(),
                 paths: &paths,
+                event_id: ev.event_id.as_deref(),
             };
             let mut w = SessionWrite {
                 store: &store,
@@ -599,7 +622,9 @@ async fn replace_session(
     };
     let homes = super::session_home_dirs();
     for folder in &elsewhere {
-        let other = Path::new(folder);
+        // The folder comes from a stored claim field (untrusted): canonicalize
+        // and validate against the namespace before sweeping (F0479).
+        let other = super::resolve_session_root_dir(Path::new(folder));
         if !other
             .join(".NeuroStrata")
             .join("active_session.json")
@@ -607,12 +632,13 @@ async fn replace_session(
         {
             continue;
         }
-        let denied = super::session_root_denied(other, namespace, registry_root.as_deref(), &homes);
+        let denied =
+            super::session_root_denied(&other, namespace, registry_root.as_deref(), &homes);
         // The sweep folder is recorded by a claim, not named by the caller:
         // it needs positive proof (marker or registry checkout), so an
         // unregistered, markerless folder is not refreshed (F0086).
         if denied.is_some()
-            || !super::session_root_authorized(other, namespace, registry_root.as_deref(), false)
+            || !super::session_root_authorized(&other, namespace, registry_root.as_deref(), false)
         {
             tracing::warn!(
                 folder = %folder,
@@ -621,7 +647,7 @@ async fn replace_session(
             );
             continue;
         }
-        super::refresh_active_session_file(store, other, namespace, &golden, None, None).await;
+        super::refresh_active_session_file(store, &other, namespace, &golden, None, None).await;
     }
     if moved.is_empty() {
         return;
@@ -655,6 +681,7 @@ struct Handoff<'a> {
     reason: &'a str,
     excerpt: Option<&'a str>,
     paths: &'a [String],
+    event_id: Option<&'a str>,
 }
 
 /// Render an untrusted last-message excerpt as inert quoted data (REF-2):
@@ -697,6 +724,13 @@ impl Handoff<'_> {
         }
         if !self.paths.is_empty() {
             note.push_str(&format!(" Paths looked up: {}.", self.paths.join(", ")));
+        }
+        if let Some(eid) = self.event_id.filter(|s| !s.is_empty()) {
+            // Bounded, control-stripped identity for replay/sequence distinction (F0414).
+            let safe: String = eid.chars().filter(|c| !c.is_control()).take(128).collect();
+            if !safe.is_empty() {
+                note.push_str(&format!(" [event_id:{safe}]"));
+            }
         }
         note
     }
@@ -765,7 +799,7 @@ fn repeats_handoff(task: &Value, session: &str, note: &str) -> bool {
 
 /// Epoch seconds of an RFC 3339 stamp, for comparing stored stamps.
 fn stamp_epoch(ts: &str) -> Option<i64> {
-    gate::age_of_timestamp(ts, 0).map(|age| age.saturating_neg())
+    parse_stamp_epoch(ts)
 }
 
 /// Whether `claim` came back to life after `session`'s handoff `note` was
@@ -1006,6 +1040,7 @@ async fn note_session_tasks(
             reason: handoff.reason,
             excerpt: handoff.excerpt,
             paths: if foreign { &[] } else { handoff.paths },
+            event_id: handoff.event_id,
         };
         let mut redactions = Vec::new();
         let note = redact_into(
@@ -1022,14 +1057,16 @@ async fn note_session_tasks(
         // stamp, so it stays a no-op. A later end stamped after the revival
         // is a real second end and ends the claim again (the repeat keeps
         // the existing note, so nothing is written twice). An untimed
-        // report cannot be told apart from the replay it repeats, so the
-        // revival still shields it.
+        // report without event identity cannot be told apart from a replay
+        // (F0414), so we allow a second untimed end through; when an
+        // event_id is present the note body carries it, so a true replay is
+        // a repeat while a second end is not.
         let replay_after_revival = match (
             revival_stamp(&task_value(&task), session, &note, &held),
             event_at,
         ) {
             (Some(stamp), Some(t)) => t <= stamp,
-            (Some(_), None) => true,
+            (Some(_), None) => handoff.event_id.is_some(),
             (None, _) => false,
         };
         if repeat && (!end || replay_after_revival) {
@@ -1046,21 +1083,32 @@ async fn note_session_tasks(
             held.legacy = false;
             let outcome = claim::end_claim(&mut held, EndReason::SessionEnded, &at, None, None);
             if outcome == claim::EndOutcome::Suppressed {
-                // The event stamp predates the claim's cycle (a backward
-                // clock or a future-dated claim), so the guard refuses it.
-                // Re-stamping at the cycle anchor is deliberate: the lease
-                // must clear, and until the clock catches up the recorded end
-                // is future-dated, which suspends the holder's revive window
-                // (revive_due) -- an accepted, documented consequence.
-                //
-                // The event carries no cycle id, so an end from an older
-                // cycle is recognisable only by its stamp or as a verbatim
-                // replay of the handoff note, and the repeat/replay check
-                // above already drops the replay. What remains is
-                // indistinguishable between clock skew and a delayed
-                // distinct-note end; this clears the live lease rather than
-                // strand it.
-                if let Some(anchor) = held.claimed_at.clone() {
+                // Compare claimed_at with event_at explicitly (F0408): a late
+                // end whose event stamp predates this claim's cycle belongs to
+                // a previous cycle (e.g. the task was re-claimed after the
+                // event). Keep the event stamp and do not end — backdating to
+                // the anchor would end the current claim at its own start.
+                let event_predates_claim = held
+                    .claimed_at
+                    .as_deref()
+                    .and_then(stamp_epoch)
+                    .zip(stamp_epoch(&at))
+                    .is_some_and(|(claimed_at, event_at)| event_at < claimed_at);
+                if event_predates_claim {
+                    tracing::warn!(
+                        session,
+                        task = %task.id,
+                        stamp = %at,
+                        claimed_at = ?held.claimed_at,
+                        "handoff end predates the claim cycle; keeping event stamp, no end recorded"
+                    );
+                } else if let Some(anchor) = held.claimed_at.clone() {
+                    // The stamp was not before the claim cycle but was still
+                    // suppressed (clock skew / future-dated claim, or an
+                    // unreadable stamp pair): re-stamp at the cycle anchor so
+                    // the lease clears. Until the clock catches up the recorded
+                    // end is future-dated, which suspends the holder's revive
+                    // window (revive_due) -- an accepted, documented consequence.
                     match claim::end_claim(&mut held, EndReason::SessionEnded, &anchor, None, None)
                     {
                         claim::EndOutcome::Recorded => tracing::warn!(
@@ -1068,7 +1116,7 @@ async fn note_session_tasks(
                             task = %task.id,
                             stamp = %at,
                             anchor = %anchor,
-                            "handoff end stamp predates the claim cycle; end dated at the anchor"
+                            "handoff end stamp suppressed; end dated at the anchor"
                         ),
                         // Unreachable under the current guard: the retry is
                         // entered only after a suppression, which requires a
@@ -3039,17 +3087,14 @@ mod tests {
         assert!(claim_of(&f.store, "t-admin").await.ended.is_some());
     }
 
-    /// A future-dated claim makes the event stamp predate the claim's
-    /// cycle, and the cycle guard refuses it. The lease must still end: the
-    /// end is dated at the claim's own cycle anchor (`claimed_at`), not the
-    /// later sighting, instead of leaving a live lease behind an "ended"
-    /// report.
+    /// F0408: a future-dated claim makes the event stamp predate the claim's
+    /// cycle. Do not backdate-end the claim; keep the event stamp and leave
+    /// the claim live (a re-claim after the event must not be ended).
     #[tokio::test]
-    async fn end_session_dates_the_end_at_the_anchor_when_the_clock_rolled_back() {
+    async fn end_session_does_not_backdate_when_event_predates_future_dated_claim() {
         let f = fixture().await;
         seed(&f.store, "t-skew", ("ses-a", None), &f.root(), NOW + 100).await;
-        // The anchor is the cycle start; the sighting is later. Only
-        // claimed_at can produce the asserted end stamp.
+        // The anchor is the cycle start; the sighting is later.
         set_claim_clock(&f.store, "t-skew", &utc(NOW + 100), &utc(NOW + 200)).await;
         let body = event("end", "ses-a", &f.root());
         let reply = handle_session_event_at(
@@ -3060,27 +3105,17 @@ mod tests {
         )
         .await;
         assert_eq!(reply["ok"], json!(true), "{reply}");
-        assert_eq!(reply["did"][0]["action"], json!("ended"), "{reply}");
         let c = claim_of(&f.store, "t-skew").await;
-        let ended = c.ended.clone().expect("the lease must not stay live");
-        assert_eq!(ended.reason, EndReason::SessionEnded);
-        assert_eq!(
-            ended.at,
-            utc(NOW + 100),
-            "dated at the cycle anchor, not the sighting"
-        );
-        let task = task_of(&f.store, "t-skew").await;
         assert!(
-            task.get("session_id").is_none(),
-            "the lease fields must clear: {task}"
+            c.ended.is_none(),
+            "must not backdate-end when event predates claim cycle: {reply:?} {c:?}"
         );
     }
 
-    /// A true backward wall clock: the daemon clock is behind the claim it
-    /// just read, so the event stamp predates the whole cycle. The end is
-    /// still recorded, dated at the anchor, and reported as ended.
+    /// F0408: a backward wall clock makes the event stamp predate the claim
+    /// cycle; do not backdate-end the claim.
     #[tokio::test]
-    async fn end_session_dates_the_end_at_the_anchor_when_the_wall_clock_went_back() {
+    async fn end_session_does_not_backdate_when_wall_clock_went_back() {
         let f = fixture().await;
         seed(&f.store, "t-back", ("ses-b", None), &f.root(), NOW).await;
         let body = event("end", "ses-b", &f.root());
@@ -3092,10 +3127,11 @@ mod tests {
         )
         .await;
         assert_eq!(reply["ok"], json!(true), "{reply}");
-        assert_eq!(reply["did"][0]["action"], json!("ended"), "{reply}");
         let c = claim_of(&f.store, "t-back").await;
-        let ended = c.ended.clone().expect("the lease must not stay live");
-        assert_eq!(ended.at, utc(NOW), "dated at the cycle anchor");
+        assert!(
+            c.ended.is_none(),
+            "must not backdate-end when event predates claim cycle: {reply:?} {c:?}"
+        );
     }
 
     /// The report selector is guarded: only a recorded end may be reported
@@ -4075,11 +4111,15 @@ mod tests {
 
     /// P2-10: an end replayed after the holder's call revived the claim is
     /// a no-op — it must not re-end the claim and open a fresh window.
+    /// With event identity (F0414) the same id is a replay; a different/no
+    /// identity is a distinct end.
     #[tokio::test]
     async fn a_replayed_end_does_not_re_end_a_revived_claim() {
         let f = fixture().await;
         seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
-        send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 5).await;
+        let mut first = event("end", "ses-a", &f.root());
+        first["event_id"] = json!("evt-1");
+        send(&f, "admin", first, NOW + 5).await;
         let root = f.root();
         assert!(
             crate::task::resolve::renew_seen_at(
@@ -4094,11 +4134,116 @@ mod tests {
             .await,
             "the holder's call revives"
         );
-        let again = send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 40).await;
+        let mut again = event("end", "ses-a", &f.root());
+        again["event_id"] = json!("evt-1"); // same identity => replay
+        let again = send(&f, "admin", again, NOW + 40).await;
         assert_eq!(again["did"], json!([]), "{again}");
         let c = claim_of(&f.store, "t-1").await;
         assert!(c.ended.is_none(), "still live after the replayed end");
         assert_eq!(handoff_count(&task_of(&f.store, "t-1").await), 1);
+    }
+
+    /// F0411: a stale (23h-old) client event time on a fresh claim is not
+    /// trusted (skew-bound, not a flat day) and receipt time stands.
+    #[tokio::test]
+    async fn a_stale_event_time_on_a_fresh_claim_uses_receipt_time() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        let mut end = event("end", "ses-a", &f.root());
+        end["occurred_at"] = json!(utc(NOW - 23 * 3600)); // 23h old, fresh claim
+        send(&f, "admin", end, NOW).await;
+        let c = claim_of(&f.store, "t-1").await;
+        assert_eq!(
+            c.ended.unwrap().at,
+            utc(NOW),
+            "23h-old event time must fall back to receipt time on a fresh claim"
+        );
+    }
+
+    /// F0419: >24h occurred_at fallback boundary (24h+1s -> receipt time).
+    #[tokio::test]
+    async fn a_stale_event_time_over_24h_boundary_uses_receipt_time() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        let mut end = event("end", "ses-a", &f.root());
+        end["occurred_at"] = json!(utc(NOW - 86_401)); // 24h+1s old
+        send(&f, "admin", end, NOW).await;
+        let c = claim_of(&f.store, "t-1").await;
+        assert_eq!(
+            c.ended.unwrap().at,
+            utc(NOW),
+            "24h+1s old event time must fall back to receipt time"
+        );
+    }
+
+    /// A late non-repeat end for a claim that was re-claimed after the
+    /// event must not backdate-end a re-claimed claim (F0408).
+    #[tokio::test]
+    async fn a_late_non_repeat_end_does_not_backdate_end_a_reclaimed_claim() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        // End the original claim (writes a handoff note with reason "end").
+        send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 5).await;
+        assert!(claim_of(&f.store, "t-1").await.ended.is_some());
+
+        // Re-claim the same task after the event (new claim cycle).
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW + 30).await;
+        let before = claim_of(&f.store, "t-1").await;
+        assert!(before.ended.is_none(), "re-claimed");
+
+        // A late end that predates the re-claim but is not a repeat (different reason).
+        let mut late = event("end", "ses-a", &f.root());
+        late["reason"] = json!("timeout"); // different reason => non-repeat note
+        late["occurred_at"] = json!(utc(NOW + 2)); // before the re-claim at NOW+30
+        let reply = send(&f, "admin", late, NOW + 40).await;
+        let c = claim_of(&f.store, "t-1").await;
+        assert!(
+            c.ended.is_none(),
+            "late non-repeat end must not backdate-end a re-claimed claim: {reply:?} claim={c:?}"
+        );
+        // The claim cycle anchor is unchanged (not back-dated).
+        assert_eq!(c.claimed_at, before.claimed_at);
+    }
+
+    /// F0414: an untimed second end after revival ends the claim again
+    /// (sequence/event identity distinguishes replay from second end).
+    #[tokio::test]
+    async fn two_untimed_ends_after_revival_end_the_claim_again() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        let root = f.root();
+
+        // First untimed end.
+        let r1 = send(&f, "admin", event("end", "ses-a", &root), NOW + 5).await;
+        assert_eq!(r1["did"].as_array().unwrap().len(), 1, "{r1}");
+        assert!(claim_of(&f.store, "t-1").await.ended.is_some(), "first end");
+
+        // Revive.
+        assert!(
+            crate::task::resolve::renew_seen_at(
+                &f.store,
+                NS,
+                "t-1",
+                "ses-a",
+                NOW + 30,
+                Some(root.as_str()),
+                crate::task::claim::ReviveCall::Write,
+            )
+            .await,
+            "revived"
+        );
+        assert!(
+            claim_of(&f.store, "t-1").await.ended.is_none(),
+            "revived live"
+        );
+
+        // Second untimed end (no occurred_at) must end the revived claim.
+        let r2 = send(&f, "admin", event("end", "ses-a", &root), NOW + 40).await;
+        assert_eq!(r2["did"].as_array().unwrap().len(), 1, "{r2}");
+        assert!(
+            claim_of(&f.store, "t-1").await.ended.is_some(),
+            "second untimed end after revival must end the claim"
+        );
     }
 
     /// A timed end stamped after the revival is a real second end, even
@@ -4146,6 +4291,29 @@ mod tests {
             1,
             "the repeated end writes no second note"
         );
+    }
+
+    /// F0415: stamp parse/format spellings round-trip through one helper.
+    #[test]
+    fn stamp_parse_format_round_trip_table() {
+        let cases = [
+            (0_i64, "1970-01-01T00:00:00Z"),
+            (1_800_000_000_i64, "2027-01-15T08:00:00Z"),
+            (1_234_567_890_i64, "2009-02-13T23:31:30Z"),
+        ];
+        for (epoch, spelling) in cases {
+            assert_eq!(utc(epoch), spelling, "format {epoch}");
+            assert_eq!(parse_stamp_epoch(spelling), Some(epoch), "parse {spelling}");
+            assert_eq!(stamp_epoch(spelling), Some(epoch), "stamp_epoch {spelling}");
+            assert_eq!(
+                parse_stamp_epoch(&utc(epoch)),
+                Some(epoch),
+                "round trip {epoch}"
+            );
+        }
+        for bad in ["", "nope", "2027-01-15T08:00:00"] {
+            assert_eq!(parse_stamp_epoch(bad), None, "bad {bad}");
+        }
     }
 
     /// P3-2: replay dedupe scans the whole history, not only its last
@@ -4436,6 +4604,17 @@ mod tests {
         }
     }
 
+    /// F0419: handoff snapshot ordering preserves input order (no recency sort).
+    #[test]
+    fn handoff_snapshot_ordering_preserves_input_order() {
+        let older = handoff_row("t-older", "ses-a", Some("/repo/one"), Some(NOW - 10), NOW);
+        let newer = handoff_row("t-newer", "ses-b", Some("/repo/one"), Some(NOW - 1), NOW);
+        // newer appears first in input; output must not re-sort by recency.
+        let shown = handoffs_for(&[newer, older], "ses-x", "/repo/one", NOW);
+        let ids: Vec<&str> = shown.iter().filter_map(|h| h["task_id"].as_str()).collect();
+        assert_eq!(ids, vec!["t-newer", "t-older"], "input order preserved");
+    }
+
     /// P2-7/P3-16/P3-17: handoff disclosure is folder-checked, age-bounded,
     /// capped, and never lists the caller's own ended claim as a handoff.
     #[test]
@@ -4488,5 +4667,31 @@ mod tests {
             handoffs_for(&many, "ses-new", "/repo/one", NOW).len(),
             HANDOFF_MAX_ITEMS
         );
+    }
+
+    /// F0479: handover sweep refuses/confines a stored folder outside the namespace.
+    #[tokio::test]
+    async fn handover_sweep_refuses_stored_folder_outside_namespace() {
+        let f = fixture().await;
+        let outside = std::env::temp_dir().join(format!("ns-outside-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(outside.join(".NeuroStrata")).unwrap();
+        let outside_session = outside.join(".NeuroStrata").join("active_session.json");
+        let outside_bytes =
+            br#"{"namespace":"LifecycleNs","session_id":"ses-a","task_id":"t-out"}"#.to_vec();
+        std::fs::write(&outside_session, &outside_bytes).unwrap();
+        // No namespace marker/root proof - outside namespace.
+
+        let outside_root = outside.to_string_lossy().into_owned();
+        seed(&f.store, "t-out", ("ses-a", None), &outside_root, NOW).await;
+        send(&f, "admin", event("end", "ses-a", &f.root()), NOW).await;
+        let mut ev = event("start", "ses-b", &f.root());
+        ev["replaces"] = json!("ses-a");
+        ev["reason"] = json!("clear");
+        let reply = send(&f, "admin", ev, NOW + 5).await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(claim_of(&f.store, "t-out").await.holder.session_id, "ses-b");
+        // Stored folder outside namespace: session file must not be refreshed.
+        assert_eq!(std::fs::read(&outside_session).unwrap(), outside_bytes);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }
