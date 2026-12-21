@@ -805,6 +805,10 @@ pub(crate) async fn write_registry_locked(
                         (vector, payload)
                     });
                     if base.is_none() {
+                        // A concurrent writer deleted the row between the
+                        // write and this re-read: this attempt is again a
+                        // first write, so it targets the canonical id rather
+                        // than the vanished row's id.
                         registry_id = canonical_id.clone();
                     }
                 }
@@ -2190,6 +2194,186 @@ pub(crate) mod tests {
                 .await
                 .expect("valid root ok"),
             Some("/work/project".to_string())
+        );
+    }
+
+    /// A store where the registry row a write landed on vanishes before the
+    /// retry, and the first write drops one wanted domain (another writer's
+    /// merge): the retry must re-read as a first write and go back to the
+    /// canonical id (#746 F0507).
+    struct VanishingStore {
+        inner: crate::guard::testkit::MockStore,
+        relocated_id: String,
+        relocated_gets: std::sync::atomic::AtomicUsize,
+        upserts: std::sync::atomic::AtomicUsize,
+    }
+    impl crate::traits::AsAny for VanishingStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+    #[async_trait::async_trait]
+    impl VectorStore for VanishingStore {
+        async fn init(&self, ns: &str) -> anyhow::Result<()> {
+            self.inner.init(ns).await
+        }
+        async fn active_generation_snapshot(
+            &self,
+            ns: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            self.inner.active_generation_snapshot(ns).await
+        }
+        async fn upsert(
+            &self,
+            ns: &str,
+            id: &str,
+            v: Vec<f32>,
+            mut p: MemoryPayload,
+        ) -> anyhow::Result<crate::traits::UpsertReport> {
+            // The seed is upsert 0; the write under test is upsert 1.
+            if self
+                .upserts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 1
+            {
+                // Another writer merged a row without the last wanted slug.
+                if let Some(domains) = p
+                    .metadata
+                    .get_mut("domain_registry")
+                    .and_then(|r| r.get_mut("domains"))
+                    .and_then(Value::as_array_mut)
+                {
+                    domains.pop();
+                }
+            }
+            self.inner.upsert(ns, id, v, p).await
+        }
+        async fn search(
+            &self,
+            ns: &str,
+            v: Vec<f32>,
+            l: usize,
+            it: bool,
+            ia: bool,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            self.inner.search(ns, v, l, it, ia).await
+        }
+        async fn delete(&self, ns: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.delete(ns, id).await
+        }
+        async fn clear_ingested(&self, ns: &str) -> anyhow::Result<()> {
+            self.inner.clear_ingested(ns).await
+        }
+        async fn relink_edges(&self, ns: &str, sk: &str) -> anyhow::Result<usize> {
+            self.inner.relink_edges(ns, sk).await
+        }
+        async fn list(
+            &self,
+            ns: &str,
+            u: Option<&str>,
+            mt: Option<&str>,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            self.inner.list(ns, u, mt).await
+        }
+        async fn list_marked_registry_rows(
+            &self,
+            namespace: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            self.inner.list_marked_registry_rows(namespace, limit).await
+        }
+        async fn get(
+            &self,
+            ns: &str,
+            id: &str,
+        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+            if id == self.relocated_id {
+                // The initial find, the post-write re-read, then the retry's
+                // re-read: the third is the one where a concurrent writer has
+                // deleted the row.
+                let seen = self
+                    .relocated_gets
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if seen == 2 {
+                    return Ok(None);
+                }
+            }
+            self.inner.get(ns, id).await
+        }
+        async fn relocate(
+            &self,
+            id: &str,
+            from: &str,
+            to: &str,
+        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+            self.inner.relocate(id, from, to).await
+        }
+        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            self.inner.list_namespaces().await
+        }
+        async fn export_graph(
+            &self,
+            ir: bool,
+            ia: bool,
+            pc: &std::collections::HashMap<String, std::path::PathBuf>,
+            ao: Option<&crate::source_context::ScopedAnchorOverride>,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.inner.export_graph(ir, ia, pc, ao).await
+        }
+        async fn increment_access_count(&self, ns: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.increment_access_count(ns, id).await
+        }
+        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+            self.inner.export_database(dir).await
+        }
+        async fn checkpoint(&self) -> anyhow::Result<()> {
+            self.inner.checkpoint().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_vanished_registry_row_sends_the_retry_back_to_the_canonical_id() {
+        use crate::guard::testkit::StubEmbedder;
+        let namespace = "example-project";
+        let canonical_id = registry_row_id(namespace);
+        let relocated_id = registry_row_id("elsewhere");
+        let store = Arc::new(VanishingStore {
+            inner: crate::guard::testkit::MockStore::new(),
+            relocated_id: relocated_id.clone(),
+            relocated_gets: std::sync::atomic::AtomicUsize::new(0),
+            upserts: std::sync::atomic::AtomicUsize::new(0),
+        });
+        store
+            .upsert(
+                namespace,
+                &relocated_id,
+                vec![0.0; 4],
+                MemoryPayload {
+                    content: registry_content(namespace),
+                    user_id: "system".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: registry_metadata(&["auth".to_string()]),
+                },
+            )
+            .await
+            .expect("seed relocated registry row");
+        let store: Arc<dyn VectorStore> = store;
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        assert_eq!(
+            write_registry(&store, &emb, namespace, &["beta".to_string()]).await,
+            None
+        );
+        let (_, canonical) = store
+            .get(namespace, &canonical_id)
+            .await
+            .expect("read canonical id")
+            .expect("the retry writes the canonical row");
+        assert_eq!(
+            registry_domains(&canonical.metadata),
+            vec!["auth".to_string(), "beta".to_string()]
         );
     }
 

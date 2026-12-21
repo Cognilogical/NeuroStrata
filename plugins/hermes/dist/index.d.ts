@@ -237,6 +237,15 @@ export declare function stampHarnessSessionId(toolName: string, args: Record<str
 export declare function recordSessionParent(child: string, parent: string): void;
 /** Reads the map an earlier load of the plugin kept for `folder`. */
 export declare function loadSessionParents(folder: string): void;
+/**
+ * Learn `sessionId`'s ancestors from the host when the event stream has not
+ * recorded them. Fail-soft: a failed lookup marks the session unresolved, and
+ * the working-set writers treat that as not a root, so a stale child can
+ * never replace its parent's record on a guess. Nested children resolve too,
+ * bounded and cycle-safe. A harness without a session lookup keeps the old
+ * behavior: an unknown session is a root.
+ */
+export declare function resolveSessionParent(sessionId: string | undefined, folder?: string): Promise<void>;
 /** The top-level session of `id`: itself unless it is a known subagent's. */
 export declare function rootSessionOf(id: string): string;
 /**
@@ -516,6 +525,9 @@ export declare const WORKING_SET_MAX_TOOL_DIGESTS = 128;
 export declare const WORKING_SET_MAX_EVENT_IDS = 128;
 export declare const WORKING_SET_MAX_INJECTION_KEYS = 128;
 export declare const WORKING_SET_MAX_ACTIVE_SESSION_BYTES = 1048576;
+/** Child sessions (OpenCode subagents) kept in their own slot of the shared
+ *  file; the oldest entry is dropped first. */
+export declare const WORKING_SET_MAX_CHILD_SESSIONS = 64;
 /** @deprecated Whole read results are never shortened; retained for compatibility. */
 export declare const TOOL_GC_INLINE_THRESHOLD_BYTES = 3072;
 /** @deprecated Whole read results are never shortened; retained for compatibility. */
@@ -671,6 +683,7 @@ export type WorkingSetExpansion = (request: WorkingSetExpansionRequest) => Promi
 /** Internal seams for the working-set tests in `test.mjs`. */
 export declare const __workingSetTest: {
     projectId(projectRoot: string): string | null;
+    truncateEscapedToken(text: string, maxBytes: number): string;
 };
 /** Mirrors the first-match Rust/Lean working-set decision table exactly. */
 export declare function evaluateWorkingSetEviction(input: {
@@ -805,6 +818,7 @@ export declare function runWorkingSetContextCycle(scopeInput: WorkingSetScope, e
     fingerprint: string;
     goldenFingerprint?: string;
     changed: boolean;
+    hadOwnState: boolean;
 }>;
 /** Pre-turn activation: mark anchors, spread edges, and persist L1 state. */
 export declare function runWorkingSetPromptCycle(input: {

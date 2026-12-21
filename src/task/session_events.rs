@@ -864,7 +864,8 @@ fn task_value(task: &Task) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-/// The claim `session` holds on `task` and has not ended.
+/// The unended claim on `task` whose holder names `session`. This is name
+/// equality, not authentication: the daemon derives no identity from the id.
 fn held_claim(task: &Task, session: &str) -> Option<claim::Claim> {
     if task.status() != Status::InProgress {
         return None;
@@ -1319,8 +1320,9 @@ pub(crate) fn latest_handoff(row: &SearchResult) -> Option<Value> {
 /// [`HANDOFF_DISCLOSE_MAX_AGE_SECS`] (P2-7), and never the caller's own
 /// ended claim as a folder handoff — that is its active task, not a
 /// disclosure (P3-16). The claim's folder comes from the one derivation,
-/// `scope_of` (P3-11); a live claim with no folder recorded is the
-/// session's own everywhere, an ended one only counts in its folder. At
+/// `scope_of` (P3-11); a live claim whose holder names the session and
+/// records no folder counts everywhere, an ended one only counts in its
+/// folder. At
 /// most [`HANDOFF_MAX_ITEMS`] entries (P3-17).
 pub(crate) fn handoffs_for(
     rows: &[SearchResult],
@@ -2036,6 +2038,9 @@ mod tests {
         assert_eq!(moved.holder.session_id, "ses-c", "{reply}");
         assert_eq!(moved.holder.agent_id.as_deref(), Some("agent-1"));
         assert!(moved.ended.is_none());
+        // The stored worktree is exactly the seeded shape: no folder stayed
+        // no folder, never rewritten to the starting folder (#746 F0537).
+        assert_eq!(moved.worktree, None, "no folder must stay no folder");
         assert_eq!(moved.history[0].ended.reason, EndReason::HandedOver);
         // A claim that recorded no folder is written to the starting
         // folder's session file (AC4).
@@ -2057,10 +2062,14 @@ mod tests {
         ev["reason"] = json!("clear");
         let reply = send(&f, "admin", ev, NOW + 5).await;
         assert_eq!(reply["ok"], json!(true), "{reply}");
+        let moved = claim_of(&f.store, "t-empty").await;
+        assert_eq!(moved.holder.session_id, "ses-c", "{reply}");
+        // The stored empty string is preserved as stored, not normalized by
+        // the handover: the classification, not the stored shape (#746 F0537).
         assert_eq!(
-            claim_of(&f.store, "t-empty").await.holder.session_id,
-            "ses-c",
-            "{reply}"
+            moved.worktree.as_deref(),
+            Some(""),
+            "a stored empty worktree stays as stored"
         );
         let ids = sorted_unique(session_file_ids(f.repo.path(), "ses-c"));
         assert_eq!(ids, vec!["t-empty".to_string()], "exact handover cell");
@@ -4446,11 +4455,29 @@ mod tests {
             Some(NOW - 10),
             NOW,
         );
-        let rows = vec![recent, old, own_elsewhere, own_empty, own_ended];
+        // A second, younger handover row is placed BEFORE the older one in
+        // the input: the output must keep input order (no recency sort), so
+        // the permutation is pinned rather than one item's presence.
+        let younger = handoff_row("t-younger", "ses-b", Some("/repo/one"), Some(NOW - 1), NOW);
+        let rows = vec![recent, younger, old, own_elsewhere, own_empty, own_ended];
         let shown = handoffs_for(&rows, "ses-new", "/repo/one", NOW);
         let ids: Vec<&str> = shown.iter().filter_map(|h| h["task_id"].as_str()).collect();
         // A stored empty worktree is no folder, not a folder named "" (#746).
-        assert_eq!(ids, vec!["t-recent", "t-own-empty"], "{shown:?}");
+        assert_eq!(
+            ids,
+            vec!["t-recent", "t-younger", "t-own-empty"],
+            "{shown:?}"
+        );
+        // The output shape is pinned for one handover entry, not only ids.
+        assert_eq!(shown[0]["task_id"], json!("t-recent"));
+        assert_eq!(shown[0]["title"], json!("title of t-recent"));
+        assert_eq!(shown[0]["reason"], json!("end"));
+        assert!(
+            shown[0]["note"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("handoff (end, ")),
+            "{shown:?}"
+        );
 
         let many: Vec<SearchResult> = (0..HANDOFF_MAX_ITEMS + 5)
             .map(|i| handoff_row(&format!("t-{i}"), "ses-new", Some("/repo/one"), None, NOW))

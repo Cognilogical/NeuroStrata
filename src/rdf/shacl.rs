@@ -1718,10 +1718,14 @@ mod tests {
     fn ontology_memory_rejects_invalid_known_metadata_fields() {
         let payload = ontology_payload(json!({"ontology": {"imports": "urn:a"}}));
         let v = validate_memory(&payload);
-        assert!(
-            v.iter()
-                .any(|vi| vi.field == "metadata.ontology" && vi.why.contains("imports")),
-            "invalid imports type must be rejected: {v:?}"
+        assert_eq!(
+            v,
+            vec![ShaclViolation {
+                field: "metadata.ontology".to_string(),
+                why: "INVALID_ONTOLOGY_METADATA: metadata.ontology.imports must be an array of strings"
+                    .to_string(),
+            }],
+            "invalid imports type must be rejected exactly once with the legacy message"
         );
     }
 
@@ -2479,9 +2483,12 @@ ns:CriticalityShape a sh:NodeShape ;
         payload.memory_type = "rule".to_string();
         let v = validate_memory(&payload);
         assert!(
-            !v.iter()
-                .any(|x| x.field.contains("source") || x.field.contains("enforcement")),
-            "{v:?}"
+            !v.iter().any(|x| x.field == "metadata.source"),
+            "valid rule payload must not report a source violation: {v:?}"
+        );
+        assert!(
+            !v.iter().any(|x| x.field == "metadata.enforcement"),
+            "valid rule payload must not report an enforcement violation: {v:?}"
         );
     }
 

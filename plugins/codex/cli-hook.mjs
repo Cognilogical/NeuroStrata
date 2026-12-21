@@ -168,6 +168,16 @@ function stopEventId(event) {
 // J-17/F0222: byte-cap tool output forwarded into the working-set cycle.
 const MAX_HOOK_TOOL_OUTPUT_BYTES = 16384
 const HOOK_TRUNCATION_MARKER = '\n[truncated by NeuroStrata hook]'
+// F0229: cut on grapheme clusters, not code points, so a ZWJ emoji or a
+// combining mark is never split across the boundary. Node >= 22 always has
+// Intl.Segmenter.
+const HOOK_GRAPHEMES = new Intl.Segmenter(undefined, {
+  granularity: 'grapheme'
+})
+
+function* hookGraphemes(text) {
+  for (const { segment } of HOOK_GRAPHEMES.segment(text)) yield segment
+}
 
 function truncateHookOutput(text) {
   if (typeof text !== 'string') return text
@@ -176,7 +186,7 @@ function truncateHookOutput(text) {
   const budget = Math.max(0, MAX_HOOK_TOOL_OUTPUT_BYTES - markerBytes)
   let used = 0
   let out = ''
-  for (const char of text) {
+  for (const char of hookGraphemes(text)) {
     const size = Buffer.byteLength(char)
     if (used + size > budget) break
     used += size
@@ -187,7 +197,7 @@ function truncateHookOutput(text) {
     return truncated
   let used2 = 0
   let out2 = ''
-  for (const char of truncated) {
+  for (const char of hookGraphemes(truncated)) {
     const size = Buffer.byteLength(char)
     if (used2 + size > MAX_HOOK_TOOL_OUTPUT_BYTES) break
     used2 += size
