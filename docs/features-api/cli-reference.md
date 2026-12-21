@@ -505,7 +505,7 @@ Local-first RAG chat over project memories.
 neurostrata-mcp chat ask --namespace <namespace> --question "<question>" [--top-k 5]
 ```
 
-`chat ask` resolves its ReBAC principal through the same request resolver as the MCP `neurostrata_chat_ask` tool and HTTP `POST /chat/ask`: `NEUROSTRATA_STRICT_REBAC` wins (fail-closed `anonymous`), then `NEUROSTRATA_PRINCIPAL`, then the config file's `default_principal` (re-read on each call), then `anonymous`. Non-admin callers cannot delegate via a `principal` argument; admin delegation follows the shared resolver. The CLI sends no `x-neurostrata-principal` header.
+`chat ask` resolves its ReBAC principal like every local CLI fallback that dispatches a server handler (`action`, `scenario`, `object-view`, `locate`, `diff-tour`, `insights`, `graphql`, `taxonomy`): `NEUROSTRATA_STRICT_REBAC` wins (fail-closed `anonymous`), then `NEUROSTRATA_PRINCIPAL`, then the config file's `default_principal` (re-read on each call), then `anonymous`. Non-admin callers cannot delegate via a `principal` argument; admin delegation follows the shared resolver. The CLI sends no `x-neurostrata-principal` header.
 
 ---
 

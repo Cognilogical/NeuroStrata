@@ -15089,7 +15089,7 @@ async fn run() -> anyhow::Result<()> {
                                 "question": question,
                                 "top_k": top_k,
                             });
-                            let out = crate::server::handle_chat_ask(
+                            let out = crate::server::handle_chat_ask_cli(
                                 &args,
                                 embedder.clone(),
                                 vector_store.clone(),
@@ -15130,15 +15130,21 @@ async fn run() -> anyhow::Result<()> {
                             "namespace": namespace,
                         });
                         let out =
-                            crate::server::handle_graphql_query(&args, vector_store.clone()).await;
+                            crate::server::handle_graphql_query_with_auth(
+                                &args,
+                                &crate::rebac::current_authenticated_principal(),
+                                vector_store.clone(),
+                            )
+                            .await;
                         println!("{}", out);
                     }
                     Commands::Action { action } => {
                         let embedder = build_embedder()?;
                         bind_fallback_serving_descriptor(&vector_store, &embedder);
                         let args = action_command_to_json(&action)?;
-                        let out = crate::server::handle_action(
+                        let out = crate::server::handle_action_with_auth(
                             &args,
+                            &crate::rebac::current_authenticated_principal(),
                             embedder.clone(),
                             vector_store.clone(),
                         )
@@ -15154,8 +15160,9 @@ async fn run() -> anyhow::Result<()> {
                         let embedder = build_embedder()?;
                         bind_fallback_serving_descriptor(&vector_store, &embedder);
                         let args = scenario_command_to_json(&scenario)?;
-                        let out = crate::server::handle_scenario(
+                        let out = crate::server::handle_scenario_with_auth(
                             &args,
+                            &crate::rebac::current_authenticated_principal(),
                             embedder.clone(),
                             vector_store.clone(),
                         )
@@ -15189,8 +15196,12 @@ async fn run() -> anyhow::Result<()> {
                         if let Some(p) = principal {
                             args["principal"] = serde_json::json!(p);
                         }
-                        let out =
-                            crate::server::handle_object_view(&args, vector_store.clone()).await;
+                        let out = crate::server::handle_object_view_with_auth(
+                            &args,
+                            &crate::rebac::current_authenticated_principal(),
+                            vector_store.clone(),
+                        )
+                        .await;
                         println!("{}", out);
                         let parsed: serde_json::Value =
                             serde_json::from_str(&out).unwrap_or_default();
@@ -15227,7 +15238,7 @@ async fn run() -> anyhow::Result<()> {
                         let embedder = build_embedder().ok();
                         let out = crate::server::handle_locate_with_auth(
                             &args,
-                            Some("admin"),
+                            Some(&crate::rebac::current_authenticated_principal()),
                             embedder.as_ref(),
                             vector_store.clone(),
                         )
@@ -15274,8 +15285,12 @@ async fn run() -> anyhow::Result<()> {
                         if let Some(p) = principal {
                             args["principal"] = serde_json::json!(p);
                         }
-                        let out =
-                            crate::server::handle_diff_tour(&args, vector_store.clone()).await;
+                        let out = crate::server::handle_diff_tour_with_auth(
+                            &args,
+                            Some(&crate::rebac::current_authenticated_principal()),
+                            vector_store.clone(),
+                        )
+                        .await;
                         println!("{}", out);
                         let parsed: serde_json::Value =
                             serde_json::from_str(&out).unwrap_or_default();
@@ -15327,8 +15342,12 @@ async fn run() -> anyhow::Result<()> {
                         if let Some(v) = principal {
                             args["principal"] = serde_json::json!(v);
                         }
-                        let out =
-                            crate::server::handle_insights(&args, vector_store.clone()).await;
+                        let out = crate::server::handle_insights_with_auth(
+                            &args,
+                            Some(&crate::rebac::current_authenticated_principal()),
+                            vector_store.clone(),
+                        )
+                        .await;
                         println!("{}", out);
                         let parsed: serde_json::Value =
                             serde_json::from_str(&out).unwrap_or_default();
@@ -15340,7 +15359,7 @@ async fn run() -> anyhow::Result<()> {
                         let embedder = build_embedder()?;
                         bind_fallback_serving_descriptor(&vector_store, &embedder);
                         let args = taxonomy_command_to_json(&taxonomy)?;
-                        let out = crate::server::handle_taxonomy(
+                        let out = crate::server::handle_taxonomy_cli(
                             &args,
                             embedder.clone(),
                             vector_store.clone(),

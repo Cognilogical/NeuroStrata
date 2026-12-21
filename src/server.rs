@@ -12082,12 +12082,26 @@ pub(crate) async fn handle_insights_with_auth(
     }
 }
 
-pub(crate) async fn handle_taxonomy(
+/// Dispatch `neurostrata_taxonomy` for the trusted local CLI, which runs
+/// outside any request scope. The configured process principal
+/// (`rebac::current_authenticated_principal`, fail-closed under strict REBAC)
+/// is passed explicitly: `current_authenticated_principal` answers
+/// `anonymous` without a request scope, which would deny CLI updates to
+/// existing taxonomy rows. MCP/daemon requests keep their request-scoped
+/// principal and never come through here.
+pub(crate) async fn handle_taxonomy_cli(
     arguments: &Value,
     emb: Arc<dyn crate::traits::Embedder>,
     store: Arc<dyn VectorStore>,
 ) -> String {
-    crate::handlers::taxonomy::handle_taxonomy(arguments, emb, store).await
+    crate::handlers::taxonomy::handle_taxonomy_with_auth_and_bus(
+        arguments,
+        &crate::rebac::current_authenticated_principal(),
+        emb,
+        store,
+        None,
+    )
+    .await
 }
 
 pub(crate) async fn handle_metrics_query(arguments: &Value, store: Arc<dyn VectorStore>) -> String {
@@ -12371,6 +12385,31 @@ pub(crate) async fn handle_chat_ask(
     emb: Arc<dyn crate::traits::Embedder>,
     store: Arc<dyn VectorStore>,
 ) -> String {
+    handle_chat_ask_with_auth(arguments, &current_authenticated_principal(), emb, store).await
+}
+
+/// Trusted local CLI entry: no request scope is installed, so the configured
+/// process principal is passed explicitly (strict REBAC still fails closed).
+pub(crate) async fn handle_chat_ask_cli(
+    arguments: &Value,
+    emb: Arc<dyn crate::traits::Embedder>,
+    store: Arc<dyn VectorStore>,
+) -> String {
+    handle_chat_ask_with_auth(
+        arguments,
+        &crate::rebac::current_authenticated_principal(),
+        emb,
+        store,
+    )
+    .await
+}
+
+pub(crate) async fn handle_chat_ask_with_auth(
+    arguments: &Value,
+    authenticated_principal: &str,
+    emb: Arc<dyn crate::traits::Embedder>,
+    store: Arc<dyn VectorStore>,
+) -> String {
     let ns_raw = arguments
         .get("namespace")
         .and_then(|v| v.as_str())
@@ -12392,8 +12431,12 @@ pub(crate) async fn handle_chat_ask(
             Default::default()
         });
     // Every entry path (MCP tool dispatch, HTTP /chat/ask, CLI chat) resolves
-    // its principal through the shared request resolver.
-    let principal = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
+    // its principal through the shared request resolver, with the CLI passing
+    // its configured principal as the authenticated identity.
+    let principal = crate::rebac::resolve_principal(
+        authenticated_principal,
+        arguments.get("principal").and_then(|v| v.as_str()),
+    );
     if let Err(e) = check_namespace_arg(ns_raw) {
         return e;
     }
@@ -16343,6 +16386,76 @@ mod tests {
         let _a =
             crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_ALLOW_UNSCOPED_AMBIENT_PRINCIPAL");
         assert_eq!(current_authenticated_principal(), "anonymous");
+    }
+
+    /// #891 P2: the trusted local CLI taxonomy path runs outside request
+    /// scope, so it must pass the configured process principal explicitly.
+    /// Updating a thesis owned by that principal succeeds; under strict REBAC
+    /// the same path still resolves `anonymous` and fails closed.
+    #[tokio::test]
+    async fn cli_taxonomy_uses_configured_principal_and_strict_rebac_fails_closed() {
+        use crate::store::ladybug::LadybugStore;
+
+        let _lock = crate::test_support::env_test_lock();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        let _ambient =
+            crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_ALLOW_UNSCOPED_AMBIENT_PRINCIPAL");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _root = crate::rebac::tests::EnvGuard::set(
+            "NEUROSTRATA_PROJECT_ROOT",
+            tmp.path().to_str().expect("utf8 temp path"),
+        );
+
+        let store: Arc<dyn VectorStore> = Arc::new(
+            LadybugStore::for_testing(tmp.path().join("db"), 4).expect("open temp database"),
+        );
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let args = |mission: &str| {
+            json!({
+                "namespace": "cli-tax-principal",
+                "operation": "set_thesis",
+                "primary_domain": "graph-rag",
+                "mission": mission,
+                "direction": "deterministic",
+                "core_pillars": ["graph-rag"],
+            })
+        };
+
+        // Seed a thesis owned by alice through a request-scoped call.
+        let seeded = crate::handlers::taxonomy::handle_taxonomy_with_auth_and_bus(
+            &args("seed thesis"),
+            "alice",
+            emb.clone(),
+            store.clone(),
+            None,
+        )
+        .await;
+        assert!(seeded.contains("\"ok\": true"), "seed: {seeded}");
+
+        // No request scope: the CLI path must still run as the configured
+        // principal, or superseding alice's thesis is denied.
+        let updated = handle_taxonomy_cli(&args("cli update"), emb.clone(), store.clone()).await;
+        assert!(
+            updated.contains("\"ok\": true"),
+            "configured principal must authorize the CLI update: {updated}"
+        );
+        assert!(
+            !updated.contains("\"superseded_id\": null"),
+            "the CLI update superseded the seeded thesis: {updated}"
+        );
+
+        // Strict REBAC overrides the configured principal: fail closed.
+        {
+            let _strict = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
+            let denied =
+                handle_taxonomy_cli(&args("strict update"), emb.clone(), store.clone()).await;
+            assert!(
+                denied.contains("\"ok\":false") && denied.contains("permission denied"),
+                "strict REBAC must resolve anonymous and deny the update: {denied}"
+            );
+        }
     }
 
     /// #746 N-P3-B: the request-scoped identity installed by the production

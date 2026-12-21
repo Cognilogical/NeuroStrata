@@ -5915,8 +5915,9 @@ mod tests {
         )
         .unwrap();
 
-        // CLI chat body (the CLI calls handle_chat_ask with no request scope).
-        let cli_out = crate::server::handle_chat_ask(&args, state.embedder.clone(), store).await;
+        // CLI chat body (the CLI calls handle_chat_ask_cli with no request scope).
+        let cli_out =
+            crate::server::handle_chat_ask_cli(&args, state.embedder.clone(), store).await;
         let cli: serde_json::Value = serde_json::from_str(&cli_out).unwrap();
 
         for (path, body) in [("mcp", &mcp), ("http", &http), ("cli", &cli)] {

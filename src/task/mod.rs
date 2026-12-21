@@ -11199,9 +11199,12 @@ pub async fn handle_task_complete(
     }
 
     // F0320: run precheck outside the claim lock so concurrent claimants are not
-    // blocked for the whole precheck duration. The lock still serializes the
-    // task load -> authoritative holder check -> commit window below.
-    let precheck_before = precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
+    // blocked for the whole precheck duration. This pass is read-only: it
+    // normalizes the snapshot in memory, so a completion refused below by the
+    // authoritative holder check has not rewritten the namespace's declarations
+    // (#891 P2 / S-3). The mutating normalization stays on the commit-time pass,
+    // under the claim lock.
+    let precheck_before = precheck::precheck_namespace_without_writes(&*store, &namespace).await?;
     // The precheck is the gate; its stable-snapshot census is diagnostic here.
     // The commit-time pass below is the one the reply reports, because it is
     // the snapshot the atomic write is validated against.
@@ -31295,6 +31298,21 @@ exit 0
         }
     }
 
+    /// Clears the F0320 completion-precheck seam even when an assertion panics.
+    struct CompletePrecheckTestHookGuard;
+
+    impl Drop for CompletePrecheckTestHookGuard {
+        fn drop(&mut self) {
+            set_complete_precheck_test_hook(None);
+        }
+    }
+
+    /// The precheck seam is process-global, so tests that drive it take turns.
+    fn complete_precheck_hook_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The write phase runs on the blocking pool: an `io::Error` there must be
     /// logged, not dropped. A linked lock planted between the phases makes the
     /// repeated safety check fail with `PermissionDenied`.
@@ -34461,6 +34479,7 @@ exit 0
     /// blocked for the whole precheck duration.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn completion_precheck_does_not_hold_claim_lock() {
+        let _serial = complete_precheck_hook_lock();
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim(&store, &id).await;
@@ -46883,6 +46902,114 @@ exit 0
             rule.metadata["governs"],
             json!(["src/declared.rs"]),
             "a refused completion must not rewrite stored declarations"
+        );
+    }
+
+    /// #891 P2: the early precheck runs before the claim lock, so it must not
+    /// write. A takeover that lands between the early holder check and the
+    /// lock makes the completion refuse at the authoritative check; the
+    /// seeded declaration must still be unnormalized afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn completion_precheck_before_authorization_does_not_normalize_declarations() {
+        let _serial = complete_precheck_hook_lock();
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await; // ses_a holds it
+
+        // A file row plus a rule declaring it by bare path: the AC4 pass would
+        // rewrite the declaration to the resolved id.
+        store
+            .upsert(
+                "MyProj",
+                "MyProj::src/declared.rs",
+                vec![0.0f32; 4],
+                MemoryPayload {
+                    content: "the file".to_string(),
+                    user_id: "auto-ingestor".to_string(),
+                    memory_type: "file".to_string(),
+                    agent_name: None,
+                    location: "src/declared.rs".to_string(),
+                    location_lines: String::new(),
+                    metadata: json!({}),
+                },
+            )
+            .await
+            .expect("seed the file row");
+        store
+            .upsert(
+                "MyProj",
+                "rule-declares",
+                vec![0.0f32; 4],
+                MemoryPayload {
+                    content: "the rule".to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "governs": ["src/declared.rs"] }),
+                },
+            )
+            .await
+            .expect("seed the declaring rule");
+
+        let hook_store = store.clone();
+        let hook_id = id.clone();
+        set_complete_precheck_test_hook(Some(Box::new(move |_ns, _id| {
+            let store = hook_store.clone();
+            let id = hook_id.clone();
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async move {
+                    let claimed_at = holder_claimed_at(&store, &id).await;
+                    let out = crate::server::with_authenticated_principal_for_test(
+                        "admin",
+                        claim_with(
+                            &store,
+                            &id,
+                            "ses_b",
+                            json!({
+                                "takeover": true,
+                                "reason": "owner: ses_a is gone",
+                                "holder_session_id": "ses_a",
+                                "holder_claimed_at": claimed_at,
+                            }),
+                        ),
+                    )
+                    .await;
+                    assert!(!out.starts_with("ERROR"), "takeover: {out}");
+                });
+            });
+        })));
+        let _guard = CompletePrecheckTestHookGuard;
+
+        let err = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "session_id": "ses_a",
+                "memory": { "content": "should not complete" }
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect_err("the takeover leaves ses_a a non-holder");
+        assert!(
+            err.contains("only the holder's session may change its status or complete it"),
+            "the authoritative holder refusal comes after the takeover: {err}"
+        );
+
+        let (_, rule) = store
+            .get("MyProj", "rule-declares")
+            .await
+            .unwrap()
+            .expect("the rule row exists");
+        assert_eq!(
+            rule.metadata["governs"],
+            json!(["src/declared.rs"]),
+            "the early precheck must not normalize before authorization"
         );
     }
 
