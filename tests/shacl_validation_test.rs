@@ -102,16 +102,11 @@ pub mod store {
 
         pub struct OntologyMetadata;
 
-        /// Format an error exactly as production `OntologyCatalogError`
-        /// displays it: `"<code>: <message>"`.
         fn err(code: &str, message: impl Into<String>) -> String {
             format!("{code}: {}", message.into())
         }
 
         impl OntologyMetadata {
-            /// Parse and validate `metadata.ontology`; absent means all
-            /// defaults. Mirrors production `OntologyMetadata::from_metadata`
-            /// error codes and messages.
             pub fn from_metadata(metadata: &Value) -> Result<Self, String> {
                 let Some(envelope) = metadata.get("ontology") else {
                     return Ok(Self);
