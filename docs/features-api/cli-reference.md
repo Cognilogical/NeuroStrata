@@ -91,7 +91,7 @@ neurostrata-mcp edit <namespace> <id> <new_namespace> <content> <location>
 
 ### `archive`
 
-Tombstones a memory by ID (`metadata.archived: true`) without deleting its historical audit record. Refuses `global` without `--allow-global`.
+Tombstones a memory by ID (`metadata.archived: true`) without deleting its historical audit record. Refuses `global` without `--allow-global`. It runs as the configured local principal (`NEUROSTRATA_PRINCIPAL`, else `default_principal` from `~/.config/neurostrata/config.json`, else `anonymous`): a memory carrying `metadata.visible_to` is archived only when that principal may write it, and `NEUROSTRATA_STRICT_REBAC` forces `anonymous`, which refuses such a row exactly as if it did not exist.
 
 ```bash
 neurostrata-mcp archive <namespace> <id> [--allow-global]

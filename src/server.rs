@@ -1483,14 +1483,15 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "session_tokens_used": { "type": "integer", "description": "Tokens already used in the current session budget (alias accepted with session_used)." },
                                 "deny_egress": { "type": "boolean", "description": "When true, restrict planning to local-only context (no external egress)." },
                                 "format": { "type": "string", "enum": ["json", "text"], "description": "Output format." },
-                                "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed). Only trigger, namespace, files, max_bytes, project_root, session_id, agent_id, request_id, forget_request, pending, settled, and stateless are read." },
-                                "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. Without it the call is stateless." },
+                                "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed) and context_epoch for a session-scoped call. Only trigger, namespace, files, max_bytes, project_root, session_id, agent_id, known_epoch, request_id, forget_request, pending, settled, and stateless are read." },
+                                "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. The reply names the epoch in context_epoch. Without it the call is stateless." },
                                 "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
+                                "known_epoch": { "type": "integer", "description": "file_touch only: the context_epoch the caller last saw for this session. When it differs from the daemon's current epoch (a clear or compaction from another process), nothing is suppressed for this reply so a stale view cannot hide memories; the reply's context_epoch re-derives the caller's value." },
                                 "pending": { "type": "boolean", "description": "file_touch only: the guard may still deny this call (a mutating tool). What it sends keeps no other call from sending the same memories until it is settled, or for 60 seconds. Requires request_id; inert with stateless." },
                                 "stateless": { "type": "boolean", "description": "file_touch only: session_id only credits the lookup; nothing is left out or recorded as delivered." },
                                 "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls the guard allowed; what they sent now counts as delivered." },
                                 "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true unless the call is stateless or is a control-only give-back (settled/forget_request and no files to look up), which the handler enforces because JSON Schema cannot express those exceptions against the other arguments." },
-                                "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch only: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing." }
+                                "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch only: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing. The value \"*\" forgets everything recorded for the session, a recovery path when a caller lost a request_id." }
                             },
                             "required": ["namespace"]
                         }
@@ -3445,6 +3446,17 @@ async fn file_touch_plan(
         }
     };
     let request = text_arg("request_id");
+    let known_epoch = match arguments.get("known_epoch") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_u64() {
+            Some(epoch) => Some(epoch),
+            None => {
+                return refuse(format!(
+                    "known_epoch must be a non-negative integer, got {value}"
+                ));
+            }
+        },
+    };
     // A stateless call names its session only to credit the lookup: the
     // ledger is neither read nor written.
     let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
@@ -3462,6 +3474,7 @@ async fn file_touch_plan(
                 .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
         });
     let mut epoch = None;
+    let mut forget_generation = None;
     if let Some(scope) = &scope {
         // One request, or several: give-backs that failed earlier are
         // resent together with the next call.
@@ -3475,7 +3488,11 @@ async fn file_touch_plan(
             .map(str::trim)
             .filter(|r| !r.is_empty())
         {
-            delivered.forget_request(scope, request);
+            if request == "*" {
+                delivered.forget_all(scope);
+            } else {
+                delivered.forget_request(scope, request);
+            }
         }
         // Pending calls the guard allowed: their keys now count.
         match arguments.get("settled") {
@@ -3499,6 +3516,7 @@ async fn file_touch_plan(
         // a scope either (F0386).
         if has_files || has_give_back {
             epoch = Some(delivered.begin_epoch(scope, EpochStart::Resume));
+            forget_generation = Some(delivered.forget_generation(scope));
         }
     }
     // A pending touch holds its memories back from other touches; without a
@@ -3514,6 +3532,10 @@ async fn file_touch_plan(
                 .to_string(),
         );
     }
+    // A caller whose known_epoch differs may hold a stale view of the
+    // context (a clear or compaction from another process): suppress nothing
+    // for this reply so its stale view cannot hide memories.
+    let epoch_matches = known_epoch.map_or(true, |known| epoch == Some(known));
     let mut paths: Vec<&str> = Vec::new();
     let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
     for path in arguments
@@ -3604,9 +3626,10 @@ async fn file_touch_plan(
                     let mut row = presented_memory_value(hit);
                     let key =
                         delivery_key(&hit.id, row["content"].as_str().unwrap_or(&hit.content));
-                    if scope
-                        .as_ref()
-                        .is_some_and(|scope| delivered.suppresses_delivery(scope, &key))
+                    if epoch_matches
+                        && scope
+                            .as_ref()
+                            .is_some_and(|scope| delivered.suppresses_delivery(scope, &key))
                     {
                         if !already_delivered.contains(&hit.id) {
                             already_delivered.push(hit.id.clone());
@@ -3644,11 +3667,23 @@ async fn file_touch_plan(
         // from suppressing other calls until it is settled. pending and
         // recorded implies a non-blank request id, enforced above; the
         // invariant holds at this call site, not for every caller.
-        if delivered.record(scope, Some(epoch), request, pending, &sent) {
+        #[cfg(test)]
+        if let Some(hook) = crate::task::take_task_delivery_before_record_hook() {
+            hook();
+        }
+        if delivered.record_with_generation(
+            scope,
+            Some(epoch),
+            forget_generation,
+            request,
+            pending,
+            &sent,
+        ) {
             reply["already_delivered"] = serde_json::json!(already_delivered);
         } else {
-            // The context was cleared or compacted after the lookup: nothing
-            // in it is held, so render every row again and record nothing.
+            // The context was cleared or compacted after the lookup, or a
+            // wildcard recovery landed while it was in flight: nothing in it
+            // is held, so render every row again and record nothing.
             reply = file_touch_render(
                 &files,
                 &per_file,
@@ -3659,6 +3694,11 @@ async fn file_touch_plan(
             )
             .0;
         }
+    }
+    if let Some(scope) = &scope {
+        // The session's current epoch, so a caller that sent a stale or no
+        // known_epoch re-derives its value from this reply (F0373).
+        reply["context_epoch"] = serde_json::json!(delivered.epoch(scope));
     }
     reply.to_string()
 }
@@ -5968,6 +6008,7 @@ pub(crate) async fn embed_dedup_and_upsert(
     emb: &Arc<dyn Embedder>,
     namespace: &str,
     payload: &MemoryPayload,
+    principal: &str,
     dedup: Option<&Arc<crate::judgment::DeduplicationChecker>>,
 ) -> Result<crate::judgment::policy::MemoryWriteReport, String> {
     use crate::judgment::canonical::canonical_duplicate_key;
@@ -6042,6 +6083,31 @@ pub(crate) async fn embed_dedup_and_upsert(
                         .unwrap_or_default();
                     let incoming_has_extracted = !incoming_ids.is_empty();
                     if has_extracted || incoming_has_extracted {
+                        // A row the caller cannot read must not be linked,
+                        // modified, or named back: skip it as if it did not
+                        // exist, so the add writes a fresh row instead. A bare
+                        // duplicate below stays a refusal -- it names nothing
+                        // and writes nothing.
+                        if !crate::rebac::can_read_memory(
+                            principal,
+                            &ec.payload.user_id,
+                            &ec.payload.metadata,
+                        ) {
+                            continue;
+                        }
+                        // Merging extracted_from rewrites the existing row. A
+                        // caller who may read but not write an access-listed
+                        // row must not mutate it implicitly; skip it so the
+                        // add writes a fresh row instead.
+                        if crate::rebac::has_access_list(&ec.payload.metadata)
+                            && !crate::rebac::can_write_memory(
+                                principal,
+                                &ec.payload.user_id,
+                                &ec.payload.metadata,
+                            )
+                        {
+                            continue;
+                        }
                         linked_existing_id = Some(ec.id.clone());
                         decision = DedupDecision::LinkedExisting;
                         // Update existing candidate's metadata idempotently:
@@ -6721,6 +6787,7 @@ async fn handle_add_memory(
             &emb,
             namespace,
             &payload,
+            principal,
             deduplication_checker.as_ref(),
         )
         .await
@@ -7091,6 +7158,7 @@ pub async fn handle_task_candidates(
             return format!("ERROR: unknown action '{a}' (expected record|list|resolve|dismiss).");
         }
     };
+    let principal = resolve_request_principal(args.get("principal").and_then(|v| v.as_str()));
 
     let intake_store = store.as_intake_store();
     let intake_store = match intake_store {
@@ -7296,8 +7364,10 @@ pub async fn handle_task_candidates(
                                 location_lines: String::new(),
                                 metadata: meta,
                             };
-                            match embed_dedup_and_upsert(&store, &emb, &namespace, &payload, None)
-                                .await
+                            match embed_dedup_and_upsert(
+                                &store, &emb, &namespace, &payload, &principal, None,
+                            )
+                            .await
                             {
                                 Ok(_) => {
                                     let resolve_req = ResolveCandidateRequest {
@@ -8736,9 +8806,10 @@ async fn get_snapshot_reading_with_delivery(
     // show everything rather than name rows the new context never got.
     if !stale_epoch {
         if let Some(lease) = &reply_lease {
-            let recorded = delivered.record(
+            let recorded = delivered.record_with_generation(
                 &lease.scope,
                 Some(lease.epoch),
+                Some(lease.generation),
                 lease.request.as_deref(),
                 lease.pending,
                 &delivery_plan.keys,
@@ -12779,6 +12850,7 @@ async fn handle_supersede_memory(
     if let Err(e) = crate::domain::validate_id_for_namespace(id, namespace) {
         return e.to_string();
     }
+    let principal = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
 
     // Retiring a row hides it from every future search, so the machine-wide
     // stratum keeps the same guard the destructive tools carry.
@@ -12797,6 +12869,14 @@ async fn handle_supersede_memory(
             Ok(None) => return format!("No memory with id {} in namespace {}.", id, namespace),
             Err(e) => return format!("Failed to read memory {}: {}", id, e),
         };
+    // A row that carries an access list is writable only by a principal the
+    // list admits. The refusal is the exact sentence a missing row gets, and
+    // it lands before any lineage stamp or replacement write.
+    if crate::rebac::has_access_list(&old_payload.metadata)
+        && !crate::rebac::can_write_memory(&principal, &old_payload.user_id, &old_payload.metadata)
+    {
+        return format!("No memory with id {} in namespace {}.", id, namespace);
+    }
     let id = old_id.as_str();
 
     // Metadata must be a JSON object for lineage stamps. Legacy scalar/string
@@ -18251,7 +18331,8 @@ mod tests {
             // no attempt
 
             let res =
-                embed_dedup_and_upsert(&store, &emb, "probe", &incoming, Some(&checker)).await;
+                embed_dedup_and_upsert(&store, &emb, "probe", &incoming, "admin", Some(&checker))
+                    .await;
             assert!(res.is_ok(), "write should succeed: {:?}", res);
             assert_eq!(
                 *calls.lock().unwrap(),
@@ -18315,7 +18396,8 @@ mod tests {
             });
 
             let res =
-                embed_dedup_and_upsert(&store, &emb, "probe", &incoming, Some(&checker)).await;
+                embed_dedup_and_upsert(&store, &emb, "probe", &incoming, "admin", Some(&checker))
+                    .await;
             assert!(res.is_ok(), "write should succeed: {:?}", res);
             assert_eq!(
                 *calls.lock().unwrap(),
@@ -18386,7 +18468,8 @@ mod tests {
             });
 
             let res =
-                embed_dedup_and_upsert(&store, &emb, "probe", &incoming, Some(&checker)).await;
+                embed_dedup_and_upsert(&store, &emb, "probe", &incoming, "admin", Some(&checker))
+                    .await;
             assert!(res.is_ok(), "write should succeed: {:?}", res);
             assert_eq!(
                 *calls.lock().unwrap(),
@@ -18534,7 +18617,7 @@ mod tests {
         // The pick lands while this process holds the store open.
         write_config("BGESmallENV15Q");
         let incoming = payload("a memory written after the pick");
-        let res = embed_dedup_and_upsert(&store, &emb, "probe", &incoming, None).await;
+        let res = embed_dedup_and_upsert(&store, &emb, "probe", &incoming, "admin", None).await;
         assert!(
             res.is_err(),
             "the pre-pick process's write must be refused through the write half: {res:?}"
@@ -18603,7 +18686,7 @@ mod tests {
         // The pick lands while this process holds the store open.
         write_config("BGESmallENV15Q");
         let incoming = payload("a memory written after the pick");
-        let err = embed_dedup_and_upsert(&store, &emb, "probe", &incoming, None)
+        let err = embed_dedup_and_upsert(&store, &emb, "probe", &incoming, "admin", None)
             .await
             .expect_err("the pre-pick process's write must be refused");
         assert!(
@@ -18678,7 +18761,7 @@ mod tests {
         store.init("probe").await.expect("init");
 
         let incoming = payload("a memory whose vector has the wrong width");
-        let err = embed_dedup_and_upsert(&store, &emb, "probe", &incoming, None)
+        let err = embed_dedup_and_upsert(&store, &emb, "probe", &incoming, "admin", None)
             .await
             .expect_err("a wrong-width upsert must fail");
         assert_eq!(
@@ -18753,9 +18836,16 @@ mod tests {
                 .with_serving_descriptor(Some(model_b)),
         );
         let emb: Arc<dyn Embedder> = Arc::new(ModelAServingEmbedder);
-        let err = embed_dedup_and_upsert(&store, &emb, "probe", &payload("a late write"), None)
-            .await
-            .expect_err("the write half must refuse at init under a different model");
+        let err = embed_dedup_and_upsert(
+            &store,
+            &emb,
+            "probe",
+            &payload("a late write"),
+            "admin",
+            None,
+        )
+        .await
+        .expect_err("the write half must refuse at init under a different model");
         assert!(
             err.contains("refusing to open a store that has recorded data"),
             "the caller must see the identity refusal, got: {err}"
@@ -20718,6 +20808,66 @@ mod tests {
         assert!(
             mock.get("probe", "Probe::row-1").await.unwrap().is_none(),
             "no raw twin is created by reading"
+        );
+    }
+
+    /// A row the caller may not read answers exactly as a missing id does, and
+    /// the refusal touches nothing: the access count is a write, so it must not
+    /// be performed for a read that did not happen. A viewer entry admits the
+    /// same call.
+    #[tokio::test]
+    async fn get_memory_hides_a_row_the_caller_may_not_read_without_counting_an_access() {
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let mut restricted = payload("the restricted plan");
+        restricted.user_id = "owner-user".to_string();
+        restricted.metadata = json!({
+            "visible_to": ["viewer-user", { "principal": "editor-user", "role": "editor" }]
+        });
+        store
+            .upsert("probe", "probe::row-1", vec![0.0; 4], restricted)
+            .await
+            .unwrap();
+
+        let refused = with_authenticated_principal(
+            "stranger",
+            crate::handlers::memory::handle_get_memory(
+                json!({ "namespace": "probe", "id": "probe::row-1" }),
+                store.clone(),
+            ),
+        )
+        .await;
+        let missing = with_authenticated_principal(
+            "stranger",
+            crate::handlers::memory::handle_get_memory(
+                json!({ "namespace": "probe", "id": "probe::absent" }),
+                store.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            refused.replace("probe::row-1", "ID"),
+            missing.replace("probe::absent", "ID"),
+            "a refusal must be indistinguishable from a missing row"
+        );
+        assert!(!refused.contains("the restricted plan"), "{refused}");
+
+        let read = with_authenticated_principal(
+            "viewer-user",
+            crate::handlers::memory::handle_get_memory(
+                json!({ "namespace": "probe", "id": "probe::row-1" }),
+                store,
+            ),
+        )
+        .await;
+        assert!(read.contains("the restricted plan"), "{read}");
+
+        // The access count is incremented on a detached task.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            mock.incremented_ids(),
+            vec![("probe".to_string(), "probe::row-1".to_string())],
+            "only the admitted read counts as an access"
         );
     }
 
@@ -23381,6 +23531,67 @@ mod tests {
         );
     }
 
+    /// A row that carries an access list is writable only by a principal the
+    /// list admits. A viewer is refused in the exact words a missing id gets,
+    /// and the row is untouched; an editor entry is admitted.
+    #[tokio::test]
+    async fn supersede_gates_a_row_with_an_access_list_on_write_permission() {
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let mut restricted = payload("always use podman");
+        restricted.user_id = "owner-user".to_string();
+        restricted.metadata = json!({
+            "visible_to": ["viewer-user", { "principal": "editor-user", "role": "editor" }]
+        });
+        store
+            .upsert("probe", "rule-1", vec![0.0; 4], restricted)
+            .await
+            .unwrap();
+        let writes_before = mock.upsert_calls();
+
+        let refused = with_authenticated_principal(
+            "viewer-user",
+            handle_supersede_memory(
+                serde_json::json!({
+                    "id": "rule-1",
+                    "namespace": "probe",
+                    "content": "always use docker",
+                }),
+                Arc::new(StubEmbedder),
+                store.clone(),
+                quiet_bus(),
+            ),
+        )
+        .await;
+        assert_eq!(refused, "No memory with id rule-1 in namespace probe.");
+        assert_eq!(
+            mock.upsert_calls(),
+            writes_before,
+            "a refused supersede writes nothing"
+        );
+        let (_, kept) = store.get("probe", "rule-1").await.unwrap().unwrap();
+        assert!(
+            kept.metadata.get("valid_to").is_none(),
+            "a refused supersede must not retire the row: {kept:?}"
+        );
+
+        let reply = with_authenticated_principal(
+            "editor-user",
+            handle_supersede_memory(
+                serde_json::json!({
+                    "id": "rule-1",
+                    "namespace": "probe",
+                    "content": "always use docker",
+                }),
+                Arc::new(StubEmbedder),
+                store,
+                quiet_bus(),
+            ),
+        )
+        .await;
+        assert!(reply.starts_with("Superseded"), "{reply}");
+    }
+
     #[tokio::test]
     async fn supersede_refuses_a_malformed_id_before_catalog_access() {
         let mock = Arc::new(MockStore::new());
@@ -24536,12 +24747,20 @@ mod tests {
     /// row only to a caller who may read it.
     #[tokio::test]
     async fn add_memory_of_an_exact_copy_hides_a_restricted_row_when_the_sync_record_fails() {
-        for (stored, named) in [
-            (serde_json::json!({}), true),
-            (serde_json::json!({ "visible_to": ["owner-team"] }), false),
+        // A extracted_from match the caller may not read is skipped, so the
+        // third row writes fresh: its own event record is what fails, and the
+        // hidden row is never touched or named.
+        for (stored, named, expected) in [
+            (serde_json::json!({}), true, "durable sync record failed"),
+            (
+                serde_json::json!({ "visible_to": ["owner-team"] }),
+                false,
+                "durable sync record failed",
+            ),
             (
                 serde_json::json!({ "visible_to": ["owner-team"], "extracted_from": ["task-1"] }),
                 false,
+                "durable event record failed",
             ),
         ] {
             let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
@@ -24565,13 +24784,165 @@ mod tests {
                 ),
             )
             .await;
-            assert!(
-                reply.contains("durable sync record failed"),
-                "got {}",
-                reply
-            );
+            assert!(reply.contains(expected), "got {}", reply);
             assert_eq!(reply.contains(&id), named, "got {}", reply);
         }
+    }
+
+    /// An extracted_from add whose exact match is a row the caller may not
+    /// read writes a fresh row instead of merging lineage into the hidden one,
+    /// and the reply never names it.
+    #[tokio::test]
+    async fn add_memory_extracted_from_does_not_merge_into_a_row_the_caller_may_not_read() {
+        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        let hidden = seed_rule(
+            &store,
+            "probe",
+            "the lesson",
+            serde_json::json!({ "visible_to": ["owner-team"] }),
+        )
+        .await;
+        let reply = with_authenticated_principal_for_test(
+            "stranger",
+            handle_add_memory(
+                serde_json::json!({
+                    "content": "the lesson",
+                    "namespace": "probe",
+                    "memory_type": "rule",
+                    "metadata": { "extracted_from": ["task-1"] },
+                }),
+                Arc::new(StubEmbedder),
+                store.clone(),
+                None,
+                quiet_bus(),
+            ),
+        )
+        .await;
+        assert!(reply.starts_with("Successfully added memory"), "{reply}");
+        assert!(!reply.contains(&hidden), "{reply}");
+        let (_, kept) = store.get("probe", &hidden).await.unwrap().unwrap();
+        assert!(
+            kept.metadata.get("extracted_from").is_none(),
+            "the hidden row is not merged into: {:?}",
+            kept.metadata
+        );
+        let rows = store.list("probe", None, None).await.unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|m| m.payload.content == "the lesson")
+                .count(),
+            2,
+            "the hidden row stays and the extracted lesson is written fresh"
+        );
+    }
+
+    /// A viewer may read a restricted row but may not rewrite it in place: an
+    /// extracted_from add writes a fresh row instead. An editor merges into the
+    /// restricted row as before.
+    #[tokio::test]
+    async fn add_memory_extracted_from_writes_a_fresh_row_for_a_viewer_of_a_restricted_row() {
+        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        let restricted = seed_rule(
+            &store,
+            "probe",
+            "the lesson",
+            serde_json::json!({
+                "visible_to": ["viewer-user", { "principal": "editor-user", "role": "editor" }]
+            }),
+        )
+        .await;
+        let reply = with_authenticated_principal_for_test(
+            "viewer-user",
+            handle_add_memory(
+                serde_json::json!({
+                    "content": "the lesson",
+                    "namespace": "probe",
+                    "memory_type": "rule",
+                    "metadata": { "extracted_from": ["task-1"] },
+                }),
+                Arc::new(StubEmbedder),
+                store.clone(),
+                None,
+                quiet_bus(),
+            ),
+        )
+        .await;
+        assert!(reply.starts_with("Successfully added memory"), "{reply}");
+        let (_, kept) = store.get("probe", &restricted).await.unwrap().unwrap();
+        assert!(
+            kept.metadata.get("extracted_from").is_none(),
+            "the restricted row must not be merged into: {:?}",
+            kept.metadata
+        );
+        let rows = store.list("probe", None, None).await.unwrap();
+        let lesson_rows: Vec<_> = rows
+            .iter()
+            .filter(|m| m.payload.content == "the lesson")
+            .collect();
+        assert_eq!(lesson_rows.len(), 2, "the lesson is written fresh");
+        let fresh = lesson_rows
+            .iter()
+            .find(|m| m.id != restricted)
+            .expect("fresh row");
+        assert_eq!(
+            fresh.payload.metadata["extracted_from"],
+            serde_json::json!(["task-1"])
+        );
+
+        // An editor merges into the restricted row in place.
+        let editable = seed_rule(
+            &store,
+            "probe",
+            "the editable lesson",
+            serde_json::json!({
+                "visible_to": [{ "principal": "editor-user", "role": "editor" }]
+            }),
+        )
+        .await;
+        let editor_reply = with_authenticated_principal_for_test(
+            "editor-user",
+            handle_add_memory(
+                serde_json::json!({
+                    "content": "the editable lesson",
+                    "namespace": "probe",
+                    "memory_type": "rule",
+                    "metadata": { "extracted_from": ["task-2"] },
+                }),
+                Arc::new(StubEmbedder),
+                store.clone(),
+                None,
+                quiet_bus(),
+            ),
+        )
+        .await;
+        assert!(
+            editor_reply.contains(&editable) && editor_reply.contains("Reused existing memory"),
+            "{editor_reply}"
+        );
+        let (_, editable_kept) = store.get("probe", &editable).await.unwrap().unwrap();
+        assert_eq!(
+            editable_kept.metadata["extracted_from"],
+            serde_json::json!(["task-2"])
+        );
+        assert_eq!(
+            store
+                .list("probe", None, None)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|m| m.payload.content == "the editable lesson")
+                .count(),
+            1,
+            "the editor merges into the existing row rather than writing a fresh one"
+        );
     }
 
     /// A failed attempt is evidence of one episode: saving one beside a live
@@ -37050,6 +37421,202 @@ mod context_plan_tests {
         .await;
         assert_eq!(fresh["already_delivered"], json!(["rule:a"]), "{fresh}");
         assert!(touched_ids(&fresh, 0, "memories").is_empty(), "{fresh}");
+    }
+
+    /// The plugin tracks the session's context epoch and sends it as
+    /// `known_epoch`: a caller whose view is stale after another process's
+    /// clear is sent every memory again, and the reply re-derives its epoch
+    /// (F0373). A missing `known_epoch` keeps the pre-handshake behavior.
+    #[tokio::test]
+    async fn file_touch_epoch_handshake_resends_when_caller_epoch_is_stale() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let first = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "known_epoch": 0}),
+        )
+        .await;
+        assert_ids(&first, "memories", &["rule:a"]);
+        assert_eq!(first["context_epoch"], 1, "{first}");
+        let held = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "known_epoch": 1}),
+        )
+        .await;
+        assert!(touched_ids(&held, 0, "memories").is_empty(), "{held}");
+        assert_eq!(held["already_delivered"], json!(["rule:a"]), "{held}");
+        assert_eq!(held["context_epoch"], 1, "{held}");
+
+        // Another process clears the session and receives the rule in the new
+        // epoch; our caller still names the old epoch.
+        ledger.begin_epoch(&touch_scope("s1"), EpochStart::Clear);
+        let fresh = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "known_epoch": 2}),
+        )
+        .await;
+        assert_ids(&fresh, "memories", &["rule:a"]);
+        assert_eq!(fresh["context_epoch"], 2, "{fresh}");
+        let stale = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "known_epoch": 1}),
+        )
+        .await;
+        assert_ids(&stale, "memories", &["rule:a"]);
+        assert_eq!(stale["already_delivered"], json!([]), "{stale}");
+        assert_eq!(stale["context_epoch"], 2, "{stale}");
+        let recovered = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "known_epoch": 2}),
+        )
+        .await;
+        assert!(
+            touched_ids(&recovered, 0, "memories").is_empty(),
+            "{recovered}"
+        );
+        assert_eq!(
+            recovered["already_delivered"],
+            json!(["rule:a"]),
+            "{recovered}"
+        );
+
+        // Absent known_epoch: suppress as before the handshake existed.
+        let absent = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert!(touched_ids(&absent, 0, "memories").is_empty(), "{absent}");
+        // Non-integer known_epoch is refused, never coerced.
+        let refused = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "known_epoch": "2"}),
+        )
+        .await;
+        assert_eq!(refused["ok"], false, "{refused}");
+    }
+
+    /// The wildcard recovery give-back forgets everything the daemon recorded
+    /// for the session (delivered keys and pending requests) while keeping
+    /// its epoch, so the next touch sends the memories again.
+    #[tokio::test]
+    async fn file_touch_wildcard_forget_releases_every_recorded_key() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let first = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "r1"}),
+        )
+        .await;
+        assert_ids(&first, "memories", &["rule:a"]);
+        let key = first["files"][0]["memories"][0]["delivery_key"]
+            .as_str()
+            .expect("key")
+            .to_string();
+        let pending = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s2", "request_id": "p1", "pending": true}),
+        )
+        .await;
+        assert_ids(&pending, "memories", &["rule:a"]);
+        let pending_key = pending["files"][0]["memories"][0]["delivery_key"]
+            .as_str()
+            .expect("key")
+            .to_string();
+
+        let recovered = touch(
+            &store,
+            &ledger,
+            &[],
+            json!({"session_id": "s1", "forget_request": "*"}),
+        )
+        .await;
+        assert_eq!(recovered["files"], json!([]), "{recovered}");
+        assert_eq!(recovered["context_epoch"], 1, "{recovered}");
+        assert!(!ledger.is_delivered(&touch_scope("s1"), &key));
+        let after = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert_ids(&after, "memories", &["rule:a"]);
+
+        touch(
+            &store,
+            &ledger,
+            &[],
+            json!({"session_id": "s2", "forget_request": "*"}),
+        )
+        .await;
+        touch(
+            &store,
+            &ledger,
+            &[],
+            json!({"session_id": "s2", "settled": ["p1"]}),
+        )
+        .await;
+        assert!(
+            !ledger.is_delivered(&touch_scope("s2"), &pending_key),
+            "forget_all cleared the pending request too"
+        );
+    }
+
+    /// Wildcard recovery invalidates a request already in flight: a touch
+    /// whose lookup finished after the wildcard must not re-record its keys,
+    /// or later touches would suppress memories the recovery released.
+    #[tokio::test]
+    async fn file_touch_in_flight_request_records_nothing_after_wildcard_recovery() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let hook_ledger = ledger.clone();
+        let _hook = crate::task::set_task_delivery_before_record_hook(move || {
+            hook_ledger.forget_all(&touch_scope("s1"));
+        });
+        let in_flight = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "r1"}),
+        )
+        .await;
+        assert_ids(&in_flight, "memories", &["rule:a"]);
+        let key = in_flight["files"][0]["memories"][0]["delivery_key"]
+            .as_str()
+            .expect("key")
+            .to_string();
+        assert!(
+            !ledger.is_delivered(&touch_scope("s1"), &key),
+            "the in-flight request records nothing after wildcard recovery"
+        );
+        assert!(
+            in_flight.get("already_delivered").is_none(),
+            "the reply renders without suppression: {in_flight}"
+        );
+        let after = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert_ids(&after, "memories", &["rule:a"]);
     }
 
     /// A pending touch without a request id could never be settled or given
