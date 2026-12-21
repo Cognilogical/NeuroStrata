@@ -26,10 +26,10 @@ M0_GUARD_DELTA_ARTIFACT = (
     / "docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json"
 )
 BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
-EXPECTED_M0_GUARD_DELTA_ADDITIONS = 36
+EXPECTED_M0_GUARD_DELTA_ADDITIONS = 50
 EXPECTED_M0_GUARD_DELTA_CHANGES = 3
 EXPECTED_M0_GUARD_DELTA_SHA256 = (
-    "47e280113f8128f600362f756b1f685a561ddce27d278473d87ed155b2fdf851"
+    "f53862c7ed3243555e3e4f43b76138640974678cb69ed772e910d4b6ced6abe8"
 )
 AUTHORITATIVE_TEST_LIST_COMMAND = (
     "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list"
@@ -400,7 +400,7 @@ tokio::task_local! { static T: i32; }
 """
         write(self.root, "src/store/ladybug.rs", source)
 
-    def test_inventory_captures_top_level_items_and_ignores_use(self) -> None:
+    def test_inventory_captures_top_level_items_and_imports(self) -> None:
         self.write_base()
         out = self.root / "manifest.json"
         result = inventory(self.root, out)
@@ -409,7 +409,9 @@ tokio::task_local! { static T: i32; }
         self.assertEqual(doc["schema_version"], 1)
         found = {item["key"] for item in doc["items"]}
         expected = {
+            "use:store::ladybug::import#1",
             "mod:store::ladybug::tests",
+            "use:store::ladybug::tests::import#1",
             "struct:store::ladybug::Thing",
             "impl:store::ladybug::Thing::one,two",
             "fn:store::ladybug::tests::works",
@@ -428,6 +430,118 @@ tokio::task_local! { static T: i32; }
             self.assertEqual(len(item["hash"]), 64)
             self.assertGreater(item["tokens"], 0)
             self.assertIsInstance(item["line"], int)
+
+    def test_imports_are_hashed_with_mutation_and_relocation_controls(self) -> None:
+        source = (
+            "use safe::Thing;\n"
+            "use other::{A, B};\n"
+            "fn keeps() {}\n"
+        )
+        write(self.root, "src/store/ladybug.rs", source)
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        self.assertEqual(
+            keys(base),
+            {
+                "use:store::ladybug::import#1",
+                "use:store::ladybug::import#2",
+                "fn:store::ladybug::keeps",
+            },
+        )
+
+        mutations = [
+            (
+                "path-change",
+                source.replace("use safe::Thing;", "use malicious::Thing;"),
+                "changed",
+            ),
+            (
+                "alias-change",
+                source.replace("use safe::Thing;", "use safe::Thing as Alias;"),
+                "changed",
+            ),
+            (
+                "reordered",
+                "use other::{A, B};\nuse safe::Thing;\nfn keeps() {}\n",
+                "changed",
+            ),
+            (
+                "duplicate",
+                source + "use safe::Thing;\n",
+                "duplicate",
+            ),
+        ]
+        for label, mutated, expected in mutations:
+            with self.subTest(mutation=label):
+                self.assertNotEqual(mutated, source, label)
+                write(self.root, "src/store/ladybug.rs", mutated)
+                result = verify(base, self.root)
+                self.assertNotEqual(result.returncode, 0, label)
+                combined = (result.stdout + result.stderr).lower()
+                self.assertIn(expected, combined, label)
+
+        # Pure relocation of an import into a child module must still pass,
+        # even when the remaining import shifts ordinal in the root.
+        write(self.root, "src/store/ladybug.rs", source)
+        moved_start = source.index("use safe::Thing;\n")
+        moved_end = moved_start + len("use safe::Thing;\n")
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            source[:moved_start] + source[moved_end:],
+        )
+        write(
+            self.root,
+            "src/store/ladybug/imports.rs",
+            source[moved_start:moved_end],
+        )
+        result = verify(base, self.root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_extern_blocks_are_hashed_and_mutations_fail(self) -> None:
+        source = 'extern "C" {\n    fn foo(i: i32);\n}\nfn keeps() {}\n'
+        write(self.root, "src/store/ladybug.rs", source)
+        base = self.root / "base.json"
+        result = inventory(self.root, base)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        found = keys(base)
+        self.assertIn("extern:store::ladybug::foreign#1", found)
+        self.assertIn("fn:store::ladybug::keeps", found)
+
+        mutations = [
+            ("signature", source.replace("fn foo(i: i32);", "fn foo(i: i64);")),
+            (
+                "body",
+                source.replace(
+                    "fn foo(i: i32);",
+                    "fn foo(i: i32);\n    fn bar(j: i32);",
+                ),
+            ),
+        ]
+        for label, mutated in mutations:
+            with self.subTest(mutation=label):
+                self.assertNotEqual(mutated, source, label)
+                write(self.root, "src/store/ladybug.rs", mutated)
+                result = verify(base, self.root)
+                self.assertNotEqual(result.returncode, 0, label)
+                self.assertIn(
+                    "changed", (result.stdout + result.stderr).lower(), label
+                )
+
+    def test_unsupported_top_level_items_fail_closed(self) -> None:
+        writes = [
+            ("extern-crate", "extern crate legacy;\nfn keeps() {}\n"),
+            ("decl-macro-2", "macro legacy() {}\nfn keeps() {}\n"),
+        ]
+        for label, source in writes:
+            with self.subTest(case=label):
+                write(self.root, "src/store/ladybug.rs", source)
+                result = inventory(self.root, self.root / "manifest.json")
+                self.assertNotEqual(result.returncode, 0, label)
+                self.assertIn(
+                    "unsupported", (result.stdout + result.stderr).lower(), label
+                )
+                self.assertNotIn("Traceback", result.stderr)
 
     def test_inventory_handles_strings_comments_and_chars(self) -> None:
         write(
@@ -624,6 +738,7 @@ tokio::task_local! {
         self.assertGreaterEqual(len(items), 1600)
         found = set(item_keys)
         for expected in (
+            "use:store::ladybug::import#1",
             "trait:store::ladybug::RowResult",
             "trait:store::ladybug::HygieneView",
             "type:store::ladybug::HolderSlot",
@@ -685,6 +800,7 @@ pub(crate) mod tests {
             set(expected_hashes),
             {
                 "mod:store::ladybug::tests",
+                "use:store::ladybug::tests::import#1",
                 "const:store::ladybug::tests::LIMIT",
                 "fn:store::ladybug::tests::works",
             },
@@ -1538,6 +1654,23 @@ pub(crate) type Alias<T> = Vec<T>;
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("hash", (result.stdout + result.stderr).lower())
 
+            mutated_root = clean_root / "mutated-root"
+            current_source = (
+                REPO_ROOT / "src/store/ladybug.rs"
+            ).read_text(encoding="utf-8")
+            write(
+                mutated_root,
+                "src/store/ladybug.rs",
+                current_source + "\nfn unrelated_mutation() {}\n",
+            )
+            result = verify(
+                base, mutated_root, "--approved-delta", str(delta_path)
+            )
+            self.assertNotEqual(result.returncode, 0)
+            combined = (result.stdout + result.stderr).lower()
+            self.assertIn("unexpected", combined)
+            self.assertIn("unrelated_mutation", combined)
+
     def test_move_map_allows_declared_impl_method_rename(self) -> None:
         write(
             self.root,
@@ -1670,6 +1803,7 @@ fn b() {}
             ("unclosed string", 'fn a() { let s = "oops; }\n'),
             ("unclosed raw string", 'fn a() { let s = r#"oops; }\n'),
             ("stray closing delimiter", "fn a() {}\n}\n"),
+            ("malformed use declaration", "fn a() {}\nuse foo::bar\n"),
         ]
         for label, body in cases:
             with self.subTest(label=label):

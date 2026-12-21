@@ -41632,7 +41632,7 @@ eurostrata\src\daemon.rs",
         if i >= bytes.len() {
             return None;
         }
-        if bytes[i] == b'b' && i + 1 < bytes.len() {
+        if (bytes[i] == b'b' || bytes[i] == b'c') && i + 1 < bytes.len() {
             if bytes[i + 1] == b'r' {
                 return raw_string_end(bytes, i + 1);
             }
@@ -41765,22 +41765,159 @@ eurostrata\src\daemon.rs",
         None
     }
 
-    fn parse_cfg_test_item(bytes: &[u8], attr_end: usize) -> Option<(usize, Option<String>)> {
-        let mut j = attr_end;
+    fn rust_ident_end(bytes: &[u8], at: usize) -> Option<usize> {
+        let mut j = at;
+        if bytes.get(j) == Some(&b'r') && bytes.get(j + 1) == Some(&b'#') {
+            j += 2;
+        }
+        if j >= bytes.len() || !(bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+            return None;
+        }
+        j += 1;
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+            j += 1;
+        }
+        Some(j)
+    }
+
+    fn cfg_path_sep_end(bytes: &[u8], j: usize) -> Option<usize> {
+        if bytes.get(j) != Some(&b':') {
+            return None;
+        }
+        let k = skip_rust_ws(bytes, j + 1);
+        if bytes.get(k) == Some(&b':') {
+            Some(skip_rust_ws(bytes, k + 1))
+        } else {
+            None
+        }
+    }
+
+    fn cfg_test_macro_invocation_end(bytes: &[u8], start: usize) -> Result<Option<usize>, String> {
+        let mut j = skip_rust_ws(bytes, start);
+        if let Some(next) = cfg_path_sep_end(bytes, j) {
+            j = next;
+        }
+        match rust_ident_end(bytes, j) {
+            Some(end) => j = skip_rust_ws(bytes, end),
+            None => return Ok(None),
+        }
+        loop {
+            if let Some(next) = cfg_path_sep_end(bytes, j) {
+                if let Some(end) = rust_ident_end(bytes, next) {
+                    j = skip_rust_ws(bytes, end);
+                    continue;
+                }
+                return Ok(None);
+            }
+            break;
+        }
+        if bytes.get(j) != Some(&b'!') {
+            return Ok(None);
+        }
+        j = skip_rust_ws(bytes, j + 1);
+        let (open, close) = match bytes.get(j) {
+            Some(&b'{') => (b'{', b'}'),
+            Some(&b'(') => (b'(', b')'),
+            Some(&b'[') => (b'[', b']'),
+            _ => {
+                return Err(format!(
+                    "malformed #[cfg(test)] macro invocation missing delimiter at byte {j}"
+                ));
+            }
+        };
+        let end = matching_delim_end(bytes, j, open, close)
+            .ok_or_else(|| format!("unclosed #[cfg(test)] macro invocation at byte {j}"))?;
+        let mut end = skip_rust_ws(bytes, end);
+        if open == b'{' {
+            if bytes.get(end) == Some(&b';') {
+                end += 1;
+            }
+        } else {
+            if bytes.get(end) != Some(&b';') {
+                return Err(format!(
+                    "malformed #[cfg(test)] macro invocation missing semicolon at byte {end}"
+                ));
+            }
+            end += 1;
+        }
+        Ok(Some(end))
+    }
+
+    fn cfg_test_non_item_start(bytes: &[u8], j: usize) -> bool {
+        let Some(&byte) = bytes.get(j) else {
+            return false;
+        };
+        for keyword in [
+            b"if".as_slice(),
+            b"else",
+            b"let",
+            b"match",
+            b"for",
+            b"while",
+            b"loop",
+            b"return",
+            b"break",
+            b"continue",
+            b"move",
+            b"in",
+            b"as",
+            b"where",
+            b"true",
+            b"false",
+            b"await",
+        ] {
+            if keyword_at(bytes, j, keyword) {
+                return true;
+            }
+        }
+        if byte.is_ascii_alphabetic()
+            || byte == b'_'
+            || (byte == b'r' && bytes.get(j + 1) == Some(&b'#'))
+        {
+            if let Some(end) = rust_ident_end(bytes, j) {
+                let next = skip_rust_ws(bytes, end);
+                if let Some(&next_byte) = bytes.get(next) {
+                    if matches!(
+                        next_byte,
+                        b'.' | b':' | b'(' | b'=' | b',' | b')' | b';' | b'?' | b'[' | b']'
+                    ) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        matches!(
+            byte,
+            b'&' | b'(' | b'[' | b'{' | b'*' | b'!' | b'-' | b'|' | b'?' | b',' | b'.' | b':'
+        ) || rust_literal_end(bytes, j).is_some()
+            || byte.is_ascii_digit()
+    }
+
+    fn parse_cfg_test_item(
+        bytes: &[u8],
+        attr_end: usize,
+    ) -> Result<Option<(usize, Option<String>)>, String> {
+        let mut j = skip_rust_ws(bytes, attr_end);
         loop {
             j = skip_rust_ws(bytes, j);
             if bytes.get(j) == Some(&b'#') && bytes.get(j + 1) == Some(&b'[') {
-                j = matching_delim_end(bytes, j + 1, b'[', b']')?;
+                j = matching_delim_end(bytes, j + 1, b'[', b']')
+                    .ok_or_else(|| format!("malformed #[cfg(test)] attribute at byte {j}"))?;
                 continue;
             }
             break;
+        }
+        if j >= bytes.len() {
+            return Err("malformed #[cfg(test)] item: unexpected end of input".to_string());
         }
         loop {
             j = skip_rust_ws(bytes, j);
             if keyword_at(bytes, j, b"pub") {
                 j = skip_rust_ws(bytes, j + 3);
                 if bytes.get(j) == Some(&b'(') {
-                    j = matching_delim_end(bytes, j, b'(', b')')?;
+                    j = matching_delim_end(bytes, j, b'(', b')')
+                        .ok_or_else(|| "malformed #[cfg(test)] visibility".to_string())?;
                 }
                 continue;
             }
@@ -41807,7 +41944,8 @@ eurostrata\src\daemon.rs",
                 }
                 j = after;
                 if bytes.get(j) == Some(&b'"') {
-                    j = rust_literal_end(bytes, j)?;
+                    j = rust_literal_end(bytes, j)
+                        .ok_or_else(|| "unclosed #[cfg(test)] extern ABI".to_string())?;
                 }
                 continue;
             }
@@ -41825,6 +41963,37 @@ eurostrata\src\daemon.rs",
             break;
         }
         j = skip_rust_ws(bytes, j);
+        if j >= bytes.len() {
+            return Err("malformed #[cfg(test)] item: unexpected end of input".to_string());
+        }
+        if bytes.get(j) == Some(&b'{') {
+            let end = matching_delim_end(bytes, j, b'{', b'}')
+                .ok_or_else(|| "unclosed #[cfg(test)] block item".to_string())?;
+            return Ok(Some((end, None)));
+        }
+        for keyword in [
+            b"if".as_slice(),
+            b"else",
+            b"let",
+            b"match",
+            b"for",
+            b"while",
+            b"loop",
+            b"return",
+            b"break",
+            b"continue",
+            b"move",
+            b"in",
+            b"as",
+            b"where",
+            b"true",
+            b"false",
+            b"await",
+        ] {
+            if keyword_at(bytes, j, keyword) {
+                return Ok(None);
+            }
+        }
         if keyword_at(bytes, j, b"mod") {
             j = skip_rust_ws(bytes, j + 3);
             let name_start = j;
@@ -41832,18 +42001,21 @@ eurostrata\src\daemon.rs",
                 j += 1;
             }
             if j == name_start {
-                return None;
+                return Err(format!(
+                    "malformed #[cfg(test)] mod item at byte {name_start}"
+                ));
             }
             let name = String::from_utf8_lossy(&bytes[name_start..j]).into_owned();
             j = skip_rust_ws(bytes, j);
             if bytes.get(j) == Some(&b';') {
-                return Some((j + 1, Some(name)));
+                return Ok(Some((j + 1, Some(name))));
             }
             if bytes.get(j) == Some(&b'{') {
-                let end = matching_delim_end(bytes, j, b'{', b'}')?;
-                return Some((end, None));
+                let end = matching_delim_end(bytes, j, b'{', b'}')
+                    .ok_or_else(|| "unclosed #[cfg(test)] mod item".to_string())?;
+                return Ok(Some((end, None)));
             }
-            return None;
+            return Err(format!("malformed #[cfg(test)] mod item at byte {j}"));
         }
         let block_items: &[&[u8]] = &[
             b"impl",
@@ -41856,25 +42028,45 @@ eurostrata\src\daemon.rs",
         ];
         for keyword in block_items {
             if keyword_at(bytes, j, keyword) {
-                let end = find_item_block_or_semi_end(bytes, j + keyword.len())?;
-                return Some((end, None));
+                let end =
+                    find_item_block_or_semi_end(bytes, j + keyword.len()).ok_or_else(|| {
+                        format!(
+                            "malformed #[cfg(test)] {} item at byte {j}",
+                            String::from_utf8_lossy(keyword)
+                        )
+                    })?;
+                return Ok(Some((end, None)));
             }
         }
         let semi_items: &[&[u8]] = &[b"const", b"static", b"type", b"use", b"extern"];
         for keyword in semi_items {
             if keyword_at(bytes, j, keyword) {
-                let end = find_item_semi_end(bytes, j + keyword.len())?;
-                return Some((end, None));
+                let end = find_item_semi_end(bytes, j + keyword.len()).ok_or_else(|| {
+                    format!(
+                        "malformed #[cfg(test)] {} item at byte {j}",
+                        String::from_utf8_lossy(keyword)
+                    )
+                })?;
+                return Ok(Some((end, None)));
             }
         }
-        None
+        if keyword_at(bytes, j, b"macro") {
+            return Err(format!("unsupported #[cfg(test)] item 'macro' at byte {j}"));
+        }
+        if let Some(end) = cfg_test_macro_invocation_end(bytes, j)? {
+            return Ok(Some((end, None)));
+        }
+        if cfg_test_non_item_start(bytes, j) {
+            return Ok(None);
+        }
+        Err(format!("unsupported #[cfg(test)] item at byte {j}"))
     }
 
     /// Removes every `#[cfg(test)]`-annotated item (modules, impls, fns,
     /// consts, statics, structs, enums, traits, types, uses, ...) from
     /// comment-stripped Rust code, returning the remaining code and the
     /// externally declared test-module names.
-    fn strip_cfg_test_modules_from_code(code: &str) -> (String, Vec<String>) {
+    fn strip_cfg_test_modules_from_code(code: &str) -> Result<(String, Vec<String>), String> {
         let bytes = code.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());
         let mut external = Vec::new();
@@ -41887,7 +42079,7 @@ eurostrata\src\daemon.rs",
             }
             if bytes[i] == b'#' {
                 if let Some(attr_end) = cfg_test_attr_end(bytes, i) {
-                    if let Some((end, external_module)) = parse_cfg_test_item(bytes, attr_end) {
+                    if let Some((end, external_module)) = parse_cfg_test_item(bytes, attr_end)? {
                         if let Some(name) = external_module {
                             external.push(name);
                         }
@@ -41899,7 +42091,7 @@ eurostrata\src\daemon.rs",
             out.push(bytes[i]);
             i += 1;
         }
-        (String::from_utf8_lossy(&out).into_owned(), external)
+        Ok((String::from_utf8_lossy(&out).into_owned(), external))
     }
 
     fn is_nested_test_module_path(rel: &str) -> bool {
@@ -41934,7 +42126,8 @@ eurostrata\src\daemon.rs",
                 continue;
             }
             let commented = strip_rust_comments(src);
-            let (code, external) = strip_cfg_test_modules_from_code(&commented);
+            let (code, external) = strip_cfg_test_modules_from_code(&commented)
+                .map_err(|error| format!("{rel}: {error}"))?;
             let base = module_child_base(rel);
             for name in external {
                 excluded.push(format!("{base}{name}.rs"));
@@ -41970,15 +42163,255 @@ eurostrata\src\daemon.rs",
             .join("\n"))
     }
 
+    fn mask_rust_literals_and_comments(src: &str) -> String {
+        let bytes = src.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    out.push(b' ');
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                let start = i;
+                let mut depth = 1usize;
+                i += 2;
+                while i < bytes.len() && depth > 0 {
+                    if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                for &byte in &bytes[start..i] {
+                    out.push(if byte == b'\n' { b'\n' } else { b' ' });
+                }
+                continue;
+            }
+            if let Some(end) = rust_literal_end(bytes, i) {
+                for &byte in &bytes[i..end] {
+                    out.push(if byte == b'\n' { b'\n' } else { b' ' });
+                }
+                i = end;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum GuardTokKind {
+        Ident,
+        Literal,
+        Punct,
+    }
+
+    struct GuardTok {
+        kind: GuardTokKind,
+        text: String,
+    }
+
+    fn guard_tokens(src: &str) -> Vec<GuardTok> {
+        let bytes = src.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let byte = bytes[i];
+            if byte.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if byte == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                let mut depth = 1usize;
+                i += 2;
+                while i < bytes.len() && depth > 0 {
+                    if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            if let Some(end) = rust_literal_end(bytes, i) {
+                out.push(GuardTok {
+                    kind: GuardTokKind::Literal,
+                    text: String::from_utf8_lossy(&bytes[i..end]).into_owned(),
+                });
+                i = end;
+                continue;
+            }
+            if byte == b'r'
+                && bytes.get(i + 1) == Some(&b'#')
+                && i + 2 < bytes.len()
+                && (bytes[i + 2].is_ascii_alphabetic() || bytes[i + 2] == b'_')
+            {
+                let start = i;
+                i += 2;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                out.push(GuardTok {
+                    kind: GuardTokKind::Ident,
+                    text: String::from_utf8_lossy(&bytes[start..i]).into_owned(),
+                });
+                continue;
+            }
+            if byte.is_ascii_alphabetic() || byte == b'_' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                out.push(GuardTok {
+                    kind: GuardTokKind::Ident,
+                    text: String::from_utf8_lossy(&bytes[start..i]).into_owned(),
+                });
+                continue;
+            }
+            if byte.is_ascii_digit() {
+                let start = i;
+                i += 1;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric()
+                        || bytes[i] == b'_'
+                        || (bytes[i] == b'.'
+                            && bytes.get(i + 1).is_some_and(|next| next.is_ascii_digit())))
+                {
+                    i += 1;
+                }
+                out.push(GuardTok {
+                    kind: GuardTokKind::Literal,
+                    text: String::from_utf8_lossy(&bytes[start..i]).into_owned(),
+                });
+                continue;
+            }
+            out.push(GuardTok {
+                kind: GuardTokKind::Punct,
+                text: (byte as char).to_string(),
+            });
+            i += 1;
+        }
+        out
+    }
+
+    fn guard_find_sequence(tokens: &[GuardTok], needle: &str) -> Option<usize> {
+        let seq = guard_tokens(needle);
+        if seq.is_empty() || seq.len() > tokens.len() {
+            return None;
+        }
+        (0..=tokens.len() - seq.len()).find(|&idx| {
+            tokens[idx..idx + seq.len()]
+                .iter()
+                .zip(seq.iter())
+                .all(|(left, right)| left.kind == right.kind && left.text == right.text)
+        })
+    }
+
+    fn guard_count_sequence(tokens: &[GuardTok], needle: &str) -> usize {
+        let seq = guard_tokens(needle);
+        if seq.is_empty() || seq.len() > tokens.len() {
+            return 0;
+        }
+        let mut count = 0usize;
+        let mut idx = 0usize;
+        while idx + seq.len() <= tokens.len() {
+            if tokens[idx..idx + seq.len()]
+                .iter()
+                .zip(seq.iter())
+                .all(|(left, right)| left.kind == right.kind && left.text == right.text)
+            {
+                count += 1;
+                idx += seq.len();
+            } else {
+                idx += 1;
+            }
+        }
+        count
+    }
+
+    fn guard_tokens_contain(tokens: &[GuardTok], needle: &str) -> bool {
+        match needle {
+            "enableChecksums" => {
+                return tokens.windows(4).any(|window| {
+                    window[0].kind == GuardTokKind::Ident
+                        && window[0].text == "contains"
+                        && window[1].kind == GuardTokKind::Punct
+                        && window[1].text == "("
+                        && window[2].kind == GuardTokKind::Literal
+                        && window[2].text == "\"enableChecksums\""
+                        && window[3].kind == GuardTokKind::Punct
+                        && window[3].text == ")"
+                });
+            }
+            "CHECKPOINT;" => {
+                return tokens.windows(4).any(|window| {
+                    window[0].kind == GuardTokKind::Ident
+                        && window[0].text == "query"
+                        && window[1].kind == GuardTokKind::Punct
+                        && window[1].text == "("
+                        && window[2].kind == GuardTokKind::Literal
+                        && window[2].text == "\"CHECKPOINT;\""
+                        && window[3].kind == GuardTokKind::Punct
+                        && window[3].text == ")"
+                });
+            }
+            "force_checkpoint_on_close=false" => {
+                return tokens.windows(4).any(|window| {
+                    window[0].kind == GuardTokKind::Ident
+                        && window[0].text == "query"
+                        && window[1].kind == GuardTokKind::Punct
+                        && window[1].text == "("
+                        && window[2].kind == GuardTokKind::Literal
+                        && window[2].text == "\"CALL force_checkpoint_on_close=false\""
+                        && window[3].kind == GuardTokKind::Punct
+                        && window[3].text == ")"
+                });
+            }
+            _ => {}
+        }
+        let seq = guard_tokens(needle);
+        if seq.is_empty() || seq.len() > tokens.len() {
+            return false;
+        }
+        tokens.windows(seq.len()).any(|window| {
+            window
+                .iter()
+                .zip(seq.iter())
+                .all(|(left, right)| left.kind == right.kind && left.text == right.text)
+        })
+    }
+
     fn check_for_testing_uses_small_max_db_size(production: &str) -> Result<(), String> {
-        let start = production
+        let code = mask_rust_literals_and_comments(production);
+        let start = code
             .find("pub fn for_testing")
             .ok_or_else(|| "for_testing exists in the production module tree".to_string())?;
         let end_marker = "Self::with_system_config";
-        let end_rel = production[start..].find(end_marker).ok_or_else(|| {
+        let end_rel = code[start..].find(end_marker).ok_or_else(|| {
             "end of for_testing call found in the production module tree".to_string()
         })?;
-        let body = &production[start..start + end_rel + end_marker.len()];
+        let body = &code[start..start + end_rel + end_marker.len()];
         if !body.contains(".max_db_size(max_db_size)") {
             return Err("for_testing must shrink max_db_size below the C++ default \
                  (8 TiB on Linux x64); parallel test opens trip the mmap limit \
@@ -42310,6 +42743,184 @@ eurostrata\src\daemon.rs",
             error.contains("the shared opener is defined"),
             "error must say the production opener is missing: {error}"
         );
+    }
+
+    #[test]
+    fn cfg_test_macro_items_do_not_satisfy_inline_guards() {
+        let macro_items = "pub fn keep_production() {}\n\
+            #[cfg(test)] tokio::task_local! { static SEARCH: i32; }\n\
+            #[cfg(test)] thread_local! { static THREAD: i32 = const { 0 }; }\n\
+            #[cfg(test)] std::thread_local! { static PATH_THREAD: i32 = const { 0 }; }\n\
+            #[cfg(test)] some::item_mac! { fn gone_macro_fn() {} }\n\
+            #[cfg(test)] spaced :: path :: mac ! { fn gone_spaced_macro_fn() {} }\n";
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), macro_items.to_string())])
+                .expect("production item remains after stripping cfg(test) macro invocations");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("keep_production"),
+            "production item must remain"
+        );
+        for removed in [
+            "SEARCH",
+            "THREAD",
+            "PATH_THREAD",
+            "gone_macro_fn",
+            "gone_spaced_macro_fn",
+        ] {
+            assert!(
+                !text.contains(removed),
+                "cfg(test) macro item {removed} must be stripped: {text}"
+            );
+        }
+
+        let for_testing_macro = "pub fn other() {}\n\
+            #[cfg(test)]\n\
+            tokio::task_local! {\n\
+                static FOR_TESTING_MAC: () = pub fn for_testing() {\n\
+                    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n\
+                    Self::with_system_config();\n\
+                };\n\
+            }\n";
+        let tree = write_temp_ladybug_tree(
+            "cfg-test-macro-for-testing",
+            &[("ladybug.rs", for_testing_macro)],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let result = check_for_testing_uses_small_max_db_size(&production);
+        let _ = std::fs::remove_dir_all(&tree);
+        assert!(
+            !production.contains("for_testing"),
+            "cfg(test) macro item must be removed from production source: {production}"
+        );
+        let error =
+            result.expect_err("cfg(test) macro item must not satisfy the for_testing guard");
+        assert!(
+            error.contains("for_testing exists"),
+            "error must say production for_testing is missing: {error}"
+        );
+
+        let fake_wal = format!(
+            "pub fn other() {{}}\n#[cfg(test)]\ntokio::task_local! {{\n    static FAKE_WAL: () = {{ {} }};\n}}\n",
+            wal_recovery_source_fixture()
+        );
+        let tree = write_temp_ladybug_tree("cfg-test-macro-wal", &[("ladybug.rs", &fake_wal)]);
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let result = check_wal_recovery_source_contract(&production);
+        let _ = std::fs::remove_dir_all(&tree);
+        assert!(
+            !production.contains("Database::new"),
+            "cfg(test) macro item must not leak WAL opens into production source: {production}"
+        );
+        let error = result.expect_err("cfg(test) macro item must not satisfy the WAL census");
+        assert!(
+            error.contains("the shared opener is defined"),
+            "error must say the production opener is missing: {error}"
+        );
+    }
+
+    #[test]
+    fn unparseable_cfg_test_items_fail_closed_inline() {
+        for (label, source) in [
+            (
+                "unclosed item macro",
+                "pub fn other() {}\n#[cfg(test)]\ntokio::task_local! {\n    static X: i32;\n",
+            ),
+            (
+                "macro missing delimiter",
+                "pub fn other() {}\n#[cfg(test)]\ntokio::task_local!\n",
+            ),
+            (
+                "malformed fn item",
+                "pub fn other() {}\n#[cfg(test)]\nfn broken(\n",
+            ),
+            (
+                "unknown item-like syntax",
+                "pub fn other() {}\n#[cfg(test)]\nunsupported_junk item;\n",
+            ),
+        ] {
+            let error =
+                production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())])
+                    .expect_err(&format!("{label} must fail closed"));
+            assert!(
+                error.to_ascii_lowercase().contains("cfg(test)"),
+                "{label}: error must name the cfg(test) parse failure: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn production_string_literals_do_not_satisfy_inline_guards() {
+        let literal_only = "pub fn other() {}\n\
+            const FAKE: &str = \"pub fn for_testing() { let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); Self::with_system_config(); }\";\n";
+        let error = check_for_testing_uses_small_max_db_size(literal_only)
+            .expect_err("string-literal-only for_testing must not satisfy the guard");
+        assert!(
+            error.contains("for_testing exists"),
+            "error must say production for_testing is missing: {error}"
+        );
+
+        let literal_overrides = "pub fn for_testing() {\n\
+            let _ = \".max_db_size(max_db_size)\";\n\
+            let _ = r#\".buffer_pool_size(buffer_pool_size)\"#;\n\
+            Self::with_system_config();\n\
+        }\n";
+        let error = check_for_testing_uses_small_max_db_size(literal_overrides)
+            .expect_err("string-literal overrides must not satisfy the for_testing guard");
+        assert!(
+            error.contains("max_db_size"),
+            "error must name max_db_size: {error}"
+        );
+
+        let valid = wal_recovery_source_fixture();
+        check_wal_recovery_source_contract(&valid).expect("control fixture must pass");
+
+        let no_db_open = valid.replace(
+            "Database::new(request.local_path, config)?",
+            "Database::open(request.local_path, config)?",
+        );
+        assert_ne!(no_db_open, valid);
+        let literal_db = format!("{no_db_open}\nconst FAKE_DB: &str = \"Database::new\";\n");
+        let error = check_wal_recovery_source_contract(&literal_db)
+            .expect_err("string-literal Database::new must not satisfy the WAL census");
+        assert!(
+            error.contains("every production open"),
+            "error must name the single-opener invariant: {error}"
+        );
+
+        let no_quarantine_dispatch = valid.replace(
+            "RecoveryArmId::QuarantineReopen",
+            "RecoveryArmId::VerifiedOpen",
+        );
+        assert_ne!(no_quarantine_dispatch, valid);
+        let literal_arm = format!(
+            "{no_quarantine_dispatch}\nconst FAKE_ARM: &str = \"RecoveryArmId::QuarantineReopen RecoveryArmId::QuarantineReopen\";\n"
+        );
+        let error = check_wal_recovery_source_contract(&literal_arm)
+            .expect_err("string-literal arm dispatch must not satisfy the WAL census");
+        assert!(
+            error.contains("quarantine-reopen"),
+            "error must name the arm: {error}"
+        );
+
+        for needle in WAL_RECOVERY_NEEDLES {
+            let stripped = valid.replacen(needle, "removed_needle", 1);
+            assert_ne!(stripped, valid, "fixture must contain needle {needle}");
+            let literal_only = format!("{stripped}\nconst FAKE_NEEDLE: &str = r#\"{needle}\"#;\n");
+            let error = check_wal_recovery_source_contract(&literal_only).expect_err(&format!(
+                "string-literal-only needle {needle} must not satisfy the WAL census"
+            ));
+            assert!(
+                error.contains(needle),
+                "error must name the missing needle {needle}: {error}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -52842,20 +53453,20 @@ eurostrata\src\daemon.rs",
     /// Comment-stripped, production-only source census for the recovery-arm
     /// funnel (the table rows and runtime opener probes are checked separately).
     fn check_wal_recovery_source_contract(production: &str) -> Result<(), String> {
+        let tokens = guard_tokens(production);
         // 1. Every production open goes through the table's shared opener.
-        let opener_at = production
-            .find("fn open_in_mode(")
+        let opener_at = guard_find_sequence(&tokens, "fn open_in_mode(")
             .ok_or_else(|| "the shared opener is defined".to_string())?;
-        let open_sites: Vec<usize> = production
-            .match_indices("Database::new")
-            .map(|(i, _)| i)
-            .collect();
-        if open_sites.len() != 1 {
+        let open_count = guard_count_sequence(&tokens, "Database::new");
+        if open_count != 1 {
             return Err(format!(
-                "every production open must go through the arm table's shared opener, found {open_sites:?}"
+                "every production open must go through the arm table's shared opener, found {open_count} occurrence(s)"
             ));
         }
-        if open_sites[0] <= opener_at {
+        let open_at = guard_find_sequence(&tokens, "Database::new").ok_or_else(|| {
+            "every production open must go through the arm table's shared opener".to_string()
+        })?;
+        if open_at <= opener_at {
             return Err(
                 "the only production Database::new must live in the shared opener".to_string(),
             );
@@ -52864,7 +53475,7 @@ eurostrata\src\daemon.rs",
         // 2. Every arm is dispatched in the funnel, not merely listed.
         for arm in RECOVERY_ARMS.iter() {
             let path = format!("RecoveryArmId::{:?}", arm.id);
-            if production.matches(path.as_str()).count() < 2 {
+            if guard_count_sequence(&tokens, &path) < 2 {
                 return Err(format!(
                     "the arm {} must be dispatched in the funnel, not only listed in the table",
                     arm.name
@@ -52872,15 +53483,16 @@ eurostrata\src\daemon.rs",
             }
         }
 
-        // 5. The funnel's behaviour, read from code and not from a comment.
+        // 5. The funnel's behaviour, read from tokenized code and not from a
+        // comment or an unrelated string literal.
         for needle in WAL_RECOVERY_NEEDLES {
-            if !production.contains(needle) {
+            if !guard_tokens_contain(&tokens, needle) {
                 return Err(format!(
-                    "the funnel must contain {needle} in code, not in a comment"
+                    "the funnel must contain {needle} in code, not in a comment or string literal"
                 ));
             }
         }
-        if production.contains("SideSet::BOTH") {
+        if guard_count_sequence(&tokens, "SideSet::BOTH") > 0 {
             return Err("no arm may mark both sides consumed (#207)".to_string());
         }
         Ok(())
@@ -52897,7 +53509,18 @@ eurostrata\src\daemon.rs",
             ));
         }
         for needle in WAL_RECOVERY_NEEDLES {
-            src.push_str(&format!("let _ = {needle};\n"));
+            match *needle {
+                "enableChecksums" => {
+                    src.push_str("let _ = err_msg.contains(\"enableChecksums\");\n")
+                }
+                "CHECKPOINT;" => {
+                    src.push_str("let _ = conn.query(\"CHECKPOINT;\");\n");
+                }
+                "force_checkpoint_on_close=false" => {
+                    src.push_str("let _ = conn.query(\"CALL force_checkpoint_on_close=false\");\n")
+                }
+                _ => src.push_str(&format!("let _ = {needle};\n")),
+            }
         }
         src
     }

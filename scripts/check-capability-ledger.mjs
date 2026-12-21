@@ -369,15 +369,196 @@ function collectRsFiles(dir, ctx, errors, out = []) {
   return out
 }
 
-function rustFnPattern(symbol) {
-  return new RegExp(
-    `(^|\\n)\\s*(pub(\\([^)]*\\))?\\s+)?(async\\s+)?fn\\s+${escapeRegExp(symbol)}\\s*[(<]`,
-    'm'
+function isIdentStartCode(code) {
+  return (
+    (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95
   )
 }
 
+function isIdentContinueCode(code) {
+  return isIdentStartCode(code) || (code >= 48 && code <= 57)
+}
+
+function rustRawStringEnd(text, start) {
+  let i = start
+  if (text[i] === 'b' || text[i] === 'c') {
+    if (text[i + 1] !== 'r') return -1
+    i += 1
+  }
+  if (text[i] !== 'r') return -1
+  i += 1
+  let hashes = 0
+  while (text[i] === '#') {
+    hashes += 1
+    i += 1
+  }
+  if (text[i] !== '"') return -1
+  i += 1
+  while (i < text.length) {
+    if (text[i] === '"') {
+      let j = i + 1
+      let seen = 0
+      while (seen < hashes && text[j] === '#') {
+        j += 1
+        seen += 1
+      }
+      if (seen === hashes) return j
+    }
+    i += 1
+  }
+  return text.length
+}
+
+function rustNormalStringEnd(text, quote) {
+  let i = quote + 1
+  while (i < text.length) {
+    if (text[i] === '\\') {
+      i += 2
+      continue
+    }
+    if (text[i] === '"') return i + 1
+    i += 1
+  }
+  return text.length
+}
+
+function rustCharLiteralEnd(text, quote) {
+  if (text[quote + 1] === '\\') {
+    const escape = quote + 2
+    if (text[escape] === 'u' && text[escape + 1] === '{') {
+      const close = text.indexOf('}', escape + 2)
+      if (close === -1) return -1
+      return text[close + 1] === "'" ? close + 2 : -1
+    }
+    if (text[escape] === 'x') {
+      return text[escape + 3] === "'" ? escape + 4 : -1
+    }
+    return text[escape + 1] === "'" ? escape + 2 : -1
+  }
+  const cp = text.codePointAt(quote + 1)
+  if (cp === undefined) return -1
+  const width = cp > 0xffff ? 2 : 1
+  return text[quote + 1 + width] === "'" ? quote + 2 + width : -1
+}
+
+function hasRustFnDeclaration(text, symbol) {
+  let n = text.length
+  let i = 0
+  let prev2 = null
+  let prev1 = null
+  let found = false
+  const pushToken = (kind, value) => {
+    if (
+      prev2 &&
+      prev2.kind === 'ident' &&
+      prev2.text === 'fn' &&
+      prev1 &&
+      prev1.kind === 'ident' &&
+      (prev1.text === symbol || prev1.text === `r#${symbol}`) &&
+      kind === 'punct' &&
+      (value === '(' || value === '<')
+    ) {
+      found = true
+      return
+    }
+    prev2 = prev1
+    prev1 = { kind, text: value }
+  }
+  while (i < n && !found) {
+    const ch = text[i]
+    if (/\s/.test(ch)) {
+      i += 1
+      continue
+    }
+    if (ch === '/' && text[i + 1] === '/') {
+      i += 2
+      while (i < n && text[i] !== '\n') i += 1
+      continue
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      let depth = 1
+      i += 2
+      while (i < n && depth > 0) {
+        if (text[i] === '/' && text[i + 1] === '*') {
+          depth += 1
+          i += 2
+        } else if (text[i] === '*' && text[i + 1] === '/') {
+          depth -= 1
+          i += 2
+        } else {
+          i += 1
+        }
+      }
+      continue
+    }
+    const rawEnd = rustRawStringEnd(text, i)
+    if (rawEnd !== -1) {
+      i = rawEnd
+      continue
+    }
+    if (ch === '"') {
+      i = rustNormalStringEnd(text, i)
+      continue
+    }
+    if ((ch === 'b' || ch === 'c') && text[i + 1] === '"') {
+      i = rustNormalStringEnd(text, i + 1)
+      continue
+    }
+    if (ch === "'") {
+      const charEnd = rustCharLiteralEnd(text, i)
+      if (charEnd !== -1) {
+        i = charEnd
+        continue
+      }
+      const nextCode = text.charCodeAt(i + 1)
+      if (isIdentStartCode(nextCode)) {
+        i += 1
+        while (isIdentContinueCode(text.charCodeAt(i))) i += 1
+        continue
+      }
+      pushToken('punct', "'")
+      i += 1
+      continue
+    }
+    if ((ch === 'b' || ch === 'c') && text[i + 1] === "'") {
+      const charEnd = rustCharLiteralEnd(text, i + 1)
+      if (charEnd !== -1) {
+        i = charEnd
+        continue
+      }
+    }
+    if (
+      ch === 'r' &&
+      text[i + 1] === '#' &&
+      isIdentStartCode(text.charCodeAt(i + 2))
+    ) {
+      let j = i + 3
+      while (isIdentContinueCode(text.charCodeAt(j))) j += 1
+      pushToken('ident', text.slice(i, j))
+      i = j
+      continue
+    }
+    const code = text.charCodeAt(i)
+    if (isIdentStartCode(code)) {
+      let j = i + 1
+      while (isIdentContinueCode(text.charCodeAt(j))) j += 1
+      pushToken('ident', text.slice(i, j))
+      i = j
+      continue
+    }
+    if (code >= 48 && code <= 57) {
+      let j = i + 1
+      while (j < n && /[0-9A-Za-z_.]/.test(text[j])) j += 1
+      i = j
+      continue
+    }
+    pushToken('punct', ch)
+    i += 1
+  }
+  return found
+}
+
 function hasRustFnSymbol(candidates, symbol, ctx, errors) {
-  const re = rustFnPattern(symbol)
   for (const abs of candidates) {
     const meta = lstatOrNull(abs)
     if (!meta.ok) {
@@ -409,7 +590,7 @@ function hasRustFnSymbol(candidates, symbol, ctx, errors) {
       )
       continue
     }
-    if (re.test(text)) return true
+    if (hasRustFnDeclaration(text, symbol)) return true
   }
   return false
 }

@@ -9,6 +9,7 @@ normalized token hash (allowing pure relocation and declared renames).
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -514,6 +515,8 @@ def _parse_items(
     declared_contexts: dict[tuple[str, ...], tuple[Token, ...]] | None = None,
 ) -> None:
     module_prefix = "::".join(module)
+    use_count = 0
+    extern_count = 0
     i = start
 
     def record(
@@ -652,8 +655,45 @@ def _parse_items(
             break
 
         kw = tokens[i].text
+        if kw == "{":
+            if not any(tok.text == "extern" for tok in head):
+                raise VerifierError(
+                    f"unsupported top-level item '{kw}' at {file_rel}:{tokens[i].line}"
+                )
+            extern_count += 1
+            close = match_delim(tokens, i)
+            item_tokens = list(prefix) + list(head)
+            _append_tokens(item_tokens, tokens, i, close)
+            record("extern", f"foreign#{extern_count}", item_tokens)
+            i = close
+            continue
+
         if kw == "use":
-            i = _skip_unknown(tokens, i, end)
+            start_i = i
+            end_i = None
+            j = i
+            while j < end:
+                text = tokens[j].text
+                if text in ("(", "[", "{"):
+                    j = match_delim(tokens, j)
+                elif text in (")", "]", "}"):
+                    raise VerifierError(
+                        f"unbalanced delimiter {text!r} at {file_rel}:{tokens[j].line}"
+                    )
+                elif text == ";":
+                    end_i = j + 1
+                    break
+                else:
+                    j += 1
+            if end_i is None:
+                raise VerifierError(
+                    f"malformed use declaration at {file_rel}:{tokens[start_i].line}"
+                )
+            use_count += 1
+            item_tokens = list(prefix) + list(head)
+            _append_tokens(item_tokens, tokens, start_i, end_i)
+            record("use", f"import#{use_count}", item_tokens)
+            i = end_i
             continue
 
         if kw == "fn":
@@ -919,10 +959,9 @@ def _parse_items(
             i = end_idx
             continue
 
-        before = i
-        i = _skip_unknown(tokens, i, end)
-        if i == before:
-            i += 1
+        raise VerifierError(
+            f"unsupported top-level item {kw!r} at {file_rel}:{tokens[i].line}"
+        )
 
 
 def module_path_for_file(root: Path, path: Path) -> list[str]:
@@ -1242,6 +1281,126 @@ def _leaf_name(key: str) -> str:
     return key.rsplit("::", 1)[-1]
 
 
+def _item_module(key: str) -> str:
+    after_kind = key.split(":", 1)[1] if ":" in key else key
+    if "::" in after_kind:
+        return after_kind.rsplit("::", 1)[0]
+    return ""
+
+
+def _ordered_tokens(items: list[dict]) -> list[dict]:
+    return [item for item in items if item["kind"] in ("use", "extern")]
+
+
+def _verify_ordered_items(
+    base_items: list[dict],
+    current_items: list[dict],
+    current_by_key: dict[str, dict],
+    valid_additions: dict[str, str],
+    valid_changes: dict[str, tuple[str, str]],
+    used_additions: set[str],
+    used_changes: set[str],
+    failures: list[str],
+) -> None:
+    effective_base: list[dict] = []
+    for item in base_items:
+        key = item["key"]
+        if key in valid_changes:
+            current_item = current_by_key[key]
+            effective_base.append({**item, "hash": current_item["hash"]})
+            used_changes.add(key)
+        else:
+            effective_base.append(item)
+    effective_current: list[dict] = []
+    for item in current_items:
+        key = item["key"]
+        if key in valid_additions:
+            used_additions.add(key)
+        else:
+            effective_current.append(item)
+
+    current_left = list(effective_current)
+    base_hashes = Counter(item["hash"] for item in effective_base)
+    unmatched_base: list[dict] = []
+    for base_item in effective_base:
+        match_idx = next(
+            (
+                idx
+                for idx, current_item in enumerate(current_left)
+                if current_item["hash"] == base_item["hash"]
+            ),
+            None,
+        )
+        if match_idx is None:
+            unmatched_base.append(base_item)
+        else:
+            current_left.pop(match_idx)
+
+    for base_item in unmatched_base:
+        key = base_item["key"]
+        same_key_idx = next(
+            (
+                idx
+                for idx, current_item in enumerate(current_left)
+                if current_item["key"] == key
+            ),
+            None,
+        )
+        if same_key_idx is not None:
+            current_item = current_left.pop(same_key_idx)
+            failures.append(
+                f"changed: {key} ({base_item['file']}:{base_item['line']} -> "
+                f"{current_item['file']}:{current_item['line']})"
+            )
+        else:
+            failures.append(
+                f"missing: {key} ({base_item['file']}:{base_item['line']})"
+            )
+    for current_item in current_left:
+        label = "duplicate" if base_hashes[current_item["hash"]] > 0 else "unexpected"
+        failures.append(
+            f"{label}: {current_item['key']} "
+            f"({current_item['file']}:{current_item['line']})"
+        )
+    if unmatched_base or current_left:
+        return
+
+    def groups(items: list[dict]) -> dict[tuple[str, str], list[str]]:
+        grouped: dict[tuple[str, str], list[dict]] = {}
+        for item in sorted(
+            items, key=lambda entry: (entry["file"], entry["line"], entry["key"])
+        ):
+            grouped.setdefault((item["kind"], _item_module(item["key"])), []).append(
+                item
+            )
+        return {
+            group_key: [entry["hash"] for entry in entries]
+            for group_key, entries in grouped.items()
+        }
+
+    base_groups = groups(effective_base)
+    current_groups = groups(effective_current)
+    for group_key in sorted(set(base_groups) | set(current_groups)):
+        base_seq = base_groups.get(group_key, [])
+        current_seq = current_groups.get(group_key, [])
+        common = Counter(base_seq) & Counter(current_seq)
+
+        def common_sequence(seq: list[str]) -> list[str]:
+            remaining = Counter(common)
+            filtered: list[str] = []
+            for digest in seq:
+                if remaining[digest] > 0:
+                    filtered.append(digest)
+                    remaining[digest] -= 1
+            return filtered
+
+        if common_sequence(base_seq) != common_sequence(current_seq):
+            kind, module = group_key
+            failures.append(
+                f"changed: {kind} order in {module} (items were reordered)"
+            )
+
+
 def verify_tree(
     base_items: list[dict],
     root_arg: str,
@@ -1300,14 +1459,32 @@ def verify_tree(
                 )
             else:
                 valid_changes[key] = (expected_base, expected_head)
-    remaining = dict(current_by_key)
-    claimed: set[str] = set()
+    ordered_kinds = {"use", "extern"}
     used_renames: set[str] = set()
     used_changes: set[str] = set()
+    used_additions: set[str] = set()
+    _verify_ordered_items(
+        [item for item in base_items if item["kind"] in ordered_kinds],
+        [item for item in current_items if item["kind"] in ordered_kinds],
+        current_by_key,
+        valid_additions,
+        valid_changes,
+        used_additions,
+        used_changes,
+        failures,
+    )
+    remaining = {
+        key: item
+        for key, item in current_by_key.items()
+        if item["kind"] not in ordered_kinds
+    }
+    claimed: set[str] = set()
     unmatched_base: list[dict] = []
 
     for base_key in sorted(base_by_key):
         base_item = base_by_key[base_key]
+        if base_item["kind"] in ordered_kinds:
+            continue
         if base_key in remaining:
             current_item = remaining.pop(base_key)
             claimed.add(base_key)
@@ -1384,7 +1561,6 @@ def verify_tree(
             else:
                 failures.append(f"unused move-map entry: {old}")
 
-    used_additions: set[str] = set()
     for key in sorted(remaining):
         item = remaining[key]
         if key in valid_additions:

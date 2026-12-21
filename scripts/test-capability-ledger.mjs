@@ -324,6 +324,108 @@ test('directory anchor recursively resolves deeply nested rust files and fails o
   assert.match(r.stderr, /missing_deep_entry/)
 })
 
+test('file anchor rejects line-comment, block-comment, and string-literal-only symbols', () => {
+  const cases = [
+    ['line comment', '// pub fn entry() -> String { write_it(); read_it() }\n'],
+    [
+      'block comment',
+      '/*\npub fn entry() -> String { write_it(); read_it() }\n*/\n'
+    ],
+    [
+      'string literal',
+      'const FAKE: &str = "\npub fn entry() -> String { write_it(); read_it() }\n";\n'
+    ],
+    [
+      'raw string literal',
+      'const FAKE: &str = r#"\npub fn entry() -> String { write_it(); read_it() }\n"#;\n'
+    ],
+    ['char literal', "const FAKE: char = 'f';\n"]
+  ]
+  for (const [label, fakeEntry] of cases) {
+    const repo = mkrepo()
+    writeFixtureRepo(repo)
+    fs.writeFileSync(
+      path.join(repo.dir, 'src/lib.rs'),
+      `${fakeEntry}pub fn write_it() {}\npub fn read_it() -> String { "ok".into() }\n`
+    )
+    const r = run(
+      ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+      repo.dir
+    )
+    assert.notEqual(r.status, 0, label)
+    assert.match(r.stderr, /entry/, label)
+    assert.match(r.stderr, /not found/, label)
+  }
+})
+
+test('file anchor accepts real declaration qualifiers and generics', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  fs.writeFileSync(
+    path.join(repo.dir, 'src/lib.rs'),
+    'pub(crate) async fn entry<T: Clone>() -> String { write_it(); read_it() }\npub fn write_it() {}\npub fn read_it() -> String { "ok".into() }\n'
+  )
+  const r = run(
+    ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+    repo.dir
+  )
+  assert.equal(r.status, 0, r.stderr + r.stdout)
+})
+
+test('module directory anchor rejects comment-only and string-only symbols', () => {
+  const cases = [
+    ['line comment', '// pub fn module_entry() {}\n'],
+    ['block comment', '/*\npub fn module_entry() {}\n*/\n'],
+    ['string literal', 'const FAKE: &str = "\npub fn module_entry() {}\n";\n'],
+    [
+      'raw string literal',
+      'const FAKE: &str = r#"\npub fn module_entry() {}\n"#;\n'
+    ]
+  ]
+  for (const [label, content] of cases) {
+    const repo = mkrepo()
+    writeFixtureRepo(repo)
+    fs.mkdirSync(path.join(repo.dir, 'src/module'), { recursive: true })
+    fs.writeFileSync(path.join(repo.dir, 'src/module/child.rs'), content)
+    const ledger = baseLedger()
+    ledger.capabilities[0].entrypoints[0] = {
+      kind: 'rust_fn',
+      file: 'src/module',
+      symbol: 'module_entry'
+    }
+    writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)
+    const r = run(
+      ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+      repo.dir
+    )
+    assert.notEqual(r.status, 0, label)
+    assert.match(r.stderr, /module_entry/, label)
+    assert.match(r.stderr, /not found/, label)
+  }
+})
+
+test('module directory anchor accepts a real qualified async generic declaration', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  fs.mkdirSync(path.join(repo.dir, 'src/module/nested'), { recursive: true })
+  fs.writeFileSync(
+    path.join(repo.dir, 'src/module/nested/child.rs'),
+    'pub(crate) async fn module_entry<T: Clone>() {}\n'
+  )
+  const ledger = baseLedger()
+  ledger.capabilities[0].entrypoints[0] = {
+    kind: 'rust_fn',
+    file: 'src/module',
+    symbol: 'module_entry'
+  }
+  writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)
+  const r = run(
+    ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+    repo.dir
+  )
+  assert.equal(r.status, 0, r.stderr + r.stdout)
+})
+
 test('symlinked anchor file is rejected', () => {
   const repo = mkrepo()
   writeFixtureRepo(repo)

@@ -588,20 +588,119 @@ fn find_item_semi_end(tokens: &[Tok], start: usize) -> Option<usize> {
     None
 }
 
-fn parse_cfg_test_item(tokens: &[Tok], attr_end: usize) -> Option<(usize, Option<String>)> {
+fn cfg_test_macro_invocation_end(tokens: &[Tok], start: usize) -> Result<Option<usize>, String> {
+    let mut j = start;
+    if tokens_is(tokens, j, ":") && tokens_is(tokens, j + 1, ":") {
+        j += 2;
+    }
+    match tokens.get(j) {
+        Some(tok) if tok.kind == TokKind::Ident => j += 1,
+        _ => return Ok(None),
+    }
+    while tokens_is(tokens, j, ":") && tokens_is(tokens, j + 1, ":") {
+        match tokens.get(j + 2) {
+            Some(tok) if tok.kind == TokKind::Ident => j += 3,
+            _ => return Ok(None),
+        }
+    }
+    if !tokens_is(tokens, j, "!") {
+        return Ok(None);
+    }
+    j += 1;
+    let (open, close) = match tokens.get(j) {
+        Some(tok) if tok.text == "{" => ("{", "}"),
+        Some(tok) if tok.text == "(" => ("(", ")"),
+        Some(tok) if tok.text == "[" => ("[", "]"),
+        _ => {
+            return Err(format!(
+                "malformed #[cfg(test)] macro invocation missing delimiter at token {j}"
+            ));
+        }
+    };
+    let mut end = matching_delim_end(tokens, j, open, close)
+        .ok_or_else(|| format!("unclosed #[cfg(test)] macro invocation starting at token {j}"))?;
+    if open == "{" {
+        if tokens_is(tokens, end, ";") {
+            end += 1;
+        }
+    } else {
+        if !tokens_is(tokens, end, ";") {
+            return Err(format!(
+                "malformed #[cfg(test)] macro invocation missing semicolon at token {end}"
+            ));
+        }
+        end += 1;
+    }
+    Ok(Some(end))
+}
+
+fn cfg_test_non_item_start(tokens: &[Tok], j: usize) -> bool {
+    let Some(tok) = tokens.get(j) else {
+        return false;
+    };
+    if tok.kind == TokKind::Ident {
+        if matches!(
+            tok.text.as_str(),
+            "if" | "else"
+                | "let"
+                | "match"
+                | "for"
+                | "while"
+                | "loop"
+                | "return"
+                | "break"
+                | "continue"
+                | "move"
+                | "in"
+                | "as"
+                | "where"
+                | "true"
+                | "false"
+                | "await"
+        ) {
+            return true;
+        }
+        return matches!(
+            tokens.get(j + 1),
+            Some(next)
+                if next.kind == TokKind::Punct
+                    && matches!(
+                        next.text.as_str(),
+                        "." | ":" | "(" | "=" | "," | ")" | ";" | "?" | "[" | "]"
+                    )
+        );
+    }
+    if tok.kind == TokKind::Punct {
+        return matches!(
+            tok.text.as_str(),
+            "&" | "(" | "[" | "{" | "*" | "!" | "-" | "|" | "?" | "," | "." | ":"
+        );
+    }
+    tok.kind == TokKind::Literal
+}
+
+fn parse_cfg_test_item(
+    tokens: &[Tok],
+    attr_end: usize,
+) -> Result<Option<(usize, Option<String>)>, String> {
     let mut j = attr_end;
     loop {
         if tokens_is(tokens, j, "#") && tokens_is(tokens, j + 1, "[") {
-            let (end, _) = parse_attribute(tokens, j)?;
+            let (end, _) = parse_attribute(tokens, j)
+                .ok_or_else(|| format!("malformed #[cfg(test)] attribute at token {j}"))?;
             j = end;
             continue;
         }
         break;
     }
+    if j >= tokens.len() {
+        return Err("malformed #[cfg(test)] item: unexpected end of input".to_string());
+    }
     while tokens_ident_is(tokens, j, "pub") {
         j += 1;
         if tokens_is(tokens, j, "(") {
-            j = matching_delim_end(tokens, j, "(", ")")?;
+            j = matching_delim_end(tokens, j, "(", ")")
+                .ok_or_else(|| "malformed #[cfg(test)] visibility".to_string())?;
         }
     }
     loop {
@@ -634,40 +733,96 @@ fn parse_cfg_test_item(tokens: &[Tok], attr_end: usize) -> Option<(usize, Option
         }
         break;
     }
-    if tokens_ident_is(tokens, j, "mod") {
-        j += 1;
-        let name = match tokens.get(j) {
-            Some(tok) if tok.kind == TokKind::Ident => tok.text.clone(),
-            _ => return None,
-        };
-        j += 1;
-        if tokens_is(tokens, j, ";") {
-            return Some((j + 1, Some(name)));
-        }
-        if tokens_is(tokens, j, "{") {
-            let end = matching_delim_end(tokens, j, "{", "}")?;
-            return Some((end, None));
-        }
-        return None;
+    if j >= tokens.len() {
+        return Err("malformed #[cfg(test)] item: unexpected end of input".to_string());
+    }
+    if tokens_is(tokens, j, "{") {
+        let end = matching_delim_end(tokens, j, "{", "}")
+            .ok_or_else(|| "unclosed #[cfg(test)] block item".to_string())?;
+        return Ok(Some((end, None)));
     }
     let keyword = match tokens.get(j) {
         Some(tok) if tok.kind == TokKind::Ident => tok.text.as_str(),
-        _ => return None,
+        _ => {
+            if cfg_test_non_item_start(tokens, j) {
+                return Ok(None);
+            }
+            return Err(format!(
+                "unsupported #[cfg(test)] item at token {j}: {}",
+                tokens[j].text
+            ));
+        }
     };
+    if matches!(
+        keyword,
+        "if" | "else"
+            | "let"
+            | "match"
+            | "for"
+            | "while"
+            | "loop"
+            | "return"
+            | "break"
+            | "continue"
+            | "move"
+            | "in"
+            | "as"
+            | "where"
+            | "true"
+            | "false"
+            | "await"
+    ) {
+        return Ok(None);
+    }
+    if keyword == "mod" {
+        j += 1;
+        let name = match tokens.get(j) {
+            Some(tok) if tok.kind == TokKind::Ident => tok.text.clone(),
+            _ => {
+                return Err(format!("malformed #[cfg(test)] mod item at token {j}"));
+            }
+        };
+        j += 1;
+        if tokens_is(tokens, j, ";") {
+            return Ok(Some((j + 1, Some(name))));
+        }
+        if tokens_is(tokens, j, "{") {
+            let end = matching_delim_end(tokens, j, "{", "}")
+                .ok_or_else(|| "unclosed #[cfg(test)] mod item".to_string())?;
+            return Ok(Some((end, None)));
+        }
+        return Err(format!("malformed #[cfg(test)] mod item at token {j}"));
+    }
     match keyword {
         "impl" | "fn" | "struct" | "enum" | "union" | "trait" | "macro_rules" => {
-            let end = find_item_block_or_semi_end(tokens, j + 1)?;
-            Some((end, None))
+            let end = find_item_block_or_semi_end(tokens, j + 1)
+                .ok_or_else(|| format!("malformed #[cfg(test)] {keyword} item at token {j}"))?;
+            return Ok(Some((end, None)));
         }
         "const" | "static" | "type" | "use" | "extern" => {
-            let end = find_item_semi_end(tokens, j + 1)?;
-            Some((end, None))
+            let end = find_item_semi_end(tokens, j + 1)
+                .ok_or_else(|| format!("malformed #[cfg(test)] {keyword} item at token {j}"))?;
+            return Ok(Some((end, None)));
         }
-        _ => None,
+        "macro" => {
+            return Err(format!(
+                "unsupported #[cfg(test)] item 'macro' at token {j}"
+            ));
+        }
+        _ => {}
     }
+    if let Some(end) = cfg_test_macro_invocation_end(tokens, j)? {
+        return Ok(Some((end, None)));
+    }
+    if cfg_test_non_item_start(tokens, j) {
+        return Ok(None);
+    }
+    Err(format!(
+        "unsupported #[cfg(test)] item at token {j}: {keyword}"
+    ))
 }
 
-fn strip_cfg_test_modules(tokens: &[Tok]) -> (Vec<Tok>, Vec<String>) {
+fn strip_cfg_test_modules(tokens: &[Tok]) -> Result<(Vec<Tok>, Vec<String>), String> {
     let mut out = Vec::new();
     let mut external = Vec::new();
     let mut i = 0usize;
@@ -675,7 +830,7 @@ fn strip_cfg_test_modules(tokens: &[Tok]) -> (Vec<Tok>, Vec<String>) {
         if tokens_is(tokens, i, "#") && tokens_is(tokens, i + 1, "[") {
             if let Some((attr_end, is_cfg_test)) = parse_attribute(tokens, i) {
                 if is_cfg_test {
-                    if let Some((end, external_module)) = parse_cfg_test_item(tokens, attr_end) {
+                    if let Some((end, external_module)) = parse_cfg_test_item(tokens, attr_end)? {
                         if let Some(name) = external_module {
                             external.push(name);
                         }
@@ -688,7 +843,7 @@ fn strip_cfg_test_modules(tokens: &[Tok]) -> (Vec<Tok>, Vec<String>) {
         out.push(tokens[i].clone());
         i += 1;
     }
-    (out, external)
+    Ok((out, external))
 }
 
 fn is_nested_test_module_path(rel: &str) -> bool {
@@ -719,7 +874,8 @@ fn production_tokens_from_modules(
             continue;
         }
         let tokens = lex_rust(src);
-        let (code, external) = strip_cfg_test_modules(&tokens);
+        let (code, external) =
+            strip_cfg_test_modules(&tokens).map_err(|error| format!("{rel}: {error}"))?;
         let base = module_child_base(rel);
         for name in external {
             excluded.push(format!("{base}{name}.rs"));
@@ -793,7 +949,7 @@ fn check_raw_distance_semantic_contract(
     // The trait surface the lane implements, read from production tokens so
     // comments, doc comments, and string literals cannot satisfy it.
     let trait_tokens = lex_rust(traits);
-    let (trait_code, _) = strip_cfg_test_modules(&trait_tokens);
+    let (trait_code, _) = strip_cfg_test_modules(&trait_tokens)?;
     for name in [
         "nearest_by_raw_distance",
         "find_active_exact_content",
@@ -916,8 +1072,15 @@ fn cfg_test_item_stripper_removes_all_item_kinds() {
         #[cfg(test)] type GoneType = usize;\n\
         #[cfg(test)] trait GoneTrait { fn gone_trait_fn(); }\n\
         #[cfg(test)] use std::fmt::Debug as GoneUse;\n\
-        #[cfg(test)] mod gone_module;\n";
-    let (code, external) = strip_cfg_test_modules(&lex_rust(source));
+        #[cfg(test)] mod gone_module;\n\
+        #[cfg(test)] tokio::task_local! { static GONE_MACRO: i32; }\n\
+        #[cfg(test)] thread_local! { static GONE_THREAD: i32 = const { 0 }; }\n\
+        #[cfg(test)] path::to::item_mac! { fn gone_macro_fn() {} }\n\
+        #[cfg(test)] paren_mac!(GONE_PAREN);\n\
+        #[cfg(test)] bracket_mac![GONE_BRACKET];\n\
+        #[cfg(test)] spaced :: path :: mac ! { fn gone_spaced_fn() {} }\n";
+    let (code, external) =
+        strip_cfg_test_modules(&lex_rust(source)).expect("fixture cfg items must parse");
     let text = code
         .iter()
         .map(|tok| tok.text.as_str())
@@ -939,6 +1102,12 @@ fn cfg_test_item_stripper_removes_all_item_kinds() {
         "GoneTrait",
         "gone_trait_fn",
         "GoneUse",
+        "GONE_MACRO",
+        "GONE_THREAD",
+        "gone_macro_fn",
+        "GONE_PAREN",
+        "GONE_BRACKET",
+        "gone_spaced_fn",
     ] {
         assert!(
             !text.contains(removed),
@@ -946,6 +1115,35 @@ fn cfg_test_item_stripper_removes_all_item_kinds() {
         );
     }
     assert_eq!(external, vec!["gone_module".to_string()]);
+}
+
+#[test]
+fn unparseable_cfg_test_items_fail_closed() {
+    for (label, source) in [
+        (
+            "unclosed item macro",
+            "pub fn keep() {}\n#[cfg(test)]\ntokio::task_local! {\n    static X: i32;\n",
+        ),
+        (
+            "macro missing delimiter",
+            "pub fn keep() {}\n#[cfg(test)]\ntokio::task_local!\n",
+        ),
+        (
+            "malformed fn item",
+            "pub fn keep() {}\n#[cfg(test)]\nfn broken(\n",
+        ),
+        (
+            "unknown item-like syntax",
+            "pub fn keep() {}\n#[cfg(test)]\nunsupported_junk item;\n",
+        ),
+    ] {
+        let error = production_tokens_from_modules(&[("ladybug.rs", source)])
+            .expect_err(&format!("{label} must fail closed"));
+        assert!(
+            error.to_ascii_lowercase().contains("cfg(test)"),
+            "{label}: error must name the cfg(test) parse failure: {error}"
+        );
+    }
 }
 
 #[test]
@@ -999,6 +1197,14 @@ fn comment_only_or_test_only_lane_does_not_satisfy_contract() {
             (
                 "cfg(test) module",
                 format!("#[cfg(test)] mod tests {{ const FAKE: &str = r#\"{needle}\"#; }}"),
+            ),
+            (
+                "cfg(test) macro invocation",
+                format!("#[cfg(test)] tokio::task_local! {{ static FAKE: () = r#\"{needle}\"#; }}"),
+            ),
+            (
+                "path-qualified cfg(test) macro invocation",
+                format!("#[cfg(test)] std::thread_local! {{ static FAKE: () = r#\"{needle}\"#; }}"),
             ),
         ];
         for (label, extra) in fixtures {
@@ -1097,6 +1303,10 @@ fn trait_contract_each_name_is_production_only() {
                 "cfg(test) module",
                 format!("#[cfg(test)] mod tests {{ const {name}: usize = 1; }}"),
             ),
+            (
+                "cfg(test) macro invocation",
+                format!("#[cfg(test)] tokio::task_local! {{ static FAKE: () = {name}; }}"),
+            ),
         ];
         for (label, extra) in fixtures {
             let fixture = format!("{production}\n{extra}\n");
@@ -1134,6 +1344,7 @@ fn comment_mentioning_forbidden_like_is_not_degradation() {
         "// comment mentioning m.content LIKE".to_string(),
         "#[cfg(test)] const LIKE: &str = \"AND m.content LIKE '{}'\";".to_string(),
         "#[cfg(test)] mod tests { const LIKE: &str = \"AND m.content LIKE '{}'\"; }".to_string(),
+        "#[cfg(test)] thread_local! { static LIKE: () = \"AND m.content LIKE '{}'\"; }".to_string(),
     ];
     for extra in non_production_like {
         let fixture = format!("{}\n{extra}\n", valid_lane_source());
