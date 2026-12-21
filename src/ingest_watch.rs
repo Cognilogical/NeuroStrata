@@ -2675,8 +2675,9 @@ mod tests {
     #[test]
     fn folded_dropped_root_is_marked_dirty_and_armed() {
         let dir = tempfile::tempdir().unwrap();
-        let service = service_for(&dir, dir.path().to_path_buf());
-        let root = dir.path().join("src");
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let service = service_for(&dir, base.clone());
+        let root = base.join("src");
         service.register("NeuroStrata", &root).unwrap();
         assert!(!service.status(None).roots[0].dirty);
 
@@ -4286,6 +4287,7 @@ mod tests {
     #[tokio::test]
     async fn notify_event_source_real_watcher_reports_events() {
         let dir = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
 
         // Every operation gets a distinct path, and all but the Create target
         // exist BEFORE the watcher starts. The source coalesces by path while an
@@ -4294,16 +4296,16 @@ mod tests {
         // leaves their queue keys free for the operation under test. Events for
         // other paths are discarded by correlation — no quiet-interval "settle"
         // is treated as proof that a late delivery cannot arrive (review #389).
-        let modified = dir.path().join("modified.txt");
-        let removed = dir.path().join("removed.txt");
-        let old = dir.path().join("old.txt");
-        let new = dir.path().join("new.txt");
+        let modified = base.join("modified.txt");
+        let removed = base.join("removed.txt");
+        let old = base.join("old.txt");
+        let new = base.join("new.txt");
         std::fs::write(&modified, b"first").unwrap();
         std::fs::write(&removed, b"gone soon").unwrap();
         std::fs::write(&old, b"old").unwrap();
 
         let source = NotifyEventSource::new().expect("notify watcher available");
-        source.watch_root(dir.path()).expect("watch temp dir");
+        source.watch_root(&base).expect("watch temp dir");
 
         // Wait for an event whose kind AND path match this operation. A late
         // delivery from an earlier operation has a different path and is
@@ -4335,7 +4337,7 @@ mod tests {
         }
 
         // Create.
-        let created = dir.path().join("created.txt");
+        let created = base.join("created.txt");
         std::fs::write(&created, b"hello").unwrap();
         let ev = recv_for(&source, &[WatchEventKind::Create], &created).await;
         assert_eq!(ev.kind, WatchEventKind::Create);
