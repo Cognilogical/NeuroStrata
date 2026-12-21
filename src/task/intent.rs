@@ -10,6 +10,9 @@ use serde::Serialize;
 pub struct TaskIntentSignal {
     pub marker: &'static str,
     pub excerpt: String,
+    /// Byte span of the matched excerpt in the scanned text.
+    pub start: usize,
+    pub end: usize,
 }
 
 /// Closed table of high-signal task phrases (lowercase). Order is the
@@ -104,9 +107,12 @@ pub fn detect_task_intents(text: &str) -> Vec<TaskIntentSignal> {
         }
 
         seen.insert(canonical);
+        let (excerpt, end) = excerpt_at(text, idx);
         out.push(TaskIntentSignal {
             marker: canonical,
-            excerpt: excerpt_at(text, idx),
+            excerpt,
+            start: idx,
+            end,
         });
     }
     // stable order = MARKERS order (already iterated in order)
@@ -114,14 +120,15 @@ pub fn detect_task_intents(text: &str) -> Vec<TaskIntentSignal> {
 }
 
 /// From the marker at `idx` to the end of its line, capped at 160 chars.
-fn excerpt_at(text: &str, idx: usize) -> String {
+fn excerpt_at(text: &str, idx: usize) -> (String, usize) {
     let rest = &text[idx..];
     let end = rest.find('\n').unwrap_or(rest.len()).min(160);
     let mut excerpt: String = safe_prefix(rest, end).trim_end().to_string();
     if excerpt.chars().count() > 160 {
         excerpt = excerpt.chars().take(160).collect();
     }
-    excerpt
+    let end = idx + excerpt.len();
+    (excerpt, end)
 }
 
 /// Phrases that record an owner's decision (lowercase). Order is the
@@ -368,9 +375,12 @@ pub fn detect_ruling_signals(text: &str) -> Vec<TaskIntentSignal> {
             if negated {
                 continue;
             }
+            let (excerpt, end) = excerpt_at(text, idx);
             out.push(TaskIntentSignal {
                 marker,
-                excerpt: excerpt_at(text, idx),
+                excerpt,
+                start: idx,
+                end,
             });
             break;
         }
