@@ -142,12 +142,24 @@ Commit the verifier and its tests on `refactor/issue-858-ladybug-split`.
 - [ ] **Step 2: Run a small independent review and verification panel over the M0 diff (Mistral plus OpenCode free models or fresh independent reviewers); record findings and resolve blockers.**
 - [ ] **Step 3: Record review and test evidence on #873/#874/#875; update milestone M0 when accepted.**
 
-### Task 7: M0 panel hardening and re-verification (TDD)
+### Task 7: Verifier extraction equivalence, scanner accuracy, and M0 delta gate (TDD)
 
 **Files:**
 
 - Modify: `scripts/verify-store-split.py`
 - Modify: `scripts/test_verify_store_split.py`
+- Create: `docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json`
+- Modify: `docs/superpowers/plans/2026-12-20-ladybug-eval-contract.json` and baseline if required for the delta contract.
+
+- [ ] **Step 1: Add failing fixtures for inline-module extraction (`#[cfg(test)] mod name { ... }` vs `#[cfg(test)] mod name;` + child file), const-generic body mutation (`fn f<const N: usize>() -> Foo<{N}> { ... }`), and M0 guard-delta approval.** Also cover module-attribute/cfg removal and real-body mutation cases.
+- [ ] **Step 2: Run Python tests and verify RED.**
+- [ ] **Step 3: Implement explicit module metadata equivalence, const-generic-aware body boundaries, and an explicit exact-hash M0 guard-delta approval mode; register the M0 guard instance delta and state the first-production-slice baseline policy (fresh manifest from merged M0 head).**
+- [ ] **Step 4: Run fixture tests GREEN, verify clean-base + approved M0 delta passes at M0 HEAD and an unrelated change fails; commit only allowed files.**
+
+### Task 8: Source-guard comment/test isolation and capability symlink hardening (TDD)
+
+**Files:**
+
 - Modify: `tests/raw_distance_contract.rs`
 - Modify: `tests/recall_exact_identifier.rs`
 - Modify: `tests/vocabulary/v8_decision_test.rs`
@@ -155,8 +167,14 @@ Commit the verifier and its tests on `refactor/issue-858-ladybug-split`.
 - Modify: `scripts/check-capability-ledger.mjs`
 - Modify: `scripts/test-capability-ledger.mjs`
 
-- [ ] **Step 1: Add failing fixtures for inline-module extraction (`#[cfg(test)] mod name { ... }` vs external `mod name;` + child file), const-generic function body mutation, comment-only/test-only source-guard false positives, symlink fail-closed handling, and capability `.rs.rs` fallback.**
-- [ ] **Step 2: Run focused Python/Node/Rust tests and verify RED.**
-- [ ] **Step 3: Implement explicit inline/external module metadata equivalence, const-generic-aware body boundaries, token/comment-aware production-only source guards, fail-closed symlink/IO handling, and extensionless-only capability sibling fallback.**
-- [ ] **Step 4: Run all focused tests GREEN and record mutation evidence; commit only the allowed files.**
-- [ ] **Step 5: Re-run a small independent verification panel over the fixes and record the verdict before milestone acceptance.**
+- [ ] **Step 1: Add failing negative controls proving comments or test modules cannot satisfy positive source contracts, symlinked module paths fail closed, and capability anchors never resolve `.rs.rs`; include moved-module positive fixtures.**
+- [ ] **Step 2: Run focused Node/Rust tests and verify RED.**
+- [ ] **Step 3: Use token/comment-aware production-only scanning for source guards, fail closed on symlinks and metadata errors (missing optional child dir allowed only when absent), and restrict capability sibling fallback to extensionless module-directory anchors with lstat symlink rejection.**
+- [ ] **Step 4: Run focused tests GREEN and record mutation proofs; commit only allowed files.**
+
+### Task 9: M0 re-verification panel and checkpoint
+
+- [ ] **Step 1: Run `git diff --check`, all M0 script tests, focused Rust source-guard tests, Node ledger tests, and applicable repository checks.**
+- [ ] **Step 2: Reorder unpushed M0 commits so the committed spec/plan comes before implementation commits and record owner-authorized direct Cargo evidence context.**
+- [ ] **Step 3: Run a small independent re-verification panel over the M0 diff, resolve any open blockers, and record evidence on #873/#874/#875.**
+- [ ] **Step 4: Update milestone M0 and prepare consolidated PRs per logical sub-issue group.**
