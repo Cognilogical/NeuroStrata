@@ -85,9 +85,16 @@ pub mod store {
     }
 
     /// Stand-in for `src/store/ontology_catalog.rs`'s metadata contract.
+    ///
     /// `src/rdf/shacl.rs` is compiled here via `#[path]`, so this mirrors the
     /// accept/reject surface the ontology SHACL rule calls. The production
     /// parser remains authoritative.
+    ///
+    /// Error strings mirror production `OntologyCatalogError` `Display`
+    /// output (`"<code>: <message>"`) because the SHACL assertions pin exact
+    /// `ShaclViolation` values. A bare message here would drift from the
+    /// violation text production embeds in `why`, even when the accept/reject
+    /// decision is unchanged.
     pub mod ontology_catalog {
         use serde_json::Value;
 
@@ -95,44 +102,74 @@ pub mod store {
 
         pub struct OntologyMetadata;
 
+        fn err(code: &str, message: impl Into<String>) -> String {
+            format!("{code}: {}", message.into())
+        }
+
         impl OntologyMetadata {
             pub fn from_metadata(metadata: &Value) -> Result<Self, String> {
                 let Some(envelope) = metadata.get("ontology") else {
                     return Ok(Self);
                 };
                 let Some(envelope) = envelope.as_object() else {
-                    return Err("metadata.ontology must be an object".to_string());
+                    return Err(err(
+                        "INVALID_ONTOLOGY_METADATA",
+                        "metadata.ontology must be an object",
+                    ));
                 };
-                if let Some(format) = envelope.get("format") {
-                    let Some(format) = format.as_str() else {
-                        return Err("metadata.ontology.format must be a string".to_string());
+                if let Some(value) = envelope.get("format") {
+                    let Some(raw) = value.as_str() else {
+                        return Err(err(
+                            "INVALID_ONTOLOGY_FORMAT",
+                            "metadata.ontology.format must be a string",
+                        ));
                     };
-                    if !format.eq_ignore_ascii_case("turtle") && !format.eq_ignore_ascii_case("ttl")
-                    {
-                        return Err(format!("unsupported ontology format '{format}'"));
+                    if !raw.eq_ignore_ascii_case("turtle") && !raw.eq_ignore_ascii_case("ttl") {
+                        return Err(err(
+                            "INVALID_ONTOLOGY_FORMAT",
+                            format!("unsupported ontology format '{raw}'; supported: turtle, ttl"),
+                        ));
                     }
                 }
-                if let Some(role) = envelope.get("schema_role") {
-                    match role.as_str() {
-                        Some("ontology") | Some("shacl") => {}
-                        _ => return Err("schema_role must be ontology or shacl".to_string()),
+                if let Some(value) = envelope.get("schema_role") {
+                    let Some(raw) = value.as_str() else {
+                        return Err(err(
+                            "INVALID_ONTOLOGY_SCHEMA_ROLE",
+                            "metadata.ontology.schema_role must be a string",
+                        ));
+                    };
+                    match raw {
+                        "ontology" | "shacl" => {}
+                        other => {
+                            return Err(err(
+                                "INVALID_ONTOLOGY_SCHEMA_ROLE",
+                                format!(
+                                    "unsupported ontology schema_role '{other}'; supported: ontology, shacl"
+                                ),
+                            ))
+                        }
                     }
                 }
                 for key in ["ontology_iri", "version"] {
                     if envelope.get(key).is_some_and(|v| !v.is_string()) {
-                        return Err(format!("metadata.ontology.{key} must be a string"));
+                        return Err(err(
+                            "INVALID_ONTOLOGY_METADATA",
+                            format!("metadata.ontology.{key} must be a string"),
+                        ));
                     }
                 }
                 for key in ["imports", "applies_to"] {
                     if let Some(value) = envelope.get(key) {
                         let Some(items) = value.as_array() else {
-                            return Err(format!(
-                                "metadata.ontology.{key} must be an array of strings"
+                            return Err(err(
+                                "INVALID_ONTOLOGY_METADATA",
+                                format!("metadata.ontology.{key} must be an array of strings"),
                             ));
                         };
                         if items.iter().any(|item| !item.is_string()) {
-                            return Err(format!(
-                                "metadata.ontology.{key} must be an array of strings"
+                            return Err(err(
+                                "INVALID_ONTOLOGY_METADATA",
+                                format!("metadata.ontology.{key} must be an array of strings"),
                             ));
                         }
                     }
