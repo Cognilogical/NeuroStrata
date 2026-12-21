@@ -16262,11 +16262,15 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     try {
       const mod = await import('./dist/index.js')
       const start = { sessionStart: true }
-      await mod.workingSetInjection(ended, { changed: true }, start)
+      await mod.workingSetInjection(
+        ended,
+        await toolCycle(ended, 'later-0'),
+        start
+      )
       const later = { ...ended, sessionId: 'later-session' }
       const first = await mod.workingSetInjection(
         later,
-        { changed: true },
+        await toolCycle(later, 'later-1'),
         start
       )
       assert.match(first, /always claim first/)
@@ -16284,11 +16288,9 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     const { root, scope, path } = setup('ns-gr-change-')
     try {
       const mod = await import('./dist/index.js')
-      await mod.workingSetInjection(
-        scope,
-        { changed: true },
-        { sessionStart: true }
-      )
+      await mod.workingSetInjection(scope, await toolCycle(scope, 'change-0'), {
+        sessionStart: true
+      })
       const parent = JSON.parse(readFileSync(path, 'utf8'))
       parent.golden_rules = ['always claim first', 'never skip the gate']
       writeFileSync(path, JSON.stringify(parent, null, 2))
@@ -16311,7 +16313,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       const mod = await import('./dist/index.js')
       await mod.workingSetInjection(
         scope,
-        { changed: true },
+        await toolCycle(scope, 'sub-rule-0'),
         { sessionStart: true }
       )
       const parent = JSON.parse(readFileSync(path, 'utf8'))
@@ -16382,11 +16384,9 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     const { root, scope, path } = setup('ns-gr-race-')
     try {
       const mod = await import('./dist/index.js')
-      await mod.workingSetInjection(
-        scope,
-        { changed: true },
-        { sessionStart: true }
-      )
+      await mod.workingSetInjection(scope, await toolCycle(scope, 'race-0'), {
+        sessionStart: true
+      })
       const parent = JSON.parse(readFileSync(path, 'utf8'))
       parent.golden_rules = ['always claim first', 'never skip the gate']
       writeFileSync(path, JSON.stringify(parent, null, 2))
@@ -16481,11 +16481,9 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     const { root, scope, path } = setup('ns-gr-omitmark-')
     try {
       const mod = await import('./dist/index.js')
-      await mod.workingSetInjection(
-        scope,
-        { changed: true },
-        { sessionStart: true }
-      )
+      await mod.workingSetInjection(scope, await toolCycle(scope, 'omit-0'), {
+        sessionStart: true
+      })
       // A changed frame that does not change the rules: the next cycle must
       // omit the rules, and the lean text it hands over needs a mark of its
       // own -- the rules mark describes only the rules it leaves out.
@@ -16519,7 +16517,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       const mod = await import('./dist/index.js')
       await mod.workingSetInjection(
         scope,
-        { changed: true },
+        await toolCycle(scope, 'provenance-0'),
         { sessionStart: true }
       )
       const first = JSON.parse(readFileSync(path, 'utf8')).working_set
@@ -16642,8 +16640,84 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         after.golden_injected_fingerprint,
         before.golden_injected_fingerprint
       )
-      const main = await mod.workingSetInjection(scope, { changed: true })
+      const main = await mod.workingSetInjection(
+        scope,
+        await toolCycle(scope, 'substart-main')
+      )
       assert.match(main, /always claim first/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a frame at the byte cap is injected whole, never cut (P3-10)', async () => {
+    // The renderer fits every line to WORKING_SET_MAX_FRAME_BYTES, so the
+    // oversize fallback is unreachable from injection; what injection must
+    // pin is that the bounded frame arrives complete and is the marked one.
+    const roots = Array.from({ length: 200 }, (_, i) =>
+      wsNode(`file:cap-${i}.ts`, 'file', {
+        path: `cap-${i}.ts`,
+        summary: 's'.repeat(200)
+      })
+    )
+    const { root, scope, path } = setup('ns-gr-cap-inject-', roots)
+    try {
+      const mod = await import('./dist/index.js')
+      const cycle = await toolCycle(scope, 'cap-1')
+      assert.equal(cycle.changed, true)
+      assert.ok(Buffer.byteLength(cycle.frame) <= 4096)
+      const text = await mod.workingSetInjection(scope, cycle)
+      assert.equal(text, cycle.frame, 'the delivered frame is the cycle frame')
+      assert.ok(text.endsWith('[NeuroStrata End Active Context]\n'), text)
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(saved.golden_injected_fingerprint, cycle.goldenFingerprint)
+      assert.equal(saved.last_injected_fingerprint, cycle.fingerprint)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a preserved Stop and a prompt cycle still deliver an owed rule (P3-10)', async () => {
+    const { root, scope, path } = setup('ns-gr-owed-boundary-')
+    try {
+      const mod = await import('./dist/index.js')
+      await mod.workingSetInjection(scope, await toolCycle(scope, 'owed-0'), {
+        sessionStart: true
+      })
+      const rules = (list) => {
+        const parent = JSON.parse(readFileSync(path, 'utf8'))
+        parent.golden_rules = list
+        writeFileSync(path, JSON.stringify(parent, null, 2))
+      }
+      rules(['always claim first', 'never skip the gate'])
+      // A subagent takes the changed rule but cannot mark it sent.
+      const sub = await toolCycle(scope, 'owed-sub', true)
+      assert.equal(sub.changed, true)
+      assert.match(
+        await mod.workingSetInjection(scope, sub, { subagent: true }),
+        /never skip the gate/
+      )
+      // The prompt cycle re-renders and delivers the rule the subagent took.
+      const prompt = await runWorkingSetContextCycle(scope)
+      assert.equal(prompt.changed, true)
+      assert.match(
+        await mod.workingSetInjection(scope, prompt),
+        /never skip the gate/
+      )
+      // A later rule change followed by a discarded Stop frame: the marks are
+      // preserved, so the still-owed rule goes out on the next quiet call.
+      rules(['always claim first', 'never skip the gate', 'third rule'])
+      const stop = await runWorkingSetTurnBoundary(
+        scope,
+        'owed-stop',
+        'turn-stop',
+        true
+      )
+      assert.equal(stop.changed, false)
+      assert.match(
+        await mod.workingSetInjection(scope, { changed: false }),
+        /third rule/
+      )
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

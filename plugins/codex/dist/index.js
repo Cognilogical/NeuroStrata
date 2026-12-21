@@ -6338,12 +6338,11 @@ async function workingSetInjectionInner(scope, cycle, options) {
     if (!sessionStart && golden === state.golden_injected_fingerprint) {
         if (!rulesAlreadySent)
             warnSessionFile(`golden-mark-provenance:${active.projectRoot}:${active.sessionId}`, 'the Golden Rule mark in the session file has no valid provenance; it is not trusted and the rules will be sent again.');
-        else 
-        // A subagent's cycle can take the frame change that carried a new rule;
-        // the main agent still owes that rule, so an unchanged cycle sends it.
-        // A trusted mark means the rules are already in the conversation: an
-        // unchanged cycle has nothing to add.
-        if (!cycle.changed)
+        else if (!cycle.changed)
+            // A subagent's cycle can take the frame change that carried a new rule;
+            // the main agent still owes that rule, so an unchanged cycle sends it.
+            // A trusted mark means the rules are already in the conversation: an
+            // unchanged cycle has nothing to add.
             return '';
     }
     if (!sessionStart && golden === wsNoRulesFingerprint() && !cycle.changed)
