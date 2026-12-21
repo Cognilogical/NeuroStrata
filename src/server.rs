@@ -6931,8 +6931,15 @@ async fn handle_add_memory(
                                     Some(MatchedRow::Unnamed | MatchedRow::Unread) => String::new(),
                                     _ => format!(" {id}"),
                                 };
+                                let reuse_claim = if decision == DedupDecision::LinkedExisting
+                                    && report.missing_task_ids.is_empty()
+                                {
+                                    "Reused existing memory"
+                                } else {
+                                    "Found an exact copy of existing memory"
+                                };
                                 return format!(
-                                    "Reused existing memory{named}, but its durable sync record failed: {err}. Nothing new was stored; retry after the outbox is healthy."
+                                    "{reuse_claim}{named}, but its durable sync record failed: {err}. Nothing new was stored; retry after the outbox is healthy."
                                 );
                             }
                         }
