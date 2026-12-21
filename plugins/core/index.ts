@@ -8624,22 +8624,23 @@ const FAILED_GIVE_BACKS_MAX_BYTES = 64 * 1024
 const FAILED_GIVE_BACKS_MAX_ENTRIES = 4096
 /** The most keys the settled-pending queue keeps: one per live session,
  *  oldest evicted; the daemon's settle window releases its keys. Failed
- *  give-backs keep the same key bound, and an eviction opens a recovery
- *  window in which any session with no queued give-back sends a wildcard
- *  `forget_request: "*"` on its next touch, so an evicted session still
- *  forgets what it delivered instead of keeping memories suppressed. */
+ *  give-backs keep the same key bound: an eviction is remembered per key so
+ *  only that session sends a wildcard `forget_request: "*"` on its next
+ *  touch, and it still forgets what it delivered instead of keeping memories
+ *  suppressed. */
 const FAILED_GIVE_BACKS_MAX_KEYS = 1024
-/** How long an eviction opens wildcard recovery for sessions whose queue
- *  was evicted: matches the daemon's request retention (one hour). */
+/** How long an eviction record stays fresh: matches the daemon's request
+ *  retention (one hour). */
 const FAILED_GIVE_BACKS_RECOVERY_WINDOW_MS = 60 * 60 * 1000
 /** Recovery marker for a failed give-back queue that overflowed its per-key
  *  bound: the daemon forgets everything it recorded for that session. */
 const FORGET_ALL_MARKER = '*'
-/** When a key eviction opened wildcard recovery; `null` while none is open. */
-let giveBackOverflowAt: number | null = null
-/** Sessions that already sent their overflow wildcard, bounded like the
- *  failed queue so one recovery send does not repeat every touch. */
-const giveBackRecovered = new Map<string, number>()
+/** Keys whose failed give-back queue was evicted at the key bound, with the
+ *  eviction time: that key's next touch sends one wildcard, so the daemon
+ *  forgets what the evicted queue would have given back. Bounded like the
+ *  failed queue and expired lazily; a record is consumed by a successful
+ *  wildcard, so a later eviction of the same key recovers again. */
+const evictedGiveBackKeys = new Map<string, number>()
 
 function boundedSessionKey(session: TouchSession): string {
   // Bounded deterministic key (F0377/V15): never embed raw session strings.
@@ -8669,7 +8670,7 @@ function appendBounded(
   options: {
     collapseOnOverflow?: string
     evictKeys?: boolean
-    onKeyEvict?: () => void
+    onKeyEvict?: (key: string) => void
   } = {}
 ): void {
   const { collapseOnOverflow, evictKeys = true, onKeyEvict } = options
@@ -8722,46 +8723,44 @@ function appendBounded(
       const oldest = map.keys().next().value
       if (oldest === undefined) break
       map.delete(oldest)
-      onKeyEvict?.()
+      onKeyEvict?.(oldest)
     }
   }
 }
 
-/** Opens the wildcard-recovery window after a failed give-back key was
- *  evicted at the session-key bound. */
-function noteGiveBackOverflow(now: number = Date.now()): void {
-  giveBackOverflowAt = now
+/** Remembers that `key`'s failed give-back queue was evicted at the session
+ *  key bound, bounded by key count, so its next touch sends one wildcard. */
+function noteGiveBackEvicted(key: string, now: number = Date.now()): void {
+  evictedGiveBackKeys.delete(key)
+  evictedGiveBackKeys.set(key, now)
+  while (evictedGiveBackKeys.size > FAILED_GIVE_BACKS_MAX_KEYS) {
+    const oldest = evictedGiveBackKeys.keys().next().value
+    if (oldest === undefined) break
+    evictedGiveBackKeys.delete(oldest)
+  }
 }
 
-/** Whether `key` should send an overflow wildcard on this touch: the
- *  recovery window is open, the session has no queued give-back, and it has
- *  not already sent the recovery wildcard. Expires the window lazily. */
+/** Whether `key` should send an eviction wildcard on this touch: its queue
+ *  was evicted and the record is still fresh, expired lazily. A queued
+ *  give-back does not suppress it: the wildcard covers those requests too,
+ *  so a new failed request queued before the next touch is not lost. */
 function giveBackOverflowRecovery(
   key: string,
-  hasQueuedGiveBack: boolean,
   now: number = Date.now()
 ): boolean {
-  if (giveBackOverflowAt === null) return false
-  if (now - giveBackOverflowAt > FAILED_GIVE_BACKS_RECOVERY_WINDOW_MS) {
-    giveBackOverflowAt = null
-    giveBackRecovered.clear()
+  const evictedAt = evictedGiveBackKeys.get(key)
+  if (evictedAt === undefined) return false
+  if (now - evictedAt > FAILED_GIVE_BACKS_RECOVERY_WINDOW_MS) {
+    evictedGiveBackKeys.delete(key)
     return false
   }
-  return !hasQueuedGiveBack && !giveBackRecovered.has(key)
+  return true
 }
 
-/** Remembers that `key` sent its overflow wildcard, bounded by key count. */
-function rememberGiveBackRecovered(
-  key: string,
-  now: number = Date.now()
-): void {
-  giveBackRecovered.delete(key)
-  giveBackRecovered.set(key, now)
-  while (giveBackRecovered.size > FAILED_GIVE_BACKS_MAX_KEYS) {
-    const oldest = giveBackRecovered.keys().next().value
-    if (oldest === undefined) break
-    giveBackRecovered.delete(oldest)
-  }
+/** Consumes `key`'s eviction record once its wildcard was accepted, so the
+ *  recovery wildcard is sent once per eviction. */
+function forgetGiveBackEvicted(key: string): void {
+  evictedGiveBackKeys.delete(key)
 }
 
 /** Test handle for the bounded give-back bookkeeping (F0377/F0382). */
@@ -8774,12 +8773,11 @@ export const __giveBackTest = {
   maxEntries: FAILED_GIVE_BACKS_MAX_ENTRIES,
   maxKeys: FAILED_GIVE_BACKS_MAX_KEYS,
   forgetAllMarker: FORGET_ALL_MARKER,
-  noteOverflow: noteGiveBackOverflow,
-  overflowAt: (): number | null => giveBackOverflowAt,
-  recovered: (): Map<string, number> => giveBackRecovered,
-  resetOverflow: (): void => {
-    giveBackOverflowAt = null
-    giveBackRecovered.clear()
+  evicted: (): Map<string, number> => evictedGiveBackKeys,
+  noteEvicted: noteGiveBackEvicted,
+  recovery: giveBackOverflowRecovery,
+  resetEvicted: (): void => {
+    evictedGiveBackKeys.clear()
   },
   recoveryWindowMs: FAILED_GIVE_BACKS_RECOVERY_WINDOW_MS
 }
@@ -8800,11 +8798,11 @@ async function giveBackRequests(
       forget_request: requests
     })
     if (requests.includes(FORGET_ALL_MARKER))
-      rememberGiveBackRecovered(giveBackKey(namespace, session))
+      forgetGiveBackEvicted(giveBackKey(namespace, session))
   } catch {
     appendBounded(failedGiveBacks, giveBackKey(namespace, session), requests, {
       collapseOnOverflow: FORGET_ALL_MARKER,
-      onKeyEvict: noteGiveBackOverflow
+      onKeyEvict: noteGiveBackEvicted
     })
   }
 }
@@ -9219,6 +9217,11 @@ export interface FileRecall {
   /** The memories shown whole, as `id:valid_from`: the pair key the after
    *  handler consumes (F0372). Pointers are not delivered content. */
   memoryIds: string[]
+  /** A pointer (`not_shown`) was among the snippets: a path-level pair lets
+   *  the after handler skip its duplicate lookup. Error and not-looked-up
+   *  lines are snippets too, but they are not pointers: their lookup still
+   *  has to happen. */
+  hasPointer: boolean
   /** The file-touch call that recorded it as sent. */
   request?: string
 }
@@ -9287,7 +9290,7 @@ export async function prefetchMemoriesForFiles(
   const retryKey = giveBackKey(namespace, session)
   const queuedRetry = sessionId ? (failedGiveBacks.get(retryKey) ?? []) : []
   const overflowRecovery = Boolean(
-    sessionId && giveBackOverflowRecovery(retryKey, queuedRetry.length > 0)
+    sessionId && giveBackOverflowRecovery(retryKey)
   )
   const retry = overflowRecovery ? [FORGET_ALL_MARKER] : queuedRetry
   const settled = sessionId ? (settledPending.get(retryKey) ?? []) : []
@@ -9309,7 +9312,7 @@ export async function prefetchMemoriesForFiles(
     )
     if (retry.length > 0) {
       failedGiveBacks.delete(retryKey)
-      if (retry.includes(FORGET_ALL_MARKER)) rememberGiveBackRecovered(retryKey)
+      if (retry.includes(FORGET_ALL_MARKER)) forgetGiveBackEvicted(retryKey)
     }
     if (settled.length > 0) settledPending.delete(retryKey)
     // Adopt the daemon's epoch: the next touch compares against it, not
@@ -9392,6 +9395,7 @@ export async function prefetchMemoriesForFiles(
       })
     const parsed = parseRawFileRecallEntries(JSON.stringify(entry), path)
     const snippets = parsed.map((e) => e.snippet)
+    const hasPointer = parsed.some((e) => e.pointer === true)
     const memoryIds = parsed.flatMap((e) =>
       e.dedupKey && !e.pointer ? [e.dedupKey] : []
     )
@@ -9418,14 +9422,21 @@ export async function prefetchMemoriesForFiles(
       request: requestId,
       label: asString(entry.resolved_path) ?? path,
       snippets,
-      memoryIds
+      memoryIds,
+      hasPointer
     })
   }
   // What the daemon left out (files past its cap, pointers past the
   // budget), as one line of its own.
   const overflow = asString(body.overflow)
   if (overflow)
-    out.push({ path: '', label: '', snippets: [overflow], memoryIds: [] })
+    out.push({
+      path: '',
+      label: '',
+      snippets: [overflow],
+      memoryIds: [],
+      hasPointer: false
+    })
   return out
 }
 
@@ -11777,8 +11788,11 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       config.namespace,
       recalls.flatMap((r) => {
         if (!r.path) return []
+        // A pointer-only delivery pairs by path; an error or not-looked-up
+        // line is a snippet but not a pointer, so the after handler retries
+        // that lookup instead of trusting a failed one.
         if (r.memoryIds.length === 0)
-          return r.snippets.length > 0 ? [{ path: r.path }] : []
+          return r.hasPointer ? [{ path: r.path }] : []
         return r.memoryIds.map((memoryKey) => ({ memoryKey, path: r.path }))
       }),
       recallPairSession,

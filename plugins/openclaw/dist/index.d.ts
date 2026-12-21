@@ -979,11 +979,16 @@ declare function giveBackKey(namespace: string, session: TouchSession): string;
 declare function appendBounded(map: Map<string, string[]>, key: string, requests: string[], options?: {
     collapseOnOverflow?: string;
     evictKeys?: boolean;
-    onKeyEvict?: () => void;
+    onKeyEvict?: (key: string) => void;
 }): void;
-/** Opens the wildcard-recovery window after a failed give-back key was
- *  evicted at the session-key bound. */
-declare function noteGiveBackOverflow(now?: number): void;
+/** Remembers that `key`'s failed give-back queue was evicted at the session
+ *  key bound, bounded by key count, so its next touch sends one wildcard. */
+declare function noteGiveBackEvicted(key: string, now?: number): void;
+/** Whether `key` should send an eviction wildcard on this touch: its queue
+ *  was evicted and the record is still fresh, expired lazily. A queued
+ *  give-back does not suppress it: the wildcard covers those requests too,
+ *  so a new failed request queued before the next touch is not lost. */
+declare function giveBackOverflowRecovery(key: string, now?: number): boolean;
 /** Test handle for the bounded give-back bookkeeping (F0377/F0382). */
 export declare const __giveBackTest: {
     sessionKey: typeof boundedSessionKey;
@@ -994,10 +999,10 @@ export declare const __giveBackTest: {
     maxEntries: number;
     maxKeys: number;
     forgetAllMarker: string;
-    noteOverflow: typeof noteGiveBackOverflow;
-    overflowAt: () => number | null;
-    recovered: () => Map<string, number>;
-    resetOverflow: () => void;
+    evicted: () => Map<string, number>;
+    noteEvicted: typeof noteGiveBackEvicted;
+    recovery: typeof giveBackOverflowRecovery;
+    resetEvicted: () => void;
     recoveryWindowMs: number;
 };
 /** Key of one remembered memory: namespace, id and content revision. */
@@ -1037,6 +1042,11 @@ export interface FileRecall {
     /** The memories shown whole, as `id:valid_from`: the pair key the after
      *  handler consumes (F0372). Pointers are not delivered content. */
     memoryIds: string[];
+    /** A pointer (`not_shown`) was among the snippets: a path-level pair lets
+     *  the after handler skip its duplicate lookup. Error and not-looked-up
+     *  lines are snippets too, but they are not pointers: their lookup still
+     *  has to happen. */
+    hasPointer: boolean;
     /** The file-touch call that recorded it as sent. */
     request?: string;
 }

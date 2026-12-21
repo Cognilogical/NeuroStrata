@@ -6972,22 +6972,23 @@ const FAILED_GIVE_BACKS_MAX_BYTES = 64 * 1024;
 const FAILED_GIVE_BACKS_MAX_ENTRIES = 4096;
 /** The most keys the settled-pending queue keeps: one per live session,
  *  oldest evicted; the daemon's settle window releases its keys. Failed
- *  give-backs keep the same key bound, and an eviction opens a recovery
- *  window in which any session with no queued give-back sends a wildcard
- *  `forget_request: "*"` on its next touch, so an evicted session still
- *  forgets what it delivered instead of keeping memories suppressed. */
+ *  give-backs keep the same key bound: an eviction is remembered per key so
+ *  only that session sends a wildcard `forget_request: "*"` on its next
+ *  touch, and it still forgets what it delivered instead of keeping memories
+ *  suppressed. */
 const FAILED_GIVE_BACKS_MAX_KEYS = 1024;
-/** How long an eviction opens wildcard recovery for sessions whose queue
- *  was evicted: matches the daemon's request retention (one hour). */
+/** How long an eviction record stays fresh: matches the daemon's request
+ *  retention (one hour). */
 const FAILED_GIVE_BACKS_RECOVERY_WINDOW_MS = 60 * 60 * 1000;
 /** Recovery marker for a failed give-back queue that overflowed its per-key
  *  bound: the daemon forgets everything it recorded for that session. */
 const FORGET_ALL_MARKER = '*';
-/** When a key eviction opened wildcard recovery; `null` while none is open. */
-let giveBackOverflowAt = null;
-/** Sessions that already sent their overflow wildcard, bounded like the
- *  failed queue so one recovery send does not repeat every touch. */
-const giveBackRecovered = new Map();
+/** Keys whose failed give-back queue was evicted at the key bound, with the
+ *  eviction time: that key's next touch sends one wildcard, so the daemon
+ *  forgets what the evicted queue would have given back. Bounded like the
+ *  failed queue and expired lazily; a record is consumed by a successful
+ *  wildcard, so a later eviction of the same key recovers again. */
+const evictedGiveBackKeys = new Map();
 function boundedSessionKey(session) {
     // Bounded deterministic key (F0377/V15): never embed raw session strings.
     // SHA-256 of the tuple, truncated to 64 bits: collisions are far below the
@@ -7052,38 +7053,40 @@ function appendBounded(map, key, requests, options = {}) {
             if (oldest === undefined)
                 break;
             map.delete(oldest);
-            onKeyEvict?.();
+            onKeyEvict?.(oldest);
         }
     }
 }
-/** Opens the wildcard-recovery window after a failed give-back key was
- *  evicted at the session-key bound. */
-function noteGiveBackOverflow(now = Date.now()) {
-    giveBackOverflowAt = now;
-}
-/** Whether `key` should send an overflow wildcard on this touch: the
- *  recovery window is open, the session has no queued give-back, and it has
- *  not already sent the recovery wildcard. Expires the window lazily. */
-function giveBackOverflowRecovery(key, hasQueuedGiveBack, now = Date.now()) {
-    if (giveBackOverflowAt === null)
-        return false;
-    if (now - giveBackOverflowAt > FAILED_GIVE_BACKS_RECOVERY_WINDOW_MS) {
-        giveBackOverflowAt = null;
-        giveBackRecovered.clear();
-        return false;
-    }
-    return !hasQueuedGiveBack && !giveBackRecovered.has(key);
-}
-/** Remembers that `key` sent its overflow wildcard, bounded by key count. */
-function rememberGiveBackRecovered(key, now = Date.now()) {
-    giveBackRecovered.delete(key);
-    giveBackRecovered.set(key, now);
-    while (giveBackRecovered.size > FAILED_GIVE_BACKS_MAX_KEYS) {
-        const oldest = giveBackRecovered.keys().next().value;
+/** Remembers that `key`'s failed give-back queue was evicted at the session
+ *  key bound, bounded by key count, so its next touch sends one wildcard. */
+function noteGiveBackEvicted(key, now = Date.now()) {
+    evictedGiveBackKeys.delete(key);
+    evictedGiveBackKeys.set(key, now);
+    while (evictedGiveBackKeys.size > FAILED_GIVE_BACKS_MAX_KEYS) {
+        const oldest = evictedGiveBackKeys.keys().next().value;
         if (oldest === undefined)
             break;
-        giveBackRecovered.delete(oldest);
+        evictedGiveBackKeys.delete(oldest);
     }
+}
+/** Whether `key` should send an eviction wildcard on this touch: its queue
+ *  was evicted and the record is still fresh, expired lazily. A queued
+ *  give-back does not suppress it: the wildcard covers those requests too,
+ *  so a new failed request queued before the next touch is not lost. */
+function giveBackOverflowRecovery(key, now = Date.now()) {
+    const evictedAt = evictedGiveBackKeys.get(key);
+    if (evictedAt === undefined)
+        return false;
+    if (now - evictedAt > FAILED_GIVE_BACKS_RECOVERY_WINDOW_MS) {
+        evictedGiveBackKeys.delete(key);
+        return false;
+    }
+    return true;
+}
+/** Consumes `key`'s eviction record once its wildcard was accepted, so the
+ *  recovery wildcard is sent once per eviction. */
+function forgetGiveBackEvicted(key) {
+    evictedGiveBackKeys.delete(key);
 }
 /** Test handle for the bounded give-back bookkeeping (F0377/F0382). */
 export const __giveBackTest = {
@@ -7095,12 +7098,11 @@ export const __giveBackTest = {
     maxEntries: FAILED_GIVE_BACKS_MAX_ENTRIES,
     maxKeys: FAILED_GIVE_BACKS_MAX_KEYS,
     forgetAllMarker: FORGET_ALL_MARKER,
-    noteOverflow: noteGiveBackOverflow,
-    overflowAt: () => giveBackOverflowAt,
-    recovered: () => giveBackRecovered,
-    resetOverflow: () => {
-        giveBackOverflowAt = null;
-        giveBackRecovered.clear();
+    evicted: () => evictedGiveBackKeys,
+    noteEvicted: noteGiveBackEvicted,
+    recovery: giveBackOverflowRecovery,
+    resetEvicted: () => {
+        evictedGiveBackKeys.clear();
     },
     recoveryWindowMs: FAILED_GIVE_BACKS_RECOVERY_WINDOW_MS
 };
@@ -7117,12 +7119,12 @@ async function giveBackRequests(namespace, session, requests) {
             forget_request: requests
         });
         if (requests.includes(FORGET_ALL_MARKER))
-            rememberGiveBackRecovered(giveBackKey(namespace, session));
+            forgetGiveBackEvicted(giveBackKey(namespace, session));
     }
     catch {
         appendBounded(failedGiveBacks, giveBackKey(namespace, session), requests, {
             collapseOnOverflow: FORGET_ALL_MARKER,
-            onKeyEvict: noteGiveBackOverflow
+            onKeyEvict: noteGiveBackEvicted
         });
     }
 }
@@ -7510,7 +7512,7 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
     const requestId = randomUUID();
     const retryKey = giveBackKey(namespace, session);
     const queuedRetry = sessionId ? (failedGiveBacks.get(retryKey) ?? []) : [];
-    const overflowRecovery = Boolean(sessionId && giveBackOverflowRecovery(retryKey, queuedRetry.length > 0));
+    const overflowRecovery = Boolean(sessionId && giveBackOverflowRecovery(retryKey));
     const retry = overflowRecovery ? [FORGET_ALL_MARKER] : queuedRetry;
     const settled = sessionId ? (settledPending.get(retryKey) ?? []) : [];
     const pending = Boolean(sessionId && opts?.pending);
@@ -7528,7 +7530,7 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
         if (retry.length > 0) {
             failedGiveBacks.delete(retryKey);
             if (retry.includes(FORGET_ALL_MARKER))
-                rememberGiveBackRecovered(retryKey);
+                forgetGiveBackEvicted(retryKey);
         }
         if (settled.length > 0)
             settledPending.delete(retryKey);
@@ -7609,6 +7611,7 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
             });
         const parsed = parseRawFileRecallEntries(JSON.stringify(entry), path);
         const snippets = parsed.map((e) => e.snippet);
+        const hasPointer = parsed.some((e) => e.pointer === true);
         const memoryIds = parsed.flatMap((e) => e.dedupKey && !e.pointer ? [e.dedupKey] : []);
         // A lookup that failed or was skipped is named: it is not a file with
         // nothing found.
@@ -7629,14 +7632,21 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
             request: requestId,
             label: asString(entry.resolved_path) ?? path,
             snippets,
-            memoryIds
+            memoryIds,
+            hasPointer
         });
     }
     // What the daemon left out (files past its cap, pointers past the
     // budget), as one line of its own.
     const overflow = asString(body.overflow);
     if (overflow)
-        out.push({ path: '', label: '', snippets: [overflow], memoryIds: [] });
+        out.push({
+            path: '',
+            label: '',
+            snippets: [overflow],
+            memoryIds: [],
+            hasPointer: false
+        });
     return out;
 }
 /**
@@ -9583,8 +9593,11 @@ const executeBeforeHandler = async (input) => {
         recordBeforeHandled(config.namespace, recalls.flatMap((r) => {
             if (!r.path)
                 return [];
+            // A pointer-only delivery pairs by path; an error or not-looked-up
+            // line is a snippet but not a pointer, so the after handler retries
+            // that lookup instead of trusting a failed one.
             if (r.memoryIds.length === 0)
-                return r.snippets.length > 0 ? [{ path: r.path }] : [];
+                return r.hasPointer ? [{ path: r.path }] : [];
             return r.memoryIds.map((memoryKey) => ({ memoryKey, path: r.path }));
         }), recallPairSession, currentSessionEpoch(recallPairSession));
     };

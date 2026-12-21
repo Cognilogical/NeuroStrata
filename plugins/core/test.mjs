@@ -3300,9 +3300,9 @@ describe('file touch through context_plan', () => {
     }
   })
 
-  it('marks a session recovered only when a wildcard give-back succeeds', async () => {
+  it('keeps the eviction wildcard available after an ordinary retry', async () => {
     __giveBackTest.failed().clear()
-    __giveBackTest.resetOverflow()
+    __giveBackTest.resetEvicted()
     let up = false
     const { server, calls } = await scriptedDaemon((args) =>
       up ? { files: (args.files ?? []).map((path) => ({ path })) } : null
@@ -3325,23 +3325,35 @@ describe('file touch through context_plan', () => {
         'the ordinary failed give-back is retried'
       )
       assert.equal(
-        __giveBackTest.recovered().has(key),
+        __giveBackTest.evicted().has(key),
         false,
-        'an ordinary retry does not mark the session as wildcard-recovered'
+        'an ordinary retry records no eviction recovery'
       )
-      __giveBackTest.noteOverflow()
+      __giveBackTest.noteEvicted(key)
       await prefetchMemoriesForFiles('pref-ns', ['src/c.ts'], {
         sessionId: session.session_id
       })
       assert.deepEqual(
         calls.at(-1).forget_request,
         ['*'],
-        'an overflow still sends the wildcard to a session recovered only by an ordinary retry'
+        'an eviction still sends the wildcard to a session recovered only by an ordinary retry'
       )
-      assert.equal(__giveBackTest.recovered().has(key), true)
+      assert.equal(
+        __giveBackTest.evicted().has(key),
+        false,
+        'the successful wildcard consumes the eviction record'
+      )
+      await prefetchMemoriesForFiles('pref-ns', ['src/d.ts'], {
+        sessionId: session.session_id
+      })
+      assert.equal(
+        calls.at(-1).forget_request,
+        undefined,
+        'the eviction wildcard is sent once per eviction'
+      )
     } finally {
       __giveBackTest.failed().clear()
-      __giveBackTest.resetOverflow()
+      __giveBackTest.resetEvicted()
       server.close()
       resetModuleState()
     }
@@ -3384,23 +3396,24 @@ describe('file touch through context_plan', () => {
 
   it('sends a wildcard recovery once for a session evicted by the failed give-back key bound', async () => {
     __giveBackTest.failed().clear()
-    __giveBackTest.resetOverflow()
-    for (let i = 0; i <= __giveBackTest.maxKeys; i++) {
+    __giveBackTest.resetEvicted()
+    const session = { session_id: 's-evicted' }
+    const key = __giveBackTest.giveBackKey('pref-ns', session)
+    __giveBackTest.failed().set(key, ['lost'])
+    // Filling the key bound evicts the session's queue, oldest first.
+    for (let i = 0; i < __giveBackTest.maxKeys; i++) {
       __giveBackTest.appendBounded(
         __giveBackTest.failed(),
         `k-${i}`,
         [`r-${i}`],
         {
           collapseOnOverflow: __giveBackTest.forgetAllMarker,
-          onKeyEvict: () => __giveBackTest.noteOverflow()
+          onKeyEvict: (evicted) => __giveBackTest.noteEvicted(evicted)
         }
       )
     }
-    assert.equal(__giveBackTest.failed().size, __giveBackTest.maxKeys)
-    assert.notEqual(__giveBackTest.overflowAt(), null)
-    const session = { session_id: 's-evicted' }
-    const key = __giveBackTest.giveBackKey('pref-ns', session)
     assert.equal(__giveBackTest.failed().has(key), false)
+    assert.equal(__giveBackTest.evicted().has(key), true)
     const { server, counters } = await touchDaemon({})
     try {
       await prefetchMemoriesForFiles('pref-ns', ['src/evicted.ts'], {
@@ -3411,18 +3424,71 @@ describe('file touch through context_plan', () => {
         ['*'],
         'the evicted session recovers with a wildcard on its next touch'
       )
-      assert.equal(__giveBackTest.recovered().has(key), true)
+      assert.equal(
+        __giveBackTest.evicted().has(key),
+        false,
+        'the successful wildcard consumes the eviction record'
+      )
       await prefetchMemoriesForFiles('pref-ns', ['src/after.ts'], {
         sessionId: session.session_id
       })
       assert.equal(
         counters.contextPlanArgs[1].forget_request,
         undefined,
-        'the recovery wildcard is sent once per session'
+        'the recovery wildcard is sent once per eviction'
       )
     } finally {
       __giveBackTest.failed().clear()
-      __giveBackTest.resetOverflow()
+      __giveBackTest.resetEvicted()
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('recovers again when a later failed give-back is evicted after a wildcard succeeded', async () => {
+    __giveBackTest.failed().clear()
+    __giveBackTest.resetEvicted()
+    const session = { session_id: 's-repeat' }
+    const key = __giveBackTest.giveBackKey('pref-ns', session)
+    const evictKey = () => {
+      __giveBackTest.failed().clear()
+      __giveBackTest.failed().set(key, ['lost'])
+      for (let i = 0; i < __giveBackTest.maxKeys; i++) {
+        __giveBackTest.appendBounded(
+          __giveBackTest.failed(),
+          `filler-${i}`,
+          [`filler-r-${i}`],
+          {
+            collapseOnOverflow: __giveBackTest.forgetAllMarker,
+            onKeyEvict: (evicted) => __giveBackTest.noteEvicted(evicted)
+          }
+        )
+      }
+      assert.equal(__giveBackTest.failed().has(key), false)
+      assert.equal(__giveBackTest.evicted().has(key), true)
+    }
+    const { server, counters } = await touchDaemon({})
+    try {
+      evictKey()
+      await prefetchMemoriesForFiles('pref-ns', ['src/first.ts'], {
+        sessionId: session.session_id
+      })
+      assert.deepEqual(counters.contextPlanArgs[0].forget_request, ['*'])
+      assert.equal(__giveBackTest.evicted().has(key), false)
+      // A successful wildcard must not mark the session forever: a new
+      // failed give-back evicted later still recovers.
+      evictKey()
+      await prefetchMemoriesForFiles('pref-ns', ['src/second.ts'], {
+        sessionId: session.session_id
+      })
+      assert.deepEqual(
+        counters.contextPlanArgs[1].forget_request,
+        ['*'],
+        'a later eviction of the same session recovers again'
+      )
+    } finally {
+      __giveBackTest.failed().clear()
+      __giveBackTest.resetEvicted()
       server.close()
       resetModuleState()
     }
@@ -3751,6 +3817,65 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
         output.split(`[NeuroStrata rule mem-long] ${pointer.note}`).length - 1,
         1,
         `pointer delivered once: ${output}`
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('a failed before-handler lookup does not pair: execute.after looks the file up again', async () => {
+    const handlers = {}
+    const tmpDir = mkdtempSync(join(tmpdir(), 'ns-core-failed-pair-'))
+    mkdirSync(join(tmpDir, '.NeuroStrata'), { recursive: true })
+    const body = { memories: [], error: 'daemon unavailable' }
+    const { server, calls } = await fileRecallDaemon(
+      { 'src/failed-pair.ts': body },
+      {
+        handlers,
+        location: {
+          directory: tmpDir,
+          project: { root: tmpDir, canonical: tmpDir }
+        }
+      }
+    )
+    const lookups = () => calls.filter((a) => (a.files ?? []).length > 0).length
+    try {
+      const beforeOut = await handlers['execute.before']({
+        tool: 'read',
+        callID: 'call-failed-pair',
+        sessionID: 'ses-failed-pair',
+        input: { path: 'src/failed-pair.ts' }
+      })
+      assert.ok(
+        beforeOut.additionalContext.includes(
+          '[NeuroStrata] Governing-memory lookup failed'
+        ),
+        beforeOut.additionalContext
+      )
+      assert.equal(lookups(), 1, 'before handler looked the file up once')
+      body.memories = [
+        { id: 'mem-retry', memory_type: 'rule', content: 'Retried rule.' }
+      ]
+      delete body.error
+      const afterOut = await handlers['execute.after']({
+        name: 'read',
+        callID: 'call-failed-pair',
+        sessionID: 'ses-failed-pair',
+        args: { path: 'src/failed-pair.ts' },
+        status: 'completed',
+        result: { content: 'file text', output: 'file text' }
+      })
+      assert.equal(
+        lookups(),
+        2,
+        'after handler retried the failed before-handler lookup'
+      )
+      const output = String(afterOut?.result?.content ?? '')
+      assert.ok(
+        output.includes('[NeuroStrata rule mem-retry] Retried rule.'),
+        output
       )
     } finally {
       server.close()
@@ -19063,14 +19188,16 @@ describe('bounded give-back bookkeeping (F0377/F0382)', () => {
       collapseOnOverflow: __giveBackTest.forgetAllMarker
     })
     assert.deepEqual(map.get('k2'), ['*'])
-    // The session-key cap bounds the map; eviction opens wildcard recovery.
+    // The session-key cap bounds the map; eviction reports the evicted key.
     const keys = new Map()
     let evictions = 0
+    let evictedKey
     for (let i = 0; i <= __giveBackTest.maxKeys; i++) {
       __giveBackTest.appendBounded(keys, `k-${i}`, [`r-${i}`], {
         collapseOnOverflow: __giveBackTest.forgetAllMarker,
-        onKeyEvict: () => {
+        onKeyEvict: (evicted) => {
           evictions++
+          evictedKey = evicted
         }
       })
     }
@@ -19080,6 +19207,7 @@ describe('bounded give-back bookkeeping (F0377/F0382)', () => {
       1,
       'one oldest key evicted at the session-key bound'
     )
+    assert.equal(evictedKey, 'k-0', 'the evicted key is reported')
     assert.equal(keys.has('k-0'), false)
     assert.deepEqual(keys.get(`k-${__giveBackTest.maxKeys}`), [
       `r-${__giveBackTest.maxKeys}`
