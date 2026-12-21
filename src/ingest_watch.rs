@@ -1679,8 +1679,9 @@ impl IngestWatchService {
                 Err(err) => {
                     // The re-arm refusal is handled: the descendant stays registered
                     // but is marked inactive so ensure_runtime retries it on the next
-                    // watch cycle. Debug, not warn, because the failure is contained.
-                    tracing::debug!(
+                    // registration or ingest success. Keep at warn because no retry
+                    // is queued until then, and say the retry state plainly.
+                    tracing::warn!(
                         "nested watch {} could not be re-armed after unwatching {} (marked inactive for retry): {err}",
                         path.display(),
                         ancestor.display()
