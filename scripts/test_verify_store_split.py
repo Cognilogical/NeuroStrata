@@ -2387,10 +2387,10 @@ pub(crate) type Alias<T> = Vec<T>;
         write(
             renum_root,
             "src/store/ladybug.rs",
-            "mod sub;\n"
-            "items! { fn helper(); }\n"
             "fn answer() -> i32 { selected!() }\n"
-            "items! { macro_rules! selected { () => { 2 }; } }\n",
+            "items! { macro_rules! selected { () => { 2 }; } }\n"
+            "mod sub;\n"
+            "items! { fn helper(); }\n",
         )
         renum_base = self.root / "macro-call-renum-base.json"
         self.assertEqual(inventory(renum_root, renum_base).returncode, 0)
@@ -2408,9 +2408,9 @@ pub(crate) type Alias<T> = Vec<T>;
         write(
             renum_root,
             "src/store/ladybug.rs",
-            "mod sub;\n"
             "fn answer() -> i32 { selected!() }\n"
-            "items! { macro_rules! selected { () => { 2 }; } }\n",
+            "items! { macro_rules! selected { () => { 2 }; } }\n"
+            "mod sub;\n",
         )
         move_map = self.root / "macro-call-move-map.json"
         move_map.write_text(
@@ -2429,15 +2429,343 @@ pub(crate) type Alias<T> = Vec<T>;
         write(
             renum_root,
             "src/store/ladybug.rs",
-            "mod sub;\n"
             "items! { macro_rules! selected { () => { 2 }; } }\n"
-            "fn answer() -> i32 { selected!() }\n",
+            "fn answer() -> i32 { selected!() }\n"
+            "mod sub;\n",
         )
         result = verify(renum_base, renum_root, "--move-map", str(move_map))
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         combined = result.stdout + result.stderr
         self.assertIn("changed:", combined)
         self.assertIn("macro-sensitive declaration order", combined)
+
+    def test_trailing_dot_float_and_unicode_char_tokenization(self) -> None:
+        for label, before, after in [
+            ("trailing-dot float vs spaced dot", "pick!(1.)", "pick!(1 .)"),
+            ("underscore trailing-dot float", "pick!(1_000.)", "pick!(1_000 .)"),
+        ]:
+            case_root = self.root / label.replace(" ", "-")
+            write(
+                case_root,
+                "src/store/ladybug.rs",
+                "macro_rules! pick { ($v:literal) => { 1 }; ($v:literal .) => { 2 }; }\n"
+                f"fn selected() -> i32 {{ {before} }}\n",
+            )
+            case_base = self.root / f"{label.replace(' ', '-')}.json"
+            self.assertEqual(inventory(case_root, case_base).returncode, 0, label)
+            write(
+                case_root,
+                "src/store/ladybug.rs",
+                "macro_rules! pick { ($v:literal) => { 1 }; ($v:literal .) => { 2 }; }\n"
+                f"fn selected() -> i32 {{ {after} }}\n",
+            )
+            result = verify(case_base, case_root)
+            self.assertNotEqual(
+                result.returncode, 0, f"{label}: {result.stdout}{result.stderr}"
+            )
+            combined = result.stdout + result.stderr
+            self.assertIn("changed:", combined, label)
+            self.assertIn("fn:store::ladybug::selected", combined, label)
+
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "verify_store_split_mod", REPO_ROOT / "scripts/verify-store-split.py"
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for src, expected in [
+            ("1.", ["1."]),
+            ("1_.", ["1_."]),
+            ("1..2", ["1", "..", "2"]),
+            ("1..=2", ["1", "..=", "2"]),
+            ("1.abs()", ["1", ".", "abs", "(", ")"]),
+            ("1.f32", ["1", ".", "f32"]),
+            ("1.e5", ["1", ".", "e5"]),
+            ("1._0", ["1", ".", "_0"]),
+            ("1.5", ["1.5"]),
+            ("1.5e-3_f64", ["1.5e-3_f64"]),
+            ("0x1.abs()", ["0x1", ".", "abs", "(", ")"]),
+        ]:
+            toks = [tok.text for tok in mod.tokenize(src)]
+            self.assertEqual(toks, expected, src)
+
+        for valid_char in (r"'\u{10FFFF}'", r"'\u{0_1}'"):
+            toks = mod.tokenize(valid_char)
+            self.assertEqual(len(toks), 1, valid_char)
+            self.assertEqual(toks[0].kind, "char", valid_char)
+        for invalid_char in (r"'\u{110000}'", r"'\u{D800}'", "'\t'"):
+            toks = mod.tokenize(invalid_char)
+            self.assertFalse(
+                len(toks) == 1 and toks[0].kind == "char",
+                f"{invalid_char!r} must not tokenize as char: {toks}",
+            )
+
+    def test_cross_module_move_preserves_inherited_macro_scope(self) -> None:
+        a_src = "macro_rules! selected { () => { 1 }; }\n"
+        b_src = "macro_rules! selected { () => { 2 }; }\n"
+
+        # Codex 9.2 exact repro: moving fn answer into child declared between a and b.
+        repro_root = self.root / "macro-scope-repro"
+        write(repro_root, "src/store/ladybug/a.rs", a_src)
+        write(repro_root, "src/store/ladybug/b.rs", b_src)
+        write(repro_root, "src/store/ladybug/child.rs", "")
+        write(
+            repro_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "mod child;\n"
+            "#[macro_use] mod b;\n"
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        repro_base = self.root / "macro-scope-repro.json"
+        self.assertEqual(inventory(repro_root, repro_base).returncode, 0)
+        write(
+            repro_root,
+            "src/store/ladybug/child.rs",
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        write(
+            repro_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\nmod child;\n#[macro_use] mod b;\n",
+        )
+        move_map = self.root / "macro-scope-move.json"
+        move_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "fn:store::ladybug::answer": "fn:store::ladybug::child::answer"
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(repro_base, repro_root, "--move-map", str(move_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("inherited macro scope", combined)
+        self.assertIn("fn:store::ladybug::answer", combined)
+        self.assertIn("mod:store::ladybug::b", combined)
+
+        # Valid cross-module move control: child declared after both a and b.
+        ok_root = self.root / "macro-scope-ok"
+        write(ok_root, "src/store/ladybug/a.rs", a_src)
+        write(ok_root, "src/store/ladybug/b.rs", b_src)
+        write(ok_root, "src/store/ladybug/child.rs", "")
+        write(
+            ok_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "#[macro_use] mod b;\n"
+            "mod child;\n"
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        ok_base = self.root / "macro-scope-ok.json"
+        self.assertEqual(inventory(ok_root, ok_base).returncode, 0)
+        write(
+            ok_root,
+            "src/store/ladybug/child.rs",
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        write(
+            ok_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n#[macro_use] mod b;\nmod child;\n",
+        )
+        result = verify(ok_base, ok_root, "--move-map", str(move_map))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        # Child-local macro shadowing before moved fn must fail.
+        shadow_root = self.root / "macro-scope-shadow"
+        write(shadow_root, "src/store/ladybug/a.rs", a_src)
+        write(shadow_root, "src/store/ladybug/b.rs", b_src)
+        write(
+            shadow_root,
+            "src/store/ladybug/child.rs",
+            "macro_rules! selected { () => { 3 }; }\n",
+        )
+        write(
+            shadow_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "#[macro_use] mod b;\n"
+            "mod child;\n"
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        shadow_base = self.root / "macro-scope-shadow.json"
+        self.assertEqual(inventory(shadow_root, shadow_base).returncode, 0)
+        write(
+            shadow_root,
+            "src/store/ladybug/child.rs",
+            "macro_rules! selected { () => { 3 }; }\n"
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        write(
+            shadow_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n#[macro_use] mod b;\nmod child;\n",
+        )
+        result = verify(shadow_base, shadow_root, "--move-map", str(move_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("inherited macro scope", result.stdout + result.stderr)
+
+        # Reverse upward move from child (between a and b) to root below b must fail.
+        up_root = self.root / "macro-scope-up"
+        write(up_root, "src/store/ladybug/a.rs", a_src)
+        write(up_root, "src/store/ladybug/b.rs", b_src)
+        write(
+            up_root,
+            "src/store/ladybug/child.rs",
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        write(
+            up_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\nmod child;\n#[macro_use] mod b;\n",
+        )
+        up_base = self.root / "macro-scope-up.json"
+        self.assertEqual(inventory(up_root, up_base).returncode, 0)
+        write(up_root, "src/store/ladybug/child.rs", "")
+        write(
+            up_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "mod child;\n"
+            "#[macro_use] mod b;\n"
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        up_map = self.root / "macro-scope-up-map.json"
+        up_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "fn:store::ladybug::child::answer": "fn:store::ladybug::answer"
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(up_base, up_root, "--move-map", str(up_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("inherited macro scope", result.stdout + result.stderr)
+
+        # Nested parent::child move where parent is declared between a and b must fail.
+        nest_root = self.root / "macro-scope-nested"
+        write(nest_root, "src/store/ladybug/a.rs", a_src)
+        write(nest_root, "src/store/ladybug/b.rs", b_src)
+        write(nest_root, "src/store/ladybug/parent.rs", "mod child;\n")
+        write(nest_root, "src/store/ladybug/parent/child.rs", "")
+        write(
+            nest_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "mod parent;\n"
+            "#[macro_use] mod b;\n"
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        nest_base = self.root / "macro-scope-nested.json"
+        self.assertEqual(inventory(nest_root, nest_base).returncode, 0)
+        write(
+            nest_root,
+            "src/store/ladybug/parent/child.rs",
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        write(
+            nest_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\nmod parent;\n#[macro_use] mod b;\n",
+        )
+        nest_map = self.root / "macro-scope-nested-map.json"
+        nest_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "fn:store::ladybug::answer": (
+                            "fn:store::ladybug::parent::child::answer"
+                        )
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(nest_base, nest_root, "--move-map", str(nest_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("inherited macro scope", result.stdout + result.stderr)
+
+        # Moving macro_rules! selected into child while leaving fn answer in root must fail.
+        prod_root = self.root / "macro-scope-producer"
+        write(prod_root, "src/store/ladybug/child.rs", "")
+        write(
+            prod_root,
+            "src/store/ladybug.rs",
+            "mod child;\n"
+            "macro_rules! selected { () => { 1 }; }\n"
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        prod_base = self.root / "macro-scope-producer.json"
+        self.assertEqual(inventory(prod_root, prod_base).returncode, 0)
+        write(
+            prod_root,
+            "src/store/ladybug/child.rs",
+            "macro_rules! selected { () => { 1 }; }\n",
+        )
+        write(
+            prod_root,
+            "src/store/ladybug.rs",
+            "mod child;\nfn answer() -> i32 { selected!() }\n",
+        )
+        prod_map = self.root / "macro-scope-producer-map.json"
+        prod_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "macro_rules:store::ladybug::selected": (
+                            "macro_rules:store::ladybug::child::selected"
+                        )
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(prod_base, prod_root, "--move-map", str(prod_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("inherited macro scope", result.stdout + result.stderr)
+
+        # Moving fn answer into an undeclared orphan file in a macro-bearing tree must fail closed.
+        orphan_root = self.root / "macro-scope-orphan"
+        write(orphan_root, "src/store/ladybug/a.rs", a_src)
+        write(
+            orphan_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\nfn answer() -> i32 { selected!() }\n",
+        )
+        orphan_base = self.root / "macro-scope-orphan.json"
+        self.assertEqual(inventory(orphan_root, orphan_base).returncode, 0)
+        write(
+            orphan_root,
+            "src/store/ladybug/orphan.rs",
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        write(orphan_root, "src/store/ladybug.rs", "#[macro_use] mod a;\n")
+        orphan_map = self.root / "macro-scope-orphan-map.json"
+        orphan_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "fn:store::ladybug::answer": "fn:store::ladybug::orphan::answer"
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(orphan_base, orphan_root, "--move-map", str(orphan_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(
+            "missing enclosing module declaration", result.stdout + result.stderr
+        )
 
     def test_enclosing_module_order_controls_pass(self) -> None:
         a_source = "macro_rules! pick { () => { 1 }; }\n"

@@ -112,9 +112,7 @@ def _match_raw_string(src: str, i: int) -> int | None:
 def _match_char_literal(src: str, i: int, *, is_byte: bool = False) -> int | None:
     """Return the end index of a char literal starting at *i*, if any."""
     n = len(src)
-    if i + 1 >= n or src[i + 1] in ("'", "\n", "\r"):
-        return None
-    if is_byte and src[i + 1] == "\t":
+    if i + 1 >= n or src[i + 1] in ("'", "\n", "\r", "\t"):
         return None
     if src[i + 1] == "\\":
         j = i + 2
@@ -133,6 +131,9 @@ def _match_char_literal(src: str, i: int, *, is_byte: bool = False) -> int | Non
                 not (1 <= len(hex_digits) <= 6)
                 or not all(c in "0123456789abcdefABCDEF" for c in hex_digits)
             ):
+                return None
+            cp = int("".join(hex_digits), 16)
+            if cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF:
                 return None
             j = close + 1
         elif esc == "x":
@@ -175,10 +176,13 @@ def _scan_number(src: str, i: int) -> int:
         return j
     while j < n and (src[j].isdigit() or src[j] == "_"):
         j += 1
-    if j + 1 < n and src[j] == "." and src[j + 1].isdigit():
-        j += 1
-        while j < n and (src[j].isdigit() or src[j] == "_"):
+    if j < n and src[j] == ".":
+        if j + 1 < n and src[j + 1].isdigit():
             j += 1
+            while j < n and (src[j].isdigit() or src[j] == "_"):
+                j += 1
+        elif j + 1 == n or (src[j + 1] != "." and not _is_ident_start(src[j + 1])):
+            return j + 1
     if j < n and src[j] in "eE":
         k = j + 1
         if k < n and src[k] in "+-":
@@ -391,8 +395,9 @@ def hash_tokens(
     excluded = exclude_indices or set()
     parts: list[str] = []
     ctx_len = len(context)
-    # Context slices always carry complete `#![...]` inner attributes ending
-    # in `]`, so the final context token never carries jointness into `tokens`.
+    # Context slices are hashed separately from item tokens, so next_ctx is
+    # None on the final context token and cross-boundary jointness is never
+    # emitted into item tokens.
     for idx, tok in enumerate(context):
         next_ctx = context[idx + 1] if idx + 1 < ctx_len else None
         keep_joint = next_ctx is not None and (
@@ -1496,6 +1501,7 @@ def _verify_ordered_items(
     used_additions: set[str],
     used_changes: set[str],
     failures: list[str],
+    matched_pairs: list[tuple[dict, dict]] | None = None,
 ) -> None:
     effective_base: list[dict] = []
     for item in base_items:
@@ -1540,6 +1546,8 @@ def _verify_ordered_items(
             current_item = current_left.pop(target_idx)
             if current_item["hash"] != base_item["hash"]:
                 failures.append(f"changed: {base_key} (moved to {target})")
+            elif matched_pairs is not None and base_item["kind"] != "use":
+                matched_pairs.append((base_item, current_item))
             continue
         module = _item_enclosing_module(base_item)
         match_idx = next(
@@ -1554,7 +1562,9 @@ def _verify_ordered_items(
         if match_idx is None:
             unmatched_base.append(base_item)
         else:
-            current_left.pop(match_idx)
+            current_item = current_left.pop(match_idx)
+            if matched_pairs is not None and base_item["kind"] != "use":
+                matched_pairs.append((base_item, current_item))
 
     for base_item in unmatched_base:
         key = base_item["key"]
@@ -1784,6 +1794,134 @@ def _verify_macro_sensitive_order(
                     )
 
 
+def _macro_bearing_modules(items: list[dict]) -> set[str]:
+    bearing: set[str] = set()
+    for item in items:
+        if item["kind"] not in ("macro_rules", "macro_call"):
+            continue
+        module = _item_enclosing_module(item)
+        if not module:
+            bearing.add("")
+            continue
+        parts = module.split("::")
+        for depth in range(1, len(parts) + 1):
+            bearing.add("::".join(parts[:depth]))
+    return bearing
+
+
+def _inherited_macro_scope(
+    item: dict,
+    by_module: dict[str, list[dict]],
+    macro_bearing: set[str],
+) -> list[str] | None:
+    target_module = _item_enclosing_module(item)
+    if target_module == "store::ladybug":
+        cur_mod = "store::ladybug"
+        rel_segments: list[str] = []
+    elif target_module.startswith("store::ladybug::"):
+        cur_mod = "store::ladybug"
+        rel_segments = target_module[len("store::ladybug::") :].split("::")
+    elif not target_module:
+        cur_mod = ""
+        rel_segments = []
+    else:
+        parts = target_module.split("::")
+        cur_mod = parts[0]
+        rel_segments = parts[1:]
+
+    def is_macro_boundary(entry: dict, parent_mod: str) -> bool:
+        if entry["kind"] in ("macro_rules", "macro_call"):
+            return True
+        if entry["kind"] == "mod":
+            leaf = _leaf_name(entry["key"])
+            child_mod = f"{parent_mod}::{leaf}" if parent_mod else leaf
+            return child_mod in macro_bearing
+        return False
+
+    scope: list[str] = []
+    for seg in rel_segments:
+        mod_key = f"mod:{cur_mod}::{seg}" if cur_mod else f"mod:{seg}"
+        entries = by_module.get(cur_mod, [])
+        mod_idx = next(
+            (idx for idx, entry in enumerate(entries) if entry["key"] == mod_key),
+            None,
+        )
+        if mod_idx is None:
+            return None
+        for entry in entries[:mod_idx]:
+            if is_macro_boundary(entry, cur_mod):
+                scope.append(entry["key"])
+        cur_mod = f"{cur_mod}::{seg}" if cur_mod else seg
+
+    entries = by_module.get(target_module, [])
+    item_idx = next(
+        (idx for idx, entry in enumerate(entries) if entry["key"] == item["key"]),
+        None,
+    )
+    if item_idx is None:
+        return None
+    for entry in entries[:item_idx]:
+        if is_macro_boundary(entry, target_module):
+            scope.append(entry["key"])
+    return scope
+
+
+def _verify_inherited_macro_scope(
+    base_items: list[dict],
+    current_items: list[dict],
+    matched_pairs: list[tuple[dict, dict]],
+    failures: list[str],
+) -> None:
+    base_by_module: dict[str, list[dict]] = {}
+    for item in base_items:
+        if item["kind"] == "use":
+            continue
+        base_by_module.setdefault(_item_enclosing_module(item), []).append(item)
+    for entries in base_by_module.values():
+        entries.sort(key=lambda entry: (entry["file"], entry["line"]))
+    current_by_module: dict[str, list[dict]] = {}
+    for item in current_items:
+        if item["kind"] == "use":
+            continue
+        current_by_module.setdefault(_item_enclosing_module(item), []).append(item)
+    for entries in current_by_module.values():
+        entries.sort(key=lambda entry: (entry["file"], entry["line"]))
+    base_bearing = _macro_bearing_modules(base_items)
+    current_bearing = _macro_bearing_modules(current_items)
+    base_to_current_key = {b["key"]: c["key"] for b, c in matched_pairs}
+    for base_item, current_item in matched_pairs:
+        if base_item["kind"] == "use":
+            continue
+        base_scope = _inherited_macro_scope(base_item, base_by_module, base_bearing)
+        current_scope = _inherited_macro_scope(
+            current_item, current_by_module, current_bearing
+        )
+        same_module = _item_enclosing_module(base_item) == _item_enclosing_module(
+            current_item
+        )
+        if base_scope is None or current_scope is None:
+            if (base_bearing or current_bearing) and (
+                not same_module or (base_scope is None) != (current_scope is None)
+            ):
+                failures.append(
+                    f"changed: inherited macro scope for {base_item['key']} "
+                    f"(missing enclosing module declaration for {current_item['key']})"
+                )
+            continue
+        base_norm = [base_to_current_key.get(k, k) for k in base_scope]
+        if base_norm != current_scope:
+            if base_item["key"] == current_item["key"]:
+                failures.append(
+                    f"changed: inherited macro scope for {base_item['key']} "
+                    f"(base={base_norm}, current={current_scope})"
+                )
+            else:
+                failures.append(
+                    f"changed: inherited macro scope for {base_item['key']} "
+                    f"(moved to {current_item['key']}; base={base_norm}, current={current_scope})"
+                )
+
+
 def verify_tree(
     base_items: list[dict],
     root_arg: str,
@@ -1846,6 +1984,7 @@ def verify_tree(
     used_renames: set[str] = set()
     used_changes: set[str] = set()
     used_additions: set[str] = set()
+    matched_pairs: list[tuple[dict, dict]] = []
     _verify_ordered_items(
         [item for item in base_items if item["kind"] in ordered_kinds],
         [item for item in current_items if item["kind"] in ordered_kinds],
@@ -1857,6 +1996,7 @@ def verify_tree(
         used_additions,
         used_changes,
         failures,
+        matched_pairs,
     )
     _verify_macro_sensitive_order(
         base_items, current_items, renames, valid_additions, valid_changes, failures
@@ -1876,6 +2016,7 @@ def verify_tree(
         if base_key in remaining:
             current_item = remaining.pop(base_key)
             claimed.add(base_key)
+            matched_pairs.append((base_item, current_item))
             if current_item["hash"] != base_item["hash"]:
                 if base_key in valid_changes:
                     used_changes.add(base_key)
@@ -1900,6 +2041,7 @@ def verify_tree(
                 continue
             current_item = remaining.pop(target)
             claimed.add(target)
+            matched_pairs.append((base_item, current_item))
             if current_item["hash"] != base_item["hash"]:
                 failures.append(f"changed: {base_key} (renamed to {target})")
             continue
@@ -1915,8 +2057,9 @@ def verify_tree(
         ]
         if len(candidates) == 1:
             chosen = candidates[0]
-            remaining.pop(chosen)
+            current_item = remaining.pop(chosen)
             claimed.add(chosen)
+            matched_pairs.append((base_item, current_item))
         elif len(candidates) > 1:
             failures.append(
                 f"duplicate: ambiguous relocation for {base_key}: {', '.join(sorted(candidates))}"
@@ -1932,8 +2075,9 @@ def verify_tree(
                 ]
                 if len(fallback) == 1:
                     chosen = fallback[0]
-                    remaining.pop(chosen)
+                    current_item = remaining.pop(chosen)
                     claimed.add(chosen)
+                    matched_pairs.append((base_item, current_item))
                     continue
                 if len(fallback) > 1:
                     failures.append(
@@ -1943,6 +2087,8 @@ def verify_tree(
             failures.append(
                 f"missing: {base_key} ({base_item['file']}:{base_item['line']})"
             )
+
+    _verify_inherited_macro_scope(base_items, current_items, matched_pairs, failures)
 
     for old in sorted(renames):
         if old not in base_by_key:
