@@ -961,6 +961,12 @@ pub fn end_claim_with_principal(
         if !existing_is_previous_cycle && existing_reason == Some(EndReason::Completed) {
             return EndOutcome::Suppressed;
         }
+        // Within the cycle the later end wins: an earlier incoming end must not
+        // overwrite a later stored one (its reason and by included). An equal
+        // stamp still records: a repeat end refreshes the reason (#672 F16).
+        if incoming < existing {
+            return EndOutcome::Suppressed;
+        }
     } else {
         // No stored end. An unparseable stamp would be stored verbatim and,
         // being unreadable, would suppress every later end: never record one.
@@ -2761,6 +2767,55 @@ mod tests {
         let _ = end_claim(&mut c, EndReason::Released, &ts(200), None, None);
         assert_eq!(c.ended.as_ref().unwrap().reason, EndReason::SessionEnded);
     }
+    #[test]
+    fn earlier_end_does_not_overwrite_a_later_stored_end() {
+        let mut c = claim(100); // claimed_at = ts(100)
+        assert_eq!(
+            end_claim(
+                &mut c,
+                EndReason::Released,
+                &ts(10), // released 10s ago; the incoming end is older
+                Some(holder("A")),
+                Some("first".into()),
+            ),
+            EndOutcome::Recorded
+        );
+        let stored = c.ended.clone();
+        let outcome = end_claim(
+            &mut c,
+            EndReason::Stale,
+            &ts(50),
+            Some(holder("B")),
+            Some("late call".into()),
+        );
+        assert_eq!(outcome, EndOutcome::Suppressed);
+        assert_eq!(c.ended, stored);
+        let ended = c.ended.as_ref().unwrap();
+        assert_eq!(ended.reason, EndReason::Released);
+        assert_eq!(ended.by.as_ref().unwrap().session_id, "A");
+    }
+
+    #[test]
+    fn later_end_still_replaces_an_earlier_stored_end() {
+        let mut c = claim(100); // claimed_at = ts(100)
+        assert_eq!(
+            end_claim(
+                &mut c,
+                EndReason::Released,
+                &ts(50),
+                Some(holder("A")),
+                None,
+            ),
+            EndOutcome::Recorded
+        );
+        let outcome = end_claim(&mut c, EndReason::Stale, &ts(10), Some(holder("B")), None);
+        assert_eq!(outcome, EndOutcome::Recorded);
+        let ended = c.ended.as_ref().unwrap();
+        assert_eq!(ended.reason, EndReason::Stale);
+        assert_eq!(ended.at, ts(10));
+        assert_eq!(ended.by.as_ref().unwrap().session_id, "B");
+    }
+
     fn with_stored_end(reason: EndReason, at: String) -> Claim {
         let mut c = claim(10);
         c.ended = Some(Ended {
