@@ -1396,6 +1396,20 @@ fn consume_cfg_test_block_tail(
     Ok(j)
 }
 
+fn cfg_test_simple_comma_terminated(tokens: &[Tok], start: usize, comma: usize) -> bool {
+    let mut k = start;
+    if tokens.get(k).is_some_and(|tok| {
+        tok.kind == TokKind::Punct && matches!(tok.text.as_str(), "&" | "*" | "!" | "-" | "+")
+    }) {
+        k += 1;
+    }
+    k + 1 == comma
+        && matches!(
+            tokens.get(k),
+            Some(tok) if tok.kind == TokKind::Ident || tok.kind == TokKind::Literal
+        )
+}
+
 fn find_cfg_test_statement_end(
     tokens: &[Tok],
     start: usize,
@@ -1442,6 +1456,11 @@ fn find_cfg_test_statement_end(
         if text == "[" {
             j = matching_delim_end(tokens, j, "[", "]").ok_or_else(unclosed)?;
             continue;
+        }
+        if !control && tokens_ident_is(tokens, j, "as") {
+            return Err(format!(
+                "unsupported attributed #[cfg(test)] cast expression at token {j}"
+            ));
         }
         if text == "<" {
             let turbofish =
@@ -1529,7 +1548,12 @@ fn find_cfg_test_statement_end(
             return Ok(Some(j + 1));
         }
         if allow_comma && angle_depth == 0 && text == "," {
-            return Ok(Some(j + 1));
+            if is_declaration || cfg_test_simple_comma_terminated(tokens, start, j) {
+                return Ok(Some(j + 1));
+            }
+            return Err(format!(
+                "unsupported attributed #[cfg(test)] comma-terminated expression at token {j}"
+            ));
         }
         j += 1;
     }
@@ -2359,6 +2383,79 @@ fn attributed_cfg_test_generics_and_block_expressions_do_not_supply_raw_guard_ev
     assert!(
         text.contains("HashMap") && text.contains("usize"),
         "non-test generic field must remain production: {text}"
+    );
+}
+
+#[test]
+fn attributed_cfg_test_generic_cast_statements_fail_closed_without_leaking_raw_guard_evidence() {
+    let trait_needles = "(fn nearest_by_raw_distance(), fn find_active_exact_content())";
+    for (label, expression) in [
+        (
+            "parenthesized cast",
+            format!("(ptr) as *const HashMap<String, {trait_needles}>;"),
+        ),
+        (
+            "reference cast",
+            format!("&ptr as *const HashMap<String, {trait_needles}>;"),
+        ),
+        (
+            "literal cast",
+            format!("\"literal\" as *const HashMap<String, {trait_needles}>;"),
+        ),
+        (
+            "call cast",
+            format!("foo() as *const HashMap<String, {trait_needles}>;"),
+        ),
+        (
+            "method cast",
+            format!("ptr.method() as *const HashMap<String, {trait_needles}>;"),
+        ),
+        (
+            "closure generic return",
+            format!("|x| -> HashMap<String, {trait_needles}> {{ x }};"),
+        ),
+    ] {
+        let source = format!(
+            "pub struct RawDistanceQuery;\npub struct RawDistanceCandidate;\npub struct ExactContentCandidate;\nfn holder(ptr: usize) {{\n    #[cfg(test)]\n    {expression}\n}}\n"
+        );
+        match production_tokens_from_modules(&[("ladybug.rs", source.as_str())]) {
+            Err(error) => assert!(
+                error.to_ascii_lowercase().contains("cfg(test)"),
+                "{label}: fail-closed error must name cfg(test): {error}"
+            ),
+            Ok(production) => {
+                let text = production
+                    .iter()
+                    .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(
+                    !text.contains("nearest_by_raw_distance")
+                        && !text.contains("find_active_exact_content"),
+                    "{label}: generic cast/expression body leaked into production: {text}"
+                );
+                let error = check_trait_declarations(&source)
+                    .expect_err("generic cast type must not supply trait declarations");
+                assert!(
+                    error.contains("nearest_by_raw_distance")
+                        || error.contains("find_active_exact_content"),
+                    "{label}: error must name missing trait declaration: {error}"
+                );
+            }
+        }
+    }
+
+    let non_test = "pub fn holder(ptr: usize) {\n    #[cfg(not(test))]\n    (ptr) as *const HashMap<String, usize>;\n}\n";
+    let production = production_tokens_from_modules(&[("ladybug.rs", non_test)])
+        .expect("non-test cast must remain readable production");
+    let text = production
+        .iter()
+        .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        text.contains("HashMap") && text.contains("usize") && text.contains("as"),
+        "non-test cast expression must remain production: {text}"
     );
 }
 

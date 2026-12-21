@@ -42589,6 +42589,44 @@ eurostrata\src\daemon.rs",
         Ok(Some(k))
     }
 
+    fn cfg_test_simple_comma_terminated(
+        bytes: &[u8],
+        start: usize,
+        comma: usize,
+    ) -> Result<bool, String> {
+        let mut j = skip_rust_ws(bytes, start);
+        if matches!(
+            bytes.get(j),
+            Some(b'&') | Some(b'*') | Some(b'!') | Some(b'-') | Some(b'+')
+        ) {
+            j = skip_rust_ws(bytes, j + 1);
+        }
+        if j >= comma {
+            return Ok(false);
+        }
+        let end = if bytes[j].is_ascii_alphabetic() || bytes[j] == b'_' {
+            let Some(ident_end) = rust_ident_end(bytes, j) else {
+                return Ok(false);
+            };
+            ident_end
+        } else if bytes[j].is_ascii_digit() || rust_literal_end(bytes, j)?.is_some() {
+            if let Some(lit_end) = rust_literal_end(bytes, j)? {
+                lit_end.min(comma)
+            } else {
+                let mut k = j;
+                while k < comma
+                    && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_' || bytes[k] == b'.')
+                {
+                    k += 1;
+                }
+                k
+            }
+        } else {
+            return Ok(false);
+        };
+        Ok(skip_rust_ws(bytes, end) == comma)
+    }
+
     fn find_cfg_test_statement_end(
         bytes: &[u8],
         start: usize,
@@ -42639,6 +42677,14 @@ eurostrata\src\daemon.rs",
             if let Some(lit_end) = rust_literal_end(bytes, j)? {
                 j = lit_end.min(end);
                 continue;
+            }
+            if !control
+                && keyword_at(bytes, j, b"as")
+                && (j == start || !(bytes[j - 1].is_ascii_alphanumeric() || bytes[j - 1] == b'_'))
+            {
+                return Err(format!(
+                    "unsupported attributed #[cfg(test)] cast expression at byte {j}"
+                ));
             }
             match bytes[j] {
                 b'<' => {
@@ -42748,7 +42794,14 @@ eurostrata\src\daemon.rs",
                     }
                     return Ok(Some(j + 1));
                 }
-                b',' if allow_comma && angle_depth == 0 => return Ok(Some(j + 1)),
+                b',' if allow_comma && angle_depth == 0 => {
+                    if is_declaration || cfg_test_simple_comma_terminated(bytes, start, j)? {
+                        return Ok(Some(j + 1));
+                    }
+                    return Err(format!(
+                        "unsupported attributed #[cfg(test)] comma-terminated expression at byte {j}"
+                    ));
+                }
                 _ => {}
             }
             j += 1;
@@ -44389,6 +44442,156 @@ eurostrata\src\daemon.rs",
         );
         check_for_testing_uses_small_max_db_size(&text)
             .expect("non-test turbofish assignment must satisfy for_testing guard");
+    }
+
+    #[test]
+    fn attributed_cfg_test_generic_cast_statements_fail_closed_without_leaking_inline_guard_evidence(
+    ) {
+        let needles = "{ SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); 1 }";
+        for (label, expression) in [
+            (
+                "parenthesized cast",
+                format!("(ptr) as *const Foo<u8, {needles}>;"),
+            ),
+            (
+                "reference cast",
+                format!("&ptr as *const Foo<u8, {needles}>;"),
+            ),
+            (
+                "literal cast",
+                format!("\"literal\" as *const Foo<u8, {needles}>;"),
+            ),
+            ("call cast", format!("foo() as *const Foo<u8, {needles}>;")),
+            (
+                "method cast",
+                format!("ptr.method() as *const Foo<u8, {needles}>;"),
+            ),
+            (
+                "closure generic return",
+                format!("|x| -> Foo<u8, {needles}> {{ x }};"),
+            ),
+        ] {
+            let source = format!(
+                "pub fn for_testing() {{\n    #[cfg(test)]\n    {expression}\n    Self::with_system_config();\n}}\n"
+            );
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), source.clone())]) {
+                Err(error) => assert!(
+                    error.to_ascii_lowercase().contains("cfg(test)"),
+                    "{label}: fail-closed error must name cfg(test): {error}"
+                ),
+                Ok(production) => {
+                    let text = production
+                        .iter()
+                        .map(|(_, code)| code.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        !text.contains("max_db_size(max_db_size)")
+                            && !text.contains("buffer_pool_size(buffer_pool_size)"),
+                        "{label}: generic cast/expression body leaked override tokens: {text}"
+                    );
+                    let error = check_for_testing_uses_small_max_db_size(&text)
+                        .expect_err("generic cast type must not satisfy for_testing guard");
+                    assert!(
+                        error.contains("max_db_size"),
+                        "{label}: error must name max_db_size: {error}"
+                    );
+                }
+            }
+        }
+
+        let valid_wal = wal_recovery_source_fixture();
+        let wal_needles = "{ Database::new(request.local_path, config); 1 }";
+        for (label, expression) in [
+            (
+                "wal parenthesized cast",
+                format!("(ptr) as *const Foo<u8, {wal_needles}>;"),
+            ),
+            (
+                "wal reference cast",
+                format!("&ptr as *const Foo<u8, {wal_needles}>;"),
+            ),
+            (
+                "wal literal cast",
+                format!("\"literal\" as *const Foo<u8, {wal_needles}>;"),
+            ),
+            (
+                "wal call cast",
+                format!("foo() as *const Foo<u8, {wal_needles}>;"),
+            ),
+            (
+                "wal method cast",
+                format!("ptr.method() as *const Foo<u8, {wal_needles}>;"),
+            ),
+            (
+                "wal closure generic return",
+                format!("|x| -> Foo<u8, {wal_needles}> {{ x }};"),
+            ),
+        ] {
+            let attributed_wal = valid_wal.replace(
+                "Ok(Database::new(request.local_path, config)?)",
+                &format!("#[cfg(test)]\n    {expression}\n    Ok(missing_open(request)?)"),
+            );
+            assert_ne!(attributed_wal, valid_wal);
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), attributed_wal)]) {
+                Err(error) => assert!(
+                    error.to_ascii_lowercase().contains("cfg(test)"),
+                    "{label}: fail-closed error must name cfg(test): {error}"
+                ),
+                Ok(production) => {
+                    let text = production
+                        .iter()
+                        .map(|(_, code)| code.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        !text.contains("Database::new"),
+                        "{label}: generic cast/expression body leaked WAL opens: {text}"
+                    );
+                    let error = check_wal_recovery_source_contract(&text)
+                        .expect_err("generic cast type must not satisfy WAL guard");
+                    assert!(
+                        error.contains("every production open"),
+                        "{label}: error must name the shared-opener invariant: {error}"
+                    );
+                }
+            }
+        }
+
+        let non_test = format!(
+            "pub fn for_testing() {{\n    #[cfg(not(test))]\n    (ptr) as *const Foo<u8, {needles}>;\n    Self::with_system_config();\n}}\n"
+        );
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), non_test)])
+            .expect("non-test cast must remain readable production");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("max_db_size(max_db_size)") && text.contains("as"),
+            "non-test cast expression must remain production: {text}"
+        );
+        check_for_testing_uses_small_max_db_size(&text)
+            .expect("non-test cast expression must not fail the for_testing guard");
+
+        let non_test_wal = valid_wal.replace(
+            "Ok(Database::new(request.local_path, config)?)",
+            &format!("#[cfg(not(test))]\n    (ptr) as *const Foo<u8, {wal_needles}>;\n    Ok(missing_open(request)?)"),
+        );
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), non_test_wal)])
+            .expect("non-test WAL cast must remain readable production");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Database::new") && text.contains("as"),
+            "non-test WAL cast expression must remain production: {text}"
+        );
+        check_wal_recovery_source_contract(&text)
+            .expect("non-test WAL cast expression must not fail the WAL guard");
     }
 
     #[test]
