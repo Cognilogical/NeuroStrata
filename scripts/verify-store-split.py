@@ -841,27 +841,28 @@ def _parse_items(
                 raise VerifierError(f"malformed mod declaration at {file_rel}:{item_tokens[-1].line}")
             name_idx = len(item_tokens)
             name = tokens[i].text
+            mod_segment = _normalized_ident_text(name)
             item_tokens.append(tokens[i])
             i += 1
             if i < end and tokens[i].text == ";":
                 if declared_contexts is not None:
-                    declared_contexts[tuple(module + [name])] = (
+                    declared_contexts[tuple(module + [mod_segment])] = (
                         context + tuple(prefix) + tuple(head)
                     )
-                record("mod", name, item_tokens, name_idx)
+                record("mod", mod_segment, item_tokens, name_idx)
                 i += 1
                 continue
             if i < end and tokens[i].text == "{":
                 child_context = context + tuple(prefix) + tuple(head)
                 if declared_contexts is not None:
-                    declared_contexts[tuple(module + [name])] = child_context
-                record("mod", name, item_tokens, name_idx)
+                    declared_contexts[tuple(module + [mod_segment])] = child_context
+                record("mod", mod_segment, item_tokens, name_idx)
                 close = match_delim(tokens, i)
                 _parse_items(
                     tokens,
                     i + 1,
                     close - 1,
-                    module + [name],
+                    module + [mod_segment],
                     file_rel,
                     items,
                     seen,
@@ -1897,7 +1898,7 @@ def _collect_mod_declarations(
             and i + 1 < end
             and tokens[i + 1].kind == "ident"
         ):
-            name = tokens[i + 1].text
+            name = _normalized_ident_text(tokens[i + 1].text)
             if i + 2 < end and tokens[i + 2].text == ";":
                 base = f"{module_dir}/{name}" if module_dir else name
                 targets.append(f"{base}.rs")

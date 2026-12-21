@@ -26,10 +26,10 @@ M0_GUARD_DELTA_ARTIFACT = (
     / "docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json"
 )
 BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
-EXPECTED_M0_GUARD_DELTA_ADDITIONS = 97
+EXPECTED_M0_GUARD_DELTA_ADDITIONS = 108
 EXPECTED_M0_GUARD_DELTA_CHANGES = 3
 EXPECTED_M0_GUARD_DELTA_SHA256 = (
-    "53ae7229bd55144ba92d3b7853e38fffb6a57af128190aa6d3b2203254d15d29"
+    "9dfe75ca68434e87ef03b0f2f4620fde823e83ddeafd8c3cf28ea5cf0c94a016"
 )
 AUTHORITATIVE_TEST_LIST_COMMAND = (
     "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list"
@@ -977,6 +977,62 @@ fn works() {
         current = self.root / "current.json"
         self.assertEqual(inventory(self.root, current).returncode, 0)
         self.assertEqual(item_hashes(current), expected_hashes)
+        result = verify(base, self.root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "")
+
+    def test_raw_module_identifier_inline_extraction_normalizes_names(self) -> None:
+        for attr in ('#[cfg(test)]', '#[cfg(feature = "x")]'):
+            label = attr
+            inline_source = f"{attr}\nmod r#match {{\n    fn helper() {{}}\n}}\n"
+            write(self.root, "src/store/ladybug.rs", inline_source)
+            base = self.root / "base-raw-inline.json"
+            self.assertEqual(inventory(self.root, base).returncode, 0, label)
+            self.assertEqual(
+                keys(base),
+                {
+                    "mod:store::ladybug::match",
+                    "fn:store::ladybug::match::helper",
+                },
+                label,
+            )
+            write(self.root, "src/store/ladybug.rs", f"{attr}\nmod r#match;\n")
+            write(self.root, "src/store/ladybug/match.rs", "fn helper() {}\n")
+            result = verify(base, self.root)
+            self.assertEqual(result.returncode, 0, f"{label}: {result.stdout}{result.stderr}")
+            self.assertEqual(result.stderr, "", label)
+            if attr == "#[cfg(test)]":
+                write(self.root, "src/store/ladybug.rs", "mod r#match;\n")
+                result = verify(base, self.root)
+                self.assertNotEqual(result.returncode, 0, label)
+                self.assertIn(
+                    "changed", (result.stdout + result.stderr).lower(), label
+                )
+            (self.root / "src/store/ladybug/match.rs").unlink()
+
+    def test_nested_raw_module_identifier_inline_extraction_normalizes_names(self) -> None:
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            "#[cfg(test)]\nmod r#match {\n    mod r#type {\n        fn helper() {}\n    }\n}\n",
+        )
+        base = self.root / "base-raw-nested.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        self.assertEqual(
+            keys(base),
+            {
+                "mod:store::ladybug::match",
+                "mod:store::ladybug::match::type",
+                "fn:store::ladybug::match::type::helper",
+            },
+        )
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            "#[cfg(test)]\nmod r#match;\n",
+        )
+        write(self.root, "src/store/ladybug/match.rs", "mod r#type;\n")
+        write(self.root, "src/store/ladybug/match/type.rs", "fn helper() {}\n")
         result = verify(base, self.root)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "")
@@ -2312,6 +2368,39 @@ mod inline {
         )
         self.assertEqual(len(doc["files"]), 12)
         self.assertEqual(doc["counts"]["by_rule"]["orphan_file"], 3)
+
+    def test_layout_raw_module_declarations_resolve_normalized_paths(self) -> None:
+        external_root = self.root / "raw-external"
+        write(external_root, "src/store/ladybug.rs", "mod r#match;\n")
+        write(external_root, "src/store/ladybug/match.rs", "fn helper() {}\n")
+        doc = self.parse_layout(run_layout(external_root, "--enforce"), 0)
+        self.assertEqual(
+            [v for v in doc["violations"] if v["rule"] == "orphan_file"], []
+        )
+        self.assertEqual(doc["counts"]["by_rule"]["orphan_file"], 0)
+
+        nested_root = self.root / "raw-nested"
+        write(
+            nested_root,
+            "src/store/ladybug.rs",
+            "mod r#match {\n    mod r#type;\n}\n",
+        )
+        write(nested_root, "src/store/ladybug/match/type.rs", "fn helper() {}\n")
+        doc = self.parse_layout(run_layout(nested_root, "--enforce"), 0)
+        self.assertEqual(
+            [v for v in doc["violations"] if v["rule"] == "orphan_file"], []
+        )
+        self.assertEqual(doc["counts"]["by_rule"]["orphan_file"], 0)
+
+        negative_root = self.root / "raw-negative"
+        write(negative_root, "src/store/ladybug.rs", "mod r#match;\n")
+        write(negative_root, "src/store/ladybug/r#match.rs", "fn helper() {}\n")
+        doc = self.parse_layout(run_layout(negative_root, "--enforce"), 1)
+        self.assertEqual(
+            [(v["rule"], v["path"]) for v in doc["violations"]],
+            [("orphan_file", "src/store/ladybug/r#match.rs")],
+        )
+        self.assertEqual(doc["counts"]["by_rule"]["orphan_file"], 1)
 
     def test_layout_symlinks_reported_and_not_followed(self) -> None:
         write(self.root, "src/store/ladybug.rs", "mod real;\n")

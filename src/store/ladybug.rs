@@ -42149,19 +42149,39 @@ eurostrata\src\daemon.rs",
         if let Some(next) = cfg_path_sep_end(bytes, j) {
             j = next;
         }
+        let mut raw_segments: Vec<String> = Vec::new();
         match rust_ident_end(bytes, j) {
-            Some(end) => j = skip_rust_ws(bytes, end),
+            Some(end) => {
+                let raw = String::from_utf8_lossy(&bytes[j..end]).into_owned();
+                if !is_valid_macro_path_segment(&raw, false) {
+                    return Ok(None);
+                }
+                raw_segments.push(raw);
+                j = skip_rust_ws(bytes, end);
+            }
             None => return Ok(None),
         }
         loop {
             if let Some(next) = cfg_path_sep_end(bytes, j) {
                 if let Some(end) = rust_ident_end(bytes, next) {
+                    let raw = String::from_utf8_lossy(&bytes[next..end]).into_owned();
+                    if !is_valid_macro_path_segment(&raw, false) {
+                        return Ok(None);
+                    }
+                    raw_segments.push(raw);
                     j = skip_rust_ws(bytes, end);
                     continue;
                 }
                 return Ok(None);
             }
             break;
+        }
+        if let Some(last_raw) = raw_segments.last() {
+            if !is_valid_macro_path_segment(last_raw, true) {
+                return Ok(None);
+            }
+        } else {
+            return Ok(None);
         }
         if bytes.get(j) != Some(&b'!') {
             return Ok(None);
@@ -43102,6 +43122,70 @@ eurostrata\src\daemon.rs",
         }
     }
 
+    fn is_rust_non_path_keyword(ident: &str) -> bool {
+        matches!(
+            ident,
+            "as" | "async"
+                | "await"
+                | "break"
+                | "const"
+                | "continue"
+                | "dyn"
+                | "else"
+                | "enum"
+                | "extern"
+                | "false"
+                | "fn"
+                | "for"
+                | "if"
+                | "impl"
+                | "in"
+                | "let"
+                | "loop"
+                | "match"
+                | "mod"
+                | "move"
+                | "mut"
+                | "pub"
+                | "ref"
+                | "return"
+                | "Self"
+                | "static"
+                | "struct"
+                | "trait"
+                | "true"
+                | "type"
+                | "unsafe"
+                | "use"
+                | "where"
+                | "while"
+                | "abstract"
+                | "become"
+                | "box"
+                | "do"
+                | "final"
+                | "macro"
+                | "override"
+                | "priv"
+                | "try"
+                | "typeof"
+                | "unsized"
+                | "virtual"
+                | "yield"
+                | "gen"
+        )
+    }
+
+    fn is_valid_macro_path_segment(raw: &str, is_final: bool) -> bool {
+        if let Some(stripped) = raw.strip_prefix("r#") {
+            !matches!(stripped, "self" | "super" | "crate" | "Self")
+        } else if is_rust_non_path_keyword(raw) {
+            false
+        } else {
+            !(is_final && matches!(raw, "self" | "super" | "crate"))
+        }
+    }
+
     fn inline_mod_keyword_at(bytes: &[u8], at: usize) -> bool {
         if !keyword_at(bytes, at, b"mod") {
             return false;
@@ -43216,22 +43300,43 @@ eurostrata\src\daemon.rs",
         if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
             return Ok(None);
         }
+        if start >= 2
+            && bytes[start - 1] == b'#'
+            && bytes[start - 2] == b'r'
+            && (start == 2
+                || !(bytes[start - 3].is_ascii_alphanumeric() || bytes[start - 3] == b'_'))
+        {
+            return Ok(None);
+        }
         let Some(ident_end) = rust_ident_end(bytes, start) else {
             return Ok(None);
         };
+        let first_raw = String::from_utf8_lossy(&bytes[start..ident_end]).into_owned();
+        if !is_valid_macro_path_segment(&first_raw, false) {
+            return Ok(None);
+        }
+        let mut last_raw = first_raw;
         let mut segments = vec![normalized_raw_ident(&bytes[start..ident_end])];
         let mut j = ident_end;
         loop {
             let sep = skip_rust_trivia(bytes, j)?;
             if let Some(next) = cfg_path_sep_end(bytes, sep) {
                 if let Some(end) = rust_ident_end(bytes, next) {
+                    let raw = String::from_utf8_lossy(&bytes[next..end]).into_owned();
+                    if !is_valid_macro_path_segment(&raw, false) {
+                        return Ok(None);
+                    }
                     segments.push(normalized_raw_ident(&bytes[next..end]));
+                    last_raw = raw;
                     j = end;
                     continue;
                 }
             }
             j = sep;
             break;
+        }
+        if !is_valid_macro_path_segment(&last_raw, true) {
+            return Ok(None);
         }
         let bang = skip_rust_trivia(bytes, j)?;
         if bytes.get(bang) != Some(&b'!') {
@@ -43260,6 +43365,7 @@ eurostrata\src\daemon.rs",
         module_path: &mut Vec<String>,
         out: &mut Vec<u8>,
         external: &mut Vec<String>,
+        strip_opaque_macros: bool,
     ) -> Result<(), String> {
         let mut i = start;
         while i < end {
@@ -43343,6 +43449,7 @@ eurostrata\src\daemon.rs",
                             module_path,
                             out,
                             external,
+                            strip_opaque_macros,
                         )?;
                         module_path.pop();
                         out.push(b'}');
@@ -43355,10 +43462,12 @@ eurostrata\src\daemon.rs",
                 i = def_end;
                 continue;
             }
-            if let Some((macro_end, segments)) = production_macro_invocation_end(bytes, i)? {
-                if !is_validated_macro_path(&segments) {
-                    i = macro_end;
-                    continue;
+            if strip_opaque_macros {
+                if let Some((macro_end, segments)) = production_macro_invocation_end(bytes, i)? {
+                    if !is_validated_macro_path(&segments) {
+                        i = macro_end;
+                        continue;
+                    }
                 }
             }
             out.push(bytes[i]);
@@ -43373,6 +43482,13 @@ eurostrata\src\daemon.rs",
     /// fully qualified externally declared test-module paths relative to the
     /// current module file.
     fn strip_cfg_test_modules_from_code(code: &str) -> Result<(String, Vec<String>), String> {
+        strip_cfg_test_modules_from_code_with_macro_mode(code, true)
+    }
+
+    fn strip_cfg_test_modules_from_code_with_macro_mode(
+        code: &str,
+        strip_opaque_macros: bool,
+    ) -> Result<(String, Vec<String>), String> {
         let bytes = code.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());
         let mut external = Vec::new();
@@ -43384,6 +43500,7 @@ eurostrata\src\daemon.rs",
             &mut module_path,
             &mut out,
             &mut external,
+            strip_opaque_macros,
         )?;
         Ok((String::from_utf8_lossy(&out).into_owned(), external))
     }
@@ -43410,6 +43527,19 @@ eurostrata\src\daemon.rs",
     fn production_ladybug_sources(
         modules: &[(String, String)],
     ) -> Result<Vec<(String, String)>, String> {
+        production_ladybug_sources_with_macro_mode(modules, true)
+    }
+
+    fn production_ladybug_negative_sources(
+        modules: &[(String, String)],
+    ) -> Result<Vec<(String, String)>, String> {
+        production_ladybug_sources_with_macro_mode(modules, false)
+    }
+
+    fn production_ladybug_sources_with_macro_mode(
+        modules: &[(String, String)],
+        strip_opaque_macros: bool,
+    ) -> Result<Vec<(String, String)>, String> {
         if modules.is_empty() {
             return Err("no Ladybug module sources found".to_string());
         }
@@ -43420,8 +43550,9 @@ eurostrata\src\daemon.rs",
                 continue;
             }
             let commented = strip_rust_comments(src).map_err(|error| format!("{rel}: {error}"))?;
-            let (code, external) = strip_cfg_test_modules_from_code(&commented)
-                .map_err(|error| format!("{rel}: {error}"))?;
+            let (code, external) =
+                strip_cfg_test_modules_from_code_with_macro_mode(&commented, strip_opaque_macros)
+                    .map_err(|error| format!("{rel}: {error}"))?;
             let base = module_child_base(rel);
             for external_path in external {
                 excluded.push(format!("{base}{external_path}.rs"));
@@ -43450,6 +43581,18 @@ eurostrata\src\daemon.rs",
     fn production_ladybug_source_from_tree(root_file: &std::path::Path) -> Result<String, String> {
         let modules = read_ladybug_module_tree(root_file)?;
         let production = production_ladybug_sources(&modules)?;
+        Ok(production
+            .into_iter()
+            .map(|(_, code)| code)
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    fn production_ladybug_negative_source_from_tree(
+        root_file: &std::path::Path,
+    ) -> Result<String, String> {
+        let modules = read_ladybug_module_tree(root_file)?;
+        let production = production_ladybug_negative_sources(&modules)?;
         Ok(production
             .into_iter()
             .map(|(_, code)| code)
@@ -57072,7 +57215,15 @@ eurostrata\src\daemon.rs",
     /// Comment-stripped, production-only source census for the recovery-arm
     /// funnel (the table rows and runtime opener probes are checked separately).
     fn check_wal_recovery_source_contract(production: &str) -> Result<(), String> {
-        let tokens = guard_tokens(production)?;
+        check_wal_recovery_source_contract_with_negative(production, production)
+    }
+
+    fn check_wal_recovery_source_contract_with_negative(
+        positive: &str,
+        negative: &str,
+    ) -> Result<(), String> {
+        let tokens = guard_tokens(positive)?;
+        let negative_tokens = guard_tokens(negative)?;
         // 1. Every production open goes through the table's shared opener,
         // and the shared opener contains exactly that one open.
         let opener_at = guard_find_sequence(&tokens, "fn open_in_mode(")
@@ -57091,7 +57242,9 @@ eurostrata\src\daemon.rs",
             .ok_or_else(|| "the shared opener body is unclosed".to_string())?;
         let opener_body = &tokens[opener_body_open + 1..opener_body_close - 1];
         let inside_open_count = guard_count_sequence(opener_body, "Database::new");
-        let total_open_count = guard_count_sequence(&tokens, "Database::new");
+        let positive_open_count = guard_count_sequence(&tokens, "Database::new");
+        let negative_open_count = guard_count_sequence(&negative_tokens, "Database::new");
+        let total_open_count = positive_open_count.max(negative_open_count);
         let outside_open_count = total_open_count.saturating_sub(inside_open_count);
         if inside_open_count != 1 || outside_open_count != 0 {
             return Err(format!(
@@ -57119,10 +57272,26 @@ eurostrata\src\daemon.rs",
                 ));
             }
         }
-        if guard_count_sequence(&tokens, "SideSet::BOTH") > 0 {
+        if guard_count_sequence(&tokens, "SideSet::BOTH") > 0
+            || guard_count_sequence(&negative_tokens, "SideSet::BOTH") > 0
+        {
             return Err("no arm may mark both sides consumed (#207)".to_string());
         }
         Ok(())
+    }
+
+    fn check_wal_recovery_modules_contract(modules: &[(String, String)]) -> Result<(), String> {
+        let positive = production_ladybug_sources(modules)?
+            .into_iter()
+            .map(|(_, code)| code)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let negative = production_ladybug_negative_sources(modules)?
+            .into_iter()
+            .map(|(_, code)| code)
+            .collect::<Vec<_>>()
+            .join("\n");
+        check_wal_recovery_source_contract_with_negative(&positive, &negative)
     }
 
     fn wal_recovery_source_fixture() -> String {
@@ -57171,9 +57340,9 @@ eurostrata\src\daemon.rs",
     fn wal_recovery_arms_census_and_corrupted_rename() {
         let root_file =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/store/ladybug.rs");
-        let production = production_ladybug_source_from_tree(&root_file)
-            .expect("production module tree readable");
-        check_wal_recovery_source_contract(&production).unwrap_or_else(|error| panic!("{error}"));
+        let modules =
+            read_ladybug_module_tree(&root_file).expect("production module tree readable");
+        check_wal_recovery_modules_contract(&modules).unwrap_or_else(|error| panic!("{error}"));
 
         // 3. The table is the arm list: pinned names, in order, one row per id.
         let names: Vec<&str> = RECOVERY_ARMS.iter().map(|arm| arm.name).collect();
@@ -63672,6 +63841,159 @@ eurostrata\src\daemon.rs",
                 "one shared read, no per-form replays"
             );
         }
+    }
+
+    #[test]
+    fn control_flow_negation_is_not_a_macro_invocation() {
+        let valid_wal = wal_recovery_source_fixture();
+        let extras = [
+            "if !(Database::new(path, config).is_ok()) {}",
+            "while !(Database::new(path, config).is_ok()) {}",
+            "match !(Database::new(path, config).is_ok()) { _ => {} }",
+            "return !(Database::new(path, config).is_ok());",
+            "for _ in !(Database::new(path, config).is_ok()) {}",
+            "impl Trait for ! { fn sneaky() { let _ = Database::new(path, config); } }",
+        ];
+        for extra in extras {
+            let source = format!("{valid_wal}\n{extra}\n");
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
+                .expect("production source readable");
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                text.contains("!(Database::new(path, config).is_ok())")
+                    || text.contains("let _ = Database::new(path, config);"),
+                "control-flow negation must survive production filtering: {extra}"
+            );
+            let error = check_wal_recovery_source_contract(&text)
+                .expect_err("control-flow negation must not hide an open");
+            assert!(
+                error.contains("every production open"),
+                "error must name the single-opener invariant for {extra}: {error}"
+            );
+        }
+        assert!(
+            production_macro_invocation_end(b"self!(path, config)", 0)
+                .expect("macro scan must not fail")
+                .is_none(),
+            "self! is not a macro invocation"
+        );
+    }
+
+    #[test]
+    fn control_flow_macro_path_controls() {
+        let body = "pub fn for_testing() { let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); Self::with_system_config(); }";
+        for (label, prefix) in [
+            ("raw-keyword macro", "r#if!"),
+            ("crate-path decoy macro", "crate::decoy!"),
+        ] {
+            let source = format!("pub fn other() {{}}\n{prefix} {{ {body} }}\n");
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
+                .expect("production source readable");
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("for_testing"),
+                "{label}: opaque macro must not supply positive evidence: {text}"
+            );
+            let error = check_for_testing_uses_small_max_db_size(&text)
+                .expect_err("opaque macro must not satisfy for_testing guard");
+            assert!(
+                error.contains("for_testing exists"),
+                "{label}: error must say production for_testing is missing: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn wal_recovery_negative_census_preserves_macro_arguments() {
+        let valid_wal = wal_recovery_source_fixture();
+        let modules = |source: &str| vec![("ladybug.rs".to_string(), source.to_string())];
+
+        let external_debug_open = format!(
+            "{valid_wal}\nfn extra() {{ tracing::debug!(opened = Database::new(path, config).is_ok()); }}\n"
+        );
+        let error = check_wal_recovery_modules_contract(&modules(&external_debug_open))
+            .expect_err("Database::new inside a macro argument must fail the negative census");
+        assert!(error.contains("every production open"), "{error}");
+
+        let both_sides =
+            format!("{valid_wal}\nfn extra() {{ tracing::info!(side = ?SideSet::BOTH); }}\n");
+        let error = check_wal_recovery_modules_contract(&modules(&both_sides))
+            .expect_err("SideSet::BOTH inside a macro argument must fail");
+        assert!(error.contains("both sides"), "{error}");
+
+        let custom_open =
+            format!("{valid_wal}\nfn extra() {{ custom_macro!(Database::new(path, config)); }}\n");
+        let error = check_wal_recovery_modules_contract(&modules(&custom_open))
+            .expect_err("Database::new inside an opaque macro must fail the negative census");
+        assert!(error.contains("every production open"), "{error}");
+
+        let opened_inside_opener = valid_wal.replace(
+            "Ok(Database::new(request.local_path, config)?)",
+            "tracing::debug!(opened = Database::new(request.local_path, config).is_ok());\n    Ok(Database::new(request.local_path, config)?)",
+        );
+        assert_ne!(opened_inside_opener, valid_wal);
+        let error = check_wal_recovery_modules_contract(&modules(&opened_inside_opener))
+            .expect_err("extra open hidden inside a macro in open_in_mode must fail");
+        assert!(error.contains("every production open"), "{error}");
+        assert!(error.contains("found 2"), "{error}");
+
+        let macro_only_opener = valid_wal.replace(
+            "Ok(Database::new(request.local_path, config)?)",
+            "custom_macro!(Database::new(request.local_path, config))",
+        );
+        assert_ne!(macro_only_opener, valid_wal);
+        let error = check_wal_recovery_modules_contract(&modules(&macro_only_opener))
+            .expect_err("an opaque macro must not satisfy positive evidence");
+        assert!(error.contains("0 inside open_in_mode"), "{error}");
+
+        let decoy = format!("decoy! {{ {valid_wal} }}\npub fn other() {{}}\n");
+        let error = check_wal_recovery_modules_contract(&modules(&decoy))
+            .expect_err("a decoy macro must not satisfy the positive WAL evidence");
+        assert!(error.contains("the shared opener is defined"), "{error}");
+
+        let literal_in_macro = format!(
+            "{valid_wal}\nfn extra() {{ tracing::debug!(\"Database::new SideSet::BOTH\"); }}\n"
+        );
+        check_wal_recovery_modules_contract(&modules(&literal_in_macro))
+            .expect("a string literal inside a macro is not executable code evidence");
+
+        let cfg_test_macro = format!(
+            "{valid_wal}\n#[cfg(test)] fn t() {{ tracing::debug!(opened = Database::new(path, config).is_ok()); }}\n"
+        );
+        check_wal_recovery_modules_contract(&modules(&cfg_test_macro))
+            .expect("cfg(test) macro arguments are excluded from both projections");
+
+        let macro_rules_decoy = format!(
+            "{valid_wal}\nmacro_rules! decoy {{ () => {{ Database::new(path, config); SideSet::BOTH }}; }}\n"
+        );
+        check_wal_recovery_modules_contract(&modules(&macro_rules_decoy))
+            .expect("macro_rules bodies are not executable evidence");
+
+        let tree = write_temp_ladybug_tree(
+            "negative-macro-open",
+            &[("ladybug.rs", external_debug_open.as_str())],
+        );
+        let negative = production_ladybug_negative_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("negative module tree readable");
+        assert_eq!(
+            negative.matches("Database::new").count(),
+            2,
+            "negative projection must preserve executable macro arguments: {negative}"
+        );
+        let tree_modules = read_ladybug_module_tree(&tree.join("ladybug.rs"))
+            .expect("fixture module tree readable");
+        let tree_error = check_wal_recovery_modules_contract(&tree_modules)
+            .expect_err("module-tree negative census must fail on macro-hidden open");
+        let _ = std::fs::remove_dir_all(&tree);
+        assert!(tree_error.contains("every production open"), "{tree_error}");
     }
 }
 

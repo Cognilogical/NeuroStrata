@@ -776,7 +776,15 @@ fn lex_rust(src: &str) -> Result<Vec<Tok>, String> {
                 && bytes[i + 1] == b'#'
                 && (bytes[i + 2].is_ascii_alphabetic() || bytes[i + 2] == b'_')
             {
+                let start = i;
                 i += 2;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                out.push(Tok {
+                    kind: TokKind::Ident,
+                    text: src[start..i].to_string(),
+                });
                 continue;
             }
         }
@@ -1098,15 +1106,34 @@ fn cfg_test_macro_invocation_end(tokens: &[Tok], start: usize) -> Result<Option<
     if tokens_is(tokens, j, ":") && tokens_is(tokens, j + 1, ":") {
         j += 2;
     }
+    let mut raw_segments: Vec<String> = Vec::new();
     match tokens.get(j) {
-        Some(tok) if tok.kind == TokKind::Ident => j += 1,
+        Some(tok) if tok.kind == TokKind::Ident => {
+            if !is_valid_macro_path_segment(&tok.text, false) {
+                return Ok(None);
+            }
+            raw_segments.push(tok.text.clone());
+            j += 1;
+        }
         _ => return Ok(None),
     }
     while tokens_is(tokens, j, ":") && tokens_is(tokens, j + 1, ":") {
         match tokens.get(j + 2) {
-            Some(tok) if tok.kind == TokKind::Ident => j += 3,
+            Some(tok) if tok.kind == TokKind::Ident => {
+                if !is_valid_macro_path_segment(&tok.text, false) {
+                    return Ok(None);
+                }
+                raw_segments.push(tok.text.clone());
+                j += 3;
+            }
             _ => return Ok(None),
         }
+    }
+    let Some(last_raw) = raw_segments.last() else {
+        return Ok(None);
+    };
+    if !is_valid_macro_path_segment(last_raw, true) {
+        return Ok(None);
     }
     if !tokens_is(tokens, j, "!") {
         return Ok(None);
@@ -1159,7 +1186,7 @@ fn collect_test_subtree_external_modules(
         if tokens_ident_is(tokens, i, "mod")
             && matches!(tokens.get(i + 1), Some(tok) if tok.kind == TokKind::Ident)
         {
-            let name = tokens[i + 1].text.clone();
+            let name = normalize_macro_ident(&tokens[i + 1].text);
             if tokens_is(tokens, i + 2, ";") {
                 let mut parts = prefix.to_vec();
                 parts.push(name);
@@ -1823,7 +1850,7 @@ fn parse_cfg_test_item(
     if keyword == "mod" {
         j += 1;
         let name = match tokens.get(j) {
-            Some(tok) if tok.kind == TokKind::Ident => tok.text.clone(),
+            Some(tok) if tok.kind == TokKind::Ident => normalize_macro_ident(&tok.text),
             _ => {
                 return Err(format!("malformed #[cfg(test)] mod item at token {j}"));
             }
@@ -1875,6 +1902,70 @@ fn parse_cfg_test_item(
 
 fn normalize_macro_ident(text: &str) -> String {
     text.strip_prefix("r#").unwrap_or(text).to_string()
+}
+
+fn is_rust_non_path_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "Self"
+            | "static"
+            | "struct"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "abstract"
+            | "become"
+            | "box"
+            | "do"
+            | "final"
+            | "macro"
+            | "override"
+            | "priv"
+            | "try"
+            | "typeof"
+            | "unsized"
+            | "virtual"
+            | "yield"
+            | "gen"
+    )
+}
+
+fn is_valid_macro_path_segment(raw: &str, is_final: bool) -> bool {
+    if let Some(stripped) = raw.strip_prefix("r#") {
+        !matches!(stripped, "self" | "super" | "crate" | "Self")
+    } else if is_rust_non_path_keyword(raw) {
+        false
+    } else {
+        !(is_final && matches!(raw, "self" | "super" | "crate"))
+    }
 }
 
 fn is_validated_macro_path(segments: &[String]) -> bool {
@@ -1948,16 +2039,27 @@ fn production_macro_invocation_end(
     if first.kind != TokKind::Ident {
         return Ok(None);
     }
+    if !is_valid_macro_path_segment(&first.text, false) {
+        return Ok(None);
+    }
+    let mut last_raw = first.text.clone();
     let mut segments = vec![normalize_macro_ident(&first.text)];
     let mut j = start + 1;
     while tokens_is(tokens, j, ":") && tokens_is(tokens, j + 1, ":") {
         match tokens.get(j + 2) {
             Some(tok) if tok.kind == TokKind::Ident => {
+                if !is_valid_macro_path_segment(&tok.text, false) {
+                    return Ok(None);
+                }
+                last_raw = tok.text.clone();
                 segments.push(normalize_macro_ident(&tok.text));
                 j += 3;
             }
             _ => return Ok(None),
         }
+    }
+    if !is_valid_macro_path_segment(&last_raw, true) {
+        return Ok(None);
     }
     if !tokens_is(tokens, j, "!") {
         return Ok(None);
@@ -2055,7 +2157,7 @@ fn strip_cfg_test_range(
             out.push(tokens[i].clone());
             out.push(tokens[i + 1].clone());
             out.push(tokens[i + 2].clone());
-            let mod_name = tokens[i + 1].text.clone();
+            let mod_name = normalize_macro_ident(&tokens[i + 1].text);
             module_path.push(mod_name);
             strip_cfg_test_range(tokens, i + 3, close - 1, module_path, out, external)?;
             module_path.pop();
@@ -2067,16 +2169,70 @@ fn strip_cfg_test_range(
             i = def_end;
             continue;
         }
-        if let Some((macro_end, segments)) = production_macro_invocation_end(tokens, i)? {
-            if !is_validated_macro_path(&segments) {
-                i = macro_end;
-                continue;
+        // `!(expr)` after control-flow keywords is negation, not a macro call.
+        if !control_flow_negation_start(tokens, i) {
+            if let Some((macro_end, segments)) = production_macro_invocation_end(tokens, i)? {
+                if !is_validated_macro_path(&segments) {
+                    i = macro_end;
+                    continue;
+                }
             }
         }
         out.push(tokens[i].clone());
         i += 1;
     }
     Ok(())
+}
+
+/// True when `!(...)` at `start` follows a control-flow keyword (`if`, `while`,
+/// `match`, `return`, `break`, `for ... in`, `let`) or an operator, so it is a
+/// negation of an expression rather than a macro invocation of a
+/// non-path-keyword-named macro.
+fn control_flow_negation_start(tokens: &[Tok], start: usize) -> bool {
+    if !tokens_is(tokens, start, "!") || !tokens_is(tokens, start + 1, "(") {
+        return false;
+    }
+    let Some(previous) = start.checked_sub(1).and_then(|idx| tokens.get(idx)) else {
+        return false;
+    };
+    match previous.kind {
+        TokKind::Ident => matches!(
+            previous.text.as_str(),
+            "if" | "else"
+                | "while"
+                | "match"
+                | "return"
+                | "break"
+                | "continue"
+                | "for"
+                | "in"
+                | "let"
+                | "as"
+                | "where"
+                | "move"
+        ),
+        // The lexer emits single-character puncts, so multi-character
+        // operators show up as their last character.
+        TokKind::Punct => matches!(
+            previous.text.as_str(),
+            "=" | "&"
+                | "|"
+                | "("
+                | ","
+                | "{"
+                | ";"
+                | ">"
+                | "+"
+                | "-"
+                | "*"
+                | "/"
+                | "%"
+                | "<"
+                | "?"
+                | ":"
+        ),
+        _ => false,
+    }
 }
 
 fn strip_cfg_test_modules(tokens: &[Tok]) -> Result<(Vec<Tok>, Vec<String>), String> {
@@ -3807,5 +3963,68 @@ fn missing_module_root_is_rejected() {
     assert!(
         error.contains("missing or unreadable"),
         "error should explain the missing root: {error}"
+    );
+}
+
+#[test]
+fn control_flow_negation_is_not_stripped_as_macro_invocation() {
+    let preserved = [
+        ("if", "fn f() { if !(expr) {} }", "if ! ( expr )"),
+        ("while", "fn f() { while !(expr) {} }", "while ! ( expr )"),
+        (
+            "match",
+            "fn f() { match !(expr) { _ => {} } }",
+            "match ! ( expr )",
+        ),
+        ("return", "fn f() { return !(expr); }", "return ! ( expr )"),
+        ("break", "fn f() { break !(expr); }", "break ! ( expr )"),
+        (
+            "for",
+            "fn f() { for _ in !(expr) {} }",
+            "for _ in ! ( expr )",
+        ),
+        ("in", "fn f() { for _ in !(expr) {} }", "in ! ( expr )"),
+    ];
+    for (label, source, needle) in preserved {
+        let (code, _) = strip_cfg_test_modules(&lex_rust(source).expect("fixture lexes"))
+            .expect("fixture strips");
+        let text = code
+            .iter()
+            .map(|tok| tok.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            text.contains(needle),
+            "{label}: negation after {label} must survive stripping: {text}"
+        );
+    }
+
+    let direct_impl = "impl VectorStore for LadybugStore {\n    async fn nearest_by_raw_distance(&self) { if !(cond()) {} }\n    async fn find_active_exact_content(&self) {}\n}\n";
+    check_contract_overrides(&[("ladybug.rs", direct_impl)])
+        .expect("direct impl must satisfy the override contract");
+
+    let nested_impl = "impl Trait for ! { impl VectorStore for LadybugStore { async fn nearest_by_raw_distance(&self) { if !(cond()) {} } async fn find_active_exact_content(&self) {} } }\n";
+    check_contract_overrides(&[("ladybug.rs", nested_impl)])
+        .expect("impl behind `Trait for !` must survive production filtering");
+
+    let raw_macro = "pub struct LadybugStore;\nr#if! { impl VectorStore for LadybugStore { async fn nearest_by_raw_distance(&self) {} async fn find_active_exact_content(&self) {} } }\n";
+    let error = check_contract_overrides(&[("ladybug.rs", raw_macro)])
+        .expect_err("opaque r#if! macro must not supply the impl");
+    assert!(
+        error.contains("impl VectorStore for LadybugStore"),
+        "error must say the impl is missing: {error}"
+    );
+
+    let self_call = "fn f() { self!(path); }\n";
+    let (code, _) = strip_cfg_test_modules(&lex_rust(self_call).expect("fixture lexes"))
+        .expect("fixture strips");
+    let text = code
+        .iter()
+        .map(|tok| tok.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        text.contains("self ! ( path )"),
+        "self! must not be treated as a macro invocation: {text}"
     );
 }
