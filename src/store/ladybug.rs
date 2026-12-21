@@ -43462,12 +43462,13 @@ eurostrata\src\daemon.rs",
                 i = def_end;
                 continue;
             }
-            if strip_opaque_macros {
-                if let Some((macro_end, segments)) = production_macro_invocation_end(bytes, i)? {
-                    if !is_validated_macro_path(&segments) {
-                        i = macro_end;
-                        continue;
+            if let Some((macro_end, segments)) = production_macro_invocation_end(bytes, i)? {
+                if !is_validated_macro_path(&segments) {
+                    if !strip_opaque_macros {
+                        out.extend_from_slice(&bytes[i..macro_end]);
                     }
+                    i = macro_end;
+                    continue;
                 }
             }
             out.push(bytes[i]);
@@ -57244,11 +57245,38 @@ eurostrata\src\daemon.rs",
         let inside_open_count = guard_count_sequence(opener_body, "Database::new");
         let positive_open_count = guard_count_sequence(&tokens, "Database::new");
         let negative_open_count = guard_count_sequence(&negative_tokens, "Database::new");
+        let negative_inside_open_count = if let Some(negative_opener_at) =
+            guard_find_sequence(&negative_tokens, "fn open_in_mode(")
+        {
+            let negative_body_open = (negative_opener_at..negative_tokens.len()).find(|&idx| {
+                negative_tokens[idx].kind == GuardTokKind::Punct
+                    && (negative_tokens[idx].text == "{" || negative_tokens[idx].text == ";")
+            });
+            match negative_body_open {
+                Some(idx) if negative_tokens[idx].text == "{" => {
+                    match guard_matching_brace_end(&negative_tokens, idx) {
+                        Some(close) => guard_count_sequence(
+                            &negative_tokens[idx + 1..close - 1],
+                            "Database::new",
+                        ),
+                        None => inside_open_count,
+                    }
+                }
+                _ => inside_open_count,
+            }
+        } else {
+            inside_open_count
+        };
         let total_open_count = positive_open_count.max(negative_open_count);
-        let outside_open_count = total_open_count.saturating_sub(inside_open_count);
-        if inside_open_count != 1 || outside_open_count != 0 {
+        let reported_inside_count = if inside_open_count == 0 {
+            0
+        } else {
+            inside_open_count.max(negative_inside_open_count)
+        };
+        let outside_open_count = total_open_count.saturating_sub(reported_inside_count);
+        if inside_open_count != 1 || negative_inside_open_count > 1 || outside_open_count != 0 {
             return Err(format!(
-                "every production open must go through the arm table's shared opener, found {total_open_count} occurrence(s) ({inside_open_count} inside open_in_mode, {outside_open_count} outside)"
+                "every production open must go through the arm table's shared opener, found {total_open_count} occurrence(s) ({reported_inside_count} inside open_in_mode, {outside_open_count} outside)"
             ));
         }
 
@@ -63852,6 +63880,7 @@ eurostrata\src\daemon.rs",
             "match !(Database::new(path, config).is_ok()) { _ => {} }",
             "return !(Database::new(path, config).is_ok());",
             "for _ in !(Database::new(path, config).is_ok()) {}",
+            "else !{ let _ = Database::new(path, config); }",
             "impl Trait for ! { fn sneaky() { let _ = Database::new(path, config); } }",
         ];
         for extra in extras {
@@ -63889,6 +63918,8 @@ eurostrata\src\daemon.rs",
         for (label, prefix) in [
             ("raw-keyword macro", "r#if!"),
             ("crate-path decoy macro", "crate::decoy!"),
+            ("self-path decoy macro", "self::decoy!"),
+            ("super-path decoy macro", "super::decoy!"),
         ] {
             let source = format!("pub fn other() {{}}\n{prefix} {{ {body} }}\n");
             let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
@@ -63909,6 +63940,49 @@ eurostrata\src\daemon.rs",
                 "{label}: error must say production for_testing is missing: {error}"
             );
         }
+    }
+
+    #[test]
+    fn control_flow_macro_path_edge_cases_fail_closed() {
+        for (label, source) in [
+            ("standalone super", "super!(Database::new(path, config))"),
+            ("standalone crate", "crate!(Database::new(path, config))"),
+            (
+                "non-raw keyword path",
+                "foo::if!(Database::new(path, config))",
+            ),
+        ] {
+            assert!(
+                production_macro_invocation_end(source.as_bytes(), 0)
+                    .expect("macro scan must not fail")
+                    .is_none(),
+                "{label}: invalid macro path must not be treated as a macro: {source}"
+            );
+            let fixture = format!(
+                "{}\nfn extra() {{ {source}; }}\n",
+                wal_recovery_source_fixture()
+            );
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), fixture)])
+                .expect("production source readable");
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let error = check_wal_recovery_source_contract(&text).expect_err(&format!(
+                "{label}: unclassified macro path must stay visible"
+            ));
+            assert!(
+                error.contains("every production open"),
+                "{label}: error must name the single-opener invariant: {error}"
+            );
+        }
+        assert!(
+            production_macro_invocation_end(b"r#if! { Database::new(path, config) }", 2)
+                .expect("mid-raw-ident scan must not fail")
+                .is_none(),
+            "r#if scanned from the `if` offset must not be treated as a macro"
+        );
     }
 
     #[test]
@@ -63944,6 +64018,10 @@ eurostrata\src\daemon.rs",
             .expect_err("extra open hidden inside a macro in open_in_mode must fail");
         assert!(error.contains("every production open"), "{error}");
         assert!(error.contains("found 2"), "{error}");
+        assert!(
+            error.contains("2 inside open_in_mode, 0 outside"),
+            "{error}"
+        );
 
         let macro_only_opener = valid_wal.replace(
             "Ok(Database::new(request.local_path, config)?)",
@@ -63994,6 +64072,67 @@ eurostrata\src\daemon.rs",
             .expect_err("module-tree negative census must fail on macro-hidden open");
         let _ = std::fs::remove_dir_all(&tree);
         assert!(tree_error.contains("every production open"), "{tree_error}");
+    }
+
+    #[test]
+    fn wal_recovery_negative_census_preserves_opaque_macro_tokens() {
+        let valid_wal = wal_recovery_source_fixture();
+        let modules = |source: &str| vec![("ladybug.rs".to_string(), source.to_string())];
+
+        let cfg_test_statement_open = format!(
+            "{valid_wal}\nfn extra() {{\n    erase_cfg! {{\n        #[cfg(test)]\n        let _ = Database::new(path, config);\n    }}\n}}\n"
+        );
+        let error = check_wal_recovery_modules_contract(&modules(&cfg_test_statement_open))
+            .expect_err(
+                "an opaque macro must preserve cfg(test) statement tokens in negative census",
+            );
+        assert!(error.contains("every production open"), "{error}");
+
+        let cfg_test_statement_both = format!(
+            "{valid_wal}\nfn extra() {{\n    erase_cfg! {{\n        #[cfg(test)]\n        let _ = SideSet::BOTH;\n    }}\n}}\n"
+        );
+        let error = check_wal_recovery_modules_contract(&modules(&cfg_test_statement_both))
+            .expect_err(
+                "an opaque macro must preserve cfg(test) SideSet tokens in negative census",
+            );
+        assert!(error.contains("both sides"), "{error}");
+
+        let macro_rules_open = format!(
+            "{valid_wal}\nfn extra() {{\n    erase_cfg! {{\n        macro_rules! inner {{ () => {{ Database::new(path, config) }}; }}\n    }}\n}}\n"
+        );
+        let error = check_wal_recovery_modules_contract(&modules(&macro_rules_open)).expect_err(
+            "an opaque macro must preserve nested macro_rules tokens in negative census",
+        );
+        assert!(error.contains("every production open"), "{error}");
+
+        let hidden_root = format!(
+            "{valid_wal}\nfn extra() {{\n    erase_cfg! {{\n        #[cfg(test)]\n        mod hidden;\n    }}\n}}\n"
+        );
+        let hidden_tree = write_temp_ladybug_tree(
+            "negative-opaque-macro-hidden-mod",
+            &[
+                ("ladybug.rs", hidden_root.as_str()),
+                (
+                    "ladybug/hidden.rs",
+                    "fn extra() { tracing::debug!(opened = Database::new(path, config).is_ok()); }\n",
+                ),
+            ],
+        );
+        let hidden_modules = read_ladybug_module_tree(&hidden_tree.join("ladybug.rs"))
+            .expect("fixture module tree readable");
+        let error = check_wal_recovery_modules_contract(&hidden_modules).expect_err(
+            "opaque macro cfg(test) mod must not exclude hidden.rs from negative census",
+        );
+        let _ = std::fs::remove_dir_all(&hidden_tree);
+        assert!(error.contains("every production open"), "{error}");
+
+        let unclosed = "erase_cfg! { Database::new(path, config)";
+        let error = production_ladybug_negative_sources(&modules(unclosed))
+            .expect_err("unclosed opaque macro must fail negative projection");
+        assert!(
+            error.contains("unclosed") && error.contains("macro"),
+            "error must name the unclosed macro: {error}"
+        );
     }
 }
 

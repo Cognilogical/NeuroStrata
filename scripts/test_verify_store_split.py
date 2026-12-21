@@ -26,10 +26,10 @@ M0_GUARD_DELTA_ARTIFACT = (
     / "docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json"
 )
 BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
-EXPECTED_M0_GUARD_DELTA_ADDITIONS = 108
+EXPECTED_M0_GUARD_DELTA_ADDITIONS = 110
 EXPECTED_M0_GUARD_DELTA_CHANGES = 3
 EXPECTED_M0_GUARD_DELTA_SHA256 = (
-    "9dfe75ca68434e87ef03b0f2f4620fde823e83ddeafd8c3cf28ea5cf0c94a016"
+    "d25db3a128c5beb3fef9e3a1ae4152531d967ff3465c593310656d01687c6eec"
 )
 AUTHORITATIVE_TEST_LIST_COMMAND = (
     "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list"
@@ -1823,11 +1823,13 @@ pub(crate) type Alias<T> = Vec<T>;
         for entry in delta["additions"]:
             self.assertEqual(set(entry), {"key", "hash"})
             self.assertRegex(entry["hash"], r"\A[0-9a-f]{64}\Z")
+            self.assertIn(":store::ladybug::tests::", entry["key"])
         for entry in delta["changes"]:
             self.assertEqual(set(entry), {"key", "base_hash", "head_hash"})
             self.assertRegex(entry["base_hash"], r"\A[0-9a-f]{64}\Z")
             self.assertRegex(entry["head_hash"], r"\A[0-9a-f]{64}\Z")
             self.assertNotEqual(entry["base_hash"], entry["head_hash"])
+            self.assertIn(":store::ladybug::tests::", entry["key"])
         self.assertEqual(
             [entry["key"] for entry in delta["additions"]],
             sorted(entry["key"] for entry in delta["additions"]),

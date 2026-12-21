@@ -115,7 +115,7 @@
     },
     {
       "key": "fn:store::ladybug::tests::check_wal_recovery_source_contract_with_negative",
-      "hash": "58555cd3e162b5a8f48446e98e699e5205b458782e9fb227dd2b413047296bdf"
+      "hash": "8ae79bbb0d9f6d015b43062c4ffbfc8f4c881723d95d72a918c87acb8e3cf55e"
     },
     {
       "key": "fn:store::ladybug::tests::collect_test_subtree_external_modules",
@@ -131,11 +131,15 @@
     },
     {
       "key": "fn:store::ladybug::tests::control_flow_macro_path_controls",
-      "hash": "d509e04c6c6c3ef4070555a7ff99605dc7eca61dcfa63d5e084566056439c937"
+      "hash": "8f217638277b5f13e8c6e82b7674cc664a0ab0b75652d7eaccb7f626b5745826"
+    },
+    {
+      "key": "fn:store::ladybug::tests::control_flow_macro_path_edge_cases_fail_closed",
+      "hash": "30f84f822805e117d2b3b77c8f19e114da712d9fb5704eb4989f0887e7f84fc7"
     },
     {
       "key": "fn:store::ladybug::tests::control_flow_negation_is_not_a_macro_invocation",
-      "hash": "6a1034e14d2cf9e36c9497d78acb4e7b5c972270d1cf94c2486c1a390b4299db"
+      "hash": "b92409cb8bf37414a50d926f319a913b5cda00c111f254022da13d2fb8223397"
     },
     {
       "key": "fn:store::ladybug::tests::equivalent_cfg_test_predicates_are_stripped_inline",
@@ -387,7 +391,7 @@
     },
     {
       "key": "fn:store::ladybug::tests::strip_cfg_test_range",
-      "hash": "072045c117d95141a6998861edaf8d60e59d7c03b451c7d7e59bccdac17b5dd4"
+      "hash": "35eee0d0466d9a45e0f9d3662dea0baa662f2696dc3f2a63102c3aee9c930328"
     },
     {
       "key": "fn:store::ladybug::tests::unparseable_cfg_test_items_fail_closed_inline",
@@ -419,7 +423,11 @@
     },
     {
       "key": "fn:store::ladybug::tests::wal_recovery_negative_census_preserves_macro_arguments",
-      "hash": "6d97801aaa050f170fda39e3441bfc19fb24a95a8096b02bb36662e8bbca06ef"
+      "hash": "5adac1832180c11641735fb23b54edbd5ce729c4629f087ff2077adbb9d83876"
+    },
+    {
+      "key": "fn:store::ladybug::tests::wal_recovery_negative_census_preserves_opaque_macro_tokens",
+      "hash": "bb5ee3c4e8ff28ccc2905c40804b124334dd06700067290a21d4dead93670c29"
     },
     {
       "key": "fn:store::ladybug::tests::wal_recovery_source_fixture",

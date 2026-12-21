@@ -1930,70 +1930,19 @@ fn strip_cfg_test_range(
             i = def_end;
             continue;
         }
-        // `!(expr)` after control-flow keywords is negation, not a macro call.
-        if strip_opaque_macros && !control_flow_negation_start(tokens, i) {
-            if let Some((macro_end, segments)) = production_macro_invocation_end(tokens, i)? {
-                if !is_validated_macro_path(&segments) {
-                    i = macro_end;
-                    continue;
+        if let Some((macro_end, segments)) = production_macro_invocation_end(tokens, i)? {
+            if !is_validated_macro_path(&segments) {
+                if !strip_opaque_macros {
+                    out.extend_from_slice(&tokens[i..macro_end]);
                 }
+                i = macro_end;
+                continue;
             }
         }
         out.push(tokens[i].clone());
         i += 1;
     }
     Ok(())
-}
-
-/// True when `!(...)` at `start` follows a control-flow keyword (`if`, `while`,
-/// `match`, `return`, `break`, `for ... in`, `let`) or an operator, so it is a
-/// negation of an expression rather than a macro invocation of a
-/// non-path-keyword-named macro.
-fn control_flow_negation_start(tokens: &[Tok], start: usize) -> bool {
-    if !tokens_is(tokens, start, "!") || !tokens_is(tokens, start + 1, "(") {
-        return false;
-    }
-    let Some(previous) = start.checked_sub(1).and_then(|idx| tokens.get(idx)) else {
-        return false;
-    };
-    match previous.kind {
-        TokKind::Ident => matches!(
-            previous.text.as_str(),
-            "if" | "else"
-                | "while"
-                | "match"
-                | "return"
-                | "break"
-                | "continue"
-                | "for"
-                | "in"
-                | "let"
-                | "as"
-                | "where"
-                | "move"
-        ),
-        // The lexer emits single-character puncts, so multi-character
-        // operators show up as their last character.
-        TokKind::Punct => matches!(
-            previous.text.as_str(),
-            "=" | "&"
-                | "|"
-                | "("
-                | ","
-                | "{"
-                | ";"
-                | ">"
-                | "+"
-                | "-"
-                | "*"
-                | "/"
-                | "%"
-                | "<"
-                | "?"
-                | ":"
-        ),
-        _ => false,
-    }
 }
 
 fn strip_cfg_test_modules(tokens: &[Tok]) -> Result<(Vec<Tok>, Vec<String>), String> {
@@ -4302,6 +4251,10 @@ fn control_flow_negation_is_not_a_macro_invocation_in_recall_guard() {
             "while negation",
             "while !(q.contains(\"AND m.content LIKE '{}'\")) {}",
         ),
+        (
+            "else block negation",
+            "else !{ let _ = q.contains(\"AND m.content LIKE '{}'\"); }",
+        ),
     ] {
         let source = format!("{}\nfn lane() {{ {extra} }}\n", valid_lane_source());
         let error = check_raw_distance_semantic_contract(&[("ladybug.rs", &source)], traits)
@@ -4377,4 +4330,85 @@ fn recall_negative_census_preserves_macro_arguments() {
     );
     check_raw_distance_semantic_contract(&[("ladybug.rs", &macro_rules_decoy)], traits)
         .expect("macro_rules bodies are not executable evidence");
+}
+
+#[test]
+fn macro_path_edge_cases_are_classified_conservatively() {
+    for (label, source) in [
+        ("standalone super", "super!(Database::new(path, config));"),
+        ("standalone crate", "crate!(Database::new(path, config));"),
+        (
+            "non-raw keyword segment",
+            "foo::if!(Database::new(path, config));",
+        ),
+    ] {
+        let tokens = lex_rust(source).expect("fixture lexes");
+        assert!(
+            production_macro_invocation_end(&tokens, 0)
+                .expect("macro scan must not fail")
+                .is_none(),
+            "{label}: invalid macro path must not be treated as a macro: {source}"
+        );
+        let production =
+            production_tokens_from_modules(&[("ladybug.rs", source)]).expect("source readable");
+        let text = production
+            .iter()
+            .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            text.contains("Database : : new"),
+            "{label}: unclassified macro path must remain visible evidence: {text}"
+        );
+    }
+    for prefix in ["self::decoy!", "super::decoy!"] {
+        let source = format!(
+            "{}\n{prefix} {{ const DECOY: &str = \"AND m.content LIKE '{{}}'\"; }}\n",
+            valid_lane_source()
+        );
+        let production = production_tokens_from_modules(&[("ladybug.rs", source.as_str())])
+            .expect("source readable");
+        let text = production
+            .iter()
+            .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !text.contains("LIKE") && !text.contains("DECOY"),
+            "{prefix}: validated-root macro must be excluded from positive evidence: {text}"
+        );
+    }
+}
+
+#[test]
+fn recall_negative_census_preserves_opaque_macro_tokens() {
+    let traits = valid_traits_source();
+    for (label, extra) in [
+        (
+            "cfg(test) statement inside opaque macro",
+            "fn extra() { erase_cfg! { #[cfg(test)] let _ = \"AND m.content LIKE '{}'\"; } }\n",
+        ),
+        (
+            "macro_rules inside opaque macro",
+            "fn extra() { erase_cfg! { macro_rules! inner { () => { \"AND m.content LIKE '{}'\" }; } } }\n",
+        ),
+    ] {
+        let source = format!("{}{extra}", valid_lane_source());
+        let error = check_raw_distance_semantic_contract(&[("ladybug.rs", &source)], traits)
+            .expect_err(&format!(
+                "{label}: LIKE inside opaque macro must fail the negative recall guard"
+            ));
+        assert!(
+            error.contains("must never degrade to LIKE"),
+            "{label}: error must name LIKE degradation: {error}"
+        );
+    }
+
+    let error =
+        production_tokens_from_modules_with_macro_mode(&[("ladybug.rs", "erase_cfg! { x")], false)
+            .expect_err("unclosed opaque macro must fail negative projection");
+    assert!(
+        error.contains("unclosed") && error.contains("macro"),
+        "error must name the unclosed macro: {error}"
+    );
 }
