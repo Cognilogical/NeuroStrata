@@ -983,51 +983,6 @@ fn cfg_test_macro_invocation_end(tokens: &[Tok], start: usize) -> Result<Option<
     Ok(Some(end))
 }
 
-fn cfg_test_non_item_start(tokens: &[Tok], j: usize) -> bool {
-    let Some(tok) = tokens.get(j) else {
-        return false;
-    };
-    if tok.kind == TokKind::Ident {
-        if matches!(
-            tok.text.as_str(),
-            "if" | "else"
-                | "let"
-                | "match"
-                | "for"
-                | "while"
-                | "loop"
-                | "return"
-                | "break"
-                | "continue"
-                | "move"
-                | "in"
-                | "as"
-                | "where"
-                | "true"
-                | "false"
-                | "await"
-        ) {
-            return true;
-        }
-        return matches!(
-            tokens.get(j + 1),
-            Some(next)
-                if next.kind == TokKind::Punct
-                    && matches!(
-                        next.text.as_str(),
-                        "." | ":" | "(" | "=" | "," | ")" | ";" | "?" | "[" | "]"
-                    )
-        );
-    }
-    if tok.kind == TokKind::Punct {
-        return matches!(
-            tok.text.as_str(),
-            "&" | "(" | "[" | "{" | "*" | "!" | "-" | "|" | "?" | "," | "." | ":"
-        );
-    }
-    tok.kind == TokKind::Literal
-}
-
 fn collect_test_subtree_external_modules(
     tokens: &[Tok],
     start: usize,
@@ -1091,6 +1046,15 @@ fn cfg_test_statement_start(tokens: &[Tok], j: usize) -> bool {
     let Some(tok) = tokens.get(j) else {
         return false;
     };
+    if tok.kind == TokKind::Literal {
+        return true;
+    }
+    if tok.kind == TokKind::Punct {
+        return matches!(
+            tok.text.as_str(),
+            "&" | "(" | "[" | "{" | "*" | "!" | "-" | "|" | "?" | "," | "." | ":" | "+"
+        );
+    }
     if tok.kind != TokKind::Ident {
         return false;
     }
@@ -1106,16 +1070,43 @@ fn cfg_test_statement_start(tokens: &[Tok], j: usize) -> bool {
             | "break"
             | "continue"
             | "move"
+            | "true"
+            | "false"
     ) {
         return true;
     }
-    if matches!(
+    if matches!(tok.text.as_str(), "else" | "in" | "as" | "where" | "await") {
+        return false;
+    }
+    matches!(
         tokens.get(j + 1),
-        Some(next) if next.kind == TokKind::Punct && (next.text == "." || next.text == "(")
-    ) {
-        return true;
-    }
-    tokens_is(tokens, j + 1, ":") && tokens_is(tokens, j + 2, ":")
+        Some(next)
+            if next.kind == TokKind::Punct
+                && matches!(
+                    next.text.as_str(),
+                    "." | ":"
+                        | "("
+                        | "="
+                        | ","
+                        | ")"
+                        | ";"
+                        | "?"
+                        | "["
+                        | "]"
+                        | "{"
+                        | "!"
+                        | "+"
+                        | "-"
+                        | "*"
+                        | "/"
+                        | "%"
+                        | "<"
+                        | ">"
+                        | "&"
+                        | "|"
+                        | "^"
+                )
+    )
 }
 
 fn find_cfg_test_statement_end(
@@ -1127,8 +1118,23 @@ fn find_cfg_test_statement_end(
         return Ok(None);
     }
     let first = tokens[start].text.as_str();
+    let is_if = first == "if";
     let control = matches!(first, "if" | "match" | "for" | "while" | "loop");
+    let allow_comma = !matches!(
+        first,
+        "let"
+            | "if"
+            | "match"
+            | "for"
+            | "while"
+            | "loop"
+            | "return"
+            | "break"
+            | "continue"
+            | "move"
+    );
     let unclosed = || format!("unclosed attributed #[cfg(test)] statement at token {start}");
+    let malformed = || format!("malformed attributed #[cfg(test)] statement at token {start}");
     let mut j = start;
     while j < end {
         let text = tokens[j].text.as_str();
@@ -1143,7 +1149,7 @@ fn find_cfg_test_statement_end(
         if text == "{" {
             j = matching_delim_end(tokens, j, "{", "}").ok_or_else(unclosed)?;
             if control {
-                if first == "if" {
+                if is_if {
                     while tokens_ident_is(tokens, j, "else") {
                         j += 1;
                         if tokens_ident_is(tokens, j, "if") {
@@ -1167,32 +1173,66 @@ fn find_cfg_test_statement_end(
                                     break;
                                 }
                                 if tokens_is(tokens, j, ";") || tokens_is(tokens, j, "}") {
-                                    return Ok(None);
+                                    return Err(malformed());
                                 }
                                 j += 1;
                             }
                             if !found_block {
-                                return Ok(None);
+                                return Err(malformed());
                             }
                         } else if tokens_is(tokens, j, "{") {
                             j = matching_delim_end(tokens, j, "{", "}").ok_or_else(unclosed)?;
                             break;
                         } else {
-                            return Ok(None);
+                            return Err(malformed());
                         }
                     }
                 }
-                if tokens_is(tokens, j, ";") {
+                loop {
+                    if tokens_is(tokens, j, ".") {
+                        j += 1;
+                        match tokens.get(j) {
+                            Some(tok)
+                                if tok.kind == TokKind::Ident || tok.kind == TokKind::Literal =>
+                            {
+                                j += 1;
+                            }
+                            _ => return Err(malformed()),
+                        }
+                        continue;
+                    }
+                    if tokens_is(tokens, j, "?") {
+                        j += 1;
+                        continue;
+                    }
+                    if tokens_is(tokens, j, "(") {
+                        j = matching_delim_end(tokens, j, "(", ")").ok_or_else(unclosed)?;
+                        continue;
+                    }
+                    if tokens_is(tokens, j, "[") {
+                        j = matching_delim_end(tokens, j, "[", "]").ok_or_else(unclosed)?;
+                        continue;
+                    }
+                    break;
+                }
+                if tokens_is(tokens, j, ";") || tokens_is(tokens, j, ",") {
                     j += 1;
+                    return Ok(Some(j));
                 }
                 return Ok(Some(j));
             }
             continue;
         }
         if text == "}" || text == ")" || text == "]" {
+            if allow_comma {
+                return Ok(Some(j));
+            }
             return Err(unclosed());
         }
         if text == ";" {
+            return Ok(Some(j + 1));
+        }
+        if allow_comma && text == "," {
             return Ok(Some(j + 1));
         }
         j += 1;
@@ -1265,11 +1305,12 @@ fn parse_cfg_test_item(
     let keyword = match tokens.get(j) {
         Some(tok) if tok.kind == TokKind::Ident => tok.text.as_str(),
         _ => {
-            if cfg_test_non_item_start(tokens, j) {
-                if let Some(end) = find_cfg_test_statement_end(tokens, j, tokens.len())? {
-                    return Ok(Some((end, Vec::new())));
-                }
-                return Ok(None);
+            if cfg_test_statement_start(tokens, j) {
+                let end =
+                    find_cfg_test_statement_end(tokens, j, tokens.len())?.ok_or_else(|| {
+                        format!("malformed attributed #[cfg(test)] statement at token {j}")
+                    })?;
+                return Ok(Some((end, Vec::new())));
             }
             return Err(format!(
                 "unsupported #[cfg(test)] item at token {j}: {}",
@@ -1288,16 +1329,17 @@ fn parse_cfg_test_item(
             | "break"
             | "continue"
             | "move"
+            | "true"
+            | "false"
     ) {
         let end = find_cfg_test_statement_end(tokens, j, tokens.len())?
             .ok_or_else(|| format!("malformed #[cfg(test)] attributed statement at token {j}"))?;
         return Ok(Some((end, Vec::new())));
     }
-    if matches!(
-        keyword,
-        "else" | "in" | "as" | "where" | "true" | "false" | "await"
-    ) {
-        return Ok(None);
+    if matches!(keyword, "else" | "in" | "as" | "where" | "await") {
+        return Err(format!(
+            "unsupported attributed #[cfg(test)] keyword at token {j}: {keyword}"
+        ));
     }
     if keyword == "mod" {
         j += 1;
@@ -1342,11 +1384,10 @@ fn parse_cfg_test_item(
     if let Some(end) = cfg_test_macro_invocation_end(tokens, j)? {
         return Ok(Some((end, Vec::new())));
     }
-    if cfg_test_non_item_start(tokens, j) {
-        if let Some(end) = find_cfg_test_statement_end(tokens, j, tokens.len())? {
-            return Ok(Some((end, Vec::new())));
-        }
-        return Ok(None);
+    if cfg_test_statement_start(tokens, j) {
+        let end = find_cfg_test_statement_end(tokens, j, tokens.len())?
+            .ok_or_else(|| format!("malformed attributed #[cfg(test)] statement at token {j}"))?;
+        return Ok(Some((end, Vec::new())));
     }
     Err(format!(
         "unsupported #[cfg(test)] item at token {j}: {keyword}"
@@ -1829,6 +1870,61 @@ fn attributed_cfg_test_let_statements_do_not_supply_raw_guard_evidence() {
     let production_statement = "pub struct LadybugStore;\nfn holder() {\n    #[cfg(not(test))]\n    let _ = 1;\n}\nimpl VectorStore for LadybugStore {\n    async fn nearest_by_raw_distance(&self) {}\n    async fn find_active_exact_content(&self) {}\n}\n";
     check_contract_overrides(&[("ladybug.rs", production_statement)])
         .expect("a non-test attributed statement must stay production");
+}
+
+#[test]
+fn attributed_cfg_test_expression_statements_do_not_supply_raw_guard_evidence() {
+    let impl_body = "impl VectorStore for LadybugStore { async fn nearest_by_raw_distance(&self) {} async fn find_active_exact_content(&self) {} }";
+    let attribution_cases = [
+        ("assignment", format!("x = {{ {impl_body} 0 }};")),
+        ("punctuation", format!("&{{ {impl_body} 0 }};")),
+    ];
+    for (label, statement) in attribution_cases {
+        let source = format!(
+            "pub struct LadybugStore;\nfn holder() {{\n    #[cfg(test)]\n    {statement}\n}}\n"
+        );
+        let error = check_contract_overrides(&[("ladybug.rs", source.as_str())]).expect_err(
+            &format!("{label}: attributed cfg(test) statement must not supply impl evidence"),
+        );
+        assert!(
+            error.contains("impl VectorStore for LadybugStore"),
+            "{label}: error must say the production impl is missing: {error}"
+        );
+    }
+
+    for (label, source) in [
+        (
+            "literal",
+            "pub fn keep() {}\n#[cfg(test)]\n\"FORBIDDEN_LITERAL\";\n",
+        ),
+        (
+            "punctuation literal",
+            "pub fn keep() {}\n#[cfg(test)]\n&\"FORBIDDEN_LITERAL\";\n",
+        ),
+        (
+            "balanced-brace string condition",
+            "pub fn keep() {}\n#[cfg(test)]\nif flag == \"{\" {\n} else if other == \"{}\" {\n    let _ = \"FORBIDDEN_LITERAL\";\n} else {\n}\n",
+        ),
+    ] {
+        let tokens = lex_rust(source).unwrap_or_else(|error| panic!("{label}: must lex: {error}"));
+        let (code, _) = strip_cfg_test_modules(&tokens)
+            .unwrap_or_else(|error| panic!("{label}: statement must strip: {error}"));
+        let text = code
+            .iter()
+            .map(|tok| tok.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !text.contains("FORBIDDEN_LITERAL"),
+            "{label}: attributed cfg(test) statement must be stripped: {text}"
+        );
+    }
+
+    let production = format!(
+        "pub struct LadybugStore;\nfn holder() {{\n    #[cfg(not(test))]\n    x = {{ {impl_body} 0 }};\n}}\n"
+    );
+    check_contract_overrides(&[("ladybug.rs", production.as_str())])
+        .expect("non-test attributed assignment must remain production evidence");
 }
 
 #[test]

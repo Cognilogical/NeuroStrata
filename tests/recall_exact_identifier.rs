@@ -846,51 +846,6 @@ fn cfg_test_macro_invocation_end(tokens: &[Tok], start: usize) -> Result<Option<
     Ok(Some(end))
 }
 
-fn cfg_test_non_item_start(tokens: &[Tok], j: usize) -> bool {
-    let Some(tok) = tokens.get(j) else {
-        return false;
-    };
-    if tok.kind == TokKind::Ident {
-        if matches!(
-            tok.text.as_str(),
-            "if" | "else"
-                | "let"
-                | "match"
-                | "for"
-                | "while"
-                | "loop"
-                | "return"
-                | "break"
-                | "continue"
-                | "move"
-                | "in"
-                | "as"
-                | "where"
-                | "true"
-                | "false"
-                | "await"
-        ) {
-            return true;
-        }
-        return matches!(
-            tokens.get(j + 1),
-            Some(next)
-                if next.kind == TokKind::Punct
-                    && matches!(
-                        next.text.as_str(),
-                        "." | ":" | "(" | "=" | "," | ")" | ";" | "?" | "[" | "]"
-                    )
-        );
-    }
-    if tok.kind == TokKind::Punct {
-        return matches!(
-            tok.text.as_str(),
-            "&" | "(" | "[" | "{" | "*" | "!" | "-" | "|" | "?" | "," | "." | ":"
-        );
-    }
-    tok.kind == TokKind::Literal
-}
-
 fn collect_test_subtree_external_modules(
     tokens: &[Tok],
     start: usize,
@@ -954,6 +909,15 @@ fn cfg_test_statement_start(tokens: &[Tok], j: usize) -> bool {
     let Some(tok) = tokens.get(j) else {
         return false;
     };
+    if tok.kind == TokKind::Literal {
+        return true;
+    }
+    if tok.kind == TokKind::Punct {
+        return matches!(
+            tok.text.as_str(),
+            "&" | "(" | "[" | "{" | "*" | "!" | "-" | "|" | "?" | "," | "." | ":" | "+"
+        );
+    }
     if tok.kind != TokKind::Ident {
         return false;
     }
@@ -969,16 +933,43 @@ fn cfg_test_statement_start(tokens: &[Tok], j: usize) -> bool {
             | "break"
             | "continue"
             | "move"
+            | "true"
+            | "false"
     ) {
         return true;
     }
-    if matches!(
+    if matches!(tok.text.as_str(), "else" | "in" | "as" | "where" | "await") {
+        return false;
+    }
+    matches!(
         tokens.get(j + 1),
-        Some(next) if next.kind == TokKind::Punct && (next.text == "." || next.text == "(")
-    ) {
-        return true;
-    }
-    tokens_is(tokens, j + 1, ":") && tokens_is(tokens, j + 2, ":")
+        Some(next)
+            if next.kind == TokKind::Punct
+                && matches!(
+                    next.text.as_str(),
+                    "." | ":"
+                        | "("
+                        | "="
+                        | ","
+                        | ")"
+                        | ";"
+                        | "?"
+                        | "["
+                        | "]"
+                        | "{"
+                        | "!"
+                        | "+"
+                        | "-"
+                        | "*"
+                        | "/"
+                        | "%"
+                        | "<"
+                        | ">"
+                        | "&"
+                        | "|"
+                        | "^"
+                )
+    )
 }
 
 fn find_cfg_test_statement_end(
@@ -990,8 +981,23 @@ fn find_cfg_test_statement_end(
         return Ok(None);
     }
     let first = tokens[start].text.as_str();
+    let is_if = first == "if";
     let control = matches!(first, "if" | "match" | "for" | "while" | "loop");
+    let allow_comma = !matches!(
+        first,
+        "let"
+            | "if"
+            | "match"
+            | "for"
+            | "while"
+            | "loop"
+            | "return"
+            | "break"
+            | "continue"
+            | "move"
+    );
     let unclosed = || format!("unclosed attributed #[cfg(test)] statement at token {start}");
+    let malformed = || format!("malformed attributed #[cfg(test)] statement at token {start}");
     let mut j = start;
     while j < end {
         let text = tokens[j].text.as_str();
@@ -1006,7 +1012,7 @@ fn find_cfg_test_statement_end(
         if text == "{" {
             j = matching_delim_end(tokens, j, "{", "}").ok_or_else(unclosed)?;
             if control {
-                if first == "if" {
+                if is_if {
                     while tokens_ident_is(tokens, j, "else") {
                         j += 1;
                         if tokens_ident_is(tokens, j, "if") {
@@ -1030,32 +1036,66 @@ fn find_cfg_test_statement_end(
                                     break;
                                 }
                                 if tokens_is(tokens, j, ";") || tokens_is(tokens, j, "}") {
-                                    return Ok(None);
+                                    return Err(malformed());
                                 }
                                 j += 1;
                             }
                             if !found_block {
-                                return Ok(None);
+                                return Err(malformed());
                             }
                         } else if tokens_is(tokens, j, "{") {
                             j = matching_delim_end(tokens, j, "{", "}").ok_or_else(unclosed)?;
                             break;
                         } else {
-                            return Ok(None);
+                            return Err(malformed());
                         }
                     }
                 }
-                if tokens_is(tokens, j, ";") {
+                loop {
+                    if tokens_is(tokens, j, ".") {
+                        j += 1;
+                        match tokens.get(j) {
+                            Some(tok)
+                                if tok.kind == TokKind::Ident || tok.kind == TokKind::Literal =>
+                            {
+                                j += 1;
+                            }
+                            _ => return Err(malformed()),
+                        }
+                        continue;
+                    }
+                    if tokens_is(tokens, j, "?") {
+                        j += 1;
+                        continue;
+                    }
+                    if tokens_is(tokens, j, "(") {
+                        j = matching_delim_end(tokens, j, "(", ")").ok_or_else(unclosed)?;
+                        continue;
+                    }
+                    if tokens_is(tokens, j, "[") {
+                        j = matching_delim_end(tokens, j, "[", "]").ok_or_else(unclosed)?;
+                        continue;
+                    }
+                    break;
+                }
+                if tokens_is(tokens, j, ";") || tokens_is(tokens, j, ",") {
                     j += 1;
+                    return Ok(Some(j));
                 }
                 return Ok(Some(j));
             }
             continue;
         }
         if text == "}" || text == ")" || text == "]" {
+            if allow_comma {
+                return Ok(Some(j));
+            }
             return Err(unclosed());
         }
         if text == ";" {
+            return Ok(Some(j + 1));
+        }
+        if allow_comma && text == "," {
             return Ok(Some(j + 1));
         }
         j += 1;
@@ -1128,11 +1168,12 @@ fn parse_cfg_test_item(
     let keyword = match tokens.get(j) {
         Some(tok) if tok.kind == TokKind::Ident => tok.text.as_str(),
         _ => {
-            if cfg_test_non_item_start(tokens, j) {
-                if let Some(end) = find_cfg_test_statement_end(tokens, j, tokens.len())? {
-                    return Ok(Some((end, Vec::new())));
-                }
-                return Ok(None);
+            if cfg_test_statement_start(tokens, j) {
+                let end =
+                    find_cfg_test_statement_end(tokens, j, tokens.len())?.ok_or_else(|| {
+                        format!("malformed attributed #[cfg(test)] statement at token {j}")
+                    })?;
+                return Ok(Some((end, Vec::new())));
             }
             return Err(format!(
                 "unsupported #[cfg(test)] item at token {j}: {}",
@@ -1151,16 +1192,17 @@ fn parse_cfg_test_item(
             | "break"
             | "continue"
             | "move"
+            | "true"
+            | "false"
     ) {
         let end = find_cfg_test_statement_end(tokens, j, tokens.len())?
             .ok_or_else(|| format!("malformed #[cfg(test)] attributed statement at token {j}"))?;
         return Ok(Some((end, Vec::new())));
     }
-    if matches!(
-        keyword,
-        "else" | "in" | "as" | "where" | "true" | "false" | "await"
-    ) {
-        return Ok(None);
+    if matches!(keyword, "else" | "in" | "as" | "where" | "await") {
+        return Err(format!(
+            "unsupported attributed #[cfg(test)] keyword at token {j}: {keyword}"
+        ));
     }
     if keyword == "mod" {
         j += 1;
@@ -1205,11 +1247,10 @@ fn parse_cfg_test_item(
     if let Some(end) = cfg_test_macro_invocation_end(tokens, j)? {
         return Ok(Some((end, Vec::new())));
     }
-    if cfg_test_non_item_start(tokens, j) {
-        if let Some(end) = find_cfg_test_statement_end(tokens, j, tokens.len())? {
-            return Ok(Some((end, Vec::new())));
-        }
-        return Ok(None);
+    if cfg_test_statement_start(tokens, j) {
+        let end = find_cfg_test_statement_end(tokens, j, tokens.len())?
+            .ok_or_else(|| format!("malformed attributed #[cfg(test)] statement at token {j}"))?;
+        return Ok(Some((end, Vec::new())));
     }
     Err(format!(
         "unsupported #[cfg(test)] item at token {j}: {keyword}"
@@ -1835,6 +1876,63 @@ fn attributed_cfg_test_let_statements_do_not_supply_recall_guard_evidence() {
         valid_traits_source(),
     )
     .expect("a non-test attributed statement must stay production evidence");
+}
+
+#[test]
+fn attributed_cfg_test_expression_statements_do_not_supply_recall_guard_evidence() {
+    let production_without_exact =
+        valid_lane_source().replace("AND m.content = '{}'", "AND m.content = 'other'");
+    for (label, statement) in [
+        ("assignment", "x = \"AND m.content = '{}'\";"),
+        ("literal", "\"AND m.content = '{}'\";"),
+        ("punctuation", "&\"AND m.content = '{}'\";"),
+    ] {
+        let attributed_only = format!(
+            "{production_without_exact}\nfn holder() {{\n    #[cfg(test)]\n    {statement}\n}}\n"
+        );
+        let error = check_raw_distance_semantic_contract(
+            &[("ladybug.rs", attributed_only.as_str())],
+            valid_traits_source(),
+        )
+        .expect_err(&format!(
+            "{label}: attributed cfg(test) statement must not supply lane evidence"
+        ));
+        assert!(
+            error.contains("exact-content dedup must match content by equality"),
+            "{label}: error should name equality: {error}"
+        );
+    }
+
+    let balanced_fixture = "#[cfg(test)]\nif flag == \"{\" {\n} else if other == \"{}\" {\n    let _ = \"AND m.content = '{}'\";\n} else {\n}\n";
+    let balanced = format!("{production_without_exact}\n{balanced_fixture}");
+    let error = check_raw_distance_semantic_contract(
+        &[("ladybug.rs", balanced.as_str())],
+        valid_traits_source(),
+    )
+    .expect_err("balanced-brace string condition body must not supply lane evidence");
+    assert!(
+        error.contains("exact-content dedup must match content by equality"),
+        "balanced-brace string condition: error should name equality: {error}"
+    );
+
+    for (label, statement) in [
+        ("assignment", "x = \"AND m.content = '{}'\";"),
+        ("literal", "\"AND m.content = '{}'\";"),
+        ("punctuation", "&\"AND m.content = '{}'\";"),
+    ] {
+        let production_statement = format!(
+            "{production_without_exact}\nfn holder() {{\n    #[cfg(not(test))]\n    {statement}\n}}\n"
+        );
+        check_raw_distance_semantic_contract(
+            &[("ladybug.rs", production_statement.as_str())],
+            valid_traits_source(),
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "{label}: non-test attributed expression statement must stay production: {error}"
+            )
+        });
+    }
 }
 
 #[test]
