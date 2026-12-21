@@ -1620,6 +1620,106 @@ fn ci_kani_wrapper_dispatches_standalone_file_to_driver() {
     );
 }
 
+/// F0125 (#746): the TASK_CLAIM section is a census, not a sample. Every
+/// decision the kernel can return has a witness row, and the rows produce
+/// nothing the census does not list -- so a new branch cannot ship with no
+/// parity row, and a census entry cannot outlive its branch.
+#[test]
+fn every_claim_decision_has_a_parity_row() {
+    use formal_kernel::KernelClaimDecision as D;
+    use formal_kernel::KernelClaimState as S;
+    use formal_kernel::KernelHolderRelation as R;
+    use formal_kernel::KernelTaskStatus as T;
+
+    type Input = (T, R, S, bool, bool, bool);
+    let census: &[(D, Input)] = &[
+        (
+            D::IdempotentSameSession,
+            (T::InProgress, R::Caller, S::Live, false, false, false),
+        ),
+        (
+            D::RefuseLiveHolder,
+            (T::InProgress, R::Other, S::Live, false, false, false),
+        ),
+        (
+            D::TakeoverStaleHolder,
+            (T::InProgress, R::Other, S::Stale, false, false, false),
+        ),
+        (
+            D::ClaimFromOpen,
+            (T::Open, R::Unheld, S::Stale, false, false, false),
+        ),
+        (
+            D::DelegateToFsm,
+            (T::Blocked, R::Unheld, S::Stale, false, false, false),
+        ),
+        (
+            D::ReviveOwnEnded,
+            (
+                T::InProgress,
+                R::Caller,
+                S::EndedByHolderSession,
+                false,
+                false,
+                false,
+            ),
+        ),
+        (
+            D::ExplicitTakeover,
+            (T::InProgress, R::Other, S::Live, true, true, true),
+        ),
+        (
+            D::RefuseTakeoverWithoutReason,
+            (T::InProgress, R::Other, S::Live, true, false, true),
+        ),
+        (
+            D::RefuseTakeoverHolderChanged,
+            (T::InProgress, R::Other, S::Live, true, true, false),
+        ),
+    ];
+
+    let mut produced = std::collections::HashSet::new();
+    for &status in TASK_STATUSES.iter() {
+        for relation in [R::Unheld, R::Caller, R::Other] {
+            for state in [S::Live, S::EndedByHolderSession, S::EndedOther, S::Stale] {
+                for takeover in [false, true] {
+                    for has_reason in [false, true] {
+                        for names_holder in [false, true] {
+                            produced.insert(claim_decision_tag(evaluate_claim_decision(
+                                status,
+                                relation,
+                                state,
+                                takeover,
+                                has_reason,
+                                names_holder,
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let census_tags: std::collections::HashSet<&str> =
+        census.iter().map(|(d, _)| claim_decision_tag(*d)).collect();
+    assert_eq!(
+        census_tags, produced,
+        "the census and the parity rows must name the same decisions"
+    );
+    for &(decision, (status, relation, state, takeover, has_reason, names_holder)) in census {
+        assert_eq!(
+            evaluate_claim_decision(status, relation, state, takeover, has_reason, names_holder),
+            decision,
+            "witness for {}",
+            claim_decision_tag(decision)
+        );
+    }
+    let rows = generate_rust_truth_table()
+        .iter()
+        .filter(|l| l.starts_with("TASK_CLAIM|"))
+        .count();
+    assert_eq!(rows, TASK_STATUSES.len() * 3 * 4 * 2 * 2 * 2);
+}
+
 /// Live parity: the Rust kernel's exhaustive truth table must equal the Lean
 /// generated executable's stdout line-for-line.
 #[test]
