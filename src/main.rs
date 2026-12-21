@@ -3919,6 +3919,27 @@ fn pinned_generations_from_daemon_list(
 }
 
 #[cfg(test)]
+mod runtime_tests {
+    /// The engine never drops the buffer of a thread that has ended, so the
+    /// runtime must reuse its blocking threads. The wait is longer than
+    /// Tokio's default of ten seconds, after which it would start a new one.
+    #[test]
+    fn an_idle_blocking_thread_is_reused() {
+        let runtime = super::runtime().unwrap();
+        runtime.block_on(async {
+            let thread = || async {
+                tokio::task::spawn_blocking(|| std::thread::current().id())
+                    .await
+                    .unwrap()
+            };
+            let before = thread().await;
+            tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+            assert_eq!(before, thread().await);
+        });
+    }
+}
+
+#[cfg(test)]
 mod daemon_list_generation_tests {
     use super::pinned_generations_from_daemon_list;
 
@@ -10702,9 +10723,16 @@ async fn run_bus_metrics(
 /// handler's backtrace capture, which would then fault inside the handler
 /// and lose the breadcrumb. `on_thread_start` is the only hook tokio offers
 /// for a per-thread setup, and it covers the worker threads.
+///
+/// Blocking threads never expire. The engine keeps one result buffer per
+/// thread that has run a query and drops it only when the database closes, so
+/// a thread that ends leaves its buffer in the pool for good. Tokio's default
+/// ends a blocking thread after ten idle seconds, which fills the pool over
+/// hours of ordinary use.
 fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_keep_alive(std::time::Duration::MAX)
         .on_thread_start(|| {
             if let Err(e) = crash::install_alt_stack() {
                 tracing::warn!("install_alt_stack failed: {e}");
