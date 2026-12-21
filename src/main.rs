@@ -3920,21 +3920,72 @@ fn pinned_generations_from_daemon_list(
 
 #[cfg(test)]
 mod runtime_tests {
-    /// The engine never drops the buffer of a thread that has ended, so the
+    use lbug::{Connection, Database, SystemConfig};
+    use std::collections::HashSet;
+    use std::sync::{Arc, Barrier};
+
+    const THREADS: usize = 4;
+
+    fn run(db: &Database, query: &str) -> Vec<Vec<lbug::Value>> {
+        let conn = Connection::new(db).unwrap();
+        let rows = conn.query(query).unwrap();
+        rows.map(|row| row.unwrap()).collect()
+    }
+
+    fn pool_bytes(db: &Database) -> u64 {
+        let rows = run(db, "CALL bm_info() RETURN mem_usage");
+        rows[0][0].to_string().parse().unwrap()
+    }
+
+    /// Reads every row, sorted, on `THREADS` blocking threads at once. The
+    /// barrier keeps one thread from serving two of the reads.
+    async fn read_on_all_threads(db: &Arc<Database>) -> HashSet<std::thread::ThreadId> {
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut reads = tokio::task::JoinSet::new();
+        for _ in 0..THREADS {
+            let (db, barrier) = (db.clone(), barrier.clone());
+            reads.spawn_blocking(move || {
+                barrier.wait();
+                let rows = run(&db, "MATCH (n:N) RETURN n.id, n.text ORDER BY n.id");
+                assert_eq!(rows.len(), 1000);
+                std::thread::current().id()
+            });
+        }
+        reads.join_all().await.into_iter().collect()
+    }
+
+    /// The engine never drops the memory of a thread that has ended, so the
     /// runtime must reuse its blocking threads. The wait is longer than
-    /// Tokio's default of ten seconds, after which it would start a new one.
+    /// Tokio's default of ten seconds, after which it would start new ones.
     #[test]
-    fn an_idle_blocking_thread_is_reused() {
+    fn reads_after_an_idle_pause_reuse_threads_and_their_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = SystemConfig::default()
+            .buffer_pool_size(64 * 1024 * 1024)
+            .max_db_size(512 * 1024 * 1024);
+        let db = Arc::new(Database::new(dir.path().join("db"), config).unwrap());
+        run(
+            &db,
+            "CREATE NODE TABLE N(id INT64 PRIMARY KEY, text STRING)",
+        );
+        run(
+            &db,
+            "UNWIND range(1, 1000) AS i CREATE (:N {id: i, text: repeat('x', 1000)})",
+        );
+        run(&db, "CHECKPOINT");
+
         let runtime = super::runtime().unwrap();
         runtime.block_on(async {
-            let thread = || async {
-                tokio::task::spawn_blocking(|| std::thread::current().id())
-                    .await
-                    .unwrap()
-            };
-            let before = thread().await;
+            let threads = read_on_all_threads(&db).await;
+            assert_eq!(threads.len(), THREADS);
+            let before = pool_bytes(&db);
             tokio::time::sleep(std::time::Duration::from_secs(12)).await;
-            assert_eq!(before, thread().await);
+            assert_eq!(read_on_all_threads(&db).await, threads);
+            let after = pool_bytes(&db);
+            assert!(
+                after < before + 1024 * 1024,
+                "the pool grew from {before} to {after} bytes"
+            );
         });
     }
 }
