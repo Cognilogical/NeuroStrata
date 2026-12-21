@@ -58330,9 +58330,12 @@ mod wal_zero_record {
         restore_wal_env(previous_wal);
         drop(_wal_env_serial);
 
+        let Err(refusal) = result else {
+            panic!("the strict default must refuse a torn last commit");
+        };
         assert!(
-            result.is_err(),
-            "the strict default must refuse a torn last commit"
+            refusal.to_string().contains("[accounting:"),
+            "the refusal is the strict WAL one: {refusal}"
         );
         assert_eq!(
             file_len(&wal),

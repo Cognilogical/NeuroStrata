@@ -863,7 +863,12 @@ impl EventOutbox {
 
     fn mark_poisoned_on_disk(&self) {
         let path = self.poison_marker_path();
-        let _ = std::fs::write(&path, b"poisoned\n");
+        if let Err(err) = std::fs::write(&path, b"poisoned\n") {
+            tracing::error!(
+                "event outbox: {} could not be written, so other handles are not stopped: {err}",
+                path.display()
+            );
+        }
     }
 
     /// Serialise one cross-handle / cross-process critical section. The lock
@@ -2013,7 +2018,8 @@ mod tests {
         let path = dir.join(OUTBOX_FILE_NAME);
         let outbox = EventOutbox::open(&dir).expect("the outbox opens");
         // A folder where the offsets write puts its temp file makes it fail.
-        std::fs::create_dir_all(dir.join(format!("{OFFSETS_FILE_NAME}.tmp"))).unwrap();
+        let blocked = dir.join(format!("{OFFSETS_FILE_NAME}.tmp"));
+        std::fs::create_dir(&blocked).unwrap();
         let mut failing = FailAfterFile {
             file: std::fs::OpenOptions::new()
                 .append(true)
@@ -2027,6 +2033,7 @@ mod tests {
             .append_with_target(EventClass::Mesh, &created("victim"), &mut failing)
             .expect_err("the offsets write fails");
         drop(failing);
+        std::fs::remove_dir(&blocked).unwrap();
 
         let other = EventOutbox::open(&dir).expect("a second handle opens");
         let refused = other
