@@ -6,10 +6,6 @@ All notable changes to the NeuroStrata project will be documented in this file.
 
 ## [Unreleased]
 
-### Added
-
-- **Smoke test of the built program (`scripts/smoke-test.mjs`, `docs/features-api/ops/smoke-test.md`).** One script runs a built `neurostrata-mcp` in a container the way an agent does: it starts and restarts the daemon through the MCP program, runs real Claude Code, Codex and OpenCode sessions against a scripted model, and opens a store an older release wrote. It runs on demand; no CI job.
-
 ### Changed
 
 - **Harness plugins preserve whole tool results (#811).** Read, grep, glob, view, and cat results now reach the agent whole, exact repeats included; only the bounded working-set frame carries read metadata. The six adapters and core publish patch releases (`1.14.4` / `0.1.1`). `dehydrateToolOutput`, `dehydrateRepeatedReadOutput`, `TOOL_GC_INLINE_THRESHOLD_BYTES`, `TOOL_GC_HEAD_BYTES`, and `TOOL_GC_TAIL_BYTES` remain deprecated for one compatibility release and never shorten output; `runWorkingSetToolCycle` retains `replacementText: null` and `dehydrated: false`. Read records use one session-file-locked mutation, preserving concurrent frame updates.
