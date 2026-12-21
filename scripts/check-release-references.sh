@@ -161,7 +161,7 @@ report() {
 
 in_list() {
   # in_list <needle> <newline-separated haystack>
-  printf '%s\n' "$2" | grep -qxF -- "$1"
+  grep -qxF -- "$1" <<<"$2"
 }
 
 # path_tokens <line> -- the candidate tree paths a narrative line names.
@@ -207,7 +207,7 @@ check_line() {
       path="${path%?}"
     done
     [ -n "$path" ] || continue
-    if printf '%s' "$path" | grep -qE "$PATH_DIR_PATTERN"; then
+    if grep -qE "$PATH_DIR_PATTERN" <<<"$path"; then
       if [ ! -e "$path" ]; then
         report "$doc" "$lineno" "path" "$ref" "not present in the tree"
       fi

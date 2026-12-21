@@ -857,7 +857,7 @@ jobs:
       - name: Install tools
         shell: bash
         run: |
-          brew install shellcheck jq coreutils
+          brew install shellcheck jq coreutils flock
           echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
 
       - name: Gate fixture tests (system bash 3.2)
