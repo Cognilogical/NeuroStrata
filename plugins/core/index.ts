@@ -2939,6 +2939,13 @@ export class NeuroStrataMCPClient {
   private pendingRoot: string | null = null
   /** Lifecycle reports that empty the context, sent but not answered yet. */
   private reportsInFlight = 0
+  /** The daemon's context epoch last seen per bounded session key. The
+   *  epoch is the daemon's generation counter, not this process's guess:
+   *  a clear or compaction in another process advances it, so a touch
+   *  sends the stale known_epoch and the daemon re-sends what the caller
+   *  may have lost (F0373). Empty after a restart, so the first touch
+   *  re-derives it from the daemon's reply instead of trusting memory. */
+  private contextEpochs = new Map<string, number>()
   /** Daemon memory advisory captured on the last errored tool call, drained by
    *  the plugin's execute.after handler so the agent sees it as a suffix line
    *  rather than an opaque throw. Cleared on every callTool. */
@@ -3024,6 +3031,27 @@ export class NeuroStrataMCPClient {
     if (this.pendingRoot !== null)
       await this.flushSessionEvents(this.pendingRoot)
     return this.pendingRoot !== null || this.reportsInFlight > 0
+  }
+
+  /** The daemon's context epoch this process last saw for a session, if
+   *  any. Unknown after a restart: the first touch sends 0 as known_epoch,
+   *  which no real epoch equals, so the daemon re-sends everything once and
+   *  its reply re-derives the value (F0373). */
+  knownContextEpoch(key: string): number | undefined {
+    return this.contextEpochs.get(key)
+  }
+
+  /** Adopts the daemon's epoch from a file-touch reply. */
+  noteContextEpoch(key: string, epoch: unknown): void {
+    if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 0)
+      return
+    this.contextEpochs.delete(key)
+    this.contextEpochs.set(key, epoch)
+    while (this.contextEpochs.size > FAILED_GIVE_BACKS_MAX_KEYS) {
+      const oldest = this.contextEpochs.keys().next().value
+      if (oldest === undefined) break
+      this.contextEpochs.delete(oldest)
+    }
   }
 
   private async postSessionEventOnce(
@@ -8378,7 +8406,16 @@ const settledPending = new Map<string, string[]>()
  * so a brief outage does not leave a rule marked as sent. Bounded.
  */
 const failedGiveBacks = new Map<string, string[]>()
-const FAILED_GIVE_BACKS_MAX = 64
+/** Per-key budget for a give-back/settle queue, in characters of request
+ *  ids. A request id is a short UUID, so a count cap of 64 dropped healthy
+ *  retries after a brief daemon outage (F0382/V24); a byte budget keeps
+ *  thousands of them while still bounding a pathological payload. */
+const FAILED_GIVE_BACKS_MAX_BYTES = 64 * 1024
+/** Hard entry cap per key: a second bound for ids shorter than budget math
+ *  assumes, so the queue stays bounded whatever the payload shape. */
+const FAILED_GIVE_BACKS_MAX_ENTRIES = 4096
+/** The most keys either queue keeps: one per live session, oldest evicted. */
+const FAILED_GIVE_BACKS_MAX_KEYS = 1024
 
 function boundedSessionKey(session: TouchSession): string {
   // Bounded deterministic key (F0377/V15): never embed raw session strings.
@@ -8395,19 +8432,45 @@ function giveBackKey(namespace: string, session: TouchSession): string {
   return `${namespace}\u0000${boundedSessionKey(session)}`
 }
 
-/** Adds `requests` to `map`'s list for `key`, once each, newest kept. */
+/** Adds `requests` to `map`'s list for `key`, once each, newest kept, and
+ *  bounds the list by bytes rather than by a small entry count: an outage
+ *  that fails 65 give-backs must not lose the oldest one silently (F0382). */
 function appendBounded(
   map: Map<string, string[]>,
   key: string,
   requests: string[]
 ): void {
-  // Merge and dedupe before the cap: a retried request keeps its newest
-  // position instead of appearing twice. The cap drops the oldest requests;
-  // that is safe because the daemon's own settle window releases an
-  // unsettled pending request's keys anyway (SETTLE_AFTER), so a lost
-  // give-back cannot keep a rule marked as sent forever.
-  const kept = [...(map.get(key) ?? []), ...requests]
-  map.set(key, [...new Set(kept)].slice(-FAILED_GIVE_BACKS_MAX))
+  // Merge and dedupe before the cap: a retried request moves to its newest
+  // position instead of appearing twice or aging in place.
+  const kept = [...(map.get(key) ?? [])]
+  for (const request of requests) {
+    const at = kept.indexOf(request)
+    if (at >= 0) kept.splice(at, 1)
+    kept.push(request)
+  }
+  let bytes = kept.reduce((n, request) => n + request.length + 1, 0)
+  let drop = 0
+  while (
+    drop < kept.length &&
+    (bytes > FAILED_GIVE_BACKS_MAX_BYTES ||
+      kept.length - drop > FAILED_GIVE_BACKS_MAX_ENTRIES)
+  ) {
+    bytes -= kept[drop].length + 1
+    drop += 1
+  }
+  if (drop > 0)
+    warnSessionFile(
+      `giveBackOverflow:${key}`,
+      `give-back queue for one session exceeded ${FAILED_GIVE_BACKS_MAX_BYTES} bytes; ${drop} oldest request(s) were dropped. The daemon's settle window releases their keys.`
+    )
+  // Move a re-used key to the newest position so key eviction is LRU.
+  map.delete(key)
+  map.set(key, kept.slice(drop))
+  while (map.size > FAILED_GIVE_BACKS_MAX_KEYS) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
 }
 
 /** Test handle for the bounded give-back bookkeeping (F0377/F0382). */
@@ -8416,7 +8479,9 @@ export const __giveBackTest = {
   giveBackKey,
   appendBounded,
   failed: (): Map<string, string[]> => failedGiveBacks,
-  max: FAILED_GIVE_BACKS_MAX
+  maxBytes: FAILED_GIVE_BACKS_MAX_BYTES,
+  maxEntries: FAILED_GIVE_BACKS_MAX_ENTRIES,
+  maxKeys: FAILED_GIVE_BACKS_MAX_KEYS
 }
 
 /** Gives `requests` back; on failure they are kept for the next call. */
@@ -8459,31 +8524,119 @@ async function settleRequests(
   }
 }
 
+/** One before-handler lookup record, keyed by memory id and revision. */
+interface BeforeHandledTouch {
+  at: number
+  /** Absolute path the memory was recalled for: the after event's only token. */
+  path: string
+  /** Caller session the lookup ran for, when the host named one. */
+  session?: string
+  /** Context epoch the lookup ran in: a reset makes the pair stale. */
+  epoch: number
+}
+
 /**
  * Files the before-handler looked up for a call it let run, by
- * `namespace\0absolute path`, with the time it was recorded. The
- * after-handler consumes an entry once within [`TOUCH_PAIR_TTL_MS`].
+ * `namespace\0memory id\0content revision`, with the time it was recorded.
+ * The after-handler consumes one entry within [`TOUCH_PAIR_TTL_MS`].
  *
- * The pair belongs to one tool call, and hosts report the session on only
- * one side (the before event often has none while the after event names
- * one), so a session- or memory-keyed entry could never match. Memory-level
- * dedup is the daemon's delivery-key ledger; this only avoids repeating the
- * lookup, and the TTL keeps a stale entry from suppressing a later call.
+ * Keying by the resolved memory id (not only the path) means two memories
+ * behind paths that normalize to one key are separate entries: one call can
+ * never consume the other's record (F0372). An entry also carries the
+ * session and epoch it was recorded in, so a stale or cross-session entry
+ * does not suppress a later call's lookup. The pair belongs to one tool
+ * call, and hosts report the session on only one side, so a missing
+ * session on either side still pairs. Memory-level dedup is the daemon's
+ * delivery-key ledger; this only avoids repeating the lookup.
  */
-const beforeHandledTouches = new Map<string, number>()
+const beforeHandledTouches = new Map<string, BeforeHandledTouch>()
 
 /** How long a before-handler record may suppress one after-handler lookup. */
 const TOUCH_PAIR_TTL_MS = 60_000
+/** Bound on remembered pairs: stale ones are pruned first. */
+const TOUCH_PAIR_MAX_ENTRIES = 256
 
-/** Key of one file-touch lookup pair (F0372). */
-function beforeHandledKey(namespace: string, path: string): string {
-  return `${namespace}\u0000${path}`
+/** Key of one remembered memory: namespace, id and content revision. */
+function beforeHandledKey(
+  namespace: string,
+  memoryId: string,
+  revision = ''
+): string {
+  return `${namespace}\u0000${memoryId}\u0000${revision}`
+}
+
+/** Records the memories a before-handler lookup delivered for `path`. */
+function recordBeforeHandled(
+  namespace: string,
+  entries: { memoryKey: string; path: string }[],
+  session?: string,
+  epoch = 0
+): void {
+  const now = Date.now()
+  for (const [key, entry] of beforeHandledTouches) {
+    if (now - entry.at > TOUCH_PAIR_TTL_MS) beforeHandledTouches.delete(key)
+  }
+  for (const entry of entries) {
+    // `memoryKey` is `id:valid_from`: the id names the memory, the revision
+    // the content version it was shown at.
+    const sep = entry.memoryKey.indexOf(':')
+    const key = beforeHandledKey(
+      namespace,
+      sep < 0 ? entry.memoryKey : entry.memoryKey.slice(0, sep),
+      sep < 0 ? '' : entry.memoryKey.slice(sep + 1)
+    )
+    // Re-record at the newest position so the bound evicts the stalest.
+    beforeHandledTouches.delete(key)
+    beforeHandledTouches.set(key, { at: now, path: entry.path, session, epoch })
+  }
+  while (beforeHandledTouches.size > TOUCH_PAIR_MAX_ENTRIES) {
+    const oldest = beforeHandledTouches.keys().next().value
+    if (oldest === undefined) break
+    beforeHandledTouches.delete(oldest)
+  }
+}
+
+/** Consumes one fresh record for `path` that `session` and `epoch` may pair
+ *  with; true when the after handler can skip its duplicate lookup. */
+function consumeBeforeHandled(
+  namespace: string,
+  path: string,
+  session?: string,
+  epoch = 0
+): boolean {
+  const now = Date.now()
+  const prefix = `${namespace}\u0000`
+  let matched: string | undefined
+  for (const [key, entry] of beforeHandledTouches) {
+    if (!key.startsWith(prefix) || entry.path !== path) continue
+    if (now - entry.at > TOUCH_PAIR_TTL_MS) {
+      beforeHandledTouches.delete(key)
+      continue
+    }
+    if (entry.epoch !== epoch) continue
+    if (
+      entry.session !== undefined &&
+      session !== undefined &&
+      entry.session !== session
+    )
+      continue
+    // Keep scanning: a later record is the newer one.
+    matched = key
+  }
+  if (matched === undefined) return false
+  beforeHandledTouches.delete(matched)
+  return true
 }
 
 /** Test handle for the file-touch pair bookkeeping. */
 export const __fileTouchDedupTest = {
   key: beforeHandledKey,
-  ttlMs: TOUCH_PAIR_TTL_MS
+  ttlMs: TOUCH_PAIR_TTL_MS,
+  maxEntries: TOUCH_PAIR_MAX_ENTRIES,
+  record: recordBeforeHandled,
+  consume: consumeBeforeHandled,
+  size: () => beforeHandledTouches.size,
+  reset: () => beforeHandledTouches.clear()
 }
 
 export interface FileMemoryHit {
@@ -8727,6 +8880,9 @@ export interface FileRecall {
   /** The name the block is shown under: the daemon's resolved_path. */
   label: string
   snippets: string[]
+  /** The memories shown whole, as `id:valid_from`: the pair key the after
+   *  handler consumes (F0372). Pointers are not delivered content. */
+  memoryIds: string[]
   /** The file-touch call that recorded it as sent. */
   request?: string
 }
@@ -8768,6 +8924,13 @@ export async function prefetchMemoriesForFiles(
         ...(opts?.agentId ? { agent_id: opts.agentId } : {})
       }
     : {}
+  // The epoch this process last saw from the daemon. 0 when unknown (after
+  // a restart or a first touch): no real epoch equals it, so the daemon
+  // re-sends everything once and its reply re-derives the value (F0373).
+  const epochKey = giveBackKey(namespace, session)
+  const knownEpoch = sessionId
+    ? (mcpClient.knownContextEpoch(epochKey) ?? 0)
+    : undefined
   // The caller's worktree, so the daemon reads that checkout's generation
   // and credits its task, as task_claim's `worktree` does.
   const projectRoot = opts?.projectRoot ?? effectiveProjectRoot(config)
@@ -8797,6 +8960,7 @@ export async function prefetchMemoriesForFiles(
           ...call,
           files,
           request_id: requestId,
+          ...(knownEpoch !== undefined ? { known_epoch: knownEpoch } : {}),
           ...(pending ? { pending: true } : {}),
           ...(retry.length > 0 ? { forget_request: retry } : {}),
           ...(settled.length > 0 ? { settled } : {})
@@ -8805,6 +8969,10 @@ export async function prefetchMemoriesForFiles(
     )
     if (retry.length > 0) failedGiveBacks.delete(retryKey)
     if (settled.length > 0) settledPending.delete(retryKey)
+    // Adopt the daemon's epoch: the next touch compares against it, not
+    // against this process's memory of an older one (F0373).
+    if (sessionId && mcpClient)
+      mcpClient.noteContextEpoch(epochKey, body.context_epoch)
     // A daemon older than file_touch answers as the old planner: each file
     // is looked up as a plain memories_for_file call, as before.
     if (!Array.isArray(body.files)) {
@@ -8879,8 +9047,10 @@ export async function prefetchMemoriesForFiles(
         session,
         ...(pending ? { pending: true } : {})
       })
-    const snippets = parseRawFileRecallEntries(JSON.stringify(entry), path).map(
-      (e) => e.snippet
+    const parsed = parseRawFileRecallEntries(JSON.stringify(entry), path)
+    const snippets = parsed.map((e) => e.snippet)
+    const memoryIds = parsed.flatMap((e) =>
+      e.dedupKey && !e.pointer ? [e.dedupKey] : []
     )
     // A lookup that failed or was skipped is named: it is not a file with
     // nothing found.
@@ -8904,13 +9074,15 @@ export async function prefetchMemoriesForFiles(
       path,
       request: requestId,
       label: asString(entry.resolved_path) ?? path,
-      snippets
+      snippets,
+      memoryIds
     })
   }
   // What the daemon left out (files past its cap, pointers past the
   // budget), as one line of its own.
   const overflow = asString(body.overflow)
-  if (overflow) out.push({ path: '', label: '', snippets: [overflow] })
+  if (overflow)
+    out.push({ path: '', label: '', snippets: [overflow], memoryIds: [] })
   return out
 }
 
@@ -11004,14 +11176,19 @@ const executeAfterHandler = async (
       // (F0388/F0390).
       const dedupKey = `${sessionId ?? '__no_session__'}:${agentId ?? ''}:${epoch}:${fp}`
       const seen = sessionSeenFiles(sessionId)
-      // A before-handler record for this path, still fresh, means the lookup
-      // for this call already happened: consume it once (F0372).
-      const pairKey = beforeHandledKey(config.namespace, fp)
-      const pairedAt = beforeHandledTouches.get(pairKey)
-      if (pairedAt !== undefined) beforeHandledTouches.delete(pairKey)
+      // A before-handler record for one of this path's memories, still
+      // fresh and from this session and epoch, means the lookup for this
+      // call already happened: consume it once (F0372).
+      const pairSession = sessionId
+        ? callerSession(sessionId).sessionId
+        : undefined
       if (
-        pairedAt !== undefined &&
-        Date.now() - pairedAt <= TOUCH_PAIR_TTL_MS
+        consumeBeforeHandled(
+          config.namespace,
+          fp,
+          pairSession,
+          currentSessionEpoch(pairSession)
+        )
       ) {
         // The before-handler already looked this file up for the call.
       } else if (!seen.has(dedupKey)) {
@@ -11215,6 +11392,9 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
 
   // Bug 5: file-touch recall, for every file the call touches.
   let recalls: FileRecall[] = []
+  // The top-level session the recall ran for: the pair key the after
+  // handler pairs with (F0372).
+  let recallPairSession: string | undefined
   if (isFileTouchTool(toolName)) {
     const files = extractFilePaths(args, altArgs, input?.input).map((f) =>
       absoluteToolPath(f, agentDirFromCtx(pluginCtx))
@@ -11231,6 +11411,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     const prefetchSessionId = sessionId
       ? callerSession(sessionId).sessionId
       : sessionId
+    recallPairSession = prefetchSessionId ?? undefined
     recalls = await prefetchMemoriesForFiles(config.namespace, files, {
       recordLedgerDir: config.projectRoot,
       projectRoot: config.projectRoot,
@@ -11245,18 +11426,20 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   // The call runs: its recall is delivered, and the after-handler need not
   // look these files up again.
   const delivered = async () => {
-    if (beforeHandledTouches.size > 256) beforeHandledTouches.clear()
     await confirmPrefetchDelivery(config.namespace, recalls)
-    // Keyed by absolute path (F0372): the after event may name a session the
-    // before event did not, so a session-scoped key could never match. The
-    // entry is consumed once and expires.
-    const now = Date.now()
-    for (const r of recalls)
-      if (r.path)
-        beforeHandledTouches.set(
-          beforeHandledKey(config.namespace, r.path),
-          now
-        )
+    // Keyed by memory id and content revision (F0372): the after event may
+    // name a session the before event did not, so a missing session still
+    // pairs, but a record from another session or epoch never suppresses.
+    recordBeforeHandled(
+      config.namespace,
+      recalls.flatMap((r) =>
+        r.path
+          ? r.memoryIds.map((memoryKey) => ({ memoryKey, path: r.path }))
+          : []
+      ),
+      recallPairSession,
+      currentSessionEpoch(recallPairSession)
+    )
   }
   if (block) {
     input.additionalContext = block

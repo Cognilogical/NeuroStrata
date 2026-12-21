@@ -372,6 +372,13 @@ export declare class NeuroStrataMCPClient {
     private pendingRoot;
     /** Lifecycle reports that empty the context, sent but not answered yet. */
     private reportsInFlight;
+    /** The daemon's context epoch last seen per bounded session key. The
+     *  epoch is the daemon's generation counter, not this process's guess:
+     *  a clear or compaction in another process advances it, so a touch
+     *  sends the stale known_epoch and the daemon re-sends what the caller
+     *  may have lost (F0373). Empty after a restart, so the first touch
+     *  re-derives it from the daemon's reply instead of trusting memory. */
+    private contextEpochs;
     /** Daemon memory advisory captured on the last errored tool call, drained by
      *  the plugin's execute.after handler so the agent sees it as a suffix line
      *  rather than an opaque throw. Cleared on every callTool. */
@@ -397,6 +404,13 @@ export declare class NeuroStrataMCPClient {
      * of the old epoch.
      */
     recallEpochUnsure(): Promise<boolean>;
+    /** The daemon's context epoch this process last saw for a session, if
+     *  any. Unknown after a restart: the first touch sends 0 as known_epoch,
+     *  which no real epoch equals, so the daemon re-sends everything once and
+     *  its reply re-derives the value (F0373). */
+    knownContextEpoch(key: string): number | undefined;
+    /** Adopts the daemon's epoch from a file-touch reply. */
+    noteContextEpoch(key: string, epoch: unknown): void;
     private postSessionEventOnce;
     /**
      * Sends a lifecycle report after any earlier ones still pending for
@@ -943,7 +957,9 @@ type TouchSession = {
 };
 declare function boundedSessionKey(session: TouchSession): string;
 declare function giveBackKey(namespace: string, session: TouchSession): string;
-/** Adds `requests` to `map`'s list for `key`, once each, newest kept. */
+/** Adds `requests` to `map`'s list for `key`, once each, newest kept, and
+ *  bounds the list by bytes rather than by a small entry count: an outage
+ *  that fails 65 give-backs must not lose the oldest one silently (F0382). */
 declare function appendBounded(map: Map<string, string[]>, key: string, requests: string[]): void;
 /** Test handle for the bounded give-back bookkeeping (F0377/F0382). */
 export declare const __giveBackTest: {
@@ -951,14 +967,29 @@ export declare const __giveBackTest: {
     giveBackKey: typeof giveBackKey;
     appendBounded: typeof appendBounded;
     failed: () => Map<string, string[]>;
-    max: number;
+    maxBytes: number;
+    maxEntries: number;
+    maxKeys: number;
 };
-/** Key of one file-touch lookup pair (F0372). */
-declare function beforeHandledKey(namespace: string, path: string): string;
+/** Key of one remembered memory: namespace, id and content revision. */
+declare function beforeHandledKey(namespace: string, memoryId: string, revision?: string): string;
+/** Records the memories a before-handler lookup delivered for `path`. */
+declare function recordBeforeHandled(namespace: string, entries: {
+    memoryKey: string;
+    path: string;
+}[], session?: string, epoch?: number): void;
+/** Consumes one fresh record for `path` that `session` and `epoch` may pair
+ *  with; true when the after handler can skip its duplicate lookup. */
+declare function consumeBeforeHandled(namespace: string, path: string, session?: string, epoch?: number): boolean;
 /** Test handle for the file-touch pair bookkeeping. */
 export declare const __fileTouchDedupTest: {
     key: typeof beforeHandledKey;
     ttlMs: number;
+    maxEntries: number;
+    record: typeof recordBeforeHandled;
+    consume: typeof consumeBeforeHandled;
+    size: () => number;
+    reset: () => void;
 };
 export interface FileMemoryHit {
     id: string;
@@ -973,6 +1004,9 @@ export interface FileRecall {
     /** The name the block is shown under: the daemon's resolved_path. */
     label: string;
     snippets: string[];
+    /** The memories shown whole, as `id:valid_from`: the pair key the after
+     *  handler consumes (F0372). Pointers are not delivered content. */
+    memoryIds: string[];
     /** The file-touch call that recorded it as sent. */
     request?: string;
 }
