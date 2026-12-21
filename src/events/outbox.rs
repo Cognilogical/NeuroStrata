@@ -927,16 +927,25 @@ impl EventOutbox {
     /// offsets write could clobber the first handle's acknowledgments (#8).
     /// The entry list is also refreshed from the WAL so prefix/compaction
     /// decisions see deliveries appended by another handle.
-    fn merge_disk_state(&self, inner: &mut Inner) {
+    fn merge_disk_state(&self, inner: &mut Inner) -> Result<(), EventOutboxError> {
         let path = self.entries_path();
-        if let Ok(raw) = std::fs::read(&path) {
-            let (entries, corrupt, _corrupt_high_seq, opaque_lines, opaque_markers) =
-                parse_entries(&raw, &path);
-            inner.entries = entries;
-            inner.corrupt_skipped = corrupt;
-            inner.opaque_lines = opaque_lines;
-            inner.opaque_markers = opaque_markers;
-        }
+        // A read that fails fails the operation: going on with the stale
+        // in-memory entries would let compaction rewrite the file without
+        // another handle's newer entries, and let this handle reuse their
+        // sequences.
+        let raw = std::fs::read(&path)?;
+        let (entries, corrupt, corrupt_high_seq, opaque_lines, opaque_markers) =
+            parse_entries(&raw, &path);
+        // As at open: never hand out a sequence an entry on disk holds, even
+        // if the offsets file below cannot be read.
+        let max_entry = entries.iter().map(|entry| entry.seq).max().unwrap_or(0);
+        let on_disk = max_entry.max(corrupt_high_seq);
+        inner.next_seq = inner.next_seq.max(on_disk.saturating_add(1));
+        inner.base_seq = inner.base_seq.max(on_disk);
+        inner.entries = entries;
+        inner.corrupt_skipped = corrupt;
+        inner.opaque_lines = opaque_lines;
+        inner.opaque_markers = opaque_markers;
         let disk = read_offsets(&self.dir);
         inner.offsets.base_seq = inner.offsets.base_seq.max(disk.base_seq);
         if inner.offsets.generation == 0 {
@@ -965,6 +974,7 @@ impl EventOutbox {
         let high = inner.offsets.high_water();
         inner.next_seq = inner.next_seq.max(high.saturating_add(1));
         inner.base_seq = inner.base_seq.max(high);
+        Ok(())
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Inner>, EventOutboxError> {
@@ -1003,7 +1013,7 @@ impl EventOutbox {
             let mut inner = self.lock()?;
             // Refresh disk state first so poison/offsets from another handle
             // are visible before we accept more work.
-            self.merge_disk_state(&mut inner);
+            self.merge_disk_state(&mut inner)?;
             if inner.poisoned {
                 return Err(EventOutboxError::Poisoned);
             }
@@ -1252,7 +1262,7 @@ impl EventOutbox {
 
     fn advance_inner(&self, class: EventClass, seq: u64) -> Result<(), EventOutboxError> {
         let mut inner = self.lock()?;
-        self.merge_disk_state(&mut inner);
+        self.merge_disk_state(&mut inner)?;
         let current = inner.offsets.get(class);
         if seq <= current {
             return Ok(());
