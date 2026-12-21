@@ -141,3 +141,22 @@ Commit the verifier and its tests on `refactor/issue-858-ladybug-split`.
 - [ ] **Step 1: Run `git diff --check`, all new script tests, focused Rust tests, and repository-required checks that apply to changed files.**
 - [ ] **Step 2: Run a small independent review and verification panel over the M0 diff (Mistral plus OpenCode free models or fresh independent reviewers); record findings and resolve blockers.**
 - [ ] **Step 3: Record review and test evidence on #873/#874/#875; update milestone M0 when accepted.**
+
+### Task 7: M0 panel hardening and re-verification (TDD)
+
+**Files:**
+
+- Modify: `scripts/verify-store-split.py`
+- Modify: `scripts/test_verify_store_split.py`
+- Modify: `tests/raw_distance_contract.rs`
+- Modify: `tests/recall_exact_identifier.rs`
+- Modify: `tests/vocabulary/v8_decision_test.rs`
+- Modify: `src/store/ladybug.rs` (test helpers only)
+- Modify: `scripts/check-capability-ledger.mjs`
+- Modify: `scripts/test-capability-ledger.mjs`
+
+- [ ] **Step 1: Add failing fixtures for inline-module extraction (`#[cfg(test)] mod name { ... }` vs external `mod name;` + child file), const-generic function body mutation, comment-only/test-only source-guard false positives, symlink fail-closed handling, and capability `.rs.rs` fallback.**
+- [ ] **Step 2: Run focused Python/Node/Rust tests and verify RED.**
+- [ ] **Step 3: Implement explicit inline/external module metadata equivalence, const-generic-aware body boundaries, token/comment-aware production-only source guards, fail-closed symlink/IO handling, and extensionless-only capability sibling fallback.**
+- [ ] **Step 4: Run all focused tests GREEN and record mutation evidence; commit only the allowed files.**
+- [ ] **Step 5: Re-run a small independent verification panel over the fixes and record the verdict before milestone acceptance.**
