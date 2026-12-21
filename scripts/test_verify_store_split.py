@@ -26,10 +26,10 @@ M0_GUARD_DELTA_ARTIFACT = (
     / "docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json"
 )
 BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
-EXPECTED_M0_GUARD_DELTA_ADDITIONS = 50
+EXPECTED_M0_GUARD_DELTA_ADDITIONS = 56
 EXPECTED_M0_GUARD_DELTA_CHANGES = 3
 EXPECTED_M0_GUARD_DELTA_SHA256 = (
-    "f53862c7ed3243555e3e4f43b76138640974678cb69ed772e910d4b6ced6abe8"
+    "4b7bf419f8f4755a6bab1c5c0363d1d84649bacecc26a62a8eb5fab5899f647d"
 )
 AUTHORITATIVE_TEST_LIST_COMMAND = (
     "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list"
@@ -1819,6 +1819,7 @@ fn b() {}
 
 class LayoutGuardTests(unittest.TestCase):
     clustered_rules = (
+        "empty_root",
         "include_macro",
         "missing_root",
         "orphan_file",
@@ -1909,11 +1910,11 @@ class LayoutGuardTests(unittest.TestCase):
         self.assertNotIn("symlink", rules)
         self.assertEqual(doc["counts"]["by_rule"]["oversize_root"], 1)
 
-        write_lines(self.root, "src/store/ladybug.rs", 501)
+        write(self.root, "src/store/ladybug.rs", "fn root() {}\n" + "// line\n" * 500)
         doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
         self.assertEqual([v["rule"] for v in doc["violations"]], ["oversize_root"])
         self.assertEqual(doc["violations"][0]["path"], "src/store/ladybug.rs")
-        write_lines(self.root, "src/store/ladybug.rs", 500)
+        write(self.root, "src/store/ladybug.rs", "fn root() {}\n" + "// line\n" * 499)
         doc = self.parse_layout(run_layout(self.root, "--enforce"), 0)
         self.assertEqual(doc["violations"], [])
         self.assertEqual(doc["files"][0]["lines"], 500)
@@ -2233,15 +2234,15 @@ const B: &[u8] = include_bytes!("b.bin");
     def test_layout_empty_tree_and_output_file_determinism(self) -> None:
         write(self.root, "src/store/ladybug.rs", "")
         (self.root / "src/store/ladybug").mkdir(parents=True, exist_ok=True)
-        doc = self.parse_layout(run_layout(self.root, "--enforce"), 0)
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
         self.assertEqual(doc["mode"], "enforce")
         self.assertEqual(
             doc["files"],
             [{"path": "src/store/ladybug.rs", "lines": 0, "bytes": 0}],
         )
-        self.assertEqual(doc["violations"], [])
         self.assertEqual(
-            doc["counts"]["by_rule"], {rule: 0 for rule in self.clustered_rules}
+            [(v["rule"], v["path"]) for v in doc["violations"]],
+            [("empty_root", "src/store/ladybug.rs")],
         )
 
         out = self.root / "reports" / "nested" / "layout.json"
@@ -2256,6 +2257,38 @@ const B: &[u8] = include_bytes!("b.bin");
         doc = json.loads(first.stdout)
         self.assert_layout_schema(doc)
         self.assertEqual(doc["mode"], "report")
+        self.assertEqual(
+            [(v["rule"], v["path"]) for v in doc["violations"]],
+            [("empty_root", "src/store/ladybug.rs")],
+        )
+
+        for label, body in [
+            ("whitespace-only", " \n\t\n"),
+            ("line-comment-only", "// comment only\n"),
+            ("block-comment-only", "/* block comment\n   still a comment */\n"),
+            ("doc-comment-only", "//! module docs\n/// item docs\n/** block docs */\n"),
+        ]:
+            with self.subTest(comment_only=label):
+                write(self.root, "src/store/ladybug.rs", body)
+                doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
+                self.assertEqual(
+                    [(v["rule"], v["path"]) for v in doc["violations"]],
+                    [("empty_root", "src/store/ladybug.rs")],
+                    label,
+                )
+                report = self.parse_layout(run_layout(self.root), 0)
+                self.assertEqual(
+                    [(v["rule"], v["path"]) for v in report["violations"]],
+                    [("empty_root", "src/store/ladybug.rs")],
+                    label,
+                )
+
+        write(self.root, "src/store/ladybug.rs", "fn root() {}\n")
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 0)
+        self.assertEqual(doc["violations"], [])
+        self.assertEqual(
+            doc["counts"]["by_rule"], {rule: 0 for rule in self.clustered_rules}
+        )
 
     def test_layout_multiple_violations_are_sorted_and_counted(self) -> None:
         write(

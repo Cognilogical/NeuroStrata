@@ -1583,6 +1583,7 @@ def verify_tree(
 LAYOUT_ROOT_REL = "src/store/ladybug.rs"
 LAYOUT_CHILD_DIR_REL = "src/store/ladybug"
 LAYOUT_RULES = (
+    "empty_root",
     "include_macro",
     "missing_root",
     "orphan_file",
@@ -1897,6 +1898,17 @@ def scan_layout(root_arg: str, config: dict, enforce: bool) -> dict:
             )
     by_path = {entry["path"]: entry for entry in files}
     if root_path is not None:
+        if not any(
+            tok.kind not in ("doc", "doc_inner")
+            for tok in tokens_by_rel[LAYOUT_ROOT_REL]
+        ):
+            violations.append(
+                _layout_violation(
+                    "empty_root",
+                    LAYOUT_ROOT_REL,
+                    f"{LAYOUT_ROOT_REL} is empty or comment-only",
+                )
+            )
         lines = by_path[LAYOUT_ROOT_REL]["lines"]
         root_max = config["root_max_lines"]
         if lines > root_max:

@@ -955,27 +955,76 @@ fn parse_cfg_test_item(
     ))
 }
 
-fn strip_cfg_test_modules(tokens: &[Tok]) -> Result<(Vec<Tok>, Vec<String>), String> {
-    let mut out = Vec::new();
-    let mut external = Vec::new();
-    let mut i = 0usize;
-    while i < tokens.len() {
+fn strip_cfg_test_range(
+    tokens: &[Tok],
+    start: usize,
+    end: usize,
+    module_path: &mut Vec<String>,
+    out: &mut Vec<Tok>,
+    external: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut i = start;
+    while i < end {
         if tokens_is(tokens, i, "#") && tokens_is(tokens, i + 1, "[") {
             if let Some((attr_end, is_cfg_test)) = parse_attribute(tokens, i) {
                 if is_cfg_test {
-                    if let Some((end, external_module)) = parse_cfg_test_item(tokens, attr_end)? {
-                        if let Some(name) = external_module {
-                            external.push(name);
+                    if let Some((item_end, external_module)) =
+                        parse_cfg_test_item(tokens, attr_end)?
+                    {
+                        if item_end > end {
+                            return Err(format!(
+                                "cfg(test) item at token {i} escapes its module range"
+                            ));
                         }
-                        i = end;
+                        if let Some(name) = external_module {
+                            let mut parts = module_path.clone();
+                            parts.push(name);
+                            external.push(parts.join("/"));
+                        }
+                        i = item_end;
                         continue;
                     }
                 }
             }
         }
+        if tokens_ident_is(tokens, i, "mod")
+            && matches!(tokens.get(i + 1), Some(tok) if tok.kind == TokKind::Ident)
+            && tokens_is(tokens, i + 2, "{")
+        {
+            let close = matching_delim_end(tokens, i + 2, "{", "}")
+                .ok_or_else(|| format!("unclosed inline mod at token {i}"))?;
+            if close > end {
+                return Err(format!("inline mod at token {i} escapes its module range"));
+            }
+            out.push(tokens[i].clone());
+            out.push(tokens[i + 1].clone());
+            out.push(tokens[i + 2].clone());
+            let mod_name = tokens[i + 1].text.clone();
+            module_path.push(mod_name);
+            strip_cfg_test_range(tokens, i + 3, close - 1, module_path, out, external)?;
+            module_path.pop();
+            out.push(tokens[close - 1].clone());
+            i = close;
+            continue;
+        }
         out.push(tokens[i].clone());
         i += 1;
     }
+    Ok(())
+}
+
+fn strip_cfg_test_modules(tokens: &[Tok]) -> Result<(Vec<Tok>, Vec<String>), String> {
+    let mut out = Vec::new();
+    let mut external = Vec::new();
+    let mut module_path = Vec::new();
+    strip_cfg_test_range(
+        tokens,
+        0,
+        tokens.len(),
+        &mut module_path,
+        &mut out,
+        &mut external,
+    )?;
     Ok((out, external))
 }
 
@@ -1010,9 +1059,9 @@ fn production_tokens_from_modules(
         let (code, external) =
             strip_cfg_test_modules(&tokens).map_err(|error| format!("{rel}: {error}"))?;
         let base = module_child_base(rel);
-        for name in external {
-            excluded.push(format!("{base}{name}.rs"));
-            excluded.push(format!("{base}{name}/"));
+        for external_path in external {
+            excluded.push(format!("{base}{external_path}.rs"));
+            excluded.push(format!("{base}{external_path}/"));
         }
         stripped.push(((*rel).to_string(), code));
     }
@@ -1285,6 +1334,56 @@ fn test_only_impl_is_not_production_evidence() {
         error.contains("no production"),
         "error must say production sources are empty: {error}"
     );
+}
+
+#[test]
+fn nested_external_cfg_test_module_does_not_supply_production_evidence() {
+    let impl_text = "impl VectorStore for LadybugStore {\n    async fn nearest_by_raw_distance(&self) {}\n    async fn find_active_exact_content(&self) {}\n}\n";
+    let cases = [
+        (
+            "nested-inline-fake",
+            "pub struct LadybugStore;\nmod inline {\n    #[cfg(test)]\n    mod fake;\n}\n",
+            "ladybug/inline/fake.rs",
+        ),
+        (
+            "deeply-nested-inline-fake",
+            "pub struct LadybugStore;\nmod outer {\n    mod inner {\n        #[cfg(test)]\n        mod fake;\n    }\n}\n",
+            "ladybug/outer/inner/fake.rs",
+        ),
+    ];
+    for (label, root_source, child_rel) in cases {
+        let sources = [("ladybug.rs", root_source), (child_rel, impl_text)];
+        let error = check_contract_overrides(&sources).expect_err(
+            "a nested externally declared cfg(test) module impl must not satisfy the contract",
+        );
+        assert!(
+            error.contains("impl VectorStore for LadybugStore"),
+            "{label}: error must say the production impl is missing: {error}"
+        );
+    }
+    let dir_sources = [
+        (
+            "ladybug.rs",
+            "pub struct LadybugStore;\nmod inline {\n    #[cfg(test)]\n    mod fake;\n}\n",
+        ),
+        ("ladybug/inline/fake/nested.rs", impl_text),
+    ];
+    let error = check_contract_overrides(&dir_sources)
+        .expect_err("a nested cfg(test) module directory must not satisfy the contract");
+    assert!(
+        error.contains("impl VectorStore for LadybugStore"),
+        "error must say the production impl is missing: {error}"
+    );
+
+    let positive = [
+        (
+            "ladybug.rs",
+            "pub struct LadybugStore;\nmod inline {\n    mod good;\n}\n",
+        ),
+        ("ladybug/inline/good.rs", impl_text),
+    ];
+    check_contract_overrides(&positive)
+        .expect("impl in a real nested production module must satisfy the contract");
 }
 
 #[test]

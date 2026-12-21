@@ -42062,28 +42062,85 @@ eurostrata\src\daemon.rs",
         Err(format!("unsupported #[cfg(test)] item at byte {j}"))
     }
 
-    /// Removes every `#[cfg(test)]`-annotated item (modules, impls, fns,
-    /// consts, statics, structs, enums, traits, types, uses, ...) from
-    /// comment-stripped Rust code, returning the remaining code and the
-    /// externally declared test-module names.
-    fn strip_cfg_test_modules_from_code(code: &str) -> Result<(String, Vec<String>), String> {
-        let bytes = code.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut external = Vec::new();
-        let mut i = 0usize;
-        while i < bytes.len() {
+    fn inline_mod_keyword_at(bytes: &[u8], at: usize) -> bool {
+        if !keyword_at(bytes, at, b"mod") {
+            return false;
+        }
+        if at > 0 {
+            let previous = bytes[at - 1];
+            if previous.is_ascii_alphanumeric() || previous == b'_' {
+                return false;
+            }
+            if previous == b'#'
+                && at >= 2
+                && bytes[at - 2] == b'r'
+                && (at == 2 || !(bytes[at - 3].is_ascii_alphanumeric() || bytes[at - 3] == b'_'))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn strip_cfg_test_range(
+        bytes: &[u8],
+        start: usize,
+        end: usize,
+        module_path: &mut Vec<String>,
+        out: &mut Vec<u8>,
+        external: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let mut i = start;
+        while i < end {
             if let Some(lit_end) = rust_literal_end(bytes, i) {
-                out.extend_from_slice(&bytes[i..lit_end]);
-                i = lit_end;
+                let capped = lit_end.min(end);
+                out.extend_from_slice(&bytes[i..capped]);
+                i = capped;
                 continue;
             }
             if bytes[i] == b'#' {
                 if let Some(attr_end) = cfg_test_attr_end(bytes, i) {
-                    if let Some((end, external_module)) = parse_cfg_test_item(bytes, attr_end)? {
-                        if let Some(name) = external_module {
-                            external.push(name);
+                    if let Some((item_end, external_module)) = parse_cfg_test_item(bytes, attr_end)?
+                    {
+                        if item_end > end {
+                            return Err(format!(
+                                "cfg(test) item at byte {i} escapes its module range"
+                            ));
                         }
-                        i = end;
+                        if let Some(name) = external_module {
+                            let mut parts = module_path.clone();
+                            parts.push(name);
+                            external.push(parts.join("/"));
+                        }
+                        i = item_end;
+                        continue;
+                    }
+                }
+            }
+            if inline_mod_keyword_at(bytes, i) {
+                let after_mod = skip_rust_ws(bytes, i + 3);
+                if let Some(name_end) = rust_ident_end(bytes, after_mod) {
+                    let name = String::from_utf8_lossy(&bytes[after_mod..name_end]).into_owned();
+                    let after_name = skip_rust_ws(bytes, name_end);
+                    if bytes.get(after_name) == Some(&b'{') {
+                        let close = matching_delim_end(bytes, after_name, b'{', b'}')
+                            .ok_or_else(|| format!("unclosed inline mod at byte {i}"))?;
+                        if close > end {
+                            return Err(format!("inline mod at byte {i} escapes its module range"));
+                        }
+                        out.extend_from_slice(&bytes[i..after_name + 1]);
+                        module_path.push(name);
+                        strip_cfg_test_range(
+                            bytes,
+                            after_name + 1,
+                            close - 1,
+                            module_path,
+                            out,
+                            external,
+                        )?;
+                        module_path.pop();
+                        out.push(b'}');
+                        i = close;
                         continue;
                     }
                 }
@@ -42091,6 +42148,27 @@ eurostrata\src\daemon.rs",
             out.push(bytes[i]);
             i += 1;
         }
+        Ok(())
+    }
+
+    /// Removes every `#[cfg(test)]`-annotated item (modules, impls, fns,
+    /// consts, statics, structs, enums, traits, types, uses, ...) from
+    /// comment-stripped Rust code, returning the remaining code and the
+    /// fully qualified externally declared test-module paths relative to the
+    /// current module file.
+    fn strip_cfg_test_modules_from_code(code: &str) -> Result<(String, Vec<String>), String> {
+        let bytes = code.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut external = Vec::new();
+        let mut module_path = Vec::new();
+        strip_cfg_test_range(
+            bytes,
+            0,
+            bytes.len(),
+            &mut module_path,
+            &mut out,
+            &mut external,
+        )?;
         Ok((String::from_utf8_lossy(&out).into_owned(), external))
     }
 
@@ -42129,9 +42207,9 @@ eurostrata\src\daemon.rs",
             let (code, external) = strip_cfg_test_modules_from_code(&commented)
                 .map_err(|error| format!("{rel}: {error}"))?;
             let base = module_child_base(rel);
-            for name in external {
-                excluded.push(format!("{base}{name}.rs"));
-                excluded.push(format!("{base}{name}/"));
+            for external_path in external {
+                excluded.push(format!("{base}{external_path}.rs"));
+                excluded.push(format!("{base}{external_path}/"));
             }
             stripped.push((rel.clone(), code));
         }
@@ -42315,6 +42393,54 @@ eurostrata\src\daemon.rs",
         out
     }
 
+    fn matching_brace_end_in_code(code: &str, open: usize) -> Option<usize> {
+        let bytes = code.as_bytes();
+        if bytes.get(open) != Some(&b'{') {
+            return None;
+        }
+        let mut depth = 0usize;
+        let mut idx = open;
+        while idx < bytes.len() {
+            match bytes[idx] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(idx + 1);
+                    }
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+        None
+    }
+
+    fn guard_matching_brace_end(tokens: &[GuardTok], open: usize) -> Option<usize> {
+        if tokens
+            .get(open)
+            .map(|tok| tok.kind != GuardTokKind::Punct || tok.text != "{")
+            != Some(false)
+        {
+            return None;
+        }
+        let mut depth = 0usize;
+        for (idx, tok) in tokens.iter().enumerate().skip(open) {
+            if tok.kind != GuardTokKind::Punct {
+                continue;
+            }
+            if tok.text == "{" {
+                depth += 1;
+            } else if tok.text == "}" {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx + 1);
+                }
+            }
+        }
+        None
+    }
+
     fn guard_find_sequence(tokens: &[GuardTok], needle: &str) -> Option<usize> {
         let seq = guard_tokens(needle);
         if seq.is_empty() || seq.len() > tokens.len() {
@@ -42407,11 +42533,15 @@ eurostrata\src\daemon.rs",
         let start = code
             .find("pub fn for_testing")
             .ok_or_else(|| "for_testing exists in the production module tree".to_string())?;
-        let end_marker = "Self::with_system_config";
-        let end_rel = code[start..].find(end_marker).ok_or_else(|| {
-            "end of for_testing call found in the production module tree".to_string()
-        })?;
-        let body = &code[start..start + end_rel + end_marker.len()];
+        let open = code[start..]
+            .find('{')
+            .map(|offset| start + offset)
+            .ok_or_else(|| {
+                "for_testing body not found in the production module tree".to_string()
+            })?;
+        let close = matching_brace_end_in_code(&code, open)
+            .ok_or_else(|| "unclosed for_testing body in the production module tree".to_string())?;
+        let body = &code[open..close];
         if !body.contains(".max_db_size(max_db_size)") {
             return Err("for_testing must shrink max_db_size below the C++ default \
                  (8 TiB on Linux x64); parallel test opens trip the mmap limit \
@@ -42420,6 +42550,9 @@ eurostrata\src\daemon.rs",
         }
         if !body.contains(".buffer_pool_size(buffer_pool_size)") {
             return Err("for_testing must cap buffer_pool_size for parallel tests".to_string());
+        }
+        if !body.contains("Self::with_system_config") {
+            return Err("end of for_testing call found in the production module tree".to_string());
         }
         Ok(())
     }
@@ -42485,6 +42618,33 @@ eurostrata\src\daemon.rs",
         assert!(
             error.contains("buffer_pool_size"),
             "error must name buffer_pool_size: {error}"
+        );
+    }
+
+    #[test]
+    fn for_testing_guard_rejects_overrides_outside_function_body() {
+        let cross_function = "pub fn for_testing() {}\n\
+            fn helper() -> Config {\n\
+                let cfg = SystemConfig::default()\n\
+                    .max_db_size(max_db_size)\n\
+                    .buffer_pool_size(buffer_pool_size);\n\
+                Self::with_system_config();\n\
+                cfg\n\
+            }\n";
+        let error = check_for_testing_uses_small_max_db_size(cross_function)
+            .expect_err("overrides in a helper outside for_testing must not satisfy the guard");
+        assert!(
+            error.contains("max_db_size"),
+            "error must name max_db_size: {error}"
+        );
+
+        let nested_block_helper = "pub fn for_testing() {\n    if false {\n        let cfg = SystemConfig::default();\n        cfg\n    } else {\n        Config::default()\n    }\n}\n\
+            fn helper() { let _ = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); Self::with_system_config(); }\n";
+        let error = check_for_testing_uses_small_max_db_size(nested_block_helper)
+            .expect_err("nested braces must not leak the body past for_testing's closing brace");
+        assert!(
+            error.contains("max_db_size"),
+            "error must name max_db_size: {error}"
         );
     }
 
@@ -42616,6 +42776,120 @@ eurostrata\src\daemon.rs",
             error.contains("for_testing exists"),
             "error must say production for_testing is missing: {error}"
         );
+    }
+
+    #[test]
+    fn nested_external_cfg_test_modules_do_not_supply_inline_guards() {
+        let for_testing_child = "pub fn for_testing() {\n\
+            let cfg = SystemConfig::default()\n\
+                .max_db_size(max_db_size)\n\
+                .buffer_pool_size(buffer_pool_size);\n\
+            Self::with_system_config();\n\
+        }\n";
+        let cases = [
+            (
+                "nested-inline-fake",
+                "mod inline {\n    #[cfg(test)]\n    mod fake;\n}\npub fn keep_production() {}\n",
+                "ladybug/inline/fake.rs",
+            ),
+            (
+                "deeply-nested-inline-fake",
+                "mod outer {\n    mod inner {\n        #[cfg(test)]\n        mod fake;\n    }\n}\npub fn keep_production() {}\n",
+                "ladybug/outer/inner/fake.rs",
+            ),
+        ];
+        for (label, root_source, child_rel) in cases {
+            let tree = write_temp_ladybug_tree(
+                label,
+                &[("ladybug.rs", root_source), (child_rel, for_testing_child)],
+            );
+            let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+                .expect("production module tree readable");
+            let result = check_for_testing_uses_small_max_db_size(&production);
+            let _ = std::fs::remove_dir_all(&tree);
+            assert!(
+                !production.contains("max_db_size(max_db_size)"),
+                "{label}: nested cfg(test) external module must be excluded: {production}"
+            );
+            let error = result.expect_err(&format!(
+                "{label}: test-only nested child must not satisfy for_testing"
+            ));
+            assert!(
+                error.contains("for_testing exists"),
+                "{label}: error must say production for_testing is missing: {error}"
+            );
+        }
+
+        let tree = write_temp_ladybug_tree(
+            "nested-cfg-test-dir-fake",
+            &[
+                (
+                    "ladybug.rs",
+                    "mod inline {\n    #[cfg(test)]\n    mod fake;\n}\npub fn keep_production() {}\n",
+                ),
+                (
+                    "ladybug/inline/fake/nested.rs",
+                    "pub fn for_testing() {\n    let _ = \".max_db_size(max_db_size)\";\n    Self::with_system_config();\n}\n",
+                ),
+            ],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let result = check_for_testing_uses_small_max_db_size(&production);
+        let _ = std::fs::remove_dir_all(&tree);
+        assert!(
+            !production.contains("max_db_size(max_db_size)"),
+            "nested cfg(test) module directory must be excluded: {production}"
+        );
+        let error = result.expect_err("test-only nested directory must not satisfy for_testing");
+        assert!(
+            error.contains("for_testing exists"),
+            "error must say production for_testing is missing: {error}"
+        );
+
+        let tree = write_temp_ladybug_tree(
+            "nested-cfg-test-wal-fake",
+            &[
+                (
+                    "ladybug.rs",
+                    "mod inline {\n    #[cfg(test)]\n    mod fake;\n}\npub fn keep_production() {}\n",
+                ),
+                ("ladybug/inline/fake.rs", &wal_recovery_source_fixture()),
+            ],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let result = check_wal_recovery_source_contract(&production);
+        let _ = std::fs::remove_dir_all(&tree);
+        assert!(
+            !production.contains("Database::new"),
+            "nested cfg(test) module must not leak WAL needles: {production}"
+        );
+        let error = result.expect_err("test-only nested module must not satisfy the WAL guard");
+        assert!(
+            error.contains("the shared opener is defined"),
+            "error must say the production opener is missing: {error}"
+        );
+
+        let tree = write_temp_ladybug_tree(
+            "nested-production-inline-good",
+            &[
+                (
+                    "ladybug.rs",
+                    "mod inline {\n    mod good;\n}\npub fn keep_production() {}\n",
+                ),
+                ("ladybug/inline/good.rs", for_testing_child),
+            ],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        assert!(
+            production.contains("max_db_size(max_db_size)"),
+            "production child under a real nested module must remain: {production}"
+        );
+        check_for_testing_uses_small_max_db_size(&production)
+            .expect("nested production module must satisfy the for_testing guard");
+        let _ = std::fs::remove_dir_all(&tree);
     }
 
     #[test]
@@ -53454,22 +53728,28 @@ eurostrata\src\daemon.rs",
     /// funnel (the table rows and runtime opener probes are checked separately).
     fn check_wal_recovery_source_contract(production: &str) -> Result<(), String> {
         let tokens = guard_tokens(production);
-        // 1. Every production open goes through the table's shared opener.
+        // 1. Every production open goes through the table's shared opener,
+        // and the shared opener contains exactly that one open.
         let opener_at = guard_find_sequence(&tokens, "fn open_in_mode(")
             .ok_or_else(|| "the shared opener is defined".to_string())?;
-        let open_count = guard_count_sequence(&tokens, "Database::new");
-        if open_count != 1 {
-            return Err(format!(
-                "every production open must go through the arm table's shared opener, found {open_count} occurrence(s)"
-            ));
+        let opener_body_open = (opener_at..tokens.len())
+            .find(|&idx| tokens[idx].kind == GuardTokKind::Punct && tokens[idx].text == "{")
+            .ok_or_else(|| "the shared opener is defined".to_string())?;
+        if (opener_at..opener_body_open)
+            .any(|idx| tokens[idx].kind == GuardTokKind::Punct && tokens[idx].text == ";")
+        {
+            return Err("the shared opener is defined".to_string());
         }
-        let open_at = guard_find_sequence(&tokens, "Database::new").ok_or_else(|| {
-            "every production open must go through the arm table's shared opener".to_string()
-        })?;
-        if open_at <= opener_at {
-            return Err(
-                "the only production Database::new must live in the shared opener".to_string(),
-            );
+        let opener_body_close = guard_matching_brace_end(&tokens, opener_body_open)
+            .ok_or_else(|| "the shared opener is defined".to_string())?;
+        let opener_body = &tokens[opener_body_open + 1..opener_body_close - 1];
+        let inside_open_count = guard_count_sequence(opener_body, "Database::new");
+        let total_open_count = guard_count_sequence(&tokens, "Database::new");
+        let outside_open_count = total_open_count.saturating_sub(inside_open_count);
+        if inside_open_count != 1 || outside_open_count != 0 {
+            return Err(format!(
+                "every production open must go through the arm table's shared opener, found {total_open_count} occurrence(s) ({inside_open_count} inside open_in_mode, {outside_open_count} outside)"
+            ));
         }
 
         // 2. Every arm is dispatched in the funnel, not merely listed.
@@ -53622,6 +53902,25 @@ eurostrata\src\daemon.rs",
         assert!(
             error.contains("every production open"),
             "error must name the single-opener invariant: {error}"
+        );
+
+        let moved_sole_open = format!(
+            "{}\nfn later_open() -> Result<Database> {{ Ok(Database::new(path, cfg)?) }}\n",
+            valid.replace(
+                "Ok(Database::new(request.local_path, config)?)",
+                "Ok(missing_open(request)?)"
+            )
+        );
+        assert_ne!(moved_sole_open, valid);
+        let error = check_wal_recovery_source_contract(&moved_sole_open)
+            .expect_err("a sole Database::new moved outside open_in_mode must fail");
+        assert!(
+            error.contains("every production open"),
+            "error must name the shared-opener invariant: {error}"
+        );
+        assert!(
+            error.contains("inside open_in_mode"),
+            "error must name the containment failure: {error}"
         );
 
         let missing_dispatch = valid.replace(
