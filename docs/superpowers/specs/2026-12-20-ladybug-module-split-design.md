@@ -12,7 +12,7 @@
 
 `src/store/ladybug.rs` is a single 77,595-line, 3,232,918-byte module at the baseline commit. It contains production store logic and 811 test declarations. `mod tests` alone is 27,004 lines (lines 29,825-56,828) with 505 test declarations. The file has 134 `#[cfg(test)]` sites, 70 commits in the 30 days ending at the baseline, and 17 of 32 `eval/registry.json` suites reference 172 unique `store::ladybug::*` paths.
 
-Source-reading checks and behavior-sensitive attributes are coupled to this layout: `include_str!("ladybug.rs")` at line 50,714, `for_testing_uses_small_max_db_size` at line 40,284, `tests/raw_distance_contract.rs`, `tests/recall_exact_identifier.rs`, `tests/vocabulary/v8_decision_test.rs`, the `ontology_catalog_project` anchor in `docs/capabilities.json`, 9 `#[track_caller]` attributes, 24 `Location::caller()` calls, 12 `use super::*` imports, and 12 inherent `impl LadybugStore` blocks. A move must account for each contract before editing code.
+Source-reading checks and behavior-sensitive attributes are coupled to this layout: `include_str!("ladybug.rs")` at line 50,714, `for_testing_uses_small_max_db_size` at line 40,284, `tests/raw_distance_contract.rs`, `tests/recall_exact_identifier.rs`, `tests/vocabulary/v8_decision_test.rs`, the `ontology_catalog_project` anchor in `docs/capabilities.json`, 8 `#[track_caller]` attributes (plus one comment mention at line 9,059), 24 `Location::caller()` calls, 12 `use super::*` imports, and 12 inherent `impl LadybugStore` blocks. A move must account for each contract before editing code.
 
 ## Goals
 

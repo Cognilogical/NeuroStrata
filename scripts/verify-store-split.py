@@ -11,6 +11,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import stat
 import sys
 from pathlib import Path
 
@@ -1151,6 +1153,398 @@ def verify_tree(base_items: list[dict], root_arg: str, renames: dict[str, str]) 
     return failures
 
 
+LAYOUT_ROOT_REL = "src/store/ladybug.rs"
+LAYOUT_CHILD_DIR_REL = "src/store/ladybug"
+LAYOUT_RULES = (
+    "include_macro",
+    "missing_root",
+    "orphan_file",
+    "oversize_module",
+    "oversize_root",
+    "symlink",
+)
+DEFAULT_LAYOUT_CONFIG = {
+    "root_max_lines": 500,
+    "module_max_lines": 2000,
+    "exceptions": {"src/store/ladybug/vector_store.rs": 4985},
+}
+
+
+def _layout_violation(rule: str, path: str, message: str) -> dict:
+    return {"rule": rule, "path": path, "message": message}
+
+
+def _positive_config_int(value: object, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise VerifierError(
+            f"malformed layout config: {label} must be a positive integer"
+        )
+    return value
+
+
+def _normalize_exception_path(raw: object, label: str) -> str:
+    if not isinstance(raw, str) or not raw:
+        raise VerifierError(
+            f"malformed layout config: {label} keys must be non-empty strings"
+        )
+    normalized = raw.replace("\\", "/")
+    parts = normalized.split("/")
+    if normalized.startswith("/") or any(
+        part in ("", ".", "..") for part in parts
+    ):
+        raise VerifierError(
+            f"malformed layout config: invalid exception path: {raw!r}"
+        )
+    return normalized
+
+
+def load_layout_config(path_arg: str | None) -> dict:
+    config = {
+        "root_max_lines": DEFAULT_LAYOUT_CONFIG["root_max_lines"],
+        "module_max_lines": DEFAULT_LAYOUT_CONFIG["module_max_lines"],
+        "exceptions": dict(DEFAULT_LAYOUT_CONFIG["exceptions"]),
+    }
+    if path_arg is None:
+        return config
+    path = Path(path_arg)
+    if not path.is_file():
+        raise VerifierError(f"missing layout config: {path}")
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise VerifierError(
+            f"malformed layout config JSON in {path}: {exc}"
+        ) from exc
+    except OSError as exc:
+        raise VerifierError(f"cannot read layout config {path}: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise VerifierError(
+            "malformed layout config: top level must be a JSON object"
+        )
+    allowed = {"root_max_lines", "module_max_lines", "exceptions", "allowlist"}
+    unknown = sorted(set(doc) - allowed)
+    if unknown:
+        raise VerifierError(
+            f"malformed layout config: unknown fields {unknown}"
+        )
+    for key in ("root_max_lines", "module_max_lines"):
+        if key in doc:
+            config[key] = _positive_config_int(doc[key], key)
+    for key in ("exceptions", "allowlist"):
+        if key not in doc:
+            continue
+        value = doc[key]
+        if not isinstance(value, dict):
+            raise VerifierError(
+                f"malformed layout config: {key} must be an object mapping paths to line budgets"
+            )
+        for raw_path, raw_limit in value.items():
+            rel = _normalize_exception_path(raw_path, key)
+            limit = _positive_config_int(raw_limit, f"{key}[{rel}]")
+            config["exceptions"][rel] = limit
+    return config
+
+
+def _classify_layout_root(root: Path, violations: list[dict]) -> Path | None:
+    root_path = root / LAYOUT_ROOT_REL
+    try:
+        st = os.lstat(root_path)
+    except FileNotFoundError:
+        violations.append(
+            _layout_violation(
+                "missing_root",
+                LAYOUT_ROOT_REL,
+                f"missing root module file: {LAYOUT_ROOT_REL}",
+            )
+        )
+        return None
+    except OSError as exc:
+        raise VerifierError(f"cannot inspect {root_path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        violations.append(
+            _layout_violation(
+                "symlink",
+                LAYOUT_ROOT_REL,
+                f"symlink is not followed: {LAYOUT_ROOT_REL}",
+            )
+        )
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        violations.append(
+            _layout_violation(
+                "missing_root",
+                LAYOUT_ROOT_REL,
+                f"root module path is not a regular file: {LAYOUT_ROOT_REL}",
+            )
+        )
+        return None
+    return root_path
+
+
+def _walk_ladybug_children(root: Path, violations: list[dict]) -> list[Path]:
+    child_dir = root / LAYOUT_CHILD_DIR_REL
+    children: list[Path] = []
+    try:
+        st = os.lstat(child_dir)
+    except FileNotFoundError:
+        return children
+    except OSError as exc:
+        raise VerifierError(f"cannot inspect {child_dir}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        violations.append(
+            _layout_violation(
+                "symlink",
+                LAYOUT_CHILD_DIR_REL,
+                f"symlink directory is not followed: {LAYOUT_CHILD_DIR_REL}",
+            )
+        )
+        return children
+    if not stat.S_ISDIR(st.st_mode):
+        return children
+
+    def visit(dir_path: Path) -> None:
+        try:
+            with os.scandir(dir_path) as entries:
+                ordered = sorted(entries, key=lambda entry: entry.name)
+        except OSError as exc:
+            raise VerifierError(f"cannot scan {dir_path}: {exc}") from exc
+        for entry in ordered:
+            path = Path(entry.path)
+            rel = path.relative_to(root).as_posix()
+            if entry.is_symlink():
+                violations.append(
+                    _layout_violation(
+                        "symlink", rel, f"symlink is not followed: {rel}"
+                    )
+                )
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                visit(path)
+                continue
+            if entry.is_file(follow_symlinks=False) and entry.name.endswith(
+                ".rs"
+            ):
+                children.append(path)
+
+    visit(child_dir)
+    children.sort(key=lambda path: path.relative_to(root).as_posix())
+    return children
+
+
+def _read_layout_file(
+    root: Path, path: Path
+) -> tuple[dict, list[Token]]:
+    rel = path.relative_to(root).as_posix()
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise VerifierError(f"cannot read {rel}: {exc}") from exc
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise VerifierError(f"cannot decode {path} as UTF-8: {exc}") from exc
+    tokens = tokenize(text)
+    entry = {
+        "path": rel,
+        "lines": len(text.splitlines()),
+        "bytes": len(raw),
+    }
+    return entry, tokens
+
+
+def _collect_mod_declarations(
+    tokens: list[Token], start: int, end: int, module_dir: str
+) -> list[str]:
+    targets: list[str] = []
+    i = start
+    while i < end:
+        text = tokens[i].text
+        if (
+            text == "mod"
+            and i + 1 < end
+            and tokens[i + 1].kind == "ident"
+        ):
+            name = tokens[i + 1].text
+            if i + 2 < end and tokens[i + 2].text == ";":
+                base = f"{module_dir}/{name}" if module_dir else name
+                targets.append(f"{base}.rs")
+                targets.append(f"{base}/mod.rs")
+                i += 3
+                continue
+            if i + 2 < end and tokens[i + 2].text == "{":
+                close = match_delim(tokens, i + 2)
+                inline_dir = f"{module_dir}/{name}" if module_dir else name
+                targets.extend(
+                    _collect_mod_declarations(
+                        tokens, i + 3, close - 1, inline_dir
+                    )
+                )
+                i = close
+                continue
+        if text in ("{", "(", "["):
+            i = match_delim(tokens, i)
+            continue
+        i += 1
+    return targets
+
+
+def _module_dir_for_file(rel: str) -> str:
+    parts = rel.split("/")
+    filename = parts[-1]
+    parent = "/".join(parts[:-1])
+    if filename == "mod.rs":
+        return parent
+    stem = filename[:-3] if filename.endswith(".rs") else filename
+    return f"{parent}/{stem}" if parent else stem
+
+
+def _reachable_layout_files(
+    root_rel: str,
+    child_rels: set[str],
+    tokens_by_rel: dict[str, list[Token]],
+) -> set[str]:
+    reachable: set[str] = set()
+    queue = [root_rel] if root_rel in tokens_by_rel else []
+    while queue:
+        rel = queue.pop(0)
+        if rel in reachable:
+            continue
+        reachable.add(rel)
+        tokens = tokens_by_rel[rel]
+        module_dir = _module_dir_for_file(rel)
+        for target in _collect_mod_declarations(
+            tokens, 0, len(tokens), module_dir
+        ):
+            if target in child_rels and target not in reachable:
+                queue.append(target)
+    return reachable
+
+
+def _find_include_macros(tokens: list[Token]) -> list[int]:
+    lines: list[int] = []
+    for idx in range(len(tokens) - 2):
+        tok = tokens[idx]
+        if tok.kind == "ident" and tok.text == "include":
+            nxt = tokens[idx + 1]
+            delim = tokens[idx + 2]
+            if nxt.text == "!" and delim.text in ("(", "[", "{"):
+                lines.append(tok.line)
+    return lines
+
+
+def scan_layout(root_arg: str, config: dict, enforce: bool) -> dict:
+    root = Path(root_arg)
+    if not root.exists():
+        raise VerifierError(f"missing root directory: {root}")
+    if not root.is_dir():
+        raise VerifierError(f"root is not a directory: {root}")
+    violations: list[dict] = []
+    root_path = _classify_layout_root(root, violations)
+    children = _walk_ladybug_children(root, violations)
+    scanned_paths = ([root_path] if root_path is not None else []) + children
+    scanned_paths.sort(key=lambda path: path.relative_to(root).as_posix())
+    files: list[dict] = []
+    tokens_by_rel: dict[str, list[Token]] = {}
+    for path in scanned_paths:
+        entry, tokens = _read_layout_file(root, path)
+        files.append(entry)
+        tokens_by_rel[entry["path"]] = tokens
+    child_rels = {path.relative_to(root).as_posix() for path in children}
+    reachable: set[str] = set()
+    if root_path is not None:
+        reachable = _reachable_layout_files(
+            LAYOUT_ROOT_REL, child_rels, tokens_by_rel
+        )
+    for rel in sorted(child_rels):
+        if rel not in reachable:
+            violations.append(
+                _layout_violation(
+                    "orphan_file",
+                    rel,
+                    f"child module file is not declared from the module tree: {rel}",
+                )
+            )
+    by_path = {entry["path"]: entry for entry in files}
+    if root_path is not None:
+        lines = by_path[LAYOUT_ROOT_REL]["lines"]
+        root_max = config["root_max_lines"]
+        if lines > root_max:
+            violations.append(
+                _layout_violation(
+                    "oversize_root",
+                    LAYOUT_ROOT_REL,
+                    f"{LAYOUT_ROOT_REL} has {lines} lines (budget {root_max})",
+                )
+            )
+    exceptions = config["exceptions"]
+    for rel in sorted(child_rels):
+        lines = by_path[rel]["lines"]
+        if rel in exceptions:
+            module_max = exceptions[rel]
+            if lines > module_max:
+                violations.append(
+                    _layout_violation(
+                        "oversize_module",
+                        rel,
+                        f"{rel} has {lines} lines (allowlisted exception budget {module_max})",
+                    )
+                )
+        else:
+            module_max = config["module_max_lines"]
+            if lines > module_max:
+                violations.append(
+                    _layout_violation(
+                        "oversize_module",
+                        rel,
+                        f"{rel} has {lines} lines (budget {module_max})",
+                    )
+                )
+    for entry in files:
+        rel = entry["path"]
+        for line in _find_include_macros(tokens_by_rel[rel]):
+            violations.append(
+                _layout_violation(
+                    "include_macro",
+                    rel,
+                    f"include! macro invocation at line {line} is forbidden",
+                )
+            )
+    violations.sort(
+        key=lambda item: (item["rule"], item["path"], item["message"])
+    )
+    by_rule = {rule: 0 for rule in LAYOUT_RULES}
+    for violation in violations:
+        by_rule[violation["rule"]] += 1
+    files.sort(key=lambda entry: entry["path"])
+    return {
+        "schema_version": 1,
+        "mode": "enforce" if enforce else "report",
+        "root": str(root),
+        "files": files,
+        "violations": violations,
+        "counts": {
+            "files": len(files),
+            "violations": len(violations),
+            "by_rule": by_rule,
+        },
+    }
+
+
+def write_layout_report(doc: dict, out_arg: str | None) -> None:
+    payload = json.dumps(doc, indent=2) + "\n"
+    if out_arg is not None:
+        out = Path(out_arg)
+        try:
+            if out.parent and not out.parent.exists():
+                out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(payload, encoding="utf-8")
+        except OSError as exc:
+            raise VerifierError(
+                f"cannot write layout report {out}: {exc}"
+            ) from exc
+    sys.stdout.write(payload)
+
+
 def cmd_inventory(args: argparse.Namespace) -> int:
     items = scan_root(args.root)
     write_manifest(items, args.out)
@@ -1164,6 +1558,15 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if failures:
         for line in failures:
             print(f"error: {line}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_layout(args: argparse.Namespace) -> int:
+    config = load_layout_config(args.config)
+    doc = scan_layout(args.root, config, args.enforce)
+    write_layout_report(doc, args.out)
+    if args.enforce and doc["violations"]:
         return 1
     return 0
 
@@ -1182,6 +1585,18 @@ def build_parser() -> argparse.ArgumentParser:
     ver.add_argument("--root", required=True, help="repository root")
     ver.add_argument("--move-map", default=None, help="optional declared-rename map")
     ver.set_defaults(func=cmd_verify)
+    lay = subparsers.add_parser(
+        "layout", help="report ladybug store layout budget and hygiene violations"
+    )
+    lay.add_argument("--root", required=True, help="repository root")
+    lay.add_argument("--out", default=None, help="optional output JSON path")
+    lay.add_argument("--config", default=None, help="optional layout config JSON")
+    lay.add_argument(
+        "--enforce",
+        action="store_true",
+        help="exit 1 when any layout violation is present",
+    )
+    lay.set_defaults(func=cmd_layout)
     return parser
 
 

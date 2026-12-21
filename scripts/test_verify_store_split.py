@@ -3,6 +3,7 @@
 from collections import Counter
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -84,6 +85,20 @@ def inventory(root: Path, out: Path) -> subprocess.CompletedProcess:
 
 def verify(base: Path, root: Path, *extra: str) -> subprocess.CompletedProcess:
     return run_cli("verify", "--base", str(base), "--root", str(root), *extra)
+
+
+def run_layout(root: Path, *extra: str) -> subprocess.CompletedProcess:
+    return run_cli("layout", "--root", str(root), *extra)
+
+
+def write_lines(root: Path, rel: str, count: int, text: str = "// line\n") -> None:
+    write(root, rel, text * count)
+
+
+def write_layout_config(root: Path, data: dict) -> Path:
+    path = root / "layout-config.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
 
 
 def keys(manifest_path: Path) -> set[str]:
@@ -677,6 +692,455 @@ fn b() {}
         result = inventory(self.root, self.root / "manifest.json")
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("Traceback", result.stderr)
+
+
+class LayoutGuardTests(unittest.TestCase):
+    clustered_rules = (
+        "include_macro",
+        "missing_root",
+        "orphan_file",
+        "oversize_module",
+        "oversize_root",
+        "symlink",
+    )
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def assert_layout_schema(self, doc: dict) -> None:
+        self.assertEqual(
+            set(doc),
+            {"schema_version", "mode", "root", "files", "violations", "counts"},
+        )
+        self.assertEqual(doc["schema_version"], 1)
+        self.assertIn(doc["mode"], ("report", "enforce"))
+        self.assertIsInstance(doc["root"], str)
+        self.assertEqual(
+            doc["files"],
+            sorted(doc["files"], key=lambda entry: entry["path"]),
+        )
+        for entry in doc["files"]:
+            self.assertEqual(set(entry), {"path", "lines", "bytes"})
+            self.assertIsInstance(entry["path"], str)
+            self.assertIsInstance(entry["lines"], int)
+            self.assertIsInstance(entry["bytes"], int)
+        self.assertEqual(
+            doc["violations"],
+            sorted(
+                doc["violations"],
+                key=lambda item: (item["rule"], item["path"], item["message"]),
+            ),
+        )
+        for violation in doc["violations"]:
+            self.assertEqual(set(violation), {"rule", "path", "message"})
+            self.assertIn(violation["rule"], self.clustered_rules)
+            self.assertIsInstance(violation["path"], str)
+            self.assertIsInstance(violation["message"], str)
+        self.assertEqual(doc["counts"]["files"], len(doc["files"]))
+        self.assertEqual(doc["counts"]["violations"], len(doc["violations"]))
+        expected_by_rule = {rule: 0 for rule in self.clustered_rules}
+        for violation in doc["violations"]:
+            expected_by_rule[violation["rule"]] += 1
+        self.assertEqual(doc["counts"]["by_rule"], expected_by_rule)
+
+    def parse_layout(
+        self, result: subprocess.CompletedProcess, expected_rc: int
+    ) -> dict:
+        self.assertEqual(result.returncode, expected_rc, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "")
+        doc = json.loads(result.stdout)
+        self.assert_layout_schema(doc)
+        return doc
+
+    def test_layout_defaults_report_only_and_baseline_tree_green(self) -> None:
+        doc = self.parse_layout(run_layout(REPO_ROOT), 0)
+        self.assertEqual(doc["mode"], "report")
+        self.assertEqual(doc["root"], str(REPO_ROOT))
+        self.assertEqual(
+            doc["files"],
+            [
+                {
+                    "path": "src/store/ladybug.rs",
+                    "lines": 77595,
+                    "bytes": 3232918,
+                }
+            ],
+        )
+        rules = [violation["rule"] for violation in doc["violations"]]
+        self.assertIn("oversize_root", rules)
+        self.assertNotIn("include_macro", rules)
+        self.assertNotIn("orphan_file", rules)
+        self.assertNotIn("missing_root", rules)
+        self.assertNotIn("symlink", rules)
+        self.assertEqual(doc["counts"]["by_rule"]["oversize_root"], 1)
+
+        write_lines(self.root, "src/store/ladybug.rs", 501)
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
+        self.assertEqual([v["rule"] for v in doc["violations"]], ["oversize_root"])
+        self.assertEqual(doc["violations"][0]["path"], "src/store/ladybug.rs")
+        write_lines(self.root, "src/store/ladybug.rs", 500)
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 0)
+        self.assertEqual(doc["violations"], [])
+        self.assertEqual(doc["files"][0]["lines"], 500)
+
+    def test_layout_oversize_module_and_vector_store_exception(self) -> None:
+        write(self.root, "src/store/ladybug.rs", "mod big;\nmod vector_store;\n")
+        write_lines(self.root, "src/store/ladybug/big.rs", 2001)
+        write_lines(self.root, "src/store/ladybug/vector_store.rs", 4985)
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
+        oversize = [v for v in doc["violations"] if v["rule"] == "oversize_module"]
+        self.assertEqual([v["path"] for v in oversize], ["src/store/ladybug/big.rs"])
+
+        write_lines(self.root, "src/store/ladybug/vector_store.rs", 4986)
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
+        oversize = [v for v in doc["violations"] if v["rule"] == "oversize_module"]
+        self.assertEqual(
+            [v["path"] for v in oversize],
+            ["src/store/ladybug/big.rs", "src/store/ladybug/vector_store.rs"],
+        )
+
+        (self.root / "src/store/ladybug/big.rs").unlink()
+        write(self.root, "src/store/ladybug.rs", "mod vector_store;\n")
+        write_lines(self.root, "src/store/ladybug/vector_store.rs", 4985)
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 0)
+        self.assertEqual(doc["violations"], [])
+        self.assertEqual(doc["counts"]["by_rule"]["oversize_module"], 0)
+
+    def test_layout_config_overrides_budgets_and_exceptions(self) -> None:
+        write(self.root, "src/store/ladybug.rs", "mod thing;\n")
+        write_lines(self.root, "src/store/ladybug/thing.rs", 11)
+        cfg = write_layout_config(
+            self.root, {"root_max_lines": 5, "module_max_lines": 10}
+        )
+        doc = self.parse_layout(
+            run_layout(self.root, "--config", str(cfg), "--enforce"), 1
+        )
+        self.assertEqual(
+            [(v["rule"], v["path"]) for v in doc["violations"]],
+            [("oversize_module", "src/store/ladybug/thing.rs")],
+        )
+
+        cfg = write_layout_config(
+            self.root,
+            {
+                "module_max_lines": 10,
+                "exceptions": {"src/store/ladybug/thing.rs": 11},
+            },
+        )
+        doc = self.parse_layout(
+            run_layout(self.root, "--config", str(cfg), "--enforce"), 0
+        )
+        self.assertEqual(doc["violations"], [])
+
+        write_lines(self.root, "src/store/ladybug/thing.rs", 12)
+        doc = self.parse_layout(
+            run_layout(self.root, "--config", str(cfg), "--enforce"), 1
+        )
+        self.assertEqual(
+            [(v["rule"], v["path"]) for v in doc["violations"]],
+            [("oversize_module", "src/store/ladybug/thing.rs")],
+        )
+
+        cfg = write_layout_config(
+            self.root,
+            {
+                "module_max_lines": 10,
+                "allowlist": {"src/store/ladybug/thing.rs": 12},
+            },
+        )
+        doc = self.parse_layout(
+            run_layout(self.root, "--config", str(cfg), "--enforce"), 0
+        )
+        self.assertEqual(doc["violations"], [])
+
+        write(self.root, "src/store/ladybug.rs", "mod thing;\n// a\n// b\n")
+        cfg = write_layout_config(
+            self.root,
+            {
+                "root_max_lines": 2,
+                "module_max_lines": 10,
+                "exceptions": {"src/store/ladybug/thing.rs": 12},
+            },
+        )
+        doc = self.parse_layout(
+            run_layout(self.root, "--config", str(cfg), "--enforce"), 1
+        )
+        self.assertEqual(
+            [(v["rule"], v["path"]) for v in doc["violations"]],
+            [("oversize_root", "src/store/ladybug.rs")],
+        )
+
+    def test_layout_missing_root_violation_and_hard_errors(self) -> None:
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
+        self.assertEqual(
+            [(v["rule"], v["path"]) for v in doc["violations"]],
+            [("missing_root", "src/store/ladybug.rs")],
+        )
+        doc = self.parse_layout(run_layout(self.root), 0)
+        self.assertEqual(doc["mode"], "report")
+        self.assertEqual([v["rule"] for v in doc["violations"]], ["missing_root"])
+
+        result = run_layout(self.root / "missing-root")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("error:", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+        not_dir = self.root / "not-a-dir"
+        not_dir.write_text("x", encoding="utf-8")
+        result = run_layout(not_dir)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not a directory", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+        write(self.root, "src/store/ladybug.rs", "fn root() {}\n")
+        bad_payloads = [
+            ("missing", None),
+            ("invalid-json", "{not json"),
+            ("not-object", "[]"),
+            ("unknown-key", json.dumps({"root_max_lines": 5, "bogus": 1})),
+            ("zero-root-budget", json.dumps({"root_max_lines": 0})),
+            ("bool-module-budget", json.dumps({"module_max_lines": True})),
+            ("bad-exceptions-type", json.dumps({"exceptions": []})),
+            (
+                "bad-exception-limit",
+                json.dumps({"exceptions": {"src/store/ladybug/a.rs": 0}}),
+            ),
+            (
+                "traversal-exception-path",
+                json.dumps({"exceptions": {"../a.rs": 5}}),
+            ),
+        ]
+        cfg = self.root / "bad-config.json"
+        for label, payload in bad_payloads:
+            with self.subTest(config=label):
+                if payload is None:
+                    if cfg.exists():
+                        cfg.unlink()
+                else:
+                    cfg.write_text(payload, encoding="utf-8")
+                result = run_layout(
+                    self.root, "--config", str(cfg), "--enforce"
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("error:", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_layout_orphan_file_and_nested_rust_2018_resolution(self) -> None:
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            """mod used;
+#[cfg(test)]
+mod tests;
+mod migration;
+mod legacy;
+mod inline {
+    mod child;
+}
+""",
+        )
+        declared = [
+            "src/store/ladybug/used.rs",
+            "src/store/ladybug/tests.rs",
+            "src/store/ladybug/inline/child.rs",
+            "src/store/ladybug/legacy/inner.rs",
+            "src/store/ladybug/migration/schema.rs",
+            "src/store/ladybug/migration/sub/deep.rs",
+        ]
+        for rel in declared:
+            write(self.root, rel, "fn marker() {}\n")
+        write(
+            self.root,
+            "src/store/ladybug/migration.rs",
+            "mod schema;\nmod sub {\n    mod deep;\n}\n",
+        )
+        write(self.root, "src/store/ladybug/legacy/mod.rs", "mod inner;\n")
+        orphans = [
+            "src/store/ladybug/orphan.rs",
+            "src/store/ladybug/migration/orphan_nested.rs",
+            "src/store/ladybug/unused_dir/deep.rs",
+        ]
+        for rel in orphans:
+            write(self.root, rel, "fn orphan() {}\n")
+
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
+        self.assertEqual(
+            [(v["rule"], v["path"]) for v in doc["violations"]],
+            [("orphan_file", rel) for rel in sorted(orphans)],
+        )
+        self.assertEqual(len(doc["files"]), 12)
+        self.assertEqual(doc["counts"]["by_rule"]["orphan_file"], 3)
+
+    def test_layout_symlinks_reported_and_not_followed(self) -> None:
+        write(self.root, "src/store/ladybug.rs", "mod real;\n")
+        write(self.root, "src/store/ladybug/real.rs", "fn real() {}\n")
+        write(self.root, "outside/secret.rs", "fn secret() {}\n")
+        os.symlink(
+            str(self.root / "outside/secret.rs"),
+            self.root / "src/store/ladybug/link.rs",
+        )
+        os.symlink(
+            str(self.root / "outside"),
+            self.root / "src/store/ladybug/linked_dir",
+        )
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
+        self.assertEqual(
+            [(v["rule"], v["path"]) for v in doc["violations"]],
+            [
+                ("symlink", "src/store/ladybug/link.rs"),
+                ("symlink", "src/store/ladybug/linked_dir"),
+            ],
+        )
+        self.assertEqual(
+            [entry["path"] for entry in doc["files"]],
+            ["src/store/ladybug.rs", "src/store/ladybug/real.rs"],
+        )
+        self.assertEqual(doc["counts"]["by_rule"]["orphan_file"], 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            other = Path(tmp)
+            write(other, "real_root.rs", "fn root() {}\n")
+            (other / "src/store").mkdir(parents=True, exist_ok=True)
+            os.symlink(
+                str(other / "real_root.rs"), other / "src/store/ladybug.rs"
+            )
+            doc = self.parse_layout(run_layout(other, "--enforce"), 1)
+            self.assertEqual(
+                [(v["rule"], v["path"]) for v in doc["violations"]],
+                [("symlink", "src/store/ladybug.rs")],
+            )
+            self.assertEqual(doc["files"], [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            other = Path(tmp)
+            write(other, "src/store/ladybug.rs", "fn root() {}\n")
+            write(other, "outside/evil.rs", "fn evil() {}\n")
+            os.symlink(
+                str(other / "outside"), other / "src/store/ladybug"
+            )
+            doc = self.parse_layout(run_layout(other, "--enforce"), 1)
+            self.assertEqual(
+                [(v["rule"], v["path"]) for v in doc["violations"]],
+                [("symlink", "src/store/ladybug")],
+            )
+
+    def test_layout_include_macro_is_comment_and_string_aware(self) -> None:
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            r'''// include!("commented.rs");
+/* include!("block.rs"); */
+const TEXT: &str = "include!(\"string.rs\")";
+mod child;
+mod safe;
+fn real() {
+    include!("child_part.rs");
+}
+const _: &str = include_str!("data.txt");
+const _: &[u8] = include_bytes!("data.bin");
+''',
+        )
+        write(
+            self.root,
+            "src/store/ladybug/child.rs",
+            r'''// include!("nope.rs");
+const _: &str = include_str!("nope.txt");
+fn nested() {
+    include!("nested_part.rs");
+}
+''',
+        )
+        write(
+            self.root,
+            "src/store/ladybug/safe.rs",
+            r'''// include!("nope.rs");
+/* include!("nope2.rs"); */
+const A: &str = include_str!("a.txt");
+const B: &[u8] = include_bytes!("b.bin");
+''',
+        )
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
+        self.assertEqual(
+            [(v["rule"], v["path"]) for v in doc["violations"]],
+            [
+                ("include_macro", "src/store/ladybug.rs"),
+                ("include_macro", "src/store/ladybug/child.rs"),
+            ],
+        )
+        self.assertIn("line 7", doc["violations"][0]["message"])
+        self.assertIn("line 4", doc["violations"][1]["message"])
+        self.assertEqual(
+            [entry["path"] for entry in doc["files"]],
+            [
+                "src/store/ladybug.rs",
+                "src/store/ladybug/child.rs",
+                "src/store/ladybug/safe.rs",
+            ],
+        )
+
+    def test_layout_empty_tree_and_output_file_determinism(self) -> None:
+        write(self.root, "src/store/ladybug.rs", "")
+        (self.root / "src/store/ladybug").mkdir(parents=True, exist_ok=True)
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 0)
+        self.assertEqual(doc["mode"], "enforce")
+        self.assertEqual(
+            doc["files"],
+            [{"path": "src/store/ladybug.rs", "lines": 0, "bytes": 0}],
+        )
+        self.assertEqual(doc["violations"], [])
+        self.assertEqual(
+            doc["counts"]["by_rule"], {rule: 0 for rule in self.clustered_rules}
+        )
+
+        out = self.root / "reports" / "nested" / "layout.json"
+        first = run_layout(self.root, "--out", str(out))
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(first.stderr, "")
+        self.assertTrue(out.is_file())
+        self.assertEqual(out.read_text(encoding="utf-8"), first.stdout)
+        second = run_layout(self.root, "--out", str(out))
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(first.stdout, second.stdout)
+        doc = json.loads(first.stdout)
+        self.assert_layout_schema(doc)
+        self.assertEqual(doc["mode"], "report")
+
+    def test_layout_multiple_violations_are_sorted_and_counted(self) -> None:
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            "// a\n// b\ninclude!(\"part.rs\");\n// c\n// d\n",
+        )
+        write_lines(self.root, "src/store/ladybug/orphan.rs", 4)
+        cfg = write_layout_config(
+            self.root, {"root_max_lines": 3, "module_max_lines": 2}
+        )
+        doc = self.parse_layout(
+            run_layout(self.root, "--config", str(cfg), "--enforce"), 1
+        )
+        self.assertEqual(
+            [(v["rule"], v["path"]) for v in doc["violations"]],
+            [
+                ("include_macro", "src/store/ladybug.rs"),
+                ("orphan_file", "src/store/ladybug/orphan.rs"),
+                ("oversize_module", "src/store/ladybug/orphan.rs"),
+                ("oversize_root", "src/store/ladybug.rs"),
+            ],
+        )
+        self.assertEqual(doc["counts"]["violations"], 4)
+        for rule in (
+            "include_macro",
+            "orphan_file",
+            "oversize_module",
+            "oversize_root",
+        ):
+            self.assertEqual(doc["counts"]["by_rule"][rule], 1)
 
 
 class BaselineArtifactTests(unittest.TestCase):
