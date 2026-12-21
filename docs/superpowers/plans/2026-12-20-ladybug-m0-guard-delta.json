@@ -46,6 +46,10 @@
       "hash": "5eb78ec5ce55915c3570d4b3f53e7ee56fcf5d543d33b3cad9b2cb39e2eae2a5"
     },
     {
+      "key": "fn:store::ladybug::tests::benign_non_test_cfg_attr_strips_attribute_and_retains_inline_guard_evidence",
+      "hash": "dc2492fa4808ce566940477789190d1c767075f8901f9fc2572b650bda1bf608"
+    },
+    {
       "key": "fn:store::ladybug::tests::bytes_contain_ident",
       "hash": "abdfe9c35aa2b5247921470a2e1e1d60f291e6d60e4b3026e436ccb2cdd3c9e5"
     },
@@ -142,6 +146,10 @@
       "hash": "b92409cb8bf37414a50d926f319a913b5cda00c111f254022da13d2fb8223397"
     },
     {
+      "key": "fn:store::ladybug::tests::dangerous_or_malformed_cfg_attr_containing_test_fails_closed",
+      "hash": "1fd1e8ca4ba3356ace816bda60f715a8312388bac83e0f97eb7b7a410ce9f298"
+    },
+    {
       "key": "fn:store::ladybug::tests::equivalent_cfg_test_predicates_are_stripped_inline",
       "hash": "71e5e8333f82b92e292eb988836ff13f13326b3c121c581331a85b40ef20db64"
     },
@@ -214,6 +222,10 @@
       "hash": "b88d3dee20fb182147b6cb06ddd57b1347263385d4f36e3bd107c665ffa2ed25"
     },
     {
+      "key": "fn:store::ladybug::tests::is_benign_cfg_attr_segment",
+      "hash": "2a96b7622b7363205c6947c0e2c627733d904a25353cd6b5fac883ea5b04007a"
+    },
+    {
       "key": "fn:store::ladybug::tests::is_cfg_attribute_start",
       "hash": "89b4d07b341f18cb5f0d39636702349bf516972039d8441b7098d6b7ccecbabf"
     },
@@ -282,8 +294,12 @@
       "hash": "eaa937ef08bbb86a8e76ac8979e31a5e2319ebccca8cbc17e9cdf00f4221f981"
     },
     {
+      "key": "fn:store::ladybug::tests::parse_benign_non_test_cfg_attr",
+      "hash": "c4dca2da45c145e7f4b4437e791caa1cd8ec41cae797c15457a2af0bcae5a565"
+    },
+    {
       "key": "fn:store::ladybug::tests::parse_cfg_attribute_end",
-      "hash": "bd0842b6d49c836767c695641c9bcdd842eef3b70f4d76cc80999a833bcf4ec6"
+      "hash": "b6d502dc1a1e48215f35e8ca0f6d7cebefec4b6f9eee8f452671b0e31d566154"
     },
     {
       "key": "fn:store::ladybug::tests::parse_cfg_byte_expr",
@@ -348,6 +364,10 @@
     {
       "key": "fn:store::ladybug::tests::rust_literal_end",
       "hash": "f4e92026d85c1e1e71e282ebc08e3528fa9ccb712ab3db02feccabfd43659573"
+    },
+    {
+      "key": "fn:store::ladybug::tests::scan_cfg_attr_emitted_attr_end",
+      "hash": "6c437c925a78a5b3b1f395e4fef19367b536cf6a823e3271724c8641625e6ea4"
     },
     {
       "key": "fn:store::ladybug::tests::skip_cfg_test_angle_group",

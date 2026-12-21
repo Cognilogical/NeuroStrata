@@ -41964,6 +41964,135 @@ eurostrata\src\daemon.rs",
         Ok(cfg_attribute_bracket(bytes, at)?.is_some())
     }
 
+    fn is_benign_cfg_attr_segment(segment: &[u8]) -> bool {
+        let normalized = segment.strip_prefix(b"r#").unwrap_or(segment);
+        !matches!(normalized, b"cfg" | b"cfg_attr" | b"path")
+    }
+
+    fn scan_cfg_attr_emitted_attr_end(
+        bytes: &[u8],
+        mut pos: usize,
+        outer_close: usize,
+    ) -> Result<usize, String> {
+        let mut stack: Vec<u8> = Vec::new();
+        loop {
+            pos = skip_rust_trivia(bytes, pos)?;
+            if pos > outer_close {
+                return Err("malformed cfg_attr attribute containing test".to_string());
+            }
+            if pos == outer_close {
+                if !stack.is_empty() {
+                    return Err("malformed cfg_attr attribute containing test".to_string());
+                }
+                return Ok(pos);
+            }
+            if let Some(lit_end) = rust_literal_end(bytes, pos)? {
+                if lit_end > outer_close {
+                    return Err("malformed cfg_attr attribute containing test".to_string());
+                }
+                pos = lit_end;
+                continue;
+            }
+            match bytes[pos] {
+                b'(' => {
+                    stack.push(b')');
+                    pos += 1;
+                }
+                b'[' => {
+                    stack.push(b']');
+                    pos += 1;
+                }
+                b'{' => {
+                    stack.push(b'}');
+                    pos += 1;
+                }
+                b')' | b']' | b'}' => {
+                    if stack.pop() != Some(bytes[pos]) {
+                        return Err("malformed cfg_attr attribute containing test".to_string());
+                    }
+                    pos += 1;
+                }
+                b',' if stack.is_empty() => return Ok(pos),
+                _ => pos += 1,
+            }
+        }
+    }
+
+    fn parse_benign_non_test_cfg_attr(
+        bytes: &[u8],
+        after_ident: usize,
+        inner_end: usize,
+    ) -> Result<bool, String> {
+        let malformed = || "malformed cfg_attr attribute containing test".to_string();
+        let pos = skip_rust_trivia(bytes, after_ident)?;
+        if bytes.get(pos) != Some(&b'(') {
+            return Err(malformed());
+        }
+        let paren_end = matching_delim_end(bytes, pos, b'(', b')')?.ok_or_else(malformed)?;
+        if paren_end > inner_end || skip_rust_trivia(bytes, paren_end)? != inner_end {
+            return Err(malformed());
+        }
+        let outer_close = paren_end - 1;
+        let mut pred_pos = skip_rust_ws(bytes, pos + 1);
+        let mut contains_test = false;
+        let value = match parse_cfg_byte_expr(bytes, &mut pred_pos, outer_close, &mut contains_test)
+        {
+            Ok(value) => value,
+            Err(_) => return Err("unsupported cfg_attr attribute containing test".to_string()),
+        };
+        if value == CfgValue::False {
+            return Err("unsupported cfg_attr attribute containing test".to_string());
+        }
+        let mut scan = skip_rust_trivia(bytes, pred_pos)?;
+        if bytes.get(scan) != Some(&b',') {
+            return Err(malformed());
+        }
+        scan += 1;
+        loop {
+            scan = skip_rust_trivia(bytes, scan)?;
+            if scan > outer_close {
+                return Err(malformed());
+            }
+            if scan == outer_close {
+                return Ok(true);
+            }
+            if bytes.get(scan) == Some(&b',') {
+                return Err(malformed());
+            }
+            if bytes.get(scan) == Some(&b':') && bytes.get(scan + 1) == Some(&b':') {
+                scan = skip_rust_trivia(bytes, scan + 2)?;
+            }
+            let Some(ident_end) = rust_ident_end(bytes, scan) else {
+                return Err(malformed());
+            };
+            if ident_end > outer_close || !is_benign_cfg_attr_segment(&bytes[scan..ident_end]) {
+                return Err("unsupported cfg_attr attribute containing test".to_string());
+            }
+            scan = ident_end;
+            loop {
+                let next = skip_rust_trivia(bytes, scan)?;
+                if bytes.get(next) == Some(&b':') && bytes.get(next + 1) == Some(&b':') {
+                    scan = skip_rust_trivia(bytes, next + 2)?;
+                    let Some(segment_end) = rust_ident_end(bytes, scan) else {
+                        return Err(malformed());
+                    };
+                    if segment_end > outer_close
+                        || !is_benign_cfg_attr_segment(&bytes[scan..segment_end])
+                    {
+                        return Err("unsupported cfg_attr attribute containing test".to_string());
+                    }
+                    scan = segment_end;
+                    continue;
+                }
+                break;
+            }
+            scan = scan_cfg_attr_emitted_attr_end(bytes, scan, outer_close)?;
+            if bytes.get(scan) == Some(&b',') {
+                scan += 1;
+            }
+        }
+    }
+
     fn parse_cfg_attribute_end(
         bytes: &[u8],
         start: usize,
@@ -41981,6 +42110,7 @@ eurostrata\src\daemon.rs",
         if &bytes[inner_start..ident_end] != b"cfg" {
             if &bytes[inner_start..ident_end] == b"cfg_attr"
                 && bytes_contain_ident(bytes, ident_end, inner_end, b"test")?
+                && !parse_benign_non_test_cfg_attr(bytes, ident_end, inner_end)?
             {
                 return Err("unsupported cfg_attr attribute containing test".to_string());
             }
@@ -45431,6 +45561,193 @@ eurostrata\src\daemon.rs",
         );
         check_wal_recovery_source_contract(&text)
             .expect("production WAL with non-test attributes must pass");
+    }
+
+    #[test]
+    fn benign_non_test_cfg_attr_strips_attribute_and_retains_inline_guard_evidence() {
+        let for_testing_body = "pub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
+        for (label, attr) in [
+            ("single allow", "#[cfg_attr(not(test), allow(dead_code))]\n"),
+            (
+                "multiple benign emitted attributes",
+                "#[cfg_attr(not(test), allow(dead_code), must_use)]\n",
+            ),
+            (
+                "all not(test) unix predicate",
+                "#[cfg_attr(all(not(test), unix), allow(dead_code))]\n",
+            ),
+        ] {
+            let source = format!("{attr}{for_testing_body}");
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
+                .unwrap_or_else(|error| {
+                    panic!("{label}: benign non-test cfg_attr must strip: {error}")
+                });
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("cfg_attr")
+                    && !text.contains("allow")
+                    && !text.contains("dead_code")
+                    && !text.contains("must_use")
+                    && !text.contains("not(test)")
+                    && !text.contains("unix"),
+                "{label}: benign cfg_attr attribute tokens leaked into production evidence: {text}"
+            );
+            assert!(
+                text.contains("for_testing") && text.contains("max_db_size(max_db_size)"),
+                "{label}: production item after benign cfg_attr must remain evidence: {text}"
+            );
+            check_for_testing_uses_small_max_db_size(&text).unwrap_or_else(|error| {
+                panic!("{label}: production for_testing after benign cfg_attr must pass: {error}")
+            });
+        }
+
+        let upstream_pattern = "#[cfg_attr(not(test), allow(dead_code))]\npub fn is_legacy_exact_only_vault_row(metadata: &serde_json::Value) -> bool {\n    metadata.is_null()\n}\n#[cfg_attr(not(test), allow(dead_code))]\npub(crate) const VAULT_IMPORTER_AGENT: &str = \"NeuroStrata-VaultLD\";\n";
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), upstream_pattern.to_string())])
+                .expect("upstream benign non-test cfg_attr pattern must strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("cfg_attr")
+                && !text.contains("allow")
+                && !text.contains("dead_code")
+                && !text.contains("not(test)"),
+            "upstream benign cfg_attr tokens leaked into production evidence: {text}"
+        );
+        assert!(
+            text.contains("is_legacy_exact_only_vault_row")
+                && text.contains("VAULT_IMPORTER_AGENT")
+                && text.contains("\"NeuroStrata-VaultLD\""),
+            "production items after benign cfg_attr must remain evidence: {text}"
+        );
+
+        let inner_source = format!("#![cfg_attr(not(test), allow(dead_code))]\n{for_testing_body}");
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), inner_source)])
+            .expect("inner benign non-test cfg_attr must strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("cfg_attr")
+                && !text.contains("dead_code")
+                && !text.contains("allow")
+                && !text.contains("#!["),
+            "inner benign cfg_attr tokens leaked into production evidence: {text}"
+        );
+        assert!(
+            text.contains("for_testing") && text.contains("max_db_size(max_db_size)"),
+            "production item after inner benign cfg_attr must remain evidence: {text}"
+        );
+        check_for_testing_uses_small_max_db_size(&text)
+            .expect("production for_testing after inner benign cfg_attr must pass");
+
+        let valid_wal = wal_recovery_source_fixture();
+        let wal_positive = format!("#[cfg_attr(not(test), allow(dead_code))]\n{valid_wal}");
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), wal_positive)])
+            .expect("benign non-test cfg_attr on WAL opener must strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("cfg_attr") && !text.contains("allow") && !text.contains("dead_code"),
+            "benign WAL cfg_attr tokens leaked into production evidence: {text}"
+        );
+        assert!(
+            text.contains("open_in_mode"),
+            "production WAL opener after benign cfg_attr must remain evidence: {text}"
+        );
+        check_wal_recovery_source_contract(&text)
+            .expect("production WAL with benign cfg_attr must pass");
+
+        let doc_needle_wal = valid_wal.replace(
+            "Ok(Database::new(request.local_path, config)?)",
+            "#[cfg_attr(not(test), doc = \"Database::new\")]\n    const DOC: i32 = 0;\n    Ok(missing_open(request)?)",
+        );
+        assert_ne!(doc_needle_wal, valid_wal);
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), doc_needle_wal)])
+            .expect("benign doc cfg_attr in WAL fixture must strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("Database::new")
+                && !text.contains("cfg_attr")
+                && !text.contains("doc =")
+                && text.contains("DOC"),
+            "benign cfg_attr doc needle must not leak evidence but item must remain: {text}"
+        );
+        let error = check_wal_recovery_source_contract(&text)
+            .expect_err("benign cfg_attr doc needle must not satisfy WAL guard");
+        assert!(
+            error.contains("every production open") && error.contains("inside open_in_mode"),
+            "error must name shared-opener invariant: {error}"
+        );
+    }
+
+    #[test]
+    fn dangerous_or_malformed_cfg_attr_containing_test_fails_closed() {
+        for (label, attr) in [
+            ("test predicate", "#[cfg_attr(test, allow(dead_code))]\n"),
+            (
+                "all test predicate",
+                "#[cfg_attr(all(test, unix), allow(dead_code))]\n",
+            ),
+            ("emitted cfg", "#[cfg_attr(not(test), cfg(any()))]\n"),
+            (
+                "second emitted cfg",
+                "#[cfg_attr(not(test), allow(dead_code), cfg(test))]\n",
+            ),
+            (
+                "qualified emitted cfg",
+                "#[cfg_attr(not(test), core::prelude::v1::cfg(any()))]\n",
+            ),
+            (
+                "nested cfg_attr",
+                "#[cfg_attr(not(test), cfg_attr(all(), allow(dead_code)))]\n",
+            ),
+            (
+                "emitted path",
+                "#[cfg_attr(not(test), path = \"other.rs\")]\n",
+            ),
+            (
+                "all predicate emitted cfg",
+                "#[cfg_attr(all(), cfg(test))]\n",
+            ),
+            ("missing comma", "#[cfg_attr(not(test))]\n"),
+            ("non-ident emitted", "#[cfg_attr(not(test), 123)]\n"),
+            ("raw cfg segment", "#[cfg_attr(not(test), r#cfg(any()))]\n"),
+            (
+                "inner test predicate",
+                "#![cfg_attr(test, allow(dead_code))]\n",
+            ),
+        ] {
+            let source = format!("{attr}pub fn keep_production() {{}}\n");
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), source)]) {
+                Err(error) => {
+                    let lowered = error.to_ascii_lowercase();
+                    assert!(
+                        lowered.contains("cfg_attr") || lowered.contains("cfg"),
+                        "{label}: fail-closed error must name cfg/cfg_attr: {error}"
+                    );
+                }
+                Ok(production) => {
+                    panic!("{label}: dangerous cfg_attr must fail closed, got: {production:?}")
+                }
+            }
+        }
     }
 
     #[test]

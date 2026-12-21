@@ -736,6 +736,128 @@ fn parse_cfg_expr(
     Ok(CfgValue::Unknown)
 }
 
+fn is_benign_cfg_attr_segment(segment: &str) -> bool {
+    let normalized = segment.strip_prefix("r#").unwrap_or(segment);
+    !matches!(normalized, "cfg" | "cfg_attr" | "path")
+}
+
+fn parse_cfg_attr_emitted_item_end(
+    tokens: &[Tok],
+    mut pos: usize,
+    outer_close: usize,
+) -> Result<usize, String> {
+    loop {
+        if pos > outer_close {
+            return Err("malformed cfg_attr attribute containing test".to_string());
+        }
+        if pos == outer_close || tokens_is(tokens, pos, ",") {
+            return Ok(pos);
+        }
+        if tokens[pos].kind == TokKind::Punct {
+            match tokens[pos].text.as_str() {
+                "(" => {
+                    let end = matching_delim_end(tokens, pos, "(", ")").ok_or_else(|| {
+                        "malformed cfg_attr attribute containing test".to_string()
+                    })?;
+                    if end > outer_close {
+                        return Err("malformed cfg_attr attribute containing test".to_string());
+                    }
+                    pos = end;
+                }
+                "[" => {
+                    let end = matching_delim_end(tokens, pos, "[", "]").ok_or_else(|| {
+                        "malformed cfg_attr attribute containing test".to_string()
+                    })?;
+                    if end > outer_close {
+                        return Err("malformed cfg_attr attribute containing test".to_string());
+                    }
+                    pos = end;
+                }
+                "{" => {
+                    let end = matching_delim_end(tokens, pos, "{", "}").ok_or_else(|| {
+                        "malformed cfg_attr attribute containing test".to_string()
+                    })?;
+                    if end > outer_close {
+                        return Err("malformed cfg_attr attribute containing test".to_string());
+                    }
+                    pos = end;
+                }
+                ")" | "]" | "}" => {
+                    return Err("malformed cfg_attr attribute containing test".to_string());
+                }
+                _ => pos += 1,
+            }
+        } else {
+            pos += 1;
+        }
+    }
+}
+
+fn parse_benign_non_test_cfg_attr(
+    tokens: &[Tok],
+    start: usize,
+    end: usize,
+) -> Result<bool, String> {
+    let malformed = || "malformed cfg_attr attribute containing test".to_string();
+    if !tokens_is(tokens, start, "(") {
+        return Err(malformed());
+    }
+    let paren_end = matching_delim_end(tokens, start, "(", ")").ok_or_else(malformed)?;
+    if paren_end != end {
+        return Err(malformed());
+    }
+    let outer_close = paren_end - 1;
+    let mut pos = start + 1;
+    let mut contains_test = false;
+    let value = match parse_cfg_expr(tokens, &mut pos, outer_close, &mut contains_test) {
+        Ok(value) => value,
+        Err(_) => return Err("unsupported cfg_attr attribute containing test".to_string()),
+    };
+    if value == CfgValue::False {
+        return Err("unsupported cfg_attr attribute containing test".to_string());
+    }
+    if !tokens_is(tokens, pos, ",") {
+        return Err(malformed());
+    }
+    pos += 1;
+    loop {
+        if pos > outer_close {
+            return Err(malformed());
+        }
+        if pos == outer_close {
+            return Ok(true);
+        }
+        if tokens_is(tokens, pos, ",") {
+            return Err(malformed());
+        }
+        if tokens_is(tokens, pos, ":") && tokens_is(tokens, pos + 1, ":") {
+            pos += 2;
+        }
+        let first = match tokens.get(pos) {
+            Some(tok) if tok.kind == TokKind::Ident => tok.text.as_str(),
+            _ => return Err(malformed()),
+        };
+        if !is_benign_cfg_attr_segment(first) {
+            return Err("unsupported cfg_attr attribute containing test".to_string());
+        }
+        pos += 1;
+        while tokens_is(tokens, pos, ":") && tokens_is(tokens, pos + 1, ":") {
+            let segment = match tokens.get(pos + 2) {
+                Some(tok) if tok.kind == TokKind::Ident => tok.text.as_str(),
+                _ => return Err(malformed()),
+            };
+            if !is_benign_cfg_attr_segment(segment) {
+                return Err("unsupported cfg_attr attribute containing test".to_string());
+            }
+            pos += 3;
+        }
+        pos = parse_cfg_attr_emitted_item_end(tokens, pos, outer_close)?;
+        if tokens_is(tokens, pos, ",") {
+            pos += 1;
+        }
+    }
+}
+
 fn parse_attribute(tokens: &[Tok], start: usize) -> Result<Option<(usize, bool, bool)>, String> {
     if !tokens_is(tokens, start, "#") {
         return Ok(None);
@@ -756,7 +878,10 @@ fn parse_attribute(tokens: &[Tok], start: usize) -> Result<Option<(usize, bool, 
         let is_cfg_attr = tokens
             .get(inner_start)
             .is_some_and(|tok| tok.kind == TokKind::Ident && tok.text == "cfg_attr");
-        if is_cfg_attr && tokens_contain_ident(tokens, inner_start + 1, inner_end, "test") {
+        if is_cfg_attr
+            && tokens_contain_ident(tokens, inner_start + 1, inner_end, "test")
+            && !parse_benign_non_test_cfg_attr(tokens, inner_start + 1, inner_end)?
+        {
             return Err("unsupported cfg_attr attribute containing test".to_string());
         }
         return Ok(Some((close, false, is_inner)));
@@ -3203,6 +3328,170 @@ fn attributed_cfg_test_preceding_attributes_do_not_leak_recall_guard_evidence() 
         valid_traits_source(),
     )
     .expect("production lane with non-test cfg chain must remain evidence");
+}
+
+#[test]
+fn benign_non_test_cfg_attr_strips_attribute_and_retains_recall_guard_evidence() {
+    let without_exact =
+        valid_lane_source().replace("const EXACT: &str = \"AND m.content = '{}'\";\n", "");
+    assert_ne!(without_exact, valid_lane_source());
+    for (label, attr) in [
+        ("single allow", "#[cfg_attr(not(test), allow(dead_code))]\n"),
+        (
+            "multiple benign emitted attributes",
+            "#[cfg_attr(not(test), allow(dead_code), must_use)]\n",
+        ),
+        (
+            "all not(test) unix predicate",
+            "#[cfg_attr(all(not(test), unix), allow(dead_code))]\n",
+        ),
+    ] {
+        let source =
+            format!("{without_exact}{attr}const EXACT: &str = \"AND m.content = '{{}}'\";\n");
+        let production = production_tokens_from_modules(&[("ladybug.rs", source.as_str())])
+            .unwrap_or_else(|error| {
+                panic!("{label}: benign non-test cfg_attr must strip: {error}")
+            });
+        let text = production
+            .iter()
+            .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !text.contains("cfg_attr")
+                && !text.contains("allow")
+                && !text.contains("dead_code")
+                && !text.contains("must_use")
+                && !text.contains("not ( test )")
+                && !text.contains("unix"),
+            "{label}: benign cfg_attr attribute tokens leaked into production evidence: {text}"
+        );
+        assert!(
+            text.contains("AND m.content = '{}'") && text.contains("EXACT"),
+            "{label}: production item after benign cfg_attr must remain evidence: {text}"
+        );
+        check_raw_distance_semantic_contract(
+            &[("ladybug.rs", source.as_str())],
+            valid_traits_source(),
+        )
+        .unwrap_or_else(|error| {
+            panic!("{label}: production lane with benign cfg_attr must pass: {error}")
+        });
+    }
+
+    let inner_source = format!(
+        "#![cfg_attr(not(test), allow(dead_code))]\n{}",
+        valid_lane_source()
+    );
+    let production = production_tokens_from_modules(&[("ladybug.rs", inner_source.as_str())])
+        .expect("inner benign non-test cfg_attr must strip cleanly");
+    let text = production
+        .iter()
+        .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !text.contains("cfg_attr")
+            && !text.contains("allow")
+            && !text.contains("dead_code")
+            && !text.contains("# ! ["),
+        "inner benign cfg_attr tokens leaked into production evidence: {text}"
+    );
+    check_raw_distance_semantic_contract(
+        &[("ladybug.rs", inner_source.as_str())],
+        valid_traits_source(),
+    )
+    .expect("production lane after inner benign cfg_attr must pass");
+
+    let without_dist = valid_lane_source().replace(
+        "const DIST: &str = \"array_distance(m.embedding, {})\";\n",
+        "",
+    );
+    assert_ne!(without_dist, valid_lane_source());
+    let doc_needle_source = format!(
+        "{}\n#[cfg_attr(not(test), doc = \"array_distance(m.embedding, {{}})\")]\nconst DOC: &str = \"\";\n",
+        without_dist
+    );
+    let production = production_tokens_from_modules(&[("ladybug.rs", doc_needle_source.as_str())])
+        .expect("benign cfg_attr doc needle must strip cleanly");
+    let text = production
+        .iter()
+        .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !text.contains("array_distance(m.embedding, ")
+            && !text.contains("cfg_attr")
+            && text.contains("DOC"),
+        "benign cfg_attr doc needle must not leak evidence but item must remain: {text}"
+    );
+    let error = check_raw_distance_semantic_contract(
+        &[("ladybug.rs", doc_needle_source.as_str())],
+        valid_traits_source(),
+    )
+    .expect_err("benign cfg_attr doc needle must not satisfy lane evidence");
+    assert!(
+        error.contains("array_distance"),
+        "error should name array_distance: {error}"
+    );
+}
+
+#[test]
+fn dangerous_or_malformed_cfg_attr_containing_test_fails_closed_in_recall_guard() {
+    for (label, attr) in [
+        ("test predicate", "#[cfg_attr(test, allow(dead_code))]\n"),
+        (
+            "all test predicate",
+            "#[cfg_attr(all(test, unix), allow(dead_code))]\n",
+        ),
+        ("emitted cfg", "#[cfg_attr(not(test), cfg(any()))]\n"),
+        (
+            "second emitted cfg",
+            "#[cfg_attr(not(test), allow(dead_code), cfg(test))]\n",
+        ),
+        (
+            "qualified emitted cfg",
+            "#[cfg_attr(not(test), core::prelude::v1::cfg(any()))]\n",
+        ),
+        (
+            "nested cfg_attr",
+            "#[cfg_attr(not(test), cfg_attr(all(), allow(dead_code)))]\n",
+        ),
+        (
+            "emitted path",
+            "#[cfg_attr(not(test), path = \"other.rs\")]\n",
+        ),
+        (
+            "all predicate emitted cfg",
+            "#[cfg_attr(all(), cfg(test))]\n",
+        ),
+        ("missing comma", "#[cfg_attr(not(test))]\n"),
+        ("non-ident emitted", "#[cfg_attr(not(test), 123)]\n"),
+        ("raw cfg segment", "#[cfg_attr(not(test), r#cfg(any()))]\n"),
+        (
+            "inner test predicate",
+            "#![cfg_attr(test, allow(dead_code))]\n",
+        ),
+    ] {
+        let source = format!("{}{attr}const KEEP: &str = \"\";\n", valid_lane_source());
+        match production_tokens_from_modules(&[("ladybug.rs", source.as_str())]) {
+            Err(error) => {
+                let lowered = error.to_ascii_lowercase();
+                assert!(
+                    lowered.contains("cfg_attr") || lowered.contains("cfg"),
+                    "{label}: fail-closed error must name cfg/cfg_attr: {error}"
+                );
+            }
+            Ok(production) => {
+                let text = production
+                    .iter()
+                    .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                panic!("{label}: dangerous cfg_attr must fail closed, got: {text}");
+            }
+        }
+    }
 }
 
 #[test]
