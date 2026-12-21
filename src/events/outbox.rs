@@ -583,7 +583,7 @@ pub struct EventOutbox {
 /// can drive the step with a file whose write fails after a partial write --
 /// the mid-line failure a disk filling produces. Production always passes the
 /// real [`File`]; the trait is a seam for the write step only.
-trait AppendTarget: Write {
+pub(crate) trait AppendTarget: Write {
     /// The file's current length: the point a failed append rolls back to.
     fn file_len(&self) -> std::io::Result<u64>;
     /// Flush the file's data to storage (`File::sync_data`).
@@ -609,9 +609,9 @@ impl AppendTarget for File {
 /// Why one durable line write failed, and whether the file was left
 /// byte-identical to its pre-append state.
 #[derive(Debug)]
-struct AppendFailure {
-    error: EventOutboxError,
-    rolled_back: bool,
+pub(crate) struct AppendFailure {
+    pub(crate) error: EventOutboxError,
+    pub(crate) rolled_back: bool,
 }
 
 /// Write one entry line and sync it, atomically from the caller's point of
@@ -622,7 +622,10 @@ struct AppendFailure {
 /// at the next open, taking the later, successfully-receipted entry with it.
 /// A failed append therefore changes nothing. Callers hold the outbox lock
 /// across the whole call, so no other append or compaction can interleave.
-fn write_line_durably(target: &mut impl AppendTarget, line: &[u8]) -> Result<(), AppendFailure> {
+pub(crate) fn write_line_durably(
+    target: &mut impl AppendTarget,
+    line: &[u8],
+) -> Result<(), AppendFailure> {
     let prior_len = target.file_len().map_err(|error| AppendFailure {
         error: error.into(),
         rolled_back: true,
