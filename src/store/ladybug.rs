@@ -11053,6 +11053,12 @@ impl ActiveGenerations {
         .is_some()
     }
 
+    /// No pointer rows at all: `is_active_scoped_row` keeps every scoped row
+    /// (nothing can be superseded yet), so no query-level filter may run.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_source.is_empty() && self.active_set.is_empty()
+    }
+
     /// The namespace's active generations as the `u64` values the Tantivy
     /// generation field stores. Used as the query-level superset filter.
     pub(crate) fn active_generations_u64(&self) -> HashSet<u64> {
@@ -14212,11 +14218,17 @@ impl LadybugStore {
         let active = self
             .with_conn(move |conn| ActiveGenerations::read_checked(conn, &ns_owned))
             .await?;
-        // ns-748: do not skip generation filtering when the active set is empty.
-        // An empty active set means no generation is active for scoped rows, so
-        // only unscoped (generation 0) rows may be returned. Passing Some(empty)
-        // enforces that; None would admit staged/superseded scoped docs.
-        let active_set = Some(active.active_generations_u64());
+        // ns-748: match shared reachability. With no pointer rows at all
+        // (`is_empty`), nothing is superseded and `reaches` keeps scoped rows,
+        // so pass None to keep them searchable. Once pointer rows exist, apply
+        // the generation clause so staged/superseded scoped docs are excluded
+        // before TopDocs even when the active set is empty (scoped gen>0 rows
+        // drop, unscoped gen0 rows stay).
+        let active_set = if active.is_empty() {
+            None
+        } else {
+            Some(active.active_generations_u64())
+        };
         // Clamp before any arithmetic: a hostile offset must not turn into an
         // unbounded TopDocs request or overflow the engine's internal x8.
         let offset = offset.min(MAX_LEXICAL_SCAN_ROWS);
