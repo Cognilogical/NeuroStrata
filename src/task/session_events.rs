@@ -143,14 +143,68 @@ impl SessionEvent {
     }
 }
 
+/// The namespace a report applies to, after the checks the daemon must pass
+/// before any effect of it: a well-formed namespace, session, folder and
+/// kind, and a folder the namespace owns. `Err` is the reason a reply would
+/// name in `skipped`, so a caller can refuse the report without applying
+/// anything (F0374: the recall-epoch reset is not applied to a report the
+/// folder check refuses, nor to a `recall_only` report from a foreign
+/// folder).
+pub(crate) async fn report_namespace_checked(
+    ev: &SessionEvent,
+    store: &Arc<dyn VectorStore>,
+) -> Result<String, &'static str> {
+    let Some(raw_ns) = ev.namespace.as_deref() else {
+        return Err("missing namespace");
+    };
+    if super::check_namespace(raw_ns).is_err() {
+        return Err("invalid namespace");
+    }
+    if ev
+        .session_id
+        .as_deref()
+        .filter(|s| claim::is_session(Some(s)))
+        .is_none()
+    {
+        return Err("missing session_id");
+    }
+    let Some(folder) = ev.folder.as_deref() else {
+        return Err("missing folder");
+    };
+    if ev.kind.is_none() {
+        return Err("missing or unknown kind");
+    }
+    let namespace = crate::server::resolve_namespace(store, raw_ns).await;
+    // The same proof the session file asks for, so every worktree of the
+    // namespace's checkout is accepted and a foreign folder is refused
+    // before any task is read or written.
+    let root = super::resolve_session_root_dir(Path::new(folder));
+    let registry_root = match super::registry_project_root(store, &namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = crate::registry::registry_error_message(&namespace, &e);
+            tracing::warn!(namespace = %namespace, error = %msg, "session event refused: registry root ambiguous/unreadable");
+            return Err("registry root ambiguous/unreadable");
+        }
+    };
+    let homes = super::session_home_dirs();
+    if super::session_root_denied(&root, &namespace, registry_root.as_deref(), &homes).is_some()
+        || !super::session_root_authorized(&root, &namespace, registry_root.as_deref(), true)
+    {
+        return Err(FOLDER_NOT_AUTHORIZED);
+    }
+    Ok(namespace)
+}
+
 /// Starts the session's file-touch recall epoch over when the report says
 /// its context was emptied: a start after `startup`, `clear` or `compact`,
 /// or a compaction. Everything delivered before is then sent again. A
 /// `resume` start, a start without a reason (a new session id has nothing
 /// delivered yet) and an end keep it. Every start or compaction also marks
 /// the session as reported, so claims, creates and a `task_get` may leave
-/// out what it holds, until an end report. Applied before the report's folder is checked: it empties the
-/// session's set and never marks a memory as delivered.
+/// out what it holds, until an end report. It empties the session's set and
+/// never marks a memory as delivered; the caller applies it only to a
+/// report whose folder check passed (F0374).
 /// `namespace` is the report's namespace as the store resolves it, the
 /// form a file touch keys its session by.
 pub fn begin_recall_epoch(
@@ -388,45 +442,23 @@ pub(crate) async fn handle_session_event_at(
     principal: &str,
     now: i64,
 ) -> Value {
-    let Some(raw_ns) = ev.namespace.as_deref() else {
-        return reply(vec![], Some("missing namespace"));
+    let namespace = match report_namespace_checked(&ev, &store).await {
+        Ok(namespace) => namespace,
+        Err(reason) => return reply(vec![], Some(reason)),
     };
-    if super::check_namespace(raw_ns).is_err() {
-        return reply(vec![], Some("invalid namespace"));
-    }
-    let Some(session) = ev
-        .session_id
-        .as_deref()
-        .filter(|s| claim::is_session(Some(s)))
-    else {
+    // The checks above proved these are present.
+    let Some(session) = ev.session_id.as_deref() else {
         return reply(vec![], Some("missing session_id"));
     };
     let Some(folder) = ev.folder.as_deref() else {
         return reply(vec![], Some("missing folder"));
     };
+    // The checked folder's resolved root, as the evidence and the looked-up
+    // paths below spell it (the check above proved it is authorized).
+    let root = super::resolve_session_root_dir(Path::new(folder));
     let Some(kind) = ev.kind else {
         return reply(vec![], Some("missing or unknown kind"));
     };
-    let namespace = crate::server::resolve_namespace(&store, raw_ns).await;
-    // The same proof the session file asks for, so every worktree of the
-    // namespace's checkout is accepted and a foreign folder is refused
-    // before any task is read or written.
-    let root = super::resolve_session_root_dir(Path::new(folder));
-    let registry_root = match super::registry_project_root(&store, &namespace).await {
-        Ok(r) => r,
-        Err(e) => {
-            let msg = crate::registry::registry_error_message(&namespace, &e);
-            tracing::warn!(namespace = %namespace, error = %msg, "session event refused: registry root ambiguous/unreadable");
-            return reply(vec![], Some("registry root ambiguous/unreadable"));
-        }
-    };
-    let homes = super::session_home_dirs();
-    let denied = super::session_root_denied(&root, &namespace, registry_root.as_deref(), &homes);
-    if denied.is_some()
-        || !super::session_root_authorized(&root, &namespace, registry_root.as_deref(), true)
-    {
-        return reply(vec![], Some(FOLDER_NOT_AUTHORIZED));
-    }
     // The grace measures event time (P2-5): a report the plugin queued and
     // flushed late stamps its end when it happened. A stamp in the future
     // or older than a day is not trusted and receipt time stands.

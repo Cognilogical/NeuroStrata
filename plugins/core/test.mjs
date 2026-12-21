@@ -489,10 +489,16 @@ function mockLedgerReply(ledger, args, bodyFor) {
   const st = ledger.get(args.session_id) ?? {
     delivered: new Set(),
     givenUp: new Set(),
-    recorded: new Map()
+    recorded: new Map(),
+    epoch: 1
   }
   ledger.set(args.session_id, st)
   st.pending ??= new Map()
+  st.epoch ??= 1
+  // As the daemon: a caller whose known_epoch differs may hold a stale view,
+  // so nothing is suppressed for its reply (F0373).
+  const staleEpoch =
+    args.known_epoch !== undefined && args.known_epoch !== st.epoch
   for (const r of [args.forget_request ?? []].flat()) {
     const keys = st.recorded.get(r)
     if (keys) for (const k of keys) st.delivered.delete(k)
@@ -506,9 +512,9 @@ function mockLedgerReply(ledger, args, bodyFor) {
   }
   const files = (args.files ?? []).map((path) => {
     const body = bodyFor(path)
-    const memories = (body.memories ?? []).filter(
-      (m) => !st.delivered.has(m.delivery_key)
-    )
+    const memories = staleEpoch
+      ? (body.memories ?? [])
+      : (body.memories ?? []).filter((m) => !st.delivered.has(m.delivery_key))
     return { path, ...body, memories }
   })
   const sent = files.flatMap((f) => f.memories.map((m) => m.delivery_key))
@@ -517,7 +523,7 @@ function mockLedgerReply(ledger, args, bodyFor) {
     else for (const k of sent) st.delivered.add(k)
     if (args.request_id) st.recorded.set(args.request_id, sent)
   }
-  return { files }
+  return { files, context_epoch: st.epoch }
 }
 
 function resetModuleState() {
@@ -2477,6 +2483,77 @@ describe('file touch through context_plan', () => {
       assert.equal(pendingPrefetchCountForTesting(), 0)
     } finally {
       server.close()
+      resetModuleState()
+    }
+  })
+
+  it('re-derives the daemon epoch instead of trusting process memory (F0373)', async () => {
+    const ledger = new Map()
+    const first = await touchDaemon({ ledger })
+    try {
+      const touch = () =>
+        prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+          sessionId: 's1'
+        })
+      await touch()
+      assert.equal(
+        first.counters.contextPlanArgs[0].known_epoch,
+        0,
+        'an unknown epoch is sent as 0, which no real epoch equals'
+      )
+      const second = await touch()
+      assert.equal(
+        first.counters.contextPlanArgs[1].known_epoch,
+        1,
+        'the daemon epoch from the reply was adopted'
+      )
+      assert.equal(
+        second[0].snippets.length,
+        0,
+        'the daemon suppresses what it already sent'
+      )
+      // A clear from another process: this process never saw it.
+      ledger.get('s1').epoch = 2
+      ledger.get('s1').delivered.clear()
+      const stale = await touch()
+      assert.equal(
+        first.counters.contextPlanArgs[2].known_epoch,
+        1,
+        'the stale epoch is sent, not trusted'
+      )
+      assert.equal(
+        stale[0].snippets.length,
+        1,
+        'nothing is wrongly suppressed after the unseen clear'
+      )
+      await touch()
+      assert.equal(
+        first.counters.contextPlanArgs[3].known_epoch,
+        2,
+        'the reply re-derived the epoch'
+      )
+    } finally {
+      first.server.close()
+    }
+    // A plugin restart forgets the in-memory epoch; the first touch then
+    // re-derives it from the daemon instead of suppressing on memory.
+    const restarted = await touchDaemon({ ledger })
+    try {
+      const after = await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+        sessionId: 's1'
+      })
+      assert.equal(restarted.counters.contextPlanArgs[0].known_epoch, 0)
+      assert.equal(
+        after[0].snippets.length,
+        1,
+        'a restarted plugin suppresses nothing it cannot re-derive'
+      )
+      await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+        sessionId: 's1'
+      })
+      assert.equal(restarted.counters.contextPlanArgs[1].known_epoch, 2)
+    } finally {
+      restarted.server.close()
       resetModuleState()
     }
   })
@@ -18132,7 +18209,7 @@ describe('bounded give-back bookkeeping (F0377/F0382)', () => {
     )
   })
 
-  it('namespaces a give-back key and merges before capping', () => {
+  it('namespaces a give-back key and merges before bounding', () => {
     assert.notEqual(
       __giveBackTest.giveBackKey('ns-a', { session_id: 's' }),
       __giveBackTest.giveBackKey('ns-b', { session_id: 's' })
@@ -18145,29 +18222,82 @@ describe('bounded give-back bookkeeping (F0377/F0382)', () => {
       ['r1', 'r2', 'r3'],
       'a retried request appears once'
     )
-    const many = Array.from(
-      { length: __giveBackTest.max + 10 },
-      (_, i) => `q${i}`
-    )
-    __giveBackTest.appendBounded(map, 'k2', many)
-    const capped = map.get('k2')
-    assert.equal(capped.length, __giveBackTest.max)
-    assert.equal(capped.at(-1), `q${__giveBackTest.max + 9}`, 'newest kept')
-    assert.equal(capped[0], 'q10', 'oldest dropped first')
+    // Re-appending an older request moves it behind the newer ones, so the
+    // byte bound sheds the request that has waited longest, not the retried.
+    __giveBackTest.appendBounded(map, 'k', ['r1'])
+    assert.deepEqual(map.get('k'), ['r2', 'r3', 'r1'])
   })
 
-  it('keys a file-touch pair by namespace and path, with a ttl', () => {
-    const key = __fileTouchDedupTest.key('ns', '/repo/a.ts')
+  it('keeps 65+ failed give-backs instead of dropping the oldest (F0382)', () => {
+    const map = new Map()
+    const many = Array.from({ length: 130 }, (_, i) => `q${i}`)
+    __giveBackTest.appendBounded(map, 'k', many)
+    assert.equal(map.get('k').length, 130, 'every give-back is kept')
+    assert.equal(map.get('k')[0], 'q0', 'the oldest is not silently lost')
+    assert.equal(map.get('k').at(-1), 'q129', 'the newest is kept')
+    // Still bounded: a payload past the byte budget sheds its oldest
+    // entries, never everything.
+    const huge = Array.from({ length: 5000 }, (_, i) => `${'x'.repeat(60)}${i}`)
+    __giveBackTest.appendBounded(map, 'k2', huge)
+    const bounded = map.get('k2')
+    const bytes = bounded.reduce((n, r) => n + r.length + 1, 0)
+    assert.ok(
+      bytes <= __giveBackTest.maxBytes,
+      `byte budget holds (${bytes} <= ${__giveBackTest.maxBytes})`
+    )
+    assert.ok(bounded.length <= __giveBackTest.maxEntries)
+    assert.equal(bounded.at(-1), huge.at(-1), 'the newest survives the bound')
+  })
+
+  it('keys a file-touch pair by memory id and revision, with a ttl', () => {
+    const key = __fileTouchDedupTest.key('ns', 'mem-a', 'rev1')
     assert.equal(
       key,
-      __fileTouchDedupTest.key('ns', '/repo/a.ts'),
+      __fileTouchDedupTest.key('ns', 'mem-a', 'rev1'),
       'the key is deterministic'
     )
-    assert.notEqual(key, __fileTouchDedupTest.key('ns2', '/repo/a.ts'))
-    assert.notEqual(key, __fileTouchDedupTest.key('ns', '/repo/b.ts'))
+    assert.notEqual(key, __fileTouchDedupTest.key('ns2', 'mem-a', 'rev1'))
+    assert.notEqual(key, __fileTouchDedupTest.key('ns', 'mem-b', 'rev1'))
+    assert.notEqual(
+      key,
+      __fileTouchDedupTest.key('ns', 'mem-a', 'rev2'),
+      'a content revision is part of the key'
+    )
     assert.ok(
       __fileTouchDedupTest.ttlMs > 0 && __fileTouchDedupTest.ttlMs <= 120_000,
       'a stale record expires instead of suppressing a later call'
     )
+  })
+
+  it('one memory at an aliased path never suppresses another (F0372)', () => {
+    const d = __fileTouchDedupTest
+    d.reset()
+    // Two memories recalled for paths that normalize to one absolute path,
+    // by two sessions.
+    const P = '/repo/src/a.ts'
+    d.record('ns', [{ memoryKey: 'm1:r1', path: P }], 's1', 0)
+    d.record('ns', [{ memoryKey: 'm2:r1', path: P }], 's2', 0)
+    assert.equal(d.size(), 2, 'the two memories are separate entries')
+    // s2's after-handler consumes only s2's memory.
+    assert.equal(d.consume('ns', P, 's2', 0), true)
+    assert.equal(
+      d.consume('ns', P, 's2', 0),
+      false,
+      "s1's memory was not consumed by s2"
+    )
+    assert.equal(d.consume('ns', P, 's1', 0), true)
+    // A record from another epoch never suppresses the new context.
+    d.record('ns', [{ memoryKey: 'm3:r1', path: P }], 's1', 0)
+    assert.equal(d.consume('ns', P, 's1', 1), false)
+    // Same memory id, new content revision: a distinct pair.
+    d.record('ns', [{ memoryKey: 'm4:r1', path: P }], 's1', 1)
+    d.record('ns', [{ memoryKey: 'm4:r2', path: P }], 's1', 1)
+    assert.equal(d.consume('ns', P, 's1', 1), true)
+    assert.equal(
+      d.consume('ns', P, 's1', 1),
+      true,
+      'the revised memory still pairs'
+    )
+    d.reset()
   })
 })
