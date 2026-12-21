@@ -1501,6 +1501,21 @@ async function kept() {
   }
 }
 
+/** v1.19.1 writes storage_hygiene.buffer_pool_mb into every new config, and
+ *  newer programs refuse that megabyte key on purpose. A user moves it to
+ *  store.buffer_pool_bytes by hand when upgrading, so the test does the same. */
+function migratePoolSetting(home) {
+  const file = path.join(home, '.config/neurostrata/config.json')
+  if (!fs.existsSync(file)) return
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'))
+  const mb = config.storage_hygiene?.buffer_pool_mb
+  if (mb === undefined) return
+  delete config.storage_hygiene.buffer_pool_mb
+  if (Number.isInteger(mb))
+    config.store = { ...config.store, buffer_pool_bytes: mb * 1024 * 1024 }
+  fs.writeFileSync(file, JSON.stringify(config, null, 2))
+}
+
 async function upgrade() {
   const home = makeHome('upgrade-home')
   let mcp = await Mcp.open(home, OLD)
@@ -1508,6 +1523,7 @@ async function upgrade() {
   const p = await makeProject(mcp, 'upgrade')
   await mcp.close()
   await daemon.shutdown()
+  migratePoolSetting(home)
   mcp = await Mcp.open(home, NEW)
   await daemon.adopt(home, NEW)
   await mcp.call(

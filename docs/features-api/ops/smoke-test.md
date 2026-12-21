@@ -115,8 +115,11 @@ script:
   pinned rules from `.NeuroStrata/active_session.json`, which only a snapshot or
   a claim rewrites.
 - `opencode next`: an OpenCode session does not show the last handoff note.
-- `upgrade` against v1.19.1: v1.19.1 writes `storage_hygiene.buffer_pool_mb`
-  into its config by default, and the daemon now refuses that key.
+
+v1.19.1 writes `storage_hygiene.buffer_pool_mb` into every new config, and
+newer programs refuse that megabyte key by design. Before `upgrade` starts the
+program under test, the script moves the value to `store.buffer_pool_bytes`,
+as a user upgrading from v1.19.1 must.
 
 v1.19.1 itself writes no handoff notes, so `claim`, `compact`, `end` and
 `next` fail when it is the program under test. `--skip handoff` leaves them
