@@ -109,17 +109,17 @@ def _match_raw_string(src: str, i: int) -> int | None:
     raise VerifierError("unclosed raw string literal")
 
 
-def _match_char_literal(src: str, i: int) -> int | None:
+def _match_char_literal(src: str, i: int, *, is_byte: bool = False) -> int | None:
     """Return the end index of a char literal starting at *i*, if any."""
     n = len(src)
-    if i + 1 >= n:
+    if i + 1 >= n or src[i + 1] in ("'", "\n", "\r"):
         return None
     if src[i + 1] == "\\":
         j = i + 2
         if j >= n:
             return None
         esc = src[j]
-        if esc == "u" and j + 1 < n and src[j + 1] == "{":
+        if esc == "u" and not is_byte and j + 1 < n and src[j + 1] == "{":
             close = src.find("}", j + 2)
             if close == -1:
                 return None
@@ -135,9 +135,19 @@ def _match_char_literal(src: str, i: int) -> int | None:
         if j < n and src[j] == "'":
             return j + 1
         return None
-    if i + 2 < n and src[i + 2] == "'":
+    if (not is_byte or ord(src[i + 1]) < 128) and i + 2 < n and src[i + 2] == "'":
         return i + 3
     return None
+
+
+def _scan_literal_suffix(src: str, end: int) -> int:
+    n = len(src)
+    if end < n and _is_ident_start(src[end]):
+        j = end + 1
+        while j < n and _is_ident_continue(src[j]):
+            j += 1
+        return j
+    return end
 
 
 def _scan_number(src: str, i: int) -> int:
@@ -242,6 +252,7 @@ def tokenize(src: str) -> list[Token]:
         if ch in "rbc":
             raw_end = _match_raw_string(src, i)
             if raw_end is not None:
+                raw_end = _scan_literal_suffix(src, raw_end)
                 text = src[i:raw_end]
                 emit(text, line, "string", i, raw_end)
                 line += text.count("\n")
@@ -256,13 +267,24 @@ def tokenize(src: str) -> list[Token]:
             continue
         if ch in "bc" and i + 1 < n and src[i + 1] == '"':
             j = _scan_quoted(src, i, i + 1, line)
+            j = _scan_literal_suffix(src, j)
             text = src[i:j]
             emit(text, line, "string", i, j)
             line += text.count("\n")
             i = j
             continue
+        if ch == "b" and i + 1 < n and src[i + 1] == "'":
+            char_end = _match_char_literal(src, i + 1, is_byte=True)
+            if char_end is not None:
+                char_end = _scan_literal_suffix(src, char_end)
+                text = src[i:char_end]
+                emit(text, line, "char", i, char_end)
+                line += text.count("\n")
+                i = char_end
+                continue
         if ch == '"':
             j = _scan_quoted(src, i, i, line)
+            j = _scan_literal_suffix(src, j)
             text = src[i:j]
             emit(text, line, "string", i, j)
             line += text.count("\n")
@@ -271,6 +293,7 @@ def tokenize(src: str) -> list[Token]:
         if ch == "'":
             char_end = _match_char_literal(src, i)
             if char_end is not None:
+                char_end = _scan_literal_suffix(src, char_end)
                 text = src[i:char_end]
                 emit(text, line, "char", i, char_end)
                 line += text.count("\n")
@@ -305,12 +328,14 @@ def tokenize(src: str) -> list[Token]:
     for idx in range(len(tokens) - 1):
         cur = tokens[idx]
         nxt = tokens[idx + 1]
-        if (
-            cur.kind == "punct"
-            and nxt.kind == "punct"
-            and cur.text not in DELIM_PUNCT
-            and nxt.text not in DELIM_PUNCT
-            and spans[idx][1] == spans[idx + 1][0]
+        if spans[idx][1] == spans[idx + 1][0] and (
+            (
+                cur.kind == "punct"
+                and nxt.kind == "punct"
+                and cur.text not in DELIM_PUNCT
+                and nxt.text not in DELIM_PUNCT
+            )
+            or (cur.kind == "punct" and cur.text == "'" and nxt.kind == "ident")
         ):
             cur.joint = True
     return tokens
@@ -351,21 +376,24 @@ def hash_tokens(
     parts: list[str] = []
     ctx_len = len(context)
     for idx, tok in enumerate(context):
-        keep_joint = (
-            idx + 1 < ctx_len
-            and context[idx + 1].kind == "punct"
-            and context[idx + 1].text not in DELIM_PUNCT
+        next_ctx = context[idx + 1] if idx + 1 < ctx_len else None
+        keep_joint = next_ctx is not None and (
+            (next_ctx.kind == "punct" and next_ctx.text not in DELIM_PUNCT)
+            or (tok.kind == "punct" and tok.text == "'" and next_ctx.kind == "ident")
         )
         parts.append(_token_hash_part(tok, keep_joint))
     tok_len = len(tokens)
     for idx, tok in enumerate(tokens):
         if idx in excluded:
             continue
-        keep_joint = (
-            idx + 1 < tok_len
-            and (idx + 1) not in excluded
-            and tokens[idx + 1].kind == "punct"
-            and tokens[idx + 1].text not in DELIM_PUNCT
+        next_tok = (
+            tokens[idx + 1]
+            if (idx + 1 < tok_len and (idx + 1) not in excluded)
+            else None
+        )
+        keep_joint = next_tok is not None and (
+            (next_tok.kind == "punct" and next_tok.text not in DELIM_PUNCT)
+            or (tok.kind == "punct" and tok.text == "'" and next_tok.kind == "ident")
         )
         parts.append(_token_hash_part(tok, keep_joint))
     payload = "\x00".join(parts).encode("utf-8")
@@ -1580,7 +1608,7 @@ def _verify_macro_sensitive_order(
     valid_changes: dict[str, tuple[str, str]],
     failures: list[str],
 ) -> None:
-    macro_sensitive_kinds = {"mod", "macro_rules"}
+    macro_sensitive_kinds = {"mod", "macro_rules", "macro_call"}
     base_by_module: dict[str, list[dict]] = {}
     for item in base_items:
         if item["kind"] == "use":
@@ -1627,6 +1655,33 @@ def _verify_macro_sensitive_order(
                 ):
                     extern_targets[idx] = target_idx
                     claimed_extern_idxs.add(target_idx)
+        claimed_macro_call_idxs = {
+            idx
+            for idx, item in enumerate(current_group)
+            if item["kind"] == "macro_call" and item["key"] in valid_additions
+        }
+        macro_call_targets: dict[int, int] = {}
+        for idx, item in enumerate(base_group):
+            if item["kind"] != "macro_call":
+                continue
+            key = item["key"]
+            if key in renames:
+                target_idx = current_pos.get(renames[key])
+                if (
+                    target_idx is not None
+                    and current_group[target_idx]["kind"] == "macro_call"
+                    and target_idx not in claimed_macro_call_idxs
+                ):
+                    macro_call_targets[idx] = target_idx
+                    claimed_macro_call_idxs.add(target_idx)
+            elif key in current_pos:
+                target_idx = current_pos[key]
+                if (
+                    current_group[target_idx]["kind"] == "macro_call"
+                    and target_idx not in claimed_macro_call_idxs
+                ):
+                    macro_call_targets[idx] = target_idx
+                    claimed_macro_call_idxs.add(target_idx)
         common_base: list[tuple[int, dict, int]] = []
         for idx, item in enumerate(base_group):
             key = item["key"]
@@ -1646,6 +1701,24 @@ def _verify_macro_sensitive_order(
                     )
                     if match_idx is not None:
                         claimed_extern_idxs.add(match_idx)
+                        common_base.append((idx, item, match_idx))
+                continue
+            if item["kind"] == "macro_call":
+                if idx in macro_call_targets:
+                    common_base.append((idx, item, macro_call_targets[idx]))
+                elif key not in renames:
+                    match_idx = next(
+                        (
+                            c_idx
+                            for c_idx, c_item in enumerate(current_group)
+                            if c_item["kind"] == "macro_call"
+                            and c_idx not in claimed_macro_call_idxs
+                            and c_item["hash"] == item["hash"]
+                        ),
+                        None,
+                    )
+                    if match_idx is not None:
+                        claimed_macro_call_idxs.add(match_idx)
                         common_base.append((idx, item, match_idx))
                 continue
             target_key = renames.get(key, key)

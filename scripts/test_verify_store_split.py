@@ -29,7 +29,7 @@ BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
 EXPECTED_M0_GUARD_DELTA_ADDITIONS = 132
 EXPECTED_M0_GUARD_DELTA_CHANGES = 3
 EXPECTED_M0_GUARD_DELTA_SHA256 = (
-    "717ecc6a54cd84f0dbbc5c68727aae5c012c81a1f67f418839c71e4151370107"
+    "12ef2f78be99fd61ca3d52900375dbd77ca1b3cc4127814bec9ffcba2e267c15"
 )
 AUTHORITATIVE_TEST_LIST_COMMAND = (
     "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list"
@@ -2244,6 +2244,175 @@ pub(crate) type Alias<T> = Vec<T>;
         self.assertIn("order", combined)
         self.assertIn(macro_key, combined)
         self.assertIn("mod:store::ladybug::b", combined)
+
+    def test_byte_char_literal_suffix_and_lifetime_tokenization_prevent_hash_collisions(
+        self,
+    ) -> None:
+        base_source = (
+            "macro_rules! classify { (b $v:literal) => { 2 }; ($v:literal) => { 1 }; }\n"
+            "fn selected() -> i32 { classify!(b'a') }\n"
+        )
+        root = self.root / "byte-char-literals"
+        write(root, "src/store/ladybug.rs", base_source)
+        base = self.root / "byte-char-base.json"
+        self.assertEqual(inventory(root, base).returncode, 0)
+        self.assertEqual(verify(base, root).returncode, 0)
+
+        for label, before, after in [
+            ("byte-char vs spaced b char", "classify!(b'a')", "classify!(b 'a')"),
+            ("escaped quote", "classify!(b'\\'')", "classify!(b '\\'')"),
+            ("escaped backslash", "classify!(b'\\\\')", "classify!(b '\\\\')"),
+            ("escaped newline", "classify!(b'\\n')", "classify!(b '\\n')"),
+            ("hex byte escape", "classify!(b'\\x41')", "classify!(b '\\x41')"),
+            ("string suffix", 'classify!("a"suf)', 'classify!("a" suf)'),
+            ("raw string suffix", 'classify!(r#"a"#suf)', 'classify!(r#"a"# suf)'),
+            ("char suffix", "classify!('a'suf)", "classify!('a' suf)"),
+            ("byte-char suffix", "classify!(b'a'suf)", "classify!(b'a' suf)"),
+            ("lifetime spacing", "classify!('a)", "classify!(' a)"),
+        ]:
+            case_root = self.root / f"lit-{label.replace(' ', '-')}"
+            write(
+                case_root,
+                "src/store/ladybug.rs",
+                f"fn selected() -> i32 {{ {before} }}\n",
+            )
+            case_base = self.root / f"lit-{label.replace(' ', '-')}-base.json"
+            self.assertEqual(inventory(case_root, case_base).returncode, 0, label)
+            write(
+                case_root,
+                "src/store/ladybug.rs",
+                f"fn selected() -> i32 {{ {after} }}\n",
+            )
+            result = verify(case_base, case_root)
+            self.assertNotEqual(
+                result.returncode, 0, f"{label}: {result.stdout}{result.stderr}"
+            )
+            combined = result.stdout + result.stderr
+            self.assertIn("changed:", combined, label)
+            self.assertIn("fn:store::ladybug::selected", combined, label)
+
+        impl_root = self.root / "lifetime-ws-control"
+        write(
+            impl_root,
+            "src/store/ladybug.rs",
+            "struct Foo<'a>(&'a str);\nimpl<'a> Foo<'a> { fn f(&self) {} }\n",
+        )
+        impl_base = self.root / "lifetime-ws-base.json"
+        self.assertEqual(inventory(impl_root, impl_base).returncode, 0)
+        write(
+            impl_root,
+            "src/store/ladybug.rs",
+            "struct Foo<'a>( &'a str );\nimpl<'a>  Foo<'a>  { fn f( &self ) {} }\n",
+        )
+        result = verify(impl_base, impl_root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_macro_call_macro_sensitive_order_changes_fail(self) -> None:
+        root = self.root / "macro-call-swap"
+        write(
+            root,
+            "src/store/ladybug.rs",
+            "macro_rules! items { ($($it:item)*) => { $($it)* }; }\n"
+            "items! { macro_rules! selected { () => { 1 }; } }\n"
+            "fn answer() -> i32 { selected!() }\n"
+            "items! { macro_rules! selected { () => { 2 }; } }\n",
+        )
+        base = self.root / "macro-call-swap-base.json"
+        self.assertEqual(inventory(root, base).returncode, 0)
+        self.assertEqual(verify(base, root).returncode, 0)
+
+        write(
+            root,
+            "src/store/ladybug.rs",
+            "macro_rules! items { ($($it:item)*) => { $($it)* }; }\n"
+            "items! { macro_rules! selected { () => { 2 }; } }\n"
+            "fn answer() -> i32 { selected!() }\n"
+            "items! { macro_rules! selected { () => { 1 }; } }\n",
+        )
+        result = verify(base, root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("macro-sensitive declaration order", combined)
+        self.assertIn("fn:store::ladybug::answer", combined)
+
+        single_root = self.root / "single-macro-call-order"
+        write(
+            single_root,
+            "src/store/ladybug.rs",
+            "some_crate::define_selected!();\n"
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        single_base = self.root / "single-macro-call-base.json"
+        self.assertEqual(inventory(single_root, single_base).returncode, 0)
+        write(
+            single_root,
+            "src/store/ladybug.rs",
+            "fn answer() -> i32 { selected!() }\n"
+            "some_crate::define_selected!();\n",
+        )
+        result = verify(single_base, single_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("macro-sensitive declaration order", combined)
+
+        renum_root = self.root / "macro-call-renumber"
+        write(renum_root, "src/store/ladybug/sub.rs", "fn keep() {}\n")
+        write(
+            renum_root,
+            "src/store/ladybug.rs",
+            "mod sub;\n"
+            "items! { fn helper(); }\n"
+            "fn answer() -> i32 { selected!() }\n"
+            "items! { macro_rules! selected { () => { 2 }; } }\n",
+        )
+        renum_base = self.root / "macro-call-renum-base.json"
+        self.assertEqual(inventory(renum_root, renum_base).returncode, 0)
+        base_doc = json.loads(renum_base.read_text(encoding="utf-8"))
+        helper_key = next(
+            item["key"]
+            for item in base_doc["items"]
+            if item["kind"] == "macro_call" and "helper" in item["key"]
+        )
+        write(
+            renum_root,
+            "src/store/ladybug/sub.rs",
+            "fn keep() {}\nitems! { fn helper(); }\n",
+        )
+        write(
+            renum_root,
+            "src/store/ladybug.rs",
+            "mod sub;\n"
+            "fn answer() -> i32 { selected!() }\n"
+            "items! { macro_rules! selected { () => { 2 }; } }\n",
+        )
+        move_map = self.root / "macro-call-move-map.json"
+        move_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        helper_key: "macro_call:store::ladybug::sub::items!"
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(renum_base, renum_root, "--move-map", str(move_map))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        write(
+            renum_root,
+            "src/store/ladybug.rs",
+            "mod sub;\n"
+            "items! { macro_rules! selected { () => { 2 }; } }\n"
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        result = verify(renum_base, renum_root, "--move-map", str(move_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("macro-sensitive declaration order", combined)
 
     def test_enclosing_module_order_controls_pass(self) -> None:
         a_source = "macro_rules! pick { () => { 1 }; }\n"
