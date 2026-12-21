@@ -32184,8 +32184,8 @@ eurostrata\src\daemon.rs",
     }
 
     /// One hop from `starts` read the old way, kept as the oracle for
-    /// `fetch_related_subgraph`: an `IN` list with every row column. Returns
-    /// the links and the neighbor rows.
+    /// `fetch_related_subgraph`: an `IN` list with every row column, in the
+    /// order it had. Returns the links and the neighbor rows.
     fn one_hop_by_list_scan(conn: &Connection, starts: &[&str]) -> Result<(HopLinks, HopRows)> {
         let mut links = HopLinks::new();
         let mut rows = std::collections::BTreeMap::new();
@@ -32196,7 +32196,7 @@ eurostrata\src\daemon.rs",
             .join(", ");
         for (link, outgoing) in [("-[e]->", true), ("<-[e]-", false)] {
             for row in conn.query(&format!(
-                "MATCH (a:Memory){link}(b:Memory) WHERE a.id IN [{list}] AND b.namespace = 'probe' RETURN a.id, label(e), b.id, b.memory_type, b.content, e.valid_from, e.valid_to LIMIT {RELATED_FETCH_LIMIT}"
+                "MATCH (a:Memory){link}(b:Memory) WHERE a.id IN [{list}] AND b.namespace = 'probe' RETURN a.id, label(e), b.id, b.namespace, b.memory_type, b.content, b.metadata, e.valid_from, e.valid_to LIMIT {RELATED_FETCH_LIMIT}"
             ))? {
                 let row = row.row_result()?;
                 let text = |i: usize| format!("{}", row[i]);
@@ -32207,8 +32207,8 @@ eurostrata\src\daemon.rs",
                 }
                 let (from, to) = if outgoing { (0, 2) } else { (2, 0) };
                 let stamp = |i: usize| text(i).parse::<i64>().unwrap_or(0);
-                links.push((text(from), text(1), text(to), stamp(5), stamp(6)));
-                rows.insert(text(2), (text(3), text(4)));
+                links.push((text(from), text(1), text(to), stamp(7), stamp(8)));
+                rows.insert(text(2), (text(4), text(5)));
             }
         }
         sort_links(&mut links);
@@ -32439,7 +32439,7 @@ eurostrata\src\daemon.rs",
                     // metadata says.
                     for node in nodes.iter().filter(|n| n.id.starts_with("h-")) {
                         let n: usize = node.id["h-".len()..].parse()?;
-                        let expected = if n % 3 == 0 {
+                        let expected = if n.is_multiple_of(3) {
                             (true, Some("ui"))
                         } else {
                             (false, None)
