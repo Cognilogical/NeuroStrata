@@ -3026,18 +3026,30 @@ fn equality_closure_post_pass(
                     continue;
                 };
                 let o = terms[members[j]].clone();
-                let triple = oxrdf::Triple::new(s, iri(OWL_SAME_AS), o);
+                let triple = oxrdf::Triple::new(s.clone(), iri(OWL_SAME_AS), o.clone());
+                let rev = oxrdf::Triple::new(
+                    match &o {
+                        oxrdf::Term::NamedNode(n) => oxrdf::NamedOrBlankNode::NamedNode(n.clone()),
+                        oxrdf::Term::BlankNode(b) => oxrdf::NamedOrBlankNode::BlankNode(b.clone()),
+                        _ => {
+                            continue;
+                        }
+                    },
+                    iri(OWL_SAME_AS),
+                    nb_to_term(&s),
+                );
                 // Only genuinely new pairs count against the per-class cap:
                 // an already-closed class joined by one member must not be
                 // rejected for pairs that are already present.
-                // #746 F0022: check structured out-map before formatting NT.
-                if out.values().any(|t| t == &triple) {
+                // #746 F0022/F0422: treat either direction as already present.
+                if out.values().any(|t| t == &triple || t == &rev) {
                     // #746 F0059: skipped candidates still consume work budget.
                     charge_same_as_work(work)?;
                     continue;
                 }
                 let nt = nt_triple(&triple);
-                if existing.contains(&nt) {
+                let rev_nt = nt_triple(&rev);
+                if existing.contains(&nt) || existing.contains(&rev_nt) {
                     // #746 F0059: skipped candidates still consume work budget.
                     charge_same_as_work(work)?;
                     continue;
@@ -4785,6 +4797,80 @@ mod tests {
             step.premises
         );
         all_inferred_are_certified(&out);
+    }
+
+    /// #746 F0422: reverse-ordered input yields same canonical emitted pair set.
+    #[test]
+    fn equality_closure_direction_invariant_is_canonical_under_reverse_edges() {
+        let (a, b, c) = ("http://ex.org/a", "http://ex.org/b", "http://ex.org/c");
+        let p = "http://ex.org/p";
+        // Case 1: edges b->a, c->b
+        let base1 = vec![
+            ex_tb(b, OWL_SAME_AS, a),
+            ex_tb(c, OWL_SAME_AS, b),
+            ex_tb(a, p, "http://ex.org/v"),
+        ];
+        let graph1 = AuditGraph::new_with_base(base1.clone(), base1.clone());
+        let existing1: HashSet<String> = base1.iter().map(nt_triple).collect();
+        let mut work = 0usize;
+        let (out1, trunc1) = equality_closure_post_pass(
+            &graph1,
+            &existing1,
+            50_000,
+            &SAME_AS_WORK_POLICY,
+            &mut work,
+        )
+        .expect("closure");
+        assert!(!trunc1);
+        // Case 2: reverse-ordered edges a->b, b->c
+        let base2 = vec![
+            ex_tb(a, OWL_SAME_AS, b),
+            ex_tb(b, OWL_SAME_AS, c),
+            ex_tb(a, p, "http://ex.org/v"),
+        ];
+        let graph2 = AuditGraph::new_with_base(base2.clone(), base2.clone());
+        let existing2: HashSet<String> = base2.iter().map(nt_triple).collect();
+        let mut work2 = 0usize;
+        let (out2, trunc2) = equality_closure_post_pass(
+            &graph2,
+            &existing2,
+            50_000,
+            &SAME_AS_WORK_POLICY,
+            &mut work2,
+        )
+        .expect("closure");
+        assert!(!trunc2);
+        let norm = |v: &[oxrdf::Triple]| {
+            let mut s: Vec<String> = v
+                .iter()
+                .filter(|t| t.predicate.as_str() == OWL_SAME_AS)
+                .map(nt_triple)
+                .collect();
+            s.sort();
+            s
+        };
+        assert_eq!(
+            norm(&out1),
+            norm(&out2),
+            "reverse-ordered edges must yield same emitted pair set"
+        );
+        // no emitted pair has its reverse emitted
+        for t in out1
+            .iter()
+            .chain(out2.iter())
+            .filter(|t| t.predicate.as_str() == OWL_SAME_AS)
+        {
+            if let (oxrdf::Term::NamedNode(o), oxrdf::NamedOrBlankNode::NamedNode(s)) =
+                (&t.object, &t.subject)
+            {
+                let rev = ex_tb(o.as_str(), OWL_SAME_AS, s.as_str());
+                assert!(
+                    !out1.contains(&rev) && !out2.contains(&rev),
+                    "both directions emitted for {}",
+                    nt_triple(t)
+                );
+            }
+        }
     }
 
     #[test]
@@ -8065,6 +8151,42 @@ mod tests {
             &ex_tb("http://ex.org/y", OWL_SAME_AS, "http://ex.org/x"),
             Owl2RlRuleId::EqSym,
         );
+    }
+
+    /// #746 F0428: chain-level negative fixture - intermediate outside span.
+    #[test]
+    fn i5_eq_trans_out_of_span_chain_has_no_eq_trans_certificate() {
+        // a < b < c in NT term order. Base gives c->a and c->b; eq-sym yields a->c
+        // (inferred, not base), so transitive a->c + c->b has non-grounded premise and
+        // intermediate c outside span of (a,b). No certified eq-trans for a sameAs b.
+        let base = vec![
+            ex_tb("http://ex.org/c", OWL_SAME_AS, "http://ex.org/a"),
+            ex_tb("http://ex.org/c", OWL_SAME_AS, "http://ex.org/b"),
+        ];
+        let out = ReasoningAdapter::new().materialize_owl2_rl_with_proofs(
+            &base,
+            "test/ns",
+            50_000,
+            ReasoningProfile::OwlRl,
+        );
+        match out {
+            Ok(out) => {
+                let conclusion =
+                    nt_triple(&ex_tb("http://ex.org/a", OWL_SAME_AS, "http://ex.org/b"));
+                assert!(
+                    !out.certificate.steps.iter().any(|s| s.rule == Owl2RlRuleId::EqTrans && s.conclusion == conclusion),
+                    "out-of-span non-grounded chain must not produce eq-trans certificate for {conclusion}"
+                );
+            }
+            Err(ReasoningMaterializeError::KernelVerificationFailed { reason }) => {
+                // Fail-closed: no certifiable eq-trans chain was produced.
+                assert!(
+                    reason.contains("broken_chain") || reason.contains("verdict"),
+                    "{reason}"
+                );
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[test]
