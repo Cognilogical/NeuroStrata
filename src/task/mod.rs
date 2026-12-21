@@ -8468,7 +8468,7 @@ pub async fn replay_pending_completion_events(
                 .unwrap_or_default();
             if current_task_id != task_id
                 || current_lesson_id != lesson_id
-                || current_payload.content != lesson_id
+                || current_payload.content != row.payload.content
             {
                 // Newer completion replaced this deterministic outbox row;
                 // retry on a later pass instead of deleting the newer pulse.
