@@ -6073,13 +6073,14 @@ mod tests {
             "namespace": "ns", "session_id": "s1", "folder": root.to_string_lossy(),
             "kind": "start", "reason": "clear"
         });
-        let _ = handle_http_session_event(
+        let reply = handle_http_session_event(
             State(state.clone()),
             axum::http::HeaderMap::new(),
             Json(body),
         )
         .await
         .into_response();
+        assert_eq!(reply.status(), axum::http::StatusCode::OK, "the clear");
         assert!(!state.delivered.is_delivered(&scope("s1", None), "m1#abc"));
         assert!(!state
             .delivered
@@ -6189,30 +6190,44 @@ mod tests {
 
         /// A start of session `s1` for `reason`, over POST /session/event.
         async fn report(&self, who: Option<&'static str>, reason: &str) {
+            use axum::response::IntoResponse;
             let event = serde_json::json!({
                 "namespace": "ns", "session_id": "s1", "folder": self.root.to_string_lossy(),
                 "kind": "start", "reason": reason, "recall_only": true
             });
-            let _ = with_authenticated_admin_transport(handle_http_session_event(
+            let reply = with_authenticated_admin_transport(handle_http_session_event(
                 State(self.state.clone()),
                 Self::headers(who),
                 Json(event),
             ))
-            .await;
+            .await
+            .into_response();
+            // A refused report would leave the ledger as it was, which some
+            // checks below cannot tell from a resume.
+            assert!(
+                reply.status().is_success(),
+                "report {reason}: {}",
+                reply.status()
+            );
         }
 
         /// An end of session `s1`, over POST /session/event.
         async fn end(&self, who: Option<&'static str>) {
+            use axum::response::IntoResponse;
             let event = serde_json::json!({
                 "namespace": "ns", "session_id": "s1", "folder": self.root.to_string_lossy(),
                 "kind": "end", "recall_only": true
             });
-            let _ = with_authenticated_admin_transport(handle_http_session_event(
+            let reply = with_authenticated_admin_transport(handle_http_session_event(
                 State(self.state.clone()),
                 Self::headers(who),
                 Json(event),
             ))
-            .await;
+            .await
+            .into_response();
+            // A refused report would leave the ledger as it was, which some
+            // checks below cannot tell from a resume.
+            assert!(reply.status().is_success(), "end: {}", reply.status());
         }
 
         /// The ids one file touch of session `s1` sends, over POST /mcp.
