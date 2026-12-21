@@ -154,7 +154,14 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
                     if s == claim.holder.session_id
                         && (claim.ended.is_none()
                             || task.get("status").and_then(Value::as_str)
-                                != Some("in_progress")) =>
+                                != Some("in_progress")
+                            // F0081 (#746): an end by the holder's own session
+                            // is the kernel's resume state, not an older
+                            // daemon's contradiction of the fields. The end
+                            // itself moved the task's update clock, so judging
+                            // the fields' claim by that clock would refuse the
+                            // legitimate resume for a whole stale window.
+                            || ended_by_holder_session(&claim)) =>
                 {
                     return Some(claim);
                 }
@@ -592,24 +599,34 @@ pub fn write_claim(task: &mut Map<String, Value>, claim: &Claim, assignee: Optio
     }
 }
 
+/// Whether `claim` was ended by its holder's own session: the kernel's
+/// resume state (`EndedByHolderSession`, revived by `ReviveOwnEnded`). A
+/// `SessionEnded` end with no author counts as the holder's, as it did before
+/// authorship was recorded. [`state`] judges the end by this, and
+/// [`read_claim`] keeps such an object instead of reading the compatibility
+/// fields as a fresh legacy claim (F0081, #746).
+pub fn ended_by_holder_session(claim: &Claim) -> bool {
+    claim.ended.as_ref().is_some_and(|e| {
+        e.reason == EndReason::SessionEnded
+            && e.by
+                .as_ref()
+                .is_none_or(|b| b.session_id == claim.holder.session_id)
+    })
+}
+
 /// Liveness of the claim. A legacy claim follows the task `updated_at` rule;
 /// any other claim follows its own `seen_at`.
 ///
 /// `EndedByHolderSession` (the holder's own session revives its claim,
-/// `ReviveOwnEnded`) needs an end with reason `SessionEnded`, which nothing
-/// writes yet: the branch is inert until session end is recorded with the
-/// /clear handover (session ownership plan 4). Every end written today
-/// (released, completed, stale, taken over) reads as `EndedOther`.
+/// `ReviveOwnEnded`) needs an end with reason `SessionEnded`, written when a
+/// session ends. The revive is also time-bounded ([`revive_due`]). Every
+/// other end (released, completed, stale, taken over) reads as `EndedOther`.
 pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelClaimState {
     if claim.legacy {
         return by_task_update(task_updated_at, now);
     }
-    if let Some(e) = &claim.ended {
-        let own = e.reason == EndReason::SessionEnded
-            && e.by
-                .as_ref()
-                .is_none_or(|b| b.session_id == claim.holder.session_id);
-        return if own {
+    if claim.ended.is_some() {
+        return if ended_by_holder_session(claim) {
             KernelClaimState::EndedByHolderSession
         } else {
             KernelClaimState::EndedOther
@@ -707,6 +724,29 @@ pub fn names_holder(claim: Option<&Claim>, row_holder: &str, named: Option<&str>
     named.is_some_and(|n| !n.trim().is_empty() && n.trim() == holder)
 }
 
+/// Whether a takeover's owner-supplied confirmation matches the stored claim
+/// (F0083, #746): the claim's own `claimed_at`, or, for a claim with no claim
+/// time (a legacy row), the task's `updated_at`, its lease clock. `supplied`
+/// is compared as an instant, so the caller may copy the stamp from
+/// `task_get` in any equivalent RFC3339 spelling. The stored row, never the
+/// caller's `holder_session_id`, decides what is being confirmed.
+pub fn takeover_confirmed(
+    claim: Option<&Claim>,
+    task_updated_at: Option<i64>,
+    supplied: Option<&str>,
+) -> bool {
+    let Some(supplied) = supplied.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(supplied) = parse_rfc3339_instant(supplied) else {
+        return false;
+    };
+    match claim.and_then(|c| c.claimed_at.as_deref()) {
+        Some(at) => parse_rfc3339_instant(at) == Some(supplied),
+        None => task_updated_at.is_some_and(|u| supplied.timestamp() == u),
+    }
+}
+
 /// The session holding the task: the claim object's holder, else the row's
 /// compatibility copy (a caller without a session reads no claim object).
 ///
@@ -716,6 +756,71 @@ pub fn names_holder(claim: Option<&Claim>, row_holder: &str, named: Option<&str>
 /// revives the row's possibly stale copy.
 pub fn claim_holder<'a>(claim: Option<&'a Claim>, row_holder: &'a str) -> &'a str {
     claim.map_or(row_holder, |c| c.holder.session_id.as_str())
+}
+
+/// Stable, machine-readable codes for holder refusals (#746 F0087).
+///
+/// The reply stays plain `ERROR` text (the public API), but ends with a
+/// `[code: ...]` token so tests and clients match the code instead of prose
+/// that may be reworded. Every variant is produced by production code; the
+/// `every_refusal_code_is_produced_in_production_code` test fails when one is
+/// not, so a code cannot rot into dead vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalCode {
+    HolderLive,
+    TakeoverReasonRequired,
+    TakeoverHolderMissing,
+    TakeoverHolderChanged,
+    TakeoverAuthorityRequired,
+    TakeoverUnconfirmed,
+    StatusHolderOnly,
+    UnreadableTaskRow,
+}
+
+impl RefusalCode {
+    /// Every code, for the census and parser. No production caller needs the
+    /// whole set; the match in [`Self::as_str`] keeps it exhaustive.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const ALL: [RefusalCode; 8] = [
+        RefusalCode::HolderLive,
+        RefusalCode::TakeoverReasonRequired,
+        RefusalCode::TakeoverHolderMissing,
+        RefusalCode::TakeoverHolderChanged,
+        RefusalCode::TakeoverAuthorityRequired,
+        RefusalCode::TakeoverUnconfirmed,
+        RefusalCode::StatusHolderOnly,
+        RefusalCode::UnreadableTaskRow,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RefusalCode::HolderLive => "holder_live",
+            RefusalCode::TakeoverReasonRequired => "takeover_reason_required",
+            RefusalCode::TakeoverHolderMissing => "takeover_holder_missing",
+            RefusalCode::TakeoverHolderChanged => "takeover_holder_changed",
+            RefusalCode::TakeoverAuthorityRequired => "takeover_authority_required",
+            RefusalCode::TakeoverUnconfirmed => "takeover_unconfirmed",
+            RefusalCode::StatusHolderOnly => "status_holder_only",
+            RefusalCode::UnreadableTaskRow => "unreadable_task_row",
+        }
+    }
+
+    /// The suffix a refusal reply carries for this code.
+    pub fn tag(self) -> String {
+        format!(" [code: {}]", self.as_str())
+    }
+}
+
+/// The code a refusal reply carries (`[code: ...]`), if any. The last token
+/// wins, so a message may quote an earlier refusal without hiding its own.
+/// Clients parse the reply text themselves; in-tree only the tests read it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn refusal_code(reply: &str) -> Option<RefusalCode> {
+    const OPEN: &str = "[code: ";
+    let start = reply.rfind(OPEN)? + OPEN.len();
+    let rest = &reply[start..];
+    let name = &rest[..rest.find(']')?];
+    RefusalCode::ALL.into_iter().find(|c| c.as_str() == name)
 }
 
 /// The holder check on a status change (`task_update`) and on `task_complete`:
@@ -738,9 +843,10 @@ pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -
     // (#746 P2-5). The caller always has a stored row; only a malformed read
     // reaches this.
     if !task.is_object() {
-        return Some(
-            "has no readable task row: refusing the status change until it reloads".to_string(),
-        );
+        return Some(format!(
+            "has no readable task row: refusing the status change until it reloads{}",
+            RefusalCode::UnreadableTaskRow.tag()
+        ));
     }
     let read = read_claim(task);
     let in_progress = task.get("status").and_then(Value::as_str) == Some("in_progress");
@@ -775,10 +881,11 @@ pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -
         .unwrap_or(0)
         .max(0);
     Some(format!(
-        "is held by the current holder{} (last seen {}s ago): only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale ({} minutes without a call from its holder) and claim it, or, only if the owner says that session is gone, claim it with takeover: true, a reason, and the holder_session_id supplied by the owner (not disclosed here).",
+        "is held by the current holder{} (last seen {}s ago): only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale ({} minutes without a call from its holder) and claim it, or, only if the owner says that session is gone, claim it with takeover: true, a reason, and the holder_session_id supplied by the owner (not disclosed here).{}",
         agent,
         seen,
-        STALE_AFTER_SECS / 60
+        STALE_AFTER_SECS / 60,
+        RefusalCode::StatusHolderOnly.tag()
     ))
 }
 
@@ -1653,6 +1760,52 @@ mod tests {
         );
     }
 
+    /// F0081 (#746): a claim its own session ended is the kernel's resume
+    /// state, not an older daemon's contradiction of the fields. The end
+    /// itself moved the task's update clock, so judging the fields' claim by
+    /// that clock refuses the legitimate resume for a whole stale window; the
+    /// claim's own record decides.
+    #[test]
+    fn a_session_ended_claim_resumes_through_its_own_record() {
+        use crate::formal_kernel::{
+            evaluate_claim_decision, KernelClaimDecision, KernelTaskStatus,
+        };
+        let mut task = Map::new();
+        let mut c = claim(10);
+        let _ = end_claim(&mut c, EndReason::SessionEnded, &ts(5), None, None);
+        write_claim(&mut task, &c, Some("A"));
+        // The compatibility copy beside the ended object still names the
+        // session that ended (an older reader, or a crash before it dropped).
+        task.insert("session_id".into(), json!("A"));
+        task.insert("status".into(), json!("in_progress"));
+        // The end's own write, a moment ago: the update clock is not quiet.
+        task.insert("updated_at".into(), json!(ts(5)));
+        let row = Value::Object(task);
+        let read = read_claim(&row).expect("a claim");
+        assert!(
+            !read.legacy,
+            "an end by the holder's own session is the claim's record: {read:?}"
+        );
+        assert_eq!(
+            read.ended.as_ref().map(|e| e.reason),
+            Some(EndReason::SessionEnded)
+        );
+        let st = state(&read, updated_at_of(Some(&row), NOW), NOW);
+        assert_eq!(st, KernelClaimState::EndedByHolderSession);
+        assert_eq!(
+            evaluate_claim_decision(
+                KernelTaskStatus::InProgress,
+                relation_of(Some(&read), Some("B")),
+                st,
+                false,
+                false,
+                false
+            ),
+            KernelClaimDecision::TakeoverStaleHolder,
+            "the successor resumes instead of being refused a live claim"
+        );
+    }
+
     /// An older daemon finished A's live claim: the done row's claim ended as
     /// completed then, so reopening it is a new claim.
     #[test]
@@ -2270,6 +2423,255 @@ mod tests {
         // ends where it should.
         assert!(!code.contains("worktree"));
         assert!(code.contains("t[\"branch\"]"));
+    }
+
+    /// The agent fragment of a claim: `Holder.agent_id`, the subagent id
+    /// that makes a subagent's claim its own. Every production site that
+    /// stores, copies, compares or exposes it, as `file`, compact access,
+    /// how many times, and why it is there. The census test asserts the scan
+    /// finds exactly this multiset: a new site must be added here with a
+    /// reason, and a removed one must leave.
+    const AGENT_FRAGMENT_SITES: &[(&str, &str, usize, &str)] = &[
+        // The fragment's definition and the only caller write.
+        (
+            "src/task/claim.rs",
+            "agent_id:",
+            6,
+            "Holder field; of_caller's parameter and write (blank filtered); the holders built with no agent: a synthesized taken-over end, the legacy fallback, and a backfilled holder",
+        ),
+        (
+            "src/task/claim.rs",
+            "\"agent_id\"",
+            1,
+            "redacted_holder_view exposes the agent and never the session id",
+        ),
+        (
+            "src/task/claim.rs",
+            "h.agent_id",
+            1,
+            "redacted_holder_view exposes the agent and never the session id",
+        ),
+        (
+            "src/task/claim.rs",
+            "c.holder.agent_id",
+            1,
+            "the holder-only refusal names the agent the task is held by",
+        ),
+        // The claim paths that record the caller's agent.
+        (
+            "src/task/mod.rs",
+            "\"agent_id\"",
+            6,
+            "three tool schemas declare it and three claim paths read it (claim, update's claim, update's takeover)",
+        ),
+        (
+            "src/task/mod.rs",
+            "agent_id:",
+            1,
+            "a resolver Caller with no agent: the row is attributed by session alone",
+        ),
+        // Handover carries the fragment to the new session's holder.
+        (
+            "src/task/session_events.rs",
+            "c.holder.agent_id",
+            2,
+            "handover sorts the session's own claim first and copies the agent to the new holder",
+        ),
+        (
+            "src/task/session_events.rs",
+            "agent_id:",
+            2,
+            "the handover's new Holder carries it; the session-file refresh resolves as the session, not an agent",
+        ),
+        // The resolver reads it to prefer a subagent's own claim.
+        (
+            "src/task/resolve.rs",
+            "agent_id:",
+            1,
+            "Caller carries the fragment into the resolver",
+        ),
+        (
+            "src/task/resolve.rs",
+            "caller.agent_id",
+            1,
+            "same_agent compares the claim's agent with the caller's",
+        ),
+        (
+            "src/task/resolve.rs",
+            "c.holder.agent_id",
+            2,
+            "same_agent compares; sessions_own prefers a claim held by the session itself",
+        ),
+        // The delivery scope keys a subagent's context by it.
+        (
+            "src/context/delivered.rs",
+            "agent_id:",
+            3,
+            "SessionScope field, constructor parameter and init",
+        ),
+        (
+            "src/context/delivered.rs",
+            "\"agent_id\"",
+            2,
+            "file_touch validates and reads the scope's agent argument",
+        ),
+        (
+            "src/context/delivered.rs",
+            "s.agent_id",
+            1,
+            "a lifecycle report reaches its principal's subagent scopes",
+        ),
+        (
+            "src/server.rs",
+            "\"agent_id\"",
+            10,
+            "seven tool schema properties, text_arg into the delivery scope, and two task paths reading the argument",
+        ),
+        (
+            "src/server.rs",
+            "agent_id:",
+            4,
+            "the claim and update paths build the holder from the argument; two resolver callers carry no agent",
+        ),
+    ];
+
+    /// Accesses to the agent fragment in `code`: a field read or chain
+    /// (`c.holder.agent_id`), a declaration or struct-literal initializer
+    /// (`agent_id: ...`), or a quoted key (`"agent_id"`). Whitespace is
+    /// collapsed first so a chain split over lines reads as one access, and
+    /// identifiers are never glued together. Prose that merely mentions
+    /// `agent_id` in a string does not match.
+    fn agent_fragment_sites(code: &str) -> Vec<String> {
+        let spaced = code.split_whitespace().collect::<Vec<_>>().join(" ");
+        let pattern = regex::Regex::new(
+            r#"[A-Za-z0-9_]+(?:\s*\.\s*[A-Za-z0-9_]+)*\s*\.\s*agent_id\b|\bagent_id\s*:|\"agent_id\""#,
+        )
+        .unwrap();
+        pattern
+            .find_iter(&spaced)
+            .map(|m| m.as_str().split_whitespace().collect::<String>())
+            .collect()
+    }
+
+    /// F0118 (#746): the census above is the complete table of agent-fragment
+    /// sites. A site the scan finds but the table does not name fails here,
+    /// so the fragment cannot spread to a new file or access unnoticed.
+    #[test]
+    fn the_agent_fragment_is_touched_only_at_the_censused_sites() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        rust_files(&root.join("src"), &mut files);
+        let mut found: std::collections::BTreeMap<String, usize> = Default::default();
+        for path in files {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let code = production_code(&std::fs::read_to_string(&path).unwrap());
+            for access in agent_fragment_sites(&code) {
+                *found.entry(format!("{rel}: {access}")).or_default() += 1;
+            }
+        }
+        let mut expected: std::collections::BTreeMap<String, usize> = Default::default();
+        for (rel, access, count, why) in AGENT_FRAGMENT_SITES {
+            let previous = expected.insert(format!("{rel}: {access}"), *count);
+            assert!(
+                previous.is_none(),
+                "duplicate census entry for {rel} {access} ({why}); raise its count"
+            );
+            assert!(*count > 0, "{rel} {access} ({why}) censuses nothing");
+        }
+        assert_eq!(
+            found, expected,
+            "agent-fragment sites changed; add or remove census entries \
+             (AGENT_FRAGMENT_SITES) with a reason"
+        );
+    }
+
+    /// The agent-fragment scan finds accesses and leaves prose alone.
+    #[test]
+    fn the_agent_fragment_scan_finds_accesses_not_prose() {
+        for code in [
+            r#"let a = c.holder.agent_id.clone();"#,
+            r#"json!({ "agent_id": h.agent_id })"#,
+            r#"agent_id: None"#,
+            r#"arg_str(&args, "agent_id")"#,
+        ] {
+            assert!(!agent_fragment_sites(code).is_empty(), "{code}");
+        }
+        for code in [
+            r#""a subagent (agent_id) always gets everything""#,
+            r#""agent_id must be a string""#,
+            r#"holder_session(row)"#,
+        ] {
+            assert!(agent_fragment_sites(code).is_empty(), "{code}");
+        }
+    }
+
+    /// F0087 (#746): every refusal code is produced by production code, and
+    /// every tag it can produce parses back. A code with no producer is dead
+    /// vocabulary a test could keep asserting forever.
+    #[test]
+    fn every_refusal_code_is_produced_in_production_code() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let src: String = ["src/task/claim.rs", "src/task/mod.rs"]
+            .iter()
+            .map(|rel| production_code(&std::fs::read_to_string(root.join(rel)).unwrap()))
+            .collect();
+        for code in RefusalCode::ALL {
+            let site = format!("RefusalCode::{code:?}.tag()");
+            assert!(src.contains(&site), "no refusal produces {site}");
+            assert_eq!(
+                refusal_code(&format!("ERROR: something went wrong{}", code.tag())),
+                Some(code)
+            );
+        }
+        assert_eq!(refusal_code("ERROR: no code here"), None);
+        // The last token wins, so a quoted refusal cannot mask the real code.
+        assert_eq!(
+            refusal_code(&format!(
+                "ERROR: [code: b] was earlier{}",
+                RefusalCode::HolderLive.tag()
+            )),
+            Some(RefusalCode::HolderLive)
+        );
+    }
+
+    /// F0282 (#746) edge 1: a `claim` value that does not deserialize
+    /// downgrades to the fields once, is reported as corrupt, and never
+    /// panics -- with or without fields to fall back on.
+    #[test]
+    fn a_corrupt_claim_downgrades_to_the_fields_and_is_reported() {
+        let row = json!({"claim": {"holder": 7}, "assignee": "me",
+                         "session_id": "S1", "updated_at": ts(5)});
+        assert!(corrupt_claim_object(&row));
+        let c = read_claim(&row).expect("the fields keep main's behavior");
+        assert!(c.legacy && c.corrupt_downgraded, "{c:?}");
+        assert_eq!(c.holder.session_id, "S1");
+        assert_eq!(view_of(Some(&row), NOW)["corrupt_downgraded"], true);
+
+        let bare = json!({"claim": {"holder": 7}});
+        assert!(read_claim(&bare).is_none());
+        assert_eq!(view_of(Some(&bare), NOW)["corrupt_downgraded"], true);
+    }
+
+    /// F0282 (#746) edge 2: the release read_claim synthesizes is guarded.
+    /// A claim whose `seen_at` predates its `claimed_at` would get a release
+    /// stamped before the claim started; end_claim suppresses it, so the
+    /// claim comes back untouched instead of carrying a previous-cycle end.
+    #[test]
+    fn a_synthesized_release_before_the_claim_started_is_suppressed() {
+        let mut task = Map::new();
+        let mut c = claim(10);
+        c.claimed_at = Some(ts(0));
+        c.seen_at = Some(ts(20));
+        write_claim(&mut task, &c, None);
+        task.remove("session_id"); // the fields say released
+        let read = read_claim(&Value::Object(task)).expect("the object is readable");
+        assert!(read.ended.is_none(), "{read:?}");
+        assert!(read.history.is_empty(), "{read:?}");
+        assert_eq!(read.seen_at, Some(ts(20)));
     }
 
     #[test]

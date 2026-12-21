@@ -2446,8 +2446,9 @@ const RELATED_RULINGS_TEXT_MAX_BYTES: usize = 2048;
 /// How long `related_rulings` may spend on one stage (the store listing and
 /// the assembly) before the reply gives up on it.
 const RELATED_RULINGS_TIMEOUT_SECS: u64 = 5;
-/// F0342 (#746): accepted bound for the full-namespace scan (no index).
-/// The scan is capped to avoid unbounded work on large namespaces.
+/// F0342 (#746): the store-side candidate bound for `related_rulings`.
+/// The lookup returns the target row plus at most this many other task rows;
+/// the assembly never sees an unbounded namespace scan.
 const RELATED_RULINGS_MAX_SCAN_ROWS: usize = 2048;
 
 /// Whether a principal is one of the trusted administrative identities. One
@@ -2741,15 +2742,22 @@ async fn related_rulings(
 ) -> Result<Vec<Value>, String> {
     let budget = std::time::Duration::from_secs(RELATED_RULINGS_TIMEOUT_SECS);
     // P2-8: bounded await so a stuck store read cannot stall get/claim replies.
-    let rows = tokio::time::timeout(budget, store.list(namespace, None, Some("task")))
-        .await
-        .map_err(|_| format!("timed out after {budget:?} listing tasks for related_rulings"))?
-        .map_err(|e| format!("could not list tasks for related_rulings: {e}"))?;
+    // F0342 (#746): the bound is the store's, not a post-list truncation: the
+    // lookup returns the target row plus at most
+    // RELATED_RULINGS_MAX_SCAN_ROWS other task rows, and never lists the
+    // whole namespace.
+    let rows = tokio::time::timeout(
+        budget,
+        store.list_task_row_candidates(namespace, task_id, RELATED_RULINGS_MAX_SCAN_ROWS),
+    )
+    .await
+    .map_err(|_| format!("timed out after {budget:?} listing tasks for related_rulings"))?
+    .map_err(|e| format!("could not list tasks for related_rulings: {e}"))?;
     // F0294 (#746): do not disclose another task's notes to a caller that
     // cannot read that task. Same ReBAC read check as direct task access.
     // Only enforce when a request scope is present; unscoped internal callers
     // keep existing behavior.
-    let mut rows: Vec<_> = if let Some(principal) = crate::server::request_principal() {
+    let rows: Vec<_> = if let Some(principal) = crate::server::request_principal() {
         rows.into_iter()
             .filter(|r| {
                 crate::rebac::can_read_memory(&principal, &r.payload.user_id, &r.payload.metadata)
@@ -2758,19 +2766,6 @@ async fn related_rulings(
     } else {
         rows
     };
-    // F0342 (#746): bound the scan; keep the target task row so missing-task
-    // detection remains correct.
-    if rows.len() > RELATED_RULINGS_MAX_SCAN_ROWS {
-        let mut kept: Vec<_> = rows.iter().filter(|r| r.id == task_id).cloned().collect();
-        for r in rows
-            .into_iter()
-            .filter(|r| r.id != task_id)
-            .take(RELATED_RULINGS_MAX_SCAN_ROWS.saturating_sub(kept.len()))
-        {
-            kept.push(r);
-        }
-        rows = kept;
-    }
     let namespace = namespace.to_string();
     let task_id = task_id.to_string();
     bounded_blocking(budget, "assembling related_rulings", move || {
@@ -3516,7 +3511,7 @@ fn persist_session_file_classified(
         return;
     }
     let ns_dir = project_root.join(".NeuroStrata");
-    let session_path = ns_dir.join("active_session.json");
+    let session_path = session_events::active_session_path(project_root);
     if let Err(err) = std::fs::create_dir_all(&ns_dir) {
         tracing::warn!(
             operation = "persist_active_session",
@@ -4992,11 +4987,7 @@ fn read_session_object(session_path: &std::path::Path) -> Option<Map<String, Val
 /// The task id the session file at `project_root` currently names, if any,
 /// and the session id written with it.
 fn session_file_task_id(project_root: &std::path::Path) -> Option<(String, Option<String>)> {
-    let value = read_session_object(
-        &project_root
-            .join(".NeuroStrata")
-            .join("active_session.json"),
-    )?;
+    let value = read_session_object(&session_events::active_session_path(project_root))?;
     let task_id = value.get("task_id").and_then(|v| v.as_str())?.to_string();
     Some((
         task_id,
@@ -5090,7 +5081,7 @@ pub(crate) fn session_root_denied(
         return Some(format!("a refused root target ({reason})"));
     }
     let ns_dir = root.join(".NeuroStrata");
-    let session_path = ns_dir.join("active_session.json");
+    let session_path = session_events::active_session_path(root);
     if let Err(err) = session_state_is_safe(&ns_dir, &session_path) {
         return Some(format!("an unsafe session path ({err})"));
     }
@@ -5625,11 +5616,8 @@ async fn scan_session_claims(
     namespace: &str,
     project_root: &std::path::Path,
 ) -> SessionClaimScan {
-    let Some(mut active) = read_session_object(
-        &project_root
-            .join(".NeuroStrata")
-            .join("active_session.json"),
-    ) else {
+    let Some(mut active) = read_session_object(&session_events::active_session_path(project_root))
+    else {
         return SessionClaimScan {
             stale: Vec::new(),
             verified_live: std::collections::HashSet::new(),
@@ -5832,7 +5820,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
 
     for root in roots {
         let ns_dir = root.join(".NeuroStrata");
-        let session_path = ns_dir.join("active_session.json");
+        let session_path = session_events::active_session_path(root);
         // Read the claim the file names on the blocking pool and release the
         // lock before the row lookup: the store can be slow, and hooks waiting
         // on this lock must not be held up by it. The pre-check, the lock and
@@ -8526,12 +8514,11 @@ pub async fn replay_pending_completion_events(
                 continue;
             }
             if !committed {
-                // A reopened task must not re-pulse as completed (#672 F10).
-                if fresh {
-                    pending = true;
-                } else {
-                    pending |= store.delete(&namespace, &row.id).await.is_err();
-                }
+                // A reopened task must not re-pulse as completed (#672 F10),
+                // but the extraction lesson committed (Anchor 4), so keep the
+                // outbox row/pulse record pending for a later re-completion
+                // instead of deleting it (F0504, #746).
+                pending = true;
                 continue;
             }
             if bus
@@ -8628,11 +8615,15 @@ pub(crate) enum ClaimOutcome {
     Refused(String),
 }
 
-/// A `task_claim` takeover request: why, and which session it replaces.
+/// A `task_claim` takeover request: why, which session it replaces, and the
+/// owner-supplied confirmation of that claim.
 #[derive(Clone, Copy)]
 pub(crate) struct Takeover<'a> {
     pub reason: &'a str,
     pub holder: Option<&'a str>,
+    /// The stored claim's `claimed_at` (or a legacy row's `updated_at`), as
+    /// the owner supplied it: the name alone is not proof (F0083, #746).
+    pub claimed_at: Option<&'a str>,
     /// Authenticated principal authorizing this takeover (F0120, #746).
     pub principal: Option<&'a str>,
 }
@@ -8785,31 +8776,35 @@ pub(crate) async fn claim_into(
             };
             let clock = claim::clock_name(read.as_ref());
             return Ok(ClaimOutcome::Refused(format!(
-                "ERROR: task {} is claimed by the current holder and that claim is live ({} was {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself once {} is {} minutes old. Only if the owner says that session is gone, claim it with takeover: true, a reason, and the holder_session_id supplied by the owner (not disclosed here).",
+                "ERROR: task {} is claimed by the current holder and that claim is live ({} was {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself once {} is {} minutes old. Only if the owner says that session is gone, claim it with takeover: true, a reason, and the holder_session_id supplied by the owner (not disclosed here).{}",
                 task.id,
                 clock,
                 age.unwrap_or(0),
                 clock,
-                gate::STALE_AFTER_SECS / 60
+                gate::STALE_AFTER_SECS / 60,
+                claim::RefusalCode::HolderLive.tag()
             )));
         }
         KernelClaimDecision::RefuseTakeoverWithoutReason => {
             return Ok(ClaimOutcome::Refused(format!(
-                "ERROR: task {} is claimed by the current holder and that claim is live. A takeover needs a reason, recorded in the claim's history: pass reason, for example what the owner said about that session, and the holder_session_id supplied by the owner (not disclosed here).",
-                task.id
+                "ERROR: task {} is claimed by the current holder and that claim is live. A takeover needs a reason, recorded in the claim's history: pass reason, for example what the owner said about that session, and the holder_session_id supplied by the owner (not disclosed here).{}",
+                task.id,
+                claim::RefusalCode::TakeoverReasonRequired.tag()
             )));
         }
         KernelClaimDecision::RefuseTakeoverHolderChanged => {
             let named = takeover.and_then(|t| t.holder).unwrap_or("");
             return Ok(ClaimOutcome::Refused(if named.trim().is_empty() {
                 format!(
-                    "ERROR: task {} is claimed by the current holder and that claim is live. A takeover names the session it replaces: pass holder_session_id as supplied by the owner (not disclosed here) if that is the session the owner says is gone.",
-                    task.id
+                    "ERROR: task {} is claimed by the current holder and that claim is live. A takeover names the session it replaces: pass holder_session_id as supplied by the owner (not disclosed here) if that is the session the owner says is gone.{}",
+                    task.id,
+                    claim::RefusalCode::TakeoverHolderMissing.tag()
                 )
             } else {
                 format!(
-                    "ERROR: task {} is now held by a different session than the one this takeover names: the claim changed hands since. That session is live; ask the owner before taking it over.",
-                    task.id
+                    "ERROR: task {} is now held by a different session than the one this takeover names: the claim changed hands since. That session is live; ask the owner before taking it over.{}",
+                    task.id,
+                    claim::RefusalCode::TakeoverHolderChanged.tag()
                 )
             }));
         }
@@ -8822,8 +8817,27 @@ pub(crate) async fn claim_into(
                 let p = p.trim();
                 if !is_admin_or_owner(p) {
                     return Ok(ClaimOutcome::Refused(format!(
-                        "ERROR: task {} has a live holder and takeover requires authenticated admin/owner authority (caller-supplied takeover args are not sufficient).",
-                        task.id
+                        "ERROR: task {} has a live holder and takeover requires authenticated admin/owner authority (caller-supplied takeover args are not sufficient).{}",
+                        task.id,
+                        claim::RefusalCode::TakeoverAuthorityRequired.tag()
+                    )));
+                }
+                // F0083 (#746): the authority check comes first so an
+                // unprivileged caller learns nothing about the claim. For an
+                // authorized one, the holder's name is not enough: the
+                // confirmation must match the claim read under this lock
+                // (its claimed_at, or a legacy row's updated_at), so a stale
+                // or guessed name cannot evict a holder that took the claim
+                // since.
+                if !claim::takeover_confirmed(
+                    read.as_ref(),
+                    updated,
+                    takeover.and_then(|t| t.claimed_at),
+                ) {
+                    return Ok(ClaimOutcome::Refused(format!(
+                        "ERROR: task {} has a live holder and the takeover is not confirmed: pass holder_claimed_at from the claim task_get shows (the owner confirms the claim's own time, not only the session name).{}",
+                        task.id,
+                        claim::RefusalCode::TakeoverUnconfirmed.tag()
                     )));
                 }
             }
@@ -9218,6 +9232,7 @@ pub async fn task_claim_with_delivery(
         "event_id",
         "agent_id",
         "holder_session_id",
+        "holder_claimed_at",
     ] {
         if let Some(value) = arg_str(&args, key) {
             claim_scan.insert(key.to_string(), json!(value));
@@ -9276,6 +9291,7 @@ pub async fn task_claim_with_delivery(
         takeover_reason.as_deref().map(|reason| Takeover {
             reason,
             holder: arg_str(&args, "holder_session_id"),
+            claimed_at: arg_str(&args, "holder_claimed_at"),
             principal: takeover_principal.as_deref(),
         }),
     )
@@ -23515,8 +23531,9 @@ exit 0
         )
         .await;
         assert!(second.starts_with("ERROR: task"), "{}", second);
-        assert!(
-            second.contains("claimed by the current holder"),
+        assert_eq!(
+            claim::refusal_code(&second),
+            Some(claim::RefusalCode::HolderLive),
             "{}",
             second
         );
@@ -23564,8 +23581,9 @@ exit 0
             .find(|r| !r.contains("\"claimed\": true"))
             .expect("the loser replied");
         assert!(loser.starts_with("ERROR: task"), "{}", loser);
-        assert!(
-            loser.contains("claimed by the current holder"),
+        assert_eq!(
+            claim::refusal_code(loser),
+            Some(claim::RefusalCode::HolderLive),
             "the loser is told the task is held: {}",
             loser
         );
@@ -25070,6 +25088,36 @@ exit 0
         assert!(err.contains("task not found"), "{err}");
     }
 
+    /// F0342 (#746): the lookup is bounded at the store. In a namespace with
+    /// more task rows than the limit, it returns the target plus at most the
+    /// requested candidates, never every task row.
+    #[tokio::test]
+    async fn task_row_lookup_is_bounded_and_always_keeps_the_target() {
+        let store = store_with_namespace("MyProj").await;
+        let mut ids = Vec::new();
+        for n in 0..6 {
+            ids.push(create_task(&store, "MyProj", &format!("task {n}"), 2).await);
+        }
+        let target = ids[3].clone();
+        let rows = store
+            .list_task_row_candidates("MyProj", &target, 2)
+            .await
+            .expect("the production store serves the bounded lookup");
+        assert_eq!(rows.len(), 3, "target + 2 candidates: {rows:?}");
+        assert_eq!(rows[0].id, target, "the target is returned first");
+        assert!(
+            rows.iter().all(|r| r.payload.memory_type == "task"),
+            "only task rows come back"
+        );
+        // A missing target is not invented; the candidates are still bounded.
+        let missing = store
+            .list_task_row_candidates("MyProj", "no-such-task", 2)
+            .await
+            .unwrap();
+        assert_eq!(missing.len(), 2);
+        assert!(missing.iter().all(|r| r.id != "no-such-task"));
+    }
+
     /// #672 P3-7: oversized title/note are bounded in the reply.
     #[tokio::test]
     async fn related_rulings_caps_oversized_text() {
@@ -25815,6 +25863,12 @@ exit 0
         payload.metadata["task"].clone()
     }
 
+    /// The stored claim's `claimed_at`, as an owner would copy it from
+    /// `task_get`: the confirmation a takeover must carry (F0083, #746).
+    async fn holder_claimed_at(store: &Arc<dyn VectorStore>, id: &str) -> Value {
+        stored_task(store, id).await["claim"]["claimed_at"].clone()
+    }
+
     /// The notes in the task's history, oldest first.
     /// The `history[].note` strings, in order. A missing `history` and a
     /// present non-array one both read as no notes: this is a read-only reply
@@ -26014,8 +26068,9 @@ exit 0
 
         let plain = claim_as(&store, &id, "ses_b").await;
         assert!(plain.starts_with("ERROR"), "{plain}");
-        assert!(
-            plain.contains("takeover"),
+        assert_eq!(
+            claim::refusal_code(&plain),
+            Some(claim::RefusalCode::HolderLive),
             "the refusal names the way out: {plain}"
         );
         for reason in [json!(null), json!(""), json!("   ")] {
@@ -26025,21 +26080,27 @@ exit 0
             }
             let refused = claim_with(&store, &id, "ses_b", extra).await;
             assert!(refused.starts_with("ERROR"), "{reason}: {refused}");
-            assert!(refused.contains("reason"), "{refused}");
+            assert_eq!(
+                claim::refusal_code(&refused),
+                Some(claim::RefusalCode::TakeoverReasonRequired),
+                "{refused}"
+            );
             let task = stored_task(&store, &id).await;
             assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
         }
 
         let reason = "owner: session A's process was killed";
-        let principal = crate::test_support::base_principal("admin");
-        let took = claim_with(
-            &store,
-            &id,
-            "ses_b",
-            json!({ "takeover": true, "reason": reason, "holder_session_id": "ses_a" }),
+        let took = crate::server::with_authenticated_principal_for_test(
+            "admin",
+            claim_with(
+                &store,
+                &id,
+                "ses_b",
+                json!({ "takeover": true, "reason": reason, "holder_session_id": "ses_a",
+                        "holder_claimed_at": holder_claimed_at(&store, &id).await }),
+            ),
         )
         .await;
-        drop(principal);
         assert!(!took.starts_with("ERROR"), "{took}");
         let task = stored_task(&store, &id).await;
         assert_eq!(task["status"], "in_progress", "{task}");
@@ -26075,16 +26136,22 @@ exit 0
         claim_as(&store, &id, "ses_a").await;
 
         // (a) unprivileged caller guessing the holder id is refused.
-        let principal = crate::test_support::base_principal("anonymous");
-        let refused = claim_with(
-            &store,
-            &id,
-            "ses_b",
-            json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_a" }),
+        let refused = crate::server::with_authenticated_principal_for_test(
+            "anonymous",
+            claim_with(
+                &store,
+                &id,
+                "ses_b",
+                json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_a" }),
+            ),
         )
         .await;
         assert!(refused.starts_with("ERROR"), "{refused}");
-        assert!(refused.contains("admin/owner authority"), "{refused}");
+        assert_eq!(
+            claim::refusal_code(&refused),
+            Some(claim::RefusalCode::TakeoverAuthorityRequired),
+            "{refused}"
+        );
         assert!(
             !refused.contains("ses_a"),
             "refusal must not leak holder id: {refused}"
@@ -26093,19 +26160,429 @@ exit 0
         assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
 
         // (b) authorized principal with the same args succeeds.
-        drop(principal);
-        let principal = crate::test_support::base_principal("admin");
-        let took = claim_with(
-            &store,
-            &id,
-            "ses_b",
-            json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_a" }),
+        let took = crate::server::with_authenticated_principal_for_test(
+            "admin",
+            claim_with(
+                &store,
+                &id,
+                "ses_b",
+                json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_a",
+                        "holder_claimed_at": holder_claimed_at(&store, &id).await }),
+            ),
         )
         .await;
-        drop(principal);
         assert!(!took.starts_with("ERROR"), "{took}");
         let task = stored_task(&store, &id).await;
         assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
+    }
+
+    /// F0120 (#746): the archived history of a takeover names the
+    /// authenticated principal that authorized it, not only the new holder.
+    #[tokio::test]
+    async fn a_takeover_history_names_the_authorising_principal() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let took = crate::server::with_authenticated_principal_for_test(
+            "admin",
+            claim_with(
+                &store,
+                &id,
+                "ses_b",
+                json!({ "takeover": true, "reason": "owner says so",
+                        "holder_session_id": "ses_a",
+                        "holder_claimed_at": holder_claimed_at(&store, &id).await }),
+            ),
+        )
+        .await;
+        assert!(!took.starts_with("ERROR"), "{took}");
+        let task = stored_task(&store, &id).await;
+        let past = task["claim"]["history"].as_array().unwrap().last().unwrap();
+        assert_eq!(past["holder"]["session_id"], "ses_a", "{task}");
+        assert_eq!(past["ended"]["reason"], "taken_over", "{task}");
+        assert_eq!(
+            past["ended"]["by_principal"], "admin",
+            "takeover history must name the authorising principal: {task}"
+        );
+    }
+
+    /// F0083 (#746): the takeover replaces the session the STORED claim names,
+    /// and the holder's name alone is not owner confirmation: the caller must
+    /// also present the stored claim's own clock. A wrong or missing one is
+    /// refused and evicts nothing; the right one succeeds.
+    #[tokio::test]
+    async fn a_takeover_needs_the_owner_supplied_claim_confirmation() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let confirmation = holder_claimed_at(&store, &id).await;
+
+        for wrong in [json!(null), json!(""), json!("2020-01-01T00:00:00Z")] {
+            let mut extra = json!({ "takeover": true, "reason": "owner says so",
+                                   "holder_session_id": "ses_a" });
+            if !wrong.is_null() {
+                extra["holder_claimed_at"] = wrong.clone();
+            }
+            let refused = crate::server::with_authenticated_principal_for_test(
+                "admin",
+                claim_with(&store, &id, "ses_b", extra),
+            )
+            .await;
+            assert!(refused.starts_with("ERROR"), "{wrong}: {refused}");
+            assert_eq!(
+                claim::refusal_code(&refused),
+                Some(claim::RefusalCode::TakeoverUnconfirmed),
+                "{wrong}: refusal names the confirmation: {refused}"
+            );
+            assert!(
+                !refused.contains("ses_a") && !refused.contains("2020-01-01"),
+                "{wrong}: refusal must leak neither the holder nor the value: {refused}"
+            );
+            let task = stored_task(&store, &id).await;
+            assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
+        }
+
+        let took = crate::server::with_authenticated_principal_for_test(
+            "admin",
+            claim_with(
+                &store,
+                &id,
+                "ses_b",
+                json!({ "takeover": true, "reason": "owner says so",
+                        "holder_session_id": "ses_a",
+                        "holder_claimed_at": confirmation }),
+            ),
+        )
+        .await;
+        assert!(!took.starts_with("ERROR"), "{took}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
+        // The replaced session is the stored one, archived under its own name.
+        let past = task["claim"]["history"].as_array().unwrap().last().unwrap();
+        assert_eq!(past["holder"]["session_id"], "ses_a", "{task}");
+    }
+
+    /// What a holder-naming refusal may disclose about the claim it refuses.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Names {
+        /// Nothing about the holder: only the task and the way out.
+        Nothing,
+        /// The claim's age, never the holder's identity.
+        Age,
+        /// The holder's agent id (a subagent) and the age, never the session.
+        AgentAndAge,
+    }
+
+    /// F0119 (#746): every refusal that can name a holder, and exactly what
+    /// it may name. The test below drives each code through production code
+    /// and asserts this table: no stored holder session id ever leaks, the
+    /// agent id only where the census allows it. A new refusal code must be
+    /// added here, and a widened one fails.
+    const HOLDER_NAMING_REFUSALS: &[(claim::RefusalCode, Names)] = &[
+        (claim::RefusalCode::HolderLive, Names::Age),
+        (claim::RefusalCode::TakeoverReasonRequired, Names::Nothing),
+        (claim::RefusalCode::TakeoverHolderMissing, Names::Nothing),
+        (claim::RefusalCode::TakeoverHolderChanged, Names::Nothing),
+        (
+            claim::RefusalCode::TakeoverAuthorityRequired,
+            Names::Nothing,
+        ),
+        (claim::RefusalCode::TakeoverUnconfirmed, Names::Nothing),
+        (claim::RefusalCode::StatusHolderOnly, Names::AgentAndAge),
+        (claim::RefusalCode::UnreadableTaskRow, Names::Nothing),
+    ];
+
+    #[tokio::test]
+    async fn every_holder_naming_refusal_names_only_what_its_census_allows() {
+        use crate::server::with_authenticated_principal_for_test;
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let seeded = claim_with(&store, &id, "ses_a", json!({ "agent_id": "sub-a" })).await;
+        assert!(!seeded.starts_with("ERROR"), "{seeded}");
+        let held = |extra: Value| {
+            let mut args = json!({ "takeover": true, "reason": "owner says so" });
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            args
+        };
+
+        let driven: Vec<(claim::RefusalCode, String)> = vec![
+            (
+                claim::RefusalCode::HolderLive,
+                claim_with(&store, &id, "ses_b", json!({})).await,
+            ),
+            (
+                claim::RefusalCode::TakeoverReasonRequired,
+                claim_with(&store, &id, "ses_b", json!({ "takeover": true })).await,
+            ),
+            (
+                claim::RefusalCode::TakeoverHolderMissing,
+                claim_with(&store, &id, "ses_b", held(json!({}))).await,
+            ),
+            (
+                claim::RefusalCode::TakeoverHolderChanged,
+                claim_with(
+                    &store,
+                    &id,
+                    "ses_b",
+                    held(json!({ "holder_session_id": "ses_x" })),
+                )
+                .await,
+            ),
+            (
+                claim::RefusalCode::TakeoverAuthorityRequired,
+                with_authenticated_principal_for_test(
+                    "anonymous",
+                    claim_with(
+                        &store,
+                        &id,
+                        "ses_b",
+                        held(json!({ "holder_session_id": "ses_a" })),
+                    ),
+                )
+                .await,
+            ),
+            (
+                claim::RefusalCode::TakeoverUnconfirmed,
+                with_authenticated_principal_for_test(
+                    "admin",
+                    claim_with(
+                        &store,
+                        &id,
+                        "ses_b",
+                        held(json!({ "holder_session_id": "ses_a",
+                                     "holder_claimed_at": "2020-01-01T00:00:00Z" })),
+                    ),
+                )
+                .await,
+            ),
+            (
+                claim::RefusalCode::StatusHolderOnly,
+                update_with(&store, &id, json!({ "session_id": "ses_b", "priority": 0 })).await,
+            ),
+            (
+                claim::RefusalCode::UnreadableTaskRow,
+                claim::refuse_non_holder(&json!("not a row"), Some("ses_b"), 0)
+                    .expect("an unreadable row is refused"),
+            ),
+        ];
+
+        let mut censused: Vec<&str> = HOLDER_NAMING_REFUSALS
+            .iter()
+            .map(|(code, _)| code.as_str())
+            .collect();
+        censused.sort_unstable();
+        let mut all: Vec<&str> = claim::RefusalCode::ALL.iter().map(|c| c.as_str()).collect();
+        all.sort_unstable();
+        assert_eq!(
+            censused, all,
+            "every refusal code needs exactly one census entry"
+        );
+
+        let age = regex::Regex::new(r"\d+s ago").unwrap();
+        for (code, names) in HOLDER_NAMING_REFUSALS {
+            let reply = &driven
+                .iter()
+                .find(|(driven, _)| driven == code)
+                .unwrap_or_else(|| panic!("no driven reply for {code:?}"))
+                .1;
+            assert_eq!(claim::refusal_code(reply), Some(*code), "{reply}");
+            for forbidden in ["ses_a", "ses_x", "2020-01-01"] {
+                assert!(
+                    !reply.contains(forbidden),
+                    "{code:?} must not leak {forbidden}: {reply}"
+                );
+            }
+            match names {
+                Names::Nothing => {
+                    assert!(
+                        !reply.contains("sub-a"),
+                        "{code:?} names the agent: {reply}"
+                    );
+                    assert!(!age.is_match(reply), "{code:?} names an age: {reply}");
+                }
+                Names::Age => {
+                    assert!(
+                        !reply.contains("sub-a"),
+                        "{code:?} names the agent: {reply}"
+                    );
+                    assert!(age.is_match(reply), "{code:?} names no age: {reply}");
+                }
+                Names::AgentAndAge => {
+                    assert!(
+                        reply.contains("agent 'sub-a'"),
+                        "{code:?} must name the holder's agent: {reply}"
+                    );
+                    assert!(age.is_match(reply), "{code:?} names no age: {reply}");
+                }
+            }
+        }
+    }
+
+    /// F0126 (#746): every production place an optional caller session enters
+    /// the task authority, how many there are, and what a missing one may do.
+    /// A sessionless call is never a bypass: it is a non-holder to any claim.
+    const OPTIONAL_CALLER_SESSIONS: &[(&str, usize, &str)] = &[
+        (
+            "src/server.rs",
+            1,
+            "the task tool helper: update/complete pass an omitted session_id as None; a claim refuses without one",
+        ),
+        (
+            "src/rdf/action.rs",
+            1,
+            "an action invocation's session reaches TransitionBy, which may be absent",
+        ),
+        (
+            "src/task/claim.rs",
+            2,
+            "relation_of (no session is a non-holder to a claim, unheld to none) and refuse_non_holder (the update/complete check)",
+        ),
+        (
+            "src/task/mod.rs",
+            1,
+            "TransitionBy: the kinetic task step's holder check",
+        ),
+    ];
+
+    /// F0126 (#746): the census above is every optional caller session in
+    /// production code -- a new entry point must be added, and a removed one
+    /// must leave.
+    #[test]
+    fn optional_caller_session_sites_match_the_census() {
+        fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rust_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        rust_files(&root.join("src"), &mut files);
+        let pattern = regex::Regex::new(r"caller_session\s*:\s*Option").unwrap();
+        let mut found: std::collections::BTreeMap<String, usize> = Default::default();
+        for path in files {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let code = std::fs::read_to_string(&path).unwrap();
+            let count = pattern.find_iter(&code).count();
+            if count > 0 {
+                found.insert(rel, count);
+            }
+        }
+        let expected: std::collections::BTreeMap<String, usize> = OPTIONAL_CALLER_SESSIONS
+            .iter()
+            .map(|(rel, count, _)| (rel.to_string(), *count))
+            .collect();
+        assert_eq!(
+            found, expected,
+            "optional caller sessions changed; update OPTIONAL_CALLER_SESSIONS"
+        );
+    }
+
+    /// F0126 (#746): through every entry surface that can omit a session, a
+    /// live holder is still protected, and an unheld row is still writable.
+    #[tokio::test]
+    async fn a_sessionless_caller_never_bypasses_a_live_holder() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let seeded = claim_with(&store, &id, "ses_a", json!({ "agent_id": "sub-a" })).await;
+        assert!(!seeded.starts_with("ERROR"), "{seeded}");
+
+        let claim_reply =
+            handle_task_claim(json!({ "namespace": "MyProj", "id": id }), store.clone()).await;
+        // A claim itself needs a session: no session is no claim, never a
+        // silent holder.
+        assert!(claim_reply.starts_with("ERROR"), "{claim_reply}");
+        assert!(!claim_reply.contains("ses_a"), "{claim_reply}");
+        let update_reply = update_with(&store, &id, json!({ "priority": 0 })).await;
+        assert_eq!(
+            claim::refusal_code(&update_reply),
+            Some(claim::RefusalCode::StatusHolderOnly),
+            "{update_reply}"
+        );
+        let complete_reply = complete_with(&store, &id, json!({}))
+            .await
+            .expect_err("a sessionless completion is refused");
+        assert_eq!(
+            claim::refusal_code(&complete_reply),
+            Some(claim::RefusalCode::StatusHolderOnly),
+            "{complete_reply}"
+        );
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let by = TransitionBy {
+            actor: "op",
+            session: "",
+            caller_session: None,
+        };
+        let transition = stage_task_transition_at(
+            &id,
+            &payload,
+            "open",
+            "go",
+            &by,
+            chrono::Utc::now().timestamp(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            claim::refusal_code(&transition),
+            Some(claim::RefusalCode::StatusHolderOnly),
+            "{transition}"
+        );
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
+
+        // No holder to protect: a sessionless field update still lands.
+        let free = create_task(&store, "MyProj", "free work", 2).await;
+        let ok = update_with(&store, &free, json!({ "priority": 0 })).await;
+        assert!(!ok.starts_with("ERROR"), "{ok}");
+        assert_eq!(stored_task(&store, &free).await["priority"], 0);
+    }
+
+    /// F0126 (#746): claim_into has no dead binding. Every simple `let` name
+    /// in the function is read again after it is bound, so a binding kept for
+    /// a removed branch cannot linger (clippy's `unused_variables` is the
+    /// first line; this pins the value-level ones a later edit could shadow
+    /// into disuse).
+    #[test]
+    fn claim_into_reads_every_binding_it_makes() {
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/task/mod.rs"),
+        )
+        .unwrap();
+        let lines: Vec<&str> = src.lines().collect();
+        let start = lines
+            .iter()
+            .position(|l| l.starts_with("pub(crate) async fn claim_into"))
+            .expect("claim_into exists");
+        // Top-level items start at column 0, so the first bare `}` closes it.
+        let end = lines[start + 1..]
+            .iter()
+            .position(|l| *l == "}")
+            .map(|i| i + start + 1)
+            .expect("claim_into ends");
+        let body = lines[start..=end].join("\n");
+        let binding = regex::Regex::new(r"\blet\s+(?:mut\s+)?([a-z_][a-z0-9_]*)\s*=").unwrap();
+        let names: std::collections::BTreeSet<&str> = binding
+            .captures_iter(&body)
+            .map(|c| c.get(1).unwrap().as_str())
+            .collect();
+        assert!(names.len() > 10, "claim_into parse looks wrong: {names:?}");
+        for name in names {
+            let uses = regex::Regex::new(&format!(r"\b{name}\b"))
+                .unwrap()
+                .find_iter(&body)
+                .count();
+            assert!(uses > 1, "binding {name} is never read after it is made");
+        }
     }
 
     /// #672 P1-B / #723: a request delegated as `alice` must not inherit the
@@ -26137,7 +26614,11 @@ exit 0
         .await;
 
         assert!(refused.starts_with("ERROR"), "{refused}");
-        assert!(refused.contains("admin/owner authority"), "{refused}");
+        assert_eq!(
+            claim::refusal_code(&refused),
+            Some(claim::RefusalCode::TakeoverAuthorityRequired),
+            "{refused}"
+        );
         assert!(
             !refused.contains("ses_a"),
             "refusal must not leak holder id: {refused}"
@@ -26154,19 +26635,24 @@ exit 0
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_as(&store, &id, "ses_a").await;
+        let confirmation = holder_claimed_at(&store, &id).await;
         let replace_a = json!({ "takeover": true, "reason": "owner: A was killed",
-                                "holder_session_id": "ses_a" });
-        let principal = crate::test_support::base_principal("admin");
-        let first = claim_with(&store, &id, "ses_b", replace_a.clone()).await;
-        drop(principal);
+                                "holder_session_id": "ses_a",
+                                "holder_claimed_at": confirmation });
+        let first = crate::server::with_authenticated_principal_for_test(
+            "admin",
+            claim_with(&store, &id, "ses_b", replace_a.clone()),
+        )
+        .await;
         assert!(!first.starts_with("ERROR"), "{first}");
         let before = stored_task(&store, &id).await;
         assert_eq!(before["claim"]["holder"]["session_id"], "ses_b", "{before}");
 
         let late = claim_with(&store, &id, "ses_c", replace_a).await;
         assert!(late.starts_with("ERROR"), "{late}");
-        assert!(
-            late.contains("claim changed hands"),
+        assert_eq!(
+            claim::refusal_code(&late),
+            Some(claim::RefusalCode::TakeoverHolderChanged),
             "refusal explains the takeover names a stale holder: {late}"
         );
         assert!(
@@ -26185,9 +26671,14 @@ exit 0
         )
         .await;
         assert!(unnamed.starts_with("ERROR"), "{unnamed}");
+        assert_eq!(
+            claim::refusal_code(&unnamed),
+            Some(claim::RefusalCode::TakeoverHolderMissing),
+            "{unnamed}"
+        );
         assert!(
-            unnamed.contains("holder_session_id") && !unnamed.contains("ses_b"),
-            "refusal asks for holder_session_id but must not leak it: {unnamed}"
+            !unnamed.contains("ses_b"),
+            "refusal must not leak the holder id: {unnamed}"
         );
         assert_eq!(stored_task(&store, &id).await["claim"], before["claim"]);
     }
@@ -26198,16 +26689,18 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_as(&store, &id, "ses_a").await;
         let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
-        let principal = crate::test_support::base_principal("admin");
-        let took = claim_with(
-            &store,
-            &id,
-            "ses_b",
-            json!({ "takeover": true, "reason": format!("owner said so, token {secret}"),
-                    "holder_session_id": "ses_a" }),
+        let took = crate::server::with_authenticated_principal_for_test(
+            "admin",
+            claim_with(
+                &store,
+                &id,
+                "ses_b",
+                json!({ "takeover": true, "reason": format!("owner said so, token {secret}"),
+                        "holder_session_id": "ses_a",
+                        "holder_claimed_at": holder_claimed_at(&store, &id).await }),
+            ),
         )
         .await;
-        drop(principal);
         assert!(!took.starts_with("ERROR"), "{took}");
         let task = stored_task(&store, &id).await;
         assert!(!task.to_string().contains(secret), "{task}");
@@ -26240,15 +26733,14 @@ exit 0
             )
             .await;
             assert!(refused.starts_with("ERROR"), "expected ERROR refusal");
-            assert!(refused.contains("is held by"), "names the holder");
+            assert_eq!(
+                claim::refusal_code(&refused),
+                Some(claim::RefusalCode::StatusHolderOnly),
+                "{refused}"
+            );
             assert!(
                 !refused.contains("ses_a"),
                 "must not leak holder session id"
-            );
-            assert!(refused.contains("last seen"), "names last seen age");
-            assert!(
-                refused.contains("stale") && refused.contains("takeover"),
-                "names stale and takeover paths"
             );
             let task = stored_task(&store, &id).await;
             assert_eq!(task["status"], "in_progress", "{task}");
@@ -26281,8 +26773,9 @@ exit 0
             refused.starts_with("ERROR"),
             "expected ERROR refusal: {refused}"
         );
-        assert!(
-            refused.contains("is held by"),
+        assert_eq!(
+            claim::refusal_code(&refused),
+            Some(claim::RefusalCode::StatusHolderOnly),
             "names the holder: {refused}"
         );
         assert!(
@@ -26346,7 +26839,11 @@ exit 0
         let refused = complete_with(&store, &id, json!({ "session_id": "ses_b" }))
             .await
             .expect_err("another session may not complete");
-        assert!(refused.contains("is held by"), "names the holder");
+        assert_eq!(
+            claim::refusal_code(&refused),
+            Some(claim::RefusalCode::StatusHolderOnly),
+            "{refused}"
+        );
         assert!(
             !refused.contains("ses_a"),
             "must not leak holder session id"
@@ -26450,8 +26947,9 @@ exit 0
 
         // Missing session_id means no session: a holder-gated status change must be refused.
         let refused = update_with(&store, &id, json!({ "status": "blocked", "note": "x" })).await;
-        assert!(
-            refused.contains("is held by") || refused.contains("holder"),
+        assert_eq!(
+            claim::refusal_code(&refused),
+            Some(claim::RefusalCode::StatusHolderOnly),
             "missing session_id must not default to holder: {refused}"
         );
         assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
@@ -26459,8 +26957,9 @@ exit 0
         let err = complete_with(&store, &id, json!({}))
             .await
             .expect_err("missing session_id must not default to holder for complete");
-        assert!(
-            err.contains("is held by") || err.contains("holder"),
+        assert_eq!(
+            claim::refusal_code(&err),
+            Some(claim::RefusalCode::StatusHolderOnly),
             "missing session_id must not default to holder: {err}"
         );
         assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
@@ -26549,8 +27048,9 @@ exit 0
                 with_session(json!({ "status": "blocked", "note": "waits" })),
             )
             .await;
-            assert!(
-                blocked.contains("current holder") || blocked.contains("is held by"),
+            assert_eq!(
+                claim::refusal_code(&blocked),
+                Some(claim::RefusalCode::StatusHolderOnly),
                 "sessionless caller must not bypass holder: {blocked}"
             );
             assert!(
@@ -26564,8 +27064,9 @@ exit 0
             let err = complete_with(&store, &id, with_session(json!({})))
                 .await
                 .expect_err("sessionless caller must not complete another holder's task");
-            assert!(
-                err.contains("current holder") || err.contains("is held by"),
+            assert_eq!(
+                claim::refusal_code(&err),
+                Some(claim::RefusalCode::StatusHolderOnly),
                 "{err}"
             );
             assert!(
@@ -26875,7 +27376,11 @@ exit 0
         let block =
             |session: &str| json!({ "session_id": session, "status": "blocked", "note": "waits" });
         let refused = update_with(&store, &id, block("ses_b")).await;
-        assert!(refused.contains("is held by"), "{refused}");
+        assert_eq!(
+            claim::refusal_code(&refused),
+            Some(claim::RefusalCode::StatusHolderOnly),
+            "{refused}"
+        );
         update_with(&store, &id, block("ses_a")).await;
         let task = stored_task(&store, &id).await;
         assert_eq!(task["status"], "blocked", "{task}");
@@ -27063,7 +27568,11 @@ exit 0
             let go = json!({ "session_id": "ses_b", "status": next, "note": "go on" });
             let before = stored_task(&store, &id).await;
             let refused = update_with(&store, &id, go.clone()).await;
-            assert!(refused.contains("is held by"), "{next}: {refused}");
+            assert_eq!(
+                claim::refusal_code(&refused),
+                Some(claim::RefusalCode::StatusHolderOnly),
+                "{next}: {refused}"
+            );
             assert_eq!(stored_task(&store, &id).await, before, "{next}");
             edit_task(&store, &id, |t| {
                 t["claim"]["seen_at"] = stamp_secs_ago(gate::STALE_AFTER_SECS + 60)
@@ -27127,8 +27636,9 @@ exit 0
             assert_eq!(out["ok"], false, "{session:?}: {out}");
             let failure = &out["submission_failures"][0];
             assert_eq!(failure["code"], "task_transition_failed", "{out}");
-            assert!(
-                failure["message"].as_str().unwrap().contains("is held by"),
+            assert_eq!(
+                claim::refusal_code(failure["message"].as_str().unwrap()),
+                Some(claim::RefusalCode::StatusHolderOnly),
                 "{out}"
             );
             let out = run_action(&store, call("validate", session)).await;
@@ -27980,7 +28490,11 @@ exit 0
                 caller_session: session,
             };
             let err = stage_task_transition_at(&id, &payload, "open", "go", &by, now).unwrap_err();
-            assert!(err.contains("is held by"), "{session:?}: {err}");
+            assert_eq!(
+                claim::refusal_code(&err),
+                Some(claim::RefusalCode::StatusHolderOnly),
+                "{session:?}: {err}"
+            );
         }
         // A note without a status change stays open to every session.
         let by = TransitionBy {
@@ -28368,8 +28882,9 @@ exit 0
 
         let refused = claim_as(&store, &id, "ses_b").await;
         assert!(refused.starts_with("ERROR:"), "{refused}");
-        assert!(
-            refused.contains("claimed by the current holder"),
+        assert_eq!(
+            claim::refusal_code(&refused),
+            Some(claim::RefusalCode::HolderLive),
             "{refused}"
         );
         assert!(
@@ -28411,8 +28926,9 @@ exit 0
         .await;
         let refused = claim_as(&store, &id, "ses_b").await;
         assert!(refused.starts_with("ERROR:"), "{refused}");
-        assert!(
-            refused.contains("claimed by the current holder"),
+        assert_eq!(
+            claim::refusal_code(&refused),
+            Some(claim::RefusalCode::HolderLive),
             "{refused}"
         );
         assert!(
@@ -28544,8 +29060,9 @@ exit 0
         let before = stored_task(&store, &id).await;
         let refused = claim_as(&store, &id, "unknown").await;
         assert!(refused.starts_with("ERROR:"), "{refused}");
-        assert!(
-            refused.contains("claimed by the current holder"),
+        assert_eq!(
+            claim::refusal_code(&refused),
+            Some(claim::RefusalCode::HolderLive),
             "{refused}"
         );
         assert!(
@@ -43628,7 +44145,16 @@ exit 0
         list_failure_message: String,
         /// Hide this id from otherwise-successful list results.
         hide_from_list: Option<String>,
+        /// Hide every row carrying `extracted_from` from the Nth list call
+        /// after the commit (1 = the post-commit refresh, 2 = the post-emit
+        /// one): the batch committed rows the listing has not caught up with.
+        hide_extracted_on_call: Option<usize>,
+        /// Fail every delete, to reach the outbox row's retained-on-error leg.
+        fail_delete: std::sync::atomic::AtomicBool,
         fail_list: bool,
+        /// Fail the bounded task-row lookup instead (F0342): the related-rulings
+        /// stage no longer reads the full list, so its error path is injected here.
+        fail_task_rows: bool,
         fail_get_id: Option<String>,
         fail_namespaces: bool,
         /// Clears this session's context while the namespaces are read.
@@ -43650,7 +44176,10 @@ exit 0
                 list_calls_after_commit: std::sync::atomic::AtomicUsize::new(0),
                 list_failure_message: "injected list failure".to_string(),
                 hide_from_list: None,
+                hide_extracted_on_call: None,
+                fail_delete: std::sync::atomic::AtomicBool::new(false),
                 fail_list: false,
+                fail_task_rows: false,
                 fail_get_id: None,
                 fail_namespaces: false,
                 clear_on_namespaces: None,
@@ -43698,6 +44227,9 @@ exit 0
                 .await
         }
         async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("injected delete failure");
+            }
             self.inner.delete(namespace, id).await
         }
         async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
@@ -43718,15 +44250,14 @@ exit 0
             let after_commit = self
                 .count_lists_after_commit
                 .load(std::sync::atomic::Ordering::SeqCst);
-            if let Some(nth) = self.fail_list_on_call_after_commit {
-                if after_commit {
-                    let call = self
-                        .list_calls_after_commit
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                        + 1;
-                    if call == nth {
-                        anyhow::bail!("{}", self.list_failure_message);
-                    }
+            let call = after_commit.then(|| {
+                self.list_calls_after_commit
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1
+            });
+            if let (Some(nth), Some(call)) = (self.fail_list_on_call_after_commit, call) {
+                if nth == call {
+                    anyhow::bail!("{}", self.list_failure_message);
                 }
             }
             let mut rows = self.inner.list(namespace, user_id, memory_type).await?;
@@ -43734,8 +44265,24 @@ exit 0
                 if let Some(hidden) = &self.hide_from_list {
                     rows.retain(|r| &r.id != hidden);
                 }
+                if self.hide_extracted_on_call == call {
+                    rows.retain(|r| r.payload.metadata.get("extracted_from").is_none());
+                }
             }
             Ok(rows)
+        }
+        async fn list_task_row_candidates(
+            &self,
+            namespace: &str,
+            keep_id: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            if self.fail_task_rows {
+                anyhow::bail!("{}", self.list_failure_message);
+            }
+            self.inner
+                .list_task_row_candidates(namespace, keep_id, limit)
+                .await
         }
         async fn commit_action_batch(
             &self,
@@ -43747,7 +44294,10 @@ exit 0
                 self.list_armed
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
-            if self.fail_list_on_call_after_commit.is_some() || self.hide_from_list.is_some() {
+            if self.fail_list_on_call_after_commit.is_some()
+                || self.hide_from_list.is_some()
+                || self.hide_extracted_on_call.is_some()
+            {
                 self.list_calls_after_commit
                     .store(0, std::sync::atomic::Ordering::SeqCst);
                 self.count_lists_after_commit
@@ -44151,6 +44701,23 @@ exit 0
             .expect("the variant completion succeeds after release");
         let parsed: Value = serde_json::from_str(&reply).expect("json reply");
         assert_eq!(parsed["task"]["status"], json!("done"));
+    }
+
+    /// F0282 (#746) edge 3: the claim sequence's only CAS substitute is the
+    /// per-task process lock. The registry must hand every caller of one id
+    /// the same lock (and different ids different ones), and that lock must
+    /// exclude a second writer across an await; otherwise two claim writers
+    /// race the read-modify-write of one task row.
+    #[tokio::test]
+    async fn one_claim_lock_per_task_id_excludes_a_second_writer() {
+        let a = claim_lock("task-1");
+        let same = claim_lock("task-1");
+        assert!(Arc::ptr_eq(&a, &same));
+        assert!(!Arc::ptr_eq(&a, &claim_lock("task-2")));
+        let held = a.lock().await;
+        assert!(same.try_lock().is_err(), "a second writer must wait");
+        drop(held);
+        assert!(same.try_lock().is_ok(), "and proceed after the release");
     }
 
     /// Regression (pass-2 finding c): a registry rollback must not erase a
@@ -44963,8 +45530,9 @@ exit 0
         assert_eq!(again[2].payload.content, "b-committed");
     }
 
-    /// #699(b)/F10: a reopened parent (not done) must NOT re-pulse, even when
-    /// the lesson anchor exists; the stale outbox row is discarded.
+    /// #699(b)/F10 + F0504 (#746): a reopened parent (not done) must NOT
+    /// re-pulse, even when the lesson anchor exists, and the outbox row/pulse
+    /// is retained pending rather than discarded because the lesson committed.
     #[tokio::test]
     async fn replay_does_not_emit_for_reopened_parent_even_with_lesson_anchor() {
         let store = store_with_namespace("MyProj").await;
@@ -45041,20 +45609,24 @@ exit 0
         let (bus, seen) = recording_bus();
         let pass = replay_pending_completion_events(&store, &bus).await;
         // F10: a reopened (not-done) parent must not re-pulse as completed,
-        // even when the lesson anchor exists. The stale outbox row is discarded.
+        // even when the lesson anchor exists. F0504 (#746): the row/pulse is
+        // retained pending because the lesson committed (Anchor 4).
         assert!(
             pass.emitted.is_empty(),
             "reopened parent must not emit: {:?}",
             pass.emitted
         );
-        assert!(!pass.pending, "stale reopened outbox must be cleaned up");
+        assert!(pass.pending, "reopened outbox row must be retained pending");
         let pulses = seen.lock().unwrap().clone();
         assert!(pulses.is_empty(), "no pulses: {pulses:?}");
         let row = store
             .get("MyProj", &completion_event_outbox_id(task_id))
             .await
             .unwrap();
-        assert!(row.is_none(), "stale reopened outbox row must be deleted");
+        assert!(
+            row.is_some(),
+            "reopened outbox row with a committed lesson must be retained"
+        );
 
         // Isolating cell: the same reopened parent and lesson anchor with a
         // FRESH row is retained as possibly in-flight, still never emitted --
@@ -45096,9 +45668,8 @@ exit 0
         );
         assert!(seen.lock().unwrap().is_empty(), "still no pulses");
 
-        // Re-completion pin: discarding the stale row does not poison the
-        // task's next completion -- a done parent stages a new row that
-        // pulses once.
+        // Re-completion pin: the retained row does not poison the task's next
+        // completion -- a done parent pulses once.
         let (vector, mut payload) = store.get("MyProj", task_id).await.unwrap().unwrap();
         payload.metadata["task"]["status"] = json!("done");
         store
@@ -45121,6 +45692,674 @@ exit 0
             "a re-completed task must pulse once"
         );
     }
+    /// F0504 (#746): a reopened parent whose lesson did NOT commit has no
+    /// surviving anchor; the stale outbox row is still discarded.
+    #[tokio::test]
+    async fn replay_discards_stale_outbox_for_reopened_parent_without_committed_lesson() {
+        let store = store_with_namespace("MyProj").await;
+        let task_id = "task-reopened-unanchored";
+        let lesson_id = "lesson-other-source";
+        let task_payload = MemoryPayload {
+            content: "t".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"task":{"status":"open"}}),
+        };
+        store
+            .upsert(
+                "MyProj",
+                task_id,
+                emb().embed("t").await.unwrap(),
+                task_payload,
+            )
+            .await
+            .unwrap();
+        // Lesson exists but names a different task: not committed from this one.
+        let lesson_payload = MemoryPayload {
+            content: lesson_id.to_string(),
+            user_id: "u".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"extracted_from":["some-other-task"]}),
+        };
+        store
+            .upsert(
+                "MyProj",
+                lesson_id,
+                emb().embed("l").await.unwrap(),
+                lesson_payload,
+            )
+            .await
+            .unwrap();
+        let outbox_payload = MemoryPayload {
+            content: lesson_id.to_string(),
+            user_id: "system".to_string(),
+            memory_type: "event_outbox".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "event_outbox": {
+                    "task_id": task_id,
+                    "lesson_id": lesson_id,
+                    "namespace": "MyProj",
+                    "staged_at": chrono::Utc::now().timestamp() - 120,
+                },
+                "eligibility": "private"
+            }),
+        };
+        store
+            .upsert(
+                "MyProj",
+                &completion_event_outbox_id(task_id),
+                emb().embed("o").await.unwrap(),
+                outbox_payload,
+            )
+            .await
+            .unwrap();
+        let (bus, seen) = recording_bus();
+        let pass = replay_pending_completion_events(&store, &bus).await;
+        assert!(
+            pass.emitted.is_empty(),
+            "reopened unanchored parent must not emit: {:?}",
+            pass.emitted
+        );
+        assert!(
+            !pass.pending,
+            "stale outbox row without a committed lesson must be discarded"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "no pulses");
+        assert!(
+            store
+                .get("MyProj", &completion_event_outbox_id(task_id))
+                .await
+                .unwrap()
+                .is_none(),
+            "stale outbox row must be deleted"
+        );
+    }
+
+    /// F0500 (#746): PR #733's disposition table records 18 FIXED claims, and
+    /// the enum lived only in the PR body. Each claim is listed here with what
+    /// it promises and the test that discriminates it, so the count is
+    /// re-derivable in the tree: dropping a pinning test fails the census.
+    const PR733_FIXED_CLAIMS: &[(&str, &str, &str)] = &[
+        (
+            "F5",
+            "post-commit listing backfills committed extraction ids",
+            "f0500_f5_post_commit_list_backfills_committed_extraction_ids",
+        ),
+        (
+            "F6",
+            "post-emit refresh preserves fallback rows",
+            "f0500_f6_post_emit_list_preserves_fallback_rows",
+        ),
+        (
+            "F7",
+            "outbox freshness clamps future stamps",
+            "f0500_f7_a_future_outbox_stamp_is_not_fresh",
+        ),
+        (
+            "F8",
+            "replay retains a trusted pulse whose lesson is not readable yet",
+            "f0500_f8_a_missing_lesson_is_retained",
+        ),
+        (
+            "F9",
+            "untrusted replay rows are not retained indefinitely",
+            "f0500_f9_a_stale_untrusted_outbox_row_is_not_retained",
+        ),
+        (
+            "F10",
+            "reopened tasks do not re-pulse",
+            "replay_does_not_emit_for_reopened_parent_even_with_lesson_anchor",
+        ),
+        (
+            "F12",
+            "missing registry row rebuilds as v2",
+            "f0500_f12_a_missing_registry_row_rebuilds_as_v2",
+        ),
+        (
+            "F14",
+            "future-stamp liveness policy consistent",
+            "refuse_non_holder_clamps_a_future_seen_age",
+        ),
+        (
+            "F15",
+            "claiming only Open/Blocked -> InProgress",
+            "f0500_f15_only_open_or_blocked_into_in_progress_claims",
+        ),
+        (
+            "F16",
+            "repeat end records current cycle reason",
+            "clear_holder_ends_the_claim_and_keeps_the_scope_unless_asked",
+        ),
+        (
+            "F23",
+            "delete failures set pending",
+            "f0500_f23_a_failed_outbox_delete_stays_pending",
+        ),
+        (
+            "F24",
+            "holder gate covers non-status mutations",
+            "a_non_holder_cannot_change_fields_even_when_echoing_current_status",
+        ),
+        (
+            "F32",
+            "named freshness constant",
+            "f0500_f32_outbox_freshness_is_one_named_constant",
+        ),
+        (
+            "F37",
+            "active_task_for_root compares timestamps",
+            "f0500_f37_active_task_for_root_compares_timestamps",
+        ),
+        (
+            "F41",
+            "ended_since picks earliest qualifying move",
+            "ended_since_tie_prefers_completion_then_the_later_history_entry",
+        ),
+        (
+            "F44a",
+            "forced release recorded with holder",
+            "f0500_f44a_a_forced_release_records_the_holder",
+        ),
+        (
+            "F44b",
+            "scope retained on holder resume",
+            "f0500_f44b_a_resumed_claim_keeps_its_scope",
+        ),
+        (
+            "NQ2",
+            "session report failures surfaced, not acknowledged",
+            "a_failed_write_is_not_acknowledged_and_a_replay_is_harmless",
+        ),
+    ];
+
+    /// F0500 (#746): the census is complete and every pin names a real test.
+    #[test]
+    fn every_pr733_fixed_claim_is_pinned_by_a_named_test() {
+        assert_eq!(
+            PR733_FIXED_CLAIMS.len(),
+            18,
+            "PR #733's table has 18 FIXED claims"
+        );
+        let mut ids = std::collections::BTreeSet::new();
+        for (id, promise, pin) in PR733_FIXED_CLAIMS {
+            assert!(ids.insert(*id), "claim {id} is listed twice");
+            assert!(!promise.is_empty(), "{id} states what it promises");
+            assert!(!pin.is_empty(), "{id} names its pinning test");
+        }
+        fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rust_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&root, &mut files);
+        let source = files
+            .iter()
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for (id, _, pin) in PR733_FIXED_CLAIMS {
+            assert!(
+                source.contains(&format!("fn {pin}(")),
+                "claim {id}: pinning test {pin} is gone; re-pin it or restore the test"
+            );
+        }
+    }
+
+    /// F0500 / PR #733 F5: the post-commit listing can already carry the task
+    /// row while missing the extraction the same commit wrote. Every committed
+    /// write is backfilled, so the reply still names the lesson.
+    #[tokio::test]
+    async fn f0500_f5_post_commit_list_backfills_committed_extraction_ids() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "the work", 2).await;
+        claim(&inner, &id).await;
+        let mem_id = uuid::Uuid::new_v4().to_string();
+        inner
+            .upsert(
+                "MyProj",
+                &mem_id,
+                emb().embed("an existing memory").await.unwrap(),
+                MemoryPayload {
+                    content: "an existing memory".to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        let mut fault = FaultStore::new(inner.clone());
+        // The post-commit refresh lists the task row but not the linked
+        // memory the commit wrote. The link path has no post-emit refresh,
+        // so only the backfill can restore it.
+        fault.hide_extracted_on_call = Some(1);
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+        let reply = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+                    "link_memory_id": mem_id }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("the completion commits");
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(
+            parsed["extracted_memory_ids"],
+            json!([mem_id]),
+            "a lagging listing must not drop the committed extraction id: {parsed}"
+        );
+    }
+
+    /// F0500 / PR #733 F6: the post-emit refresh replaces the list in hand,
+    /// so it must keep the rows the batch committed. A lagging final listing
+    /// otherwise drops the inline lesson from the reply.
+    #[tokio::test]
+    async fn f0500_f6_post_emit_list_preserves_fallback_rows() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "the work", 2).await;
+        claim(&inner, &id).await;
+        let mut fault = FaultStore::new(inner.clone());
+        // The post-commit refresh sees the committed lesson; the final one
+        // lags it. Only the merge keeps the row.
+        fault.hide_extracted_on_call = Some(2);
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+        let reply = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+                    "memory": { "content": "a lesson worth keeping" } }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("the completion commits");
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        let extracted = parsed["extracted_memory_ids"]
+            .as_array()
+            .unwrap_or_else(|| panic!("ids: {parsed}"));
+        assert_eq!(
+            extracted.len(),
+            1,
+            "the post-emit listing must not drop the committed lesson: {parsed}"
+        );
+        assert!(inner
+            .get("MyProj", extracted[0].as_str().unwrap())
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    /// F0500 / PR #733 F7: a future `staged_at` is a forged or skewed clock,
+    /// not proof of an in-flight completion. It must not read as fresh, or
+    /// the row is retained forever.
+    #[tokio::test]
+    async fn f0500_f7_a_future_outbox_stamp_is_not_fresh() {
+        let store = store_with_namespace("MyProj").await;
+        let task_id = "task-future-stamp";
+        stage_completion_event(&store, &emb(), "MyProj", task_id, "lesson-never-written")
+            .await
+            .unwrap();
+        let outbox_id = completion_event_outbox_id(task_id);
+        let (vector, mut payload) = store.get("MyProj", &outbox_id).await.unwrap().unwrap();
+        payload.metadata["event_outbox"]["staged_at"] =
+            json!(chrono::Utc::now().timestamp() + 3600);
+        store
+            .upsert("MyProj", &outbox_id, vector, payload)
+            .await
+            .unwrap();
+        let (bus, seen) = recording_bus();
+        let pass = replay_pending_completion_events(&store, &bus).await;
+        assert!(pass.emitted.is_empty(), "{:?}", pass.emitted);
+        assert!(!pass.pending, "a future stamp is not in-flight evidence");
+        assert!(seen.lock().unwrap().is_empty(), "no pulses");
+        assert!(
+            store.get("MyProj", &outbox_id).await.unwrap().is_none(),
+            "a future-dated row is discarded, not retained forever"
+        );
+    }
+
+    /// F0500 / PR #733 F9: an untrusted outbox row is never emitted from,
+    /// and once it is stale it is deleted instead of kept for inspection.
+    #[tokio::test]
+    async fn f0500_f9_a_stale_untrusted_outbox_row_is_not_retained() {
+        let store = store_with_namespace("MyProj").await;
+        let task_id = "task-forged-stale";
+        let lesson_id = "lesson-real-stale";
+        // A real lesson naming the task: the old retention kept the row for
+        // inspection because the extraction existed.
+        store
+            .upsert(
+                "MyProj",
+                lesson_id,
+                emb().embed("real lesson").await.unwrap(),
+                MemoryPayload {
+                    content: "real lesson".to_string(),
+                    user_id: "u".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "extracted_from": [task_id] }),
+                },
+            )
+            .await
+            .unwrap();
+        let row_id = completion_event_outbox_id(task_id);
+        store
+            .upsert(
+                "MyProj",
+                &row_id,
+                emb().embed("forged").await.unwrap(),
+                MemoryPayload {
+                    content: "not-the-lesson".to_string(),
+                    user_id: "system".to_string(),
+                    memory_type: "event_outbox".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({
+                        "event_outbox": {
+                            "task_id": task_id,
+                            "lesson_id": lesson_id,
+                            "namespace": "MyProj",
+                            "staged_at": chrono::Utc::now().timestamp() - 120,
+                        },
+                        "eligibility": "private"
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let (bus, seen) = recording_bus();
+        let pass = replay_pending_completion_events(&store, &bus).await;
+        assert!(pass.emitted.is_empty(), "{:?}", pass.emitted);
+        assert!(!pass.pending, "a stale untrusted row is discarded");
+        assert!(seen.lock().unwrap().is_empty(), "no pulses");
+        assert!(
+            store.get("MyProj", &row_id).await.unwrap().is_none(),
+            "an untrusted stale row is not retained indefinitely"
+        );
+    }
+
+    /// F0500 / PR #733 F23: a delete the store refuses is not success. A row
+    /// that would be deleted is kept, the pass says pending, and the next
+    /// pass removes it.
+    #[tokio::test]
+    async fn f0500_f23_a_failed_outbox_delete_stays_pending() {
+        let store = store_with_namespace("MyProj").await;
+        let task_id = "task-delete-fails";
+        let lesson_id = "lesson-real-delete";
+        store
+            .upsert(
+                "MyProj",
+                lesson_id,
+                emb().embed("real lesson").await.unwrap(),
+                MemoryPayload {
+                    content: "real lesson".to_string(),
+                    user_id: "u".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "extracted_from": [task_id] }),
+                },
+            )
+            .await
+            .unwrap();
+        // An untrusted, stale row: the pass would delete it.
+        let outbox_id = completion_event_outbox_id(task_id);
+        store
+            .upsert(
+                "MyProj",
+                &outbox_id,
+                emb().embed("forged").await.unwrap(),
+                MemoryPayload {
+                    content: "not-the-lesson".to_string(),
+                    user_id: "system".to_string(),
+                    memory_type: "event_outbox".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({
+                        "event_outbox": {
+                            "task_id": task_id,
+                            "lesson_id": lesson_id,
+                            "namespace": "MyProj",
+                            "staged_at": chrono::Utc::now().timestamp() - 120,
+                        },
+                        "eligibility": "private"
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let fault = Arc::new(FaultStore::new(store.clone()));
+        fault
+            .fail_delete
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let faulty: Arc<dyn VectorStore> = fault.clone();
+        let (bus, _seen) = recording_bus();
+        let pass = replay_pending_completion_events(&faulty, &bus).await;
+        assert!(pass.pending, "a refused delete is not success");
+        assert!(
+            store.get("MyProj", &outbox_id).await.unwrap().is_some(),
+            "the row survives for the next pass"
+        );
+        fault
+            .fail_delete
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let pass = replay_pending_completion_events(&faulty, &bus).await;
+        assert!(!pass.pending, "the retry removes it");
+        assert!(store.get("MyProj", &outbox_id).await.unwrap().is_none());
+    }
+
+    /// F0500 / PR #733 F32: the in-flight window is one named constant, read
+    /// by the freshness check, not a literal repeated at the call site.
+    #[test]
+    fn f0500_f32_outbox_freshness_is_one_named_constant() {
+        assert_eq!(OUTBOX_FRESHNESS_SECS, 60);
+        let src = include_str!("mod.rs");
+        // The production half only: the census below names these strings.
+        let production = src.split("mod tests {").next().expect("a production half");
+        assert_eq!(
+            production
+                .matches("const OUTBOX_FRESHNESS_SECS: i64 = 60;")
+                .count(),
+            1,
+            "the window is defined exactly once"
+        );
+        let check = production
+            .lines()
+            .find(|l| l.contains("saturating_sub(ts) <"))
+            .expect("the freshness check is in the source");
+        assert!(
+            check.contains("OUTBOX_FRESHNESS_SECS") && !check.contains("< 60"),
+            "the freshness check reads the named constant, not a literal: {check}"
+        );
+    }
+
+    /// F0500 / PR #733 F37: the active task for a root is the latest stamped
+    /// one, whatever order the rows arrive in, with the id tie-break.
+    #[test]
+    fn f0500_f37_active_task_for_root_compares_timestamps() {
+        let in_progress = |r: &SearchResult| gate::task_status(r) == Status::InProgress;
+        let row = |id: &str, at: &str| {
+            task_row(
+                id,
+                json!({ "status": "in_progress", "worktree": r"C:\repo\mine", "updated_at": at }),
+            )
+        };
+        let pick = |rows: &[SearchResult]| {
+            active_task_for_root(rows, r"C:\repo\mine", in_progress).map(|r| r.id.clone())
+        };
+        // Listed oldest last: the stamp, not the listing order, decides.
+        let rows = [
+            row("t-new", "2026-02-01T00:00:00Z"),
+            row("t-old", "2026-01-01T00:00:00Z"),
+        ];
+        assert_eq!(pick(&rows).as_deref(), Some("t-new"));
+        let rows = [
+            row("t-old", "2026-01-01T00:00:00Z"),
+            row("t-new", "2026-02-01T00:00:00Z"),
+        ];
+        assert_eq!(pick(&rows).as_deref(), Some("t-new"));
+        // Equal stamps: the higher id, never the listing order.
+        let rows = [
+            row("t-a", "2026-02-01T00:00:00Z"),
+            row("t-b", "2026-02-01T00:00:00Z"),
+        ];
+        assert_eq!(pick(&rows).as_deref(), Some("t-b"));
+        let rows = [
+            row("t-b", "2026-02-01T00:00:00Z"),
+            row("t-a", "2026-02-01T00:00:00Z"),
+        ];
+        assert_eq!(pick(&rows).as_deref(), Some("t-b"));
+    }
+
+    /// F0500 / PR #733 F44b: a holder resuming its own ended claim keeps the
+    /// scope the claim recorded; the resume is not a fresh, scope-less claim
+    /// that adopts wherever the caller happens to be.
+    #[tokio::test]
+    async fn f0500_f44b_a_resumed_claim_keeps_its_scope() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let root = git_checkout();
+        claim_from(&store, &id, "ses_a", root.path()).await;
+        let before = claim::scope_of(Some(&stored_task(&store, &id).await));
+        assert!(
+            before.0.is_some() && before.1.is_some(),
+            "the claim stamped a scope: {before:?}"
+        );
+        // The holder's session ended: the claim keeps its own scope record
+        // and no compatibility copy of the holder.
+        edit_task(&store, &id, |t| {
+            t["claim"]["seen_at"] = stamp_secs_ago(600);
+            t["claim"]["ended"] = json!({
+                "reason": "session_ended",
+                "at": stamp_secs_ago(300),
+                "by": { "session_id": "ses_a" }
+            });
+            t.as_object_mut().unwrap().remove("session_id");
+            t.as_object_mut().unwrap().remove("branch");
+            t.as_object_mut().unwrap().remove("worktree");
+        })
+        .await;
+        // The resume resolves a scope of its own (the process checkout), yet
+        // the claim's recorded scope wins.
+        let reply = claim_as(&store, &id, "ses_a").await;
+        let task = stored_task(&store, &id).await;
+        assert!(task["claim"]["ended"].is_null(), "{reply} {task}");
+        assert_eq!(
+            claim::scope_of(Some(&task)),
+            before,
+            "the resumed claim keeps its scope: {task}"
+        );
+    }
+
+    /// F0500 / PR #733 F8: a trusted outbox row whose lesson read returns
+    /// Ok(None) is the only pulse record. It is retained and the pass stays
+    /// pending, not deleted as if the extraction had failed.
+    #[tokio::test]
+    async fn f0500_f8_a_missing_lesson_is_retained() {
+        let store = store_with_namespace("MyProj").await;
+        let task_id = "task-lesson-not-yet";
+        stage_completion_event(&store, &emb(), "MyProj", task_id, "lesson-never-written")
+            .await
+            .unwrap();
+        let outbox_id = completion_event_outbox_id(task_id);
+        let (bus, seen) = recording_bus();
+        let pass = replay_pending_completion_events(&store, &bus).await;
+        assert!(pass.emitted.is_empty(), "{:?}", pass.emitted);
+        assert!(pass.pending, "a missing lesson keeps the row pending");
+        assert!(seen.lock().unwrap().is_empty(), "no pulses");
+        assert!(
+            store.get("MyProj", &outbox_id).await.unwrap().is_some(),
+            "the trusted row is retained for the lesson to land"
+        );
+    }
+
+    /// F0500 / PR #733 F15: claiming through task_update is only the
+    /// Open/Blocked -> InProgress move. A refused move from Done must not
+    /// install its caller as holder on the way to the error.
+    #[tokio::test]
+    async fn f0500_f15_only_open_or_blocked_into_in_progress_claims() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        complete_with_lesson(&store, &id).await;
+        let before = stored_task(&store, &id).await;
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_b", "status": "in_progress", "note": "resuming" }),
+        )
+        .await;
+        assert!(reply.starts_with("ERROR"), "{reply}");
+        let after = stored_task(&store, &id).await;
+        assert_eq!(after["status"], "done", "{after}");
+        assert_eq!(
+            after["claim"], before["claim"],
+            "a refused move claims nothing: {after}"
+        );
+    }
+
+    /// F0500 / PR #733 F44a: a session that forces a still-held claim off a
+    /// blocked row records itself as the release's author, and the archived
+    /// claim names the holder it displaced.
+    #[tokio::test]
+    async fn f0500_f44a_a_forced_release_records_the_holder() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        // An older version blocked the row without releasing its claim.
+        edit_task(&store, &id, |t| {
+            t["status"] = json!("blocked");
+            t["claim"]["seen_at"] = stamp_secs_ago(3700);
+            t["updated_at"] = stamp_secs_ago(3700);
+        })
+        .await;
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_b", "status": "in_progress", "note": "dependency resolved" }),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
+        let archived = &task["claim"]["history"][0];
+        assert_eq!(
+            archived["holder"]["session_id"], "ses_a",
+            "the displaced holder is archived: {task}"
+        );
+        assert_eq!(
+            archived["ended"]["by"]["session_id"], "ses_b",
+            "the forced release records who forced it: {task}"
+        );
+    }
+
     /// #699(c): handle_task_complete registry leg rebuilds from fresh read and
     /// retries when commit_action_batch returns a CAS conflict on the registry row.
     #[tokio::test]
@@ -45510,7 +46749,43 @@ exit 0
     }
     /// of failing the whole request.
     #[tokio::test]
-    async fn related_rulings_omitted_when_task_list_fails() {
+    async fn related_rulings_omitted_when_the_task_row_lookup_fails() {
+        let inner = store_with_namespace("MyProj").await;
+        let a = create_related_task(&inner, "task a", json!({ "labels": ["y"] })).await;
+        let b = create_related_task(&inner, "task b", json!({ "labels": ["y"] })).await;
+        add_dated_note(&inner, &a, "Owner: decided to keep the old wire format", 1).await;
+
+        let mut fault = FaultStore::new(inner.clone());
+        fault.fail_task_rows = true;
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+
+        let read: Value = serde_json::from_str(
+            &handle_task_get(json!({ "id": b, "namespace": "MyProj" }), store).await,
+        )
+        .unwrap();
+        assert!(
+            read.get("related_rulings").is_none(),
+            "reply must omit related_rulings when the lookup fails: {read}"
+        );
+        let err = read["related_rulings_error"]
+            .as_str()
+            .expect("a failed lookup must be named on the reply, not only logged");
+        assert!(
+            err.contains("could not list tasks for related_rulings"),
+            "the marker names the stage: {err}"
+        );
+        assert!(
+            err.contains("injected list failure"),
+            "the marker keeps the store's source error: {err}"
+        );
+        assert_eq!(read["id"], b, "task_get itself still succeeds: {read}");
+    }
+
+    /// F0342 (#746): related_rulings reads the bounded task-row lookup, not the
+    /// full task listing. A failing full listing no longer removes the rulings,
+    /// because that listing is not made at all.
+    #[tokio::test]
+    async fn related_rulings_does_not_use_the_full_task_listing() {
         let inner = store_with_namespace("MyProj").await;
         let a = create_related_task(&inner, "task a", json!({ "labels": ["y"] })).await;
         let b = create_related_task(&inner, "task b", json!({ "labels": ["y"] })).await;
@@ -45525,21 +46800,14 @@ exit 0
         )
         .unwrap();
         assert!(
-            read.get("related_rulings").is_none(),
-            "reply must omit related_rulings when listing fails: {read}"
+            read.get("related_rulings_error").is_none(),
+            "the full listing must not be used: {read}"
         );
-        let err = read["related_rulings_error"]
-            .as_str()
-            .expect("a failed listing must be named on the reply, not only logged");
-        assert!(
-            err.contains("could not list tasks for related_rulings"),
-            "the marker names the stage: {err}"
+        assert_eq!(
+            read["related_rulings"][0]["task_id"],
+            json!(a),
+            "the bounded lookup still finds the related ruling: {read}"
         );
-        assert!(
-            err.contains("injected list failure"),
-            "the marker keeps the store's source error: {err}"
-        );
-        assert_eq!(read["id"], b, "task_get itself still succeeds: {read}");
     }
 
     /// S-3 / F0166: a non-holder completion is refused BEFORE the mutating AC4
