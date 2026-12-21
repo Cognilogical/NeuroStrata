@@ -4071,7 +4071,13 @@ impl LegacyTaxonomyMigrationReport {
     fn push_detail(&mut self, detail: String) {
         let flat: String = detail
             .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
+            .map(|c| {
+                if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                    ' '
+                } else {
+                    c
+                }
+            })
             .collect();
         self.details.push(flat);
     }
@@ -14401,9 +14407,9 @@ mod tests {
                 assert_eq!(report.legacy_ids_remaining, None, "{:?}", report.details);
                 assert_eq!(
                     failure_detail_lines(&report),
-                    vec![format!(
-                        "fail: list rows for legacy-id census failed (legacy_ids_remaining unknown): outer-census-list: inner-census-list"
-                    )]
+                    vec![
+                        "fail: list rows for legacy-id census failed (legacy_ids_remaining unknown): outer-census-list: inner-census-list".to_string()
+                    ]
                 );
                 assert_fault_stats(&faults, 1, 1, 1);
                 assert!(store.get(ns, &canon).await.unwrap().is_some());
@@ -14415,5 +14421,12 @@ mod tests {
                 assert_eq!(retired.metadata["superseded_by"], json!(canon));
             }
         }
+    }
+
+    #[test]
+    fn migration_report_flattens_line_and_paragraph_separators() {
+        let mut report = LegacyTaxonomyMigrationReport::default();
+        report.push_detail("a\u{2028}b\u{2029}c\nd".to_string());
+        assert_eq!(report.details, vec!["a b c d"]);
     }
 }
