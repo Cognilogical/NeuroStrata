@@ -4168,17 +4168,16 @@ function wsGoldenMarkHasProvenance(
   if (!HEX64.test(expected)) return false
   return timingSafeEqual(Buffer.from(mac, 'hex'), Buffer.from(expected, 'hex'))
 }
-/** Never let a stale snapshot's never-injected sentinel erase a mark another
+/** Never let a stale snapshot's never-delivered sentinel erase a mark another
  *  writer already delivered: the file's mark is the newer one (F0523/F0586).
  *  A non-empty incoming mark always wins -- it names the current frame. */
 function wsKeepDeliveredMark(
   incoming: string,
-  held: string | undefined
+  held: string | undefined,
+  empty: string = wsEmptyFingerprint()
 ): string {
-  const existing = held ?? wsEmptyFingerprint()
-  return incoming === wsEmptyFingerprint() && existing !== wsEmptyFingerprint()
-    ? existing
-    : incoming
+  const existing = held ?? empty
+  return incoming === empty && existing !== empty ? existing : incoming
 }
 function wsMergeDeliveredMarks(
   next: WorkingSetState,
@@ -4188,21 +4187,34 @@ function wsMergeDeliveredMarks(
     next.golden_injected_fingerprint,
     held.golden_injected_fingerprint
   )
+  // A stale snapshot can carry the same golden mark with no MAC (for example
+  // state written before the MAC existed); the held MAC for that exact mark
+  // is still the provenance, so keep it instead of erasing it.
+  const keepHeldMac =
+    next.golden_injected_mac === '' &&
+    golden === next.golden_injected_fingerprint &&
+    held.golden_injected_fingerprint === golden &&
+    HEX64.test(held.golden_injected_mac)
   return {
     ...next,
     golden_injected_fingerprint: golden,
     // The MAC names one mark: a kept mark keeps the MAC that came with it.
     golden_injected_mac:
-      golden === next.golden_injected_fingerprint
-        ? next.golden_injected_mac
-        : held.golden_injected_mac,
+      golden !== next.golden_injected_fingerprint
+        ? held.golden_injected_mac
+        : keepHeldMac
+          ? held.golden_injected_mac
+          : next.golden_injected_mac,
     last_injected_fingerprint: wsKeepDeliveredMark(
       next.last_injected_fingerprint,
       held.last_injected_fingerprint
     ),
+    // `last_delivered_fingerprint` uses '' as its never-delivered sentinel
+    // (not the 64-zero frame fingerprint).
     last_delivered_fingerprint: wsKeepDeliveredMark(
       next.last_delivered_fingerprint,
-      held.last_delivered_fingerprint
+      held.last_delivered_fingerprint,
+      ''
     )
   }
 }
@@ -8610,8 +8622,14 @@ const FAILED_GIVE_BACKS_MAX_BYTES = 64 * 1024
 /** Hard entry cap per key: a second bound for ids shorter than budget math
  *  assumes, so the queue stays bounded whatever the payload shape. */
 const FAILED_GIVE_BACKS_MAX_ENTRIES = 4096
-/** The most keys either queue keeps: one per live session, oldest evicted. */
+/** The most keys the settled-pending queue keeps: one per live session,
+ *  oldest evicted; the daemon's settle window releases its keys. Failed
+ *  give-backs never evict a key, because a dropped key loses the only
+ *  session association needed to send forget_request for its ids. */
 const FAILED_GIVE_BACKS_MAX_KEYS = 1024
+/** Recovery marker for a failed give-back queue that overflowed its per-key
+ *  bound: the daemon forgets everything it recorded for that session. */
+const FORGET_ALL_MARKER = '*'
 
 function boundedSessionKey(session: TouchSession): string {
   // Bounded deterministic key (F0377/V15): never embed raw session strings.
@@ -8630,19 +8648,32 @@ function giveBackKey(namespace: string, session: TouchSession): string {
 
 /** Adds `requests` to `map`'s list for `key`, once each, newest kept, and
  *  bounds the list by bytes rather than by a small entry count: an outage
- *  that fails 65 give-backs must not lose the oldest one silently (F0382). */
+ *  that fails 65 give-backs must not lose the oldest one silently (F0382).
+ *  `collapseOnOverflow` replaces an overflowing queue with a recovery marker
+ *  instead of dropping ids that may have no other way to be forgotten, and
+ *  `evictKeys: false` keeps every session key. */
 function appendBounded(
   map: Map<string, string[]>,
   key: string,
-  requests: string[]
+  requests: string[],
+  options: { collapseOnOverflow?: string; evictKeys?: boolean } = {}
 ): void {
+  const { collapseOnOverflow, evictKeys = true } = options
   // Merge and dedupe before the cap: a retried request moves to its newest
   // position instead of appearing twice or aging in place.
-  const kept = [...(map.get(key) ?? [])]
-  for (const request of requests) {
-    const at = kept.indexOf(request)
-    if (at >= 0) kept.splice(at, 1)
-    kept.push(request)
+  let kept = [...(map.get(key) ?? [])]
+  if (
+    collapseOnOverflow !== undefined &&
+    (kept.includes(collapseOnOverflow) || requests.includes(collapseOnOverflow))
+  ) {
+    // A queued wildcard already covers every request that failed after it.
+    kept = [collapseOnOverflow]
+  } else {
+    for (const request of requests) {
+      const at = kept.indexOf(request)
+      if (at >= 0) kept.splice(at, 1)
+      kept.push(request)
+    }
   }
   let bytes = kept.reduce((n, request) => n + request.length + 1, 0)
   let drop = 0
@@ -8654,18 +8685,30 @@ function appendBounded(
     bytes -= kept[drop].length + 1
     drop += 1
   }
-  if (drop > 0)
-    warnSessionFile(
-      `giveBackOverflow:${key}`,
-      `give-back queue for one session exceeded ${FAILED_GIVE_BACKS_MAX_BYTES} bytes; ${drop} oldest request(s) were dropped. The daemon's settle window releases their keys.`
-    )
+  if (drop > 0) {
+    if (collapseOnOverflow !== undefined) {
+      kept = [collapseOnOverflow]
+      warnSessionFile(
+        `giveBackOverflow:${key}`,
+        `give-back queue for one session exceeded ${FAILED_GIVE_BACKS_MAX_BYTES} bytes; queued a wildcard forget so the next touch forgets all memories delivered to this session.`
+      )
+    } else {
+      kept = kept.slice(drop)
+      warnSessionFile(
+        `giveBackOverflow:${key}`,
+        `give-back queue for one session exceeded ${FAILED_GIVE_BACKS_MAX_BYTES} bytes; ${drop} oldest request(s) were dropped. The daemon's settle window releases their keys.`
+      )
+    }
+  }
   // Move a re-used key to the newest position so key eviction is LRU.
   map.delete(key)
-  map.set(key, kept.slice(drop))
-  while (map.size > FAILED_GIVE_BACKS_MAX_KEYS) {
-    const oldest = map.keys().next().value
-    if (oldest === undefined) break
-    map.delete(oldest)
+  map.set(key, kept)
+  if (evictKeys) {
+    while (map.size > FAILED_GIVE_BACKS_MAX_KEYS) {
+      const oldest = map.keys().next().value
+      if (oldest === undefined) break
+      map.delete(oldest)
+    }
   }
 }
 
@@ -8677,7 +8720,8 @@ export const __giveBackTest = {
   failed: (): Map<string, string[]> => failedGiveBacks,
   maxBytes: FAILED_GIVE_BACKS_MAX_BYTES,
   maxEntries: FAILED_GIVE_BACKS_MAX_ENTRIES,
-  maxKeys: FAILED_GIVE_BACKS_MAX_KEYS
+  maxKeys: FAILED_GIVE_BACKS_MAX_KEYS,
+  forgetAllMarker: FORGET_ALL_MARKER
 }
 
 /** Gives `requests` back; on failure they are kept for the next call. */
@@ -8696,7 +8740,10 @@ async function giveBackRequests(
       forget_request: requests
     })
   } catch {
-    appendBounded(failedGiveBacks, giveBackKey(namespace, session), requests)
+    appendBounded(failedGiveBacks, giveBackKey(namespace, session), requests, {
+      collapseOnOverflow: FORGET_ALL_MARKER,
+      evictKeys: false
+    })
   }
 }
 
@@ -8729,6 +8776,9 @@ interface BeforeHandledTouch {
   session?: string
   /** Context epoch the lookup ran in: a reset makes the pair stale. */
   epoch: number
+  /** Groups every memory of one before-handler lookup so one after event
+   *  consumes the whole lookup, never leaving a stale entry behind. */
+  lookupId: number
 }
 
 /**
@@ -8746,6 +8796,7 @@ interface BeforeHandledTouch {
  * delivery-key ledger; this only avoids repeating the lookup.
  */
 const beforeHandledTouches = new Map<string, BeforeHandledTouch>()
+let beforeHandledLookupSeq = 0
 
 /** How long a before-handler record may suppress one after-handler lookup. */
 const TOUCH_PAIR_TTL_MS = 60_000
@@ -8769,6 +8820,7 @@ function recordBeforeHandled(
   epoch = 0
 ): void {
   const now = Date.now()
+  const lookupId = ++beforeHandledLookupSeq
   for (const [key, entry] of beforeHandledTouches) {
     if (now - entry.at > TOUCH_PAIR_TTL_MS) beforeHandledTouches.delete(key)
   }
@@ -8783,7 +8835,13 @@ function recordBeforeHandled(
     )
     // Re-record at the newest position so the bound evicts the stalest.
     beforeHandledTouches.delete(key)
-    beforeHandledTouches.set(key, { at: now, path: entry.path, session, epoch })
+    beforeHandledTouches.set(key, {
+      at: now,
+      path: entry.path,
+      session,
+      epoch,
+      lookupId
+    })
   }
   while (beforeHandledTouches.size > TOUCH_PAIR_MAX_ENTRIES) {
     const oldest = beforeHandledTouches.keys().next().value
@@ -8820,7 +8878,15 @@ function consumeBeforeHandled(
     matched = key
   }
   if (matched === undefined) return false
-  beforeHandledTouches.delete(matched)
+  // One before-handler lookup with several memories is one pair: consume
+  // every entry that lookup recorded for this path, leaving records from
+  // separate lookups alone.
+  const matchedLookup = beforeHandledTouches.get(matched)?.lookupId
+  for (const [key, entry] of beforeHandledTouches) {
+    if (entry.lookupId === matchedLookup && entry.path === path) {
+      beforeHandledTouches.delete(key)
+    }
+  }
   return true
 }
 

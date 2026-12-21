@@ -506,6 +506,14 @@ function mockLedgerReply(ledger, args, bodyFor) {
   const staleEpoch =
     args.known_epoch !== undefined && args.known_epoch !== st.epoch
   for (const r of [args.forget_request ?? []].flat()) {
+    if (r === '*') {
+      // Wildcard recovery: forget everything recorded for the session.
+      st.delivered.clear()
+      st.pending.clear()
+      st.recorded.clear()
+      st.givenUp.clear()
+      continue
+    }
     const keys = st.recorded.get(r)
     if (keys) for (const k of keys) st.delivered.delete(k)
     else st.givenUp.add(r)
@@ -3287,6 +3295,41 @@ describe('file touch through context_plan', () => {
       })
       assert.equal(calls.at(-1).forget_request, undefined)
     } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('sends a wildcard give-back after a failed give-back queue overflow', async () => {
+    const ledger = new Map()
+    const session = { session_id: 's-overflow' }
+    const key = __giveBackTest.giveBackKey('pref-ns', session)
+    __giveBackTest.failed().set(key, [__giveBackTest.forgetAllMarker])
+    const { server, counters } = await touchDaemon({ ledger })
+    try {
+      const [recall] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/overflow.ts'],
+        { sessionId: session.session_id }
+      )
+      assert.deepEqual(
+        counters.contextPlanArgs[0].forget_request,
+        ['*'],
+        'the wildcard recovery marker is sent with the next touch'
+      )
+      assert.equal(recall.snippets.length, 1)
+      assert.equal(
+        __giveBackTest.failed().has(key),
+        false,
+        'the accepted wildcard clears the failed give-back queue'
+      )
+      assert.equal(
+        ledger.get(session.session_id).delivered.size,
+        1,
+        'the daemon forgot the old delivery and recorded this one'
+      )
+    } finally {
+      __giveBackTest.failed().delete(key)
       server.close()
       resetModuleState()
     }
@@ -13686,6 +13729,56 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     }
   })
 
+  it('a stale whole-state persist keeps the delivered fingerprint and held MAC (F0523/F0586)', async () => {
+    const root = canonicalTempDir('ns-core-ws-mark-delivered-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      const stale = await loadWorkingSet(scope)
+      await persistInjectionMarks(
+        scope,
+        'a'.repeat(64),
+        'b'.repeat(64),
+        stale,
+        'd'.repeat(64)
+      )
+      const held = await loadWorkingSet(scope)
+      const heldMac = held.golden_injected_mac
+      assert.match(heldMac, /^[0-9a-f]{64}$/)
+      // A stale snapshot has '' as its never-delivered sentinel: the held
+      // delivered fingerprint must survive the whole-state merge.
+      await persistWorkingSet(scope, stale)
+      let saved = await loadWorkingSet(scope)
+      assert.equal(saved.golden_injected_fingerprint, 'a'.repeat(64))
+      assert.equal(saved.last_injected_fingerprint, 'b'.repeat(64))
+      assert.equal(saved.last_delivered_fingerprint, 'd'.repeat(64))
+      assert.equal(
+        saved.golden_injected_mac,
+        heldMac,
+        'the valid held MAC survives the stale merge'
+      )
+      // A stale snapshot with the same golden mark but no MAC must not erase
+      // the held mark's provenance.
+      const sameGoldenNoMac = {
+        ...stale,
+        golden_injected_fingerprint: 'a'.repeat(64),
+        golden_injected_mac: '',
+        last_delivered_fingerprint: 'd'.repeat(64)
+      }
+      await persistWorkingSet(scope, sameGoldenNoMac)
+      saved = await loadWorkingSet(scope)
+      assert.equal(saved.golden_injected_fingerprint, 'a'.repeat(64))
+      assert.equal(
+        saved.golden_injected_mac,
+        heldMac,
+        'the held MAC is kept for the same golden mark'
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
   it('reports lock/state failure (not validation) when persistInjectionMarks cannot run', async () => {
     const root = canonicalTempDir('ns-core-ws-mark-lock-fail-')
     try {
@@ -16522,11 +16615,14 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       )
       const first = JSON.parse(readFileSync(path, 'utf8')).working_set
       assert.match(first.golden_injected_mac, /^[0-9a-f]{64}$/)
-      assert.equal(
-        statSync(mod.__workingSetTest.injectionKeyPath(root)).mode & 0o777,
-        0o600,
-        'the mark key is not readable by other users'
-      )
+      if (process.platform !== 'win32') {
+        // POSIX file modes are not reported on Windows (stat returns 0666).
+        assert.equal(
+          statSync(mod.__workingSetTest.injectionKeyPath(root)).mode & 0o777,
+          0o600,
+          'the mark key is not readable by other users'
+        )
+      }
       // A local writer can copy the HEX64 mark; it cannot produce the MAC.
       const parent = JSON.parse(readFileSync(path, 'utf8'))
       parent.working_set.golden_injected_mac = 'b'.repeat(64)
@@ -18780,6 +18876,50 @@ describe('bounded give-back bookkeeping (F0377/F0382)', () => {
     assert.equal(bounded.at(-1), huge.at(-1), 'the newest survives the bound')
   })
 
+  it('collapses an overflowing give-back queue to a wildcard, never evicting a session key', () => {
+    const map = new Map()
+    const huge = Array.from({ length: 5000 }, (_, i) => `${'x'.repeat(60)}${i}`)
+    __giveBackTest.appendBounded(map, 'k', huge, {
+      collapseOnOverflow: __giveBackTest.forgetAllMarker,
+      evictKeys: false
+    })
+    assert.deepEqual(
+      map.get('k'),
+      ['*'],
+      'an overflowing queue keeps a recovery wildcard instead of dropping ids silently'
+    )
+    // A queued wildcard already covers every later failed give-back.
+    __giveBackTest.appendBounded(map, 'k', ['late-request'], {
+      collapseOnOverflow: __giveBackTest.forgetAllMarker,
+      evictKeys: false
+    })
+    assert.deepEqual(map.get('k'), ['*'])
+    // Queuing a wildcard with older ids collapses them too.
+    __giveBackTest.appendBounded(map, 'k2', ['old-request'], {
+      collapseOnOverflow: __giveBackTest.forgetAllMarker,
+      evictKeys: false
+    })
+    __giveBackTest.appendBounded(map, 'k2', ['*', 'older'], {
+      collapseOnOverflow: __giveBackTest.forgetAllMarker,
+      evictKeys: false
+    })
+    assert.deepEqual(map.get('k2'), ['*'])
+    // More session keys than the settled queue's cap all survive.
+    const keys = new Map()
+    for (let i = 0; i <= __giveBackTest.maxKeys; i++) {
+      __giveBackTest.appendBounded(keys, `k-${i}`, [`r-${i}`], {
+        collapseOnOverflow: __giveBackTest.forgetAllMarker,
+        evictKeys: false
+      })
+    }
+    assert.equal(keys.size, __giveBackTest.maxKeys + 1)
+    assert.deepEqual(
+      keys.get('k-0'),
+      ['r-0'],
+      'the oldest failed give-back is not evicted by session-key count'
+    )
+  })
+
   it('keys a file-touch pair by memory id and revision, with a ttl', () => {
     const key = __fileTouchDedupTest.key('ns', 'mem-a', 'rev1')
     assert.equal(
@@ -18829,6 +18969,38 @@ describe('bounded give-back bookkeeping (F0377/F0382)', () => {
       true,
       'the revised memory still pairs'
     )
+    d.reset()
+  })
+
+  it('one before-handler lookup with several memories is consumed as one pair', () => {
+    const d = __fileTouchDedupTest
+    d.reset()
+    const P = '/repo/src/multi.ts'
+    const Q = '/repo/src/other.ts'
+    d.record(
+      'ns',
+      [
+        { memoryKey: 'm1:r1', path: P },
+        { memoryKey: 'm2:r1', path: P },
+        { memoryKey: 'm3:r1', path: Q }
+      ],
+      's1',
+      0
+    )
+    assert.equal(d.size(), 3)
+    assert.equal(d.consume('ns', P, 's1', 0), true)
+    assert.equal(
+      d.size(),
+      1,
+      'both memories of the lookup for P are consumed together'
+    )
+    assert.equal(
+      d.consume('ns', P, 's1', 0),
+      false,
+      'no leftover entry pairs a second after event for the same call'
+    )
+    assert.equal(d.consume('ns', Q, 's1', 0), true)
+    assert.equal(d.size(), 0)
     d.reset()
   })
 })

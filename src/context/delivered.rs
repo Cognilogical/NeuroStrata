@@ -821,6 +821,17 @@ impl DeliveredLedger {
         true
     }
 
+    /// Forget everything recorded for this scope in its current epoch (the
+    /// `forget_request: "*"` recovery path when a caller lost a request id):
+    /// the next touch sends its memories again. Keeps the epoch and lifecycle
+    /// state.
+    pub fn forget_all(&self, scope: &SessionScope) {
+        if let Some(state) = self.lock().scopes.get_mut(scope) {
+            state.delivered.clear();
+            state.requests.clear();
+        }
+    }
+
     /// The caller gave up waiting for `request`, or the agent never got its
     /// reply (the guard denied the call): forget what it recorded, or, when
     /// it has not finished yet, make it record nothing.
@@ -1962,6 +1973,25 @@ mod tests {
         assert!(
             !l.is_delivered(&s, "q#1"),
             "a key held only by a dropped pending request is released"
+        );
+    }
+
+    /// `forget_all` (the plugin's wildcard recovery give-back) clears the
+    /// delivered set and request bookkeeping but keeps the epoch.
+    #[test]
+    fn forget_all_clears_delivered_and_requests_but_keeps_epoch() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+        l.record(&s, Some(e), Some("r1"), false, &keys("m#a"));
+        l.record(&s, Some(e), Some("p1"), true, &keys("p#b"));
+        assert!(l.suppresses_delivery(&s, "m#a"));
+        l.forget_all(&s);
+        assert_eq!(l.epoch(&s), e);
+        assert!(!l.suppresses_delivery(&s, "m#a"));
+        l.settle(&s, "p1");
+        assert!(
+            !l.is_delivered(&s, "p#b"),
+            "a forgotten pending request records nothing when settled"
         );
     }
 }

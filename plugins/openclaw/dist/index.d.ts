@@ -972,8 +972,14 @@ declare function boundedSessionKey(session: TouchSession): string;
 declare function giveBackKey(namespace: string, session: TouchSession): string;
 /** Adds `requests` to `map`'s list for `key`, once each, newest kept, and
  *  bounds the list by bytes rather than by a small entry count: an outage
- *  that fails 65 give-backs must not lose the oldest one silently (F0382). */
-declare function appendBounded(map: Map<string, string[]>, key: string, requests: string[]): void;
+ *  that fails 65 give-backs must not lose the oldest one silently (F0382).
+ *  `collapseOnOverflow` replaces an overflowing queue with a recovery marker
+ *  instead of dropping ids that may have no other way to be forgotten, and
+ *  `evictKeys: false` keeps every session key. */
+declare function appendBounded(map: Map<string, string[]>, key: string, requests: string[], options?: {
+    collapseOnOverflow?: string;
+    evictKeys?: boolean;
+}): void;
 /** Test handle for the bounded give-back bookkeeping (F0377/F0382). */
 export declare const __giveBackTest: {
     sessionKey: typeof boundedSessionKey;
@@ -983,6 +989,7 @@ export declare const __giveBackTest: {
     maxBytes: number;
     maxEntries: number;
     maxKeys: number;
+    forgetAllMarker: string;
 };
 /** Key of one remembered memory: namespace, id and content revision. */
 declare function beforeHandledKey(namespace: string, memoryId: string, revision?: string): string;

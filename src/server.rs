@@ -1483,14 +1483,15 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "session_tokens_used": { "type": "integer", "description": "Tokens already used in the current session budget (alias accepted with session_used)." },
                                 "deny_egress": { "type": "boolean", "description": "When true, restrict planning to local-only context (no external egress)." },
                                 "format": { "type": "string", "enum": ["json", "text"], "description": "Output format." },
-                                "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed). Only trigger, namespace, files, max_bytes, project_root, session_id, agent_id, request_id, forget_request, pending, settled, and stateless are read." },
-                                "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. Without it the call is stateless." },
+                                "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed) and context_epoch for a session-scoped call. Only trigger, namespace, files, max_bytes, project_root, session_id, agent_id, known_epoch, request_id, forget_request, pending, settled, and stateless are read." },
+                                "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. The reply names the epoch in context_epoch. Without it the call is stateless." },
                                 "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
+                                "known_epoch": { "type": "integer", "description": "file_touch only: the context_epoch the caller last saw for this session. When it differs from the daemon's current epoch (a clear or compaction from another process), nothing is suppressed for this reply so a stale view cannot hide memories; the reply's context_epoch re-derives the caller's value." },
                                 "pending": { "type": "boolean", "description": "file_touch only: the guard may still deny this call (a mutating tool). What it sends keeps no other call from sending the same memories until it is settled, or for 60 seconds. Requires request_id; inert with stateless." },
                                 "stateless": { "type": "boolean", "description": "file_touch only: session_id only credits the lookup; nothing is left out or recorded as delivered." },
                                 "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls the guard allowed; what they sent now counts as delivered." },
                                 "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true unless the call is stateless or is a control-only give-back (settled/forget_request and no files to look up), which the handler enforces because JSON Schema cannot express those exceptions against the other arguments." },
-                                "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch only: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing." }
+                                "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch only: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing. The value \"*\" forgets everything recorded for the session, a recovery path when a caller lost a request_id." }
                             },
                             "required": ["namespace"]
                         }
@@ -3445,6 +3446,17 @@ async fn file_touch_plan(
         }
     };
     let request = text_arg("request_id");
+    let known_epoch = match arguments.get("known_epoch") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_u64() {
+            Some(epoch) => Some(epoch),
+            None => {
+                return refuse(format!(
+                    "known_epoch must be a non-negative integer, got {value}"
+                ));
+            }
+        },
+    };
     // A stateless call names its session only to credit the lookup: the
     // ledger is neither read nor written.
     let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
@@ -3475,7 +3487,11 @@ async fn file_touch_plan(
             .map(str::trim)
             .filter(|r| !r.is_empty())
         {
-            delivered.forget_request(scope, request);
+            if request == "*" {
+                delivered.forget_all(scope);
+            } else {
+                delivered.forget_request(scope, request);
+            }
         }
         // Pending calls the guard allowed: their keys now count.
         match arguments.get("settled") {
@@ -3514,6 +3530,10 @@ async fn file_touch_plan(
                 .to_string(),
         );
     }
+    // A caller whose known_epoch differs may hold a stale view of the
+    // context (a clear or compaction from another process): suppress nothing
+    // for this reply so its stale view cannot hide memories.
+    let epoch_matches = known_epoch.map_or(true, |known| epoch == Some(known));
     let mut paths: Vec<&str> = Vec::new();
     let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
     for path in arguments
@@ -3604,9 +3624,10 @@ async fn file_touch_plan(
                     let mut row = presented_memory_value(hit);
                     let key =
                         delivery_key(&hit.id, row["content"].as_str().unwrap_or(&hit.content));
-                    if scope
-                        .as_ref()
-                        .is_some_and(|scope| delivered.suppresses_delivery(scope, &key))
+                    if epoch_matches
+                        && scope
+                            .as_ref()
+                            .is_some_and(|scope| delivered.suppresses_delivery(scope, &key))
                     {
                         if !already_delivered.contains(&hit.id) {
                             already_delivered.push(hit.id.clone());
@@ -3659,6 +3680,11 @@ async fn file_touch_plan(
             )
             .0;
         }
+    }
+    if let Some(scope) = &scope {
+        // The session's current epoch, so a caller that sent a stale or no
+        // known_epoch re-derives its value from this reply (F0373).
+        reply["context_epoch"] = serde_json::json!(delivered.epoch(scope));
     }
     reply.to_string()
 }
@@ -37050,6 +37076,162 @@ mod context_plan_tests {
         .await;
         assert_eq!(fresh["already_delivered"], json!(["rule:a"]), "{fresh}");
         assert!(touched_ids(&fresh, 0, "memories").is_empty(), "{fresh}");
+    }
+
+    /// The plugin tracks the session's context epoch and sends it as
+    /// `known_epoch`: a caller whose view is stale after another process's
+    /// clear is sent every memory again, and the reply re-derives its epoch
+    /// (F0373). A missing `known_epoch` keeps the pre-handshake behavior.
+    #[tokio::test]
+    async fn file_touch_epoch_handshake_resends_when_caller_epoch_is_stale() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let first = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "known_epoch": 0}),
+        )
+        .await;
+        assert_ids(&first, "memories", &["rule:a"]);
+        assert_eq!(first["context_epoch"], 1, "{first}");
+        let held = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "known_epoch": 1}),
+        )
+        .await;
+        assert!(touched_ids(&held, 0, "memories").is_empty(), "{held}");
+        assert_eq!(held["already_delivered"], json!(["rule:a"]), "{held}");
+        assert_eq!(held["context_epoch"], 1, "{held}");
+
+        // Another process clears the session and receives the rule in the new
+        // epoch; our caller still names the old epoch.
+        ledger.begin_epoch(&touch_scope("s1"), EpochStart::Clear);
+        let fresh = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "known_epoch": 2}),
+        )
+        .await;
+        assert_ids(&fresh, "memories", &["rule:a"]);
+        assert_eq!(fresh["context_epoch"], 2, "{fresh}");
+        let stale = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "known_epoch": 1}),
+        )
+        .await;
+        assert_ids(&stale, "memories", &["rule:a"]);
+        assert_eq!(stale["already_delivered"], json!([]), "{stale}");
+        assert_eq!(stale["context_epoch"], 2, "{stale}");
+        let recovered = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "known_epoch": 2}),
+        )
+        .await;
+        assert!(
+            touched_ids(&recovered, 0, "memories").is_empty(),
+            "{recovered}"
+        );
+        assert_eq!(
+            recovered["already_delivered"],
+            json!(["rule:a"]),
+            "{recovered}"
+        );
+
+        // Absent known_epoch: suppress as before the handshake existed.
+        let absent = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert!(touched_ids(&absent, 0, "memories").is_empty(), "{absent}");
+        // Non-integer known_epoch is refused, never coerced.
+        let refused = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "known_epoch": "2"}),
+        )
+        .await;
+        assert_eq!(refused["ok"], false, "{refused}");
+    }
+
+    /// The wildcard recovery give-back forgets everything the daemon recorded
+    /// for the session (delivered keys and pending requests) while keeping
+    /// its epoch, so the next touch sends the memories again.
+    #[tokio::test]
+    async fn file_touch_wildcard_forget_releases_every_recorded_key() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let first = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "r1"}),
+        )
+        .await;
+        assert_ids(&first, "memories", &["rule:a"]);
+        let key = first["files"][0]["memories"][0]["delivery_key"]
+            .as_str()
+            .expect("key")
+            .to_string();
+        let pending = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s2", "request_id": "p1", "pending": true}),
+        )
+        .await;
+        assert_ids(&pending, "memories", &["rule:a"]);
+        let pending_key = pending["files"][0]["memories"][0]["delivery_key"]
+            .as_str()
+            .expect("key")
+            .to_string();
+
+        let recovered = touch(
+            &store,
+            &ledger,
+            &[],
+            json!({"session_id": "s1", "forget_request": "*"}),
+        )
+        .await;
+        assert_eq!(recovered["files"], json!([]), "{recovered}");
+        assert_eq!(recovered["context_epoch"], 1, "{recovered}");
+        assert!(!ledger.is_delivered(&touch_scope("s1"), &key));
+        let after = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert_ids(&after, "memories", &["rule:a"]);
+
+        touch(
+            &store,
+            &ledger,
+            &[],
+            json!({"session_id": "s2", "forget_request": "*"}),
+        )
+        .await;
+        touch(
+            &store,
+            &ledger,
+            &[],
+            json!({"session_id": "s2", "settled": ["p1"]}),
+        )
+        .await;
+        assert!(
+            !ledger.is_delivered(&touch_scope("s2"), &pending_key),
+            "forget_all cleared the pending request too"
+        );
     }
 
     /// A pending touch without a request id could never be settled or given
