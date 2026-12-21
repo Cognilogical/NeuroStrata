@@ -972,6 +972,293 @@ fn cfg_test_statement_start(tokens: &[Tok], j: usize) -> bool {
     )
 }
 
+fn skip_cfg_test_angle_group(tokens: &[Tok], open: usize, end: usize) -> Result<usize, String> {
+    let unclosed =
+        || format!("unclosed attributed #[cfg(test)] generic argument list at token {open}");
+    let mut depth = 0usize;
+    let mut j = open;
+    while j < end {
+        let text = tokens[j].text.as_str();
+        if tokens[j].kind == TokKind::Punct {
+            match text {
+                "<" => depth += 1,
+                ">" => {
+                    let prev_arrow_or_fat = j > 0
+                        && tokens[j - 1].kind == TokKind::Punct
+                        && (tokens[j - 1].text == "-" || tokens[j - 1].text == "=");
+                    if !prev_arrow_or_fat {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return Ok(j + 1);
+                        }
+                    }
+                }
+                "(" => {
+                    j = matching_delim_end(tokens, j, "(", ")").ok_or_else(unclosed)?;
+                    continue;
+                }
+                "[" => {
+                    j = matching_delim_end(tokens, j, "[", "]").ok_or_else(unclosed)?;
+                    continue;
+                }
+                "{" => {
+                    j = matching_delim_end(tokens, j, "{", "}").ok_or_else(unclosed)?;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        j += 1;
+    }
+    Err(unclosed())
+}
+
+fn skip_cfg_test_operand(tokens: &[Tok], start: usize, end: usize) -> Result<usize, String> {
+    let malformed =
+        || format!("malformed attributed #[cfg(test)] expression operand at token {start}");
+    let unclosed =
+        || format!("unclosed attributed #[cfg(test)] expression operand at token {start}");
+    let mut j = start;
+    while j < end
+        && tokens[j].kind == TokKind::Punct
+        && matches!(tokens[j].text.as_str(), "-" | "!" | "*" | "&" | "+")
+    {
+        j += 1;
+    }
+    if j >= end {
+        return Err(malformed());
+    }
+    if tokens[j].kind == TokKind::Punct && matches!(tokens[j].text.as_str(), "(" | "[" | "{") {
+        let (open, close) = match tokens[j].text.as_str() {
+            "(" => ("(", ")"),
+            "[" => ("[", "]"),
+            _ => ("{", "}"),
+        };
+        j = matching_delim_end(tokens, j, open, close).ok_or_else(unclosed)?;
+    } else if tokens[j].kind == TokKind::Ident || tokens[j].kind == TokKind::Literal {
+        j += 1;
+        loop {
+            if tokens_is(tokens, j, ":") && tokens_is(tokens, j + 1, ":") {
+                if tokens_is(tokens, j + 2, "<") {
+                    j = skip_cfg_test_angle_group(tokens, j + 2, end)?;
+                } else if matches!(tokens.get(j + 2), Some(tok) if tok.kind == TokKind::Ident || tok.kind == TokKind::Literal)
+                {
+                    j += 3;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+    } else {
+        return Err(malformed());
+    }
+    loop {
+        if tokens_is(tokens, j, ".") {
+            j += 1;
+            match tokens.get(j) {
+                Some(tok) if tok.kind == TokKind::Ident || tok.kind == TokKind::Literal => {
+                    j += 1;
+                }
+                _ => return Err(malformed()),
+            }
+            continue;
+        }
+        if tokens_is(tokens, j, "?") {
+            j += 1;
+            continue;
+        }
+        if tokens_is(tokens, j, "(") {
+            j = matching_delim_end(tokens, j, "(", ")").ok_or_else(unclosed)?;
+            continue;
+        }
+        if tokens_is(tokens, j, "[") {
+            j = matching_delim_end(tokens, j, "[", "]").ok_or_else(unclosed)?;
+            continue;
+        }
+        break;
+    }
+    Ok(j)
+}
+
+fn skip_cfg_test_type(tokens: &[Tok], start: usize, end: usize) -> Result<usize, String> {
+    let malformed = || format!("malformed attributed #[cfg(test)] cast type at token {start}");
+    let unclosed = || format!("unclosed attributed #[cfg(test)] cast type at token {start}");
+    let mut j = start;
+    while j < end {
+        if tokens_is(tokens, j, "&") || tokens_is(tokens, j, "*") {
+            j += 1;
+            continue;
+        }
+        if tokens_is(tokens, j, "'") {
+            j += 1;
+            if matches!(tokens.get(j), Some(tok) if tok.kind == TokKind::Ident) {
+                j += 1;
+                continue;
+            }
+            return Err(malformed());
+        }
+        break;
+    }
+    if j >= end {
+        return Err(malformed());
+    }
+    if tokens_is(tokens, j, "(") {
+        j = matching_delim_end(tokens, j, "(", ")").ok_or_else(unclosed)?;
+    } else if tokens_is(tokens, j, "[") {
+        j = matching_delim_end(tokens, j, "[", "]").ok_or_else(unclosed)?;
+    } else if matches!(tokens.get(j), Some(tok) if tok.kind == TokKind::Ident) {
+        j += 1;
+        loop {
+            if tokens_is(tokens, j, ":") && tokens_is(tokens, j + 1, ":") {
+                if tokens_is(tokens, j + 2, "<") {
+                    j = skip_cfg_test_angle_group(tokens, j + 2, end)?;
+                } else if matches!(tokens.get(j + 2), Some(tok) if tok.kind == TokKind::Ident) {
+                    j += 3;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            if tokens_is(tokens, j, "<") {
+                j = skip_cfg_test_angle_group(tokens, j, end)?;
+                continue;
+            }
+            if tokens_is(tokens, j, "(") {
+                j = matching_delim_end(tokens, j, "(", ")").ok_or_else(unclosed)?;
+                continue;
+            }
+            break;
+        }
+    } else {
+        return Err(malformed());
+    }
+    Ok(j)
+}
+
+fn cfg_test_binary_op_len(tokens: &[Tok], j: usize) -> Option<usize> {
+    let tok = tokens.get(j)?;
+    if tok.kind != TokKind::Punct {
+        return None;
+    }
+    let next = tokens.get(j + 1).filter(|next| next.kind == TokKind::Punct);
+    let next_text = next.map(|next| next.text.as_str());
+    match tok.text.as_str() {
+        "=" => match next_text {
+            Some("=") => Some(2),
+            Some(">") => None,
+            _ => Some(1),
+        },
+        "!" => (next_text == Some("=")).then_some(2),
+        "<" => {
+            if matches!(next_text, Some("=") | Some("<")) {
+                Some(2)
+            } else {
+                Some(1)
+            }
+        }
+        ">" => {
+            if matches!(next_text, Some("=") | Some(">")) {
+                Some(2)
+            } else {
+                Some(1)
+            }
+        }
+        "&" => {
+            if matches!(next_text, Some("&") | Some("=")) {
+                Some(2)
+            } else {
+                Some(1)
+            }
+        }
+        "|" => {
+            if matches!(next_text, Some("|") | Some("=")) {
+                Some(2)
+            } else {
+                Some(1)
+            }
+        }
+        "+" | "-" | "*" | "/" | "%" | "^" => {
+            if next_text == Some("=") {
+                Some(2)
+            } else {
+                Some(1)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn consume_cfg_test_block_tail(
+    tokens: &[Tok],
+    start_after_block: usize,
+    end: usize,
+    statement_start: usize,
+) -> Result<usize, String> {
+    let malformed =
+        || format!("malformed attributed #[cfg(test)] expression at token {statement_start}");
+    let unclosed =
+        || format!("unclosed attributed #[cfg(test)] expression at token {statement_start}");
+    let mut j = start_after_block;
+    let mut continued = false;
+    loop {
+        if tokens_is(tokens, j, ".") {
+            j += 1;
+            match tokens.get(j) {
+                Some(tok) if tok.kind == TokKind::Ident || tok.kind == TokKind::Literal => {
+                    j += 1;
+                }
+                _ => return Err(malformed()),
+            }
+            continued = true;
+            continue;
+        }
+        if tokens_is(tokens, j, "?") {
+            j += 1;
+            continued = true;
+            continue;
+        }
+        if tokens_is(tokens, j, "(") {
+            j = matching_delim_end(tokens, j, "(", ")").ok_or_else(unclosed)?;
+            continued = true;
+            continue;
+        }
+        if tokens_is(tokens, j, "[") {
+            j = matching_delim_end(tokens, j, "[", "]").ok_or_else(unclosed)?;
+            continued = true;
+            continue;
+        }
+        if tokens_ident_is(tokens, j, "as") {
+            j = skip_cfg_test_type(tokens, j + 1, end)?;
+            continued = true;
+            continue;
+        }
+        if let Some(op_len) = cfg_test_binary_op_len(tokens, j) {
+            j = skip_cfg_test_operand(tokens, j + op_len, end)?;
+            continued = true;
+            continue;
+        }
+        break;
+    }
+    if continued {
+        if tokens_is(tokens, j, ";") || tokens_is(tokens, j, ",") {
+            return Ok(j + 1);
+        }
+        if tokens_is(tokens, j, "}") || tokens_is(tokens, j, ")") || tokens_is(tokens, j, "]") {
+            return Ok(j);
+        }
+        if j >= end {
+            return Err(unclosed());
+        }
+        return Err(malformed());
+    }
+    if j < end && (tokens_is(tokens, j, ";") || tokens_is(tokens, j, ",")) {
+        return Ok(j + 1);
+    }
+    Ok(j)
+}
+
 fn find_cfg_test_statement_end(
     tokens: &[Tok],
     start: usize,
@@ -983,21 +1270,31 @@ fn find_cfg_test_statement_end(
     let first = tokens[start].text.as_str();
     let is_if = first == "if";
     let control = matches!(first, "if" | "match" | "for" | "while" | "loop");
-    let allow_comma = !matches!(
-        first,
-        "let"
-            | "if"
-            | "match"
-            | "for"
-            | "while"
-            | "loop"
-            | "return"
-            | "break"
-            | "continue"
-            | "move"
-    );
+    let is_declaration = matches!(tokens.get(start), Some(tok) if tok.kind == TokKind::Ident)
+        && tokens_is(tokens, start + 1, ":")
+        && !tokens_is(tokens, start + 2, ":");
+    let block_led = tokens_is(tokens, start, "{");
+    let is_assignment = matches!(tokens.get(start), Some(tok) if tok.kind == TokKind::Ident)
+        && tokens_is(tokens, start + 1, "=")
+        && !tokens_is(tokens, start + 2, "=")
+        && !tokens_is(tokens, start + 2, ">");
+    let allow_comma = !is_assignment
+        && !matches!(
+            first,
+            "let"
+                | "if"
+                | "match"
+                | "for"
+                | "while"
+                | "loop"
+                | "return"
+                | "break"
+                | "continue"
+                | "move"
+        );
     let unclosed = || format!("unclosed attributed #[cfg(test)] statement at token {start}");
     let malformed = || format!("malformed attributed #[cfg(test)] statement at token {start}");
+    let mut angle_depth = 0usize;
     let mut j = start;
     while j < end {
         let text = tokens[j].text.as_str();
@@ -1007,6 +1304,27 @@ fn find_cfg_test_statement_end(
         }
         if text == "[" {
             j = matching_delim_end(tokens, j, "[", "]").ok_or_else(unclosed)?;
+            continue;
+        }
+        if text == "<" {
+            let turbofish =
+                j >= 2 && tokens_is(tokens, j - 1, ":") && tokens_is(tokens, j - 2, ":");
+            if is_declaration || angle_depth > 0 || turbofish {
+                angle_depth += 1;
+            }
+            j += 1;
+            continue;
+        }
+        if text == ">" {
+            if angle_depth > 0 {
+                let prev_arrow_or_fat = j > 0
+                    && tokens[j - 1].kind == TokKind::Punct
+                    && (tokens[j - 1].text == "-" || tokens[j - 1].text == "=");
+                if !prev_arrow_or_fat {
+                    angle_depth -= 1;
+                }
+            }
+            j += 1;
             continue;
         }
         if text == "{" {
@@ -1051,51 +1369,29 @@ fn find_cfg_test_statement_end(
                         }
                     }
                 }
-                loop {
-                    if tokens_is(tokens, j, ".") {
-                        j += 1;
-                        match tokens.get(j) {
-                            Some(tok)
-                                if tok.kind == TokKind::Ident || tok.kind == TokKind::Literal =>
-                            {
-                                j += 1;
-                            }
-                            _ => return Err(malformed()),
-                        }
-                        continue;
-                    }
-                    if tokens_is(tokens, j, "?") {
-                        j += 1;
-                        continue;
-                    }
-                    if tokens_is(tokens, j, "(") {
-                        j = matching_delim_end(tokens, j, "(", ")").ok_or_else(unclosed)?;
-                        continue;
-                    }
-                    if tokens_is(tokens, j, "[") {
-                        j = matching_delim_end(tokens, j, "[", "]").ok_or_else(unclosed)?;
-                        continue;
-                    }
-                    break;
-                }
-                if tokens_is(tokens, j, ";") || tokens_is(tokens, j, ",") {
-                    j += 1;
-                    return Ok(Some(j));
-                }
-                return Ok(Some(j));
+                return consume_cfg_test_block_tail(tokens, j, end, start).map(Some);
+            }
+            if block_led {
+                return consume_cfg_test_block_tail(tokens, j, end, start).map(Some);
             }
             continue;
         }
         if text == "}" || text == ")" || text == "]" {
+            if angle_depth > 0 {
+                return Err(malformed());
+            }
             if allow_comma {
                 return Ok(Some(j));
             }
             return Err(unclosed());
         }
         if text == ";" {
+            if angle_depth > 0 {
+                return Err(malformed());
+            }
             return Ok(Some(j + 1));
         }
-        if allow_comma && text == "," {
+        if allow_comma && angle_depth == 0 && text == "," {
             return Ok(Some(j + 1));
         }
         j += 1;
@@ -1159,11 +1455,6 @@ fn parse_cfg_test_item(
     }
     if j >= tokens.len() {
         return Err("malformed #[cfg(test)] item: unexpected end of input".to_string());
-    }
-    if tokens_is(tokens, j, "{") {
-        let end = matching_delim_end(tokens, j, "{", "}")
-            .ok_or_else(|| "unclosed #[cfg(test)] block item".to_string())?;
-        return Ok(Some((end, Vec::new())));
     }
     let keyword = match tokens.get(j) {
         Some(tok) if tok.kind == TokKind::Ident => tok.text.as_str(),
@@ -1933,6 +2224,152 @@ fn attributed_cfg_test_expression_statements_do_not_supply_recall_guard_evidence
             )
         });
     }
+}
+
+#[test]
+fn attributed_cfg_test_generics_and_block_expressions_do_not_supply_recall_guard_evidence() {
+    let production_without_exact =
+        valid_lane_source().replace("AND m.content = '{}'", "AND m.content = 'other'");
+    let trait_fixture = "fn nearest_by_raw_distance();\nfn find_active_exact_content();\npub struct RawDistanceCandidate;\npub struct ExactContentCandidate;\nstruct Holder {\n    #[cfg(test)]\n    field: HashMap<String, Vec<HashMap<u8, RawDistanceQuery>>>,\n}\n";
+    let error =
+        check_raw_distance_semantic_contract(&[("ladybug.rs", valid_lane_source())], trait_fixture)
+            .expect_err(
+                "a generic field comma must not leave RawDistanceQuery in trait production",
+            );
+    assert!(
+        error.contains("RawDistanceQuery"),
+        "error must say RawDistanceQuery is missing: {error}"
+    );
+    let trait_tokens = lex_rust(trait_fixture).expect("trait generic field fixture lexes");
+    let (trait_code, _) = strip_cfg_test_modules(&trait_tokens).expect("trait fixture strips");
+    let trait_text = trait_code
+        .iter()
+        .map(|tok| tok.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !trait_text.contains("RawDistanceQuery"),
+        "generic field remainder leaked into trait production: {trait_text}"
+    );
+
+    for (label, fixture) in [
+        (
+            "turbofish assignment",
+            format!(
+                "{production_without_exact}\nfn holder() {{\n    #[cfg(test)]\n    x = foo::<Vec<HashMap<u8, u16>>, {{ let _ = \"AND m.content = '{{}}'\"; 0 }}>();\n}}\n"
+            ),
+        ),
+        (
+            "block method chain",
+            format!(
+                "{production_without_exact}\nfn holder() {{\n    #[cfg(test)]\n    {{}}.method({{ let _ = \"AND m.content = '{{}}'\"; 0 }});\n}}\n"
+            ),
+        ),
+        (
+            "block operator chain",
+            format!(
+                "{production_without_exact}\nfn holder() {{\n    #[cfg(test)]\n    {{ 0 }} + {{ let _ = \"AND m.content = '{{}}'\"; 0 }};\n}}\n"
+            ),
+        ),
+        (
+            "control operator chain",
+            format!(
+                "{production_without_exact}\nfn holder() {{\n    #[cfg(test)]\n    if flag {{ 0 }} else {{ 1 }} as usize + {{ let _ = \"AND m.content = '{{}}'\"; 0 }};\n}}\n"
+            ),
+        ),
+    ] {
+        let error = check_raw_distance_semantic_contract(
+            &[("ladybug.rs", fixture.as_str())],
+            valid_traits_source(),
+        )
+        .expect_err(&format!(
+            "{label}: attributed cfg(test) expression must not supply lane evidence"
+        ));
+        assert!(
+            error.contains("exact-content dedup must match content by equality"),
+            "{label}: error should name equality: {error}"
+        );
+    }
+
+    for (label, source) in [
+        (
+            "block postfix chain",
+            "pub fn keep() {}\n#[cfg(test)]\n{}.method(\"AND m.content = '{}'\").next();\n",
+        ),
+        (
+            "block cast chain",
+            "pub fn keep() {}\n#[cfg(test)]\n{ 0 } as usize + \"AND m.content = '{}'\";\n",
+        ),
+        (
+            "control operator chain",
+            "pub fn keep() {}\n#[cfg(test)]\nif flag { 0 } else { 1 } as usize + \"AND m.content = '{}'\";\n",
+        ),
+    ] {
+        let tokens = lex_rust(source).unwrap_or_else(|error| panic!("{label}: must lex: {error}"));
+        let (code, _) = strip_cfg_test_modules(&tokens)
+            .unwrap_or_else(|error| panic!("{label}: expression must strip: {error}"));
+        let text = code
+            .iter()
+            .map(|tok| tok.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !text.contains("AND m.content = '{}'"),
+            "{label}: postfix/operator chain must be stripped: {text}"
+        );
+    }
+
+    for (label, source) in [
+        (
+            "block-led missing terminator",
+            "pub fn keep() {}\n#[cfg(test)]\n{}.method(\"AND m.content = '{}'\") let x = 1;\n",
+        ),
+        (
+            "control missing terminator",
+            "pub fn keep() {}\n#[cfg(test)]\nif flag { } + 1 let x = 1;\n",
+        ),
+        (
+            "block-led EOF",
+            "pub fn keep() {}\n#[cfg(test)]\n{}.method(\"AND m.content = '{}'\")\n",
+        ),
+    ] {
+        let error = production_tokens_from_modules(&[("ladybug.rs", source)])
+            .expect_err(&format!("{label}: missing terminator must fail closed"));
+        assert!(
+            error.to_ascii_lowercase().contains("cfg(test)"),
+            "{label}: error must name cfg(test): {error}"
+        );
+    }
+
+    let preserve = "struct Holder {\n    #[cfg(test)]\n    field: HashMap<String, RawDistanceQuery>,\n    production: HashMap<String, usize>,\n}\n";
+    let tokens = lex_rust(preserve).expect("preserve fixture lexes");
+    let (code, _) = strip_cfg_test_modules(&tokens).expect("preserve fixture strips");
+    let text = code
+        .iter()
+        .map(|tok| tok.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !text.contains("RawDistanceQuery"),
+        "generic test field remainder leaked into production: {text}"
+    );
+    assert!(
+        text.contains("production") && text.contains("usize"),
+        "production generic field after test field must remain: {text}"
+    );
+
+    let non_test = "struct Holder {\n    #[cfg(not(test))]\n    field: HashMap<String, RawDistanceQuery>,\n}\n";
+    let tokens = lex_rust(non_test).expect("non-test fixture lexes");
+    let (code, _) = strip_cfg_test_modules(&tokens).expect("non-test fixture strips");
+    let text = code
+        .iter()
+        .map(|tok| tok.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        text.contains("HashMap") && text.contains("RawDistanceQuery"),
+        "non-test generic field must remain production: {text}"
+    );
 }
 
 #[test]

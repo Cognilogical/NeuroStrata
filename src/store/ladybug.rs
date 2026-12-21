@@ -42247,6 +42247,348 @@ eurostrata\src\daemon.rs",
         ))
     }
 
+    fn previous_non_ws_byte(bytes: &[u8], pos: usize) -> Option<(usize, u8)> {
+        let mut i = pos;
+        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        if i > 0 {
+            Some((i - 1, bytes[i - 1]))
+        } else {
+            None
+        }
+    }
+
+    fn skip_cfg_test_angle_group(bytes: &[u8], open: usize, end: usize) -> Result<usize, String> {
+        let unclosed =
+            || format!("unclosed attributed #[cfg(test)] generic argument list at byte {open}");
+        let mut depth = 0usize;
+        let mut j = open;
+        while j < end {
+            if let Some(lit_end) = rust_literal_end(bytes, j)? {
+                j = lit_end.min(end);
+                continue;
+            }
+            match bytes[j] {
+                b'<' => depth += 1,
+                b'>' => {
+                    let prev_arrow_or_fat = matches!(
+                        previous_non_ws_byte(bytes, j),
+                        Some((_, b'-')) | Some((_, b'='))
+                    );
+                    if !prev_arrow_or_fat {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return Ok(j + 1);
+                        }
+                    }
+                }
+                b'(' => {
+                    j = matching_delim_end(bytes, j, b'(', b')')?.ok_or_else(unclosed)?;
+                    continue;
+                }
+                b'[' => {
+                    j = matching_delim_end(bytes, j, b'[', b']')?.ok_or_else(unclosed)?;
+                    continue;
+                }
+                b'{' => {
+                    j = matching_delim_end(bytes, j, b'{', b'}')?.ok_or_else(unclosed)?;
+                    continue;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        Err(unclosed())
+    }
+
+    fn skip_cfg_test_operand(bytes: &[u8], start: usize, end: usize) -> Result<usize, String> {
+        let malformed =
+            || format!("malformed attributed #[cfg(test)] expression operand at byte {start}");
+        let unclosed =
+            || format!("unclosed attributed #[cfg(test)] expression operand at byte {start}");
+        let mut j = skip_rust_ws(bytes, start);
+        while j < end && matches!(bytes[j], b'-' | b'!' | b'*' | b'&' | b'+') {
+            j = skip_rust_ws(bytes, j + 1);
+        }
+        if j >= end {
+            return Err(malformed());
+        }
+        if matches!(bytes[j], b'(' | b'[' | b'{') {
+            let (open, close) = match bytes[j] {
+                b'(' => (b'(', b')'),
+                b'[' => (b'[', b']'),
+                _ => (b'{', b'}'),
+            };
+            j = matching_delim_end(bytes, j, open, close)?.ok_or_else(unclosed)?;
+        } else if let Some(lit_end) = rust_literal_end(bytes, j)? {
+            j = lit_end.min(end);
+        } else if bytes[j].is_ascii_alphabetic() || bytes[j] == b'_' {
+            let Some(ident_end) = rust_ident_end(bytes, j) else {
+                return Err(malformed());
+            };
+            j = ident_end;
+            loop {
+                let k = skip_rust_ws(bytes, j);
+                if bytes.get(k) == Some(&b':')
+                    && bytes.get(skip_rust_ws(bytes, k + 1)) == Some(&b':')
+                {
+                    let second = skip_rust_ws(bytes, k + 1);
+                    let after = skip_rust_ws(bytes, second + 1);
+                    if bytes.get(after) == Some(&b'<') {
+                        j = skip_cfg_test_angle_group(bytes, after, end)?;
+                    } else if let Some(next_end) = rust_ident_end(bytes, after) {
+                        j = next_end;
+                    } else {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+        } else if bytes[j].is_ascii_digit() {
+            j += 1;
+            while j < end
+                && (bytes[j].is_ascii_alphanumeric()
+                    || bytes[j] == b'_'
+                    || (bytes[j] == b'.' && bytes.get(j + 1).is_some_and(|b| b.is_ascii_digit())))
+            {
+                j += 1;
+            }
+        } else {
+            return Err(malformed());
+        }
+        loop {
+            let k = skip_rust_ws(bytes, j);
+            if bytes.get(k) == Some(&b'.') {
+                let m = skip_rust_ws(bytes, k + 1);
+                if let Some(ident_end) = rust_ident_end(bytes, m) {
+                    j = ident_end;
+                } else if matches!(bytes.get(m), Some(b) if b.is_ascii_digit()) {
+                    let mut digits = m;
+                    while digits < end && bytes[digits].is_ascii_digit() {
+                        digits += 1;
+                    }
+                    j = digits;
+                } else {
+                    return Err(malformed());
+                }
+                continue;
+            }
+            if bytes.get(k) == Some(&b'?') {
+                j = k + 1;
+                continue;
+            }
+            if bytes.get(k) == Some(&b'(') {
+                j = matching_delim_end(bytes, k, b'(', b')')?.ok_or_else(unclosed)?;
+                continue;
+            }
+            if bytes.get(k) == Some(&b'[') {
+                j = matching_delim_end(bytes, k, b'[', b']')?.ok_or_else(unclosed)?;
+                continue;
+            }
+            break;
+        }
+        Ok(j)
+    }
+
+    fn skip_cfg_test_type(bytes: &[u8], start: usize, end: usize) -> Result<usize, String> {
+        let malformed = || format!("malformed attributed #[cfg(test)] cast type at byte {start}");
+        let unclosed = || format!("unclosed attributed #[cfg(test)] cast type at byte {start}");
+        let mut j = skip_rust_ws(bytes, start);
+        loop {
+            match bytes.get(j) {
+                Some(b'&') | Some(b'*') => {
+                    j = skip_rust_ws(bytes, j + 1);
+                }
+                Some(b'\'') => {
+                    let ident_start = skip_rust_ws(bytes, j + 1);
+                    let Some(ident_end) = rust_ident_end(bytes, ident_start) else {
+                        return Err(malformed());
+                    };
+                    j = skip_rust_ws(bytes, ident_end);
+                }
+                _ => break,
+            }
+        }
+        if j >= end {
+            return Err(malformed());
+        }
+        if bytes[j] == b'(' {
+            j = matching_delim_end(bytes, j, b'(', b')')?.ok_or_else(unclosed)?;
+        } else if bytes[j] == b'[' {
+            j = matching_delim_end(bytes, j, b'[', b']')?.ok_or_else(unclosed)?;
+        } else if bytes[j].is_ascii_alphabetic() || bytes[j] == b'_' {
+            let Some(ident_end) = rust_ident_end(bytes, j) else {
+                return Err(malformed());
+            };
+            j = ident_end;
+            loop {
+                let k = skip_rust_ws(bytes, j);
+                if bytes.get(k) == Some(&b':')
+                    && bytes.get(skip_rust_ws(bytes, k + 1)) == Some(&b':')
+                {
+                    let second = skip_rust_ws(bytes, k + 1);
+                    let after = skip_rust_ws(bytes, second + 1);
+                    if bytes.get(after) == Some(&b'<') {
+                        j = skip_cfg_test_angle_group(bytes, after, end)?;
+                    } else if let Some(next_end) = rust_ident_end(bytes, after) {
+                        j = next_end;
+                    } else {
+                        break;
+                    }
+                    continue;
+                }
+                if bytes.get(k) == Some(&b'<') {
+                    j = skip_cfg_test_angle_group(bytes, k, end)?;
+                    continue;
+                }
+                if bytes.get(k) == Some(&b'(') {
+                    j = matching_delim_end(bytes, k, b'(', b')')?.ok_or_else(unclosed)?;
+                    continue;
+                }
+                break;
+            }
+        } else {
+            return Err(malformed());
+        }
+        Ok(j)
+    }
+
+    fn cfg_test_binary_op_len(bytes: &[u8], j: usize, end: usize) -> Option<usize> {
+        let byte = *bytes.get(j)?;
+        let next = if j + 1 < end {
+            bytes.get(j + 1).copied()
+        } else {
+            None
+        };
+        match byte {
+            b'=' => match next {
+                Some(b'=') => Some(2),
+                Some(b'>') => None,
+                _ => Some(1),
+            },
+            b'!' => (next == Some(b'=')).then_some(2),
+            b'<' => {
+                if matches!(next, Some(b'=') | Some(b'<')) {
+                    Some(2)
+                } else {
+                    Some(1)
+                }
+            }
+            b'>' => {
+                if matches!(next, Some(b'=') | Some(b'>')) {
+                    Some(2)
+                } else {
+                    Some(1)
+                }
+            }
+            b'&' => {
+                if matches!(next, Some(b'&') | Some(b'=')) {
+                    Some(2)
+                } else {
+                    Some(1)
+                }
+            }
+            b'|' => {
+                if matches!(next, Some(b'|') | Some(b'=')) {
+                    Some(2)
+                } else {
+                    Some(1)
+                }
+            }
+            b'+' | b'-' | b'*' | b'/' | b'%' | b'^' => {
+                if next == Some(b'=') {
+                    Some(2)
+                } else {
+                    Some(1)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn consume_cfg_test_block_tail(
+        bytes: &[u8],
+        start_after_block: usize,
+        end: usize,
+        statement_start: usize,
+    ) -> Result<Option<usize>, String> {
+        let malformed =
+            || format!("malformed attributed #[cfg(test)] expression at byte {statement_start}");
+        let unclosed =
+            || format!("unclosed attributed #[cfg(test)] expression at byte {statement_start}");
+        let mut j = skip_rust_ws(bytes, start_after_block);
+        let mut continued = false;
+        loop {
+            j = skip_rust_ws(bytes, j);
+            let Some(&byte) = bytes.get(j) else {
+                break;
+            };
+            if byte == b'.' {
+                let m = skip_rust_ws(bytes, j + 1);
+                if let Some(ident_end) = rust_ident_end(bytes, m) {
+                    j = ident_end;
+                } else if matches!(bytes.get(m), Some(b) if b.is_ascii_digit()) {
+                    let mut digits = m;
+                    while digits < end && bytes[digits].is_ascii_digit() {
+                        digits += 1;
+                    }
+                    j = digits;
+                } else {
+                    return Err(malformed());
+                }
+                continued = true;
+                continue;
+            }
+            if byte == b'?' {
+                j += 1;
+                continued = true;
+                continue;
+            }
+            if byte == b'(' {
+                j = matching_delim_end(bytes, j, b'(', b')')?.ok_or_else(unclosed)?;
+                continued = true;
+                continue;
+            }
+            if byte == b'[' {
+                j = matching_delim_end(bytes, j, b'[', b']')?.ok_or_else(unclosed)?;
+                continued = true;
+                continue;
+            }
+            if keyword_at(bytes, j, b"as") {
+                let after = skip_rust_ws(bytes, j + 2);
+                j = skip_cfg_test_type(bytes, after, end)?;
+                continued = true;
+                continue;
+            }
+            if let Some(op_len) = cfg_test_binary_op_len(bytes, j, end) {
+                let after = skip_rust_ws(bytes, j + op_len);
+                j = skip_cfg_test_operand(bytes, after, end)?;
+                continued = true;
+                continue;
+            }
+            break;
+        }
+        let k = skip_rust_ws(bytes, j);
+        if continued {
+            if k < end && (bytes[k] == b';' || bytes[k] == b',') {
+                return Ok(Some(k + 1));
+            }
+            if k < end && matches!(bytes[k], b'}' | b')' | b']') {
+                return Ok(Some(k));
+            }
+            if k >= end {
+                return Err(unclosed());
+            }
+            return Err(malformed());
+        }
+        if k < end && (bytes[k] == b';' || bytes[k] == b',') {
+            return Ok(Some(k + 1));
+        }
+        Ok(Some(k))
+    }
+
     fn find_cfg_test_statement_end(
         bytes: &[u8],
         start: usize,
@@ -42255,24 +42597,43 @@ eurostrata\src\daemon.rs",
         if !cfg_test_statement_start(bytes, start)? {
             return Ok(None);
         }
-        let first: &[u8] = rust_ident_end(bytes, start)
-            .map(|first_end| &bytes[start..first_end])
+        let first_end = rust_ident_end(bytes, start);
+        let first: &[u8] = first_end
+            .map(|ident_end| &bytes[start..ident_end])
             .unwrap_or(b"");
         let is_if = first == b"if";
         let control =
             is_if || first == b"match" || first == b"for" || first == b"while" || first == b"loop";
-        let allow_comma = !(first == b"let"
-            || first == b"if"
-            || first == b"match"
-            || first == b"for"
-            || first == b"while"
-            || first == b"loop"
-            || first == b"return"
-            || first == b"break"
-            || first == b"continue"
-            || first == b"move");
+        let is_declaration = matches!(bytes.get(start), Some(b) if b.is_ascii_alphabetic() || *b == b'_')
+            && first_end.is_some_and(|ident_end| {
+                let colon = skip_rust_ws(bytes, ident_end);
+                bytes.get(colon) == Some(&b':')
+                    && bytes.get(skip_rust_ws(bytes, colon + 1)) != Some(&b':')
+            });
+        let block_led = bytes.get(start) == Some(&b'{');
+        let is_assignment = matches!(bytes.get(start), Some(b) if b.is_ascii_alphabetic() || *b == b'_')
+            && first_end.is_some_and(|ident_end| {
+                let eq = skip_rust_ws(bytes, ident_end);
+                if bytes.get(eq) != Some(&b'=') {
+                    return false;
+                }
+                let after = skip_rust_ws(bytes, eq + 1);
+                !matches!(bytes.get(after), Some(b'=') | Some(b'>'))
+            });
+        let allow_comma = !is_assignment
+            && !(first == b"let"
+                || first == b"if"
+                || first == b"match"
+                || first == b"for"
+                || first == b"while"
+                || first == b"loop"
+                || first == b"return"
+                || first == b"break"
+                || first == b"continue"
+                || first == b"move");
         let unclosed = || format!("unclosed attributed #[cfg(test)] statement at byte {start}");
         let malformed = || format!("malformed attributed #[cfg(test)] statement at byte {start}");
+        let mut angle_depth = 0usize;
         let mut j = start;
         while j < end {
             if let Some(lit_end) = rust_literal_end(bytes, j)? {
@@ -42280,6 +42641,31 @@ eurostrata\src\daemon.rs",
                 continue;
             }
             match bytes[j] {
+                b'<' => {
+                    let turbofish = match previous_non_ws_byte(bytes, j) {
+                        Some((colon, b':')) => {
+                            matches!(previous_non_ws_byte(bytes, colon), Some((_, b':')))
+                        }
+                        _ => false,
+                    };
+                    if is_declaration || angle_depth > 0 || turbofish {
+                        angle_depth += 1;
+                    }
+                    j += 1;
+                    continue;
+                }
+                b'>' => {
+                    if angle_depth > 0
+                        && !matches!(
+                            previous_non_ws_byte(bytes, j),
+                            Some((_, b'-')) | Some((_, b'='))
+                        )
+                    {
+                        angle_depth -= 1;
+                    }
+                    j += 1;
+                    continue;
+                }
                 b'(' => {
                     j = matching_delim_end(bytes, j, b'(', b')')?.ok_or_else(unclosed)?;
                     continue;
@@ -42340,55 +42726,29 @@ eurostrata\src\daemon.rs",
                                 }
                             }
                         }
-                        loop {
-                            let k = skip_rust_ws(bytes, j);
-                            if bytes.get(k) == Some(&b'.') {
-                                let m = skip_rust_ws(bytes, k + 1);
-                                if let Some(ident_end) = rust_ident_end(bytes, m) {
-                                    j = ident_end;
-                                } else if matches!(bytes.get(m), Some(b) if b.is_ascii_digit()) {
-                                    let mut digits = m;
-                                    while digits < end && bytes[digits].is_ascii_digit() {
-                                        digits += 1;
-                                    }
-                                    j = digits;
-                                } else {
-                                    return Err(malformed());
-                                }
-                                continue;
-                            }
-                            if bytes.get(k) == Some(&b'?') {
-                                j = k + 1;
-                                continue;
-                            }
-                            if bytes.get(k) == Some(&b'(') {
-                                j = matching_delim_end(bytes, k, b'(', b')')?
-                                    .ok_or_else(unclosed)?;
-                                continue;
-                            }
-                            if bytes.get(k) == Some(&b'[') {
-                                j = matching_delim_end(bytes, k, b'[', b']')?
-                                    .ok_or_else(unclosed)?;
-                                continue;
-                            }
-                            break;
-                        }
-                        let k = skip_rust_ws(bytes, j);
-                        if bytes.get(k) == Some(&b';') || bytes.get(k) == Some(&b',') {
-                            return Ok(Some(k + 1));
-                        }
-                        return Ok(Some(j));
+                        return consume_cfg_test_block_tail(bytes, j, end, start);
+                    }
+                    if block_led {
+                        return consume_cfg_test_block_tail(bytes, j, end, start);
                     }
                     continue;
                 }
                 b'}' | b')' | b']' => {
+                    if angle_depth > 0 {
+                        return Err(malformed());
+                    }
                     if allow_comma {
                         return Ok(Some(j));
                     }
                     return Err(unclosed());
                 }
-                b';' => return Ok(Some(j + 1)),
-                b',' if allow_comma => return Ok(Some(j + 1)),
+                b';' => {
+                    if angle_depth > 0 {
+                        return Err(malformed());
+                    }
+                    return Ok(Some(j + 1));
+                }
+                b',' if allow_comma && angle_depth == 0 => return Ok(Some(j + 1)),
                 _ => {}
             }
             j += 1;
@@ -42468,11 +42828,6 @@ eurostrata\src\daemon.rs",
         j = skip_rust_ws(bytes, j);
         if j >= bytes.len() {
             return Err("malformed #[cfg(test)] item: unexpected end of input".to_string());
-        }
-        if bytes.get(j) == Some(&b'{') {
-            let end = matching_delim_end(bytes, j, b'{', b'}')?
-                .ok_or_else(|| "unclosed #[cfg(test)] block item".to_string())?;
-            return Ok(Some((end, Vec::new())));
         }
         for keyword in [
             b"let".as_slice(),
@@ -43802,6 +44157,238 @@ eurostrata\src\daemon.rs",
         );
         check_wal_recovery_source_contract(&text)
             .expect("non-test attributed assignment must stay production WAL evidence");
+    }
+
+    #[test]
+    fn attributed_cfg_test_generics_and_block_expressions_do_not_supply_inline_guards() {
+        let generic_fields = "struct Holder {\n\
+            #[cfg(test)]\n\
+            field: HashMap<String, Vec<(fn forged() -> usize, u16)>>,\n\
+            production: HashMap<u8, u16>,\n\
+        }\n";
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), generic_fields.to_string())])
+                .expect("generic field fixture should strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("forged") && !text.contains("String"),
+            "generic field remainder leaked into production: {text}"
+        );
+        assert!(
+            text.contains("production") && text.contains("u16"),
+            "production generic field after test field must remain: {text}"
+        );
+
+        let non_test_field = "struct Holder {\n\
+            #[cfg(not(test))]\n\
+            field: HashMap<String, usize>,\n\
+        }\n";
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), non_test_field.to_string())])
+                .expect("non-test generic field fixture should remain readable");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("HashMap") && text.contains("usize"),
+            "non-test generic field must remain production: {text}"
+        );
+
+        let turbofish_for_testing = "pub fn for_testing() {\n\
+            #[cfg(test)]\n\
+            x = foo::<Vec<HashMap<u8, u16>>, { SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); 1 }>();\n\
+            Self::with_system_config();\n\
+        }\n";
+        let production = production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            turbofish_for_testing.to_string(),
+        )])
+        .expect("turbofish for_testing statement should strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("max_db_size(max_db_size)"),
+            "turbofish assignment must not leak override tokens: {text}"
+        );
+        let error = check_for_testing_uses_small_max_db_size(&text)
+            .expect_err("turbofish assignment must not satisfy for_testing guard");
+        assert!(
+            error.contains("max_db_size"),
+            "error must name max_db_size: {error}"
+        );
+
+        for (label, statement) in [
+            (
+                "block method chain",
+                "{}.max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
+            ),
+            (
+                "block operator chain",
+                "{ 0 } + { SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); 0 };",
+            ),
+            (
+                "block cast chain",
+                "{ 0 } as usize + SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
+            ),
+            (
+                "control operator chain",
+                "if flag { 0 } else { 1 } + { SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); 0 };",
+            ),
+            (
+                "control cast chain",
+                "if flag { 0 } else { 1 } as usize + SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
+            ),
+        ] {
+            let source = format!(
+                "pub fn for_testing() {{\n    #[cfg(test)]\n    {statement}\n    Self::with_system_config();\n}}\n"
+            );
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
+                .unwrap_or_else(|error| panic!("{label}: statement should strip cleanly: {error}"));
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("max_db_size(max_db_size)"),
+                "{label}: expression must not leak override tokens: {text}"
+            );
+            let error = check_for_testing_uses_small_max_db_size(&text)
+                .expect_err(&format!("{label}: expression must not satisfy for_testing guard"));
+            assert!(
+                error.contains("max_db_size"),
+                "{label}: error must name max_db_size: {error}"
+            );
+        }
+
+        let valid_wal = wal_recovery_source_fixture();
+        let wal_turbofish = valid_wal.replace(
+            "Ok(Database::new(request.local_path, config)?)",
+            "#[cfg(test)]\n    x = foo::<Vec<HashMap<u8, u16>>, { Database::new(request.local_path, config); 1 }>();\n    Ok(missing_open(request)?)",
+        );
+        assert_ne!(wal_turbofish, valid_wal);
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), wal_turbofish)])
+            .expect("turbofish WAL statement should strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("Database::new"),
+            "turbofish assignment must not leak WAL opens: {text}"
+        );
+        let error = check_wal_recovery_source_contract(&text)
+            .expect_err("turbofish assignment must not satisfy WAL guard");
+        assert!(
+            error.contains("every production open") && error.contains("inside open_in_mode"),
+            "error must name the shared-opener invariant: {error}"
+        );
+
+        for (label, statement) in [
+            (
+                "wal block method chain",
+                "{}.open(Database::new(request.local_path, config));",
+            ),
+            (
+                "wal block operator chain",
+                "{ 0 } + { Database::new(request.local_path, config); 0 };",
+            ),
+            (
+                "wal control operator chain",
+                "if flag { 0 } else { 1 } as usize + { Database::new(request.local_path, config); 0 };",
+            ),
+        ] {
+            let attributed_wal = valid_wal.replace(
+                "Ok(Database::new(request.local_path, config)?)",
+                &format!("#[cfg(test)]\n    {statement}\n    Ok(missing_open(request)?)"),
+            );
+            assert_ne!(attributed_wal, valid_wal);
+            let production =
+                production_ladybug_sources(&[("ladybug.rs".to_string(), attributed_wal)])
+                    .unwrap_or_else(|error| panic!("{label}: statement should strip cleanly: {error}"));
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("Database::new"),
+                "{label}: expression must not leak WAL opens: {text}"
+            );
+            let error = check_wal_recovery_source_contract(&text)
+                .expect_err(&format!("{label}: expression must not satisfy WAL guard"));
+            assert!(
+                error.contains("every production open") && error.contains("inside open_in_mode"),
+                "{label}: error must name the shared-opener invariant: {error}"
+            );
+        }
+
+        for (label, source) in [
+            (
+                "block-led missing terminator",
+                "pub fn for_testing() {\n    #[cfg(test)]\n    {}.method(1) let x = 1;\n    Self::with_system_config();\n}\n",
+            ),
+            (
+                "control missing terminator",
+                "pub fn for_testing() {\n    #[cfg(test)]\n    if flag { } + 1 let x = 1;\n    Self::with_system_config();\n}\n",
+            ),
+            (
+                "block-led EOF",
+                "pub fn for_testing() {\n    #[cfg(test)]\n    {}.method(1)\n",
+            ),
+        ] {
+            let error = production_ladybug_sources(&[(
+                "ladybug.rs".to_string(),
+                source.to_string(),
+            )])
+            .expect_err(&format!("{label}: missing terminator must fail closed"));
+            assert!(
+                error.to_ascii_lowercase().contains("cfg(test)"),
+                "{label}: error must name cfg(test): {error}"
+            );
+        }
+        let wal_missing = valid_wal.replace(
+            "Ok(Database::new(request.local_path, config)?)",
+            "#[cfg(test)]\n    {}.method(1) let x = 1;\n    Ok(Database::new(request.local_path, config)?)",
+        );
+        let error = production_ladybug_sources(&[("ladybug.rs".to_string(), wal_missing)])
+            .expect_err("WAL block-led missing terminator must fail closed");
+        assert!(
+            error.to_ascii_lowercase().contains("cfg(test)"),
+            "WAL missing terminator error must name cfg(test): {error}"
+        );
+
+        let production_turbofish = "pub fn for_testing() {\n\
+            #[cfg(not(test))]\n\
+            x = foo::<Vec<HashMap<u8, u16>>, { SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); 1 }>();\n\
+            Self::with_system_config();\n\
+        }\n";
+        let production = production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            production_turbofish.to_string(),
+        )])
+        .expect("non-test turbofish assignment should remain readable");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("max_db_size(max_db_size)") && text.contains(">"),
+            "non-test turbofish assignment must remain production code: {text}"
+        );
+        check_for_testing_uses_small_max_db_size(&text)
+            .expect("non-test turbofish assignment must satisfy for_testing guard");
     }
 
     #[test]
