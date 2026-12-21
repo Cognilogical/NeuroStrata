@@ -1864,6 +1864,7 @@ mod tests {
         let dir = scratch("lock-threads");
         let outbox = EventOutbox::open(&dir).expect("the outbox opens");
         let first_inside = AtomicBool::new(false);
+        let second_calling = AtomicBool::new(false);
         let second_inside = AtomicBool::new(false);
         let first_done = AtomicBool::new(false);
         let wait_for = |flag: &AtomicBool, what: &str| {
@@ -1879,6 +1880,7 @@ mod tests {
         let other_handle_got_the_lock = std::thread::scope(|scope| {
             let second = scope.spawn(|| {
                 wait_for(&first_inside, "the first thread");
+                second_calling.store(true, Ordering::SeqCst);
                 outbox
                     .with_instance_lock(|| {
                         second_inside.store(true, Ordering::SeqCst);
@@ -1906,6 +1908,7 @@ mod tests {
                     // broken lock lets it in at once, which ends the wait;
                     // a working one keeps it out, so the wait stays well
                     // inside the test lock timeout.
+                    wait_for(&second_calling, "the second thread to call");
                     let until = std::time::Instant::now() + std::time::Duration::from_millis(50);
                     while !second_inside.load(Ordering::SeqCst) && std::time::Instant::now() < until
                     {
@@ -1937,7 +1940,10 @@ mod tests {
             let stuck = scope.spawn(|| {
                 outbox.with_instance_lock(|| {
                     inside.store(true, Ordering::SeqCst);
-                    while !release.load(Ordering::SeqCst) {
+                    // Bounded, so a waiter that blocks without a timeout
+                    // fails the test below instead of hanging it.
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !release.load(Ordering::SeqCst) && std::time::Instant::now() < until {
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                     Ok(())
@@ -1962,6 +1968,67 @@ mod tests {
         outbox
             .with_instance_lock(|| Ok(()))
             .expect("the handle works once the stuck thread leaves");
+    }
+
+    /// A refresh that cannot read the entries file fails the operation.
+    /// Going on with the stale entries would let a compaction rewrite the
+    /// file without another handle's newer entry.
+    #[test]
+    fn an_unreadable_entries_file_fails_append_and_advance() {
+        let dir = scratch("refresh-unreadable");
+        let first = EventOutbox::open(&dir).expect("the first handle opens");
+        let second = EventOutbox::open(&dir).expect("the second handle opens");
+        let kept = second
+            .append(EventClass::Mesh, &created("from the second handle"))
+            .expect("the second handle appends");
+        let path = dir.join(OUTBOX_FILE_NAME);
+        let aside = dir.join("entries.aside");
+        std::fs::rename(&path, &aside).expect("move the entries file aside");
+        std::fs::create_dir(&path).expect("a folder where the file was");
+
+        let appended = first.append(EventClass::Mesh, &created("refused"));
+        assert!(
+            matches!(appended, Err(EventOutboxError::Io(_))),
+            "{appended:?}"
+        );
+        let advanced = first.advance(EventClass::Mesh, kept);
+        assert!(
+            matches!(advanced, Err(EventOutboxError::Io(_))),
+            "{advanced:?}"
+        );
+
+        std::fs::remove_dir(&path).expect("remove the folder");
+        std::fs::rename(&aside, &path).expect("put the entries file back");
+        first
+            .append(EventClass::Mesh, &created("after"))
+            .expect("the first handle appends again once the file reads");
+        drop((first, second));
+        let reopened = EventOutbox::open(&dir).expect("the outbox opens again");
+        let pending = reopened.pending(EventClass::Mesh);
+        assert!(
+            pending.iter().any(|entry| entry.seq == kept),
+            "the second handle's entry survives"
+        );
+    }
+
+    /// A refresh never hands out a sequence an entry on disk holds, even
+    /// when the offsets file cannot be parsed.
+    #[test]
+    fn an_unparsable_offsets_file_does_not_reuse_a_sequence() {
+        let dir = scratch("refresh-offsets");
+        let first = EventOutbox::open(&dir).expect("the first handle opens");
+        let second = EventOutbox::open(&dir).expect("the second handle opens");
+        let taken = first
+            .append(EventClass::Mesh, &created("first"))
+            .expect("the first handle appends");
+        std::fs::write(dir.join(OFFSETS_FILE_NAME), b"not json").expect("spoil the offsets");
+        let next = second
+            .append(EventClass::Mesh, &created("second"))
+            .expect("the second handle appends");
+        assert!(
+            next > taken,
+            "sequence {next} reused or went back past {taken}"
+        );
     }
 
     #[test]
