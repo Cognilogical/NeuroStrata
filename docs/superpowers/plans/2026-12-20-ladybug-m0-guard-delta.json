@@ -18,6 +18,10 @@
       "hash": "ec9837d275070b6cb09331b367573baf612700be1d81603b76f80c16a377d818"
     },
     {
+      "key": "fn:store::ladybug::tests::attributed_cfg_test_block_tails_stop_before_statement_starting_tokens",
+      "hash": "7a37b5d58b18f676b69169662b52f2ddad73b406b1329d0a6033f0b81da1a5ff"
+    },
+    {
       "key": "fn:store::ladybug::tests::attributed_cfg_test_expression_statements_do_not_supply_inline_guards",
       "hash": "a2203f7bc748d1ec99998cb658f78b283dc1a3c203dca6ff24892289e5f23799"
     },
@@ -71,7 +75,7 @@
     },
     {
       "key": "fn:store::ladybug::tests::cfg_test_macro_invocation_end",
-      "hash": "9e6fe353fe4ff1e703b2a912df286624455b0c56cfbe272620a07152c381df9d"
+      "hash": "192fadaa521225d4ce6b9b38c0060dc455b3b0bb8682547223ac94929fd9caf0"
     },
     {
       "key": "fn:store::ladybug::tests::cfg_test_macro_items_do_not_satisfy_inline_guards",
@@ -88,6 +92,10 @@
     {
       "key": "fn:store::ladybug::tests::cfg_test_statement_start",
       "hash": "4f9f44338d5e7f2c0d404e50ae3057b1cc37fd7e69c8ff81fb4c326dd688c6ec"
+    },
+    {
+      "key": "fn:store::ladybug::tests::cfg_test_statement_start_binary_op",
+      "hash": "7d34e3a3153aa3a281a3c00890227c9a791d90d0e8bef63f8e6c5786ad75619c"
     },
     {
       "key": "fn:store::ladybug::tests::cfg_test_tail_continuation_start",
@@ -131,7 +139,7 @@
     },
     {
       "key": "fn:store::ladybug::tests::consume_cfg_test_block_tail",
-      "hash": "8ec8ba2a40bf7f7e3c6d574fbf7621464cbde1739daf62b8d3e657975d9706a7"
+      "hash": "a1d6feb3e189b781121138b938435cf68bf2787d4121ad309a7c281eaed41a78"
     },
     {
       "key": "fn:store::ladybug::tests::control_flow_macro_path_controls",
@@ -155,7 +163,7 @@
     },
     {
       "key": "fn:store::ladybug::tests::find_cfg_test_statement_end",
-      "hash": "98ca2b3ad6b4de219f1c7f430a07df54a88d599a2a974607dbf257e51dd4c374"
+      "hash": "68a393f93f55c0d51fd1b75d75241f896766a3880b172daf5e290f980159bab2"
     },
     {
       "key": "fn:store::ladybug::tests::find_item_block_or_semi_end",

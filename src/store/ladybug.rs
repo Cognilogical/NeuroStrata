@@ -42330,14 +42330,14 @@ eurostrata\src\daemon.rs",
         let close_end = matching_delim_end(bytes, j, open, close)?
             .ok_or_else(|| format!("unclosed #[cfg(test)] macro invocation at byte {j}"))?;
         if open == b'{' {
-            return consume_cfg_test_block_tail(bytes, close_end, bytes.len(), start);
+            return consume_cfg_test_block_tail(bytes, close_end, bytes.len(), start, false);
         }
         let k = skip_rust_ws(bytes, close_end);
         if bytes.get(k) == Some(&b';') {
             return Ok(Some(k + 1));
         }
         if cfg_test_tail_continuation_start(bytes, k, bytes.len()) {
-            return consume_cfg_test_block_tail(bytes, close_end, bytes.len(), start);
+            return consume_cfg_test_block_tail(bytes, close_end, bytes.len(), start, true);
         }
         Err(format!(
             "malformed #[cfg(test)] macro invocation missing semicolon at byte {k}"
@@ -42761,11 +42761,21 @@ eurostrata\src\daemon.rs",
         }
     }
 
+    fn cfg_test_statement_start_binary_op(bytes: &[u8], j: usize, op_len: usize) -> bool {
+        match bytes.get(j) {
+            Some(b'-') | Some(b'*') => op_len == 1,
+            Some(b'&') => op_len == 1 || (op_len == 2 && bytes.get(j + 1) == Some(&b'&')),
+            Some(b'|') => op_len == 1 || (op_len == 2 && bytes.get(j + 1) == Some(&b'|')),
+            _ => false,
+        }
+    }
+
     fn consume_cfg_test_block_tail(
         bytes: &[u8],
         start_after_block: usize,
         end: usize,
         statement_start: usize,
+        allow_statement_start_tail: bool,
     ) -> Result<Option<usize>, String> {
         let malformed =
             || format!("malformed attributed #[cfg(test)] expression at byte {statement_start}");
@@ -42800,11 +42810,17 @@ eurostrata\src\daemon.rs",
                 continue;
             }
             if byte == b'(' {
+                if !allow_statement_start_tail && !continued {
+                    break;
+                }
                 j = matching_delim_end(bytes, j, b'(', b')')?.ok_or_else(unclosed)?;
                 continued = true;
                 continue;
             }
             if byte == b'[' {
+                if !allow_statement_start_tail && !continued {
+                    break;
+                }
                 j = matching_delim_end(bytes, j, b'[', b']')?.ok_or_else(unclosed)?;
                 continued = true;
                 continue;
@@ -42816,6 +42832,12 @@ eurostrata\src\daemon.rs",
                 continue;
             }
             if let Some(op_len) = cfg_test_binary_op_len(bytes, j, end) {
+                if !allow_statement_start_tail
+                    && !continued
+                    && cfg_test_statement_start_binary_op(bytes, j, op_len)
+                {
+                    break;
+                }
                 let after = skip_rust_ws(bytes, j + op_len);
                 j = skip_cfg_test_operand(bytes, after, end)?;
                 continued = true;
@@ -43025,10 +43047,10 @@ eurostrata\src\daemon.rs",
                                 }
                             }
                         }
-                        return consume_cfg_test_block_tail(bytes, j, end, start);
+                        return consume_cfg_test_block_tail(bytes, j, end, start, false);
                     }
                     if block_led {
-                        return consume_cfg_test_block_tail(bytes, j, end, start);
+                        return consume_cfg_test_block_tail(bytes, j, end, start, false);
                     }
                     continue;
                 }
@@ -45349,6 +45371,85 @@ eurostrata\src\daemon.rs",
         );
         check_wal_recovery_source_contract(&text)
             .expect("production WAL must remain after stripping valid macro");
+    }
+
+    #[test]
+    fn attributed_cfg_test_block_tails_stop_before_statement_starting_tokens() {
+        let valid_wal = wal_recovery_source_fixture();
+        let mut accepted = Vec::new();
+        for (label, statement) in [
+            (
+                "paren open",
+                "#[cfg(test)] if true {} (Database::new(path, config));",
+            ),
+            (
+                "bracket open",
+                "#[cfg(test)] if true {} [Database::new(path, config)];",
+            ),
+            (
+                "ref open",
+                "#[cfg(test)] if true {} &Database::new(path, config);",
+            ),
+            (
+                "double-ref open",
+                "#[cfg(test)] if true {} &&Database::new(path, config);",
+            ),
+            (
+                "deref open",
+                "#[cfg(test)] if true {} *ptr(Database::new(path, config));",
+            ),
+            (
+                "neg open",
+                "#[cfg(test)] if true {} -val(Database::new(path, config));",
+            ),
+            (
+                "closure open",
+                "#[cfg(test)] if true {} || Database::new(path, config);",
+            ),
+            (
+                "closure-arg open",
+                "#[cfg(test)] if true {} |_| Database::new(path, config);",
+            ),
+            (
+                "block open",
+                "#[cfg(test)] {} (Database::new(path, config));",
+            ),
+            (
+                "brace macro open",
+                "#[cfg(test)] decoy! {} (Database::new(path, config));",
+            ),
+        ] {
+            let fixture = format!("{valid_wal}\nfn production_extra() {{\n    {statement}\n}}\n");
+            let modules = [("ladybug.rs".to_string(), fixture)];
+            match check_wal_recovery_modules_contract(&modules) {
+                Ok(()) => accepted.push(format!("{label}: accepted")),
+                Err(error) if error.contains("every production open") => {}
+                Err(error) => accepted.push(format!("{label}: wrong error: {error}")),
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "statement-starting tails must leave the extra open in production: {accepted:?}"
+        );
+        for (label, statement) in [
+            (
+                "test block control",
+                "#[cfg(test)] if true { let _ = Database::new(path, config); }",
+            ),
+            (
+                "paren macro control",
+                "#[cfg(test)] decoy!()(Database::new(path, config));",
+            ),
+            (
+                "method chain control",
+                "#[cfg(test)] {}.open(Database::new(path, config));",
+            ),
+        ] {
+            let fixture = format!("{valid_wal}\nfn production_extra() {{\n    {statement}\n}}\n");
+            let modules = [("ladybug.rs".to_string(), fixture)];
+            check_wal_recovery_modules_contract(&modules)
+                .unwrap_or_else(|error| panic!("{label}: control must strip cleanly: {error}"));
+        }
     }
 
     #[test]

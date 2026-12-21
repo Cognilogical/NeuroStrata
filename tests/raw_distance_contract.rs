@@ -1277,13 +1277,14 @@ fn cfg_test_macro_invocation_end(tokens: &[Tok], start: usize) -> Result<Option<
     let close_end = matching_delim_end(tokens, j, open, close)
         .ok_or_else(|| format!("unclosed #[cfg(test)] macro invocation starting at token {j}"))?;
     if open == "{" {
-        return consume_cfg_test_block_tail(tokens, close_end, tokens.len(), start).map(Some);
+        return consume_cfg_test_block_tail(tokens, close_end, tokens.len(), start, false)
+            .map(Some);
     }
     if tokens_is(tokens, close_end, ";") {
         return Ok(Some(close_end + 1));
     }
     if cfg_test_tail_continuation_start(tokens, close_end) {
-        return consume_cfg_test_block_tail(tokens, close_end, tokens.len(), start).map(Some);
+        return consume_cfg_test_block_tail(tokens, close_end, tokens.len(), start, true).map(Some);
     }
     Err(format!(
         "malformed #[cfg(test)] macro invocation missing semicolon at token {close_end}"
@@ -1643,11 +1644,27 @@ fn cfg_test_binary_op_len(tokens: &[Tok], j: usize) -> Option<usize> {
     }
 }
 
+fn cfg_test_statement_start_binary_op(tokens: &[Tok], j: usize, op_len: usize) -> bool {
+    let Some(tok) = tokens.get(j) else {
+        return false;
+    };
+    if tok.kind != TokKind::Punct {
+        return false;
+    }
+    match tok.text.as_str() {
+        "-" | "*" => op_len == 1,
+        "&" => op_len == 1 || (op_len == 2 && tokens_is(tokens, j + 1, "&")),
+        "|" => op_len == 1 || (op_len == 2 && tokens_is(tokens, j + 1, "|")),
+        _ => false,
+    }
+}
+
 fn consume_cfg_test_block_tail(
     tokens: &[Tok],
     start_after_block: usize,
     end: usize,
     statement_start: usize,
+    allow_statement_start_tail: bool,
 ) -> Result<usize, String> {
     let malformed =
         || format!("malformed attributed #[cfg(test)] expression at token {statement_start}");
@@ -1673,11 +1690,17 @@ fn consume_cfg_test_block_tail(
             continue;
         }
         if tokens_is(tokens, j, "(") {
+            if !allow_statement_start_tail && !continued {
+                break;
+            }
             j = matching_delim_end(tokens, j, "(", ")").ok_or_else(unclosed)?;
             continued = true;
             continue;
         }
         if tokens_is(tokens, j, "[") {
+            if !allow_statement_start_tail && !continued {
+                break;
+            }
             j = matching_delim_end(tokens, j, "[", "]").ok_or_else(unclosed)?;
             continued = true;
             continue;
@@ -1688,6 +1711,12 @@ fn consume_cfg_test_block_tail(
             continue;
         }
         if let Some(op_len) = cfg_test_binary_op_len(tokens, j) {
+            if !allow_statement_start_tail
+                && !continued
+                && cfg_test_statement_start_binary_op(tokens, j, op_len)
+            {
+                break;
+            }
             j = skip_cfg_test_operand(tokens, j + op_len, end)?;
             continued = true;
             continue;
@@ -1841,10 +1870,10 @@ fn find_cfg_test_statement_end(
                         }
                     }
                 }
-                return consume_cfg_test_block_tail(tokens, j, end, start).map(Some);
+                return consume_cfg_test_block_tail(tokens, j, end, start, false).map(Some);
             }
             if block_led {
-                return consume_cfg_test_block_tail(tokens, j, end, start).map(Some);
+                return consume_cfg_test_block_tail(tokens, j, end, start, false).map(Some);
             }
             continue;
         }
@@ -3108,6 +3137,86 @@ fn attributed_cfg_test_macro_tail_expressions_do_not_supply_raw_guard_evidence()
     );
     check_contract_overrides(&[("ladybug.rs", positive)])
         .expect("production impl must remain after stripping valid macros");
+}
+
+#[test]
+fn attributed_cfg_test_block_tails_stop_before_statement_starting_tokens() {
+    let mut leaked = Vec::new();
+    for (label, source) in [
+        (
+            "paren open",
+            "fn f() { #[cfg(test)] if true {} (KEEP_EXPR); }",
+        ),
+        (
+            "bracket open",
+            "fn f() { #[cfg(test)] if true {} [KEEP_EXPR]; }",
+        ),
+        ("ref open", "fn f() { #[cfg(test)] if true {} &KEEP_EXPR; }"),
+        (
+            "double-ref open",
+            "fn f() { #[cfg(test)] if true {} &&KEEP_EXPR; }",
+        ),
+        (
+            "deref open",
+            "fn f() { #[cfg(test)] if true {} *KEEP_EXPR; }",
+        ),
+        ("neg open", "fn f() { #[cfg(test)] if true {} -KEEP_EXPR; }"),
+        (
+            "closure open",
+            "fn f() { #[cfg(test)] if true {} || KEEP_EXPR; }",
+        ),
+        (
+            "closure-arg open",
+            "fn f() { #[cfg(test)] if true {} |_| KEEP_EXPR; }",
+        ),
+        ("block open", "fn f() { #[cfg(test)] {} (KEEP_EXPR); }"),
+        (
+            "brace macro open",
+            "fn f() { #[cfg(test)] decoy! {} (KEEP_EXPR); }",
+        ),
+    ] {
+        let tokens = lex_rust(source).unwrap_or_else(|error| panic!("{label}: must lex: {error}"));
+        match strip_cfg_test_modules(&tokens) {
+            Ok((code, _)) => {
+                let text = code
+                    .iter()
+                    .map(|tok| tok.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !text.contains("KEEP_EXPR") {
+                    leaked.push(format!("{label}: KEEP_EXPR stripped: {text}"));
+                }
+            }
+            Err(error) => leaked.push(format!("{label}: strip failed: {error}")),
+        }
+    }
+    assert!(
+        leaked.is_empty(),
+        "statement-starting tails must remain in the stripped stream: {leaked:?}"
+    );
+    for (label, source) in [
+        (
+            "paren macro control",
+            "fn f() { #[cfg(test)] decoy!()(DROP_EXPR); }",
+        ),
+        (
+            "method chain control",
+            "fn f() { #[cfg(test)] {}.method(DROP_EXPR); }",
+        ),
+    ] {
+        let tokens = lex_rust(source).unwrap_or_else(|error| panic!("{label}: must lex: {error}"));
+        let (code, _) = strip_cfg_test_modules(&tokens)
+            .unwrap_or_else(|error| panic!("{label}: control must strip cleanly: {error}"));
+        let text = code
+            .iter()
+            .map(|tok| tok.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !text.contains("DROP_EXPR"),
+            "{label}: control must strip the test-only tail: {text}"
+        );
+    }
 }
 
 #[test]

@@ -1029,13 +1029,14 @@ fn cfg_test_macro_invocation_end(tokens: &[Tok], start: usize) -> Result<Option<
     let close_end = matching_delim_end(tokens, j, open, close)
         .ok_or_else(|| format!("unclosed #[cfg(test)] macro invocation starting at token {j}"))?;
     if open == "{" {
-        return consume_cfg_test_block_tail(tokens, close_end, tokens.len(), start).map(Some);
+        return consume_cfg_test_block_tail(tokens, close_end, tokens.len(), start, false)
+            .map(Some);
     }
     if tokens_is(tokens, close_end, ";") {
         return Ok(Some(close_end + 1));
     }
     if cfg_test_tail_continuation_start(tokens, close_end) {
-        return consume_cfg_test_block_tail(tokens, close_end, tokens.len(), start).map(Some);
+        return consume_cfg_test_block_tail(tokens, close_end, tokens.len(), start, true).map(Some);
     }
     Err(format!(
         "malformed #[cfg(test)] macro invocation missing semicolon at token {close_end}"
@@ -1395,11 +1396,27 @@ fn cfg_test_binary_op_len(tokens: &[Tok], j: usize) -> Option<usize> {
     }
 }
 
+fn cfg_test_statement_start_binary_op(tokens: &[Tok], j: usize, op_len: usize) -> bool {
+    let Some(tok) = tokens.get(j) else {
+        return false;
+    };
+    if tok.kind != TokKind::Punct {
+        return false;
+    }
+    match tok.text.as_str() {
+        "-" | "*" => op_len == 1,
+        "&" => op_len == 1 || (op_len == 2 && tokens_is(tokens, j + 1, "&")),
+        "|" => op_len == 1 || (op_len == 2 && tokens_is(tokens, j + 1, "|")),
+        _ => false,
+    }
+}
+
 fn consume_cfg_test_block_tail(
     tokens: &[Tok],
     start_after_block: usize,
     end: usize,
     statement_start: usize,
+    allow_statement_start_tail: bool,
 ) -> Result<usize, String> {
     let malformed =
         || format!("malformed attributed #[cfg(test)] expression at token {statement_start}");
@@ -1425,11 +1442,17 @@ fn consume_cfg_test_block_tail(
             continue;
         }
         if tokens_is(tokens, j, "(") {
+            if !allow_statement_start_tail && !continued {
+                break;
+            }
             j = matching_delim_end(tokens, j, "(", ")").ok_or_else(unclosed)?;
             continued = true;
             continue;
         }
         if tokens_is(tokens, j, "[") {
+            if !allow_statement_start_tail && !continued {
+                break;
+            }
             j = matching_delim_end(tokens, j, "[", "]").ok_or_else(unclosed)?;
             continued = true;
             continue;
@@ -1440,6 +1463,12 @@ fn consume_cfg_test_block_tail(
             continue;
         }
         if let Some(op_len) = cfg_test_binary_op_len(tokens, j) {
+            if !allow_statement_start_tail
+                && !continued
+                && cfg_test_statement_start_binary_op(tokens, j, op_len)
+            {
+                break;
+            }
             j = skip_cfg_test_operand(tokens, j + op_len, end)?;
             continued = true;
             continue;
@@ -1593,10 +1622,10 @@ fn find_cfg_test_statement_end(
                         }
                     }
                 }
-                return consume_cfg_test_block_tail(tokens, j, end, start).map(Some);
+                return consume_cfg_test_block_tail(tokens, j, end, start, false).map(Some);
             }
             if block_led {
-                return consume_cfg_test_block_tail(tokens, j, end, start).map(Some);
+                return consume_cfg_test_block_tail(tokens, j, end, start, false).map(Some);
             }
             continue;
         }
@@ -3194,6 +3223,64 @@ fn attributed_cfg_test_macro_tail_expressions_do_not_supply_recall_guard_evidenc
         valid_traits_source(),
     )
     .expect("production lane must remain after stripping valid macros");
+}
+
+#[test]
+fn attributed_cfg_test_block_tails_stop_before_statement_starting_tokens() {
+    let traits = valid_traits_source();
+    let mut missed = Vec::new();
+    for (label, statement) in [
+        ("paren open", "if true {} (\"AND m.content LIKE '{}'\");"),
+        ("bracket open", "if true {} [\"AND m.content LIKE '{}'\"];"),
+        ("ref open", "if true {} &\"AND m.content LIKE '{}'\";"),
+        (
+            "double-ref open",
+            "if true {} &&\"AND m.content LIKE '{}'\";",
+        ),
+        ("deref open", "if true {} *\"AND m.content LIKE '{}'\";"),
+        ("neg open", "if true {} -\"AND m.content LIKE '{}'\";"),
+        ("closure open", "if true {} || \"AND m.content LIKE '{}'\";"),
+        (
+            "closure-arg open",
+            "if true {} |_| \"AND m.content LIKE '{}'\";",
+        ),
+        ("block open", "{} (\"AND m.content LIKE '{}'\");"),
+        (
+            "brace macro open",
+            "decoy! {} (\"AND m.content LIKE '{}'\");",
+        ),
+    ] {
+        let fixture = format!(
+            "{}\nfn extra() {{\n    #[cfg(test)] {statement}\n}}\n",
+            valid_lane_source()
+        );
+        match check_raw_distance_semantic_contract(&[("ladybug.rs", fixture.as_str())], traits) {
+            Err(error) if error.contains("must never degrade to LIKE") => {}
+            Err(error) => missed.push(format!("{label}: wrong error: {error}")),
+            Ok(()) => missed.push(format!("{label}: accepted")),
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "statement-starting tails must leave LIKE in production: {missed:?}"
+    );
+    for (label, statement) in [
+        (
+            "paren macro control",
+            "decoy!()(\"AND m.content LIKE '{}'\");",
+        ),
+        (
+            "method chain control",
+            "{}.method(\"AND m.content LIKE '{}'\");",
+        ),
+    ] {
+        let fixture = format!(
+            "{}\nfn extra() {{\n    #[cfg(test)] {statement}\n}}\n",
+            valid_lane_source()
+        );
+        check_raw_distance_semantic_contract(&[("ladybug.rs", fixture.as_str())], traits)
+            .unwrap_or_else(|error| panic!("{label}: control must strip cleanly: {error}"));
+    }
 }
 
 #[test]
