@@ -2117,17 +2117,21 @@ fn audit_cls_oo(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
 }
 
 #[cfg(test)]
-fn audit_cls_oo_with_stats(g: &AuditGraph, t: &oxrdf::Triple) -> (Option<DerivationStep>, usize) {
+fn audit_cls_oo_with_stats(
+    g: &AuditGraph,
+    t: &oxrdf::Triple,
+) -> (Option<DerivationStep>, usize, bool) {
     audit_cls_oo_impl(g, t)
 }
 
-fn audit_cls_oo_impl(g: &AuditGraph, t: &oxrdf::Triple) -> (Option<DerivationStep>, usize) {
+fn audit_cls_oo_impl(g: &AuditGraph, t: &oxrdf::Triple) -> (Option<DerivationStep>, usize, bool) {
     if t.predicate.as_str() != RDF_TYPE {
-        return (None, 0);
+        return (None, 0, false);
     }
     let t_subject_term = nb_to_term(&t.subject);
     let mut cand = Vec::new();
     let mut max_arena: usize = 0;
+    let mut fuel_exhausted = false;
     for ax in g.triples_with_pred(OWL_ONE_OF) {
         if nb_to_term(&ax.subject) != t.object {
             continue;
@@ -2192,6 +2196,9 @@ fn audit_cls_oo_impl(g: &AuditGraph, t: &oxrdf::Triple) -> (Option<DerivationSte
             for first in &firsts {
                 for rest in &rests {
                     if fuel == 0 {
+                        // #746 F0073: surface exhaustion so callers can
+                        // distinguish "no proof found" from "search truncated".
+                        fuel_exhausted = true;
                         break 'bfs;
                     }
                     fuel = fuel.saturating_sub(1);
@@ -2225,7 +2232,11 @@ fn audit_cls_oo_impl(g: &AuditGraph, t: &oxrdf::Triple) -> (Option<DerivationSte
         // in `cand`; unexplored branches after fuel exhaustion simply emit no
         // candidates (fail-closed for unreached members).
     }
-    (pick_minimal_step(Owl2RlRuleId::ClsOo, cand, t), max_arena)
+    (
+        pick_minimal_step(Owl2RlRuleId::ClsOo, cand, t),
+        max_arena,
+        fuel_exhausted,
+    )
 }
 
 /// Zero-premise universe axioms emitted by the engine (owl:Thing / owl:Class /
@@ -2785,10 +2796,19 @@ fn same_as_post_pass(
                 continue;
             }
             if values.len() > policy.max_group_values {
-                // Work cap, not a caller budget: skip this oversized group and
-                // keep the certified prefix; never present partial closure as complete.
-                truncated = true;
-                continue;
+                // #746 F0036: oversized group is only a problem if it would add
+                // new pairs; fully-existing groups consume no cap.
+                let has_new_pair = values.iter().enumerate().any(|(i, y1)| {
+                    values[i + 1..]
+                        .iter()
+                        .any(|y2| same_as_pair_adds_new(&out, existing, y1, y2))
+                });
+                if has_new_pair {
+                    // Work cap, not a caller budget: skip this oversized group and
+                    // keep the certified prefix; never present partial closure as complete.
+                    truncated = true;
+                    continue;
+                }
             }
             for (i, y1) in values.iter().enumerate() {
                 for y2 in &values[i + 1..] {
@@ -2848,10 +2868,19 @@ fn same_as_post_pass(
                 continue;
             }
             if subjects.len() > policy.max_group_values {
-                // Work cap, not a caller budget: skip this oversized group and
-                // keep the certified prefix; never present partial closure as complete.
-                truncated = true;
-                continue;
+                // #746 F0036: oversized group is only a problem if it would add
+                // new pairs; fully-existing groups consume no cap.
+                let has_new_pair = subjects.iter().enumerate().any(|(i, s1)| {
+                    subjects[i + 1..]
+                        .iter()
+                        .any(|s2| same_as_pair_adds_new(&out, existing, s1, s2))
+                });
+                if has_new_pair {
+                    // Work cap, not a caller budget: skip this oversized group and
+                    // keep the certified prefix; never present partial closure as complete.
+                    truncated = true;
+                    continue;
+                }
             }
             for (i, s1) in subjects.iter().enumerate() {
                 for s2 in &subjects[i + 1..] {
@@ -3001,22 +3030,33 @@ fn equality_closure_post_pass(
                 // Only genuinely new pairs count against the per-class cap:
                 // an already-closed class joined by one member must not be
                 // rejected for pairs that are already present.
+                // #746 F0022: check structured out-map before formatting NT.
+                if out.values().any(|t| t == &triple) {
+                    // #746 F0059: skipped candidates still consume work budget.
+                    charge_same_as_work(work)?;
+                    continue;
+                }
                 let nt = nt_triple(&triple);
-                if existing.contains(&nt) || out.contains_key(&nt) {
+                if existing.contains(&nt) {
+                    // #746 F0059: skipped candidates still consume work budget.
+                    charge_same_as_work(work)?;
                     continue;
                 }
                 class_pairs += 1;
-                charge_same_as_work(work)?;
+                // #746 F0058: check local cap before charging global work so a
+                // local truncation is reported as truncation, not global error.
                 if class_pairs > policy.max_pairs_per_class {
                     // Work cap, not a caller budget: truncate this class, keep others.
                     truncated = true;
                     class_pair_capped = true;
                     break 'eq_pairs;
                 }
-                if !push_bounded_candidate(&mut out, existing, triple, remaining_budget) {
+                charge_same_as_work(work)?;
+                if out.len() >= remaining_budget {
                     truncated = true;
                     return Ok((out.into_values().collect(), truncated));
                 }
+                out.insert(nt, triple);
             }
         }
         if class_pair_capped {
@@ -3226,8 +3266,25 @@ fn verify_step_schema(step: &DerivationStep) -> bool {
         return false;
     }
     let min = step.rule.min_premise_count();
+    // #746 F0054: arity gate requires >= min premises (raw count preserved for
+    // compatibility with existing proof shapes; duplicate-premise rejection
+    // would need producer-side normalization).
     if premises.len() < min {
         return false;
+    }
+    // #746 F0074: conclusion must be term-bound to premises, not merely
+    // same-shaped. At least one conclusion subject/object term must appear in
+    // some premise subject/object; zero-premise rules are exempt.
+    if !premises.is_empty() {
+        let concl_terms = [nt_subject(&concl.subject), nt_term(&concl.object)];
+        let mut premise_terms: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for p in &premises {
+            premise_terms.insert(nt_subject(&p.subject));
+            premise_terms.insert(nt_term(&p.object));
+        }
+        if !concl_terms.iter().any(|t| premise_terms.contains(t)) {
+            return false;
+        }
     }
     let pred = concl.predicate.as_str();
     let has_pred = |p: &str| premises.iter().any(|t| t.predicate.as_str() == p);
@@ -4864,23 +4921,12 @@ mod tests {
             same_as_truncated,
             "sameAs post-pass must signal a budget hit, not silently overrun"
         );
+        // #746 F0052: assert the exact kept prefix, not only flag+count.
+        let expected_same_as = vec![ex_tb(y, OWL_SAME_AS, z), ex_tb(z, OWL_SAME_AS, y)];
         assert_eq!(
-            same_as.len(),
-            2,
-            "sameAs post-pass must return a pair-complete in-budget prefix"
+            same_as, expected_same_as,
+            "sameAs post-pass must keep the exact pair-complete prefix"
         );
-        for t in &same_as {
-            let reverse = oxrdf::Triple::new(
-                term_to_nb(&t.object).expect("sameAs object is a resource"),
-                iri(OWL_SAME_AS),
-                nb_to_term(&t.subject),
-            );
-            assert!(
-                same_as.contains(&reverse),
-                "a truncated prefix must not split a symmetric pair: {}",
-                nt_triple(t)
-            );
-        }
 
         let (a, b, c) = ("http://ex.org/a", "http://ex.org/b", "http://ex.org/c");
         let eq_triples = vec![
@@ -4900,10 +4946,11 @@ mod tests {
             equality_truncated,
             "equality post-pass must signal a budget hit, not silently overrun"
         );
+        // #746 F0052: exact kept prefix.
         assert_eq!(
-            equality.len(),
-            1,
-            "equality post-pass must return the in-budget prefix"
+            equality,
+            vec![ex_tb(a, OWL_SAME_AS, c)],
+            "equality post-pass must keep the exact in-budget prefix"
         );
     }
 
@@ -6487,6 +6534,11 @@ mod tests {
             out.len()
         );
         assert!(out.iter().all(|t| t.predicate.as_str() == OWL_SAME_AS));
+        // #746 F0429: pin work counter (not just output) at the bounded limit.
+        assert!(
+            work > 0 && work < SAME_AS_WORK_POLICY.max_work_ops,
+            "work counter must be charged and stay within the global work policy: {work}"
+        );
     }
 
     /// #672 N-Q3: a 3-member equality class is transitively joined and
@@ -6807,32 +6859,49 @@ mod tests {
             "http://ex.org/p2",
         ));
 
+        let sco2 = nt_triple(&ex_tb(
+            "http://ex.org/a2",
+            RDFS_SUBCLASS_OF,
+            "http://ex.org/b2",
+        ));
+        let eqp2 = nt_triple(&ex_tb(
+            "http://ex.org/p1b",
+            OWL_EQUIV_PROP,
+            "http://ex.org/p2b",
+        ));
+        let spo2 = nt_triple(&ex_tb(
+            "http://ex.org/p1b",
+            RDFS_SUBPROP_OF,
+            "http://ex.org/p2b",
+        ));
+        let same2 = nt_triple(&ex_tb("http://ex.org/a2", OWL_SAME_AS, "http://ex.org/b2"));
+
         // PrpEqp/CaxSco/CaxEqc share one arm (cross-family premise accepted).
         assert!(verify_step_schema(&mk(
             Owl2RlRuleId::PrpEqp,
-            vec![sco.clone(), sco.clone()],
+            vec![sco.clone(), sco2.clone()],
             sco.clone()
         )));
         assert!(verify_step_schema(&mk(
             Owl2RlRuleId::CaxSco,
-            vec![eqp.clone(), eqp.clone()],
+            vec![eqp.clone(), eqp2.clone()],
             eqp.clone()
         )));
         assert!(verify_step_schema(&mk(
             Owl2RlRuleId::CaxEqc,
-            vec![sco.clone(), sco.clone()],
+            vec![sco.clone(), sco2.clone()],
             sco.clone()
         )));
 
         // RdfsScoTrans/ScmSpo share one arm.
         assert!(verify_step_schema(&mk(
             Owl2RlRuleId::RdfsScoTrans,
-            vec![spo.clone(), spo.clone()],
+            vec![spo.clone(), spo2.clone()],
             spo.clone()
         )));
         assert!(verify_step_schema(&mk(
             Owl2RlRuleId::ScmSpo,
-            vec![sco.clone(), sco.clone()],
+            vec![sco.clone(), sco2.clone()],
             sco.clone()
         )));
 
@@ -6844,7 +6913,7 @@ mod tests {
         )));
         assert!(verify_step_schema(&mk(
             Owl2RlRuleId::EqTrans,
-            vec![same.clone(), same.clone()],
+            vec![same.clone(), same2.clone()],
             same.clone()
         )));
 
@@ -6910,15 +6979,106 @@ mod tests {
             }
         }
 
+        // #746 F0050: neuter the named arm condition and assert the fixture
+        // flips to accepted, proving rejection came from that arm (not some
+        // other schema condition).
+        fn neuter_step(step: &DerivationStep, br: &ArmBreak) -> DerivationStep {
+            let mut premises: Vec<oxrdf::Triple> = step
+                .premises
+                .iter()
+                .map(|p| parse_nt_triple(p).expect("premise"))
+                .collect();
+            let mut conclusion = parse_nt_triple(&step.conclusion).expect("conclusion");
+            match br {
+                ArmBreak::MissingPremisePred(p) => {
+                    // Replace a neutral fill premise (keeps other required
+                    // premises intact) with one carrying the required predicate
+                    // and bound to the conclusion subject for F0074 binding.
+                    let fixed = oxrdf::Triple::new(
+                        conclusion.subject.clone(),
+                        iri(p),
+                        named_term("http://ex.org/fixedo"),
+                    );
+                    if let Some(pos) = premises
+                        .iter()
+                        .position(|t| t.predicate.as_str() == "http://ex.org/fillp")
+                    {
+                        premises[pos] = fixed;
+                    } else {
+                        premises.push(fixed);
+                    }
+                }
+                ArmBreak::MissingPremiseObject(o) => {
+                    let pred = premises[0].predicate.clone();
+                    let s = premises[0].subject.clone();
+                    premises[0] = oxrdf::Triple::new(s, pred, named_term(o));
+                }
+                ArmBreak::ConclusionPredNot(p) => {
+                    conclusion = oxrdf::Triple::new(
+                        conclusion.subject.clone(),
+                        iri(p),
+                        conclusion.object.clone(),
+                    );
+                }
+                ArmBreak::ConclusionPredNotAny(ps) => {
+                    conclusion = oxrdf::Triple::new(
+                        conclusion.subject.clone(),
+                        iri(ps[0]),
+                        conclusion.object.clone(),
+                    );
+                }
+                ArmBreak::ConclusionObjectNot(o) => {
+                    conclusion = oxrdf::Triple::new(
+                        conclusion.subject.clone(),
+                        conclusion.predicate.clone(),
+                        named_term(o),
+                    );
+                }
+                ArmBreak::ConclusionObjectNotAny(os) => {
+                    conclusion = oxrdf::Triple::new(
+                        conclusion.subject.clone(),
+                        conclusion.predicate.clone(),
+                        named_term(os[0]),
+                    );
+                }
+            }
+            // Ensure F0074 binding (subject/object): if conclusion shares no
+            // subject/object term with premises, add a binding premise.
+            let concl_terms = [nt_subject(&conclusion.subject), nt_term(&conclusion.object)];
+            let mut premise_terms: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for pr in &premises {
+                premise_terms.insert(nt_subject(&pr.subject));
+                premise_terms.insert(nt_term(&pr.object));
+            }
+            if !concl_terms.iter().any(|t| premise_terms.contains(t)) {
+                premises.push(oxrdf::Triple::new(
+                    conclusion.subject.clone(),
+                    iri("http://ex.org/bind"),
+                    named_term("http://ex.org/bind"),
+                ));
+            }
+            DerivationStep {
+                rule: step.rule,
+                premises: premises.iter().map(nt_triple).collect(),
+                conclusion: nt_triple(&conclusion),
+            }
+        }
+
         let nt = |s: &str, p: &str, o: &str| nt_triple(&ex_tb(s, p, o));
         // Neutral premise: no rdf:type and no OWL/RDFS vocabulary predicate, so
-        // it never satisfies an arm by accident.
-        let fill = || {
-            nt(
-                "http://ex.org/fill",
-                "http://ex.org/fillp",
-                "http://ex.org/fill",
-            )
+        // it never satisfies an arm by accident. Distinct per call (F0054).
+        let fill = {
+            let n = std::cell::Cell::new(0u32);
+            move || {
+                let i = n.get();
+                n.set(i + 1);
+                nt(
+                    &format!("http://ex.org/fill{i}"),
+                    "http://ex.org/fillp",
+                    &format!("http://ex.org/fillo{i}"),
+                )
+            }
         };
         let other = "http://ex.org/other";
         let concl = |p: &str| nt("http://ex.org/x", p, "http://ex.org/C");
@@ -7246,13 +7406,21 @@ mod tests {
             );
             let step = DerivationStep {
                 rule,
-                premises,
-                conclusion,
+                premises: premises.clone(),
+                conclusion: conclusion.clone(),
             };
             assert!(
                 !verify_step_schema(&step),
                 "schema gate must reject mismatched shape for {}",
                 step.rule.as_str()
+            );
+            // #746 F0050: neutering the named arm condition must flip this
+            // fixture to accepted, proving the rejection came from that arm.
+            let fixed = neuter_step(&step, &arm_break);
+            assert!(
+                verify_step_schema(&fixed),
+                "{}: neutering {arm_break:?} must flip fixture to accepted (rejection was not caused by this arm)",
+                rule.as_str()
             );
         }
         // No rule arm is left uncovered.
@@ -7261,6 +7429,119 @@ mod tests {
                 covered.contains(rule.as_str()),
                 "missing fixture for {}",
                 rule.as_str()
+            );
+        }
+    }
+
+    /// #746 F0074: well-formed but unrelated premises/conclusion must be rejected.
+    #[test]
+    fn verify_step_schema_rejects_unrelated_premises_and_conclusion() {
+        let nt = |s: &str, p: &str, o: &str| nt_triple(&ex_tb(s, p, o));
+        // Shape satisfies PrpSpo1 (has subPropertyOf premise, 2 premises) but
+        // conclusion shares no term with any premise.
+        let step = DerivationStep {
+            rule: Owl2RlRuleId::PrpSpo1,
+            premises: vec![
+                nt("http://ex.org/p1", RDFS_SUBPROP_OF, "http://ex.org/p2"),
+                nt("http://ex.org/a", "http://ex.org/p1", "http://ex.org/b"),
+            ],
+            conclusion: nt(
+                "http://ex.org/unrelated",
+                "http://ex.org/p9",
+                "http://ex.org/other",
+            ),
+        };
+        assert!(
+            !verify_step_schema(&step),
+            "unrelated conclusion must be rejected"
+        );
+    }
+
+    /// #746 F0053: grouped OR arms (PrpEqp/CaxSco/CaxEqc share one arm) must
+    /// have one fixture per alternative; neutering one alternative flips it red.
+    #[test]
+    fn verify_step_schema_grouped_or_arm_alternatives_are_individually_exercised() {
+        let nt = |s: &str, p: &str, o: &str| nt_triple(&ex_tb(s, p, o));
+        let fill = || {
+            nt(
+                "http://ex.org/fill",
+                "http://ex.org/fillp",
+                "http://ex.org/fill",
+            )
+        };
+        let other = "http://ex.org/other";
+        // The shared arm accepts when: has_pred(pred) OR has_pred(OWL_EQUIV_PROP)
+        // OR has_pred(RDFS_SUBCLASS_OF) OR has_pred(OWL_EQUIV_CLASS).
+        // For each alternative, build an accepted step that relies on ONLY that
+        // alternative, then break that alternative and assert rejection.
+        for rule in [
+            Owl2RlRuleId::PrpEqp,
+            Owl2RlRuleId::CaxSco,
+            Owl2RlRuleId::CaxEqc,
+        ] {
+            // alt 1: conclusion predicate matches a premise predicate
+            let step_pred = DerivationStep {
+                rule,
+                premises: vec![nt("http://ex.org/x", other, "http://ex.org/y"), fill()],
+                conclusion: nt("http://ex.org/x", other, "http://ex.org/y"),
+            };
+            assert!(verify_step_schema(&step_pred), "{rule:?} alt pred");
+            let mut broken = step_pred.clone();
+            broken.premises[0] = fill();
+            assert!(
+                !verify_step_schema(&broken),
+                "{rule:?} alt pred neutered must reject"
+            );
+
+            // alt 2: OWL_EQUIV_PROP premise (bound to conclusion subject)
+            let step_eqp = DerivationStep {
+                rule,
+                premises: vec![
+                    nt("http://ex.org/x", OWL_EQUIV_PROP, "http://ex.org/b"),
+                    fill(),
+                ],
+                conclusion: nt("http://ex.org/x", other, "http://ex.org/y"),
+            };
+            assert!(verify_step_schema(&step_eqp), "{rule:?} alt equivProp");
+            let mut broken = step_eqp.clone();
+            broken.premises[0] = fill();
+            assert!(
+                !verify_step_schema(&broken),
+                "{rule:?} alt equivProp neutered must reject"
+            );
+
+            // alt 3: RDFS_SUBCLASS_OF premise (bound to conclusion subject)
+            let step_sco = DerivationStep {
+                rule,
+                premises: vec![
+                    nt("http://ex.org/x", RDFS_SUBCLASS_OF, "http://ex.org/b"),
+                    fill(),
+                ],
+                conclusion: nt("http://ex.org/x", other, "http://ex.org/y"),
+            };
+            assert!(verify_step_schema(&step_sco), "{rule:?} alt subClassOf");
+            let mut broken = step_sco.clone();
+            broken.premises[0] = fill();
+            assert!(
+                !verify_step_schema(&broken),
+                "{rule:?} alt subClassOf neutered must reject"
+            );
+
+            // alt 4: OWL_EQUIV_CLASS premise (bound to conclusion subject)
+            let step_eqc = DerivationStep {
+                rule,
+                premises: vec![
+                    nt("http://ex.org/x", OWL_EQUIV_CLASS, "http://ex.org/b"),
+                    fill(),
+                ],
+                conclusion: nt("http://ex.org/x", other, "http://ex.org/y"),
+            };
+            assert!(verify_step_schema(&step_eqc), "{rule:?} alt equivClass");
+            let mut broken = step_eqc.clone();
+            broken.premises[0] = fill();
+            assert!(
+                !verify_step_schema(&broken),
+                "{rule:?} alt equivClass neutered must reject"
             );
         }
     }
@@ -8118,7 +8399,7 @@ mod tests {
         // Direct audit: should not loop/panic and should be bounded by fuel.
         // With fuel < 400, the walk is truncated (fail-closed) for unexplored
         // branches.
-        let (step, max_arena) = audit_cls_oo_with_stats(&g, &target);
+        let (step, max_arena, exhausted) = audit_cls_oo_with_stats(&g, &target);
         assert!(fuel_budget < 20 * 20);
         assert!(
             max_arena <= fuel_budget,
@@ -8126,6 +8407,7 @@ mod tests {
             max_arena,
             fuel_budget
         );
+        assert!(exhausted, "this setup must exhaust cls-oo fuel");
         // A proof found before exhaustion is still a sound positive witness
         // (truncation only hides alternatives, it cannot invalidate one): every
         // premise must be a real graph triple and the conclusion must be `target`.
@@ -8143,10 +8425,26 @@ mod tests {
         // fuel budget yields no proof. m19 is the last of 20 firsts, i.e. pair
         // 381+, beyond the 180-pair budget.
         let unreachable = ex_tb("http://ex.org/m19", RDF_TYPE, "http://ex.org/C");
-        let (late_step, _) = audit_cls_oo_with_stats(&g, &unreachable);
+        let (late_step, _, exhausted2) = audit_cls_oo_with_stats(&g, &unreachable);
         assert!(
             late_step.is_none(),
             "fuel-exhausted search must not claim a proof it never reached"
+        );
+        assert!(
+            exhausted2,
+            "unreachable member search must report fuel exhaustion"
+        );
+
+        // #746 F0073: a complete empty result is distinguishable from exhaustion.
+        let empty_g = AuditGraph::new(vec![ex_tb("http://ex.org/s", RDF_TYPE, "http://ex.org/X")]);
+        let (no_step, _, exhausted_empty) = audit_cls_oo_with_stats(
+            &empty_g,
+            &ex_tb("http://ex.org/s", RDF_TYPE, "http://ex.org/X"),
+        );
+        assert!(no_step.is_none());
+        assert!(
+            !exhausted_empty,
+            "complete empty result must not be reported as exhausted"
         );
     }
 
