@@ -26,10 +26,10 @@ M0_GUARD_DELTA_ARTIFACT = (
     / "docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json"
 )
 BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
-EXPECTED_M0_GUARD_DELTA_ADDITIONS = 56
+EXPECTED_M0_GUARD_DELTA_ADDITIONS = 66
 EXPECTED_M0_GUARD_DELTA_CHANGES = 3
 EXPECTED_M0_GUARD_DELTA_SHA256 = (
-    "4b7bf419f8f4755a6bab1c5c0363d1d84649bacecc26a62a8eb5fab5899f647d"
+    "f4ff00d87c271c89e5ea7b6bf2fa23696d0c46edad80ec6295ca07a202f0bb6d"
 )
 AUTHORITATIVE_TEST_LIST_COMMAND = (
     "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list"
@@ -574,20 +574,77 @@ fn second<'a>(x: &'a str) -> &'a str { x }
         )
 
     def test_verify_passes_pure_relocation(self) -> None:
-        self.write_base()
-        base = self.root / "base.json"
-        self.assertEqual(inventory(self.root, base).returncode, 0)
-        source = (self.root / "src/store/ladybug.rs").read_text()
-        start = source.index("fn helper(")
-        end = source.index("const N:")
-        moved = source[start:end]
         write(
             self.root,
             "src/store/ladybug.rs",
-            source[:start] + source[end:],
+            "mod helpers {\n    fn helper() -> i32 { 7 }\n}\nfn root() {}\n",
         )
-        write(self.root, "src/store/ladybug/helpers.rs", moved)
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            "mod helpers;\nfn root() {}\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/helpers.rs",
+            "fn helper() -> i32 { 7 }\n",
+        )
         result = verify(base, self.root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_cross_module_relocation_requires_move_map_with_approved_delta(self) -> None:
+        write(self.root, "src/store/ladybug.rs", "mod a;\nmod b;\n")
+        write(self.root, "src/store/ladybug/a.rs", "fn same_name() { 1 }\n")
+        write(self.root, "src/store/ladybug/b.rs", "fn other() { 2 }\n")
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+
+        write(self.root, "src/store/ladybug.rs", "mod a;\nmod b;\nfn approved() { 3 }\n")
+        write(self.root, "src/store/ladybug/a.rs", "// moved out\n")
+        write(
+            self.root,
+            "src/store/ladybug/b.rs",
+            "fn other() { 2 }\nfn same_name() { 1 }\n",
+        )
+        current = self.root / "current.json"
+        self.assertEqual(inventory(self.root, current).returncode, 0)
+        delta = self.root / "delta.json"
+        write_delta(
+            delta,
+            {
+                "schema_version": 1,
+                "additions": [
+                    {
+                        "key": "fn:store::ladybug::approved",
+                        "hash": item_hashes(current)["fn:store::ladybug::approved"],
+                    }
+                ],
+                "changes": [],
+            },
+        )
+        result = verify(base, self.root, "--approved-delta", str(delta))
+        self.assertNotEqual(result.returncode, 0)
+        combined = (result.stdout + result.stderr).lower()
+        self.assertIn("fn:store::ladybug::a::same_name", combined)
+        self.assertIn("fn:store::ladybug::b::same_name", combined)
+
+        write(self.root, "src/store/ladybug.rs", "mod a;\nmod b;\n")
+        move_map = self.root / "move-map.json"
+        move_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "fn:store::ladybug::a::same_name": (
+                            "fn:store::ladybug::b::same_name"
+                        )
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(base, self.root, "--move-map", str(move_map))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_verify_fails_on_dropped_item(self) -> None:
@@ -700,11 +757,13 @@ fn second<'a>(x: &'a str) -> &'a str { x }
         write(
             self.root,
             "src/store/ladybug.rs",
-            """tokio::task_local! {
-    static FIRST: i32;
-}
-tokio::task_local! {
-    static SECOND: i32;
+            """mod helpers {
+    tokio::task_local! {
+        static FIRST: i32;
+    }
+    tokio::task_local! {
+        static SECOND: i32;
+    }
 }
 """,
         )
@@ -713,15 +772,23 @@ tokio::task_local! {
         self.assertEqual(
             keys(base),
             {
-                "macro_call:store::ladybug::tokio::task_local!::FIRST",
-                "macro_call:store::ladybug::tokio::task_local!::SECOND",
+                "mod:store::ladybug::helpers",
+                "macro_call:store::ladybug::helpers::tokio::task_local!::FIRST",
+                "macro_call:store::ladybug::helpers::tokio::task_local!::SECOND",
             },
         )
-        source = (self.root / "src/store/ladybug.rs").read_text()
-        start = source.index("tokio::task_local!", source.index("FIRST"))
-        moved = source[start:]
-        write(self.root, "src/store/ladybug.rs", source[:start])
-        write(self.root, "src/store/ladybug/helpers.rs", moved)
+        write(self.root, "src/store/ladybug.rs", "mod helpers;\n")
+        write(
+            self.root,
+            "src/store/ladybug/helpers.rs",
+            """tokio::task_local! {
+    static FIRST: i32;
+}
+tokio::task_local! {
+    static SECOND: i32;
+}
+""",
+        )
         result = verify(base, self.root)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -1123,7 +1190,20 @@ fn nested<const N: usize>() -> Wrap<{ N }> {
             "src/store/ladybug.rs",
             source[:make_start] + source[make_end:],
         )
-        result = verify(base, self.root)
+        move_map = self.root / "move-map.json"
+        move_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "fn:store::ladybug::make": (
+                            "fn:store::ladybug::helpers::make"
+                        )
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(base, self.root, "--move-map", str(move_map))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_inventory_captures_traits_and_type_aliases(self) -> None:
@@ -2289,6 +2369,51 @@ const B: &[u8] = include_bytes!("b.bin");
         self.assertEqual(
             doc["counts"]["by_rule"], {rule: 0 for rule in self.clustered_rules}
         )
+
+    def test_layout_parent_symlink_is_rejected(self) -> None:
+        write(self.root, "external/store/ladybug.rs", "fn root() {}\n")
+        (self.root / "src").mkdir(parents=True, exist_ok=True)
+        os.symlink(
+            str(self.root / "external" / "store"),
+            self.root / "src" / "store",
+        )
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
+        self.assertEqual(
+            [(v["rule"], v["path"]) for v in doc["violations"]],
+            [("symlink", "src/store")],
+        )
+        self.assertEqual(doc["files"], [])
+        report = self.parse_layout(run_layout(self.root), 0)
+        self.assertEqual(
+            [(v["rule"], v["path"]) for v in report["violations"]],
+            [("symlink", "src/store")],
+        )
+        self.assertEqual(report["files"], [])
+
+        other = self.root / "external-src"
+        write(other, "src/store/ladybug.rs", "fn root() {}\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            root_src = root / "src"
+            os.symlink(str(other / "src"), str(root_src))
+            doc = self.parse_layout(run_layout(root, "--enforce"), 1)
+            self.assertEqual(
+                [(v["rule"], v["path"]) for v in doc["violations"]],
+                [("symlink", "src")],
+            )
+            self.assertEqual(doc["files"], [])
+
+    def test_inventory_and_verify_reject_symlinked_ancestors(self) -> None:
+        write(self.root, "external/store/ladybug.rs", "fn root() {}\n")
+        (self.root / "src").mkdir(parents=True, exist_ok=True)
+        os.symlink(
+            str(self.root / "external" / "store"),
+            self.root / "src" / "store",
+        )
+        result = inventory(self.root, self.root / "manifest.json")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("symlink", result.stderr.lower())
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_layout_multiple_violations_are_sorted_and_counted(self) -> None:
         write(

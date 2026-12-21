@@ -41426,6 +41426,51 @@ eurostrata\src\daemon.rs",
         }
     }
 
+    fn check_module_path_components(path: &std::path::Path) -> Result<(), String> {
+        let manifest_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let temp_root = std::env::temp_dir();
+        let current = std::env::current_dir().ok();
+        let mut anchors = vec![
+            manifest_root.to_path_buf(),
+            temp_root,
+            std::path::PathBuf::from("/tmp"),
+            std::path::PathBuf::from("/private/tmp"),
+        ];
+        if let Some(cwd) = current {
+            anchors.push(cwd);
+        }
+        let mut anchor_rel = None;
+        for anchor in anchors {
+            if let Ok(rel) = path.strip_prefix(&anchor) {
+                anchor_rel = Some((anchor, rel.to_path_buf()));
+                break;
+            }
+        }
+        let (anchor, rel) = match anchor_rel {
+            Some(value) => value,
+            None => {
+                if path.is_absolute() {
+                    return Ok(());
+                }
+                (std::path::PathBuf::new(), path.to_path_buf())
+            }
+        };
+        let mut cur = anchor;
+        for component in rel.components() {
+            cur.push(component.as_os_str());
+            let meta = std::fs::symlink_metadata(&cur).map_err(|e| {
+                format!("module path component {} is unreadable: {e}", cur.display())
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "module path component is a symlink and will not be followed: {}",
+                    cur.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Reads the active Ladybug module tree: root `ladybug.rs` plus every
     /// regular `.rs` file beneath sibling `ladybug/` recursively. Symlinks are
     /// never followed.
@@ -41450,6 +41495,7 @@ eurostrata\src\daemon.rs",
                 root_file.display()
             ));
         }
+        check_module_path_components(root_file)?;
         let parent = root_file
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."));
@@ -41549,7 +41595,7 @@ eurostrata\src\daemon.rs",
         bytes.get(at..at + pat.len()) == Some(pat)
     }
 
-    fn raw_string_end(bytes: &[u8], at: usize) -> Option<usize> {
+    fn raw_string_end(bytes: &[u8], at: usize) -> Result<Option<usize>, String> {
         let mut j = at + 1;
         let mut hashes = 0usize;
         while j < bytes.len() && bytes[j] == b'#' {
@@ -41557,7 +41603,7 @@ eurostrata\src\daemon.rs",
             j += 1;
         }
         if j >= bytes.len() || bytes[j] != b'"' {
-            return None;
+            return Ok(None);
         }
         j += 1;
         while j < bytes.len() {
@@ -41567,15 +41613,15 @@ eurostrata\src\daemon.rs",
                     seen += 1;
                 }
                 if seen == hashes {
-                    return Some(j + 1 + hashes);
+                    return Ok(Some(j + 1 + hashes));
                 }
             }
             j += 1;
         }
-        Some(bytes.len())
+        Err("unterminated raw string literal".to_string())
     }
 
-    fn normal_string_end(bytes: &[u8], quote: usize) -> Option<usize> {
+    fn normal_string_end(bytes: &[u8], quote: usize) -> Result<usize, String> {
         let mut j = quote + 1;
         while j < bytes.len() {
             if bytes[j] == b'\\' {
@@ -41583,30 +41629,42 @@ eurostrata\src\daemon.rs",
                 continue;
             }
             if bytes[j] == b'"' {
-                return Some(j + 1);
+                return Ok(j + 1);
             }
             j += 1;
         }
-        Some(bytes.len())
+        Err("unterminated string literal".to_string())
     }
 
-    fn char_literal_end(bytes: &[u8], quote: usize) -> Option<usize> {
+    fn label_keyword_before_quote(bytes: &[u8], quote: usize) -> bool {
+        let mut end = quote;
+        while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        let mut start = end;
+        while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+            start -= 1;
+        }
+        matches!(&bytes[start..end], b"break" | b"continue")
+    }
+
+    fn char_literal_end(bytes: &[u8], quote: usize) -> Result<Option<usize>, String> {
         let j = quote + 1;
         if j >= bytes.len() {
-            return None;
+            return Err("unterminated char literal".to_string());
         }
         if bytes[j] == b'\\' {
             let mut k = j + 2;
             while k < bytes.len() && k <= quote + 16 {
                 if bytes[k] == b'\'' {
-                    return Some(k + 1);
+                    return Ok(Some(k + 1));
                 }
                 if bytes[k] == b'\n' {
-                    return None;
+                    return Err("unterminated char literal".to_string());
                 }
                 k += 1;
             }
-            return None;
+            return Err("unterminated char literal".to_string());
         }
         let width = if bytes[j] < 0x80 {
             1
@@ -41620,63 +41678,260 @@ eurostrata\src\daemon.rs",
             1
         };
         if j + width < bytes.len() && bytes[j + width] == b'\'' {
-            Some(j + width + 1)
-        } else {
-            None
+            return Ok(Some(j + width + 1));
         }
+        if bytes[j].is_ascii_alphabetic() || bytes[j] == b'_' {
+            let mut k = j + 1;
+            while k < bytes.len() && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
+                k += 1;
+            }
+            let lifetime_tail = k < bytes.len()
+                && matches!(
+                    bytes[k],
+                    b' ' | b'\t'
+                        | b'\n'
+                        | b'\r'
+                        | b'>'
+                        | b','
+                        | b')'
+                        | b'+'
+                        | b':'
+                        | b']'
+                        | b'='
+                        | b'{'
+                        | b'&'
+                );
+            let label_tail =
+                k < bytes.len() && bytes[k] == b';' && label_keyword_before_quote(bytes, quote);
+            if lifetime_tail || label_tail {
+                return Ok(None);
+            }
+            return Err("unterminated char literal".to_string());
+        }
+        Err("unterminated char literal".to_string())
     }
 
     /// End of a Rust string/raw-string/char literal starting at `i`, if one
-    /// starts there. Lifetimes (`'a`) are not literals and return `None`.
-    fn rust_literal_end(bytes: &[u8], i: usize) -> Option<usize> {
+    /// starts there. Lifetimes (`'a`) are not literals and return `Ok(None)`.
+    fn rust_literal_end(bytes: &[u8], i: usize) -> Result<Option<usize>, String> {
         if i >= bytes.len() {
-            return None;
+            return Ok(None);
         }
         if (bytes[i] == b'b' || bytes[i] == b'c') && i + 1 < bytes.len() {
             if bytes[i + 1] == b'r' {
                 return raw_string_end(bytes, i + 1);
             }
             if bytes[i + 1] == b'"' {
-                return normal_string_end(bytes, i + 1);
+                return normal_string_end(bytes, i + 1).map(Some);
             }
             if bytes[i + 1] == b'\'' {
                 return char_literal_end(bytes, i + 1);
             }
-            return None;
+            return Ok(None);
         }
         match bytes[i] {
             b'r' => raw_string_end(bytes, i),
-            b'"' => normal_string_end(bytes, i),
+            b'"' => normal_string_end(bytes, i).map(Some),
             b'\'' => char_literal_end(bytes, i),
-            _ => None,
+            _ => Ok(None),
         }
     }
 
-    fn cfg_test_attr_end(bytes: &[u8], start: usize) -> Option<usize> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CfgValue {
+        True,
+        False,
+        Unknown,
+    }
+
+    fn bytes_contain_ident(
+        bytes: &[u8],
+        start: usize,
+        end: usize,
+        name: &[u8],
+    ) -> Result<bool, String> {
+        let mut i = start;
+        while i < end {
+            if let Some(lit_end) = rust_literal_end(bytes, i)? {
+                i = lit_end.min(end);
+                continue;
+            }
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let ident_start = i;
+                i += 1;
+                while i < end && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if &bytes[ident_start..i] == name {
+                    return Ok(true);
+                }
+                continue;
+            }
+            i += 1;
+        }
+        Ok(false)
+    }
+
+    fn parse_cfg_byte_expr(
+        bytes: &[u8],
+        pos: &mut usize,
+        end: usize,
+        contains_test: &mut bool,
+    ) -> Result<CfgValue, String> {
+        *pos = skip_rust_ws(bytes, *pos);
+        let ident_start = *pos;
+        let Some(ident_end) = rust_ident_end(bytes, ident_start) else {
+            return Err("expected cfg predicate name".to_string());
+        };
+        if ident_end > end {
+            return Err("malformed cfg predicate".to_string());
+        }
+        let ident = &bytes[ident_start..ident_end];
+        *pos = skip_rust_ws(bytes, ident_end);
+        if ident == b"test" {
+            *contains_test = true;
+            if bytes.get(*pos) == Some(&b'=') {
+                return Err("unsupported cfg(test) value predicate".to_string());
+            }
+            return Ok(CfgValue::False);
+        }
+        if ident == b"any" || ident == b"all" || ident == b"not" {
+            if bytes.get(*pos) != Some(&b'(') {
+                return Err(format!("malformed cfg {}", String::from_utf8_lossy(ident)));
+            }
+            *pos = skip_rust_ws(bytes, *pos + 1);
+            if ident == b"not" {
+                let value = parse_cfg_byte_expr(bytes, pos, end, contains_test)?;
+                *pos = skip_rust_ws(bytes, *pos);
+                if bytes.get(*pos) != Some(&b')') {
+                    return Err("malformed cfg not".to_string());
+                }
+                *pos += 1;
+                return Ok(match value {
+                    CfgValue::True => CfgValue::False,
+                    CfgValue::False => CfgValue::True,
+                    CfgValue::Unknown => CfgValue::Unknown,
+                });
+            }
+            let mut values = Vec::new();
+            loop {
+                *pos = skip_rust_ws(bytes, *pos);
+                if *pos >= end {
+                    return Err(format!("unclosed cfg {}", String::from_utf8_lossy(ident)));
+                }
+                if bytes[*pos] == b')' {
+                    *pos += 1;
+                    break;
+                }
+                values.push(parse_cfg_byte_expr(bytes, pos, end, contains_test)?);
+                *pos = skip_rust_ws(bytes, *pos);
+                if bytes.get(*pos) == Some(&b',') {
+                    *pos += 1;
+                    continue;
+                }
+                if bytes.get(*pos) == Some(&b')') {
+                    *pos += 1;
+                    break;
+                }
+                return Err(format!(
+                    "malformed cfg {} list",
+                    String::from_utf8_lossy(ident)
+                ));
+            }
+            let value = if ident == b"all" {
+                if values.contains(&CfgValue::False) {
+                    CfgValue::False
+                } else if values.iter().all(|value| *value == CfgValue::True) {
+                    CfgValue::True
+                } else {
+                    CfgValue::Unknown
+                }
+            } else if values.contains(&CfgValue::True) {
+                CfgValue::True
+            } else if values.iter().all(|value| *value == CfgValue::False) {
+                CfgValue::False
+            } else {
+                CfgValue::Unknown
+            };
+            return Ok(value);
+        }
+        if bytes.get(*pos) == Some(&b'=') {
+            *pos = skip_rust_ws(bytes, *pos + 1);
+            if bytes.get(*pos) == Some(&b'"') {
+                *pos = rust_literal_end(bytes, *pos)?
+                    .ok_or_else(|| "malformed cfg value literal".to_string())?;
+            } else if let Some(value_end) = rust_ident_end(bytes, *pos) {
+                *pos = value_end;
+            } else {
+                return Err(format!(
+                    "malformed cfg {} value",
+                    String::from_utf8_lossy(ident)
+                ));
+            }
+            return Ok(CfgValue::Unknown);
+        }
+        if bytes.get(*pos) == Some(&b'(') {
+            return Err(format!(
+                "unsupported cfg predicate {}(...)",
+                String::from_utf8_lossy(ident)
+            ));
+        }
+        Ok(CfgValue::Unknown)
+    }
+
+    fn parse_cfg_attribute_end(
+        bytes: &[u8],
+        start: usize,
+    ) -> Result<Option<(usize, bool)>, String> {
         if bytes.get(start) != Some(&b'#') || bytes.get(start + 1) != Some(&b'[') {
-            return None;
+            return Ok(None);
         }
-        let mut j = skip_rust_ws(bytes, start + 2);
-        if !starts_with_bytes_at(bytes, j, b"cfg") {
-            return None;
+        let close = matching_delim_end(bytes, start + 1, b'[', b']')?
+            .ok_or_else(|| format!("unclosed attribute at byte {start}"))?;
+        let inner_start = skip_rust_ws(bytes, start + 2);
+        let Some(ident_end) = rust_ident_end(bytes, inner_start) else {
+            return Ok(Some((close, false)));
+        };
+        if &bytes[inner_start..ident_end] != b"cfg" {
+            return Ok(Some((close, false)));
         }
-        j = skip_rust_ws(bytes, j + 3);
-        if bytes.get(j) != Some(&b'(') {
-            return None;
+        let inner_end = close - 1;
+        let mut pos = skip_rust_ws(bytes, ident_end);
+        if bytes.get(pos) != Some(&b'(') {
+            if bytes_contain_ident(bytes, start + 2, inner_end, b"test")? {
+                return Err("malformed cfg attribute containing test".to_string());
+            }
+            return Ok(Some((close, false)));
         }
-        j = skip_rust_ws(bytes, j + 1);
-        if !starts_with_bytes_at(bytes, j, b"test") {
-            return None;
+        pos = skip_rust_ws(bytes, pos + 1);
+        let mut contains_test = false;
+        let parsed = parse_cfg_byte_expr(bytes, &mut pos, inner_end, &mut contains_test);
+        match parsed {
+            Ok(value) => {
+                pos = skip_rust_ws(bytes, pos);
+                if bytes.get(pos) != Some(&b')') {
+                    if contains_test || bytes_contain_ident(bytes, start + 2, inner_end, b"test")? {
+                        return Err("malformed cfg attribute containing test".to_string());
+                    }
+                    return Ok(Some((close, false)));
+                }
+                pos = skip_rust_ws(bytes, pos + 1);
+                if pos != inner_end {
+                    if contains_test || bytes_contain_ident(bytes, start + 2, inner_end, b"test")? {
+                        return Err("malformed cfg attribute containing test".to_string());
+                    }
+                    return Ok(Some((close, false)));
+                }
+                Ok(Some((close, value == CfgValue::False)))
+            }
+            Err(error) => {
+                if contains_test || bytes_contain_ident(bytes, start + 2, inner_end, b"test")? {
+                    Err(format!("unsupported cfg(test) predicate: {error}"))
+                } else {
+                    Ok(Some((close, false)))
+                }
+            }
         }
-        j = skip_rust_ws(bytes, j + 4);
-        if bytes.get(j) != Some(&b')') {
-            return None;
-        }
-        j = skip_rust_ws(bytes, j + 1);
-        if bytes.get(j) != Some(&b']') {
-            return None;
-        }
-        Some(j + 1)
     }
 
     fn keyword_at(bytes: &[u8], at: usize, keyword: &[u8]) -> bool {
@@ -41687,11 +41942,16 @@ eurostrata\src\daemon.rs",
         after >= bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_')
     }
 
-    fn matching_delim_end(bytes: &[u8], open: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
+    fn matching_delim_end(
+        bytes: &[u8],
+        open: usize,
+        open_ch: u8,
+        close_ch: u8,
+    ) -> Result<Option<usize>, String> {
         let mut depth = 0usize;
         let mut k = open;
         while k < bytes.len() {
-            if let Some(lit_end) = rust_literal_end(bytes, k) {
+            if let Some(lit_end) = rust_literal_end(bytes, k)? {
                 k = lit_end;
                 continue;
             }
@@ -41700,21 +41960,21 @@ eurostrata\src\daemon.rs",
             } else if bytes[k] == close_ch {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    return Some(k + 1);
+                    return Ok(Some(k + 1));
                 }
             }
             k += 1;
         }
-        None
+        Ok(None)
     }
 
-    fn find_item_block_or_semi_end(bytes: &[u8], start: usize) -> Option<usize> {
+    fn find_item_block_or_semi_end(bytes: &[u8], start: usize) -> Result<Option<usize>, String> {
         let mut paren = 0usize;
         let mut bracket = 0usize;
         let mut angle = 0usize;
         let mut j = start;
         while j < bytes.len() {
-            if let Some(lit_end) = rust_literal_end(bytes, j) {
+            if let Some(lit_end) = rust_literal_end(bytes, j)? {
                 j = lit_end;
                 continue;
             }
@@ -41729,7 +41989,7 @@ eurostrata\src\daemon.rs",
                         angle = angle.saturating_sub(1);
                     }
                 }
-                b';' if paren == 0 && bracket == 0 && angle == 0 => return Some(j + 1),
+                b';' if paren == 0 && bracket == 0 && angle == 0 => return Ok(Some(j + 1)),
                 b'{' if paren == 0 && bracket == 0 && angle == 0 => {
                     return matching_delim_end(bytes, j, b'{', b'}');
                 }
@@ -41737,16 +41997,16 @@ eurostrata\src\daemon.rs",
             }
             j += 1;
         }
-        None
+        Ok(None)
     }
 
-    fn find_item_semi_end(bytes: &[u8], start: usize) -> Option<usize> {
+    fn find_item_semi_end(bytes: &[u8], start: usize) -> Result<Option<usize>, String> {
         let mut paren = 0usize;
         let mut bracket = 0usize;
         let mut brace = 0usize;
         let mut j = start;
         while j < bytes.len() {
-            if let Some(lit_end) = rust_literal_end(bytes, j) {
+            if let Some(lit_end) = rust_literal_end(bytes, j)? {
                 j = lit_end;
                 continue;
             }
@@ -41757,12 +42017,12 @@ eurostrata\src\daemon.rs",
                 b']' => bracket = bracket.saturating_sub(1),
                 b'{' => brace += 1,
                 b'}' => brace = brace.saturating_sub(1),
-                b';' if paren == 0 && bracket == 0 && brace == 0 => return Some(j + 1),
+                b';' if paren == 0 && bracket == 0 && brace == 0 => return Ok(Some(j + 1)),
                 _ => {}
             }
             j += 1;
         }
-        None
+        Ok(None)
     }
 
     fn rust_ident_end(bytes: &[u8], at: usize) -> Option<usize> {
@@ -41825,7 +42085,7 @@ eurostrata\src\daemon.rs",
                 ));
             }
         };
-        let end = matching_delim_end(bytes, j, open, close)
+        let end = matching_delim_end(bytes, j, open, close)?
             .ok_or_else(|| format!("unclosed #[cfg(test)] macro invocation at byte {j}"))?;
         let mut end = skip_rust_ws(bytes, end);
         if open == b'{' {
@@ -41843,9 +42103,9 @@ eurostrata\src\daemon.rs",
         Ok(Some(end))
     }
 
-    fn cfg_test_non_item_start(bytes: &[u8], j: usize) -> bool {
+    fn cfg_test_non_item_start(bytes: &[u8], j: usize) -> Result<bool, String> {
         let Some(&byte) = bytes.get(j) else {
-            return false;
+            return Ok(false);
         };
         for keyword in [
             b"if".as_slice(),
@@ -41867,7 +42127,7 @@ eurostrata\src\daemon.rs",
             b"await",
         ] {
             if keyword_at(bytes, j, keyword) {
-                return true;
+                return Ok(true);
             }
         }
         if byte.is_ascii_alphabetic()
@@ -41881,17 +42141,17 @@ eurostrata\src\daemon.rs",
                         next_byte,
                         b'.' | b':' | b'(' | b'=' | b',' | b')' | b';' | b'?' | b'[' | b']'
                     ) {
-                        return true;
+                        return Ok(true);
                     }
                 }
             }
-            return false;
+            return Ok(false);
         }
-        matches!(
+        Ok(matches!(
             byte,
             b'&' | b'(' | b'[' | b'{' | b'*' | b'!' | b'-' | b'|' | b'?' | b',' | b'.' | b':'
-        ) || rust_literal_end(bytes, j).is_some()
-            || byte.is_ascii_digit()
+        ) || rust_literal_end(bytes, j)?.is_some()
+            || byte.is_ascii_digit())
     }
 
     fn parse_cfg_test_item(
@@ -41902,8 +42162,9 @@ eurostrata\src\daemon.rs",
         loop {
             j = skip_rust_ws(bytes, j);
             if bytes.get(j) == Some(&b'#') && bytes.get(j + 1) == Some(&b'[') {
-                j = matching_delim_end(bytes, j + 1, b'[', b']')
+                let (end, _) = parse_cfg_attribute_end(bytes, j)?
                     .ok_or_else(|| format!("malformed #[cfg(test)] attribute at byte {j}"))?;
+                j = end;
                 continue;
             }
             break;
@@ -41916,7 +42177,7 @@ eurostrata\src\daemon.rs",
             if keyword_at(bytes, j, b"pub") {
                 j = skip_rust_ws(bytes, j + 3);
                 if bytes.get(j) == Some(&b'(') {
-                    j = matching_delim_end(bytes, j, b'(', b')')
+                    j = matching_delim_end(bytes, j, b'(', b')')?
                         .ok_or_else(|| "malformed #[cfg(test)] visibility".to_string())?;
                 }
                 continue;
@@ -41944,7 +42205,7 @@ eurostrata\src\daemon.rs",
                 }
                 j = after;
                 if bytes.get(j) == Some(&b'"') {
-                    j = rust_literal_end(bytes, j)
+                    j = rust_literal_end(bytes, j)?
                         .ok_or_else(|| "unclosed #[cfg(test)] extern ABI".to_string())?;
                 }
                 continue;
@@ -41967,7 +42228,7 @@ eurostrata\src\daemon.rs",
             return Err("malformed #[cfg(test)] item: unexpected end of input".to_string());
         }
         if bytes.get(j) == Some(&b'{') {
-            let end = matching_delim_end(bytes, j, b'{', b'}')
+            let end = matching_delim_end(bytes, j, b'{', b'}')?
                 .ok_or_else(|| "unclosed #[cfg(test)] block item".to_string())?;
             return Ok(Some((end, None)));
         }
@@ -42011,7 +42272,7 @@ eurostrata\src\daemon.rs",
                 return Ok(Some((j + 1, Some(name))));
             }
             if bytes.get(j) == Some(&b'{') {
-                let end = matching_delim_end(bytes, j, b'{', b'}')
+                let end = matching_delim_end(bytes, j, b'{', b'}')?
                     .ok_or_else(|| "unclosed #[cfg(test)] mod item".to_string())?;
                 return Ok(Some((end, None)));
             }
@@ -42029,7 +42290,7 @@ eurostrata\src\daemon.rs",
         for keyword in block_items {
             if keyword_at(bytes, j, keyword) {
                 let end =
-                    find_item_block_or_semi_end(bytes, j + keyword.len()).ok_or_else(|| {
+                    find_item_block_or_semi_end(bytes, j + keyword.len())?.ok_or_else(|| {
                         format!(
                             "malformed #[cfg(test)] {} item at byte {j}",
                             String::from_utf8_lossy(keyword)
@@ -42041,7 +42302,7 @@ eurostrata\src\daemon.rs",
         let semi_items: &[&[u8]] = &[b"const", b"static", b"type", b"use", b"extern"];
         for keyword in semi_items {
             if keyword_at(bytes, j, keyword) {
-                let end = find_item_semi_end(bytes, j + keyword.len()).ok_or_else(|| {
+                let end = find_item_semi_end(bytes, j + keyword.len())?.ok_or_else(|| {
                     format!(
                         "malformed #[cfg(test)] {} item at byte {j}",
                         String::from_utf8_lossy(keyword)
@@ -42056,7 +42317,7 @@ eurostrata\src\daemon.rs",
         if let Some(end) = cfg_test_macro_invocation_end(bytes, j)? {
             return Ok(Some((end, None)));
         }
-        if cfg_test_non_item_start(bytes, j) {
+        if cfg_test_non_item_start(bytes, j)? {
             return Ok(None);
         }
         Err(format!("unsupported #[cfg(test)] item at byte {j}"))
@@ -42092,28 +42353,31 @@ eurostrata\src\daemon.rs",
     ) -> Result<(), String> {
         let mut i = start;
         while i < end {
-            if let Some(lit_end) = rust_literal_end(bytes, i) {
+            if let Some(lit_end) = rust_literal_end(bytes, i)? {
                 let capped = lit_end.min(end);
                 out.extend_from_slice(&bytes[i..capped]);
                 i = capped;
                 continue;
             }
             if bytes[i] == b'#' {
-                if let Some(attr_end) = cfg_test_attr_end(bytes, i) {
-                    if let Some((item_end, external_module)) = parse_cfg_test_item(bytes, attr_end)?
-                    {
-                        if item_end > end {
-                            return Err(format!(
-                                "cfg(test) item at byte {i} escapes its module range"
-                            ));
+                if let Some((attr_end, is_cfg_test)) = parse_cfg_attribute_end(bytes, i)? {
+                    if is_cfg_test {
+                        if let Some((item_end, external_module)) =
+                            parse_cfg_test_item(bytes, attr_end)?
+                        {
+                            if item_end > end {
+                                return Err(format!(
+                                    "cfg(test) item at byte {i} escapes its module range"
+                                ));
+                            }
+                            if let Some(name) = external_module {
+                                let mut parts = module_path.clone();
+                                parts.push(name);
+                                external.push(parts.join("/"));
+                            }
+                            i = item_end;
+                            continue;
                         }
-                        if let Some(name) = external_module {
-                            let mut parts = module_path.clone();
-                            parts.push(name);
-                            external.push(parts.join("/"));
-                        }
-                        i = item_end;
-                        continue;
                     }
                 }
             }
@@ -42123,7 +42387,7 @@ eurostrata\src\daemon.rs",
                     let name = String::from_utf8_lossy(&bytes[after_mod..name_end]).into_owned();
                     let after_name = skip_rust_ws(bytes, name_end);
                     if bytes.get(after_name) == Some(&b'{') {
-                        let close = matching_delim_end(bytes, after_name, b'{', b'}')
+                        let close = matching_delim_end(bytes, after_name, b'{', b'}')?
                             .ok_or_else(|| format!("unclosed inline mod at byte {i}"))?;
                         if close > end {
                             return Err(format!("inline mod at byte {i} escapes its module range"));
@@ -42203,7 +42467,7 @@ eurostrata\src\daemon.rs",
             if is_nested_test_module_path(rel) {
                 continue;
             }
-            let commented = strip_rust_comments(src);
+            let commented = strip_rust_comments(src).map_err(|error| format!("{rel}: {error}"))?;
             let (code, external) = strip_cfg_test_modules_from_code(&commented)
                 .map_err(|error| format!("{rel}: {error}"))?;
             let base = module_child_base(rel);
@@ -42241,7 +42505,7 @@ eurostrata\src\daemon.rs",
             .join("\n"))
     }
 
-    fn mask_rust_literals_and_comments(src: &str) -> String {
+    fn mask_rust_literals_and_comments(src: &str) -> Result<String, String> {
         let bytes = src.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());
         let mut i = 0usize;
@@ -42268,12 +42532,15 @@ eurostrata\src\daemon.rs",
                         i += 1;
                     }
                 }
+                if depth > 0 {
+                    return Err("unterminated block comment".to_string());
+                }
                 for &byte in &bytes[start..i] {
                     out.push(if byte == b'\n' { b'\n' } else { b' ' });
                 }
                 continue;
             }
-            if let Some(end) = rust_literal_end(bytes, i) {
+            if let Some(end) = rust_literal_end(bytes, i)? {
                 for &byte in &bytes[i..end] {
                     out.push(if byte == b'\n' { b'\n' } else { b' ' });
                 }
@@ -42283,7 +42550,7 @@ eurostrata\src\daemon.rs",
             out.push(bytes[i]);
             i += 1;
         }
-        String::from_utf8_lossy(&out).into_owned()
+        Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42298,7 +42565,7 @@ eurostrata\src\daemon.rs",
         text: String,
     }
 
-    fn guard_tokens(src: &str) -> Vec<GuardTok> {
+    fn guard_tokens(src: &str) -> Result<Vec<GuardTok>, String> {
         let bytes = src.as_bytes();
         let mut out = Vec::new();
         let mut i = 0usize;
@@ -42329,9 +42596,12 @@ eurostrata\src\daemon.rs",
                         i += 1;
                     }
                 }
+                if depth > 0 {
+                    return Err("unterminated block comment".to_string());
+                }
                 continue;
             }
-            if let Some(end) = rust_literal_end(bytes, i) {
+            if let Some(end) = rust_literal_end(bytes, i)? {
                 out.push(GuardTok {
                     kind: GuardTokKind::Literal,
                     text: String::from_utf8_lossy(&bytes[i..end]).into_owned(),
@@ -42390,7 +42660,12 @@ eurostrata\src\daemon.rs",
             });
             i += 1;
         }
-        out
+        Ok(out)
+    }
+
+    fn guard_needle_tokens(needle: &str) -> Vec<GuardTok> {
+        guard_tokens(needle)
+            .unwrap_or_else(|error| panic!("invalid static guard needle {needle:?}: {error}"))
     }
 
     fn matching_brace_end_in_code(code: &str, open: usize) -> Option<usize> {
@@ -42442,7 +42717,7 @@ eurostrata\src\daemon.rs",
     }
 
     fn guard_find_sequence(tokens: &[GuardTok], needle: &str) -> Option<usize> {
-        let seq = guard_tokens(needle);
+        let seq = guard_needle_tokens(needle);
         if seq.is_empty() || seq.len() > tokens.len() {
             return None;
         }
@@ -42455,7 +42730,7 @@ eurostrata\src\daemon.rs",
     }
 
     fn guard_count_sequence(tokens: &[GuardTok], needle: &str) -> usize {
-        let seq = guard_tokens(needle);
+        let seq = guard_needle_tokens(needle);
         if seq.is_empty() || seq.len() > tokens.len() {
             return 0;
         }
@@ -42516,7 +42791,7 @@ eurostrata\src\daemon.rs",
             }
             _ => {}
         }
-        let seq = guard_tokens(needle);
+        let seq = guard_needle_tokens(needle);
         if seq.is_empty() || seq.len() > tokens.len() {
             return false;
         }
@@ -42529,7 +42804,7 @@ eurostrata\src\daemon.rs",
     }
 
     fn check_for_testing_uses_small_max_db_size(production: &str) -> Result<(), String> {
-        let code = mask_rust_literals_and_comments(production);
+        let code = mask_rust_literals_and_comments(production)?;
         let start = code
             .find("pub fn for_testing")
             .ok_or_else(|| "for_testing exists in the production module tree".to_string())?;
@@ -42645,6 +42920,23 @@ eurostrata\src\daemon.rs",
         assert!(
             error.contains("max_db_size"),
             "error must name max_db_size: {error}"
+        );
+    }
+
+    #[test]
+    fn for_testing_guard_rejects_missing_system_config_call() {
+        let missing_marker = "pub fn for_testing() {\n\
+            let cfg = SystemConfig::default()\n\
+                .max_db_size(max_db_size)\n\
+                .buffer_pool_size(buffer_pool_size);\n\
+            cfg\n\
+        }\n\
+        fn helper() { Self::with_system_config(); }\n";
+        let error = check_for_testing_uses_small_max_db_size(missing_marker)
+            .expect_err("missing in-body Self::with_system_config call must fail");
+        assert!(
+            error.contains("end of for_testing call"),
+            "error must name the missing for_testing call: {error}"
         );
     }
 
@@ -43100,6 +43392,119 @@ eurostrata\src\daemon.rs",
     }
 
     #[test]
+    fn equivalent_cfg_test_predicates_are_stripped_inline() {
+        for predicate in ["cfg(any(test))", "cfg(all(test))", "cfg(all(test, unix))"] {
+            let source = format!(
+                "#[{predicate}]\n\
+                 pub fn for_testing() {{\n\
+                     let cfg = SystemConfig::default()\n\
+                         .max_db_size(max_db_size)\n\
+                         .buffer_pool_size(buffer_pool_size);\n\
+                     Self::with_system_config();\n\
+                 }}\n\
+                 pub fn keep_production() {{}}\n"
+            );
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
+                .unwrap_or_else(|error| panic!("{predicate} should strip cleanly: {error}"));
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("for_testing"),
+                "{predicate} test-only item must be stripped: {text}"
+            );
+            let error = check_for_testing_uses_small_max_db_size(&text)
+                .expect_err("test-only cfg predicate must not satisfy for_testing guard");
+            assert!(
+                error.contains("for_testing exists"),
+                "{predicate}: error must say production for_testing is missing: {error}"
+            );
+        }
+
+        for predicate in ["cfg(not(test))", "cfg(unix)", "cfg(any(test, unix))"] {
+            let source = format!(
+                "#[{predicate}]\n\
+                 pub fn for_testing() {{\n\
+                     let cfg = SystemConfig::default()\n\
+                         .max_db_size(max_db_size)\n\
+                         .buffer_pool_size(buffer_pool_size);\n\
+                     Self::with_system_config();\n\
+                 }}\n"
+            );
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
+                .unwrap_or_else(|error| panic!("{predicate} must be readable: {error}"));
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                text.contains("for_testing"),
+                "{predicate} must remain production code: {text}"
+            );
+            check_for_testing_uses_small_max_db_size(&text)
+                .unwrap_or_else(|error| panic!("{predicate} production item must pass: {error}"));
+        }
+
+        for source in [
+            "#[cfg(foo(test))]\npub fn other() {}\n",
+            "#[cfg(test = \"x\")]\npub fn other() {}\n",
+        ] {
+            let error =
+                production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())])
+                    .expect_err("unsupported test-containing cfg form must fail closed");
+            assert!(
+                error.to_ascii_lowercase().contains("cfg"),
+                "error must name the cfg failure: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn unterminated_rust_lexemes_are_rejected_inline() {
+        let cases = [
+            (
+                "raw string",
+                "pub fn other() { let _ = r#\"unterminated; }\n",
+            ),
+            (
+                "block comment",
+                "pub fn other() {}\n/* unterminated comment\n",
+            ),
+            (
+                "normal string",
+                "pub fn other() { let _ = \"unterminated; }\n",
+            ),
+            ("char literal", "pub fn other() { let _ = 'x; }\n"),
+        ];
+        for (label, source) in cases {
+            let error =
+                production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())])
+                    .expect_err(&format!("{label} must fail production scanning"));
+            assert!(
+                error.to_ascii_lowercase().contains("unterminated"),
+                "{label}: error must say unterminated: {error}"
+            );
+            let direct_for_testing = check_for_testing_uses_small_max_db_size(source)
+                .expect_err(&format!("{label} must fail for_testing guard lexing"));
+            assert!(
+                direct_for_testing
+                    .to_ascii_lowercase()
+                    .contains("unterminated"),
+                "{label}: for_testing guard error must say unterminated: {direct_for_testing}"
+            );
+            let direct_wal = check_wal_recovery_source_contract(source)
+                .expect_err(&format!("{label} must fail WAL guard lexing"));
+            assert!(
+                direct_wal.to_ascii_lowercase().contains("unterminated"),
+                "{label}: WAL guard error must say unterminated: {direct_wal}"
+            );
+        }
+    }
+
+    #[test]
     fn unparseable_cfg_test_items_fail_closed_inline() {
         for (label, source) in [
             (
@@ -43301,17 +43706,38 @@ eurostrata\src\daemon.rs",
             error.contains("not a directory"),
             "error must explain the non-directory module path: {error}"
         );
+
+        let parent_target = write_temp_ladybug_tree(
+            "reader-parent-target",
+            &[("ladybug.rs", "pub struct LadybugStore;\n")],
+        );
+        let parent_tree = write_temp_ladybug_tree("reader-parent-link", &[("placeholder.txt", "")]);
+        symlink(&parent_target, parent_tree.join("linked_parent"))
+            .expect("symlink parent directory fixture");
+        let result = read_ladybug_module_tree(&parent_tree.join("linked_parent/ladybug.rs"));
+        let _ = std::fs::remove_dir_all(&parent_tree);
+        let _ = std::fs::remove_dir_all(&parent_target);
+        let error = result.expect_err("symlinked parent component must fail");
+        assert!(
+            error.contains("symlink"),
+            "error must name the symlinked parent component: {error}"
+        );
     }
 
     #[test]
     fn char_literal_end_handles_escaped_quote_and_escape_sequences() {
-        assert_eq!(char_literal_end(b"'\\''", 0), Some(4));
-        assert_eq!(char_literal_end(b"'\\\\'", 0), Some(4));
-        assert_eq!(char_literal_end(b"'\\n'", 0), Some(4));
-        assert_eq!(char_literal_end(b"'\\x7f'", 0), Some(6));
-        assert_eq!(char_literal_end(b"'a'", 0), Some(3));
-        assert_eq!(char_literal_end(b"'a", 0), None);
-        let stripped = strip_rust_comments("let c = '\\''; // comment\nlet d = 1;");
+        assert_eq!(char_literal_end(b"'\\''", 0), Ok(Some(4)));
+        assert_eq!(char_literal_end(b"'\\\\'", 0), Ok(Some(4)));
+        assert_eq!(char_literal_end(b"'\\n'", 0), Ok(Some(4)));
+        assert_eq!(char_literal_end(b"'\\x7f'", 0), Ok(Some(6)));
+        assert_eq!(char_literal_end(b"'a'", 0), Ok(Some(3)));
+        assert_eq!(char_literal_end(b"'a>", 0), Ok(None));
+        assert_eq!(
+            char_literal_end(b"'a", 0),
+            Err("unterminated char literal".to_string())
+        );
+        let stripped =
+            strip_rust_comments("let c = '\\''; // comment\nlet d = 1;").expect("fixture strips");
         assert!(
             stripped.contains("let c = '\\'';"),
             "escaped quote char literal must survive comment stripping: {stripped}"
@@ -53268,47 +53694,14 @@ eurostrata\src\daemon.rs",
     /// assertions (`#228` C2). Raw strings, byte strings and char literals
     /// are carried over verbatim; a lifetime (`'a`) is not a char literal and
     /// survives untouched.
-    fn strip_rust_comments(src: &str) -> String {
+    fn strip_rust_comments(src: &str) -> Result<String, String> {
         let bytes = src.as_bytes();
         let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
         let mut i = 0usize;
         while i < bytes.len() {
             let b = bytes[i];
-            // A raw string: `r"..."` or `r#"..."#`.
-            if b == b'r' && i + 1 < bytes.len() {
-                let mut hashes = 0usize;
-                let mut j = i + 1;
-                while j < bytes.len() && bytes[j] == b'#' {
-                    hashes += 1;
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'"' {
-                    let mut k = j + 1;
-                    while k < bytes.len() {
-                        if bytes[k] == b'"' {
-                            let mut seen = 0usize;
-                            while seen < hashes
-                                && k + 1 + seen < bytes.len()
-                                && bytes[k + 1 + seen] == b'#'
-                            {
-                                seen += 1;
-                            }
-                            if seen == hashes {
-                                let end = k + 1 + hashes;
-                                out.extend_from_slice(&bytes[i..end]);
-                                i = end;
-                                break;
-                            }
-                        }
-                        k += 1;
-                    }
-                    if i >= bytes.len() {
-                        break;
-                    }
-                    continue;
-                }
-            }
             if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                i += 2;
                 while i < bytes.len() && bytes[i] != b'\n' {
                     i += 1;
                 }
@@ -53331,37 +53724,20 @@ eurostrata\src\daemon.rs",
                         i += 1;
                     }
                 }
+                if depth > 0 {
+                    return Err("unterminated block comment".to_string());
+                }
                 continue;
             }
-            if b == b'"' {
-                let start = i;
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == b'"' {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-                let end = i.min(bytes.len());
-                out.extend_from_slice(&bytes[start..end]);
+            if let Some(end) = rust_literal_end(bytes, i)? {
+                out.extend_from_slice(&bytes[i..end]);
+                i = end;
                 continue;
-            }
-            if b == b'\'' {
-                if let Some(end) = char_literal_end(bytes, i) {
-                    out.extend_from_slice(&bytes[i..end]);
-                    i = end;
-                    continue;
-                }
             }
             out.push(b);
             i += 1;
         }
-        String::from_utf8_lossy(&out).into_owned()
+        Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
     /// #209: a no-open export of a crashed checkpoint copies the frozen WAL
@@ -53727,21 +54103,23 @@ eurostrata\src\daemon.rs",
     /// Comment-stripped, production-only source census for the recovery-arm
     /// funnel (the table rows and runtime opener probes are checked separately).
     fn check_wal_recovery_source_contract(production: &str) -> Result<(), String> {
-        let tokens = guard_tokens(production);
+        let tokens = guard_tokens(production)?;
         // 1. Every production open goes through the table's shared opener,
         // and the shared opener contains exactly that one open.
         let opener_at = guard_find_sequence(&tokens, "fn open_in_mode(")
             .ok_or_else(|| "the shared opener is defined".to_string())?;
-        let opener_body_open = (opener_at..tokens.len())
-            .find(|&idx| tokens[idx].kind == GuardTokKind::Punct && tokens[idx].text == "{")
-            .ok_or_else(|| "the shared opener is defined".to_string())?;
-        if (opener_at..opener_body_open)
-            .any(|idx| tokens[idx].kind == GuardTokKind::Punct && tokens[idx].text == ";")
-        {
-            return Err("the shared opener is defined".to_string());
-        }
+        let opener_body_open = match (opener_at..tokens.len()).find(|&idx| {
+            tokens[idx].kind == GuardTokKind::Punct
+                && (tokens[idx].text == "{" || tokens[idx].text == ";")
+        }) {
+            Some(idx) if tokens[idx].text == "{" => idx,
+            Some(_) => {
+                return Err("the shared opener must have a body (declaration only)".to_string());
+            }
+            None => return Err("the shared opener body is missing".to_string()),
+        };
         let opener_body_close = guard_matching_brace_end(&tokens, opener_body_open)
-            .ok_or_else(|| "the shared opener is defined".to_string())?;
+            .ok_or_else(|| "the shared opener body is unclosed".to_string())?;
         let opener_body = &tokens[opener_body_open + 1..opener_body_close - 1];
         let inside_open_count = guard_count_sequence(opener_body, "Database::new");
         let total_open_count = guard_count_sequence(&tokens, "Database::new");
@@ -53940,6 +54318,35 @@ eurostrata\src\daemon.rs",
         assert!(
             error.contains("both sides"),
             "error must name SideSet::BOTH: {error}"
+        );
+    }
+
+    #[test]
+    fn wal_recovery_census_rejects_malformed_opener_shapes() {
+        let declaration_only =
+            "fn open_in_mode(mode: ArmMode, request: &ArmRequest) -> Result<Database>;\n";
+        let error = check_wal_recovery_source_contract(declaration_only)
+            .expect_err("declaration-only shared opener must fail");
+        assert!(
+            error.contains("declaration only"),
+            "error must identify the declaration-only opener: {error}"
+        );
+
+        let missing_body =
+            "fn open_in_mode(mode: ArmMode, request: &ArmRequest) -> Result<Database>\n";
+        let error = check_wal_recovery_source_contract(missing_body)
+            .expect_err("shared opener without a body must fail");
+        assert!(
+            error.contains("body is missing"),
+            "error must identify the missing body: {error}"
+        );
+
+        let unclosed_body = "fn open_in_mode(mode: ArmMode, request: &ArmRequest) -> Result<Database> {\n    Ok(Database::new(request.local_path, config)?)\n";
+        let error = check_wal_recovery_source_contract(unclosed_body)
+            .expect_err("unclosed shared opener body must fail");
+        assert!(
+            error.contains("unclosed"),
+            "error must identify the unclosed body: {error}"
         );
     }
 

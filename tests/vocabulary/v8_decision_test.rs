@@ -1,6 +1,50 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+fn check_module_path_components(path: &Path) -> Result<(), String> {
+    let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let temp_root = std::env::temp_dir();
+    let current = std::env::current_dir().ok();
+    let mut anchors = vec![
+        manifest_root.to_path_buf(),
+        temp_root,
+        PathBuf::from("/tmp"),
+        PathBuf::from("/private/tmp"),
+    ];
+    if let Some(cwd) = current {
+        anchors.push(cwd);
+    }
+    let mut anchor_rel = None;
+    for anchor in anchors {
+        if let Ok(rel) = path.strip_prefix(&anchor) {
+            anchor_rel = Some((anchor, rel.to_path_buf()));
+            break;
+        }
+    }
+    let (anchor, rel) = match anchor_rel {
+        Some(value) => value,
+        None => {
+            if path.is_absolute() {
+                return Ok(());
+            }
+            (PathBuf::new(), path.to_path_buf())
+        }
+    };
+    let mut cur = anchor;
+    for component in rel.components() {
+        cur.push(component.as_os_str());
+        let meta = fs::symlink_metadata(&cur)
+            .map_err(|e| format!("module path component {} is unreadable: {e}", cur.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "module path component is a symlink and will not be followed: {}",
+                cur.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Reads the active Ladybug module tree: root `ladybug.rs` plus every regular
 /// `.rs` file beneath sibling `ladybug/` recursively. Symlinks are not followed.
 fn read_module_tree(root_file: &Path) -> Result<Vec<(String, String)>, String> {
@@ -22,6 +66,7 @@ fn read_module_tree(root_file: &Path) -> Result<Vec<(String, String)>, String> {
             root_file.display()
         ));
     }
+    check_module_path_components(root_file)?;
     let parent = root_file.parent().unwrap_or_else(|| Path::new("."));
     let root_name = root_file
         .file_name()
@@ -406,5 +451,20 @@ fn symlinked_module_paths_are_rejected_by_vocabulary_reader() {
     assert!(
         error.contains("not a directory"),
         "error must explain the non-directory module path: {error}"
+    );
+
+    let parent_target = write_temp_tree(
+        "v8-symlink-parent-target",
+        &[("ladybug.rs", "pub struct LadybugStore;\n")],
+    );
+    let parent_tree = write_temp_tree("v8-symlink-parent", &[("placeholder.txt", "")]);
+    symlink(&parent_target, parent_tree.join("linked_parent")).expect("symlink parent fixture");
+    let result = read_module_tree(&parent_tree.join("linked_parent/ladybug.rs"));
+    let _ = fs::remove_dir_all(&parent_tree);
+    let _ = fs::remove_dir_all(&parent_target);
+    let error = result.expect_err("symlinked parent component must fail");
+    assert!(
+        error.contains("symlink"),
+        "error must name the symlinked parent component: {error}"
     );
 }

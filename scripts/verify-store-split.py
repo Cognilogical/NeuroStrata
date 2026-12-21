@@ -1009,19 +1009,71 @@ def _finalize_macro_calls(items: list[dict], seen: dict[str, tuple[str, int]]) -
             item.pop("_disc", None)
 
 
+def _lstat_no_symlinks(root: Path, rel: str) -> os.stat_result | None:
+    cur = root
+    parts = rel.split("/")
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        rel_so_far = "/".join(parts[: idx + 1])
+        try:
+            st = os.lstat(cur)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as exc:
+            raise VerifierError(f"cannot inspect {cur}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise VerifierError(f"symlink is not followed: {rel_so_far}")
+        if idx < len(parts) - 1 and not stat.S_ISDIR(st.st_mode):
+            return None
+    return st
+
+
+def _collect_child_rs_files(root: Path, child_dir: Path) -> list[Path]:
+    found: list[Path] = []
+
+    def visit(dir_path: Path) -> None:
+        try:
+            with os.scandir(dir_path) as entries:
+                ordered = sorted(entries, key=lambda entry: entry.name)
+        except OSError as exc:
+            raise VerifierError(f"cannot scan {dir_path}: {exc}") from exc
+        for entry in ordered:
+            path = Path(entry.path)
+            rel = path.relative_to(root).as_posix()
+            try:
+                st = os.lstat(path)
+            except OSError as exc:
+                raise VerifierError(f"cannot inspect {path}: {exc}") from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise VerifierError(f"symlink is not followed: {rel}")
+            if stat.S_ISDIR(st.st_mode):
+                visit(path)
+            elif stat.S_ISREG(st.st_mode) and entry.name.endswith(".rs"):
+                found.append(path)
+
+    visit(child_dir)
+    return found
+
+
 def scan_root(root_arg: str) -> list[dict]:
     root = Path(root_arg)
     if not root.exists():
         raise VerifierError(f"missing root directory: {root}")
+    if root.is_symlink():
+        raise VerifierError(f"symlink is not followed: {root}")
     if not root.is_dir():
         raise VerifierError(f"root is not a directory: {root}")
     main_file = root / "src" / "store" / "ladybug.rs"
-    if not main_file.is_file():
+    main_stat = _lstat_no_symlinks(root, LAYOUT_ROOT_REL)
+    if main_stat is None or not stat.S_ISREG(main_stat.st_mode):
         raise VerifierError(f"missing target file: {main_file}")
     files: list[Path] = [main_file]
-    child_dir = root / "src" / "store" / "ladybug"
-    if child_dir.is_dir():
-        files.extend(sorted(p for p in child_dir.rglob("*.rs") if p.is_file()))
+    child_dir = root / LAYOUT_CHILD_DIR_REL
+    child_stat = _lstat_no_symlinks(root, LAYOUT_CHILD_DIR_REL)
+    if child_stat is not None:
+        if not stat.S_ISDIR(child_stat.st_mode):
+            raise VerifierError(f"module child path is not a directory: {child_dir}")
+        files.extend(_collect_child_rs_files(root, child_dir))
     files = sorted(set(files))
     items: list[dict] = []
     seen: dict[str, tuple[str, int]] = {}
@@ -1516,12 +1568,14 @@ def verify_tree(
                 failures.append(f"changed: {base_key} (renamed to {target})")
             continue
         leaf = _leaf_name(base_key)
+        module = _item_module(base_key)
         candidates = [
             key
             for key, item in remaining.items()
             if item["kind"] == base_item["kind"]
             and item["hash"] == base_item["hash"]
             and _leaf_name(key) == leaf
+            and _item_module(key) == module
         ]
         if len(candidates) == 1:
             chosen = candidates[0]
@@ -1536,7 +1590,9 @@ def verify_tree(
                 fallback = [
                     key
                     for key, item in remaining.items()
-                    if item["kind"] == "macro_call" and item["hash"] == base_item["hash"]
+                    if item["kind"] == "macro_call"
+                    and item["hash"] == base_item["hash"]
+                    and _item_module(key) == module
                 ]
                 if len(fallback) == 1:
                     chosen = fallback[0]
@@ -1864,15 +1920,49 @@ def _find_include_macros(tokens: list[Token]) -> list[int]:
     return lines
 
 
+def _layout_ancestor_symlink(
+    root: Path, violations: list[dict]
+) -> bool:
+    cur = root
+    parts = ("src", "store")
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        rel = "/".join(parts[: idx + 1])
+        try:
+            st = os.lstat(cur)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError as exc:
+            raise VerifierError(f"cannot inspect {cur}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            violations.append(
+                _layout_violation(
+                    "symlink",
+                    rel,
+                    f"symlink is not followed: {rel}",
+                )
+            )
+            return True
+        if idx < len(parts) - 1 and not stat.S_ISDIR(st.st_mode):
+            return False
+    return False
+
+
 def scan_layout(root_arg: str, config: dict, enforce: bool) -> dict:
     root = Path(root_arg)
     if not root.exists():
         raise VerifierError(f"missing root directory: {root}")
+    if root.is_symlink():
+        raise VerifierError(f"symlink is not followed: {root}")
     if not root.is_dir():
         raise VerifierError(f"root is not a directory: {root}")
     violations: list[dict] = []
-    root_path = _classify_layout_root(root, violations)
-    children = _walk_ladybug_children(root, violations)
+    if _layout_ancestor_symlink(root, violations):
+        root_path = None
+        children: list[Path] = []
+    else:
+        root_path = _classify_layout_root(root, violations)
+        children = _walk_ladybug_children(root, violations)
     scanned_paths = ([root_path] if root_path is not None else []) + children
     scanned_paths.sort(key=lambda path: path.relative_to(root).as_posix())
     files: list[dict] = []

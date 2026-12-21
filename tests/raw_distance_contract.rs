@@ -34,7 +34,7 @@ fn exact_identifier_source_paths_exist() {
 /// <name>`) must be present, so a removed or renamed method cannot pass by
 /// leaving its name behind in a comment.
 fn check_trait_declarations(traits_text: &str) -> Result<(), String> {
-    let tokens = lex_rust(traits_text);
+    let tokens = lex_rust(traits_text)?;
     let (code, _) = strip_cfg_test_modules(&tokens)?;
     // Method declarations. The `fn` token rules out doc-comment mentions and
     // string literals; comments are stripped by the lexer.
@@ -76,8 +76,8 @@ fn cfg_test_item_stripper_removes_all_item_kinds() {
         #[cfg(test)] paren_mac!(GONE_PAREN);\n\
         #[cfg(test)] bracket_mac![GONE_BRACKET];\n\
         #[cfg(test)] spaced :: path :: mac ! { fn gone_spaced_fn() {} }\n";
-    let (code, external) =
-        strip_cfg_test_modules(&lex_rust(source)).expect("fixture cfg items must parse");
+    let (code, external) = strip_cfg_test_modules(&lex_rust(source).expect("fixture must lex"))
+        .expect("fixture cfg items must parse");
     let text = code
         .iter()
         .map(|tok| tok.text.as_str())
@@ -224,6 +224,50 @@ fn trait_declarations_reject_comment_and_string_mentions() {
     }
 }
 
+fn check_module_path_components(path: &Path) -> Result<(), String> {
+    let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let temp_root = std::env::temp_dir();
+    let current = std::env::current_dir().ok();
+    let mut anchors = vec![
+        manifest_root.to_path_buf(),
+        temp_root,
+        PathBuf::from("/tmp"),
+        PathBuf::from("/private/tmp"),
+    ];
+    if let Some(cwd) = current {
+        anchors.push(cwd);
+    }
+    let mut anchor_rel = None;
+    for anchor in anchors {
+        if let Ok(rel) = path.strip_prefix(&anchor) {
+            anchor_rel = Some((anchor, rel.to_path_buf()));
+            break;
+        }
+    }
+    let (anchor, rel) = match anchor_rel {
+        Some(value) => value,
+        None => {
+            if path.is_absolute() {
+                return Ok(());
+            }
+            (PathBuf::new(), path.to_path_buf())
+        }
+    };
+    let mut cur = anchor;
+    for component in rel.components() {
+        cur.push(component.as_os_str());
+        let meta = std::fs::symlink_metadata(&cur)
+            .map_err(|e| format!("module path component {} is unreadable: {e}", cur.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "module path component is a symlink and will not be followed: {}",
+                cur.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Reads the active Ladybug module tree: the root `ladybug.rs` plus every
 /// regular `.rs` file beneath the sibling `ladybug/` directory recursively.
 /// Symlinks are never followed.
@@ -246,6 +290,7 @@ fn read_module_tree(root_file: &Path) -> Result<Vec<(String, String)>, String> {
             root_file.display()
         ));
     }
+    check_module_path_components(root_file)?;
     let parent = root_file.parent().unwrap_or_else(|| Path::new("."));
     let root_name = root_file
         .file_name()
@@ -407,7 +452,7 @@ fn tokens_contain_pub_struct(tokens: &[Tok], name: &str) -> bool {
     })
 }
 
-fn raw_string_end(bytes: &[u8], r_pos: usize) -> Option<usize> {
+fn raw_string_end(bytes: &[u8], r_pos: usize) -> Result<Option<usize>, String> {
     let mut j = r_pos + 1;
     let mut hashes = 0usize;
     while j < bytes.len() && bytes[j] == b'#' {
@@ -415,7 +460,7 @@ fn raw_string_end(bytes: &[u8], r_pos: usize) -> Option<usize> {
         j += 1;
     }
     if j >= bytes.len() || bytes[j] != b'"' {
-        return None;
+        return Ok(None);
     }
     j += 1;
     while j < bytes.len() {
@@ -425,15 +470,15 @@ fn raw_string_end(bytes: &[u8], r_pos: usize) -> Option<usize> {
                 seen += 1;
             }
             if seen == hashes {
-                return Some(j + 1 + hashes);
+                return Ok(Some(j + 1 + hashes));
             }
         }
         j += 1;
     }
-    Some(bytes.len())
+    Err("unterminated raw string literal".to_string())
 }
 
-fn normal_string_end(bytes: &[u8], quote: usize) -> usize {
+fn normal_string_end(bytes: &[u8], quote: usize) -> Result<usize, String> {
     let mut j = quote + 1;
     while j < bytes.len() {
         if bytes[j] == b'\\' {
@@ -441,30 +486,42 @@ fn normal_string_end(bytes: &[u8], quote: usize) -> usize {
             continue;
         }
         if bytes[j] == b'"' {
-            return j + 1;
+            return Ok(j + 1);
         }
         j += 1;
     }
-    bytes.len()
+    Err("unterminated string literal".to_string())
 }
 
-fn char_literal_end(bytes: &[u8], quote: usize) -> Option<usize> {
+fn label_keyword_before_quote(bytes: &[u8], quote: usize) -> bool {
+    let mut end = quote;
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        start -= 1;
+    }
+    matches!(&bytes[start..end], b"break" | b"continue")
+}
+
+fn char_literal_end(bytes: &[u8], quote: usize) -> Result<Option<usize>, String> {
     let j = quote + 1;
     if j >= bytes.len() {
-        return None;
+        return Err("unterminated char literal".to_string());
     }
     if bytes[j] == b'\\' {
         let mut k = j + 2;
         while k < bytes.len() && k <= quote + 16 {
             if bytes[k] == b'\'' {
-                return Some(k + 1);
+                return Ok(Some(k + 1));
             }
             if bytes[k] == b'\n' {
-                return None;
+                return Err("unterminated char literal".to_string());
             }
             k += 1;
         }
-        return None;
+        return Err("unterminated char literal".to_string());
     }
     let width = if bytes[j] < 0x80 {
         1
@@ -478,13 +535,40 @@ fn char_literal_end(bytes: &[u8], quote: usize) -> Option<usize> {
         1
     };
     if j + width < bytes.len() && bytes[j + width] == b'\'' {
-        Some(j + width + 1)
-    } else {
-        None
+        return Ok(Some(j + width + 1));
     }
+    if bytes[j].is_ascii_alphabetic() || bytes[j] == b'_' {
+        let mut k = j + 1;
+        while k < bytes.len() && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
+            k += 1;
+        }
+        let lifetime_tail = k < bytes.len()
+            && matches!(
+                bytes[k],
+                b' ' | b'\t'
+                    | b'\n'
+                    | b'\r'
+                    | b'>'
+                    | b','
+                    | b')'
+                    | b'+'
+                    | b':'
+                    | b']'
+                    | b'='
+                    | b'{'
+                    | b'&'
+            );
+        let label_tail =
+            k < bytes.len() && bytes[k] == b';' && label_keyword_before_quote(bytes, quote);
+        if lifetime_tail || label_tail {
+            return Ok(None);
+        }
+        return Err("unterminated char literal".to_string());
+    }
+    Err("unterminated char literal".to_string())
 }
 
-fn lex_rust(src: &str) -> Vec<Tok> {
+fn lex_rust(src: &str) -> Result<Vec<Tok>, String> {
     let bytes = src.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -516,6 +600,9 @@ fn lex_rust(src: &str) -> Vec<Tok> {
                         i += 1;
                     }
                 }
+                if depth > 0 {
+                    return Err("unterminated block comment".to_string());
+                }
                 continue;
             }
         }
@@ -527,7 +614,7 @@ fn lex_rust(src: &str) -> Vec<Tok> {
             None
         };
         if let Some(r_pos) = raw_prefix {
-            if let Some(end) = raw_string_end(bytes, r_pos) {
+            if let Some(end) = raw_string_end(bytes, r_pos)? {
                 out.push(Tok {
                     kind: TokKind::Literal,
                     text: src[i..end].to_string(),
@@ -552,7 +639,7 @@ fn lex_rust(src: &str) -> Vec<Tok> {
             None
         };
         if let Some(quote) = string_prefix {
-            let end = normal_string_end(bytes, quote);
+            let end = normal_string_end(bytes, quote)?;
             out.push(Tok {
                 kind: TokKind::Literal,
                 text: src[i..end].to_string(),
@@ -568,7 +655,7 @@ fn lex_rust(src: &str) -> Vec<Tok> {
             None
         };
         if let Some(quote) = char_prefix {
-            if let Some(end) = char_literal_end(bytes, quote) {
+            if let Some(end) = char_literal_end(bytes, quote)? {
                 out.push(Tok {
                     kind: TokKind::Literal,
                     text: src[i..end].to_string(),
@@ -612,7 +699,7 @@ fn lex_rust(src: &str) -> Vec<Tok> {
         });
         i += ch.len_utf8();
     }
-    out
+    Ok(out)
 }
 
 fn matching_delim_end(tokens: &[Tok], open: usize, open_ch: &str, close_ch: &str) -> Option<usize> {
@@ -634,36 +721,161 @@ fn matching_delim_end(tokens: &[Tok], open: usize, open_ch: &str, close_ch: &str
     None
 }
 
-fn parse_attribute(tokens: &[Tok], start: usize) -> Option<(usize, bool)> {
-    if !tokens_is(tokens, start, "#") || !tokens_is(tokens, start + 1, "[") {
-        return None;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CfgValue {
+    True,
+    False,
+    Unknown,
+}
+
+fn tokens_contain_ident(tokens: &[Tok], start: usize, end: usize, name: &str) -> bool {
+    tokens[start..end]
+        .iter()
+        .any(|tok| tok.kind == TokKind::Ident && tok.text == name)
+}
+
+fn parse_cfg_expr(
+    tokens: &[Tok],
+    pos: &mut usize,
+    end: usize,
+    contains_test: &mut bool,
+) -> Result<CfgValue, String> {
+    if *pos >= end {
+        return Err("malformed cfg predicate".to_string());
     }
-    let mut depth = 1usize;
-    let mut j = start + 2;
-    while j < tokens.len() {
-        if tokens[j].kind == TokKind::Punct {
-            if tokens[j].text == "[" {
-                depth += 1;
-            } else if tokens[j].text == "]" {
-                depth -= 1;
-                if depth == 0 {
-                    let inner = &tokens[start + 2..j];
-                    let is_cfg_test = inner.len() == 4
-                        && inner[0].kind == TokKind::Ident
-                        && inner[0].text == "cfg"
-                        && inner[1].kind == TokKind::Punct
-                        && inner[1].text == "("
-                        && inner[2].kind == TokKind::Ident
-                        && inner[2].text == "test"
-                        && inner[3].kind == TokKind::Punct
-                        && inner[3].text == ")";
-                    return Some((j + 1, is_cfg_test));
+    let ident = match tokens.get(*pos) {
+        Some(tok) if tok.kind == TokKind::Ident => {
+            *pos += 1;
+            tok.text.clone()
+        }
+        _ => return Err("expected cfg predicate name".to_string()),
+    };
+    if ident == "test" {
+        *contains_test = true;
+        if tokens_is(tokens, *pos, "=") {
+            return Err("unsupported cfg(test) value predicate".to_string());
+        }
+        return Ok(CfgValue::False);
+    }
+    if ident == "any" || ident == "all" || ident == "not" {
+        if !tokens_is(tokens, *pos, "(") {
+            return Err(format!("malformed cfg {ident}"));
+        }
+        *pos += 1;
+        if ident == "not" {
+            let value = parse_cfg_expr(tokens, pos, end, contains_test)?;
+            if !tokens_is(tokens, *pos, ")") {
+                return Err("malformed cfg not".to_string());
+            }
+            *pos += 1;
+            return Ok(match value {
+                CfgValue::True => CfgValue::False,
+                CfgValue::False => CfgValue::True,
+                CfgValue::Unknown => CfgValue::Unknown,
+            });
+        }
+        let mut values = Vec::new();
+        loop {
+            if *pos >= end {
+                return Err(format!("unclosed cfg {ident}"));
+            }
+            if tokens_is(tokens, *pos, ")") {
+                *pos += 1;
+                break;
+            }
+            values.push(parse_cfg_expr(tokens, pos, end, contains_test)?);
+            if tokens_is(tokens, *pos, ",") {
+                *pos += 1;
+                continue;
+            }
+            if tokens_is(tokens, *pos, ")") {
+                *pos += 1;
+                break;
+            }
+            return Err(format!("malformed cfg {ident} list"));
+        }
+        let value = if ident == "all" {
+            if values.contains(&CfgValue::False) {
+                CfgValue::False
+            } else if values.iter().all(|value| *value == CfgValue::True) {
+                CfgValue::True
+            } else {
+                CfgValue::Unknown
+            }
+        } else if values.contains(&CfgValue::True) {
+            CfgValue::True
+        } else if values.iter().all(|value| *value == CfgValue::False) {
+            CfgValue::False
+        } else {
+            CfgValue::Unknown
+        };
+        return Ok(value);
+    }
+    if tokens_is(tokens, *pos, "=") {
+        *pos += 1;
+        match tokens.get(*pos) {
+            Some(tok) if tok.kind == TokKind::Literal => {
+                *pos += 1;
+            }
+            _ => return Err(format!("malformed cfg {ident} value")),
+        }
+        return Ok(CfgValue::Unknown);
+    }
+    if tokens_is(tokens, *pos, "(") {
+        return Err(format!("unsupported cfg predicate {ident}(...)"));
+    }
+    Ok(CfgValue::Unknown)
+}
+
+fn parse_attribute(tokens: &[Tok], start: usize) -> Result<Option<(usize, bool)>, String> {
+    if !tokens_is(tokens, start, "#") || !tokens_is(tokens, start + 1, "[") {
+        return Ok(None);
+    }
+    let close = matching_delim_end(tokens, start + 1, "[", "]")
+        .ok_or_else(|| format!("unclosed attribute at token {start}"))?;
+    let inner_start = start + 2;
+    let inner_end = close - 1;
+    let is_cfg = tokens
+        .get(inner_start)
+        .is_some_and(|tok| tok.kind == TokKind::Ident && tok.text == "cfg");
+    if !is_cfg {
+        return Ok(Some((close, false)));
+    }
+    let mut pos = inner_start + 1;
+    if !tokens_is(tokens, pos, "(") {
+        if tokens_contain_ident(tokens, inner_start, inner_end, "test") {
+            return Err("malformed cfg attribute containing test".to_string());
+        }
+        return Ok(Some((close, false)));
+    }
+    pos += 1;
+    let mut contains_test = false;
+    let parsed = parse_cfg_expr(tokens, &mut pos, inner_end, &mut contains_test);
+    match parsed {
+        Ok(value) => {
+            if !tokens_is(tokens, pos, ")") {
+                if contains_test || tokens_contain_ident(tokens, inner_start, inner_end, "test") {
+                    return Err("malformed cfg attribute containing test".to_string());
                 }
+                return Ok(Some((close, false)));
+            }
+            pos += 1;
+            if pos != inner_end {
+                if contains_test || tokens_contain_ident(tokens, inner_start, inner_end, "test") {
+                    return Err("malformed cfg attribute containing test".to_string());
+                }
+                return Ok(Some((close, false)));
+            }
+            Ok(Some((close, value == CfgValue::False)))
+        }
+        Err(error) => {
+            if contains_test || tokens_contain_ident(tokens, inner_start, inner_end, "test") {
+                Err(format!("unsupported cfg(test) predicate: {error}"))
+            } else {
+                Ok(Some((close, false)))
             }
         }
-        j += 1;
     }
-    None
 }
 
 fn find_item_block_or_semi_end(tokens: &[Tok], start: usize) -> Option<usize> {
@@ -819,7 +1031,7 @@ fn parse_cfg_test_item(
     let mut j = attr_end;
     loop {
         if tokens_is(tokens, j, "#") && tokens_is(tokens, j + 1, "[") {
-            let (end, _) = parse_attribute(tokens, j)
+            let (end, _) = parse_attribute(tokens, j)?
                 .ok_or_else(|| format!("malformed #[cfg(test)] attribute at token {j}"))?;
             j = end;
             continue;
@@ -966,7 +1178,7 @@ fn strip_cfg_test_range(
     let mut i = start;
     while i < end {
         if tokens_is(tokens, i, "#") && tokens_is(tokens, i + 1, "[") {
-            if let Some((attr_end, is_cfg_test)) = parse_attribute(tokens, i) {
+            if let Some((attr_end, is_cfg_test)) = parse_attribute(tokens, i)? {
                 if is_cfg_test {
                     if let Some((item_end, external_module)) =
                         parse_cfg_test_item(tokens, attr_end)?
@@ -1055,7 +1267,7 @@ fn production_tokens_from_modules(
         if is_nested_test_module_path(rel) {
             continue;
         }
-        let tokens = lex_rust(src);
+        let tokens = lex_rust(src).map_err(|error| format!("{rel}: {error}"))?;
         let (code, external) =
             strip_cfg_test_modules(&tokens).map_err(|error| format!("{rel}: {error}"))?;
         let base = module_child_base(rel);
@@ -1387,6 +1599,61 @@ fn nested_external_cfg_test_module_does_not_supply_production_evidence() {
 }
 
 #[test]
+fn unterminated_rust_lexemes_are_rejected_by_raw_guard() {
+    let cases = [
+        (
+            "raw string",
+            "pub fn other() { let _ = r#\"unterminated; }\n",
+        ),
+        (
+            "block comment",
+            "pub fn other() {}\n/* unterminated comment\n",
+        ),
+        (
+            "normal string",
+            "pub fn other() { let _ = \"unterminated; }\n",
+        ),
+        ("char literal", "pub fn other() { let _ = 'x; }\n"),
+    ];
+    for (label, source) in cases {
+        let error = production_tokens_from_modules(&[("ladybug.rs", source)])
+            .expect_err(&format!("{label} must fail lexing"));
+        assert!(
+            error.to_ascii_lowercase().contains("unterminated"),
+            "{label}: error must say unterminated: {error}"
+        );
+    }
+}
+
+#[test]
+fn equivalent_cfg_test_predicates_are_stripped_by_raw_guard() {
+    let impl_text = "impl VectorStore for LadybugStore {\n    async fn nearest_by_raw_distance(&self) {}\n    async fn find_active_exact_content(&self) {}\n}\n";
+    for predicate in ["cfg(any(test))", "cfg(all(test))", "cfg(all(test, unix))"] {
+        let source = format!("pub struct LadybugStore;\n#[{predicate}]\n{impl_text}");
+        let error = check_contract_overrides(&[("ladybug.rs", source.as_str())])
+            .expect_err("equivalent test-only cfg predicate impl must not satisfy the contract");
+        assert!(
+            error.contains("impl VectorStore for LadybugStore"),
+            "{predicate}: error must say the production impl is missing: {error}"
+        );
+    }
+    for predicate in ["cfg(not(test))", "cfg(unix)", "cfg(any(test, unix))"] {
+        let source = format!("pub struct LadybugStore;\n#[{predicate}]\n{impl_text}");
+        check_contract_overrides(&[("ladybug.rs", source.as_str())])
+            .unwrap_or_else(|error| panic!("{predicate} must remain production evidence: {error}"));
+    }
+    let error = production_tokens_from_modules(&[(
+        "ladybug.rs",
+        "pub struct LadybugStore;\n#[cfg(foo(test))]\nfn weird() {}\n",
+    )])
+    .expect_err("unsupported test-containing cfg form must fail closed");
+    assert!(
+        error.to_ascii_lowercase().contains("cfg"),
+        "error must name the cfg failure: {error}"
+    );
+}
+
+#[test]
 fn missing_trait_override_is_rejected() {
     let cases = [
         (
@@ -1514,6 +1781,21 @@ fn symlinked_module_paths_are_rejected() {
     assert!(
         error.contains("symlink"),
         "error must name the symlink child: {error}"
+    );
+
+    let parent_target = write_temp_tree(
+        "symlink-parent-target",
+        &[("ladybug.rs", "pub struct LadybugStore;\n")],
+    );
+    let parent_tree = write_temp_tree("symlink-parent", &[("placeholder.txt", "")]);
+    symlink(&parent_target, parent_tree.join("linked_parent")).expect("symlink parent fixture");
+    let result = read_module_tree(&parent_tree.join("linked_parent/ladybug.rs"));
+    let _ = std::fs::remove_dir_all(&parent_tree);
+    let _ = std::fs::remove_dir_all(&parent_target);
+    let error = result.expect_err("symlinked parent component must fail");
+    assert!(
+        error.contains("symlink"),
+        "error must name the symlinked parent component: {error}"
     );
 }
 
