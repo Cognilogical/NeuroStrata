@@ -6188,6 +6188,20 @@ mod tests {
             headers
         }
 
+        /// A report the route skipped leaves the ledger as it was, which
+        /// some checks cannot tell from a resume; a skip can still answer
+        /// 200, so the body is checked too.
+        async fn assert_applied(reply: axum::response::Response, what: &str) {
+            let status = reply.status();
+            let body = axum::body::to_bytes(reply.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(status.is_success(), "{what}: {status} {body}");
+            assert_eq!(body["ok"], true, "{what}: {body}");
+            assert!(body["skipped"].is_null(), "{what}: {body}");
+        }
+
         /// A start of session `s1` for `reason`, over POST /session/event.
         async fn report(&self, who: Option<&'static str>, reason: &str) {
             use axum::response::IntoResponse;
@@ -6202,13 +6216,7 @@ mod tests {
             ))
             .await
             .into_response();
-            // A refused report would leave the ledger as it was, which some
-            // checks below cannot tell from a resume.
-            assert!(
-                reply.status().is_success(),
-                "report {reason}: {}",
-                reply.status()
-            );
+            Self::assert_applied(reply, &format!("report {reason}")).await;
         }
 
         /// An end of session `s1`, over POST /session/event.
@@ -6225,9 +6233,7 @@ mod tests {
             ))
             .await
             .into_response();
-            // A refused report would leave the ledger as it was, which some
-            // checks below cannot tell from a resume.
-            assert!(reply.status().is_success(), "end: {}", reply.status());
+            Self::assert_applied(reply, "end").await;
         }
 
         /// The ids one file touch of session `s1` sends, over POST /mcp.
