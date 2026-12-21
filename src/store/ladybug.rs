@@ -11613,6 +11613,14 @@ fn metadata_claims_vault_provenance(metadata: &serde_json::Value) -> bool {
 }
 
 /// Strip both vault provenance stamps from metadata in place.
+///
+/// F0555 write-path census (metadata-writing entry points that accept caller
+/// payload metadata): `upsert()` and `commit_action_batch()` enforce this
+/// inside the write transaction (F0553); `write_machine_record()` (append/put)
+/// enforces it before its write turn. `increment_metadata_counter()` mutates a
+/// single counter key and does not accept caller vault provenance stamps.
+/// Relocate/migration rewrites preserve existing row metadata rather than
+/// minting new caller-supplied vault stamps.
 fn strip_vault_provenance(metadata: &mut serde_json::Value) {
     if let Some(obj) = metadata.as_object_mut() {
         obj.remove("exact_edge_targets");
@@ -11634,6 +11642,31 @@ async fn existing_row_is_vault(store: &LadybugStore, namespace: &str, id: &str) 
         }
         _ => false,
     }
+}
+
+/// In-transaction vault-row check (F0553): same predicate as
+/// `existing_row_is_vault` but evaluated on the write connection so the
+/// decision and the mutation share one write turn.
+fn existing_row_is_vault_in_tx(conn: &lbug::Connection, namespace: &str, id: &str) -> bool {
+    let safe_ns = escape_ladybug_string(namespace);
+    let safe_id = escape_ladybug_string(id);
+    let q = format!(
+        "MATCH (m:Memory {{namespace: '{safe_ns}', id: '{safe_id}'}}) RETURN m.metadata LIMIT 1"
+    );
+    let mut res = match conn.query(&q) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    let row = match res.next().map(|r| r.row_result()).transpose() {
+        Ok(Some(row)) => row,
+        _ => return false,
+    };
+    let meta_str = format!("{}", row[0]);
+    let meta: serde_json::Value =
+        serde_json::from_str(&meta_str).unwrap_or_else(|_| serde_json::json!({}));
+    meta.get("vault_source")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
 }
 
 /// Source coordinates shared by every declaration on one row.
@@ -20327,7 +20360,7 @@ impl LadybugStore {
         namespace: &str,
         id: &str,
         vector: Vec<f32>,
-        payload: MemoryPayload,
+        mut payload: MemoryPayload,
         replace: bool,
     ) -> Result<()> {
         crate::domain::validate_id_for_namespace(id, namespace)?;
@@ -20370,6 +20403,16 @@ impl LadybugStore {
         }
         self.guard_first_write()?;
         self.check_data_bearing_identity()?;
+
+        // F0555: route machine-record writes through vault-provenance strip,
+        // same rule as upsert/commit_action_batch. Trusted importer and
+        // existing vault rows keep their stamps.
+        if metadata_claims_vault_provenance(&payload.metadata)
+            && payload.agent_name.as_deref() != Some(VAULT_IMPORTER_AGENT)
+            && !existing_row_is_vault(self, namespace, &id).await
+        {
+            strip_vault_provenance(&mut payload.metadata);
+        }
 
         // An empty vector means what an all-zero one means: no embedder
         // produced it, so the record carries metadata only. Normalizing it to
@@ -21169,20 +21212,13 @@ impl VectorStore for LadybugStore {
         namespace: &str,
         id: &str,
         vector: Vec<f32>,
-        mut payload: MemoryPayload,
+        payload: MemoryPayload,
     ) -> Result<crate::traits::UpsertReport> {
-        // Store-boundary vault provenance: caller-supplied `vault_source` /
-        // `exact_edge_targets` are stripped here so no handler that forgot
-        // can mint a vault-owned row. The trusted vault importer (stamped
-        // agent) and updates to a row that is already vault-owned keep
-        // their stamps; every external handler strips before this point,
-        // so naming the importer agent through a handler gains nothing.
-        if metadata_claims_vault_provenance(&payload.metadata)
-            && payload.agent_name.as_deref() != Some(VAULT_IMPORTER_AGENT)
-            && !existing_row_is_vault(self, namespace, id).await
-        {
-            strip_vault_provenance(&mut payload.metadata);
-        }
+        // Store-boundary vault provenance is enforced inside the write
+        // transaction (F0553): caller-supplied stamps are stripped there
+        // unless the trusted vault importer wrote them or the existing row is
+        // already vault-owned, so the check and mutation share one write turn.
+        //
         // A zero vector carries metadata only: it is not embedder output and
         // must not record a producer identity (#409 re-review). An empty vector
         // means the same thing as an all-zero one -- no embedder produced it --
@@ -21664,7 +21700,19 @@ impl VectorStore for LadybugStore {
         validate_managed_payload(&namespace, &id, &payload)?;
         // Catalog handle for the managed-projection sync inside the row tx.
         let catalog_context = self.ontobug_catalog_on_conn();
+        let vault_ns = namespace.to_string();
+        let vault_id = id.to_string();
+        let payload_for_write = payload;
         let outcome = self.write_with_deadline_within_cap("writing a memory", Some(incoming_bytes), move |conn| {
+            let mut payload = payload_for_write.clone();
+            // F0553: vault provenance decision inside the write transaction so
+            // a concurrent write cannot race the earlier pre-turn window.
+            if metadata_claims_vault_provenance(&payload.metadata)
+                && payload.agent_name.as_deref() != Some(VAULT_IMPORTER_AGENT)
+                && !existing_row_is_vault_in_tx(conn, &vault_ns, &vault_id)
+            {
+                strip_vault_provenance(&mut payload.metadata);
+            }
             // `#8`/`#15`: an unverified recovery open must fail closed before
             // touching `Memory` when a qualified write would depend on migration
             // state it cannot verify — an interrupted alias ledger, or a legacy
@@ -29484,7 +29532,11 @@ mod valid_to_tests {
 ///
 /// Metadata-only by design: whether a row is published at all is generation
 /// state, decided by the callers that pin generations, not by rewriting the
-/// expiry this predicate reports.
+/// expiry this predicate reports. There is no "staged-effective" exception
+/// here: staged rows are hidden by generation state (publish/promote), not by
+/// `valid_to`/`effective_valid_to`. If a staged row must be hidden before
+/// promotion, that decision belongs at the generation/staging boundary, not in
+/// this metadata predicate.
 pub(crate) fn effective_valid_to(metadata: &Value, now: i64) -> Option<i64> {
     let valid_to = parse_valid_to_epoch(metadata);
     if is_superseded(metadata) || explicit_retirement_marker(metadata) {
@@ -61860,17 +61912,6 @@ impl LadybugStore {
         // else. Checked before any read, identity gate or write turn.
         reject_embedded_namespace(namespace, "a kinetic action batch")
             .map_err(|e| ActionError::Storage(e.to_string()))?;
-        // Store-boundary vault provenance, as in `upsert`: a staged write
-        // may not mint vault stamps unless it comes from the trusted vault
-        // importer or updates a row that is already vault-owned.
-        for write in &mut batch.writes {
-            if metadata_claims_vault_provenance(&write.payload.metadata)
-                && write.payload.agent_name.as_deref() != Some(VAULT_IMPORTER_AGENT)
-                && !existing_row_is_vault(self, namespace, &write.id).await
-            {
-                strip_vault_provenance(&mut write.payload.metadata);
-            }
-        }
         // Validate ownership/syntax here and retain BOTH spellings: the one the
         // caller used and the exact one this namespace canonicalizes to. The
         // transaction resolves which spelling names a live row; rewriting the
@@ -62069,15 +62110,16 @@ impl LadybugStore {
         let fail_after = self.action_batch_fail_limit();
         let ns_for_tx = ns.clone();
         let expected_heads = batch.expected_heads;
-        let writes = batch.writes;
+        let writes_for_tx = batch.writes;
         let edge_deltas = batch.edge_deltas;
-        let incoming_bytes = estimate_action_write_bytes(&writes, &edge_deltas, &ns);
+        let incoming_bytes = estimate_action_write_bytes(&writes_for_tx, &edge_deltas, &ns);
 
         let tx_outcome = self
             .write_with_deadline_within_cap(
                 "committing a kinetic action batch",
                 Some(incoming_bytes),
                 move |conn| {
+                let mut writes = writes_for_tx.clone();
                 // `CALL table_info` is a catalog read that ends an explicit
                 // transaction, so the probe and any DDL happen before BEGIN.
                 let catalog_tables = if post_managed {
@@ -62099,6 +62141,17 @@ impl LadybugStore {
 
                 let inner: std::result::Result<Vec<String>, ActionError> = (|| {
                     let safe_ns = escape_ladybug_string(&ns_for_tx);
+
+                    // F0553: vault provenance decision inside the write
+                    // transaction so a concurrent write cannot race the check.
+                    for write in &mut writes {
+                        if metadata_claims_vault_provenance(&write.payload.metadata)
+                            && write.payload.agent_name.as_deref() != Some(VAULT_IMPORTER_AGENT)
+                            && !existing_row_is_vault_in_tx(conn, &ns_for_tx, &write.id)
+                        {
+                            strip_vault_provenance(&mut write.payload.metadata);
+                        }
+                    }
 
                     let owner_of = |conn: &Connection,
                                     candidate: &str|

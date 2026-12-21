@@ -32606,6 +32606,12 @@ mod tests {
             !text.contains("declared targets matching nothing: 1 (e.g."),
             "P3-12: doctor findings are count-only, with no raw-target samples: {text}"
         );
+        // F0565: doctor report section must not leak raw orphan target id.
+        let doctor_section = text.split("No procedures").next().unwrap_or(&text);
+        assert!(
+            !doctor_section.contains("other-ns::src/not-ingested.rs"),
+            "doctor report must not leak the raw orphan target id: {text}"
+        );
     }
 
     #[tokio::test]
