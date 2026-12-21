@@ -742,6 +742,52 @@ mod tests {
     }
 
     #[test]
+    fn validate_rejects_gemm_with_unrelated_initializer_names() {
+        let valid = build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        let unrelated = rebuild_with_graph(&valid, |graph| {
+            let mut out = Vec::new();
+            for (field, value) in &graph.varint_fields {
+                pb_int(&mut out, *field, *value as i64);
+            }
+            for (field, bytes) in &graph.len_fields {
+                if *field == 5 {
+                    let init = scan_proto_fields(bytes).expect("init");
+                    let mut init_out = Vec::new();
+                    for (nf, nb) in &init.len_fields {
+                        if *nf == 8 {
+                            let name = std::str::from_utf8(nb).unwrap_or("");
+                            let replacement = match name {
+                                "W" => "not_W",
+                                "B" => "not_B",
+                                _ => name,
+                            };
+                            pb_str(&mut init_out, 8, replacement);
+                        } else {
+                            pb_bytes(&mut init_out, *nf, nb);
+                        }
+                    }
+                    for (nf, nv) in &init.varint_fields {
+                        pb_int(&mut init_out, *nf, *nv as i64);
+                    }
+                    pb_bytes(&mut out, 5, &init_out);
+                } else {
+                    pb_bytes(&mut out, *field, bytes);
+                }
+            }
+            out
+        });
+        let err = validate_laya_onnx_graph_structure(&unrelated)
+            .expect_err("Gemm with unrelated initializer names must be rejected");
+        assert!(
+            err.to_string()
+                .contains("must reference graph initializers by name"),
+            "unexpected error: {err}"
+        );
+
+        validate_laya_onnx_graph_structure(&valid).expect("valid Gemm must still pass");
+    }
+
+    #[test]
     fn validate_accepts_multi_node_exported_graph_without_schema_metadata() {
         // Multi-node exporters use their own op set and need no
         // feature_schema metadata; the documented contract pins this

@@ -36,11 +36,14 @@
 ### Task 1: Add the reusable once-only planner
 
 **Files:**
+
 - Modify: `src/context/delivered.rs` (add `DeliveryItem`, `OnceOnlyPlan`, `plan_once` + tests at end of existing `#[cfg(test)]` module)
 
 **Interfaces:**
+
 - Consumes: `delivery_key`, `DeliveredLedger::is_delivered`, `SessionScope` (all already `pub`).
 - Produces:
+
   - `pub struct DeliveryItem { pub id: String, pub content: String }`
   - `pub struct OnceOnlyPlan<'a> { pub show: Vec<&'a DeliveryItem>, pub omitted: Vec<&'a DeliveryItem>, pub keys: Vec<String> }`
   - `pub fn plan_once<'a>(ledger: &DeliveredLedger, scope: Option<&SessionScope>, items: &'a [DeliveryItem], limit: usize) -> OnceOnlyPlan<'a>`
@@ -48,10 +51,11 @@
 - [ ] **Step 1: Write failing tests** in `src/context/delivered.rs`
 
 Names and assertions:
-  - `plan_once_keeps_input_order_backfills_and_names_only_omitted`: four items, mark the first two delivered with `delivery_key`, `plan_once(..., limit 3)` → `show` ids `["c","d"]` in order, `omitted` ids `["a","b"]`, `keys` matches `delivery_key` of `show` in order; fourth item beyond limit is neither shown nor omitted.
-  - `plan_once_shows_a_duplicate_id_once`: duplicate id listed twice, only first shown.
-  - `plan_once_is_stateless_without_a_scope`: `scope: None` → `show` = first `limit` items, `omitted` and `keys` empty; ledger unchanged (`is_delivered` remains false).
-  - `plan_once_scopes_by_session_agent_and_namespace`: mark for one scope, plan for sibling session, sibling agent and other namespace each still show the row.
+
+- `plan_once_keeps_input_order_backfills_and_names_only_omitted`: four items, mark the first two delivered with `delivery_key`, `plan_once(..., limit 3)` → `show` ids `["c","d"]` in order, `omitted` ids `["a","b"]`, `keys` matches `delivery_key` of `show` in order; fourth item beyond limit is neither shown nor omitted.
+- `plan_once_shows_a_duplicate_id_once`: duplicate id listed twice, only first shown.
+- `plan_once_is_stateless_without_a_scope`: `scope: None` → `show` = first `limit` items, `omitted` and `keys` empty; ledger unchanged (`is_delivered` remains false).
+- `plan_once_scopes_by_session_agent_and_namespace`: mark for one scope, plan for sibling session, sibling agent and other namespace each still show the row.
 
 - [ ] **Step 2: Run tests to verify failure**
 
@@ -76,22 +80,29 @@ Expected: 4 pass, 0 fail.
 ### Task 2: Wire the planner into `get_snapshot`
 
 **Files:**
+
 - Modify: `src/server.rs` (dispatcher at `:1772`; tool schema at `:343-355`; scoped snapshot path `:7293-7330` and `:7629-7637`, `:8047`; reply assembly `:8314`)
 
 **Interfaces:**
-- Consumes: `plan_once`, `DeliveryItem`, `OnceOnlyPlan`, `mark_delivered`, `begin_epoch`, `EpochStart::Resume` from Task 1 and existing ledger API.
+
+- Consumes: `plan_once`, `DeliveryItem`, `OnceOnlyPlan`, `begin_epoch`, `EpochStart::Resume`, `ReplyContext` from Task 1 and existing ledger API.
 - Produces:
+
   - `async fn get_snapshot_with_delivery(arguments: Value, store: Arc<dyn VectorStore>, delivered: crate::context::delivered::DeliveredLedger) -> Result<String, String>`
   - `handle_get_snapshot(arguments, store)` kept as stateless wrapper.
+  - Delivery is recorded via `DeliveredLedger::record_with_generation(...)`
+    (epoch/generation/pending/give-back semantics); the test-only
+    `mark_delivered` wrapper stays in tests only.
 
 - [ ] **Step 1: Write failing tests** in `src/server.rs` `#[cfg(test)]` module
 
 Each builds a store with 6 ranked rows (access counts 10,9,8,7,6,5; sixth has a domain). Use `DeliveredLedger::default()` and `get_snapshot_with_delivery`. Names and assertions:
-  - `snapshot_once_omits_delivered_rows_and_backfills`: first scoped call shows ids `1..5`; second shows id `6`, has `### Already delivered (5):` naming ids `1..5`; no id in both body and that line.
-  - `snapshot_once_is_independent_per_session_agent_and_epoch`: a second session and a subagent `agent_id` each still see ids `1..5`; `begin_epoch(scope, EpochStart::Clear)` restores them for the original scope.
-  - `snapshot_once_keeps_golden_rules_when_their_row_is_omitted`: a Golden Rule row delivered earlier and excluded from the body still appears in the Golden Rules section.
-  - `snapshot_once_never_duplicates_a_backfilled_domain_row`: id `6` appears once total (body, not strap).
-  - `snapshot_without_a_session_stays_stateless`: two calls through `handle_get_snapshot` give identical replies and contain no `Already delivered`.
+
+- `snapshot_once_omits_delivered_rows_and_backfills`: first scoped call shows ids `1..5`; second shows id `6`, has `### Already delivered (5):` naming ids `1..5`; no id in both body and that line.
+- `snapshot_once_is_independent_per_session_agent_and_epoch`: a second session and a subagent `agent_id` each still see ids `1..5`; `begin_epoch(scope, EpochStart::Clear)` restores them for the original scope.
+- `snapshot_once_keeps_golden_rules_when_their_row_is_omitted`: a Golden Rule row delivered earlier and excluded from the body still appears in the Golden Rules section.
+- `snapshot_once_never_duplicates_a_backfilled_domain_row`: id `6` appears once total (body, not strap).
+- `snapshot_without_a_session_stays_stateless`: two calls through `handle_get_snapshot` give identical replies and contain no `Already delivered`.
 
 - [ ] **Step 2: Run tests to verify failure**
 
@@ -100,7 +111,12 @@ Expected: compile error — `get_snapshot_with_delivery` not defined.
 
 - [ ] **Step 3: Implement the entry point and dispatcher change**
 
-Add `get_snapshot_with_delivery`; keep `handle_get_snapshot` delegating statelessly. Add `agent_id` to the snapshot input schema with the same wording as `file_touch`'s. Resolve scope only for a non-blank session id; call `begin_epoch(scope, EpochStart::Resume)` for scoped calls. After `snapshot_row_live` and the `access_count` sort, remove community summaries (moved earlier from `:8047`), build `DeliveryItem`s, call `plan_once(..., 5)`, use `plan.show` ids as the strap de-dup set (replacing `top5_ids`), and retain only `plan.show` rows for the body. Append `### Already delivered (N): ...` before `body` when omitted is non-empty. After the full string (migration notice + root hint) is built, `mark_delivered(scope, &plan.keys)`. Dispatcher passes `delivered` to the new entry point.
+Add `get_snapshot_with_delivery`; keep `handle_get_snapshot` delegating statelessly. Add `agent_id` to the snapshot input schema with the same wording as `file_touch`'s. Resolve scope only for a non-blank session id; call `begin_epoch(scope, EpochStart::Resume)` for scoped calls. After `snapshot_row_live` and the `access_count` sort, remove community summaries (moved earlier from `:8047`), build `DeliveryItem`s, call `plan_once(..., 5)`, use `plan.show` ids as the strap de-dup set (replacing `top5_ids`), and retain only `plan.show` rows for the body. Append `### Already delivered (N): ...` before `body` when omitted is non-empty. After the full string (migration notice + root hint) is built, call
+`DeliveredLedger::record_with_generation(scope, epoch, generation, request, pending, &plan.keys)`
+and, on `RecordOutcome::StaleEpoch`, `RecordOutcome::StaleGeneration`, or
+`RecordOutcome::GivenUp` (non-`Recorded`), restore the left-out keys so the
+next reply can resend them. Dispatcher passes `delivered` to the new entry
+point.
 
 - [ ] **Step 4: Run tests to verify pass**
 
@@ -121,10 +137,12 @@ Expected: all pass, 0 fail.
 ### Task 3: Docs, tool description, verification and PR
 
 **Files:**
+
 - Modify: `docs/features-api/mcp-and-http-api.md`, `src/server.rs` (snapshot tool description)
 - Create: none
 
 **Interfaces:**
+
 - Consumes: final behavior of Tasks 1–2.
 
 - [ ] **Step 1: Update documentation**

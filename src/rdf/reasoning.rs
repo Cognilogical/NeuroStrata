@@ -4331,68 +4331,92 @@ impl ReasoningAdapter {
         // Skip post-pass when main phase already truncated: prefix is bounded and
         // proof-closed; post-pass would add non-prefix work.
         if !truncated && profile == ReasoningProfile::OwlRl {
-            // The upstream reasoner emits neither `prp-fp`/`prp-ifp` sameAs
-            // conclusions nor the equality consequences of injecting them.
-            // Run both passes to a fixpoint, always bounded by the remaining
-            // inferred budget so combinatorial pair generation stops early.
-            // `same_as_work` is a single global work/operation budget across all
-            // rounds (pair generation + equality closure + re-paid scans) so a
-            // pathological graph cannot pay O(V^2)/O(K^2*N) work every round
-            // (#648 P1-2 / #672).
-            let mut same_as_work: usize = 0;
-            loop {
-                let mut all = base_triples.to_vec();
-                all.extend(inferred.iter().cloned());
-                WorkUnit::Clone.charge(&limits, &mut same_as_work, all.len())?;
-                let graph = AuditGraph::new_with_base(all, base_triples.to_vec());
-                WorkUnit::Rebuild.charge(
-                    &limits,
-                    &mut same_as_work,
-                    graph.all.len().saturating_add(base_triples.len()),
-                )?;
-                let existing: HashSet<oxrdf::Triple> = graph.all.iter().cloned().collect();
-                WorkUnit::IndexBuild.charge(&limits, &mut same_as_work, graph.all.len())?;
-                let remaining = max_inferred_triples.saturating_sub(inferred.len());
-                let (same_as, same_as_truncated) =
-                    same_as_post_pass(&graph, &existing, remaining, &limits, &mut same_as_work)?;
+            // Fast path: the sameAs/equality post-pass can only produce work when
+            // the graph contains an owl:sameAs triple or a FunctionalProperty /
+            // InverseFunctionalProperty declaration. Skipping rebuild/clone budget
+            // charges for signal-free graphs keeps the documented MAX_BASE_TRIPLES
+            // cap materializable for ordinary zero-sameAs OWL RL graphs without
+            // weakening the DoS budget for graphs that do carry a sameAs signal.
+            let has_same_as_signal = base_triples.iter().chain(inferred.iter()).any(|t| {
+                t.predicate.as_str() == OWL_SAME_AS
+                    || (t.predicate.as_str() == RDF_TYPE
+                        && matches!(
+                            &t.object,
+                            oxrdf::Term::NamedNode(n)
+                                if n.as_str() == OWL_FUNCTIONAL_PROPERTY
+                                    || n.as_str() == OWL_INVERSE_FUNCTIONAL_PROPERTY
+                        ))
+            });
+            if has_same_as_signal {
+                // The upstream reasoner emits neither `prp-fp`/`prp-ifp` sameAs
+                // conclusions nor the equality consequences of injecting them.
+                // Run both passes to a fixpoint, always bounded by the remaining
+                // inferred budget so combinatorial pair generation stops early.
+                // `same_as_work` is a single global work/operation budget across all
+                // rounds (pair generation + equality closure + re-paid scans) so a
+                // pathological graph cannot pay O(V^2)/O(K^2*N) work every round
+                // (#648 P1-2 / #672).
+                let mut same_as_work: usize = 0;
+                loop {
+                    let mut all = base_triples.to_vec();
+                    all.extend(inferred.iter().cloned());
+                    WorkUnit::Clone.charge(&limits, &mut same_as_work, all.len())?;
+                    let graph = AuditGraph::new_with_base(all, base_triples.to_vec());
+                    WorkUnit::Rebuild.charge(
+                        &limits,
+                        &mut same_as_work,
+                        graph.all.len().saturating_add(base_triples.len()),
+                    )?;
+                    let existing: HashSet<oxrdf::Triple> = graph.all.iter().cloned().collect();
+                    WorkUnit::IndexBuild.charge(&limits, &mut same_as_work, graph.all.len())?;
+                    let remaining = max_inferred_triples.saturating_sub(inferred.len());
+                    let (same_as, same_as_truncated) = same_as_post_pass(
+                        &graph,
+                        &existing,
+                        remaining,
+                        &limits,
+                        &mut same_as_work,
+                    )?;
 
-                let mut closure_all = graph.all.clone();
-                closure_all.extend(same_as.iter().cloned());
-                WorkUnit::Clone.charge(&limits, &mut same_as_work, closure_all.len())?;
-                let closure_graph = AuditGraph::new_with_base(closure_all, base_triples.to_vec());
-                WorkUnit::Rebuild.charge(
-                    &limits,
-                    &mut same_as_work,
-                    closure_graph.all.len().saturating_add(base_triples.len()),
-                )?;
-                let mut closure_existing = existing;
-                closure_existing.extend(same_as.iter().cloned());
-                WorkUnit::IndexBuild.charge(&limits, &mut same_as_work, same_as.len())?;
-                let remaining = max_inferred_triples
-                    .saturating_sub(inferred.len())
-                    .saturating_sub(same_as.len());
-                let (equality, equality_truncated) = equality_closure_post_pass(
-                    &closure_graph,
-                    &closure_existing,
-                    remaining,
-                    &limits,
-                    &mut same_as_work,
-                )?;
+                    let mut closure_all = graph.all.clone();
+                    closure_all.extend(same_as.iter().cloned());
+                    WorkUnit::Clone.charge(&limits, &mut same_as_work, closure_all.len())?;
+                    let closure_graph =
+                        AuditGraph::new_with_base(closure_all, base_triples.to_vec());
+                    WorkUnit::Rebuild.charge(
+                        &limits,
+                        &mut same_as_work,
+                        closure_graph.all.len().saturating_add(base_triples.len()),
+                    )?;
+                    let mut closure_existing = existing;
+                    closure_existing.extend(same_as.iter().cloned());
+                    WorkUnit::IndexBuild.charge(&limits, &mut same_as_work, same_as.len())?;
+                    let remaining = max_inferred_triples
+                        .saturating_sub(inferred.len())
+                        .saturating_sub(same_as.len());
+                    let (equality, equality_truncated) = equality_closure_post_pass(
+                        &closure_graph,
+                        &closure_existing,
+                        remaining,
+                        &limits,
+                        &mut same_as_work,
+                    )?;
 
-                let mut extra = same_as;
-                extra.extend(equality);
-                if extra.is_empty() {
+                    let mut extra = same_as;
+                    extra.extend(equality);
+                    if extra.is_empty() {
+                        if same_as_truncated || equality_truncated {
+                            truncated = true;
+                        }
+                        break;
+                    }
+                    inferred.extend(extra);
+                    inferred.sort_by_key(nt_triple);
+                    inferred.dedup();
                     if same_as_truncated || equality_truncated {
                         truncated = true;
+                        break;
                     }
-                    break;
-                }
-                inferred.extend(extra);
-                inferred.sort_by_key(nt_triple);
-                inferred.dedup();
-                if same_as_truncated || equality_truncated {
-                    truncated = true;
-                    break;
                 }
             }
         }
@@ -8005,9 +8029,15 @@ mod tests {
     fn same_as_per_round_rebuild_and_clone_charges_budget() {
         // #707 P1-2: the driver's per-round vector clones, AuditGraph
         // rebuilds, and existing-set rebuilds must charge the global budget.
-        // This graph has zero sameAs-pass work, so only the rebuild/clone
-        // charges can trip the cap; 40k triples x ~7 charge sites exceeds it.
-        let mut base = Vec::with_capacity(40_000);
+        // This graph carries a sameAs signal (unused InverseFunctionalProperty
+        // declaration) so the post-pass loop runs, but no sameAs-producing
+        // instances exist; scan plus rebuild/clone charges trip the cap.
+        let mut base = Vec::with_capacity(40_001);
+        base.push(ex_tb(
+            "http://ex.org/unused",
+            RDF_TYPE,
+            OWL_INVERSE_FUNCTIONAL_PROPERTY,
+        ));
         for i in 0..40_000usize {
             base.push(ex_tb(
                 &format!("http://ex.org/s{i}"),
@@ -8018,9 +8048,15 @@ mod tests {
         let graph = AuditGraph::new_with_base(base.clone(), base.clone());
         let existing: HashSet<oxrdf::Triple> = base.iter().cloned().collect();
         let mut work = 0usize;
-        same_as_post_pass(&graph, &existing, 50_000, &REASONING_LIMITS, &mut work)
-            .expect("no sameAs rules apply to this graph");
-        assert_eq!(work, 0, "post-pass itself does no sameAs work here");
+        let (produced, truncated) =
+            same_as_post_pass(&graph, &existing, 50_000, &REASONING_LIMITS, &mut work)
+                .expect("no sameAs rules apply to this graph");
+        assert!(produced.is_empty(), "no sameAs inferences expected");
+        assert!(!truncated, "no sameAs truncation expected");
+        assert!(
+            work > 0,
+            "sameAs signal graph should charge scan work (regression guard)"
+        );
         let err = ReasoningAdapter::new()
             .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
             .expect_err("per-round rebuild/clone charges must fail closed");
@@ -8034,6 +8070,38 @@ mod tests {
             }
             other => panic!("expected WorkBudgetExceeded, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn zero_sameas_graph_at_max_base_triples_cap_materializes() {
+        // #841 item 12 / neurostrata-ouqa: a zero-sameAs base at the documented
+        // MAX_BASE_TRIPLES cap must materialize (the sameAs post-pass is a proven
+        // no-op without a sameAs/FP/IFP signal), while sameAs-signal graphs remain
+        // DoS-bounded.
+        assert_eq!(MAX_BASE_TRIPLES, 50_000);
+        // One subject keeps OWL RL's inferred `owl:Thing` type to a single
+        // triple; 50,000 distinct objects still fill the base cap without
+        // turning the audit into a 50,000-step scan.
+        let mut base = Vec::with_capacity(MAX_BASE_TRIPLES);
+        for i in 0..MAX_BASE_TRIPLES {
+            base.push(ex_tb(
+                "http://ex.org/s",
+                "http://ex.org/p",
+                &format!("http://ex.org/o{i}"),
+            ));
+        }
+        let outcome = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(
+                &base,
+                "test/ns",
+                MAX_BASE_TRIPLES * 4,
+                ReasoningProfile::OwlRl,
+            )
+            .expect("zero-sameAs graph at MAX_BASE_TRIPLES cap must materialize");
+        assert!(
+            !outcome.truncated,
+            "zero-sameAs base at MAX_BASE_TRIPLES must not truncate"
+        );
     }
 
     #[test]

@@ -166,7 +166,7 @@ Expected: PASS.
 **Files:**
 
 - Modify: `src/task/mod.rs` (`leave_out_delivered_rulings` doc + marker construction)
-- Modify: `src/server.rs` (`neurostrata_task_get` at `:817`, description at `:818`)
+- Modify: `src/server.rs` (`neurostrata_task_get` at `:793`, description at `:794`) (neurostrata-ouqa)
 - Modify: `docs/features-api/mcp-and-http-api.md` (`neurostrata_task_get` bullet)
 
 - [ ] **Step 1: Update `leave_out_delivered_rulings`**
@@ -195,7 +195,7 @@ Do NOT touch `DeliveryItem.id` / `delivery_key` / note content.
 
 - [ ] **Step 2: Update server.rs tool description**
 
-In `src/server.rs` `neurostrata_task_get` description (`:818`, tool at `:817`), change marker text to:
+In `src/server.rs` `neurostrata_task_get` description (`:794`, tool at `:793`), change marker text to: (neurostrata-ouqa)
 `named in related_rulings_already_delivered as {task_id, title, task_status, at} (current title and task_status refreshed; note not resent)`
 
 - [ ] **Step 3: Update docs/features-api/mcp-and-http-api.md**

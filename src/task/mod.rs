@@ -2917,10 +2917,10 @@ fn restore_ruling_sections(reply: &mut Value, before: [Option<Value>; 3]) {
 }
 
 /// [`leave_out_delivered_rulings`] followed by the record of what it sent, as
-/// one step: when the record is refused (a clear, compact or end landed after
-/// the caller's last epoch check), the omitted rulings are put back whole,
-/// because the new context never got them, and `false` is returned. Otherwise
-/// the reply keeps the omissions the ledger now holds.
+/// one step: when the record is refused (stale epoch, wildcard recovery, or a
+/// request the caller already gave up on), the omitted rulings are put back
+/// whole, because the new context never got them, and `false` is returned.
+/// Otherwise the reply keeps the omissions the ledger now holds.
 fn leave_out_and_record_rulings(
     reply: &mut Value,
     delivered: &crate::context::delivered::DeliveredLedger,
@@ -2932,14 +2932,17 @@ fn leave_out_and_record_rulings(
     if let Some(hook) = take_task_delivery_before_record_hook() {
         hook();
     }
-    if delivered.record_with_generation(
-        &rc.scope,
-        Some(rc.epoch),
-        Some(rc.generation),
-        rc.request.as_deref(),
-        rc.pending,
-        &keys,
-    ) {
+    if delivered
+        .record_with_generation(
+            &rc.scope,
+            Some(rc.epoch),
+            Some(rc.generation),
+            rc.request.as_deref(),
+            rc.pending,
+            &keys,
+        )
+        .is_recorded()
+    {
         return true;
     }
     restore_ruling_sections(reply, before);
@@ -2954,24 +2957,34 @@ fn restored_task_context(mut restored: Value, full_rows: bool) -> Value {
         obj.remove("already_delivered");
         obj.remove("already_delivered_note");
         if let Some(held) = obj.remove("held_golden_rules_snapshot") {
-            if let (Some(golden), Some(held_arr)) = (obj.get_mut("golden_rules"), held.as_array()) {
-                if let Some(golden_arr) = golden.as_array_mut() {
-                    let existing: std::collections::HashSet<String> = golden_arr
-                        .iter()
-                        .filter_map(|v| v.get("id").and_then(|x| x.as_str()).map(str::to_owned))
-                        .collect();
-                    let mut merged: Vec<Value> = held_arr
-                        .iter()
-                        .filter(|v| {
-                            v.get("id")
-                                .and_then(|x| x.as_str())
-                                .map(|id| !existing.contains(id))
-                                .unwrap_or(true)
-                        })
-                        .cloned()
-                        .collect();
-                    merged.append(golden_arr);
-                    *golden_arr = merged;
+            if let Some(held_arr) = held.as_array() {
+                match obj.get_mut("golden_rules") {
+                    Some(golden) if golden.is_array() => {
+                        if let Some(golden_arr) = golden.as_array_mut() {
+                            let existing: std::collections::HashSet<String> = golden_arr
+                                .iter()
+                                .filter_map(|v| {
+                                    v.get("id").and_then(|x| x.as_str()).map(str::to_owned)
+                                })
+                                .collect();
+                            let mut merged: Vec<Value> = held_arr
+                                .iter()
+                                .filter(|v| {
+                                    v.get("id")
+                                        .and_then(|x| x.as_str())
+                                        .map(|id| !existing.contains(id))
+                                        .unwrap_or(true)
+                                })
+                                .cloned()
+                                .collect();
+                            merged.append(golden_arr);
+                            *golden_arr = merged;
+                        }
+                    }
+                    _ => {
+                        // golden_rules absent or not an array: preserve the held snapshot.
+                        obj.insert("golden_rules".to_owned(), Value::Array(held_arr.clone()));
+                    }
                 }
             }
         }
@@ -8198,16 +8211,20 @@ pub async fn task_create_with_delivery(
                     if let Some(hook) = take_task_delivery_before_record_hook() {
                         hook();
                     }
-                    if !delivered.record_with_generation(
-                        &rc.scope,
-                        Some(rc.epoch),
-                        Some(rc.generation),
-                        rc.request.as_deref(),
-                        rc.pending,
-                        &keys,
-                    ) {
-                        // The epoch ended after the last check: the new context
-                        // never got what this reply left out, so send it whole.
+                    if !delivered
+                        .record_with_generation(
+                            &rc.scope,
+                            Some(rc.epoch),
+                            Some(rc.generation),
+                            rc.request.as_deref(),
+                            rc.pending,
+                            &keys,
+                        )
+                        .is_recorded()
+                    {
+                        // The record was refused (stale epoch, wildcard recovery,
+                        // or given-up request): the new context never got what
+                        // this reply left out, so send it whole.
                         hits_for_reply = restored_task_context(full_context_snapshot, full_rows);
                         if let Some(obj) = hits_for_reply.as_object_mut() {
                             obj.remove("held_golden_rules_snapshot");
@@ -9680,16 +9697,20 @@ pub async fn task_claim_with_delivery(
             if let Some(hook) = take_task_delivery_before_record_hook() {
                 hook();
             }
-            if !delivered.record_with_generation(
-                &rc.scope,
-                Some(rc.epoch),
-                Some(rc.generation),
-                rc.request.as_deref(),
-                rc.pending,
-                &keys,
-            ) {
-                // The epoch ended after the last check: the new context never
-                // got what this reply left out, so send it whole instead.
+            if !delivered
+                .record_with_generation(
+                    &rc.scope,
+                    Some(rc.epoch),
+                    Some(rc.generation),
+                    rc.request.as_deref(),
+                    rc.pending,
+                    &keys,
+                )
+                .is_recorded()
+            {
+                // The record was refused (stale epoch, wildcard recovery, or
+                // given-up request): the new context never got what this reply
+                // left out, so send it whole instead.
                 restore_ruling_sections(&mut reply, rulings_before);
                 ctx = restored_task_context(full_context_snapshot, full_rows);
                 if let Some(obj) = ctx.as_object_mut() {
@@ -21446,6 +21467,47 @@ exit 0
         (LogBuf(buf.clone()), buf)
     }
 
+    struct TestDir(std::path::PathBuf);
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn registry_row_tests_use_panic_safe_cleanup() {
+        let src = include_str!("mod.rs");
+        for name in [
+            "receipt_ledger_root_registry_row_patterns_p2_5",
+            "record_graph_query_registry_row_patterns_p2_5",
+        ] {
+            let needle = format!("fn {name}(");
+            let start = src
+                .find(&needle)
+                .unwrap_or_else(|| panic!("{name} not found"));
+            let tail = &src[start..];
+            let body_end = tail
+                .find(&format!("    async fn {name}_body"))
+                .or_else(|| {
+                    tail[needle.len()..]
+                        .find("\n    #[")
+                        .map(|i| needle.len() + i)
+                })
+                .unwrap_or_else(|| tail.len().min(1200));
+            let body = &tail[..body_end];
+            assert!(
+                body.contains("_daemon_dir = TestDir("),
+                "{name} must use RAII temp-dir guard for panic-safe cleanup"
+            );
+            let block_on = body.find("block_on(");
+            let manual_remove = body.find("remove_dir_all(&daemon_root)");
+            assert!(
+                !(block_on.is_some() && manual_remove.is_some() && manual_remove > block_on),
+                "{name} must not use manual post-block_on cleanup"
+            );
+        }
+    }
+
     #[test]
     fn receipt_ledger_root_registry_row_patterns_p2_5() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -21455,7 +21517,7 @@ exit 0
         let _env = crate::daemon::project_root_env_test_lock();
         let daemon_root =
             std::env::temp_dir().join(format!("ns-rlr-daemon-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&daemon_root);
+        let _daemon_dir = TestDir(daemon_root.clone());
         std::fs::create_dir_all(daemon_root.join(".git")).unwrap();
         let _root = crate::rebac::tests::EnvGuard::set(
             "NEUROSTRATA_PROJECT_ROOT",
@@ -21464,7 +21526,6 @@ exit 0
         rt.block_on(receipt_ledger_root_registry_row_patterns_p2_5_body(
             &daemon_root,
         ));
-        let _ = std::fs::remove_dir_all(&daemon_root);
     }
 
     async fn receipt_ledger_root_registry_row_patterns_p2_5_body(daemon_root: &std::path::Path) {
@@ -21512,6 +21573,44 @@ exit 0
             .unwrap();
         let got = receipt_ledger_root(None, &store, "RLR_RELOC").await;
         assert_eq!(got, Some(root));
+
+        // expired canonical + active relocated wins (expiry check must exclude canonical)
+        let store = store_with_namespace("RLR_EXPIRED").await;
+        let expired_root = mkroot("expired-canon");
+        let active_root = mkroot("expired-reloc");
+        let cid = crate::registry::registry_row_id("RLR_EXPIRED");
+        let expired_canon = crate::traits::MemoryPayload {
+            content: crate::registry::registry_content("RLR_EXPIRED"),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":expired_root.to_string_lossy(),"valid_to":1}),
+        };
+        store
+            .upsert("RLR_EXPIRED", &cid, vec![0.0; 4], expired_canon)
+            .await
+            .unwrap();
+        let relocated = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "domain_registry".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":active_root.to_string_lossy()}),
+        };
+        store
+            .upsert("RLR_EXPIRED", "relocated-reg", vec![0.0; 4], relocated)
+            .await
+            .unwrap();
+        let got = receipt_ledger_root(None, &store, "RLR_EXPIRED").await;
+        assert_eq!(
+            got,
+            Some(active_root),
+            "active relocated row must win over expired canonical"
+        );
 
         // inactive canonical: no active authority, so the daemon root is used
         let store = store_with_namespace("RLR_INACTIVE").await;
@@ -21766,7 +21865,7 @@ exit 0
         let _env = crate::daemon::project_root_env_test_lock();
         let daemon_root =
             std::env::temp_dir().join(format!("ns-rgq-daemon-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&daemon_root);
+        let _daemon_dir = TestDir(daemon_root.clone());
         std::fs::create_dir_all(daemon_root.join(".git")).unwrap();
         let _root = crate::rebac::tests::EnvGuard::set(
             "NEUROSTRATA_PROJECT_ROOT",
@@ -21775,7 +21874,6 @@ exit 0
         rt.block_on(record_graph_query_registry_row_patterns_p2_5_body(
             &daemon_root,
         ));
-        let _ = std::fs::remove_dir_all(&daemon_root);
     }
 
     async fn record_graph_query_registry_row_patterns_p2_5_body(daemon_root: &std::path::Path) {
@@ -21849,6 +21947,76 @@ exit 0
         let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
         assert!(!logs.contains("AMBIGUOUS_REGISTRY_ROWS"), "{logs}");
         assert!(!logs.contains("registry read failed"), "{logs}");
+
+        // expired canonical + active relocated wins (expiry check must exclude canonical)
+        let store = store_with_namespace("RGQ_EXPIRED").await;
+        let expired_root = daemon_root.join("rgq-expired-canonical");
+        let _expired_dir = TestDir(expired_root.clone());
+        std::fs::create_dir_all(&expired_root).unwrap();
+        let active_root = daemon_root.join("rgq-expired-reloc-active");
+        let _active_dir = TestDir(active_root.clone());
+        std::fs::create_dir_all(&active_root).unwrap();
+        let cid = crate::registry::registry_row_id("RGQ_EXPIRED");
+        let expired_canon = crate::traits::MemoryPayload {
+            content: crate::registry::registry_content("RGQ_EXPIRED"),
+            user_id: "u".into(),
+            memory_type: "fact".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":expired_root.to_string_lossy(),"valid_to":1}),
+        };
+        store
+            .upsert("RGQ_EXPIRED", &cid, vec![0.0; 4], expired_canon)
+            .await
+            .unwrap();
+        let relocated = crate::traits::MemoryPayload {
+            content: "relocated".into(),
+            user_id: "u".into(),
+            memory_type: "domain_registry".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"domain_registry":{"version":2,"domains":["a"]},"project_root":active_root.to_string_lossy()}),
+        };
+        store
+            .upsert("RGQ_EXPIRED", "relocated-reg", vec![0.0; 4], relocated)
+            .await
+            .unwrap();
+        let (mk, buf) = capture_logs();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(mk)
+            .finish();
+        let _g = tracing::subscriber::set_default(sub);
+        record_graph_query_with_root(
+            &store,
+            "RGQ_EXPIRED",
+            "neurostrata_memories_for_file",
+            "src/main.rs",
+            None,
+        )
+        .await;
+        drop(_g);
+        let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+        assert!(
+            !logs.contains("AMBIGUOUS_REGISTRY_ROWS"),
+            "expired canonical must not make registry ambiguous; active relocated row must win: {logs}"
+        );
+        assert!(!logs.contains("registry read failed"), "{logs}");
+        assert!(
+            active_root
+                .join(".NeuroStrata/session_queries.json")
+                .exists(),
+            "active relocated row must receive the lookup ledger"
+        );
+        assert!(
+            !expired_root
+                .join(".NeuroStrata/session_queries.json")
+                .exists(),
+            "expired canonical row must not receive the lookup ledger"
+        );
 
         // inactive canonical: no active authority, so the daemon root is used
         let store = store_with_namespace("RGQ_INACTIVE").await;
@@ -24947,6 +25115,29 @@ exit 0
         );
         assert!(restored.get("already_delivered").is_none());
         assert!(restored.get("already_delivered_note").is_none());
+        assert!(restored.get("held_golden_rules_snapshot").is_none());
+    }
+
+    #[test]
+    fn restored_task_context_preserves_held_golden_rules_when_golden_rules_absent() {
+        let snapshot = json!({
+            "held_golden_rules_snapshot": [{"id": "held-only"}],
+            "already_delivered": ["x"],
+        });
+        let restored = restored_task_context(snapshot, true);
+        assert_eq!(restored["golden_rules"], json!([{"id": "held-only"}]));
+        assert!(restored.get("held_golden_rules_snapshot").is_none());
+        assert!(restored.get("already_delivered").is_none());
+    }
+
+    #[test]
+    fn restored_task_context_preserves_held_golden_rules_when_golden_rules_not_array() {
+        let snapshot = json!({
+            "golden_rules": "corrupt",
+            "held_golden_rules_snapshot": [{"id": "held-only"}],
+        });
+        let restored = restored_task_context(snapshot, true);
+        assert_eq!(restored["golden_rules"], json!([{"id": "held-only"}]));
         assert!(restored.get("held_golden_rules_snapshot").is_none());
     }
 
@@ -34733,6 +34924,7 @@ exit 0
     /// F0320: precheck runs outside claim lock, so a concurrent claimant is not
     /// blocked for the whole precheck duration.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // holds the serial guard across awaits on purpose
     async fn completion_precheck_does_not_hold_claim_lock() {
         let _serial = complete_precheck_hook_lock();
         let store = store_with_namespace("MyProj").await;
@@ -42371,7 +42563,7 @@ exit 0
                 )
             })
             .collect();
-        ledger.record(
+        let _ = ledger.record(
             &scope,
             Some(ledger.epoch(&scope)),
             Some("r1"),
@@ -42470,7 +42662,7 @@ exit 0
         let scope = SessionScope::new("probe", "s1", None);
         ledger.begin_session_epoch(&scope, EpochStart::Startup);
         let keys = leave_out_delivered(&mut first, false, &ledger, &scope);
-        ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys);
+        let _ = ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys);
 
         // The decorated shown rules must be recognized as held (key matches).
         let (second, _) = build_task_graph_context_with_delivery(
@@ -42567,7 +42759,7 @@ exit 0
                 assert!(prompt.contains(&whole), "call {call}: no {whole}");
             }
             let keys = leave_out_delivered(&mut ctx, false, &ledger, &scope);
-            ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys);
+            let _ = ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys);
         }
         assert_eq!(sent, 22, "the second call sends the deferred rules");
     }
@@ -43012,7 +43204,7 @@ exit 0
         let scope = SessionScope::new("probe", "s1", None);
         ledger.begin_session_epoch(&scope, EpochStart::Startup);
         let keys = leave_out_delivered(&mut first, false, &ledger, &scope);
-        ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys);
+        let _ = ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys);
 
         // Full-mode second call: builder must not re-emit held rules, and
         // leave_out_delivered must not surface them either.
@@ -43115,7 +43307,7 @@ exit 0
             // the snippet key is only recorded for file-touch compatibility.
             .map(|g| delivery_key(g["id"].as_str().unwrap(), &metadata_fingerprint(g)))
             .collect();
-        ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys);
+        let _ = ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys);
 
         let (second, _) = build_task_graph_context_with_delivery(
             &store,
@@ -47452,6 +47644,7 @@ exit 0
     /// lock makes the completion refuse at the authoritative check; the
     /// seeded declaration must still be unnormalized afterwards.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // holds the serial guard across awaits on purpose
     async fn completion_precheck_before_authorization_does_not_normalize_declarations() {
         let _serial = complete_precheck_hook_lock();
         let store = store_with_namespace("MyProj").await;

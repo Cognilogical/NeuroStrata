@@ -3688,14 +3688,17 @@ async fn file_touch_plan(
         if let Some(hook) = crate::task::take_task_delivery_before_record_hook() {
             hook();
         }
-        if delivered.record_with_generation(
-            scope,
-            Some(epoch),
-            forget_generation,
-            request,
-            pending,
-            &sent,
-        ) {
+        if delivered
+            .record_with_generation(
+                scope,
+                Some(epoch),
+                forget_generation,
+                request,
+                pending,
+                &sent,
+            )
+            .is_recorded()
+        {
             reply["already_delivered"] = serde_json::json!(already_delivered);
         } else {
             // The context was cleared or compacted after the lookup, or a
@@ -7911,30 +7914,54 @@ impl crate::context::delivered::DeliveryItems for SnapshotDeliveryItems<'_> {
 
 /// The `Already delivered` line is a recovery hint, not a second copy of the
 /// epoch: cap it so a long context cannot recreate the repeat-token problem.
+/// The full rendered line (prefix, named IDs, and any truncation suffix) stays
+/// within `ALREADY_DELIVERED_MAX_BYTES`.
 const ALREADY_DELIVERED_MAX_IDS: usize = 50;
 const ALREADY_DELIVERED_MAX_BYTES: usize = 2000;
 
 fn already_delivered_line(ids: &[String]) -> String {
+    let prefix = format!("### Already delivered ({}): ", ids.len());
     let mut shown: Vec<&str> = Vec::new();
-    let mut bytes = 0usize;
+    let mut named_bytes = 0usize;
     for id in ids {
-        let added = id.len() + 2;
-        if shown.len() == ALREADY_DELIVERED_MAX_IDS || bytes + added > ALREADY_DELIVERED_MAX_BYTES {
+        let added = if shown.is_empty() {
+            id.len()
+        } else {
+            id.len() + 2
+        };
+        let remaining_after = ids.len() - shown.len() - 1;
+        let suffix_len = if remaining_after > 0 {
+            format!(
+                " … (+{} more; neurostrata_get_memory <id> reads one whole)",
+                remaining_after
+            )
+            .len()
+        } else {
+            0
+        };
+        if shown.len() == ALREADY_DELIVERED_MAX_IDS
+            || prefix.len() + named_bytes + added + suffix_len > ALREADY_DELIVERED_MAX_BYTES
+        {
             break;
         }
-        bytes += added;
+        named_bytes += added;
         shown.push(id.as_str());
     }
-    let mut line = format!(
-        "### Already delivered ({}): {}",
-        ids.len(),
-        shown.join(", ")
-    );
+    let mut line = format!("{prefix}{}", shown.join(", "));
     if shown.len() < ids.len() {
-        line.push_str(&format!(
-            " … (+{} more; neurostrata_get_memory <id> reads one whole)",
-            ids.len() - shown.len()
-        ));
+        // Shrink if digit-width changes make the actual suffix longer.
+        loop {
+            let suffix = format!(
+                " … (+{} more; neurostrata_get_memory <id> reads one whole)",
+                ids.len() - shown.len()
+            );
+            if line.len() + suffix.len() <= ALREADY_DELIVERED_MAX_BYTES || shown.is_empty() {
+                line.push_str(&suffix);
+                break;
+            }
+            shown.pop();
+            line = format!("{prefix}{}", shown.join(", "));
+        }
     }
     line
 }
@@ -8988,9 +9015,10 @@ async fn get_snapshot_reading_with_delivery(
     } else {
         delivery_plan
     };
-    // Record here, before the reply is assembled: a clear or compaction that
-    // landed after the last check refuses the record, and the reply must then
-    // show everything rather than name rows the new context never got.
+    // Record here, before the reply is assembled: a stale epoch (clear/compact),
+    // a wildcard recovery, or a request the caller already gave up on refuses
+    // the record, and the reply must then show everything rather than name
+    // rows the new context never got.
     if !stale_epoch {
         if let Some(lease) = &reply_lease {
             let recorded = delivered.record_with_generation(
@@ -9001,7 +9029,7 @@ async fn get_snapshot_reading_with_delivery(
                 lease.pending,
                 &delivery_plan.keys,
             );
-            if !recorded {
+            if !recorded.is_recorded() {
                 delivery_plan = crate::context::delivered::plan_once_indexed(
                     &delivered,
                     None,
@@ -29062,8 +29090,8 @@ mod tests {
             "{line}"
         );
         assert!(
-            line.len() <= ALREADY_DELIVERED_MAX_BYTES + 128,
-            "line is {} bytes",
+            line.len() <= ALREADY_DELIVERED_MAX_BYTES,
+            "complete line is {} bytes (cap {ALREADY_DELIVERED_MAX_BYTES}): {line}",
             line.len()
         );
         assert!(
@@ -29078,35 +29106,35 @@ mod tests {
             "### Already delivered (3): memory-0000, memory-0001, memory-0002"
         );
 
-        // Long ids: the 2,000-byte cap binds before the id cap, so the named
-        // list is shorter than 50 and the closing count says what was left out.
+        // Long ids: the cap binds before the id cap. The complete rendered line
+        // (prefix + named ids + suffix) must stay within the documented cap.
         let long_ids: Vec<String> = (0..200)
             .map(|i| format!("memory-{i:04}-{}", "x".repeat(40)))
             .collect();
-        let added = long_ids[0].len() + 2;
-        let expected_shown = ALREADY_DELIVERED_MAX_BYTES / added;
-        assert!(expected_shown < ALREADY_DELIVERED_MAX_IDS);
         let line = already_delivered_line(&long_ids);
         assert!(
             line.starts_with(&format!("### Already delivered (200): {}", long_ids[0])),
             "{line}"
         );
-        let named = line.split(" … (").next().expect("named part");
-        assert_eq!(
-            named.matches(", ").count() + 1,
-            expected_shown,
-            "the byte cap names {expected_shown} ids: {line}"
+        assert!(
+            line.len() <= ALREADY_DELIVERED_MAX_BYTES,
+            "complete line is {} bytes (cap {ALREADY_DELIVERED_MAX_BYTES}): {line}",
+            line.len()
         );
+        let named = line.split(" … (").next().expect("named part");
+        let named_count = named.split(", ").count();
+        assert!(
+            named_count < ALREADY_DELIVERED_MAX_IDS,
+            "byte cap should bind: {line}"
+        );
+        assert!(named_count > 0, "at least one id named: {line}");
         assert!(
             line.contains(&format!(
                 "… (+{} more; neurostrata_get_memory <id> reads one whole)",
-                200 - expected_shown
+                200 - named_count
             )),
             "{line}"
         );
-        // The named part fits the cap, and one more id would not.
-        assert!(expected_shown * added <= ALREADY_DELIVERED_MAX_BYTES);
-        assert!((expected_shown + 1) * added > ALREADY_DELIVERED_MAX_BYTES);
     }
 
     #[tokio::test]
@@ -37636,7 +37664,7 @@ mod context_plan_tests {
         let held = touch_scope("held");
         let epoch = ledger.begin_epoch(&held, EpochStart::Resume);
         let key = crate::context::delivered::delivery_key("rule:a", "rule a");
-        ledger.record(&held, Some(epoch), None, false, std::slice::from_ref(&key));
+        let _ = ledger.record(&held, Some(epoch), None, false, std::slice::from_ref(&key));
         assert!(ledger.suppresses_delivery(&held, &key), "precondition");
         let reply = touch(&store, &ledger, &[], json!({"session_id": "empty"})).await;
         assert_eq!(reply["files"].as_array().map(Vec::len), Some(0), "{reply}");

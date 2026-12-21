@@ -21,6 +21,16 @@ use crate::traits::{MemoryPayload, SearchResult};
 pub const MAX_CALIBRATION_ABS: f32 = 1_000.0;
 /// Maximum allowed calibration temperature (must also be finite and > 0).
 pub const MAX_CALIBRATION_TEMPERATURE: f32 = 100.0;
+
+/// Temperatures are semantically equal when they agree within a small
+/// relative+absolute tolerance. This accepts JSON decimal round-trips that
+/// land on a different f32 bit pattern while still rejecting genuinely
+/// different values.
+fn temperatures_match(a: f32, b: f32) -> bool {
+    let diff = (a - b).abs();
+    let scale = a.abs().max(b.abs());
+    diff <= 1e-6_f32.max(scale * 1e-6_f32)
+}
 /// Maximum artifact sizes (fail closed on oversized reads/field accumulation).
 pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 pub const MAX_CALIBRATION_BYTES: u64 = 1024 * 1024;
@@ -811,18 +821,21 @@ impl LayaOnnxProvider {
 
         // Temperature is pinned by the external anchor. Explicit values in
         // the bundle may agree with each other and the anchor, never override it.
+        // Tolerance allows JSON decimal round-trips (same semantic value may
+        // serialize to a different f32 bit pattern) while still failing closed
+        // on genuinely different temperatures.
         if calibration_temperature_explicit {
             if let (Some(ct), Some(mt)) = (
                 calibration.as_ref().map(|c| c.temperature),
                 manifest_temperature,
             ) {
-                if (ct - mt).abs() > f32::EPSILON {
+                if !temperatures_match(ct, mt) {
                     return Err(anyhow!("Manifest/calibration temperature mismatch"));
                 }
             }
         }
         if let Some(mt) = manifest_temperature {
-            if (mt - anchor.temperature).abs() > f32::EPSILON {
+            if !temperatures_match(mt, anchor.temperature) {
                 return Err(anyhow!(
                     "Manifest temperature does not match external trust anchor"
                 ));
@@ -830,7 +843,7 @@ impl LayaOnnxProvider {
         }
         if calibration_temperature_explicit {
             if let Some(ct) = calibration.as_ref().map(|c| c.temperature) {
-                if (ct - anchor.temperature).abs() > f32::EPSILON {
+                if !temperatures_match(ct, anchor.temperature) {
                     return Err(anyhow!(
                         "Calibration temperature does not match external trust anchor"
                     ));
@@ -1633,6 +1646,12 @@ impl LayaOnnxProvider {
     /// the compiled-in shipped trust anchor, and only then atomically replaces
     /// the target. Failed or invalid fetches never replace a usable installed
     /// bundle.
+    ///
+    /// This convenience path is shipped-anchor-only. The `laya` CLI loads
+    /// operator config and calls [`Self::fetch_model_with_anchor`] with the
+    /// configured anchor; callers that need a non-shipped/operator anchor must
+    /// use `fetch_model_with_anchor` directly.
+    #[allow(dead_code)] // Public convenience API; CLI uses fetch_model_with_anchor with operator config.
     pub async fn fetch_model(model_id: &str, target_dir: &str) -> Result<()> {
         Self::fetch_model_with_anchor(model_id, target_dir, &LayaTrustAnchor::default()).await
     }
@@ -5663,6 +5682,56 @@ mod ensure_ready_tests {
         .expect("consistent manifest+calibration temperature should load");
         assert!((p.temperature() - 1.5).abs() < f32::EPSILON);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_accepts_round_tripped_temperature_and_rejects_genuinely_different() {
+        // 50.0 has ULP 2^-18 (~3.81e-6), which exceeds f32::EPSILON (~1.19e-7).
+        // A lossy decimal round-trip can land one ULP away; that must validate.
+        let dir =
+            std::env::temp_dir().join(format!("ns-laya-temp-roundtrip-{}", uuid::Uuid::new_v4()));
+        let model = b"fake";
+        let mut manifest = base_manifest(model);
+        let anchor = LayaTrustAnchor {
+            model_sha256: sha256_hex(model),
+            calibration_sha256: None,
+            temperature: 50.0,
+            model_version: "v1".to_string(),
+            calibration_tier: CalibrationTier::ProxyInternal,
+        };
+        // One ULP above 50.0_f32.
+        let round_tripped = 50.000004_f32;
+        assert!(
+            (round_tripped - 50.0_f32).abs() > f32::EPSILON,
+            "fixture must exercise the old EPSILON failure mode"
+        );
+        manifest["temperature"] = serde_json::json!(round_tripped);
+        write_laya_bundle(&dir, manifest.clone(), model, None);
+        let p = LayaOnnxProvider::load(
+            &dir,
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            &anchor,
+        )
+        .expect("semantically equal round-tripped temperature should load");
+        assert!((p.temperature() - 50.0).abs() < 1e-4);
+
+        // Genuinely different temperature must still fail closed.
+        let dir2 = std::env::temp_dir().join(format!("ns-laya-temp-diff-{}", uuid::Uuid::new_v4()));
+        manifest["temperature"] = serde_json::json!(51.0);
+        write_laya_bundle(&dir2, manifest, model, None);
+        let err = LayaOnnxProvider::load(
+            &dir2,
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            &anchor,
+        )
+        .err()
+        .expect("genuinely different temperature must fail closed");
+        assert!(
+            format!("{err}").contains("Manifest temperature does not match external trust anchor"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     #[test]

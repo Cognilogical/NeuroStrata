@@ -2874,6 +2874,22 @@ fn root_show_bindings_from(
         .map_err(|e| format!("{}: {e:#}", path.display()))
 }
 
+/// The Laya trust anchor for the `laya` CLI. A missing config file falls back
+/// to the shipped anchor so the fetch works before any config exists, while a
+/// file that exists but cannot be read or parsed still fails closed.
+fn laya_trust_anchor_from(
+    path: &std::path::Path,
+) -> anyhow::Result<crate::judgment::laya_onnx::LayaTrustAnchor> {
+    let deduplication = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            crate::config::DeduplicationConfig::default()
+        }
+        Err(e) => return Err(anyhow::anyhow!("{}: {e}", path.display())),
+        Ok(_) => Config::load_from(path)?.deduplication,
+    };
+    crate::judgment::laya_onnx::LayaTrustAnchor::from_config(&deduplication)
+}
+
 /// Where `root show` and `root audit` read the store: a daemon that answers
 /// (after the same identity check the gate makes), else the store opened here
 /// while this process holds the store lock (kept in `Direct` until the read
@@ -7831,6 +7847,29 @@ mod tests {
         std::fs::write(&path, b"{ not json").unwrap();
         let err = root_show_bindings_from(&path).unwrap_err();
         assert!(err.contains(&path.display().to_string()), "{err}");
+    }
+
+    #[test]
+    fn laya_anchor_missing_config_uses_shipped_default_and_invalid_config_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        assert_eq!(
+            laya_trust_anchor_from(&path).unwrap(),
+            crate::judgment::laya_onnx::LayaTrustAnchor::default()
+        );
+        std::fs::write(&path, b"{ not json").unwrap();
+        assert!(
+            laya_trust_anchor_from(&path).is_err(),
+            "a present but malformed config fails closed"
+        );
+        // A present config that pins an unusable anchor still fails closed.
+        std::fs::write(
+            &path,
+            r#"{"db_path":"test.db","deduplication":{"laya_model_sha256":"not-a-sha"}}"#,
+        )
+        .unwrap();
+        let err = laya_trust_anchor_from(&path).unwrap_err().to_string();
+        assert!(err.contains("model_sha256"), "{err}");
     }
 
     #[test]
@@ -13322,8 +13361,13 @@ async fn run() -> anyhow::Result<()> {
             Commands::Laya { model, out_dir } => {
                 let model_id = model.unwrap_or_else(|| "v1.11.1".to_string());
                 let target_dir = out_dir.unwrap_or_else(|| "artifacts/laya-bundle".to_string());
-                crate::judgment::laya_onnx::LayaOnnxProvider::fetch_model(&model_id, &target_dir)
-                    .await?;
+                let anchor = laya_trust_anchor_from(&Config::default_path()?)?;
+                crate::judgment::laya_onnx::LayaOnnxProvider::fetch_model_with_anchor(
+                    &model_id,
+                    &target_dir,
+                    &anchor,
+                )
+                .await?;
                 println!(
                     "Laya model '{}' fetched and verified to '{}'",
                     model_id, target_dir
