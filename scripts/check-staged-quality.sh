@@ -60,6 +60,64 @@ staged_tmp_base() {
     fi
 }
 
+_mktemp_staged() {
+    local template="$1" mode="${2:-file}"
+    local out
+    local -a flag=()
+    if [ "$mode" = "dir" ]; then
+        flag=(-d)
+    fi
+    if out=$(mktemp ${flag[@]+"${flag[@]}"} "$STAGED_TMP_BASE/$template" 2>/dev/null); then
+        printf '%s\n' "$out"
+        return 0
+    fi
+    if [ "$STAGED_TMP_BASE" != "/tmp" ] && [ -d /tmp ] && [ -w /tmp ]; then
+        if out=$(mktemp ${flag[@]+"${flag[@]}"} "/tmp/$template" 2>/dev/null); then
+            warn_staged_quality "mktemp failed under '$STAGED_TMP_BASE'; fell back to /tmp"
+            printf '%s\n' "$out"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+cleanup_stale_staged_workspaces() {
+    local base now dir pid mtime age
+    now=$(date +%s 2>/dev/null || echo 0)
+    [ "$now" -gt 0 ] 2>/dev/null || return 0
+    for base in "$@"; do
+        [ -d "$base" ] || continue
+        for dir in "$base"/staged-quality.*; do
+            [ -e "$dir" ] || continue
+            [ -d "$dir" ] || continue
+            # ownership guard: only remove workspaces this script created (ns-842)
+            if [ ! -f "$dir/owner" ] || [ "$(cat "$dir/owner" 2>/dev/null || echo '')" != "neurostrata-staged-quality" ]; then
+                continue
+            fi
+            # liveness guard: skip if owner pid is alive (ns-842 P3-5)
+            if [ -f "$dir/pid" ]; then
+                pid=$(cat "$dir/pid" 2>/dev/null || echo '')
+                case "$pid" in
+                    ''|*[!0-9]*) pid='' ;;
+                esac
+                if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+                    continue
+                fi
+            fi
+            # age guard: only remove old workspaces
+            mtime=$(stat -c %Y "$dir" 2>/dev/null || stat -f %m "$dir" 2>/dev/null || echo 0)
+            case "$mtime" in
+                ''|*[!0-9]*) continue ;;
+            esac
+            age=$(( now - mtime ))
+            if [ "$age" -lt 3600 ]; then
+                continue
+            fi
+            rm -rf "$dir" 2>/dev/null || true
+        done
+    done
+}
+
 sha256_hex() {
     local input="$1"
     if command -v sha256sum >/dev/null 2>&1; then
@@ -67,7 +125,7 @@ sha256_hex() {
     elif command -v shasum >/dev/null 2>&1; then
         printf '%s' "$input" | shasum -a 256 | awk '{print $1}'
     else
-        printf '%s' "$input" | cksum | awk '{print $1}'
+        return 1
     fi
 }
 
@@ -80,9 +138,10 @@ normalize_path_lexical() {
 
     local remainder="${path#/}"
     local -a out=()
+    local -a parts=()
     local part
-    local IFS='/'
-    for part in $remainder; do
+    IFS='/' read -r -a parts <<< "$remainder"
+    for part in "${parts[@]+"${parts[@]}"}"; do
         case "$part" in
             ''|.) ;;
             ..)
@@ -145,6 +204,33 @@ canonicalize_path_lexical() {
     return 1
 }
 
+# Physically resolve a path by iterating canonicalize_path_lexical until
+# stable. This exposes symlinks that appear after lexical '..' collapse in a
+# nonexistent suffix (e.g. /outside/x/../link where x is absent and link is a
+# symlink) so containment checks see the real destination.
+physicalize_path() {
+    local path="$1"
+    local cur="$path"
+    local i=0
+    while [ "$i" -lt 20 ]; do
+        i=$((i + 1))
+        local phys
+        if ! phys=$(canonicalize_path_lexical "$cur"); then
+            return 1
+        fi
+        if [ -d "$phys" ]; then
+            (cd "$phys" && pwd -P)
+            return 0
+        fi
+        if [ "$phys" = "$cur" ]; then
+            printf '%s\n' "$phys"
+            return 0
+        fi
+        cur="$phys"
+    done
+    printf '%s\n' "$cur"
+}
+
 resolve_staged_quality_cache() {
     STAGED_CACHE_MODE="ephemeral"
     STAGED_CACHE_DIR=""
@@ -166,7 +252,7 @@ resolve_staged_quality_cache() {
 
     local repo_real cache_real
     repo_real=$(cd "$ROOT" && pwd -P)
-    if ! cache_real=$(canonicalize_path_lexical "$raw"); then
+    if ! cache_real=$(physicalize_path "$raw"); then
         warn_staged_quality "cannot resolve staged-quality cache root '$raw'; falling back to ephemeral staged-quality workspace"
         return 0
     fi
@@ -180,6 +266,24 @@ resolve_staged_quality_cache() {
     local mkdir_err
     if ! mkdir_err=$(mkdir -p "$cache_real" 2>&1); then
         warn_staged_quality "cannot create staged-quality cache root '$cache_real': ${mkdir_err:-unknown error}; falling back to ephemeral staged-quality workspace"
+        return 0
+    fi
+    # Post-mkdir symlink-swap revalidation (P3-8 / V1): re-resolve and ensure
+    # the created directory is the same path we checked and still outside repo.
+    local cache_real_after
+    if ! cache_real_after=$(cd "$cache_real" && pwd -P); then
+        warn_staged_quality "cannot re-resolve staged-quality cache root '$cache_real' after mkdir; falling back to ephemeral staged-quality workspace"
+        return 0
+    fi
+    case "$cache_real_after" in
+        "$repo_real"|"$repo_real"/*)
+            warn_staged_quality "staged-quality cache root '$cache_real' resolved inside repository after mkdir ('$cache_real_after'); falling back to ephemeral staged-quality workspace"
+            return 0
+            ;;
+    esac
+    if [ "$cache_real_after" != "$cache_real" ]; then
+        # The path we created is not the lexical path we vetted (symlink swap).
+        warn_staged_quality "staged-quality cache root '$cache_real' changed after mkdir (now '$cache_real_after'); falling back to ephemeral staged-quality workspace"
         return 0
     fi
     if [ ! -w "$cache_real" ]; then
@@ -209,14 +313,24 @@ resolve_staged_quality_cache() {
         fi
     fi
 
+    local cache_key
+    if ! cache_key=$(sha256_hex "$git_dir"); then
+        warn_staged_quality "no SHA-256 tool available (need sha256sum or shasum); falling back to ephemeral staged-quality workspace"
+        return 0
+    fi
+
     STAGED_CACHE_MODE="cached"
     STAGED_CACHE_DIR="$cache_real"
-    STAGED_CACHE_KEY=$(sha256_hex "$git_dir")
+    STAGED_CACHE_KEY="$cache_key"
 }
 
 # ── Staged paths (NUL-delimited; exclude .NeuroStrata/, deleted, unstaged-only) ─
 STAGED_TMP_BASE="$(staged_tmp_base)"
-STAGED_LIST="$(mktemp "$STAGED_TMP_BASE/staged-quality-list.XXXXXX")"
+cleanup_stale_staged_workspaces "$STAGED_TMP_BASE" /tmp /var/tmp
+if ! STAGED_LIST="$(_mktemp_staged staged-quality-list.XXXXXX file)"; then
+    echo "error: could not create staged-quality temp file" >&2
+    exit 1
+fi
 # shellcheck disable=SC2154  # rc is assigned by the trap trigger ($?)
 trap 'rc=$?; rm -f "$STAGED_LIST" "$STAGED_LIST.err"; exit "$rc"' EXIT
 if ! git diff --cached --name-only --diff-filter=ACMRT -z >"$STAGED_LIST" 2>"$STAGED_LIST.err"; then
@@ -242,7 +356,12 @@ STAGED_CACHE_KEY=""
 STAGED_CACHE_LOCK_FD=""
 CLIPPY_TARGET_DIR=""
 if [ ${#StagedFiles[@]} -gt 0 ]; then
-    STAGED_TMPDIR=$(mktemp -d "$STAGED_TMP_BASE/staged-quality.XXXXXX")
+    if ! STAGED_TMPDIR="$(_mktemp_staged staged-quality.XXXXXX dir)"; then
+        echo "error: could not create staged-quality workspace" >&2
+        exit 1
+    fi
+    printf '%s\n' "$$" > "$STAGED_TMPDIR/pid" 2>/dev/null || true
+    printf '%s\n' "neurostrata-staged-quality" > "$STAGED_TMPDIR/owner" 2>/dev/null || true
     # shellcheck disable=SC2154  # rc is assigned inside the trap itself
     trap 'rc=$?; trap - EXIT; rm -f "$STAGED_LIST" "$STAGED_LIST.err"; rm -rf "$STAGED_TMPDIR"; exit "$rc"' EXIT
 
@@ -316,13 +435,14 @@ for file in ${StagedFiles[@]+"${StagedFiles[@]}"}; do
         # Data/artifact formats with no dedicated linter here: never probe a
         # (possibly multi-megabyte, single-line) file for a shebang. This arm
         # sits below every explicit linter extension so their routing is intact.
-        *.map|*.lock|*.toml|*.png|*.jpg|*.jpeg|*.gif|*.webp|*.ico|*.woff|*.woff2|*.ttf|*.wasm|*.rlib|*.rmeta|*.d|dist/*|*/dist/*) ;;
+        *.map|*.lock|*.toml|*.png|*.jpg|*.jpeg|*.gif|*.webp|*.ico|*.woff|*.woff2|*.ttf|*.wasm|*.rlib|*.rmeta|*.d) ;;
         *)
             if [ -f "$CHECK_ROOT/$file" ] && [ ! -L "$CHECK_ROOT/$file" ]; then
                 # Bound the header read: the shebang lives in the first line,
                 # and unbounded reads of huge single-line files are slow.
+                # 1024 bytes covers long shebangs (P3-3/ns-842) while remaining bounded.
                 first_line=""
-                IFS= read -r -n 128 first_line < "$CHECK_ROOT/$file" || true
+                IFS= read -r -n 1024 first_line < "$CHECK_ROOT/$file" || true
                 first_line="${first_line%%$'\n'*}"
                 shebang_kind="$(classify_shebang "$first_line")"
                 case "$shebang_kind" in
