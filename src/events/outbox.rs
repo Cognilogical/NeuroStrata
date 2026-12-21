@@ -104,10 +104,12 @@ pub const OUTBOX_FILE_NAME: &str = "event-outbox.jsonl";
 /// The per-class offsets file, sibling of [`OUTBOX_FILE_NAME`].
 pub const OFFSETS_FILE_NAME: &str = "event-outbox.offsets.json";
 
-/// Advisory exclusive lock held by an open outbox instance for its whole
-/// lifetime. `self.inner` serialises threads inside one instance; this file
-/// serialises independent handles and daemon processes against the same
-/// directory, so only one of them can allocate sequences and rewrite offsets.
+/// Advisory exclusive lock taken for each open, append and advance, never
+/// for a handle's whole lifetime. It serialises independent handles and
+/// daemon processes against the same directory, so only one of them can
+/// allocate sequences and rewrite offsets. A handle's own threads take
+/// `op_lock` first: on Linux they would otherwise share this lock. `inner`
+/// guards only the in-memory state.
 pub const INSTANCE_LOCK_FILE_NAME: &str = "event-outbox.instance.lock";
 
 /// How long a caller waits for [`INSTANCE_LOCK_FILE_NAME`] before failing.
@@ -1862,6 +1864,7 @@ mod tests {
         let dir = scratch("lock-threads");
         let outbox = EventOutbox::open(&dir).expect("the outbox opens");
         let first_inside = AtomicBool::new(false);
+        let second_inside = AtomicBool::new(false);
         let first_done = AtomicBool::new(false);
         let wait_for = |flag: &AtomicBool, what: &str| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1878,26 +1881,36 @@ mod tests {
                 wait_for(&first_inside, "the first thread");
                 outbox
                     .with_instance_lock(|| {
+                        second_inside.store(true, Ordering::SeqCst);
                         wait_for(&first_done, "the first thread to unlock");
                         let probe = std::fs::OpenOptions::new()
                             .read(true)
                             .write(true)
                             .open(dir.join(INSTANCE_LOCK_FILE_NAME))
                             .expect("lock file");
-                        let got = fs2::FileExt::try_lock_exclusive(&probe).is_ok();
-                        if got {
-                            fs2::FileExt::unlock(&probe).expect("release the probe");
+                        match fs2::FileExt::try_lock_exclusive(&probe) {
+                            Ok(()) => {
+                                fs2::FileExt::unlock(&probe).expect("release the probe");
+                                Ok(true)
+                            }
+                            Err(e) if crate::util::is_lock_contention(&e) => Ok(false),
+                            Err(e) => panic!("the probe failed for another reason: {e}"),
                         }
-                        Ok(got)
                     })
                     .expect("the second thread's section")
             });
             outbox
                 .with_instance_lock(|| {
                     first_inside.store(true, Ordering::SeqCst);
-                    // Give the second thread time to reach the lock while
-                    // this one holds it.
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    // Hold the lock while the second thread reaches it. A
+                    // broken lock lets it in at once, which ends the wait;
+                    // a working one keeps it out, so the wait stays well
+                    // inside the test lock timeout.
+                    let until = std::time::Instant::now() + std::time::Duration::from_millis(50);
+                    while !second_inside.load(Ordering::SeqCst) && std::time::Instant::now() < until
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
                     Ok(())
                 })
                 .expect("the first thread's section");
@@ -1908,6 +1921,47 @@ mod tests {
             !other_handle_got_the_lock,
             "another handle took the OS lock while a thread on this handle was inside its section"
         );
+    }
+
+    /// A thread stuck inside its section makes another thread on the same
+    /// handle fail with a timeout, not hang; once the first one leaves, the
+    /// handle works again.
+    #[test]
+    fn a_thread_behind_a_stuck_thread_on_the_handle_times_out() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = scratch("lock-stuck-thread");
+        let outbox = EventOutbox::open(&dir).expect("the outbox opens");
+        let inside = AtomicBool::new(false);
+        let release = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let stuck = scope.spawn(|| {
+                outbox.with_instance_lock(|| {
+                    inside.store(true, Ordering::SeqCst);
+                    while !release.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Ok(())
+                })
+            });
+            while !inside.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let waited = outbox.with_instance_lock(|| Ok(()));
+            release.store(true, Ordering::SeqCst);
+            stuck
+                .join()
+                .expect("the stuck thread")
+                .expect("its section");
+            match waited {
+                Err(EventOutboxError::Io(e)) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}")
+                }
+                other => panic!("expected a timeout, got {other:?}"),
+            }
+        });
+        outbox
+            .with_instance_lock(|| Ok(()))
+            .expect("the handle works once the stuck thread leaves");
     }
 
     #[test]
