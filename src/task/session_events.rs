@@ -242,8 +242,11 @@ enum SessionFileEvidence {
     Unusable,
     /// File parsed but does not name this session.
     NotNamed,
-    /// File names this session but lacks a valid attestation for the resolved namespace.
+    /// File names this session (matching namespace) but carries no attestation.
     NamedButUnattested,
+    /// File names this session but carries an invalid/forged/mismatched
+    /// attestation (fail closed).
+    InvalidAttestation,
     /// File names this session and carries a valid daemon attestation.
     Evidenced,
 }
@@ -275,7 +278,7 @@ fn session_file_evidence(
     }
     let file_namespace = obj.get("namespace").and_then(Value::as_str).unwrap_or("");
     if expected_namespace.is_empty() || file_namespace != expected_namespace {
-        return SessionFileEvidence::NamedButUnattested;
+        return SessionFileEvidence::InvalidAttestation;
     }
     let canonical_root = super::session_attestation_canonical_root(root);
     // Prefer per-session attestation when present; fall back to top-level.
@@ -296,7 +299,7 @@ fn session_file_evidence(
     if super::verify_session_attestation(expected_namespace, session, &canonical_root, presented) {
         SessionFileEvidence::Evidenced
     } else {
-        SessionFileEvidence::NamedButUnattested
+        SessionFileEvidence::InvalidAttestation
     }
 }
 
@@ -305,7 +308,10 @@ fn session_file_evidence(
 /// here: the folder-authorization gate proves the folder belongs to the
 /// namespace, not that the caller may act on an arbitrary session id.
 /// The file must carry a daemon-issued attestation bound to namespace/session/root;
-/// missing, malformed, or mismatched attestation fails closed (#746).
+/// a malformed or mismatched attestation fails closed (#746). A readable file
+/// that names the session in the right namespace but carries no attestation is
+/// `NamedButUnattested` and may still act through the held-claim DB path
+/// (F0082, #746); only the no-file/not-named cases skip that path.
 /// `expected_namespace` is the mutation's resolved namespace; a file-supplied
 /// namespace is never trusted for verification (prevents cross-namespace replay).
 /// Test-only convenience over [`session_file_evidence`]: production parses the
@@ -346,17 +352,18 @@ async fn session_authorized_for_mutation(
     // the same reason. Anonymous callers still fail closed on a file that names
     // (or may name) this session (#746 CF1/P2-8, Codex P2).
     let privileged = is_admin_or_owner(p) || p == session;
-    // A planted/legacy/cross-namespace or present-but-unusable session file that
-    // names (or may name) this session must fail closed for anonymous callers
-    // (#746 CF1/P2-8). Only the no-file / not-named cross-worktree case may fall
-    // back to the held-claim DB path. Admin/owner/session may still act through
-    // the held-claim path when the file is unusable, merely unattested, or not
-    // named.
-    match evidence {
-        SessionFileEvidence::Unusable | SessionFileEvidence::NamedButUnattested if !privileged => {
-            return Ok(false)
-        }
-        _ => {}
+    // A present-but-unusable (unreadable/corrupt) session file or an invalid /
+    // forged / mismatched attestation must fail closed for anonymous callers
+    // (#746 CF1). A readable file that names this session in the right
+    // namespace but lacks attestation still allows the held-claim DB path
+    // (F0082, #746): the held claim is the authority, not the file shape.
+    // Admin/owner/session may act through the held-claim path for any state.
+    if matches!(
+        evidence,
+        SessionFileEvidence::Unusable | SessionFileEvidence::InvalidAttestation
+    ) && !privileged
+    {
+        return Ok(false);
     }
     // Propagate scan failures so the caller returns a retryable store error
     // (503) instead of a skipped 200 that would discard the report.
@@ -474,17 +481,19 @@ pub(crate) async fn handle_session_event_at(
     // Compact is bound the same way (#746 D-P2-4): it writes a handoff note
     // onto the session's claims, so evidence alone is not enough.
     //
-    // Both gates share the same parsed `evidence` snapshot (one read). Gate 1
-    // (`session_authorized_for_mutation`) already proved the named session holds
-    // an in-progress claim in this namespace; this identity gate must not
-    // contradict that decision. The cross-worktree case has no session file in
-    // the reporting folder (`Absent`) but gate 1 accepted it via the held-claim
-    // DB path — that is the one consistent decision for the same session.
+    // Both gates share the same parsed `evidence` snapshot (one read): gate 1
+    // (`session_authorized_for_mutation`) proves the named session holds an
+    // in-progress claim in this namespace, and this identity gate binds the
+    // caller to that session (admin/owner, the session principal itself, or a
+    // daemon attestation naming the session). An anonymous caller cannot end an
+    // arbitrary held session even when the reporting folder has no session file
+    // (cross-worktree) or a readable but unattested file (F0082, #746).
     if matches!(kind, SessionEventKind::End | SessionEventKind::Compact) {
         let p = principal.trim();
-        let evidenced = matches!(evidence, SessionFileEvidence::Evidenced);
-        let cross_worktree_held_claim = matches!(evidence, SessionFileEvidence::Absent);
-        if !is_admin_or_owner(p) && p != session && !evidenced && !cross_worktree_held_claim {
+        if !is_admin_or_owner(p)
+            && p != session
+            && !matches!(evidence, SessionFileEvidence::Evidenced)
+        {
             return reply(
                 vec![],
                 Some("caller is not authorized for this session event"),
@@ -515,6 +524,7 @@ pub(crate) async fn handle_session_event_at(
                             store: &store,
                             namespace: namespace.as_str(),
                             root: &root,
+                            principal,
                             now,
                             did: &mut did,
                         };
@@ -522,7 +532,7 @@ pub(crate) async fn handle_session_event_at(
                     }
                 }
                 replace_session(
-                    &store, &namespace, &root, old, session, &reason, &ev, now, &mut did,
+                    &store, &namespace, &root, old, session, &reason, principal, &ev, now, &mut did,
                 )
                 .await;
             }
@@ -549,6 +559,7 @@ pub(crate) async fn handle_session_event_at(
                 store: &store,
                 namespace: namespace.as_str(),
                 root: &root,
+                principal,
                 now,
                 did: &mut did,
             };
@@ -565,6 +576,7 @@ pub(crate) async fn handle_session_event_at(
                 store: &store,
                 namespace: namespace.as_str(),
                 root: &root,
+                principal,
                 now,
                 did: &mut did,
             };
@@ -587,12 +599,15 @@ async fn replace_session(
     old: &str,
     new: &str,
     reason: &str,
+    principal: &str,
     _ev: &SessionEvent,
     now: i64,
     did: &mut Outcome,
 ) {
-    let (moved, elsewhere) =
-        hand_over_session(store, namespace, root, old, new, reason, now, did).await;
+    let (moved, elsewhere) = hand_over_session(
+        store, namespace, root, old, new, reason, principal, now, did,
+    )
+    .await;
     if moved.is_empty() && elsewhere.is_empty() {
         return;
     }
@@ -953,6 +968,7 @@ struct SessionWrite<'a> {
     store: &'a Arc<dyn VectorStore>,
     namespace: &'a str,
     root: &'a Path,
+    principal: &'a str,
     now: i64,
     did: &'a mut Outcome,
 }
@@ -1050,7 +1066,14 @@ async fn note_session_tasks(
             // A claim read from the old fields becomes a claim object here,
             // so its end is recorded where the next session reads it.
             held.legacy = false;
-            let outcome = claim::end_claim(&mut held, EndReason::SessionEnded, &at, None, None);
+            let outcome = claim::end_claim_with_principal(
+                &mut held,
+                EndReason::SessionEnded,
+                &at,
+                None,
+                Some(w.principal.to_string()),
+                None,
+            );
             if outcome == claim::EndOutcome::Suppressed {
                 // The event stamp predates the claim's cycle (a backward
                 // clock or a future-dated claim), so the guard refuses it.
@@ -1067,8 +1090,14 @@ async fn note_session_tasks(
                 // distinct-note end; this clears the live lease rather than
                 // strand it.
                 if let Some(anchor) = held.claimed_at.clone() {
-                    match claim::end_claim(&mut held, EndReason::SessionEnded, &anchor, None, None)
-                    {
+                    match claim::end_claim_with_principal(
+                        &mut held,
+                        EndReason::SessionEnded,
+                        &anchor,
+                        None,
+                        Some(w.principal.to_string()),
+                        None,
+                    ) {
                         claim::EndOutcome::Recorded => tracing::warn!(
                             session,
                             task = %task.id,
@@ -1149,18 +1178,40 @@ async fn compact_session(w: &mut SessionWrite<'_>, session: &str, handoff: &Hand
 /// start proved in its own folder that `new` continues `old`, and a
 /// session `old` (or its subagent) may have worked and claimed in another
 /// worktree than the one it started in, or named none.
-fn handover_candidate(task: &Task, old: &str, now: i64) -> Option<claim::Claim> {
+fn handover_candidate(task: &Task, old: &str, principal: &str, now: i64) -> Option<claim::Claim> {
     if task.status() != Status::InProgress {
         return None;
     }
     let value = task_value(task);
     let c = claim::read_claim(&value).filter(|c| c.holder.session_id == old)?;
+    // F0292 (#746): bind the /clear handover to the authenticated principal
+    // that reported the predecessor's end. A daemon-written end record now
+    // carries `by_principal`; legacy end records (no principal) remain
+    // daemon-attested and allowed.
+    let principal_matches = c
+        .ended
+        .as_ref()
+        .and_then(|e| e.by_principal.as_deref())
+        .is_none_or(|reported_by| reported_by.trim() == principal.trim());
+    if !principal_matches {
+        return None;
+    }
     let state = claim::liveness(Some(&c), claim::updated_at_of(Some(&value), now), now);
     let since_end = c
         .ended
         .as_ref()
         .and_then(|e| gate::age_of_timestamp(&e.at, now));
     handover_allowed(state, since_end, HANDOVER_GRACE_SECS).then_some(c)
+}
+
+/// F0404 (#746): a live claim `old` holds only wedges a start when the claim
+/// is in the starting folder (or records no folder, which counts everywhere).
+/// A live claim in another folder is that folder's work, not this start's.
+fn live_claim_wedges_start(task: &Task, root_str: &str) -> bool {
+    let folder = claim::scope_of(Some(&task_value(task)))
+        .1
+        .filter(|w| !w.is_empty());
+    folder.is_none_or(|w| crate::paths::same_location(&w, root_str))
 }
 
 /// Start replacing `old`: every claim, in any folder of the namespace, that
@@ -1180,6 +1231,7 @@ async fn hand_over_session(
     old: &str,
     new: &str,
     reason: &str,
+    principal: &str,
     now: i64,
     did: &mut Outcome,
 ) -> (Vec<SearchResult>, Vec<String>) {
@@ -1193,15 +1245,17 @@ async fn hand_over_session(
             return (moved, elsewhere);
         }
     };
-    // P3-15: a claim `old` still live-holds at this start has not ended yet
-    // — its end is in flight or has not been reported. Moving nothing and
-    // answering ok would lose the handover silently (the plugin discards
-    // the start), so the report fails retryably: the queued start replays
-    // once the end lands. A stale claim is not retried (it can never move
-    // on this end), and neither is one already ended beyond the grace.
+    // P3-15: a claim `old` still live-holds in the starting folder has not
+    // ended yet — its end is in flight or has not been reported. Moving
+    // nothing and answering ok would lose the handover silently (the plugin
+    // discards the start), so the report fails retryably: the queued start
+    // replays once the end lands. A stale claim is not retried (it can never
+    // move on this end), and neither is one already ended beyond the grace.
+    // F0404 (#746): a live claim in another folder does not wedge this start.
     for row in &rows {
         let task = row_task(row);
-        if handover_candidate(&task, old, now).is_none()
+        if live_claim_wedges_start(&task, &root_str)
+            && handover_candidate(&task, old, principal, now).is_none()
             && held_claim(&task, old).is_some_and(|h| {
                 claim::liveness(
                     Some(&h),
@@ -1216,7 +1270,7 @@ async fn hand_over_session(
             ));
         }
     }
-    rows.retain(|row| handover_candidate(&row_task(row), old, now).is_some());
+    rows.retain(|row| handover_candidate(&row_task(row), old, principal, now).is_some());
     rows.sort_by_key(|row| {
         claim::read_claim(&task_value(&row_task(row))).is_some_and(|c| c.holder.agent_id.is_none())
     });
@@ -1230,16 +1284,20 @@ async fn hand_over_session(
                 continue;
             }
         };
-        let Some(mut c) = handover_candidate(&task, old, now) else {
+        let Some(mut c) = handover_candidate(&task, old, principal, now) else {
             // Raced between listing and the lock (P3-15): the holder is
-            // live again — report the start as not applied so it replays.
-            if held_claim(&task, old).is_some_and(|h| {
-                claim::liveness(
-                    Some(&h),
-                    claim::updated_at_of(Some(&task_value(&task)), now),
-                    now,
-                ) == KernelClaimState::Live
-            }) {
+            // live again in this folder — report the start as not applied
+            // so it replays. F0404 (#746): another folder's live claim does
+            // not wedge this start.
+            if live_claim_wedges_start(&task, &root_str)
+                && held_claim(&task, old).is_some_and(|h| {
+                    claim::liveness(
+                        Some(&h),
+                        claim::updated_at_of(Some(&task_value(&task)), now),
+                        now,
+                    ) == KernelClaimState::Live
+                })
+            {
                 did.failed.push(format!(
                     "{}: start raced the previous session's end; not applied",
                     row.id
@@ -2435,6 +2493,39 @@ mod tests {
         assert_eq!(c.ended.unwrap().reason, EndReason::SessionEnded);
     }
 
+    /// F0292 (#746): a start naming a predecessor whose end was reported by a
+    /// different authenticated principal must not move the claim.
+    #[tokio::test]
+    async fn handover_requires_the_end_reporters_principal() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        send(&f, "admin", event("end", "ses-a", &f.root()), NOW).await;
+        let ended = claim_of(&f.store, "t-1").await;
+        assert_eq!(
+            ended.ended.as_ref().and_then(|e| e.by_principal.as_deref()),
+            Some("admin"),
+            "end records the authenticated principal"
+        );
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        let refused = send(&f, "alice", start.clone(), NOW + 1).await;
+        assert_eq!(refused["ok"], json!(true), "{refused}");
+        let c = claim_of(&f.store, "t-1").await;
+        assert_eq!(
+            c.holder.session_id, "ses-a",
+            "a different principal's start must not move the claim"
+        );
+        assert_eq!(
+            c.ended.as_ref().and_then(|e| e.by_principal.as_deref()),
+            Some("admin")
+        );
+        // The same principal's start still hands over within the grace.
+        send(&f, "admin", start, NOW + 2).await;
+        let moved = claim_of(&f.store, "t-1").await;
+        assert_eq!(moved.holder.session_id, "ses-c");
+        assert!(moved.ended.is_none());
+    }
+
     /// The notes a clear writes by itself do not hide the one an agent left:
     /// the new session's file still shows it.
     #[tokio::test]
@@ -3171,7 +3262,38 @@ mod tests {
         );
     }
 
-    /// #746 A2: planted unattested session file must not authorize ending a victim's live claim.
+    /// F0082 (#746): a readable session file that names this session but
+    /// lacks attestation still allows the held-claim path for its own session
+    /// principal (the held claim, not the file shape, is the authority).
+    #[tokio::test]
+    async fn end_allows_held_claim_with_readable_but_unattested_session_file() {
+        let f = fixture().await;
+        seed(&f.store, "t-victim", ("ses-victim", None), &f.root(), NOW).await;
+        let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({ "namespace": NS, "session_id": "ses-victim" }).to_string(),
+        )
+        .unwrap();
+        let body = event("end", "ses-victim", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "ses-victim",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["skipped"], json!(null), "{reply}");
+        let c = claim_of(&f.store, "t-victim").await;
+        assert!(c.ended.is_some(), "held claim's own end must apply: {c:?}");
+        assert_eq!(c.ended.unwrap().reason, EndReason::SessionEnded);
+    }
+
+    /// F0082/A2 (#746): an anonymous caller presenting a readable but
+    /// unattested file must not end a victim's held claim; the held-claim path
+    /// is allowed, then the identity gate refuses the unrelated caller.
     #[tokio::test]
     async fn end_refuses_planted_session_file_without_attestation() {
         let f = fixture().await;
@@ -3194,7 +3316,7 @@ mod tests {
         assert_eq!(reply["ok"], json!(true), "{reply}");
         assert_eq!(
             reply["skipped"],
-            json!("session not evidenced in reporting folder"),
+            json!("caller is not authorized for this session event"),
             "{reply}"
         );
         let c = claim_of(&f.store, "t-victim").await;
@@ -3463,16 +3585,18 @@ mod tests {
         assert!(claim_of(&f.store, "t-holder2").await.ended.is_some());
     }
 
-    /// #746 A2: legacy unattested file fails closed even when victim has a held claim.
+    /// #746 A2/F0082: a session file naming another namespace is refused by
+    /// the folder-authority gate before any claim is read (matching-namespace
+    /// unattested files use the held-claim path instead).
     #[tokio::test]
-    async fn end_refuses_legacy_unattested_file_even_with_held_claim() {
+    async fn end_refuses_cross_namespace_unattested_file_even_with_held_claim() {
         let f = fixture().await;
         seed(&f.store, "t-victim", ("ses-victim", None), &f.root(), NOW).await;
         let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
         std::fs::create_dir_all(&ns_dir).unwrap();
         std::fs::write(
             ns_dir.join("active_session.json"),
-            json!({ "namespace": NS, "session_id": "ses-victim", "task_id": "t-victim" })
+            json!({ "namespace": "OtherNs", "session_id": "ses-victim", "task_id": "t-victim" })
                 .to_string(),
         )
         .unwrap();
@@ -3484,10 +3608,10 @@ mod tests {
             NOW,
         )
         .await;
-        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["ok"], json!(false), "{reply}");
         assert_eq!(
             reply["skipped"],
-            json!("session not evidenced in reporting folder"),
+            json!(super::FOLDER_NOT_AUTHORIZED),
             "{reply}"
         );
         let c = claim_of(&f.store, "t-victim").await;
@@ -3611,7 +3735,7 @@ mod tests {
             );
             assert_eq!(
                 super::session_file_evidence(Path::new(&f.root()), NS, "ses-victim"),
-                super::SessionFileEvidence::NamedButUnattested,
+                super::SessionFileEvidence::InvalidAttestation,
                 "{label}"
             );
 
@@ -3889,8 +4013,8 @@ mod tests {
         assert_eq!(reply["ok"], json!(true), "{reply}");
         assert_eq!(
             reply["skipped"],
-            json!("session not evidenced in reporting folder"),
-            "compact must refuse unattested file: {reply}"
+            json!("caller is not authorized for this session event"),
+            "compact must refuse anonymous unattested caller: {reply}"
         );
         let c = claim_of(&f.store, "t-victim").await;
         assert!(c.ended.is_none(), "victim claim must remain live: {c:?}");
@@ -3939,22 +4063,19 @@ mod tests {
     }
 
     /// F0103 (#746): cross-worktree end has no session file in the reporting
-    /// folder (`Absent`) but the session holds an in-progress claim. Gate 1
-    /// (held-claim) and the identity gate must agree: the same parsed evidence
-    /// snapshot authorizes the end once, not refuse it as "not authorized".
+    /// folder (`Absent`) but the authenticated session principal holds an
+    /// in-progress claim. Gate 1 (held-claim) and the identity gate agree: the
+    /// same parsed evidence snapshot authorizes the end once.
     #[tokio::test]
     async fn cross_worktree_end_gets_one_consistent_decision() {
         let f = fixture().await;
-        // Claim is held in this namespace; reporting folder has no session file
-        // (Absent = cross-worktree case). Principal is anonymous and not the
-        // session, so only the held-claim DB path can authorize.
         seed(&f.store, "t-xwt", ("ses-xwt", None), &f.root(), NOW).await;
         // No active_session.json in root => evidence is Absent.
         let body = event("end", "ses-xwt", &f.root());
         let reply = handle_session_event_at(
             SessionEvent::from_json(&body),
             f.store.clone(),
-            "anonymous",
+            "ses-xwt",
             NOW,
         )
         .await;
@@ -4259,6 +4380,43 @@ mod tests {
         assert_eq!(claim_of(&f.store, "t-1").await.holder.session_id, "ses-c");
     }
 
+    /// F0404 (#746): a live predecessor claim in another folder must not wedge
+    /// a start in this folder. The other folder's claim stays with its holder;
+    /// once ended, the same claim still hands over namespace-wide.
+    #[tokio::test]
+    async fn a_live_predecessor_claim_in_another_folder_does_not_wedge_start() {
+        let f = fixture().await;
+        let other = git_repo();
+        seed(
+            &f.store,
+            "t-elsewhere",
+            ("ses-a", None),
+            &other.path().to_string_lossy(),
+            NOW,
+        )
+        .await;
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        let reply = send(&f, "admin", start.clone(), NOW + 2).await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["did"], json!([]), "{reply}");
+        let elsewhere = claim_of(&f.store, "t-elsewhere").await;
+        assert_eq!(
+            elsewhere.holder.session_id, "ses-a",
+            "the live other-folder claim stays with its holder"
+        );
+        assert!(elsewhere.ended.is_none());
+
+        // Once ses-a's end lands, the same other-folder claim hands over
+        // namespace-wide from a start in this folder.
+        send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 3).await;
+        let reply = send(&f, "admin", start, NOW + 4).await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        let moved = claim_of(&f.store, "t-elsewhere").await;
+        assert_eq!(moved.holder.session_id, "ses-c");
+        assert!(moved.ended.is_none());
+    }
+
     /// P3-14: a successor start carrying the predecessor's excerpt writes
     /// it as a handoff on the live claims (still moving nothing, P1-1);
     /// the real late end then ends them without a second note.
@@ -4401,12 +4559,12 @@ mod tests {
     fn a_future_dated_end_is_never_a_handover_candidate() {
         let recent = handoff_row("t-recent", "ses-old", None, Some(NOW - 10), NOW);
         assert!(
-            handover_candidate(&row_task(&recent), "ses-old", NOW).is_some(),
+            handover_candidate(&row_task(&recent), "ses-old", "admin", NOW).is_some(),
             "a recent end hands over"
         );
         let future = handoff_row("t-future", "ses-old", None, Some(NOW + 60), NOW);
         assert!(
-            handover_candidate(&row_task(&future), "ses-old", NOW).is_none(),
+            handover_candidate(&row_task(&future), "ses-old", "admin", NOW).is_none(),
             "a future-dated end never hands over"
         );
     }

@@ -3513,7 +3513,7 @@ fn persist_session_file_classified(
         return;
     }
     let ns_dir = project_root.join(".NeuroStrata");
-    let session_path = ns_dir.join("active_session.json");
+    let session_path = session_events::active_session_path(project_root);
     if let Err(err) = std::fs::create_dir_all(&ns_dir) {
         tracing::warn!(
             operation = "persist_active_session",
@@ -4933,11 +4933,7 @@ fn read_session_object(session_path: &std::path::Path) -> Option<Map<String, Val
 /// The task id the session file at `project_root` currently names, if any,
 /// and the session id written with it.
 fn session_file_task_id(project_root: &std::path::Path) -> Option<(String, Option<String>)> {
-    let value = read_session_object(
-        &project_root
-            .join(".NeuroStrata")
-            .join("active_session.json"),
-    )?;
+    let value = read_session_object(&session_events::active_session_path(project_root))?;
     let task_id = value.get("task_id").and_then(|v| v.as_str())?.to_string();
     Some((
         task_id,
@@ -5031,7 +5027,7 @@ pub(crate) fn session_root_denied(
         return Some(format!("a refused root target ({reason})"));
     }
     let ns_dir = root.join(".NeuroStrata");
-    let session_path = ns_dir.join("active_session.json");
+    let session_path = session_events::active_session_path(root);
     if let Err(err) = session_state_is_safe(&ns_dir, &session_path) {
         return Some(format!("an unsafe session path ({err})"));
     }
@@ -5566,11 +5562,8 @@ async fn scan_session_claims(
     namespace: &str,
     project_root: &std::path::Path,
 ) -> SessionClaimScan {
-    let Some(mut active) = read_session_object(
-        &project_root
-            .join(".NeuroStrata")
-            .join("active_session.json"),
-    ) else {
+    let Some(mut active) = read_session_object(&session_events::active_session_path(project_root))
+    else {
         return SessionClaimScan {
             stale: Vec::new(),
             verified_live: std::collections::HashSet::new(),
@@ -5773,7 +5766,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
 
     for root in roots {
         let ns_dir = root.join(".NeuroStrata");
-        let session_path = ns_dir.join("active_session.json");
+        let session_path = session_events::active_session_path(root);
         // Read the claim the file names on the blocking pool and release the
         // lock before the row lookup: the store can be slow, and hooks waiting
         // on this lock must not be held up by it. The pre-check, the lock and
@@ -8459,12 +8452,11 @@ pub async fn replay_pending_completion_events(
                 continue;
             }
             if !committed {
-                // A reopened task must not re-pulse as completed (#672 F10).
-                if fresh {
-                    pending = true;
-                } else {
-                    pending |= store.delete(&namespace, &row.id).await.is_err();
-                }
+                // A reopened task must not re-pulse as completed (#672 F10),
+                // but the extraction lesson committed (Anchor 4), so keep the
+                // outbox row/pulse record pending for a later re-completion
+                // instead of deleting it (F0504, #746).
+                pending = true;
                 continue;
             }
             if bus
@@ -44630,8 +44622,9 @@ exit 0
         assert_eq!(again[2].payload.content, "b-committed");
     }
 
-    /// #699(b)/F10: a reopened parent (not done) must NOT re-pulse, even when
-    /// the lesson anchor exists; the stale outbox row is discarded.
+    /// #699(b)/F10 + F0504 (#746): a reopened parent (not done) must NOT
+    /// re-pulse, even when the lesson anchor exists, and the outbox row/pulse
+    /// is retained pending rather than discarded because the lesson committed.
     #[tokio::test]
     async fn replay_does_not_emit_for_reopened_parent_even_with_lesson_anchor() {
         let store = store_with_namespace("MyProj").await;
@@ -44708,20 +44701,24 @@ exit 0
         let (bus, seen) = recording_bus();
         let pass = replay_pending_completion_events(&store, &bus).await;
         // F10: a reopened (not-done) parent must not re-pulse as completed,
-        // even when the lesson anchor exists. The stale outbox row is discarded.
+        // even when the lesson anchor exists. F0504 (#746): the row/pulse is
+        // retained pending because the lesson committed (Anchor 4).
         assert!(
             pass.emitted.is_empty(),
             "reopened parent must not emit: {:?}",
             pass.emitted
         );
-        assert!(!pass.pending, "stale reopened outbox must be cleaned up");
+        assert!(pass.pending, "reopened outbox row must be retained pending");
         let pulses = seen.lock().unwrap().clone();
         assert!(pulses.is_empty(), "no pulses: {pulses:?}");
         let row = store
             .get("MyProj", &completion_event_outbox_id(task_id))
             .await
             .unwrap();
-        assert!(row.is_none(), "stale reopened outbox row must be deleted");
+        assert!(
+            row.is_some(),
+            "reopened outbox row with a committed lesson must be retained"
+        );
 
         // Isolating cell: the same reopened parent and lesson anchor with a
         // FRESH row is retained as possibly in-flight, still never emitted --
@@ -44763,9 +44760,8 @@ exit 0
         );
         assert!(seen.lock().unwrap().is_empty(), "still no pulses");
 
-        // Re-completion pin: discarding the stale row does not poison the
-        // task's next completion -- a done parent stages a new row that
-        // pulses once.
+        // Re-completion pin: the retained row does not poison the task's next
+        // completion -- a done parent pulses once.
         let (vector, mut payload) = store.get("MyProj", task_id).await.unwrap().unwrap();
         payload.metadata["task"]["status"] = json!("done");
         store
@@ -44786,6 +44782,97 @@ exit 0
             pass.emitted,
             [task_id.to_string()],
             "a re-completed task must pulse once"
+        );
+    }
+    /// F0504 (#746): a reopened parent whose lesson did NOT commit has no
+    /// surviving anchor; the stale outbox row is still discarded.
+    #[tokio::test]
+    async fn replay_discards_stale_outbox_for_reopened_parent_without_committed_lesson() {
+        let store = store_with_namespace("MyProj").await;
+        let task_id = "task-reopened-unanchored";
+        let lesson_id = "lesson-other-source";
+        let task_payload = MemoryPayload {
+            content: "t".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"task":{"status":"open"}}),
+        };
+        store
+            .upsert(
+                "MyProj",
+                task_id,
+                emb().embed("t").await.unwrap(),
+                task_payload,
+            )
+            .await
+            .unwrap();
+        // Lesson exists but names a different task: not committed from this one.
+        let lesson_payload = MemoryPayload {
+            content: lesson_id.to_string(),
+            user_id: "u".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"extracted_from":["some-other-task"]}),
+        };
+        store
+            .upsert(
+                "MyProj",
+                lesson_id,
+                emb().embed("l").await.unwrap(),
+                lesson_payload,
+            )
+            .await
+            .unwrap();
+        let outbox_payload = MemoryPayload {
+            content: lesson_id.to_string(),
+            user_id: "system".to_string(),
+            memory_type: "event_outbox".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "event_outbox": {
+                    "task_id": task_id,
+                    "lesson_id": lesson_id,
+                    "namespace": "MyProj",
+                    "staged_at": chrono::Utc::now().timestamp() - 120,
+                },
+                "eligibility": "private"
+            }),
+        };
+        store
+            .upsert(
+                "MyProj",
+                &completion_event_outbox_id(task_id),
+                emb().embed("o").await.unwrap(),
+                outbox_payload,
+            )
+            .await
+            .unwrap();
+        let (bus, seen) = recording_bus();
+        let pass = replay_pending_completion_events(&store, &bus).await;
+        assert!(
+            pass.emitted.is_empty(),
+            "reopened unanchored parent must not emit: {:?}",
+            pass.emitted
+        );
+        assert!(
+            !pass.pending,
+            "stale outbox row without a committed lesson must be discarded"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "no pulses");
+        assert!(
+            store
+                .get("MyProj", &completion_event_outbox_id(task_id))
+                .await
+                .unwrap()
+                .is_none(),
+            "stale outbox row must be deleted"
         );
     }
     /// #699(c): handle_task_complete registry leg rebuilds from fresh read and
