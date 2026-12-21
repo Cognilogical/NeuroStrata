@@ -1,0 +1,136 @@
+# Smoke test of the built program
+
+`scripts/smoke-test.mjs` runs a built `neurostrata-mcp` the way a user's agent
+does, on a clean Linux machine. It starts the daemon through the MCP program,
+restarts it, runs real Claude Code, Codex and OpenCode sessions against a
+scripted model, and opens a store that an older release wrote. Each check
+prints one `PASS`, `FAIL` or `SKIP` line.
+
+The Rust tests cover the daemon's functions in-process, and the plugin tests
+cover the plugin code against stand-in hosts. Neither runs the built program
+with a real agent, so neither sees what the model is actually sent. This script
+checks only that part.
+
+## What it checks
+
+| Check                    | What has to happen                                                                                                 |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------ |
+| `start`                  | The first MCP program finds no daemon, starts one, and answers a tool call.                                        |
+| `<agent> rules`          | A pinned rule reaches the model before the agent's first NeuroStrata call.                                         |
+| `<agent> file-memory`    | A fact tied to a file reaches the model when the agent touches that file, and only once.                           |
+| `<agent> claim`          | A task claimed through the agent is held by the agent's real session, and another session cannot take it.          |
+| `<agent> compact`        | Compacting the running session writes a handoff note on the task, with the right reason, and the claim stays live. |
+| `<agent> end`            | Ending the session writes another note and ends the claim.                                                         |
+| `restart`                | `neurostrata-mcp shutdown` stops the daemon, and the next MCP program starts a new one.                            |
+| `kept`                   | Rules, facts and tasks read back the same after the restart.                                                       |
+| `<agent> next`           | The agent's next session in the same folder gets the last handoff note.                                            |
+| `<agent> corrected-rule` | After a pinned rule is corrected, the next session gets the new text and never the old one.                        |
+| `upgrade`                | The program opens a store, rule, fact and task that the older release wrote.                                       |
+
+`<agent>` is `claude`, `codex` or `opencode`. Every check looks for random
+words the script made up, never for NeuroStrata's wording. A check that needs
+another one which failed prints `FAIL ... not run`, so it never counts as
+passed.
+
+## Run it
+
+It refuses to run anywhere but Linux in a container or on a GitHub-hosted
+runner, and it refuses when port 34343 is in use, so it cannot touch your own
+store or daemon.
+
+The published Linux builds need glibc 2.43, so use Ubuntu 26.04. Build a
+small image once:
+
+```sh
+podman build -t neurostrata-smoke -f - . <<'EOF'
+FROM docker.io/library/ubuntu:26.04
+COPY --from=docker.io/library/node:22 /usr/local /usr/local
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
+      git ca-certificates && rm -rf /var/lib/apt/lists/*
+EOF
+```
+
+Get the program to test and an older release, each with its checksum. For
+main, test the nightly build against v1.19.1:
+
+```sh
+mkdir -p smoke/new smoke/old
+gh release download nightly -R Cognilogical/NeuroStrata -D smoke/new \
+  -p 'neurostrata-mcp-nightly-linux-amd64.tar.gz' -p SHA256SUMS
+gh release download v1.19.1 -R Cognilogical/NeuroStrata -D smoke/old \
+  -p 'neurostrata-mcp-linux-amd64.tar.gz' -p SHA256SUMS
+for d in smoke/new smoke/old; do
+  (cd "$d" && sha256sum --check --ignore-missing SHA256SUMS && tar -xzf ./*.tar.gz)
+done
+```
+
+A program you built yourself works too: pass `target/release/neurostrata-mcp`
+as `--binary`.
+
+Then run the script in a container. The named volume keeps the 547 MB search
+model between runs. Use one volume per run at a time.
+
+```sh
+podman run --rm --memory 3g --cpus 2 \
+  -v "$PWD/scripts:/scripts:ro" -v "$PWD/smoke:/smoke:ro" \
+  -v neurostrata-smoke-models:/models \
+  neurostrata-smoke node /scripts/smoke-test.mjs \
+  --binary /smoke/new/dist/linux/neurostrata-mcp \
+  --old-binary /smoke/old/dist/linux/neurostrata-mcp \
+  --model-cache /models
+```
+
+The first run with a new volume downloads the model, so it is also the only
+run that covers a slow first start.
+
+| Flag                 | Meaning                                                                                             |
+| -------------------- | --------------------------------------------------------------------------------------------------- |
+| `--binary PATH`      | The program to test. Required.                                                                      |
+| `--old-binary PATH`  | An older release, which writes the store for `upgrade`. Required, and must not be the same file.    |
+| `--model-cache DIR`  | A folder only this test uses, for the search model. Without it, the model is downloaded each run.   |
+| `--skip NAME[,NAME]` | Leaves out `claude`, `codex`, `opencode`, `handoff` (claims, notes and next sessions) or `upgrade`. |
+| `--keep`             | Keeps the temporary folder after a pass. After a failure it is always kept.                         |
+
+Exit codes: 0 when nothing failed, 1 when a check failed, 2 when the script
+refused to run. After a failure the last line names the folder with the logs:
+each program's output, the daemon's status, and every request the scripted
+model received.
+
+## What a run costs
+
+With the model already in the volume, a full run takes about TIME and the
+container peaks at about MEMORY. The three agent programs are installed from
+npm on each run.
+
+## Known results
+
+These checks fail on main today because of open bugs, not because of the
+script:
+
+- `rules` and `corrected-rule`, in all three agents: session start reads the
+  pinned rules from `.NeuroStrata/active_session.json`, which only a snapshot or
+  a claim rewrites.
+- `opencode next`: an OpenCode session does not show the last handoff note.
+- `upgrade` against v1.19.1: v1.19.1 writes `storage_hygiene.buffer_pool_mb`
+  into its config by default, and the daemon now refuses that key.
+
+v1.19.1 itself writes no handoff notes, so `claim`, `compact`, `end` and
+`next` fail when it is the program under test. `--skip handoff` leaves them
+out.
+
+## Limits
+
+- Codex reads files through its shell, which brings no memory tied to a file.
+  The test checks an edit there instead.
+- Codex runs with `gpt-5.5`, the newest model this Codex version knows that
+  still calls tools one by one. Newer models use code mode, which the test does
+  not cover.
+- The model is scripted. Nothing here checks that a real model follows a rule,
+  or how well search ranks.
+- Linux only. Windows, macOS, Copilot CLI, Hermes and OpenClaw are not covered.
+
+## Raising the agent versions
+
+Each agent program is pinned in the script (`pkg` in the `claude`, `codex` and
+`opencode` objects). Raise one, run the script, and check its lines before
+committing the change.

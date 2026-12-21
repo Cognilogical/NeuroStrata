@@ -1300,9 +1300,19 @@ const firstChecks = {
       )
   },
   compact(s, a, p) {
-    const asked = s.model.requests.some((r) => r.kind === 'summary')
-    judge(s, asked, 'the model was not asked for a summary')
-    judge(s, s.at.afterCompact !== undefined, 'the session did not go on')
+    // OpenCode compacts a short conversation without asking the model, so
+    // the proof is that the conversation the model gets afterwards is shorter.
+    const after = s.at.afterCompact
+    judge(s, after !== undefined, 'the session did not go on')
+    const size = (i) => {
+      const body = s.model.work[i].body
+      return (body.messages ?? body.input).length
+    }
+    judge(
+      s,
+      size(after) < size(after - 1),
+      'the conversation was not compacted'
+    )
     judge(s, s.compacted, 'no handoff note within 30s of the compaction')
     const note = s.compacted.handoffs.at(-1)
     judge(
