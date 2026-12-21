@@ -85,9 +85,16 @@ pub mod store {
     }
 
     /// Stand-in for `src/store/ontology_catalog.rs`'s metadata contract.
+    ///
     /// `src/rdf/shacl.rs` is compiled here via `#[path]`, so this mirrors the
     /// accept/reject surface the ontology SHACL rule calls. The production
     /// parser remains authoritative.
+    ///
+    /// Error strings mirror production `OntologyCatalogError` `Display`
+    /// output (`"<code>: <message>"`) because the SHACL assertions pin exact
+    /// `ShaclViolation` values. A bare message here would drift from the
+    /// violation text production embeds in `why`, even when the accept/reject
+    /// decision is unchanged.
     pub mod ontology_catalog {
         use serde_json::Value;
 
@@ -95,11 +102,16 @@ pub mod store {
 
         pub struct OntologyMetadata;
 
+        /// Format an error exactly as production `OntologyCatalogError`
+        /// displays it: `"<code>: <message>"`.
         fn err(code: &str, message: impl Into<String>) -> String {
             format!("{code}: {}", message.into())
         }
 
         impl OntologyMetadata {
+            /// Parse and validate `metadata.ontology`; absent means all
+            /// defaults. Mirrors production `OntologyMetadata::from_metadata`
+            /// error codes and messages.
             pub fn from_metadata(metadata: &Value) -> Result<Self, String> {
                 let Some(envelope) = metadata.get("ontology") else {
                     return Ok(Self);
