@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Fixture tests for scripts/verify-store-split.py (TDD red-first)."""
+from collections import Counter
 import hashlib
 import json
 import re
@@ -15,6 +16,51 @@ BASELINE_ARTIFACT = (
     REPO_ROOT
     / "docs/superpowers/plans/2026-12-20-ladybug-module-split-baseline.json"
 )
+TESTS_REFS_RULE = (
+    "Counts entries in every suite's tests array whose name starts with "
+    "store::ladybug::; duplicates across suites are retained. tests_refs is "
+    "the duplicate-inclusive non-store_migration count (139). "
+    "tests_refs_total (160) includes store_migration_refs (21). "
+    "tests_refs_non_migration_unique (138) deduplicates non-migration names; "
+    "duplicate_test_names lists repeated names."
+)
+_VERIFIER_TOKENIZE = None
+
+
+def rust_tokenize(source_text: str):
+    global _VERIFIER_TOKENIZE
+    if _VERIFIER_TOKENIZE is None:
+        namespace = {"__name__": "verify_store_split_test_tokenizer"}
+        exec(
+            compile(SCRIPT.read_text(encoding="utf-8"), str(SCRIPT), "exec"),
+            namespace,
+        )
+        _VERIFIER_TOKENIZE = namespace["tokenize"]
+    return _VERIFIER_TOKENIZE(source_text)
+
+
+def simple_attribute_lines(tokens, expected: tuple[str, ...]) -> list[int]:
+    width = len(expected)
+    return [
+        tokens[index].line
+        for index in range(len(tokens) - width + 1)
+        if tuple(token.text for token in tokens[index : index + width]) == expected
+    ]
+
+
+def source_guard_reference_lines(source: str, source_literal: str) -> set[int]:
+    expected = json.dumps(source_literal)
+    return {
+        token.line
+        for token in rust_tokenize(source)
+        if token.kind == "string" and token.text == expected
+    }
+
+
+def source_guard_matches(
+    source: str, source_literal: str, expected_lines: set[int]
+) -> bool:
+    return source_guard_reference_lines(source, source_literal) == expected_lines
 
 
 def write(root: Path, rel: str, text: str) -> None:
@@ -653,6 +699,7 @@ class BaselineArtifactTests(unittest.TestCase):
                 "static_counts",
                 "inventory",
                 "guards",
+                "commit_history",
                 "commands",
                 "status",
                 "authoritative_test_manifests",
@@ -720,6 +767,32 @@ class BaselineArtifactTests(unittest.TestCase):
         test_declaration_re = re.compile(
             r"^\s*#\[(?:test|tokio::test)(?:\(|\])"
         )
+        source_tokens = rust_tokenize(source_text)
+        track_caller_attr_lines = simple_attribute_lines(
+            source_tokens, ("#", "[", "track_caller", "]")
+        )
+        self.assertEqual(len(track_caller_attr_lines), 8)
+        self.assertEqual(
+            track_caller_attr_lines,
+            [8951, 8986, 9002, 9021, 9047, 9069, 9408, 9498],
+        )
+        self.assertNotIn(9059, track_caller_attr_lines)
+        self.assertIn("#[track_caller]", lines[9059 - 1])
+        self.assertTrue(lines[9059 - 1].lstrip().startswith("//"))
+        cfg_test_attr_lines = simple_attribute_lines(
+            source_tokens, ("#", "[", "cfg", "(", "test", ")", "]")
+        )
+        expected_commit_history = {
+            "commit": "45b91cbd16069b11cb723de87dffb5e02c0c6165",
+            "path": "src/store/ladybug.rs",
+            "since": "2026-11-20T18:12:41-05:00",
+            "until": "2026-12-20T18:12:41-05:00",
+            "window_days": 30,
+            "count": 70,
+        }
+        self.assertEqual(baseline["commit_history"], expected_commit_history)
+        self.assertEqual(baseline["commit"], expected_commit_history["commit"])
+        self.assertEqual(baseline["source_file"], expected_commit_history["path"])
         commits_result = subprocess.run(
             [
                 "git",
@@ -727,17 +800,21 @@ class BaselineArtifactTests(unittest.TestCase):
                 str(REPO_ROOT),
                 "rev-list",
                 "--count",
-                "--since=2026-11-20T18:12:41-05:00",
-                "--until=2026-12-20T18:12:41-05:00",
-                "45b91cbd16069b11cb723de87dffb5e02c0c6165",
+                f"--since={expected_commit_history['since']}",
+                f"--until={expected_commit_history['until']}",
+                expected_commit_history["commit"],
                 "--",
-                baseline["source_file"],
+                expected_commit_history["path"],
             ],
             capture_output=True,
             text=True,
             timeout=20,
         )
         self.assertEqual(commits_result.returncode, 0, commits_result.stderr)
+        self.assertEqual(
+            int(commits_result.stdout.strip()),
+            expected_commit_history["count"],
+        )
 
         eval_registry_raw = (REPO_ROOT / "eval" / "registry.json").read_text(
             encoding="utf-8"
@@ -747,15 +824,63 @@ class BaselineArtifactTests(unittest.TestCase):
         ladybug_path_re = re.compile(
             r"store::ladybug(?:::[A-Za-z_][A-Za-z0-9_]*)+"
         )
+        ladybug_test_refs = [
+            test
+            for suite in suites.values()
+            for test in suite.get("tests", [])
+            if test.startswith("store::ladybug::")
+        ]
+        store_migration_refs = [
+            test
+            for test in ladybug_test_refs
+            if test.startswith("store::ladybug::store_migration::")
+        ]
+        non_migration_refs = [
+            test
+            for test in ladybug_test_refs
+            if not test.startswith("store::ladybug::store_migration::")
+        ]
+        duplicate_test_names = {
+            name: count
+            for name, count in sorted(Counter(ladybug_test_refs).items())
+            if count > 1
+        }
+        expected_eval_registry = {
+            "suites_total": len(suites),
+            "suites_referencing_ladybug": sum(
+                1
+                for suite in suites.values()
+                if "ladybug" in json.dumps(suite)
+            ),
+            "unique_ladybug_paths": len(
+                set(ladybug_path_re.findall(eval_registry_raw))
+            ),
+            "tests_refs": len(non_migration_refs),
+            "tests_refs_total": len(ladybug_test_refs),
+            "tests_refs_unique_total": len(set(ladybug_test_refs)),
+            "tests_refs_non_migration_unique": len(set(non_migration_refs)),
+            "store_migration_refs": len(store_migration_refs),
+            "duplicate_test_names": duplicate_test_names,
+            "tests_refs_rule": TESTS_REFS_RULE,
+        }
+        self.assertEqual(expected_eval_registry["tests_refs"], 139)
+        self.assertEqual(expected_eval_registry["tests_refs_total"], 160)
+        self.assertEqual(expected_eval_registry["tests_refs_unique_total"], 159)
+        self.assertEqual(
+            expected_eval_registry["tests_refs_non_migration_unique"], 138
+        )
+        self.assertEqual(expected_eval_registry["store_migration_refs"], 21)
+        self.assertEqual(
+            duplicate_test_names,
+            {"store::ladybug::tests::lexical_owner_parity": 2},
+        )
         self.assertEqual(
             baseline["static_counts"],
             {
                 "test_declarations": test_attr + tokio_test_attr,
                 "test_attr": test_attr,
                 "tokio_test_attr": tokio_test_attr,
-                "cfg_test_occurrences": len(
-                    re.findall(r"#\[cfg\(test\)\]", source_text)
-                ),
+                "cfg_test_occurrences": len(cfg_test_attr_lines),
                 "mod_tests": {
                     "start_line": mod_tests_start,
                     "end_line": mod_tests_end,
@@ -766,9 +891,7 @@ class BaselineArtifactTests(unittest.TestCase):
                         if test_declaration_re.match(line)
                     ),
                 },
-                "track_caller": len(
-                    re.findall(r"#\[track_caller\]", source_text)
-                ),
+                "track_caller": len(track_caller_attr_lines),
                 "location_caller": len(
                     re.findall(r"Location::caller\(\)", source_text)
                 ),
@@ -782,27 +905,8 @@ class BaselineArtifactTests(unittest.TestCase):
                     for line in lines
                     if re.match(r"^\s*impl\s+LadybugStore\s*\{", line)
                 ),
-                "commits_30d": int(commits_result.stdout.strip()),
-                "eval_registry": {
-                    "suites_total": len(suites),
-                    "suites_referencing_ladybug": sum(
-                        1
-                        for suite in suites.values()
-                        if "ladybug" in json.dumps(suite)
-                    ),
-                    "unique_ladybug_paths": len(
-                        set(ladybug_path_re.findall(eval_registry_raw))
-                    ),
-                    "tests_refs": sum(
-                        1
-                        for suite in suites.values()
-                        for test in suite.get("tests", [])
-                        if test.startswith("store::ladybug::")
-                        and not test.startswith(
-                            "store::ladybug::store_migration::"
-                        )
-                    ),
-                },
+                "commits_30d": expected_commit_history["count"],
+                "eval_registry": expected_eval_registry,
                 "vector_store_impl": block_range(
                     r"^impl VectorStore for LadybugStore \{$"
                 ),
@@ -835,31 +939,76 @@ class BaselineArtifactTests(unittest.TestCase):
         )
 
         expected_guards = [
-            {"kind": "source_guard_test", "path": "tests/raw_distance_contract.rs"},
+            {
+                "kind": "source_guard_test",
+                "path": "tests/raw_distance_contract.rs",
+                "source_literal": "src/store/ladybug.rs",
+                "anchors": [
+                    {
+                        "line": 16,
+                        "symbol": "exact_identifier_source_paths_exist",
+                    },
+                    {
+                        "line": 78,
+                        "symbol": "ladybug_store_overrides_contract_methods",
+                    },
+                ],
+            },
             {
                 "kind": "source_guard_test",
                 "path": "tests/recall_exact_identifier.rs",
+                "source_literal": "src/store/ladybug.rs",
+                "anchors": [
+                    {
+                        "line": 125,
+                        "symbol": "raw_distance_lane_source_carries_the_semantic_contract",
+                    },
+                    {
+                        "line": 213,
+                        "symbol": "exact_match_predicates_match_exactly_and_nothing_else",
+                    },
+                    {
+                        "line": 215,
+                        "symbol": "exact_match_predicates_match_exactly_and_nothing_else",
+                    },
+                ],
             },
             {
                 "kind": "source_guard_test",
                 "path": "tests/vocabulary/v8_decision_test.rs",
+                "source_literal": "src/store/ladybug.rs",
+                "anchors": [
+                    {
+                        "line": 65,
+                        "symbol": "vocabulary_version_and_tool_summaries_are_consistent",
+                    }
+                ],
             },
             {
                 "kind": "source_anchor",
                 "path": "src/store/ladybug.rs",
                 "line": 50714,
-                "anchor": 'include_str!("ladybug.rs")',
+                "symbol": "include_str!",
+                "anchor": 'let src = include_str!("ladybug.rs");',
             },
             {
                 "kind": "source_anchor",
                 "path": "src/store/ladybug.rs",
                 "line": 40284,
-                "anchor": "for_testing_uses_small_max_db_size",
+                "symbol": "for_testing_uses_small_max_db_size",
+                "anchor": "fn for_testing_uses_small_max_db_size() {",
             },
             {
                 "kind": "capability_anchor",
                 "path": "docs/capabilities.json",
-                "anchor": "ontology_catalog_project",
+                "line": 66,
+                "symbol": "ontology_catalog_project",
+                "file": "src/store/ladybug.rs",
+                "anchor": {
+                    "kind": "rust_fn",
+                    "file": "src/store/ladybug.rs",
+                    "symbol": "ontology_catalog_project",
+                },
             },
         ]
         self.assertEqual(baseline["guards"], expected_guards)
@@ -867,14 +1016,40 @@ class BaselineArtifactTests(unittest.TestCase):
             guard_path = REPO_ROOT / guard["path"]
             self.assertTrue(guard_path.is_file(), guard["path"])
             if guard["kind"] == "source_guard_test":
-                self.assertIn(
-                    "ladybug.rs", guard_path.read_text(encoding="utf-8")
+                guard_text = guard_path.read_text(encoding="utf-8")
+                guard_tokens = rust_tokenize(guard_text)
+                expected_lines = {anchor["line"] for anchor in guard["anchors"]}
+                self.assertTrue(
+                    source_guard_matches(
+                        guard_text, guard["source_literal"], expected_lines
+                    ),
+                    guard["path"],
                 )
+                declared_symbols = {
+                    guard_tokens[index + 1].text
+                    for index, token in enumerate(guard_tokens[:-1])
+                    if token.text == "fn"
+                    and guard_tokens[index + 1].kind == "ident"
+                }
+                for anchor in guard["anchors"]:
+                    self.assertIn(anchor["symbol"], declared_symbols, guard["path"])
             elif guard["kind"] == "source_anchor":
                 anchor_line = lines[guard["line"] - 1]
-                self.assertIn(guard["anchor"], anchor_line)
-        capabilities = json.loads(
-            (REPO_ROOT / "docs/capabilities.json").read_text(encoding="utf-8")
+                self.assertEqual(anchor_line.strip(), guard["anchor"])
+                self.assertIn(guard["symbol"], anchor_line)
+        capabilities_text = (REPO_ROOT / "docs/capabilities.json").read_text(
+            encoding="utf-8"
+        )
+        capabilities = json.loads(capabilities_text)
+        capability_lines = capabilities_text.splitlines()
+        capability_anchor = expected_guards[-1]
+        self.assertEqual(
+            capability_lines[capability_anchor["line"] - 1].strip(),
+            '"file": "src/store/ladybug.rs",',
+        )
+        self.assertEqual(
+            capability_lines[capability_anchor["line"]].strip(),
+            '"symbol": "ontology_catalog_project"',
         )
         capability_entries: list[dict] = []
 
@@ -889,23 +1064,50 @@ class BaselineArtifactTests(unittest.TestCase):
                     collect_entries(value)
 
         collect_entries(capabilities)
-        self.assertIn(
-            {
-                "kind": "rust_fn",
-                "file": "src/store/ladybug.rs",
-                "symbol": "ontology_catalog_project",
-            },
-            capability_entries,
-        )
+        self.assertIn(capability_anchor["anchor"], capability_entries)
 
-        self.assertIsInstance(baseline["commands"], list)
-        self.assertTrue(baseline["commands"])
-        self.assertTrue(all(isinstance(command, str) for command in baseline["commands"]))
-        self.assertTrue(
-            any(
-                "verify-store-split.py inventory" in command
-                for command in baseline["commands"]
-            )
+        expected_commands = [
+            (
+                "python3 scripts/verify-store-split.py inventory --root . "
+                '--out "$TMPDIR/ladybug-module-split-inventory.json"'
+            ),
+            "wc -l -c src/store/ladybug.rs",
+            "shasum -a 256 src/store/ladybug.rs",
+            (
+                "git rev-list --count "
+                "--since=2026-11-20T18:12:41-05:00 "
+                "--until=2026-12-20T18:12:41-05:00 "
+                "45b91cbd16069b11cb723de87dffb5e02c0c6165 "
+                "-- src/store/ladybug.rs"
+            ),
+            (
+                "python3 scripts/test_verify_store_split.py "
+                "BaselineArtifactTests.test_baseline_artifact_matches_clean_tree"
+            ),
+            "bash scripts/test-verify-store-split.sh",
+        ]
+        self.assertEqual(baseline["commands"], expected_commands)
+        for command in expected_commands:
+            self.assertNotIn(str(REPO_ROOT), command)
+            self.assertFalse(command.startswith("/"))
+
+    def test_source_guard_validation_rejects_comment_only_reference(self) -> None:
+        comment_only = (
+            '// "src/store/ladybug.rs"\n'
+            '/// "src/store/ladybug.rs"\n'
+            '/* "src/store/ladybug.rs" */\n'
+            "fn fake_guard() {}\n"
+        )
+        self.assertEqual(
+            source_guard_reference_lines(comment_only, "src/store/ladybug.rs"),
+            set(),
+        )
+        self.assertFalse(
+            source_guard_matches(comment_only, "src/store/ladybug.rs", {1})
+        )
+        unrelated = 'fn fake_guard() { let _ = "src/store/other.rs"; }\n'
+        self.assertFalse(
+            source_guard_matches(unrelated, "src/store/ladybug.rs", {1})
         )
 
 
