@@ -4218,6 +4218,22 @@ impl LegacyTaxonomyMigrationPlan {
     }
 }
 
+/// Classify a row as foreign/restricted/sovereign from its stored metadata.
+///
+/// #746 F0654 threat model (owner decision 2026-12-20): the classifier is
+/// deliberately metadata-shaped and fail-closed. It treats any non-object
+/// metadata (unparseable stored as `Value::Null`, array, scalar) as sovereign,
+/// a case-insensitive `eligibility: "private"` marker, a foreign/mesh-import
+/// `mesh.origin` (`has_foreign_mesh_origin`), and any non-wildcard `visible_to`
+/// ACL (`rebac::is_restricted`) as foreign/restricted. The trust boundary is
+/// the stored row metadata itself: this assumes markers written by ingest,
+/// mesh import, and policy code are authoritative and not forged or stripped by
+/// an attacker with store write access. It does not inspect free text or
+/// infer privacy from content/user_id, and it does not protect against a
+/// writer who omits every marker. Adding a new origin/privacy marker elsewhere
+/// requires extending this classifier; the broad reference set
+/// (`existing_reference_row_ids`) and all rewrite/edge-move paths inherit its
+/// completeness. Non-metadata payload fields are informational only.
 fn is_foreign_or_restricted_row(payload: &MemoryPayload) -> bool {
     let metadata = &payload.metadata;
     // A row whose metadata could not be parsed (stored as `Value::Null`) or is
@@ -4397,8 +4413,82 @@ fn apply_staged_writes_to_row_state(
     }
 }
 
-async fn refresh_row_state_from_commit(
-    store: &LadybugStore,
+/// Store operations used by the legacy taxonomy migration. Production goes
+/// through [`LadybugStore`] via this blanket impl; tests wrap a real store to
+/// inject faults at exact call sites (#746 F0438).
+#[async_trait::async_trait]
+trait TaxonomyMigrationStore {
+    /// Named distinctly from `VectorStore::list` so the blanket impl on
+    /// `LadybugStore` does not make ordinary `.list()` calls ambiguous.
+    async fn list_for_migration(
+        &self,
+        namespace: &str,
+        user_id: Option<&str>,
+        memory_type: Option<&str>,
+    ) -> anyhow::Result<Vec<SearchResult>>;
+    async fn get_for_migration(
+        &self,
+        namespace: &str,
+        id: &str,
+    ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>>;
+    async fn list_edges_for_migration(
+        &self,
+        namespace: &str,
+    ) -> anyhow::Result<Vec<(String, String, String, Option<crate::rdf::EdgeProvenance>)>>;
+    fn get_ontology_for_migration(&self, namespace: &str) -> crate::rdf::OntologyIndex;
+    fn configured_dimensions_for_migration(&self) -> usize;
+    async fn commit_action_batch_for_migration(
+        &self,
+        namespace: &str,
+        batch: ActionWriteSet,
+    ) -> std::result::Result<(), ActionError>;
+}
+
+#[async_trait::async_trait]
+impl TaxonomyMigrationStore for LadybugStore {
+    async fn list_for_migration(
+        &self,
+        namespace: &str,
+        user_id: Option<&str>,
+        memory_type: Option<&str>,
+    ) -> anyhow::Result<Vec<SearchResult>> {
+        VectorStore::list(self, namespace, user_id, memory_type).await
+    }
+
+    async fn get_for_migration(
+        &self,
+        namespace: &str,
+        id: &str,
+    ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+        VectorStore::get(self, namespace, id).await
+    }
+
+    async fn list_edges_for_migration(
+        &self,
+        namespace: &str,
+    ) -> anyhow::Result<Vec<(String, String, String, Option<crate::rdf::EdgeProvenance>)>> {
+        VectorStore::list_edges(self, namespace).await
+    }
+
+    fn get_ontology_for_migration(&self, namespace: &str) -> crate::rdf::OntologyIndex {
+        LadybugStore::get_ontology(self, namespace)
+    }
+
+    fn configured_dimensions_for_migration(&self) -> usize {
+        LadybugStore::configured_dimensions(self)
+    }
+
+    async fn commit_action_batch_for_migration(
+        &self,
+        namespace: &str,
+        batch: ActionWriteSet,
+    ) -> std::result::Result<(), ActionError> {
+        LadybugStore::commit_action_batch(self, namespace, batch).await
+    }
+}
+
+async fn refresh_row_state_from_commit<S: TaxonomyMigrationStore + ?Sized>(
+    store: &S,
     namespace: &str,
     row_state: &mut MigrationRowState,
     writes: &[StagedMemoryWrite],
@@ -4406,7 +4496,7 @@ async fn refresh_row_state_from_commit(
     now_ts: i64,
 ) {
     for write in writes {
-        match store.get(namespace, &write.id).await {
+        match store.get_for_migration(namespace, &write.id).await {
             Ok(Some((_, payload))) => {
                 row_state.insert(write.id.clone(), Some(payload));
             }
@@ -4923,9 +5013,23 @@ fn record_legacy_skip(
 
 /// Pointer keys used by object-shaped metadata references (`{"memory_id": ...}`,
 /// `{"target": ...}`): their string values are row refs and must be rewritten too.
+///
+/// #746 F0615 (owner decision 2026-12-20): keeping the widened `ref` pointer
+/// key is safe because the rewrite is value-gated, not key-gated. A pointer
+/// value changes only when its string is an exact key in `canonical_by_legacy`
+/// (a legacy row id with a known canonical mapping); colliding non-row `ref`
+/// values (URIs, fragments, slugs, unrelated labels) are left untouched. The
+/// key set is additionally only traversed inside known reference fields
+/// (`METADATA_REF_FIELDS` / `CONCEPT_METADATA_REF_FIELDS`), and the existing
+/// contract test `migrate_legacy_taxonomy_row_ids_rewrites_ref_key_and_object_refs`
+/// pins `ref` as an object pointer key.
 const OBJECT_REF_POINTER_KEYS: &[&str] =
     &["memory_id", "id", "ref", "target", "target_id", "anchor"];
 
+/// Rewrite one metadata reference value. Value-gated: only a string exactly
+/// equal to a mapped legacy row id changes, so non-row `ref` collisions are
+/// never mis-rewritten (#746 F0615); arrays and known object pointer keys
+/// recurse.
 fn rewrite_ref_value(value: &mut Value, canonical_by_legacy: &BTreeMap<String, String>) -> bool {
     match value {
         Value::String(s) => {
@@ -5151,8 +5255,23 @@ mod migration_commit_hook {
 /// rows migrated or created earlier in the same run), not whether a graph edge
 /// still exists at commit time. EnsurePresent targets are also fail-closed at
 /// commit time when a planned target is no longer known to exist.
+///
+/// #746 F0618 contract (owner decision 2026-12-20): the public error surface
+/// stays `Result<LegacyTaxonomyMigrationReport, String>` (callers/daemon/server
+/// keep the flattened String API). Store errors retain their full anyhow cause
+/// chain as text by formatting with `{e:#}`, both in the returned error and in
+/// every report conflict/fail detail; callers must not expect a typed error or
+/// a machine-readable `source()`.
 pub async fn migrate_legacy_taxonomy_row_ids(
     store: &LadybugStore,
+    namespace: &str,
+    dry_run: bool,
+) -> Result<LegacyTaxonomyMigrationReport, String> {
+    migrate_legacy_taxonomy_row_ids_with_store(store, namespace, dry_run).await
+}
+
+async fn migrate_legacy_taxonomy_row_ids_with_store<S: TaxonomyMigrationStore + ?Sized>(
+    store: &S,
     namespace: &str,
     dry_run: bool,
 ) -> Result<LegacyTaxonomyMigrationReport, String> {
@@ -5165,7 +5284,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
     };
 
     let rows = store
-        .list(namespace, None, None)
+        .list_for_migration(namespace, None, None)
         .await
         .map_err(|e| format!("list rows failed: {e:#}"))?;
     let now_ts = chrono::Utc::now().timestamp();
@@ -5195,7 +5314,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
             // the tracked row state at commit time. Reruns skip already-retired
             // legacy rows because they are inactive.
             let edges = store
-                .list_edges(namespace)
+                .list_edges_for_migration(namespace)
                 .await
                 .map_err(|e| format!("list_edges failed: {e:#}"))?;
             for (source, relation, target, _) in edges {
@@ -5210,7 +5329,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
         .iter()
         .map(|row| (row.id.clone(), Some(row.payload.clone())))
         .collect();
-    let ontology = store.get_ontology(namespace);
+    let ontology = store.get_ontology_for_migration(namespace);
     for row in &rows {
         if row.payload.memory_type != "thesis" && row.payload.memory_type != "concept" {
             continue;
@@ -5343,7 +5462,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
 
         // Never create dual-active versions. If canonical already exists (active
         // or inactive), handle carefully.
-        match store.get(namespace, &canonical_id).await {
+        match store.get_for_migration(namespace, &canonical_id).await {
             Ok(Some((_existing_vector, existing_payload))) => {
                 if is_foreign_or_restricted_row(&existing_payload)
                     || (existing_payload.memory_type != "thesis"
@@ -5372,13 +5491,15 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                             json!(canonical_id.clone()),
                         );
                     }
-                    let vector = match store.get(namespace, &id).await {
+                    let vector = match store.get_for_migration(namespace, &id).await {
                         Ok(Some((v, _))) if !v.is_empty() => v,
                         // #672 P3-1: the retired legacy row keeps only its own
                         // vector; a dimension-compatible zero placeholder is
                         // honest history. Copying the live canonical embedding
                         // into a retired row would fabricate provenance.
-                        Ok(Some((_, _))) => vec![0.0_f32; store.configured_dimensions()],
+                        Ok(Some((_, _))) => {
+                            vec![0.0_f32; store.configured_dimensions_for_migration()]
+                        }
                         Ok(None) => {
                             report.conflicts += 1;
                             report
@@ -5388,9 +5509,9 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                         }
                         Err(e) => {
                             report.conflicts += 1;
-                            report
-                                .details
-                                .push(format!("conflict {id}: get legacy for vector failed: {e}"));
+                            report.details.push(format!(
+                                "conflict {id}: get legacy for vector failed: {e:#}"
+                            ));
                             continue;
                         }
                     };
@@ -5448,7 +5569,10 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                     } else {
                         #[cfg(test)]
                         migration_commit_hook::pause_if_armed(namespace, &id);
-                        match store.commit_action_batch(namespace, batch).await {
+                        match store
+                            .commit_action_batch_for_migration(namespace, batch)
+                            .await
+                        {
                             Ok(()) => {
                                 refresh_row_state_from_commit(
                                     store,
@@ -5469,7 +5593,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                             }
                             Err(e) => {
                                 report.failed += 1;
-                                report.details.push(format!("fail {id}: {e}"));
+                                report.details.push(format!("fail {id}: {e:#}"));
                             }
                         }
                     }
@@ -5486,7 +5610,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
             Err(e) => {
                 report.conflicts += 1;
                 report.details.push(format!(
-                    "conflict {id}: get canonical {canonical_id} failed: {e}"
+                    "conflict {id}: get canonical {canonical_id} failed: {e:#}"
                 ));
                 continue;
             }
@@ -5496,23 +5620,24 @@ pub async fn migrate_legacy_taxonomy_row_ids(
         // the exact payload/version we just inspected.
         #[cfg(test)]
         migration_commit_hook::pause_before_reread_if_armed(namespace, &id);
-        let (legacy_vector, legacy_payload_now) = match store.get(namespace, &id).await {
-            Ok(Some(vp)) => vp,
-            Ok(None) => {
-                report.conflicts += 1;
-                report.details.push(format!(
-                    "conflict {id}: legacy row disappeared before migration"
-                ));
-                continue;
-            }
-            Err(e) => {
-                report.conflicts += 1;
-                report
-                    .details
-                    .push(format!("conflict {id}: reload legacy row failed: {e}"));
-                continue;
-            }
-        };
+        let (legacy_vector, legacy_payload_now) =
+            match store.get_for_migration(namespace, &id).await {
+                Ok(Some(vp)) => vp,
+                Ok(None) => {
+                    report.conflicts += 1;
+                    report.details.push(format!(
+                        "conflict {id}: legacy row disappeared before migration"
+                    ));
+                    continue;
+                }
+                Err(e) => {
+                    report.conflicts += 1;
+                    report
+                        .details
+                        .push(format!("conflict {id}: reload legacy row failed: {e:#}"));
+                    continue;
+                }
+            };
         let restricted_now = is_foreign_or_restricted_row(&legacy_payload_now);
         if !is_active_payload(&legacy_payload_now, now_ts) || restricted_now {
             record_legacy_skip(
@@ -5537,7 +5662,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
             Ok(payload) => payload,
             Err(e) => {
                 report.conflicts += 1;
-                report.details.push(format!("conflict {id}: {e}"));
+                report.details.push(format!("conflict {id}: {e:#}"));
                 continue;
             }
         };
@@ -5559,7 +5684,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
         // dimension-compatible placeholder because Ladybug ARRAY columns reject
         // empty lists when configured_dimensions > 0.
         let vector = if legacy_vector.is_empty() {
-            vec![0.0_f32; store.configured_dimensions()]
+            vec![0.0_f32; store.configured_dimensions_for_migration()]
         } else {
             legacy_vector
         };
@@ -5616,7 +5741,10 @@ pub async fn migrate_legacy_taxonomy_row_ids(
         } else {
             #[cfg(test)]
             migration_commit_hook::pause_if_armed(namespace, &id);
-            match store.commit_action_batch(namespace, batch).await {
+            match store
+                .commit_action_batch_for_migration(namespace, batch)
+                .await
+            {
                 Ok(()) => {
                     refresh_row_state_from_commit(
                         store,
@@ -5641,7 +5769,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                 }
                 Err(e) => {
                     report.failed += 1;
-                    report.details.push(format!("fail {id}: {e}"));
+                    report.details.push(format!("fail {id}: {e:#}"));
                 }
             }
         }
@@ -5654,12 +5782,12 @@ pub async fn migrate_legacy_taxonomy_row_ids(
         for (legacy, canonical) in &plan.canonical_by_legacy {
             // A read failure is reported and treated as "not eligible" (fail
             // closed), never silently as "row absent".
-            let canonical_exists = match store.get(namespace, canonical).await {
+            let canonical_exists = match store.get_for_migration(namespace, canonical).await {
                 Ok(r) => r.is_some(),
                 Err(e) => {
                     report.conflicts += 1;
                     report.details.push(format!(
-                        "conflict: get canonical {canonical} for metadata ref rewrite failed: {e}"
+                        "conflict: get canonical {canonical} for metadata ref rewrite failed: {e:#}"
                     ));
                     false
                 }
@@ -5667,14 +5795,14 @@ pub async fn migrate_legacy_taxonomy_row_ids(
             let legacy_gone_or_migrated = if migrated_legacy_ids.contains(legacy) {
                 true
             } else {
-                match store.get(namespace, legacy).await {
+                match store.get_for_migration(namespace, legacy).await {
                     Ok(r) => r
                         .map(|(_, p)| !is_active_payload(&p, now_ts))
                         .unwrap_or(true),
                     Err(e) => {
                         report.conflicts += 1;
                         report.details.push(format!(
-                            "conflict: get legacy {legacy} for metadata ref rewrite failed: {e}"
+                            "conflict: get legacy {legacy} for metadata ref rewrite failed: {e:#}"
                         ));
                         false
                     }
@@ -5686,12 +5814,12 @@ pub async fn migrate_legacy_taxonomy_row_ids(
         }
 
         if !effective_map.is_empty() {
-            let rows_after = match store.list(namespace, None, None).await {
+            let rows_after = match store.list_for_migration(namespace, None, None).await {
                 Ok(rows) => rows,
                 Err(e) => {
                     report.conflicts += 1;
                     report.details.push(format!(
-                        "conflict: list rows for metadata ref rewrite failed: {e}"
+                        "conflict: list rows for metadata ref rewrite failed: {e:#}"
                     ));
                     Vec::new()
                 }
@@ -5710,17 +5838,19 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                 if is_foreign_or_restricted_row(&row.payload) {
                     continue;
                 }
-                let Some((vector, mut payload_now)) = (match store.get(namespace, &row.id).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        report.conflicts += 1;
-                        report.details.push(format!(
-                            "conflict: get row {} for metadata ref rewrite failed: {e}",
-                            row.id
-                        ));
-                        continue;
-                    }
-                }) else {
+                let Some((vector, mut payload_now)) =
+                    (match store.get_for_migration(namespace, &row.id).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            report.conflicts += 1;
+                            report.details.push(format!(
+                                "conflict: get row {} for metadata ref rewrite failed: {e:#}",
+                                row.id
+                            ));
+                            continue;
+                        }
+                    })
+                else {
                     continue;
                 };
                 if !is_active_payload(&payload_now, now_ts)
@@ -5741,7 +5871,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                     // An empty ARRAY column rejects a zero-length list when
                     // dimensions are configured; raw/legacy rows have no vector.
                     vector: if vector.is_empty() {
-                        vec![0.0_f32; store.configured_dimensions()]
+                        vec![0.0_f32; store.configured_dimensions_for_migration()]
                     } else {
                         vector
                     },
@@ -5759,7 +5889,10 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                     writes: ref_writes,
                     edge_deltas: vec![],
                 };
-                match store.commit_action_batch(namespace, batch).await {
+                match store
+                    .commit_action_batch_for_migration(namespace, batch)
+                    .await
+                {
                     Ok(()) => {}
                     Err(ActionError::ConflictWithNewerVersion { .. }) => {
                         report.conflicts += ref_changed_ids.len();
@@ -5769,7 +5902,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                         report.failed += ref_changed_ids.len();
                         report
                             .details
-                            .push(format!("fail: metadata ref rewrite batch failed: {e}"));
+                            .push(format!("fail: metadata ref rewrite batch failed: {e:#}"));
                     }
                 }
             } else if !ref_writes.is_empty() && dry_run {
@@ -5784,7 +5917,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
     // activity. Migrated rows are retired, never deleted, and this count is
     // how an operator sees what the census still holds. A list failure is
     // reported and leaves the field at 0, never silently read as "none remain".
-    match store.list(namespace, None, None).await {
+    match store.list_for_migration(namespace, None, None).await {
         Ok(rows_after) => {
             report.legacy_ids_remaining = rows_after
                 .iter()
@@ -5799,7 +5932,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
         Err(e) => {
             report.conflicts += 1;
             report.details.push(format!(
-                "conflict: list rows for legacy-id census failed: {e}"
+                "conflict: list rows for legacy-id census failed: {e:#}"
             ));
         }
     }
@@ -7178,6 +7311,242 @@ mod tests {
             })
             .await
             .expect("seed the raw edge");
+    }
+
+    #[derive(Clone, Debug)]
+    enum FaultGetOverride {
+        Missing,
+        Row(MemoryPayload),
+    }
+
+    /// Fault rules for [`FaultStore`]. Occurrences are 1-based per operation;
+    /// `get` occurrences are counted per row id. List rules count successful and
+    /// injected list calls alike.
+    #[derive(Clone, Debug)]
+    enum MigrationFaultRule {
+        ListErr {
+            occurrence: usize,
+            outer: &'static str,
+            inner: &'static str,
+        },
+        ListReorder {
+            occurrence: usize,
+            ids: Vec<String>,
+        },
+        ListEmpty {
+            occurrence: usize,
+        },
+        ListEdgesErr {
+            occurrence: usize,
+            outer: &'static str,
+            inner: &'static str,
+        },
+        GetErr {
+            id: String,
+            occurrence: usize,
+            outer: &'static str,
+            inner: &'static str,
+        },
+        GetOverride {
+            id: String,
+            occurrence: usize,
+            result: FaultGetOverride,
+        },
+        CommitConflict {
+            occurrence: usize,
+        },
+        CommitStorage {
+            occurrence: usize,
+            message: &'static str,
+        },
+    }
+
+    #[derive(Default)]
+    struct FaultCounts {
+        list: usize,
+        list_edges: usize,
+        get: BTreeMap<String, usize>,
+        commit_attempts: usize,
+        successful_commits: usize,
+    }
+
+    struct FaultStore<'a> {
+        inner: &'a LadybugStore,
+        rules: Vec<MigrationFaultRule>,
+        counts: std::sync::Mutex<FaultCounts>,
+    }
+
+    impl<'a> FaultStore<'a> {
+        fn new(inner: &'a LadybugStore, rules: Vec<MigrationFaultRule>) -> Self {
+            Self {
+                inner,
+                rules,
+                counts: std::sync::Mutex::new(FaultCounts::default()),
+            }
+        }
+
+        fn stats(&self) -> (usize, usize, usize, usize) {
+            let counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                counts.list_edges,
+                counts.commit_attempts,
+                counts.successful_commits,
+                counts.get.values().sum(),
+            )
+        }
+    }
+
+    fn fault_chain(outer: &'static str, inner: &'static str) -> anyhow::Error {
+        anyhow::anyhow!("{inner}").context(outer.to_string())
+    }
+
+    #[async_trait::async_trait]
+    impl<'a> TaxonomyMigrationStore for FaultStore<'a> {
+        async fn list_for_migration(
+            &self,
+            namespace: &str,
+            user_id: Option<&str>,
+            memory_type: Option<&str>,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            let occurrence = {
+                let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+                counts.list += 1;
+                counts.list
+            };
+            for rule in &self.rules {
+                match rule {
+                    MigrationFaultRule::ListErr {
+                        occurrence: n,
+                        outer,
+                        inner,
+                    } if *n == occurrence => return Err(fault_chain(outer, inner)),
+                    MigrationFaultRule::ListEmpty { occurrence: n } if *n == occurrence => {
+                        return Ok(Vec::new())
+                    }
+                    _ => {}
+                }
+            }
+            let mut rows = VectorStore::list(self.inner, namespace, user_id, memory_type).await?;
+            for rule in &self.rules {
+                if let MigrationFaultRule::ListReorder { occurrence: n, ids } = rule {
+                    if *n == occurrence {
+                        rows.sort_by_key(|row| {
+                            ids.iter()
+                                .position(|id| id == &row.id)
+                                .unwrap_or(usize::MAX)
+                        });
+                    }
+                }
+            }
+            Ok(rows)
+        }
+
+        async fn get_for_migration(
+            &self,
+            namespace: &str,
+            id: &str,
+        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+            let occurrence = {
+                let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+                let count = counts.get.entry(id.to_string()).or_insert(0);
+                *count += 1;
+                *count
+            };
+            for rule in &self.rules {
+                match rule {
+                    MigrationFaultRule::GetErr {
+                        id: target,
+                        occurrence: n,
+                        outer,
+                        inner,
+                    } if target == id && *n == occurrence => {
+                        return Err(fault_chain(outer, inner));
+                    }
+                    MigrationFaultRule::GetOverride {
+                        id: target,
+                        occurrence: n,
+                        result,
+                    } if target == id && *n == occurrence => {
+                        return Ok(match result {
+                            FaultGetOverride::Missing => None,
+                            FaultGetOverride::Row(payload) => {
+                                Some((vec![0.0_f32; 4], payload.clone()))
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            VectorStore::get(self.inner, namespace, id).await
+        }
+
+        async fn list_edges_for_migration(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, String, String, Option<crate::rdf::EdgeProvenance>)>>
+        {
+            let occurrence = {
+                let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+                counts.list_edges += 1;
+                counts.list_edges
+            };
+            for rule in &self.rules {
+                if let MigrationFaultRule::ListEdgesErr {
+                    occurrence: n,
+                    outer,
+                    inner,
+                } = rule
+                {
+                    if *n == occurrence {
+                        return Err(fault_chain(outer, inner));
+                    }
+                }
+            }
+            VectorStore::list_edges(self.inner, namespace).await
+        }
+
+        fn get_ontology_for_migration(&self, namespace: &str) -> crate::rdf::OntologyIndex {
+            self.inner.get_ontology(namespace)
+        }
+
+        fn configured_dimensions_for_migration(&self) -> usize {
+            self.inner.configured_dimensions()
+        }
+
+        async fn commit_action_batch_for_migration(
+            &self,
+            namespace: &str,
+            batch: ActionWriteSet,
+        ) -> std::result::Result<(), ActionError> {
+            let occurrence = {
+                let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+                counts.commit_attempts += 1;
+                counts.commit_attempts
+            };
+            for rule in &self.rules {
+                match rule {
+                    MigrationFaultRule::CommitConflict { occurrence: n } if *n == occurrence => {
+                        return Err(ActionError::ConflictWithNewerVersion {
+                            receipt_id: format!("test-receipt-{occurrence}"),
+                            superseded_by: format!("test-head-{occurrence}"),
+                        });
+                    }
+                    MigrationFaultRule::CommitStorage {
+                        occurrence: n,
+                        message,
+                    } if *n == occurrence => {
+                        return Err(ActionError::Storage((*message).to_string()));
+                    }
+                    _ => {}
+                }
+            }
+            let result = LadybugStore::commit_action_batch(self.inner, namespace, batch).await;
+            if result.is_ok() {
+                let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+                counts.successful_commits += 1;
+            }
+            result
+        }
     }
 
     fn concept_batch(_namespace: &str, id: &str, slug: &str) -> ActionWriteSet {
@@ -12542,6 +12911,1447 @@ mod tests {
                     .any(|(source, _, to, _)| source == &canonical && to == target),
                 "canonical must retain its outgoing reference to {target}: {edges:?}"
             );
+        }
+    }
+
+    /// #746 F0615 (owner decision 2026-12-20): object-shaped `ref` stays in
+    /// `OBJECT_REF_POINTER_KEYS` because rewriting is value-gated. The exact
+    /// mapped legacy id rewrites; colliding non-row values under `ref`
+    /// (URLs, fragments, suffixed/slug spellings, unmapped legacy-looking ids)
+    /// are never mis-rewritten.
+    #[tokio::test]
+    async fn migrate_legacy_ids_f0615_colliding_non_row_ref_values_unchanged() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        let legacy = "concept-team~2eproj--core-concept-v1";
+        seed_raw_taxonomy_row(&store, ns, legacy, "concept", Some("core-concept")).await;
+        let colliding = [
+            "https://example.invalid/objects/ref",
+            "ref:core-concept",
+            "core-concept",
+            "concept-team~2eproj--core-concept-v1#anchor",
+            "concept-team~2eproj--core-concept-v1/child",
+            "thesis-team~2eproj--v1",
+        ];
+        let mut governs = vec![json!({"ref": legacy})];
+        for value in colliding {
+            governs.push(json!({"ref": value}));
+        }
+        seed_raw_taxonomy_row_with_metadata(
+            &store,
+            ns,
+            "fact-colliding-refs",
+            "fact",
+            json!({
+                "ref": "https://example.invalid/provenance/top-level",
+                "governs": governs,
+                "valid_from": 0
+            }),
+        )
+        .await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migrate");
+        assert_eq!(report.conflicts, 0, "{:?}", report.details);
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+        assert_eq!(report.migrated, 1, "{:?}", report.details);
+
+        let canonical = concept_row_id(ns, "core-concept", 1);
+        let (_, fact) = store
+            .get(ns, "fact-colliding-refs")
+            .await
+            .unwrap()
+            .expect("fact row");
+        assert_eq!(
+            fact.metadata["ref"],
+            json!("https://example.invalid/provenance/top-level"),
+            "top-level ref is provenance and must stay untouched: {fact:?}"
+        );
+        let governs = fact.metadata["governs"].as_array().expect("governs array");
+        assert_eq!(
+            governs[0]["ref"],
+            json!(canonical),
+            "the exact mapped legacy ref must still rewrite: {governs:?}"
+        );
+        for (index, expected) in colliding.iter().enumerate() {
+            assert_eq!(
+                governs[index + 1]["ref"],
+                json!(expected),
+                "colliding non-row ref {expected:?} must never be mis-rewritten: {governs:?}"
+            );
+        }
+    }
+
+    /// #746 F0654 (owner decision 2026-12-20): the classifier is metadata-shaped
+    /// and fail-closed by design. Non-metadata payload fields never flip the
+    /// decision; metadata markers do; the broad reference set and rewrite pass
+    /// inherit the classifier.
+    #[tokio::test]
+    async fn migrate_legacy_ids_f0654_classifier_is_metadata_shaped_and_fail_closed() {
+        let mut private_content = test_payload_with_metadata(json!({
+            "eligibility": "shareable",
+            "visible_to": ["*"]
+        }));
+        private_content.content = "PRIVATE CONFIDENTIAL content".to_string();
+        private_content.user_id = "mallory".to_string();
+        private_content.agent_name = Some("foreign".to_string());
+        private_content.location = "secure/vault".to_string();
+        assert!(
+            !is_foreign_or_restricted_row(&private_content),
+            "metadata-only classifier must ignore content/user_id/location"
+        );
+        assert!(is_foreign_or_restricted_row(&test_payload_with_metadata(
+            json!({"eligibility": "PrIvAtE"})
+        )));
+        assert!(is_foreign_or_restricted_row(&test_payload_with_metadata(
+            json!({"visible_to": [42]})
+        )));
+        assert!(is_foreign_or_restricted_row(&test_payload_with_metadata(
+            json!({"mesh": {"origin": "MESH-IMPORT"}})
+        )));
+        assert!(is_foreign_or_restricted_row(&test_payload_with_metadata(
+            Value::Bool(true)
+        )));
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        let legacy = "concept-team~2eproj--core-concept-v1";
+        seed_raw_taxonomy_row(&store, ns, legacy, "concept", Some("core-concept")).await;
+        let private_legacy = "concept-team~2eproj--secret-concept-v1";
+        seed_raw_taxonomy_row_with_metadata(
+            &store,
+            ns,
+            private_legacy,
+            "concept",
+            json!({
+                "concept": {
+                    "slug": "secret-concept",
+                    "pref_label": "Secret",
+                    "definition": "Secret definition"
+                },
+                "concept_version": 1,
+                "valid_from": 0,
+                "eligibility": "PRIVATE"
+            }),
+        )
+        .await;
+        seed_raw_taxonomy_row_with_metadata(
+            &store,
+            ns,
+            "safe-content-fact",
+            "fact",
+            json!({"governs": [legacy], "valid_from": 0}),
+        )
+        .await;
+        rewrite_stored_row_content(&store, ns, "safe-content-fact", "PRIVATE notice").await;
+        seed_raw_taxonomy_row_with_metadata(
+            &store,
+            ns,
+            "restricted-fact",
+            "fact",
+            json!({
+                "governs": [legacy],
+                "visible_to": ["bob"],
+                "valid_from": 0
+            }),
+        )
+        .await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migrate");
+        assert_eq!(report.migrated, 1, "{:?}", report.details);
+        assert_eq!(report.conflicts, 0, "{:?}", report.details);
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+        assert_eq!(report.sovereign_skipped, 1, "{:?}", report.details);
+        assert!(
+            report
+                .details
+                .iter()
+                .any(|d| d.contains(private_legacy) && d.contains("foreign/restricted sovereign")),
+            "mixed-case private metadata must be a sovereign skip: {:?}",
+            report.details
+        );
+        assert!(
+            store
+                .get(ns, &concept_row_id(ns, "secret-concept", 1))
+                .await
+                .unwrap()
+                .is_none(),
+            "sovereign legacy row must not mint a canonical successor"
+        );
+        let canonical = concept_row_id(ns, "core-concept", 1);
+        let (_, safe_fact) = store
+            .get(ns, "safe-content-fact")
+            .await
+            .unwrap()
+            .expect("safe fact");
+        assert_eq!(
+            safe_fact.metadata["governs"][0],
+            json!(canonical),
+            "safe-metadata row with private-looking content is still rewritten: {safe_fact:?}"
+        );
+        let (_, restricted_fact) = store
+            .get(ns, "restricted-fact")
+            .await
+            .unwrap()
+            .expect("restricted fact");
+        assert_eq!(
+            restricted_fact.metadata["governs"][0],
+            json!(legacy),
+            "restricted metadata row must never be rewritten: {restricted_fact:?}"
+        );
+    }
+
+    /// #746 F0618 (owner decision 2026-12-20): the public API keeps
+    /// `Result<_, String>`, but formatting with `{e:#}` preserves the full
+    /// anyhow context chain both in the returned error and report details.
+    #[tokio::test]
+    async fn migrate_legacy_ids_f0618_error_chain_preserved_in_err_and_detail() {
+        const OUTER: &str = "outer store context";
+        const INNER: &str = "inner root cause";
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+        seed_raw_taxonomy_row(&store, ns, "thesis-team~2eproj--v1", "thesis", None).await;
+
+        let list_store = FaultStore::new(
+            &store,
+            vec![MigrationFaultRule::ListErr {
+                occurrence: 1,
+                outer: OUTER,
+                inner: INNER,
+            }],
+        );
+        let err = migrate_legacy_taxonomy_row_ids_with_store(&list_store, ns, false)
+            .await
+            .expect_err("list fault must abort");
+        assert_eq!(err, format!("list rows failed: {OUTER}: {INNER}"));
+
+        let canonical = thesis_row_id(ns, 1);
+        let report_store = FaultStore::new(
+            &store,
+            vec![MigrationFaultRule::GetErr {
+                id: canonical.clone(),
+                occurrence: 1,
+                outer: OUTER,
+                inner: INNER,
+            }],
+        );
+        let report = migrate_legacy_taxonomy_row_ids_with_store(&report_store, ns, true)
+            .await
+            .expect("canonical get fault is reported");
+        assert_eq!(report.conflicts, 1, "{:?}", report.details);
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+        assert_eq!(
+            report.details,
+            vec![format!(
+                "conflict thesis-team~2eproj--v1: get canonical {canonical} failed: {OUTER}: {INNER}"
+            )],
+            "report detail must preserve the anyhow context chain"
+        );
+    }
+
+    fn failure_detail_lines(report: &LegacyTaxonomyMigrationReport) -> Vec<String> {
+        report
+            .details
+            .iter()
+            .filter(|detail| !detail.ends_with(": not a legacy taxonomy id"))
+            .filter(|detail| {
+                detail.starts_with("conflict")
+                    || detail.starts_with("fail")
+                    || detail.starts_with("skip ")
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn assert_fault_stats(
+        faults: &FaultStore<'_>,
+        list_edges: usize,
+        commit_attempts: usize,
+        successful_commits: usize,
+    ) {
+        let (actual_list_edges, actual_attempts, actual_successful, _) = faults.stats();
+        assert_eq!(
+            (actual_list_edges, actual_attempts, actual_successful),
+            (list_edges, commit_attempts, successful_commits),
+            "unexpected store call/commit stats"
+        );
+    }
+
+    async fn row_snapshot(store: &LadybugStore, namespace: &str, id: &str) -> Option<Value> {
+        store
+            .get(namespace, id)
+            .await
+            .expect("snapshot get")
+            .map(|(_, payload)| {
+                json!({
+                    "content": payload.content,
+                    "user_id": payload.user_id,
+                    "memory_type": payload.memory_type,
+                    "metadata": payload.metadata,
+                })
+            })
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum F0438Site {
+        ListRowsErr,
+        ListEdgesErr,
+        ThesisParseFail,
+        ConceptParseFail,
+        DuplicateLegacyConflict,
+        CanonicalIncompatibleType,
+        ActiveCanonicalLegacyMissing,
+        ActiveCanonicalLegacyGetErr,
+        ActiveCanonicalSovereignSourceHead,
+        ActiveCanonicalEdgeTargetUnknown,
+        ActiveCanonicalRetireCasConflict,
+        ActiveCanonicalRetireStorageFail,
+        CanonicalInactive,
+        CanonicalGetErr,
+        LegacyDisappeared,
+        LegacyReloadErr,
+        LegacyBecameInactive,
+        LegacyBecameRestricted,
+        BuildCanonicalPayloadErr,
+        NewPathSovereignSourceHead,
+        NewPathEdgeTargetGone,
+        NewPathCasConflict,
+        NewPathStorageFail,
+        RefCanonicalGetErr,
+        RefLegacyGetErr,
+        RefRowsListErr,
+        RefRowGetErr,
+        RefBatchCasConflict,
+        RefBatchStorageFail,
+        CensusListErr,
+    }
+
+    const F0438_SITES: &[F0438Site] = &[
+        F0438Site::ListRowsErr,
+        F0438Site::ListEdgesErr,
+        F0438Site::ThesisParseFail,
+        F0438Site::ConceptParseFail,
+        F0438Site::DuplicateLegacyConflict,
+        F0438Site::CanonicalIncompatibleType,
+        F0438Site::ActiveCanonicalLegacyMissing,
+        F0438Site::ActiveCanonicalLegacyGetErr,
+        F0438Site::ActiveCanonicalSovereignSourceHead,
+        F0438Site::ActiveCanonicalEdgeTargetUnknown,
+        F0438Site::ActiveCanonicalRetireCasConflict,
+        F0438Site::ActiveCanonicalRetireStorageFail,
+        F0438Site::CanonicalInactive,
+        F0438Site::CanonicalGetErr,
+        F0438Site::LegacyDisappeared,
+        F0438Site::LegacyReloadErr,
+        F0438Site::LegacyBecameInactive,
+        F0438Site::LegacyBecameRestricted,
+        F0438Site::BuildCanonicalPayloadErr,
+        F0438Site::NewPathSovereignSourceHead,
+        F0438Site::NewPathEdgeTargetGone,
+        F0438Site::NewPathCasConflict,
+        F0438Site::NewPathStorageFail,
+        F0438Site::RefCanonicalGetErr,
+        F0438Site::RefLegacyGetErr,
+        F0438Site::RefRowsListErr,
+        F0438Site::RefRowGetErr,
+        F0438Site::RefBatchCasConflict,
+        F0438Site::RefBatchStorageFail,
+        F0438Site::CensusListErr,
+    ];
+
+    /// #746 F0438: every migration conflict/failure arm is pinned through the
+    /// fault-injectable store seam. Each table entry asserts the exact detail
+    /// text, conflict/fail/skip counters, commit attempt stats, and that
+    /// conflicts perform no silent store write. The DR-2 validity arm is a
+    /// defensive guard unreachable through the validated bounded id generators
+    /// (pinned separately by `generated_concept_ids_stay_within_dr2_for_long_versions`).
+    #[tokio::test]
+    async fn migrate_legacy_ids_f0438_every_conflict_and_failure_site_is_pinned() {
+        for &site in F0438_SITES {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
+            let ns = "team.proj";
+            store.init(ns).await.expect("init");
+            run_f0438_site(site, &store, ns).await;
+        }
+    }
+
+    async fn run_f0438_site(site: F0438Site, store: &LadybugStore, ns: &str) {
+        match site {
+            F0438Site::ListRowsErr => {
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::ListErr {
+                        occurrence: 1,
+                        outer: "outer-list-rows",
+                        inner: "inner-list-rows",
+                    }],
+                );
+                let err = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect_err("list fault must abort");
+                assert_eq!(err, "list rows failed: outer-list-rows: inner-list-rows");
+                assert_fault_stats(&faults, 0, 0, 0);
+            }
+            F0438Site::ListEdgesErr => {
+                let legacy = "thesis-team~2eproj--v1";
+                seed_raw_taxonomy_row(store, ns, legacy, "thesis", None).await;
+                let before = row_snapshot(store, ns, legacy).await;
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::ListEdgesErr {
+                        occurrence: 1,
+                        outer: "outer-list-edges",
+                        inner: "inner-list-edges",
+                    }],
+                );
+                let err = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect_err("list_edges fault must abort");
+                assert_eq!(err, "list_edges failed: outer-list-edges: inner-list-edges");
+                assert_fault_stats(&faults, 1, 0, 0);
+                assert_eq!(row_snapshot(store, ns, legacy).await, before);
+            }
+            F0438Site::ThesisParseFail => {
+                let legacy = "thesis-team~2eproj--v0";
+                seed_raw_taxonomy_row(store, ns, legacy, "thesis", None).await;
+                let before = row_snapshot(store, ns, legacy).await;
+                let faults = FaultStore::new(store, vec![]);
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.failed, 1, "{:?}", report.details);
+                assert_eq!(report.conflicts, 0, "{:?}", report.details);
+                assert_eq!(report.migrated, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!("fail {legacy}: cannot parse thesis version")]
+                );
+                assert_fault_stats(&faults, 0, 0, 0);
+                assert_eq!(row_snapshot(store, ns, legacy).await, before);
+            }
+            F0438Site::ConceptParseFail => {
+                let legacy = "concept-team~2eproj--core-v0";
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                let before = row_snapshot(store, ns, legacy).await;
+                let faults = FaultStore::new(store, vec![]);
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.failed, 1, "{:?}", report.details);
+                assert_eq!(report.conflicts, 0, "{:?}", report.details);
+                assert_eq!(report.migrated, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!(
+                        "fail {legacy}: cannot parse concept slug/version (slug must be canonical kebab and metadata must not disagree)"
+                    )]
+                );
+                assert_fault_stats(&faults, 0, 0, 0);
+                assert_eq!(row_snapshot(store, ns, legacy).await, before);
+            }
+            F0438Site::DuplicateLegacyConflict => {
+                let first = "concept-team~2eproj--core-v1";
+                let second = "concept-team~2eproj2--core-v1";
+                seed_raw_taxonomy_row(store, ns, first, "concept", Some("core")).await;
+                seed_raw_taxonomy_row(store, ns, second, "concept", Some("core")).await;
+                let canon = concept_row_id(ns, "core", 1);
+                let before_first = row_snapshot(store, ns, first).await;
+                let before_second = row_snapshot(store, ns, second).await;
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::ListReorder {
+                        occurrence: 1,
+                        ids: vec![first.to_string(), second.to_string()],
+                    }],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.conflicts, 2, "{:?}", report.details);
+                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(report.migrated, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![
+                        format!(
+                            "conflict {first}: duplicate legacy rows compete for canonical target {canon}"
+                        ),
+                        format!(
+                            "conflict {second}: duplicate legacy rows compete for canonical target {canon}"
+                        ),
+                    ]
+                );
+                assert_fault_stats(&faults, 0, 0, 0);
+                assert_eq!(row_snapshot(store, ns, first).await, before_first);
+                assert_eq!(row_snapshot(store, ns, second).await, before_second);
+                assert!(store.get(ns, &canon).await.unwrap().is_none());
+            }
+            F0438Site::CanonicalIncompatibleType => {
+                let legacy = "concept-team~2eproj--core-v1";
+                let canon = concept_row_id(ns, "core", 1);
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                seed_raw_taxonomy_row_with_metadata(
+                    store,
+                    ns,
+                    &canon,
+                    "fact",
+                    json!({"valid_from": 0}),
+                )
+                .await;
+                let before_legacy = row_snapshot(store, ns, legacy).await;
+                let before_canon = row_snapshot(store, ns, &canon).await;
+                let faults = FaultStore::new(store, vec![]);
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.conflicts, 1, "{:?}", report.details);
+                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(report.migrated, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!(
+                        "conflict {legacy}: canonical target {canon} has incompatible type/ownership; refusing migration"
+                    )]
+                );
+                assert_fault_stats(&faults, 1, 0, 0);
+                assert_eq!(row_snapshot(store, ns, legacy).await, before_legacy);
+                assert_eq!(row_snapshot(store, ns, &canon).await, before_canon);
+            }
+            F0438Site::ActiveCanonicalLegacyMissing => {
+                let legacy = "concept-team~2eproj--core-v1";
+                let canon = concept_row_id(ns, "core", 1);
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                seed_raw_taxonomy_row(store, ns, &canon, "concept", Some("core")).await;
+                let before_legacy = row_snapshot(store, ns, legacy).await;
+                let before_canon = row_snapshot(store, ns, &canon).await;
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::GetOverride {
+                        id: legacy.to_string(),
+                        occurrence: 1,
+                        result: FaultGetOverride::Missing,
+                    }],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.conflicts, 1, "{:?}", report.details);
+                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!(
+                        "conflict {legacy}: legacy row missing before retire"
+                    )]
+                );
+                assert_fault_stats(&faults, 1, 0, 0);
+                assert_eq!(row_snapshot(store, ns, legacy).await, before_legacy);
+                assert_eq!(row_snapshot(store, ns, &canon).await, before_canon);
+            }
+            F0438Site::ActiveCanonicalLegacyGetErr => {
+                let legacy = "concept-team~2eproj--core-v1";
+                let canon = concept_row_id(ns, "core", 1);
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                seed_raw_taxonomy_row(store, ns, &canon, "concept", Some("core")).await;
+                let before_legacy = row_snapshot(store, ns, legacy).await;
+                let before_canon = row_snapshot(store, ns, &canon).await;
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::GetErr {
+                        id: legacy.to_string(),
+                        occurrence: 1,
+                        outer: "outer-active-legacy-get",
+                        inner: "inner-active-legacy-get",
+                    }],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.conflicts, 1, "{:?}", report.details);
+                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!(
+                        "conflict {legacy}: get legacy for vector failed: outer-active-legacy-get: inner-active-legacy-get"
+                    )]
+                );
+                assert_fault_stats(&faults, 1, 0, 0);
+                assert_eq!(row_snapshot(store, ns, legacy).await, before_legacy);
+                assert_eq!(row_snapshot(store, ns, &canon).await, before_canon);
+            }
+            F0438Site::ActiveCanonicalSovereignSourceHead => {
+                let source = "concept-team~2eproj--source-concept-v1";
+                let target = "concept-team~2eproj--target-concept-v1";
+                let canon_source = concept_row_id(ns, "source-concept", 1);
+                let canon_target = concept_row_id(ns, "target-concept", 1);
+                seed_raw_taxonomy_row(store, ns, source, "concept", Some("source-concept")).await;
+                seed_raw_taxonomy_row(store, ns, target, "concept", Some("target-concept")).await;
+                // Canonical target metadata is intentionally not a parseable
+                // ConceptSpec: leaving the pre-existing duplicate active slug out
+                // of forest validation lets source's earlier commit succeed so
+                // the conflict is pinned specifically at target's inbound-edge
+                // source-head check, not at duplicate-slug validation.
+                seed_raw_taxonomy_row_with_metadata(
+                    store,
+                    ns,
+                    &canon_target,
+                    "concept",
+                    json!({
+                        "concept": {"slug": "target-concept"},
+                        "concept_version": 1,
+                        "valid_from": 0
+                    }),
+                )
+                .await;
+                seed_raw_edge(store, ns, source, "RELATES_TO", target).await;
+                let before_target = row_snapshot(store, ns, target).await;
+                let before_canon_target = row_snapshot(store, ns, &canon_target).await;
+                let faults = FaultStore::new(
+                    store,
+                    vec![
+                        MigrationFaultRule::ListReorder {
+                            occurrence: 1,
+                            ids: vec![source.to_string(), target.to_string(), canon_target.clone()],
+                        },
+                        MigrationFaultRule::GetOverride {
+                            id: canon_source.clone(),
+                            occurrence: 2,
+                            result: FaultGetOverride::Row(test_payload_with_type(
+                                "concept",
+                                json!({"eligibility": "private"}),
+                            )),
+                        },
+                    ],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.migrated, 1, "{:?}", report.details);
+                assert_eq!(report.conflicts, 1, "{:?}", report.details);
+                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!(
+                        "conflict {target}: sovereign source {canon_source} is foreign/restricted; refusing inbound edge move"
+                    )],
+                    "full details: {:?}",
+                    report.details
+                );
+                assert_fault_stats(&faults, 1, 1, 1);
+                assert_eq!(row_snapshot(store, ns, target).await, before_target);
+                assert_eq!(
+                    row_snapshot(store, ns, &canon_target).await,
+                    before_canon_target
+                );
+                assert!(store.get(ns, &canon_source).await.unwrap().is_some());
+            }
+            F0438Site::ActiveCanonicalEdgeTargetUnknown => {
+                let legacy = "concept-team~2eproj--core-v1";
+                let canon = concept_row_id(ns, "core", 1);
+                let fact = "fact-source-row";
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                seed_raw_taxonomy_row_with_metadata(
+                    store,
+                    ns,
+                    fact,
+                    "fact",
+                    json!({"valid_from": 0}),
+                )
+                .await;
+                seed_raw_edge(store, ns, fact, "RELATES_TO", legacy).await;
+                let before_legacy = row_snapshot(store, ns, legacy).await;
+                let before_fact = row_snapshot(store, ns, fact).await;
+                let fake_canonical = test_payload_with_type(
+                    "concept",
+                    json!({
+                        "concept": {
+                            "slug": "core",
+                            "pref_label": "Canonical",
+                            "definition": "Canonical definition"
+                        },
+                        "concept_version": 1,
+                        "valid_from": 0
+                    }),
+                );
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::GetOverride {
+                        id: canon.clone(),
+                        occurrence: 1,
+                        result: FaultGetOverride::Row(fake_canonical),
+                    }],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.conflicts, 1, "{:?}", report.details);
+                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(report.migrated, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!(
+                        "conflict {fact}: edge target {canon} is unknown at commit time (plan-time existence is not a commit guarantee)"
+                    )]
+                );
+                assert_fault_stats(&faults, 1, 0, 0);
+                assert_eq!(row_snapshot(store, ns, legacy).await, before_legacy);
+                assert_eq!(row_snapshot(store, ns, fact).await, before_fact);
+                assert!(store.get(ns, &canon).await.unwrap().is_none());
+            }
+            F0438Site::ActiveCanonicalRetireCasConflict => {
+                let legacy = "concept-team~2eproj--core-v1";
+                let canon = concept_row_id(ns, "core", 1);
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                seed_raw_taxonomy_row(store, ns, &canon, "concept", Some("core")).await;
+                let before_legacy = row_snapshot(store, ns, legacy).await;
+                let before_canon = row_snapshot(store, ns, &canon).await;
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::CommitConflict { occurrence: 1 }],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.conflicts, 1, "{:?}", report.details);
+                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(report.migrated, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!(
+                        "conflict {legacy}: CAS/conflict while retiring legacy against active canonical"
+                    )]
+                );
+                assert_fault_stats(&faults, 1, 1, 0);
+                assert_eq!(row_snapshot(store, ns, legacy).await, before_legacy);
+                assert_eq!(row_snapshot(store, ns, &canon).await, before_canon);
+            }
+            F0438Site::ActiveCanonicalRetireStorageFail => {
+                let legacy = "concept-team~2eproj--core-v1";
+                let canon = concept_row_id(ns, "core", 1);
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                seed_raw_taxonomy_row(store, ns, &canon, "concept", Some("core")).await;
+                let before_legacy = row_snapshot(store, ns, legacy).await;
+                let before_canon = row_snapshot(store, ns, &canon).await;
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::CommitStorage {
+                        occurrence: 1,
+                        message: "active-retire-disk-fault",
+                    }],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.conflicts, 0, "{:?}", report.details);
+                assert_eq!(report.failed, 1, "{:?}", report.details);
+                assert_eq!(report.migrated, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!(
+                        "fail {legacy}: storage error: active-retire-disk-fault"
+                    )]
+                );
+                assert_fault_stats(&faults, 1, 1, 0);
+                assert_eq!(row_snapshot(store, ns, legacy).await, before_legacy);
+                assert_eq!(row_snapshot(store, ns, &canon).await, before_canon);
+            }
+            F0438Site::CanonicalInactive => {
+                let legacy = "concept-team~2eproj--core-v1";
+                let canon = concept_row_id(ns, "core", 1);
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                seed_raw_taxonomy_row_with_metadata(
+                    store,
+                    ns,
+                    &canon,
+                    "concept",
+                    json!({
+                        "concept": {
+                            "slug": "core",
+                            "pref_label": "Inactive Canonical",
+                            "definition": "Inactive canonical definition"
+                        },
+                        "concept_version": 1,
+                        "valid_from": 0,
+                        "valid_to": 1
+                    }),
+                )
+                .await;
+                let before_legacy = row_snapshot(store, ns, legacy).await;
+                let before_canon = row_snapshot(store, ns, &canon).await;
+                let faults = FaultStore::new(store, vec![]);
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.conflicts, 1, "{:?}", report.details);
+                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(report.migrated, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!(
+                        "conflict {legacy}: canonical target {canon} exists but is inactive; refusing to retire active legacy row"
+                    )]
+                );
+                assert_fault_stats(&faults, 1, 0, 0);
+                assert_eq!(row_snapshot(store, ns, legacy).await, before_legacy);
+                assert_eq!(row_snapshot(store, ns, &canon).await, before_canon);
+            }
+            F0438Site::CanonicalGetErr => {
+                let legacy = "concept-team~2eproj--core-v1";
+                let canon = concept_row_id(ns, "core", 1);
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                let before = row_snapshot(store, ns, legacy).await;
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::GetErr {
+                        id: canon.clone(),
+                        occurrence: 1,
+                        outer: "outer-canonical-get",
+                        inner: "inner-canonical-get",
+                    }],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.conflicts, 1, "{:?}", report.details);
+                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!(
+                        "conflict {legacy}: get canonical {canon} failed: outer-canonical-get: inner-canonical-get"
+                    )]
+                );
+                assert_fault_stats(&faults, 1, 0, 0);
+                assert_eq!(row_snapshot(store, ns, legacy).await, before);
+                assert!(store.get(ns, &canon).await.unwrap().is_none());
+            }
+            F0438Site::LegacyDisappeared => {
+                let legacy = "concept-team~2eproj--core-v1";
+                let canon = concept_row_id(ns, "core", 1);
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                let before = row_snapshot(store, ns, legacy).await;
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::GetOverride {
+                        id: legacy.to_string(),
+                        occurrence: 1,
+                        result: FaultGetOverride::Missing,
+                    }],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.conflicts, 1, "{:?}", report.details);
+                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!(
+                        "conflict {legacy}: legacy row disappeared before migration"
+                    )]
+                );
+                assert_fault_stats(&faults, 1, 0, 0);
+                assert_eq!(row_snapshot(store, ns, legacy).await, before);
+                assert!(store.get(ns, &canon).await.unwrap().is_none());
+            }
+            F0438Site::LegacyReloadErr => {
+                let legacy = "concept-team~2eproj--core-v1";
+                let canon = concept_row_id(ns, "core", 1);
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                let before = row_snapshot(store, ns, legacy).await;
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::GetErr {
+                        id: legacy.to_string(),
+                        occurrence: 1,
+                        outer: "outer-reload-legacy",
+                        inner: "inner-reload-legacy",
+                    }],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.conflicts, 1, "{:?}", report.details);
+                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!(
+                        "conflict {legacy}: reload legacy row failed: outer-reload-legacy: inner-reload-legacy"
+                    )]
+                );
+                assert_fault_stats(&faults, 1, 0, 0);
+                assert_eq!(row_snapshot(store, ns, legacy).await, before);
+                assert!(store.get(ns, &canon).await.unwrap().is_none());
+            }
+            F0438Site::LegacyBecameInactive => {
+                let legacy = "concept-team~2eproj--core-v1";
+                let canon = concept_row_id(ns, "core", 1);
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                let before = row_snapshot(store, ns, legacy).await;
+                let inactive = test_payload_with_type(
+                    "concept",
+                    json!({
+                        "concept": {
+                            "slug": "core",
+                            "pref_label": "Seeded Label",
+                            "definition": "Seeded definition"
+                        },
+                        "concept_version": 1,
+                        "valid_from": 0,
+                        "valid_to": 1
+                    }),
+                );
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::GetOverride {
+                        id: legacy.to_string(),
+                        occurrence: 1,
+                        result: FaultGetOverride::Row(inactive),
+                    }],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.skipped, 1, "{:?}", report.details);
+                assert_eq!(report.sovereign_skipped, 0, "{:?}", report.details);
+                assert_eq!(report.conflicts, 0, "{:?}", report.details);
+                assert_eq!(report.migrated, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!(
+                        "skip {legacy}: row became inactive/restricted before migration"
+                    )]
+                );
+                assert_fault_stats(&faults, 1, 0, 0);
+                assert_eq!(row_snapshot(store, ns, legacy).await, before);
+                assert!(store.get(ns, &canon).await.unwrap().is_none());
+            }
+            F0438Site::LegacyBecameRestricted => {
+                let legacy = "concept-team~2eproj--core-v1";
+                let canon = concept_row_id(ns, "core", 1);
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                let before = row_snapshot(store, ns, legacy).await;
+                let restricted = test_payload_with_type(
+                    "concept",
+                    json!({
+                        "concept": {
+                            "slug": "core",
+                            "pref_label": "Seeded Label",
+                            "definition": "Seeded definition"
+                        },
+                        "concept_version": 1,
+                        "valid_from": 0,
+                        "eligibility": "private"
+                    }),
+                );
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::GetOverride {
+                        id: legacy.to_string(),
+                        occurrence: 1,
+                        result: FaultGetOverride::Row(restricted),
+                    }],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.skipped, 1, "{:?}", report.details);
+                assert_eq!(report.sovereign_skipped, 1, "{:?}", report.details);
+                assert_eq!(report.conflicts, 0, "{:?}", report.details);
+                assert_eq!(report.migrated, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!(
+                        "skip {legacy}: row became inactive/restricted before migration"
+                    )]
+                );
+                assert_fault_stats(&faults, 1, 0, 0);
+                assert_eq!(row_snapshot(store, ns, legacy).await, before);
+                assert!(store.get(ns, &canon).await.unwrap().is_none());
+            }
+            F0438Site::BuildCanonicalPayloadErr => {
+                let legacy = "concept-team~2eproj--core-v1";
+                let canon = concept_row_id(ns, "core", 1);
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                let before = row_snapshot(store, ns, legacy).await;
+                let disagreeing = test_payload_with_type(
+                    "concept",
+                    json!({
+                        "concept": {
+                            "slug": "different-slug",
+                            "pref_label": "Seeded Label",
+                            "definition": "Seeded definition"
+                        },
+                        "concept_version": 1,
+                        "valid_from": 0
+                    }),
+                );
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::GetOverride {
+                        id: legacy.to_string(),
+                        occurrence: 1,
+                        result: FaultGetOverride::Row(disagreeing),
+                    }],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.conflicts, 1, "{:?}", report.details);
+                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(report.migrated, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!(
+                        "conflict {legacy}: cannot parse concept slug/version for legacy row {legacy} (slug must be canonical kebab and metadata must not disagree)"
+                    )]
+                );
+                assert_fault_stats(&faults, 1, 0, 0);
+                assert_eq!(row_snapshot(store, ns, legacy).await, before);
+                assert!(store.get(ns, &canon).await.unwrap().is_none());
+            }
+            F0438Site::NewPathSovereignSourceHead => {
+                let source = "concept-team~2eproj--source-concept-v1";
+                let target = "concept-team~2eproj--target-concept-v1";
+                let canon_source = concept_row_id(ns, "source-concept", 1);
+                let canon_target = concept_row_id(ns, "target-concept", 1);
+                seed_raw_taxonomy_row(store, ns, source, "concept", Some("source-concept")).await;
+                seed_raw_taxonomy_row(store, ns, target, "concept", Some("target-concept")).await;
+                seed_raw_edge(store, ns, source, "RELATES_TO", target).await;
+                let before_target = row_snapshot(store, ns, target).await;
+                let faults = FaultStore::new(
+                    store,
+                    vec![
+                        MigrationFaultRule::ListReorder {
+                            occurrence: 1,
+                            ids: vec![source.to_string(), target.to_string()],
+                        },
+                        MigrationFaultRule::GetOverride {
+                            id: canon_source.clone(),
+                            occurrence: 2,
+                            result: FaultGetOverride::Row(test_payload_with_type(
+                                "concept",
+                                json!({"eligibility": "private"}),
+                            )),
+                        },
+                    ],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.migrated, 1, "{:?}", report.details);
+                assert_eq!(report.conflicts, 1, "{:?}", report.details);
+                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!(
+                        "conflict {target}: sovereign source {canon_source} is foreign/restricted; refusing inbound edge move"
+                    )]
+                );
+                assert_fault_stats(&faults, 1, 1, 1);
+                assert_eq!(row_snapshot(store, ns, target).await, before_target);
+                assert!(store.get(ns, &canon_target).await.unwrap().is_none());
+                assert!(store.get(ns, &canon_source).await.unwrap().is_some());
+            }
+            F0438Site::NewPathEdgeTargetGone => {
+                let target = "concept-team~2eproj--target-concept-v1";
+                let source = "concept-team~2eproj--source-concept-v1";
+                let canon_source = concept_row_id(ns, "source-concept", 1);
+                let canon_target = concept_row_id(ns, "target-concept", 1);
+                seed_raw_taxonomy_row(store, ns, target, "concept", Some("target-concept")).await;
+                seed_raw_taxonomy_row_with_metadata(
+                    store,
+                    ns,
+                    source,
+                    "concept",
+                    json!({
+                        "concept": {
+                            "slug": "source-concept",
+                            "pref_label": "Seeded Label",
+                            "definition": "Seeded definition"
+                        },
+                        "concept_version": 1,
+                        "valid_from": 0,
+                        "governs": [canon_target]
+                    }),
+                )
+                .await;
+                let before_source = row_snapshot(store, ns, source).await;
+                let faults = FaultStore::new(
+                    store,
+                    vec![
+                        MigrationFaultRule::ListReorder {
+                            occurrence: 1,
+                            ids: vec![target.to_string(), source.to_string()],
+                        },
+                        MigrationFaultRule::GetOverride {
+                            id: canon_target.clone(),
+                            occurrence: 2,
+                            result: FaultGetOverride::Missing,
+                        },
+                    ],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.migrated, 1, "{:?}", report.details);
+                assert_eq!(report.conflicts, 1, "{:?}", report.details);
+                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!(
+                        "conflict {canon_source}: edge target {canon_target} no longer exists at commit time (plan-time existence is not a commit guarantee)"
+                    )]
+                );
+                assert_fault_stats(&faults, 1, 1, 1);
+                assert_eq!(row_snapshot(store, ns, source).await, before_source);
+                assert!(store.get(ns, &canon_target).await.unwrap().is_some());
+                assert!(store.get(ns, &canon_source).await.unwrap().is_none());
+            }
+            F0438Site::NewPathCasConflict => {
+                let legacy = "concept-team~2eproj--core-v1";
+                let canon = concept_row_id(ns, "core", 1);
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                let before = row_snapshot(store, ns, legacy).await;
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::CommitConflict { occurrence: 1 }],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.conflicts, 1, "{:?}", report.details);
+                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(report.migrated, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!("conflict {legacy}: CAS/conflict during migration")]
+                );
+                assert_fault_stats(&faults, 1, 1, 0);
+                assert_eq!(row_snapshot(store, ns, legacy).await, before);
+                assert!(store.get(ns, &canon).await.unwrap().is_none());
+            }
+            F0438Site::NewPathStorageFail => {
+                let legacy = "concept-team~2eproj--core-v1";
+                let canon = concept_row_id(ns, "core", 1);
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                let before = row_snapshot(store, ns, legacy).await;
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::CommitStorage {
+                        occurrence: 1,
+                        message: "new-path-disk-fault",
+                    }],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.conflicts, 0, "{:?}", report.details);
+                assert_eq!(report.failed, 1, "{:?}", report.details);
+                assert_eq!(report.migrated, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!("fail {legacy}: storage error: new-path-disk-fault")]
+                );
+                assert_fault_stats(&faults, 1, 1, 0);
+                assert_eq!(row_snapshot(store, ns, legacy).await, before);
+                assert!(store.get(ns, &canon).await.unwrap().is_none());
+            }
+            F0438Site::RefCanonicalGetErr => {
+                let legacy = "concept-team~2eproj--core-v1";
+                let canon = concept_row_id(ns, "core", 1);
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::GetErr {
+                        id: canon.clone(),
+                        occurrence: 3,
+                        outer: "outer-ref-canonical-get",
+                        inner: "inner-ref-canonical-get",
+                    }],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.migrated, 1, "{:?}", report.details);
+                assert_eq!(report.conflicts, 1, "{:?}", report.details);
+                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!(
+                        "conflict: get canonical {canon} for metadata ref rewrite failed: outer-ref-canonical-get: inner-ref-canonical-get"
+                    )]
+                );
+                assert_fault_stats(&faults, 1, 1, 1);
+                assert!(store.get(ns, &canon).await.unwrap().is_some());
+            }
+            F0438Site::RefLegacyGetErr => {
+                let legacy = "concept-team~2eproj--core-v1";
+                let inactive = "concept-team~2eproj2--core-v1";
+                let canon = concept_row_id(ns, "core", 1);
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                seed_raw_taxonomy_row_with_metadata(
+                    store,
+                    ns,
+                    inactive,
+                    "concept",
+                    json!({
+                        "concept": {
+                            "slug": "core",
+                            "pref_label": "Inactive Sibling",
+                            "definition": "Inactive sibling definition"
+                        },
+                        "concept_version": 1,
+                        "valid_from": 0,
+                        "valid_to": 1
+                    }),
+                )
+                .await;
+                let before_inactive = row_snapshot(store, ns, inactive).await;
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::GetErr {
+                        id: inactive.to_string(),
+                        occurrence: 1,
+                        outer: "outer-ref-legacy-get",
+                        inner: "inner-ref-legacy-get",
+                    }],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.migrated, 1, "{:?}", report.details);
+                assert_eq!(report.skipped, 1, "{:?}", report.details);
+                assert_eq!(report.conflicts, 1, "{:?}", report.details);
+                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![
+                        format!(
+                            "skip {inactive}: legacy row is inactive (retained/readable)"
+                        ),
+                        format!(
+                            "conflict: get legacy {inactive} for metadata ref rewrite failed: outer-ref-legacy-get: inner-ref-legacy-get"
+                        ),
+                    ]
+                );
+                assert_fault_stats(&faults, 1, 1, 1);
+                assert_eq!(row_snapshot(store, ns, inactive).await, before_inactive);
+                assert!(store.get(ns, &canon).await.unwrap().is_some());
+            }
+            F0438Site::RefRowsListErr => {
+                let legacy = "concept-team~2eproj--core-v1";
+                let canon = concept_row_id(ns, "core", 1);
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::ListErr {
+                        occurrence: 2,
+                        outer: "outer-ref-rows-list",
+                        inner: "inner-ref-rows-list",
+                    }],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.migrated, 1, "{:?}", report.details);
+                assert_eq!(report.conflicts, 1, "{:?}", report.details);
+                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!(
+                        "conflict: list rows for metadata ref rewrite failed: outer-ref-rows-list: inner-ref-rows-list"
+                    )]
+                );
+                assert_fault_stats(&faults, 1, 1, 1);
+                assert!(store.get(ns, &canon).await.unwrap().is_some());
+            }
+            F0438Site::RefRowGetErr => {
+                let legacy = "concept-team~2eproj--core-v1";
+                let fact = "fact-ref-row";
+                let canon = concept_row_id(ns, "core", 1);
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                seed_raw_taxonomy_row_with_metadata(
+                    store,
+                    ns,
+                    fact,
+                    "fact",
+                    json!({"governs": [legacy], "valid_from": 0}),
+                )
+                .await;
+                let before_fact = row_snapshot(store, ns, fact).await;
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::GetErr {
+                        id: fact.to_string(),
+                        occurrence: 1,
+                        outer: "outer-ref-row-get",
+                        inner: "inner-ref-row-get",
+                    }],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.migrated, 1, "{:?}", report.details);
+                assert_eq!(report.conflicts, 1, "{:?}", report.details);
+                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!(
+                        "conflict: get row {fact} for metadata ref rewrite failed: outer-ref-row-get: inner-ref-row-get"
+                    )]
+                );
+                assert_fault_stats(&faults, 1, 1, 1);
+                assert_eq!(row_snapshot(store, ns, fact).await, before_fact);
+                let (_, fact_after) = store.get(ns, fact).await.unwrap().expect("fact row");
+                assert_eq!(fact_after.metadata["governs"][0], json!(legacy));
+                assert!(store.get(ns, &canon).await.unwrap().is_some());
+            }
+            F0438Site::RefBatchCasConflict => {
+                let legacy = "concept-team~2eproj--core-v1";
+                let first = "fact-ref-one";
+                let second = "fact-ref-two";
+                let canon = concept_row_id(ns, "core", 1);
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                for fact in [first, second] {
+                    seed_raw_taxonomy_row_with_metadata(
+                        store,
+                        ns,
+                        fact,
+                        "fact",
+                        json!({"governs": [legacy], "valid_from": 0}),
+                    )
+                    .await;
+                }
+                let before_first = row_snapshot(store, ns, first).await;
+                let before_second = row_snapshot(store, ns, second).await;
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::CommitConflict { occurrence: 2 }],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.migrated, 1, "{:?}", report.details);
+                assert_eq!(report.conflicts, 2, "{:?}", report.details);
+                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![
+                        "conflict: metadata ref rewrite batch CAS/conflict (some refs may remain)"
+                    ]
+                );
+                assert_eq!(
+                    report
+                        .details
+                        .iter()
+                        .filter(|d| d.starts_with("metadata-ref-rewrite "))
+                        .count(),
+                    2,
+                    "{:?}",
+                    report.details
+                );
+                assert_fault_stats(&faults, 1, 2, 1);
+                assert_eq!(row_snapshot(store, ns, first).await, before_first);
+                assert_eq!(row_snapshot(store, ns, second).await, before_second);
+                assert!(store.get(ns, &canon).await.unwrap().is_some());
+            }
+            F0438Site::RefBatchStorageFail => {
+                let legacy = "concept-team~2eproj--core-v1";
+                let first = "fact-ref-one";
+                let second = "fact-ref-two";
+                let canon = concept_row_id(ns, "core", 1);
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                for fact in [first, second] {
+                    seed_raw_taxonomy_row_with_metadata(
+                        store,
+                        ns,
+                        fact,
+                        "fact",
+                        json!({"governs": [legacy], "valid_from": 0}),
+                    )
+                    .await;
+                }
+                let before_first = row_snapshot(store, ns, first).await;
+                let before_second = row_snapshot(store, ns, second).await;
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::CommitStorage {
+                        occurrence: 2,
+                        message: "ref-batch-disk-fault",
+                    }],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.migrated, 1, "{:?}", report.details);
+                assert_eq!(report.conflicts, 0, "{:?}", report.details);
+                assert_eq!(report.failed, 2, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![
+                        "fail: metadata ref rewrite batch failed: storage error: ref-batch-disk-fault"
+                    ]
+                );
+                assert_eq!(
+                    report
+                        .details
+                        .iter()
+                        .filter(|d| d.starts_with("metadata-ref-rewrite "))
+                        .count(),
+                    2,
+                    "{:?}",
+                    report.details
+                );
+                assert_fault_stats(&faults, 1, 2, 1);
+                assert_eq!(row_snapshot(store, ns, first).await, before_first);
+                assert_eq!(row_snapshot(store, ns, second).await, before_second);
+                assert!(store.get(ns, &canon).await.unwrap().is_some());
+            }
+            F0438Site::CensusListErr => {
+                let legacy = "concept-team~2eproj--core-v1";
+                let canon = concept_row_id(ns, "core", 1);
+                seed_raw_taxonomy_row(store, ns, legacy, "concept", Some("core")).await;
+                let faults = FaultStore::new(
+                    store,
+                    vec![MigrationFaultRule::ListErr {
+                        occurrence: 3,
+                        outer: "outer-census-list",
+                        inner: "inner-census-list",
+                    }],
+                );
+                let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+                    .await
+                    .expect("migrate");
+                assert_eq!(report.migrated, 1, "{:?}", report.details);
+                assert_eq!(report.conflicts, 1, "{:?}", report.details);
+                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(report.legacy_ids_remaining, 0, "{:?}", report.details);
+                assert_eq!(
+                    failure_detail_lines(&report),
+                    vec![format!(
+                        "conflict: list rows for legacy-id census failed: outer-census-list: inner-census-list"
+                    )]
+                );
+                assert_fault_stats(&faults, 1, 1, 1);
+                assert!(store.get(ns, &canon).await.unwrap().is_some());
+                let (_, retired) = store
+                    .get(ns, legacy)
+                    .await
+                    .unwrap()
+                    .expect("retired legacy row stays readable");
+                assert_eq!(retired.metadata["superseded_by"], json!(canon));
+            }
         }
     }
 }
