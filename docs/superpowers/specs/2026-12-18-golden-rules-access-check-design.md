@@ -34,10 +34,11 @@ such a row are listed under Not covered.
   task create and claim, and the rules block of `get_snapshot`.
 - `get_snapshot` keeps only rows the caller may read, by the same check
   (`can_read_memory`), right after each read and before anything is taken
-  from them; rows with unreadable metadata go too. A hidden row is in no
-  section: rules block, memory list, communities and their hubs, domain
-  strap, registered domains. The folder whose hooks are checked is guessed
-  from readable rows only, and the narrow-read decision uses them as well.
+  from them; in `global`, rows with unreadable metadata go too (the store
+  reports them only there). A hidden row is in no section: rules block,
+  memory list, communities and their hubs, domain strap, registered domains.
+  The folder whose hooks are checked comes only from a registry or directory
+  row the caller may read, and the narrow-read decision uses readable rows.
   The migration notice and the doctor still count every row.
 - Saved copies use `Public`: `active_session.json` (claim, update, session
   events, snapshot), the rules in the task's `subagent_prompt_injection`, and
@@ -85,8 +86,10 @@ such a row are listed under Not covered.
 - Copies saved before this change; they keep what they had until rewritten.
 - A rule restricted after a claim, when the snapshot cannot read the rows of the
   saved prompt block: the block is kept whole, as before.
-- Other store readers that decode metadata. A project rule whose metadata
-  cannot be read does not count as pinned, so it can still come back as an
-  ordinary search hit.
+- Other store readers that decode metadata. A project row whose metadata
+  cannot be read decodes as unrestricted: a project rule does not count as
+  pinned, but it can still come back as an ordinary search hit or in a
+  project snapshot's memory list, as on main. The store's project reads do
+  not report such rows.
 - A `visible_to` of the wrong type.
 - Claim emptying a file's rules when the rule read fails.

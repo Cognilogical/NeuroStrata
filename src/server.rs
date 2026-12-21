@@ -7726,12 +7726,10 @@ fn snapshot_rows_suffice(
     picks.len() == 3 && picks.iter().all(|r| snapshot_valid_from(r) > 0)
 }
 
-/// The visible rows of the whole namespace and the registry row's domains,
-/// for the readers that need every row (the throttled doctor pass, or a
-/// snapshot whose knowledge rows cannot decide the top five or the strap).
 /// Keeps the rows `principal` may read, by the check the Golden Rules use
 /// (`rebac::may_read_rule`), and drops rows whose metadata could not be read:
-/// those decode as unrestricted. Every snapshot read goes through this before
+/// those decode as unrestricted. The store reports such rows only for a
+/// `global` read; elsewhere `unreadable` is empty. Every snapshot read goes through this before
 /// anything is taken from its rows (root guess, registry domains, the
 /// whole-namespace decision, every section). The ids it drops are added to
 /// `hidden`, so a section that names an id from another row's metadata (a
@@ -7752,6 +7750,38 @@ fn snapshot_readable_rows(
     });
 }
 
+/// A community's hub that the snapshot's reads did not load (an ingested row,
+/// say) is looked up, and added to `hidden` unless the caller may read it; a
+/// failed lookup hides it too. A hub that names no stored row stays shown.
+async fn hide_unreadable_hubs(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    principal: &str,
+    communities: &[SearchResult],
+    loaded: &[SearchResult],
+    hidden: &mut std::collections::HashSet<String>,
+) {
+    for r in communities {
+        let Some(hub) = r.payload.metadata.get("hub_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if hub.is_empty() || hidden.contains(hub) || loaded.iter().any(|m| m.id == hub) {
+            continue;
+        }
+        let readable = match store.get(namespace, hub).await {
+            Ok(Some((_, p))) => crate::rebac::can_read_memory(principal, &p.user_id, &p.metadata),
+            Ok(None) => true,
+            Err(_) => false,
+        };
+        if !readable {
+            hidden.insert(hub.to_string());
+        }
+    }
+}
+
+/// The visible rows of the whole namespace and the registry row's domains,
+/// for the readers that need every row (the throttled doctor pass, or a
+/// snapshot whose knowledge rows cannot decide the top five or the strap).
 async fn snapshot_full_rows(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -7889,8 +7919,14 @@ async fn get_snapshot_reading_with_delivery(
         Ok(v) => v,
         Err(e) => return Err(crate::registry::registry_error_message(namespace, &e)),
     };
+    let principal = current_authenticated_principal();
+    let mut hidden_ids = std::collections::HashSet::new();
     let cached_root = if project_root_arg.is_none() {
+        // A registry row the caller may not read names no folder for them.
         registry_row_active.as_ref().and_then(|(_, _, p)| {
+            if !crate::rebac::can_read_memory(&principal, &p.user_id, &p.metadata) {
+                return None;
+            }
             p.metadata
                 .get("project_root")
                 .and_then(|v| v.as_str())
@@ -7963,8 +7999,21 @@ async fn get_snapshot_reading_with_delivery(
     // the root guess, ties in the top five) must give the same reply each
     // call, so fix the order once here.
     all_memories.sort_by(|a, b| a.id.cmp(&b.id));
-    let principal = current_authenticated_principal();
-    let mut hidden_ids = std::collections::HashSet::new();
+    // The migration notice counts every ingested row, whoever asks, so a read
+    // that already holds them all counts them before the access check below.
+    let whole_read_migration = full_read.then(|| {
+        let mut ingested: Vec<SearchResult> = all_memories
+            .iter()
+            .filter(|m| m.payload.user_id == "auto-ingestor")
+            .cloned()
+            .collect();
+        let include_archived = arguments
+            .get("include_archived")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        snapshot_visible_rows(&mut ingested, include_archived);
+        unmigrated_ids_notice(namespace, &ingested)
+    });
     snapshot_readable_rows(&mut all_memories, &principal, &unreadable, &mut hidden_ids);
 
     // Hook hygiene: auto-heal missing/stale pre-push hook (best-effort).
@@ -8043,8 +8092,8 @@ async fn get_snapshot_reading_with_delivery(
     // Unqualified ids are only on ingested rows, which the narrow read leaves
     // out; ask for them directly (none on a migrated namespace), and read the
     // ingested rows for the total only when there are some.
-    let migration = if full_read {
-        unmigrated_ids_notice(namespace, &all_memories)
+    let migration = if let Some(notice) = whole_read_migration {
+        notice
     } else {
         snapshot_migration_notice(&store, namespace, include_archived).await
     };
@@ -8543,12 +8592,7 @@ async fn get_snapshot_reading_with_delivery(
     // and render a section when communities exist.
     let communities_rows = match store.list(namespace, None, Some("community_summary")).await {
         Ok(mut rows) => {
-            snapshot_readable_rows(
-                &mut rows,
-                &principal,
-                &std::collections::HashSet::new(),
-                &mut hidden_ids,
-            );
+            snapshot_readable_rows(&mut rows, &principal, &unreadable, &mut hidden_ids);
             rows
         }
         Err(e) => {
@@ -8556,25 +8600,15 @@ async fn get_snapshot_reading_with_delivery(
             Vec::new()
         }
     };
-    // A hub the reads above did not load (an ingested row, say) is looked up,
-    // and left out unless the caller may read it; a failed lookup leaves it
-    // out too.
-    for r in &communities_rows {
-        let Some(hub) = r.payload.metadata.get("hub_id").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if hub.is_empty() || hidden_ids.contains(hub) || all_memories.iter().any(|m| m.id == hub) {
-            continue;
-        }
-        let readable = match store.get(namespace, hub).await {
-            Ok(Some((_, p))) => crate::rebac::can_read_memory(&principal, &p.user_id, &p.metadata),
-            Ok(None) => true,
-            Err(_) => false,
-        };
-        if !readable {
-            hidden_ids.insert(hub.to_string());
-        }
-    }
+    hide_unreadable_hubs(
+        &store,
+        namespace,
+        &principal,
+        &communities_rows,
+        &all_memories,
+        &mut hidden_ids,
+    )
+    .await;
     // Communities (N) section (§5.6): render when communities exist.
     let communities_section = if communities_rows.is_empty() {
         String::new()
@@ -20568,6 +20602,9 @@ mod tests {
         let hidden_dir = tempfile::tempdir().expect("temp dir");
         std::fs::create_dir(hidden_dir.path().join(".git")).expect("mark a checkout");
         let hidden_path = hidden_dir.path().to_string_lossy().to_string();
+        let registry_dir = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir(registry_dir.path().join(".git")).expect("mark a checkout");
+        let registry_path = registry_dir.path().to_string_lossy().to_string();
         let bob = serde_json::json!(["bob"]);
         let rows = [
             (
@@ -20602,6 +20639,7 @@ mod tests {
                 serde_json::json!({
                     "visible_to": bob,
                     "domain_registry": { "domains": ["confidential-project"] },
+                    "project_root": registry_path,
                 }),
             ),
             (
@@ -20621,6 +20659,7 @@ mod tests {
             "secret-domain",
             "confidential-project",
             hidden_path.as_str(),
+            registry_path.as_str(),
         ];
         for read in [SnapshotRead::Narrow, SnapshotRead::Full] {
             let text = with_authenticated_principal_for_test(
@@ -20653,6 +20692,55 @@ mod tests {
             "confidential-project",
         ] {
             assert!(text.contains(id), "bob {id}: {text}");
+        }
+    }
+
+    /// A hub the snapshot did not load is looked up: hidden from a caller who
+    /// may not read it, shown to one who may, and shown when no row has its id.
+    #[tokio::test]
+    async fn an_unloaded_hub_is_named_only_to_its_readers() {
+        let (store, _) = store_with_one_rule("HubNs").await;
+        seed_snapshot_row(
+            &store,
+            "HubNs",
+            "HUB-HIDDEN",
+            "doc_section",
+            serde_json::json!({ "visible_to": ["bob"] }),
+        )
+        .await;
+        seed_snapshot_row(
+            &store,
+            "HubNs",
+            "HUB-OPEN",
+            "doc_section",
+            serde_json::json!({}),
+        )
+        .await;
+        let community = |hub: &str| SearchResult {
+            id: format!("community-{hub}"),
+            score: 0.0,
+            payload: crate::traits::MemoryPayload {
+                content: String::new(),
+                user_id: "alice".to_string(),
+                memory_type: "community_summary".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: serde_json::json!({ "hub_id": hub }),
+            },
+            evidence: None,
+        };
+        let communities = vec![
+            community("HUB-HIDDEN"),
+            community("HUB-OPEN"),
+            community("NO-ROW"),
+        ];
+        for (principal, expected) in [("mallory", vec!["HUB-HIDDEN"]), ("bob", vec![])] {
+            let mut hidden = std::collections::HashSet::new();
+            hide_unreadable_hubs(&store, "HubNs", principal, &communities, &[], &mut hidden).await;
+            let mut got: Vec<&str> = hidden.iter().map(String::as_str).collect();
+            got.sort();
+            assert_eq!(got, expected, "{principal}");
         }
     }
 
